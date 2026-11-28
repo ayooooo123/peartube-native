@@ -304,6 +304,12 @@ pub struct Options {
     pub identify: Option<Identify>,
     /// `state.onSourcesChanged(sources)`.
     pub on_sources_changed: Option<Arc<dyn Fn(Vec<Source>) + Send + Sync>>,
+    /// `state.p2pOnlyMetadata()`: fallback flag used when no node/meta store is attached yet.
+    pub p2p_only_metadata: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    /// `state.onMetaSourcesChanged(sources)`: persists subscribed metadata channels.
+    pub on_meta_sources_changed: Option<crate::meta_http::OnMetaSourcesChanged>,
+    /// Optional hook invoked after `DELETE /v1/meta/sources/<key>` with the removed key.
+    pub on_meta_source_removed: Option<crate::meta_http::OnMetaSourceRemoved>,
     /// `state.posterUrl` and `state.backdropUrl`.
     pub poster: Option<ArtLookup>,
     pub backdrop: Option<ArtLookup>,
@@ -601,38 +607,24 @@ impl<N: Node> Api<N> {
         if method == Method::GET && path == "/v1/events" {
             return self.events_route();
         }
-        if method == Method::GET
-            && (self.options.poster.is_some() || self.options.backdrop.is_some())
-            && let Some(captures) = art_match(&path)
+        if matches!(method, Method::GET | Method::HEAD)
+            && path.starts_with("/v1/art/")
+            && let Some(response) = crate::meta_http::handle_art_request(
+                &method,
+                &path,
+                &parts.headers,
+                self.node().and_then(|n| n.meta()).as_ref(),
+            )
+            .await
         {
-            let lookup = if captures.0 == "poster" {
-                &self.options.poster
-            } else {
-                &self.options.backdrop
-            };
-            let art = match lookup {
-                Some(lookup) => lookup(captures.1.to_owned()).await,
-                None => None,
-            };
-            let mut response = Response::new(empty_body());
-            *response.status_mut() = if art.is_some() {
-                StatusCode::FOUND
-            } else {
-                StatusCode::NOT_FOUND
-            };
-            let headers = response.headers_mut();
-            cors(headers);
-            if let Some(location) = art {
-                headers.insert(
-                    header::LOCATION,
-                    HeaderValue::from_str(&location)
-                        .unwrap_or_else(|_| HeaderValue::from_static("")),
-                );
-                headers.insert(
-                    header::CACHE_CONTROL,
-                    HeaderValue::from_static("max-age=86400"),
-                );
-            }
+            return response;
+        }
+        if method == Method::GET
+            && let Some((kind, tt)) = art_match(&path)
+            && let Some(response) = self
+                .legacy_art_route(kind, tt, parts.headers.get(header::IF_NONE_MATCH))
+                .await
+        {
             return response;
         }
         if method == Method::GET && path == "/v1/playlist.m3u" {
@@ -1195,6 +1187,9 @@ impl<N: Node> Api<N> {
             let body = self.read_body(req.body).await?;
             return self.remove_entries(&node, &body).await.map(Some);
         }
+        if path.starts_with("/v1/meta/") {
+            return self.meta_route(req, node.as_ref()).await;
+        }
         if *method == Method::GET && path == "/v1/sources" {
             let Some(node) = &node else {
                 let tracker = self
@@ -1319,13 +1314,18 @@ impl<N: Node> Api<N> {
                 .clone()
                 .ok_or_else(|| HttpError::new(503, "Node still starting"))?;
             let opened = node.open_uri(&uri, true).await.map_err(node_error)?;
-            let action = match &opened {
-                crate::node::api::OpenUri::Source { .. } => "source",
-                crate::node::api::OpenUri::Access { .. } => "access",
-                crate::node::api::OpenUri::Watch { .. } => "watch",
-            };
-            if action != "watch" {
-                self.sources_changed(&node).await;
+            match &opened {
+                crate::node::api::OpenUri::Source { .. }
+                | crate::node::api::OpenUri::Access { .. } => {
+                    self.sources_changed(&node).await;
+                }
+                crate::node::api::OpenUri::Meta { .. } => {
+                    if let Some(meta) = node.meta() {
+                        self.meta_sources_changed(&meta).await;
+                    }
+                    broadcast(&self.sse, "update");
+                }
+                crate::node::api::OpenUri::Watch { .. } => {}
             }
             return Ok(Some(value(opened)?));
         }
@@ -1539,9 +1539,11 @@ impl<N: Node> Api<N> {
                 }
             }
             let host = req.headers.get(header::HOST).and_then(|v| v.to_str().ok());
+            let has_poster =
+                self.options.poster.is_some() || node.as_ref().is_some_and(|n| n.meta().is_some());
             let mut metas = Vec::with_capacity(seen.len());
             for (_, mut meta) in seen {
-                if self.options.poster.is_some()
+                if has_poster
                     && let Some(host) = host
                     && let Value::Object(map) = &mut meta
                     && let Some(id) = map.get("id").and_then(Value::as_str).map(str::to_owned)
@@ -1754,6 +1756,106 @@ impl<N: Node> Api<N> {
         if let Some(changed) = &self.options.on_sources_changed {
             changed(node.list_sources().await);
         }
+    }
+
+    async fn meta_sources_changed(&self, meta: &crate::node::meta::MetaStore) {
+        if let Some(changed) = &self.options.on_meta_sources_changed {
+            changed(meta.list_sources()).await;
+        }
+    }
+
+    fn fallback_p2p_only(&self) -> bool {
+        self.options
+            .p2p_only_metadata
+            .as_ref()
+            .is_some_and(|flag| flag())
+    }
+
+    async fn legacy_art_route(
+        &self,
+        kind: &str,
+        tt: &str,
+        if_none_match: Option<&HeaderValue>,
+    ) -> Option<Response<Body>> {
+        let node = self.node();
+        let meta = node.as_ref().and_then(|n| n.meta());
+        let private_routing = node.as_ref().is_some_and(|n| n.private_routing());
+        let fallback_p2p = self.fallback_p2p_only();
+        let has_lookup = self.options.poster.is_some() || self.options.backdrop.is_some();
+        if meta.is_none() && !has_lookup && !private_routing && !fallback_p2p {
+            return None;
+        }
+        let is_backdrop = kind == "backdrop";
+        match crate::meta_http::try_serve_p2p_art(
+            meta.as_ref(),
+            tt,
+            is_backdrop,
+            private_routing,
+            fallback_p2p,
+            if_none_match,
+        )
+        .await
+        {
+            crate::meta_http::P2pArtResult::Served(response) => return Some(response),
+            crate::meta_http::P2pArtResult::NotFound { fail_closed: true } => {
+                return Some(error_response(StatusCode::NOT_FOUND));
+            }
+            crate::meta_http::P2pArtResult::NotFound { fail_closed: false } => {}
+        }
+        let lookup = if is_backdrop {
+            &self.options.backdrop
+        } else {
+            &self.options.poster
+        };
+        let art = match lookup {
+            Some(lookup) => lookup(tt.to_owned()).await,
+            None => None,
+        };
+        let mut response = Response::new(empty_body());
+        *response.status_mut() = if art.is_some() {
+            StatusCode::FOUND
+        } else {
+            StatusCode::NOT_FOUND
+        };
+        let headers = response.headers_mut();
+        cors(headers);
+        if let Some(location) = art {
+            headers.insert(
+                header::LOCATION,
+                HeaderValue::from_str(&location).unwrap_or_else(|_| HeaderValue::from_static("")),
+            );
+            headers.insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("max-age=86400"),
+            );
+        }
+        Some(response)
+    }
+
+    async fn meta_route(
+        &self,
+        req: &mut RequestContext<'_>,
+        node: Option<&Arc<N>>,
+    ) -> Result<Option<Value>, HttpError> {
+        let body = if *req.method == Method::POST && req.url.path() == "/v1/meta/sources" {
+            Some(self.read_body(req.body).await?)
+        } else {
+            None
+        };
+        let notify = || broadcast(&self.sse, "update");
+        let ctx = crate::meta_http::MetaRouteCtx {
+            method: req.method,
+            url: req.url,
+            has_node: node.is_some(),
+            private_routing: node.is_some_and(|n| n.private_routing()),
+            meta: node.and_then(|n| n.meta()),
+            fallback_p2p_only: self.fallback_p2p_only(),
+            settings: self.settings.as_ref(),
+            on_meta_sources_changed: self.options.on_meta_sources_changed.as_ref(),
+            on_meta_source_removed: self.options.on_meta_source_removed.as_ref(),
+            notify_update: &notify,
+        };
+        crate::meta_http::handle_meta_api_route(&ctx, body).await
     }
 
     fn has_token(&self, headers: &HeaderMap) -> bool {
@@ -2169,6 +2271,8 @@ fn is_owner_path(path: &str) -> bool {
         || path == "/v1/restart"
         || path.starts_with("/v1/identity")
         || path.starts_with("/v1/discover")
+        || path == "/v1/meta/sources"
+        || path.starts_with("/v1/meta/sources/")
 }
 
 fn is_write(method: &Method) -> bool {

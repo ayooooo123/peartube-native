@@ -250,6 +250,12 @@ impl CastPeer for NodePeer {
                         .map_err(|error| CastError::new(error.to_string(), 500))?,
                     ..OpenedMedia::default()
                 })),
+                Ok(OpenUri::Meta { source }) => Ok(Some(OpenedMedia {
+                    action: "meta".to_owned(),
+                    entry: serde_json::to_value(source)
+                        .map_err(|error| CastError::new(error.to_string(), 500))?,
+                    ..OpenedMedia::default()
+                })),
                 Err(error) => Err(CastError::new(error.to_string(), 500)),
             }
         })

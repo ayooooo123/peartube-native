@@ -75,6 +75,10 @@ pub trait CatalogBlobs: Send + Sync {
     fn private_routing(&self) -> bool;
     fn join_source_swarm(&self, source: &[u8; 32]);
     fn leave_source_swarm(&self, source: &[u8; 32]);
+    fn join_ephemeral_source(&self, source: &[u8; 32]) {
+        self.join_source_swarm(source);
+    }
+    fn register_blob_scope(&self, _blob: [u8; 32], _scope: &str) {}
     fn stream_url(&self, entry: &Announce) -> String;
     fn warm<'a>(&'a self, entry: &'a Announce) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
 }
@@ -107,8 +111,6 @@ pub struct Catalog {
     ephemeral: Mutex<HashMap<String, (Value, String, String)>>,
     /// The `ephemeral` keys, oldest first (the JS `Map`'s insertion order).
     watch_order: Mutex<Vec<String>>,
-    /// Channels whose swarm a watch link joined without following them, oldest first.
-    link_swarms: Mutex<Vec<String>>,
 }
 
 impl Catalog {
@@ -124,7 +126,6 @@ impl Catalog {
             primary: Mutex::new(PrimaryCache::default()),
             ephemeral: Mutex::new(HashMap::new()),
             watch_order: Mutex::new(Vec::new()),
-            link_swarms: Mutex::new(Vec::new()),
         })
     }
 
@@ -149,17 +150,81 @@ impl Catalog {
         }
         // A landed view whose blocks nobody serves ends at the read timeout: the last complete
         // scan stands, and the head is left unrecorded so the next tick rescans.
+        let primary_key = self.channel.primary_key();
         let Ok((entries, discovered)) =
-            super::sources::scan_view(self.channel.view(), &self.channel.primary_key()).await
+            super::sources::scan_view(self.channel.view(), &primary_key).await
         else {
             return;
         };
+        let scope = format!("channel:{primary_key}");
+        for item in &entries {
+            if let Some(blob) = item
+                .entry
+                .get("blobs")
+                .and_then(Value::as_str)
+                .and_then(parse_hex32)
+            {
+                self.blobs.register_blob_scope(blob, &scope);
+            }
+        }
         {
             let mut primary = lock(&self.primary);
             primary.entries = entries;
             primary.discovered = discovered;
             // A sparse/failed walk must be retried, and an apply during the walk invalidates it.
             primary.head = head.filter(|head| Some(*head) == self.channel.view().head());
+        }
+    }
+
+    /// Bounded B-tree range read for one title `id` on an awake channel view.
+    async fn read_view_range(
+        &self,
+        view: &hyperbee::Bee,
+        via_key: &str,
+        prefix: Option<&str>,
+        id: &str,
+        raw: &mut Vec<Raw>,
+        seen_keys: &mut HashSet<String>,
+    ) {
+        let mut upper = format!("{id}/").into_bytes();
+        upper.push(0xff);
+        let range = hyperbee::RangeOptions {
+            gte: Some(bytes::Bytes::from(format!("{id}/"))),
+            lt: Some(bytes::Bytes::from(upper)),
+            ..hyperbee::RangeOptions::default()
+        };
+        let scope = format!("channel:{via_key}");
+        let mut stream = view.range(range);
+        while let Ok(Ok(Some(node))) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), stream.next()).await
+        {
+            let sub = String::from_utf8_lossy(&node.key).into_owned();
+            if crate::protocol::is_system_view_key(&sub) {
+                continue;
+            }
+            if let Some(op) = decode_op(node.value)
+                && op.get("type").and_then(Value::as_str) == Some("announce")
+            {
+                if let Some(blob) = op
+                    .get("blobs")
+                    .and_then(Value::as_str)
+                    .and_then(parse_hex32)
+                {
+                    self.blobs.register_blob_scope(blob, &scope);
+                }
+                let full = match prefix {
+                    Some(prefix) => format!("{prefix}{sub}"),
+                    None => sub,
+                };
+                if seen_keys.insert(full.clone()) {
+                    raw.push(Raw {
+                        key: full,
+                        entry: op,
+                        source: via_key.to_owned(),
+                        source_kind: "channel".to_owned(),
+                    });
+                }
+            }
         }
     }
 
@@ -186,31 +251,62 @@ impl Catalog {
         let source_refresh = join_all(
             source_keys
                 .iter()
-                .map(|key| self.sources.refresh_entries(key, false)),
+                .map(|key| self.sources.refresh(key, false)),
         );
-        let (_, source_entries) = tokio::join!(primary_refresh, source_refresh);
+        let (_, _) = tokio::join!(primary_refresh, source_refresh);
 
         let mut raw: Vec<Raw> = Vec::new();
         let mut seen_keys: HashSet<String> = HashSet::new();
         if primary_used && primary_wanted {
-            let items = lock(&self.primary).entries.clone();
-            for item in items {
-                if seen_keys.insert(item.sub.clone()) {
-                    raw.push(Raw {
-                        key: item.sub,
-                        entry: item.entry,
-                        source: self.channel.primary_key(),
-                        source_kind: "channel".to_owned(),
-                    });
+            let primary_key = self.channel.primary_key();
+            if let Some(id) = id {
+                self.read_view_range(
+                    self.channel.view(),
+                    &primary_key,
+                    None,
+                    id,
+                    &mut raw,
+                    &mut seen_keys,
+                )
+                .await;
+            } else {
+                let items = lock(&self.primary).entries.clone();
+                for item in items {
+                    if seen_keys.insert(item.sub.clone()) {
+                        raw.push(Raw {
+                            key: item.sub,
+                            entry: item.entry,
+                            source: primary_key.clone(),
+                            source_kind: "channel".to_owned(),
+                        });
+                    }
                 }
             }
         }
-        for (key, entries) in source_keys.into_iter().zip(source_entries) {
+        for key in source_keys {
             let Some(record) = self.sources.get(&key) else {
                 continue;
             };
-            // Awake scans are authoritative; only sleeping channels use the merged snapshot.
-            let items = entries.unwrap_or_else(|| record.entries());
+            if let Some(id) = id
+                && let Some(bee) = record.bee()
+                && bee.view.view().head().is_some_and(|head| head.length > 0)
+            {
+                let prefix = format!("channel:{key}/");
+                self.read_view_range(
+                    bee.view.view(),
+                    &key,
+                    Some(&prefix),
+                    id,
+                    &mut raw,
+                    &mut seen_keys,
+                )
+                .await;
+                continue;
+            }
+            let items = match id {
+                Some(id) => record.entries_for_id(id),
+                None => record.entries(),
+            };
             for item in items {
                 let full = format!("channel:{key}/{}", item.sub);
                 if seen_keys.insert(full.clone()) {
@@ -480,7 +576,13 @@ impl Catalog {
             let bee = self.sources.wake(&channel, true).await?;
             let _ = tokio::time::timeout(std::time::Duration::from_secs(1), bee.update()).await;
             let node = bee.view.view().get(sub.as_bytes()).await.ok().flatten();
-            let op = node.and_then(|entry| decode_op(entry.value));
+            let mut op = node.and_then(|entry| decode_op(entry.value));
+            if op.is_none()
+                && bee.view.view().head().is_none_or(|head| head.length == 0)
+                && record.hydrated()
+            {
+                op = record.entry_by_sub(&sub);
+            }
             if let Some(announce) = op.as_ref().and_then(announce_from) {
                 let _ = self.blobs.resolve_video_key(&announce);
             }
@@ -496,13 +598,15 @@ impl Catalog {
 
     /// `openUri(uri)`. The Rust API keeps the caller's `joinSource` flag for its own callers
     /// (cast, the app and the relay HTTP routes), but the reference no longer reads it: a watch
-    /// link joins the channel's swarm and never follows it unless the node private-routes.
+    /// link joins the channel's swarm ephemerally on both public and private routing without
+    /// following the channel.
     pub async fn open_uri(&self, uri: &str, _join_source: bool) -> Result<OpenUri, String> {
         let parsed = parse_uri(uri).map_err(|error| error.to_string())?;
         match parsed {
             ParsedUri::Receiver { .. } => {
                 Err("A TV receiver link pairs through casting, not the catalog".into())
             }
+            ParsedUri::Meta { .. } => Err("Metadata channels are not enabled on this node".into()),
             ParsedUri::Access { channel, epoch, .. } => {
                 let source = self
                     .sources
@@ -534,42 +638,20 @@ impl Catalog {
                 entry: parsed_entry,
                 ..
             } => {
-                // A watch link's channel is where the video's peers are. Private routing only
-                // reaches the channels it follows; otherwise joining the channel's swarm is
-                // enough, and the link does not add the channel to the library.
-                if let Some(key) = &source_key {
-                    if self.blobs.private_routing() {
-                        let _ = self
-                            .sources
-                            .add(
-                                super::api::SourceSpec::Object(super::api::SourceObject {
-                                    uri: None,
-                                    key: Some(key.clone()),
-                                    kind: Some("channel".into()),
-                                    alias: None,
-                                }),
-                                true,
-                            )
-                            .await;
-                    } else if let Some(source) = parse_hex32(key) {
-                        let held = {
-                            let mut links =
-                                self.link_swarms.lock().unwrap_or_else(|e| e.into_inner());
-                            if links.iter().any(|held| held == key) {
-                                None
-                            } else {
-                                links.push(key.clone());
-                                if links.len() > 4 {
-                                    Some(links.remove(0))
-                                } else {
-                                    None
-                                }
-                            }
-                        };
-                        self.blobs.join_source_swarm(&source);
-                        if let Some(dropped) = held.and_then(|dropped| parse_hex32(&dropped)) {
-                            self.blobs.leave_source_swarm(&dropped);
-                        }
+                // A watch link's channel is where the video's peers are. Both public and private
+                // routing join an ephemeral `source-swarm:` topic (LRU-capped at 4 inside
+                // network.rs) without following the channel.
+                if let Some(key) = &source_key
+                    && let Some(source) = parse_hex32(key)
+                {
+                    self.blobs.join_ephemeral_source(&source);
+                }
+                if let Some(blob) = parse_hex32(&parsed_entry.blobs) {
+                    self.blobs
+                        .register_blob_scope(blob, &format!("watch:{}", parsed_entry.blobs));
+                    if let Some(key) = &source_key {
+                        self.blobs
+                            .register_blob_scope(blob, &format!("channel:{key}"));
                     }
                 }
                 let announce = Announce {

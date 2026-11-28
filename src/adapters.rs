@@ -52,6 +52,30 @@ fn text_setting(value: &Value) -> String {
     value.as_str().map(str::to_owned).unwrap_or_default()
 }
 
+fn string_list_setting(value: &Value) -> Vec<String> {
+    value
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+async fn sync_meta_sources_setting(meta: &crate::node::meta::MetaStore, keys: Vec<String>) {
+    let want: std::collections::HashSet<String> = keys.into_iter().collect();
+    for src in meta.list_sources() {
+        if !want.contains(&src.key) && !src.writable {
+            let _ = meta.remove_source(&src.key).await;
+        }
+    }
+    for key in want {
+        let _ = meta.add_source(&key, None).await;
+    }
+}
+
 struct PeerAcquirer(Acquirer<CoreNode>);
 
 impl http::Acquirer for PeerAcquirer {
@@ -221,7 +245,16 @@ impl ApiServerTrait<CoreNode> for LoopbackApi {
             &storage,
             HashMap::new(),
         )));
-        let (slsk_user, slsk_pass, slsk_server, slsk_share, slsk_share_max) = {
+        let (
+            slsk_user,
+            slsk_pass,
+            slsk_server,
+            slsk_share,
+            slsk_share_max,
+            p2p_only_meta,
+            seed_full_meta,
+            saved_meta_sources,
+        ) = {
             let guard = settings.lock().await;
             (
                 text_setting(&guard.get("slskUser")),
@@ -233,8 +266,21 @@ impl ApiServerTrait<CoreNode> for LoopbackApi {
                     .as_u64()
                     .and_then(|n| u32::try_from(n).ok())
                     .unwrap_or(soulseek::DEFAULT_SHARE_MAX_FILES),
+                js_truthy(&guard.get("p2pOnlyMetadata")),
+                js_truthy(&guard.get("seedFullMetadata")),
+                string_list_setting(&guard.get("metaSources")),
             )
         };
+        let meta = node.meta();
+        if p2p_only_meta {
+            meta.set_p2p_only(true);
+        }
+        if seed_full_meta {
+            meta.set_seed_full(true);
+        }
+        for key in saved_meta_sources {
+            let _ = meta.add_source(&key, None).await;
+        }
 
         let server_slot: Arc<Mutex<Option<ApiServer>>> = Arc::new(Mutex::new(None));
         let notify: Arc<dyn Fn() + Send + Sync> = {
@@ -333,18 +379,63 @@ impl ApiServerTrait<CoreNode> for LoopbackApi {
                 Arc::new(move || Some(mirror.clone()))
             },
         );
+        let p2p_only_flag = Arc::new(std::sync::atomic::AtomicBool::new(
+            p2p_only_meta || node.meta().p2p_only(),
+        ));
         let options = Options {
             blob: Some(BlobAddr::new(blob.ip().to_string(), blob.port())),
             poster: Some(metahub("poster", "small")),
             backdrop: Some(metahub("background", "medium")),
             extra_status: Some(extra_status(api_url.clone(), network)),
             on_sources_changed: Some(on_sources),
+            p2p_only_metadata: Some({
+                let flag = p2p_only_flag.clone();
+                Arc::new(move || flag.load(std::sync::atomic::Ordering::Acquire))
+            }),
+            on_meta_sources_changed: Some({
+                let settings = settings.clone();
+                Arc::new(move |list| {
+                    let settings = settings.clone();
+                    Box::pin(async move {
+                        let keys: Vec<String> = list.into_iter().map(|s| s.key).collect();
+                        let _ = settings
+                            .lock()
+                            .await
+                            .update(&json!({ "metaSources": keys }));
+                    })
+                })
+            }),
             settings: Some(settings.clone()),
             apply_settings: Some({
-                let (settings, mirror) = (settings.clone(), mirror.clone());
+                let (settings, mirror, node, p2p_only_flag) = (
+                    settings.clone(),
+                    mirror.clone(),
+                    node.clone(),
+                    p2p_only_flag.clone(),
+                );
                 Arc::new(move |changed: Vec<String>| {
-                    let (settings, mirror) = (settings.clone(), mirror.clone());
+                    let (settings, mirror, node, p2p_only_flag) = (
+                        settings.clone(),
+                        mirror.clone(),
+                        node.clone(),
+                        p2p_only_flag.clone(),
+                    );
                     Box::pin(async move {
+                        let has = |key: &str| changed.iter().any(|k| k == key);
+                        if has("p2pOnlyMetadata") {
+                            let on = js_truthy(&settings.lock().await.get("p2pOnlyMetadata"));
+                            p2p_only_flag.store(on, std::sync::atomic::Ordering::Release);
+                            node.meta().set_p2p_only(on);
+                        }
+                        if has("seedFullMetadata") {
+                            let on = js_truthy(&settings.lock().await.get("seedFullMetadata"));
+                            node.meta().set_seed_full(on);
+                        }
+                        if has("metaSources") {
+                            let keys =
+                                string_list_setting(&settings.lock().await.get("metaSources"));
+                            sync_meta_sources_setting(node.meta(), keys).await;
+                        }
                         let has_slsk = changed.iter().any(|key| {
                             matches!(key.as_str(), "slskUser" | "slskPass" | "slskServer")
                         });

@@ -366,6 +366,7 @@ mod fake {
                 writer: String::new(),
                 role: String::new(),
                 alias: String::new(),
+                indexer: None,
             })
         }
         async fn revoke_writer(

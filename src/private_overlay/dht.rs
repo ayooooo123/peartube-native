@@ -140,6 +140,8 @@ pub struct NoiseConnection {
     pub close: Arc<dyn Fn() + Send + Sync>,
     /// Flips to `true` when the stream closes (`enc.once('close')`).
     pub closed: tokio::sync::watch::Receiver<bool>,
+    /// Topics this connection was discovered/dialed for (`peerInfo.topics`).
+    pub topics: Vec<[u8; 32]>,
 }
 
 impl std::fmt::Debug for NoiseConnection {

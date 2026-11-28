@@ -32,6 +32,12 @@ pub struct AppSettings {
     pub private_routing: bool,
     #[serde(rename = "cacheMaxGb", with = "js_float")]
     pub cache_max_gb: f64,
+    #[serde(rename = "metaSources", default)]
+    pub meta_sources: Vec<String>,
+    #[serde(rename = "p2pOnlyMetadata", default)]
+    pub p2p_only_metadata: bool,
+    #[serde(rename = "seedFullMetadata", default)]
+    pub seed_full_metadata: bool,
 }
 
 /// A field failure; the message is the error the app shows the user.
@@ -67,6 +73,9 @@ pub fn app_settings_defaults() -> AppSettings {
         lan_discovery: true,
         private_routing: false,
         cache_max_gb: 10.0,
+        meta_sources: Vec::new(),
+        p2p_only_metadata: false,
+        seed_full_metadata: false,
     }
 }
 
@@ -137,6 +146,7 @@ pub fn normalize_app_settings(
             }
         )));
     }
+    let meta_sources = parse_meta_sources(raw.get("metaSources"))?;
     if require_channel && tracker.is_empty() && mnemonic.is_empty() && sources.is_empty() {
         return Err(AppSettingsError::new(
             "Add a channel key, a 12-word recovery phrase, or a peartube://channel/ link.",
@@ -154,6 +164,9 @@ pub fn normalize_app_settings(
         },
         private_routing: raw.get("privateRouting").is_some_and(js_truthy),
         cache_max_gb: cache_max_gb(raw.get("cacheMaxGb")),
+        meta_sources,
+        p2p_only_metadata: raw.get("p2pOnlyMetadata").is_some_and(js_truthy),
+        seed_full_metadata: raw.get("seedFullMetadata").is_some_and(js_truthy),
     })
 }
 
@@ -174,6 +187,12 @@ pub struct NodeOptions {
     pub private_routing: bool,
     #[serde(rename = "cacheMaxGb", with = "js_float")]
     pub cache_max_gb: f64,
+    #[serde(rename = "metaSources")]
+    pub meta_sources: Vec<String>,
+    #[serde(rename = "p2pOnlyMetadata")]
+    pub p2p_only_metadata: bool,
+    #[serde(rename = "seedFullMetadata")]
+    pub seed_full_metadata: bool,
 }
 
 /// `nodeOptions`: a fixed channel, a device linked by recovery phrase, or the platform's default folder.
@@ -200,6 +219,9 @@ pub fn node_options(
         lan: settings.lan_discovery,
         private_routing: settings.private_routing,
         cache_max_gb: settings.cache_max_gb,
+        meta_sources: settings.meta_sources.clone(),
+        p2p_only_metadata: settings.p2p_only_metadata,
+        seed_full_metadata: settings.seed_full_metadata,
     }
 }
 
@@ -259,6 +281,58 @@ fn short_key(lower: &str) -> Option<&str> {
     let rest = rest
         .strip_prefix("channel:")
         .or_else(|| rest.strip_prefix("tracker:"))?;
+    is_hex64(rest).then_some(rest)
+}
+
+fn parse_meta_sources(raw: Option<&Value>) -> Result<Vec<String>, AppSettingsError> {
+    let mut meta_sources = Vec::new();
+    for token in list(raw, is_source_separator) {
+        let key = meta_source_key(&token)?;
+        if !meta_sources.contains(&key) {
+            meta_sources.push(key);
+        }
+    }
+    Ok(meta_sources)
+}
+
+/// A subscribed metadata channel as a settings field writes it: a 64-hex key, `meta:<key>`, a
+/// `peartube://meta/<key>` link, or a saved `{ key | uri }` object -> normalized 64-hex key.
+fn meta_source_key(token: &Value) -> Result<String, AppSettingsError> {
+    if matches!(token, Value::Object(_) | Value::Array(_)) {
+        let inner = match token.get("uri") {
+            Some(value) if js_truthy(value) => value,
+            _ => match token.get("key") {
+                Some(value) if js_truthy(value) => value,
+                _ => &Value::Null,
+            },
+        };
+        return meta_source_key(inner);
+    }
+    let raw = js_trim(&js_string_or_empty(Some(token))).to_owned();
+    let lower = raw.to_lowercase();
+    if is_hex64(&lower) {
+        return Ok(lower);
+    }
+    if let Some(key) = short_meta_key(&lower) {
+        return Ok(key.to_owned());
+    }
+    let parsed = parse_uri(&raw).map_err(|_| {
+        AppSettingsError::new(format!(
+            "Invalid metadata key or peartube://meta/ URI: {raw}"
+        ))
+    })?;
+    match parsed {
+        ParsedUri::Meta { key, .. } => Ok(key),
+        _ => Err(AppSettingsError::new(format!(
+            "Expected peartube://meta/..., got {raw}"
+        ))),
+    }
+}
+
+/// `^(?:peartube:)?meta:([0-9a-f]{64})$` on an already lowercased token.
+fn short_meta_key(lower: &str) -> Option<&str> {
+    let rest = lower.strip_prefix("peartube:").unwrap_or(lower);
+    let rest = rest.strip_prefix("meta:")?;
     is_hex64(rest).then_some(rest)
 }
 

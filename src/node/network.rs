@@ -33,6 +33,9 @@ use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncWrite, ReadHalf, WriteHalf};
 
 use super::api::{LanEndpoint, Route, Routes};
+use super::replication::ScopedReplication;
+use crate::protocol::is_hex64;
+use crate::search::SEARCH_TOPIC;
 
 /// How many videos a node announces at once.
 pub const MAX_ANNOUNCED: usize = 48;
@@ -40,6 +43,28 @@ pub const MAX_ANNOUNCED: usize = 48;
 pub const ANNOUNCE_ROTATE_MS: u64 = 20_000;
 /// Titles looked up at once: the one playing and the last few opened.
 pub const MAX_LOOKUPS: usize = 4;
+/// Ephemeral watch-link source swarms capped in LRU order.
+pub const MAX_EPHEMERAL_SOURCES: usize = 4;
+/// Opt-in coarse 256-bucket content discovery topics.
+pub const MAX_CONTENT_BUCKETS: usize = 16;
+
+/// Coarse 256-bucket content discovery topic (`00`..`ff`), keyed by the first byte of a file's SHA-256.
+pub fn content_bucket_topic(sha256_hex: &str) -> Result<[u8; 32], String> {
+    let lower = sha256_hex.to_ascii_lowercase();
+    if !is_hex64(&lower) {
+        return Err("Expected a 64-character hex SHA-256 digest".to_owned());
+    }
+    let prefix = lower.get(..2).unwrap_or_default();
+    let label = format!("peartube/content-bucket/v1/{prefix}");
+    Ok(hypercore::crypto::hash(&[label.as_bytes()]))
+}
+
+fn scope_of_overlay_id(id: &str) -> String {
+    match id.strip_prefix("source-swarm:") {
+        Some(rest) => format!("channel:{rest}"),
+        None => id.to_owned(),
+    }
+}
 
 fn lock<T>(cell: &Mutex<T>) -> MutexGuard<'_, T> {
     cell.lock().unwrap_or_else(|error| error.into_inner())
@@ -141,6 +166,13 @@ pub trait LanBinding: Send + Sync {
         &self,
         callback: Arc<dyn Fn(LanConnection) + Send + Sync>,
     ) -> Box<dyn Fn() + Send + Sync>;
+    /// Registers the `peer-topic` callback for already-open LAN connections; returns its unregister closure.
+    fn on_peer_topic(
+        &self,
+        _callback: Arc<dyn Fn(Mux, [u8; 32]) + Send + Sync>,
+    ) -> Box<dyn Fn() + Send + Sync> {
+        Box::new(|| {})
+    }
 }
 
 /// One connection a LAN binding accepted.
@@ -150,11 +182,16 @@ pub struct LanConnection {
     pub close: Box<dyn Fn() + Send + Sync>,
     /// The frames this connection carried, so the LAN route can count them.
     pub bytes: WireBytes,
+    /// Shared topics known from mDNS when this LAN connection opened.
+    pub topics: Vec<[u8; 32]>,
+    /// True when this peer was dialed explicitly via `dial_direct` (without mDNS discovery).
+    pub direct: bool,
 }
 
 struct LanState {
     binding: Arc<dyn LanBinding>,
     closer: Box<dyn Fn() + Send + Sync>,
+    topic_closer: Box<dyn Fn() + Send + Sync>,
 }
 
 /// A bee's wakeup that every connection must join.
@@ -195,6 +232,14 @@ struct HeldTopic {
 struct ContentState {
     announced: Vec<HeldTopic>,
     lookups: Vec<HeldTopic>,
+}
+
+#[derive(Clone)]
+struct BucketEntry {
+    prefix: String,
+    topic: [u8; 32],
+    server: bool,
+    client: bool,
 }
 
 /// One DHT topic operation for the ordered worker. The swarm actor handles its own command
@@ -499,6 +544,7 @@ async fn start_private(
             handshake_hash,
             stream,
             close,
+            topics,
             ..
         } = connection;
         if network.closing.load(Ordering::Acquire) || network.blocked(&peer) {
@@ -521,7 +567,7 @@ async fn start_private(
             Box::new(move || close()),
             Vec::new(),
             Some(bytes),
-            Vec::new(),
+            topics,
         );
         network.private_peers.fetch_add(1, Ordering::AcqRel);
         let watched = handle.mux().clone();
@@ -532,6 +578,19 @@ async fn start_private(
                 network.private_peers.fetch_sub(1, Ordering::AcqRel);
             }
         });
+    });
+    let topic_weak = network.weak.clone();
+    let topic_hook: crate::private_overlay::swarm::PeerTopicHook = Arc::new(move |peer, topic| {
+        let Some(network) = topic_weak.upgrade() else {
+            return;
+        };
+        for conn in network.connections() {
+            if conn.0.peer == peer {
+                network
+                    .replication
+                    .grant_topics_on_conn(conn.mux(), &[topic]);
+            }
+        }
     });
     Some(create_private_swarm(
         dht,
@@ -544,21 +603,10 @@ async fn start_private(
             key_pair: None,
             firewall: None,
             on_connection: Some(hook),
+            on_peer_topic: Some(topic_hook),
             on_update: None,
         },
     ))
-}
-
-struct BeeWakeup(Arc<autobee::Autobee>);
-
-impl WakeupSink for BeeWakeup {
-    fn add_stream(&self, mux: &Mux) {
-        self.0.wakeup.add_stream(mux);
-    }
-
-    fn request_lookup(&self) {
-        self.0.wakeup.request_lookup();
-    }
 }
 
 struct ConnectionState {
@@ -613,6 +661,22 @@ impl ConnectionHandle {
         if !self.0.closed.swap(true, Ordering::AcqRel) {
             (self.0.close)();
         }
+    }
+
+    #[doc(hidden)]
+    pub fn for_integration_test(peer: [u8; 32], mux: Mux) -> Self {
+        Self(Arc::new(ConnectionState {
+            peer,
+            mux,
+            closed: AtomicBool::new(false),
+            close: Box::new(|| {}),
+            lan: false,
+            private: false,
+            transport: None,
+            bytes: None,
+            topics: Vec::new(),
+            _keepalive: Vec::new(),
+        }))
     }
 
     #[cfg(test)]
@@ -715,6 +779,7 @@ pub struct Network {
     dht: HyperDhtHandle,
     runtime: Arc<UdxRuntime>,
     store: Corestore,
+    replication: Arc<ScopedReplication>,
     private_routing: bool,
     /// The private overlay when it started; `privateRouting` fails closed without one.
     private: Mutex<Option<PrivateOverlay>>,
@@ -733,6 +798,12 @@ pub struct Network {
     /// A relay's job: announce the complete copies this node caches, not only what it published.
     announce_cache: bool,
     overlay_topics: Mutex<HashMap<String, [u8; 32]>>,
+    /// Explicit discovery topic per overlay id (e.g. `meta_discovery_topic` for `meta:*` scopes).
+    overlay_disc_keys: Mutex<HashMap<String, [u8; 32]>>,
+    /// Ephemeral watch-link source channels, oldest first (LRU capped at `MAX_EPHEMERAL_SOURCES`).
+    ephemeral_sources: Mutex<Vec<[u8; 32]>>,
+    /// Opt-in coarse 256-bucket content discovery topics, oldest first.
+    content_buckets: Mutex<Vec<BucketEntry>>,
     /// LAN-only topics (`joinLanTopic`): never announced on the DHT, joined by mDNS peers.
     lan_topics: Mutex<HashMap<String, [u8; 32]>>,
     allowed: Mutex<Option<HashSet<String>>>,
@@ -801,6 +872,39 @@ impl Network {
         closing: Arc<AtomicBool>,
         key_pair: Option<peeroxide::KeyPair>,
     ) -> Result<Arc<Self>, std::io::Error> {
+        let replication = ScopedReplication::new(store.clone(), closing.clone());
+        Self::open_with_replication(
+            store,
+            replication,
+            bootstrap,
+            base,
+            port,
+            relay_through,
+            allowed_peers,
+            private_routing,
+            announce_cache,
+            closing,
+            key_pair,
+        )
+        .await
+    }
+
+    /// Opens the swarm using a shared [`ScopedReplication`] coordinator.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn open_with_replication(
+        store: Corestore,
+        replication: Arc<ScopedReplication>,
+        bootstrap: Vec<String>,
+        base: Option<String>,
+        port: u16,
+        relay_through: Option<[u8; 32]>,
+        allowed_peers: Option<Vec<String>>,
+        private_routing: bool,
+        announce_cache: bool,
+        closing: Arc<AtomicBool>,
+        key_pair: Option<peeroxide::KeyPair>,
+    ) -> Result<Arc<Self>, std::io::Error> {
+        replication.register_topic(*SEARCH_TOPIC, "search");
         // Resolve before choosing the bind: wildcard Noise addresses omit loopback interfaces.
         let bootstrap = resolve_bind_bootstrap(resolve_bootstrap(bootstrap)).await;
         let host = base.unwrap_or_else(|| {
@@ -847,6 +951,7 @@ impl Network {
             dht,
             runtime,
             store,
+            replication,
             private_routing,
             private: Mutex::new(None),
             private_rx: Arc::new(AtomicU64::new(0)),
@@ -862,6 +967,9 @@ impl Network {
             content_index: Mutex::new(None),
             announce_cache,
             overlay_topics: Mutex::new(HashMap::new()),
+            overlay_disc_keys: Mutex::new(HashMap::new()),
+            ephemeral_sources: Mutex::new(Vec::new()),
+            content_buckets: Mutex::new(Vec::new()),
             lan_topics: Mutex::new(HashMap::new()),
             allowed: Mutex::new(allowed),
             lan: Mutex::new(None),
@@ -943,9 +1051,18 @@ impl Network {
         Ok(network)
     }
 
-    /// Registers a bee's wakeup before any connection arrives.
+    /// The node's single-Corestore scoped replication coordinator.
+    pub fn replication(&self) -> &Arc<ScopedReplication> {
+        &self.replication
+    }
+
+    /// Registers a bee's wakeup under its channel scope before any connection arrives.
     pub fn attach_wakeup(&self, bee: Arc<autobee::Autobee>) {
-        lock(&self.wakeups).push(Arc::new(BeeWakeup(bee)));
+        let scope = format!("channel:{}", hex(&bee.key));
+        let replication = self.replication.clone();
+        tokio::spawn(async move {
+            replication.register_bee(&scope, bee).await;
+        });
     }
 
     /// `createNetwork` reading `ctx.blobs`: the store the rotation enumerates once blobs open.
@@ -953,14 +1070,13 @@ impl Network {
         *lock(&self.content_index) = Some(index);
     }
 
-    /// A followed source's wakeup must ride the connections already open.
+    /// A followed source's wakeup must ride connections that share its channel scope.
     pub fn attach_wakeup_now(&self, bee: Arc<autobee::Autobee>) {
-        let sink = Arc::new(BeeWakeup(bee));
-        for connection in self.connections() {
-            sink.add_stream(connection.mux());
-            sink.request_lookup();
-        }
-        lock(&self.wakeups).push(sink);
+        let scope = format!("channel:{}", hex(&bee.key));
+        let replication = self.replication.clone();
+        tokio::spawn(async move {
+            replication.register_bee(&scope, bee).await;
+        });
     }
 
     fn blocked(&self, public_key: &[u8; 32]) -> bool {
@@ -1008,13 +1124,7 @@ impl Network {
         mut bytes: Option<WireBytes>,
         topics: Vec<[u8; 32]>,
     ) -> ConnectionHandle {
-        self.store.replicate(&mux);
-        for sink in lock(&self.wakeups).iter() {
-            sink.add_stream(&mux);
-            // The published Autobee asks on its fast-forward search; a channel that never asks
-            // would stall at the head it woke with, so the node asks for every bee as it pairs.
-            sink.request_lookup();
-        }
+        self.replication.replicate_conn(&mux, &topics);
         let transport = bytes.as_mut().and_then(|bytes| bytes.transport.take());
         if lan && let Some(bytes) = &bytes {
             // The route's total must not drop when the connection goes: the counters stay.
@@ -1181,6 +1291,13 @@ impl Network {
 
     /// `joinOverlayTopic`: one discovery per followed or watched source channel.
     pub fn join_overlay_topic(&self, id: &str, key: [u8; 32]) {
+        self.join_overlay_topic_with_topic(id, key, hypercore::crypto::discovery_key(&key));
+    }
+
+    /// `joinOverlayTopic(id, keyBuf, discKey)`: join with an explicit discovery topic (used by
+    /// `meta:*` channels whose discovery topic is `meta_discovery_topic(key)`).
+    pub fn join_overlay_topic_with_topic(&self, id: &str, key: [u8; 32], topic: [u8; 32]) {
+        let scope = scope_of_overlay_id(id);
         if !self.can_announce() {
             // `swarm.joinSource`: the private overlay's rendezvous, not a public topic join.
             if !self.private_routing {
@@ -1196,6 +1313,8 @@ impl Network {
             {
                 return;
             }
+            lock(&self.overlay_disc_keys).insert(id.to_owned(), topic);
+            self.replication.register_topic(topic, &scope);
             private.join_source(id, &key);
             return;
         }
@@ -1205,12 +1324,14 @@ impl Network {
         }
         topics.insert(id.to_owned(), key);
         drop(topics);
-        let topic = hypercore::crypto::discovery_key(&key);
+        lock(&self.overlay_disc_keys).insert(id.to_owned(), topic);
+        self.replication.register_topic(topic, &scope);
         let swarm = self.swarm.clone();
         if let Some(lan) = lock(&self.lan).as_ref().map(|state| state.binding.clone()) {
             lan.join(topic);
         }
         let closing = self.closing.clone();
+        let weak = self.weak.clone();
         tokio::spawn(async move {
             if closing.load(Ordering::Acquire) {
                 return;
@@ -1219,6 +1340,37 @@ impl Network {
             opts.server = true;
             opts.client = true;
             let _ = swarm.join(topic, opts).await;
+            let Some(net) = weak.upgrade() else {
+                return;
+            };
+            if closing.load(Ordering::Acquire) || lock(&net.connections).is_empty() {
+                return;
+            }
+            // `peeroxide` deduplicates connections by peer public key without re-emitting an
+            // already-open connection when a new topic matches it. Query the DHT for peers
+            // announcing `topic` and grant the topic on matching existing connections (e.g.
+            // upgrading a strict search-only connection when the user later follows that relay).
+            if let Ok(Ok(results)) =
+                tokio::time::timeout(Duration::from_secs(5), net.dht.lookup(topic)).await
+            {
+                let announced: HashSet<[u8; 32]> = results
+                    .into_iter()
+                    .flat_map(|res| res.peers.into_iter().map(|peer| peer.public_key))
+                    .collect();
+                if !announced.is_empty() {
+                    let matched: Vec<Mux> = lock(&net.connections)
+                        .iter()
+                        .filter(|conn| {
+                            !conn.0.closed.load(Ordering::Acquire)
+                                && announced.contains(&conn.0.peer)
+                        })
+                        .map(|conn| conn.mux().clone())
+                        .collect();
+                    for mux in matched {
+                        net.replication.grant_topics_on_conn(&mux, &[topic]);
+                    }
+                }
+            }
         });
     }
 
@@ -1256,21 +1408,189 @@ impl Network {
     }
 
     pub async fn leave_overlay_topic(&self, id: &str) {
-        let key = lock(&self.overlay_topics).remove(id);
-        if !self.can_announce() {
+        let (topic, still_held_for_scope, still_held_on_topic) = {
+            let mut topics = lock(&self.overlay_topics);
+            let mut discs = lock(&self.overlay_disc_keys);
+            let key = topics.remove(id);
+            let removed_topic = discs
+                .remove(id)
+                .or_else(|| key.map(|k| hypercore::crypto::discovery_key(&k)));
+            let scope = scope_of_overlay_id(id);
+            let still_scope = removed_topic.is_some_and(|t| {
+                topics.iter().any(|(oid, held)| {
+                    let held_t = discs
+                        .get(oid)
+                        .copied()
+                        .unwrap_or_else(|| hypercore::crypto::discovery_key(held));
+                    scope_of_overlay_id(oid) == scope && held_t == t
+                })
+            });
+            let still_topic = removed_topic.is_some_and(|t| {
+                topics.iter().any(|(oid, held)| {
+                    let held_t = discs
+                        .get(oid)
+                        .copied()
+                        .unwrap_or_else(|| hypercore::crypto::discovery_key(held));
+                    held_t == t
+                })
+            });
+            (removed_topic, still_scope, still_topic)
+        };
+        if let Some(rest) = id.strip_prefix("source-swarm:")
+            && let Some(source_key) = parse_hex32(rest)
+        {
+            lock(&self.ephemeral_sources).retain(|held| held != &source_key);
+        }
+        if let Some(topic) = topic {
+            if !still_held_for_scope {
+                self.replication
+                    .unregister_topic(topic, &scope_of_overlay_id(id));
+            }
+            if !self.can_announce() {
+                let private = { lock(&self.private).clone() };
+                if let Some(private) = private {
+                    private.leave_source(id).await;
+                }
+                return;
+            }
+            if !still_held_on_topic {
+                let _ = self.swarm.leave(topic).await;
+                let still_lan = lock(&self.lan_topics).values().any(|held| held == &topic);
+                if !still_lan
+                    && let Some(lan) = lock(&self.lan).as_ref().map(|state| state.binding.clone())
+                {
+                    lan.leave(topic);
+                }
+            }
+        } else if !self.can_announce() {
             let private = { lock(&self.private).clone() };
             if let Some(private) = private {
                 private.leave_source(id).await;
             }
-            return;
         }
-        if let Some(key) = key {
-            let topic = hypercore::crypto::discovery_key(&key);
-            let _ = self.swarm.leave(topic).await;
-            if let Some(lan) = lock(&self.lan).as_ref().map(|state| state.binding.clone()) {
-                lan.leave(topic);
+    }
+
+    /// Joins a channel's swarm ephemerally for a watch link on both public Hyperswarm and 2-hop
+    /// private routing, capped at `MAX_EPHEMERAL_SOURCES` in LRU order. Eviction drops only
+    /// `source-swarm:` and never touches a followed `channel:` topic.
+    pub fn join_ephemeral_source(&self, source_key: [u8; 32]) -> bool {
+        if self.closing.load(Ordering::Acquire) {
+            return false;
+        }
+        let evicted = {
+            let mut list = lock(&self.ephemeral_sources);
+            if let Some(pos) = list.iter().position(|held| held == &source_key) {
+                let item = list.remove(pos);
+                list.push(item);
+                return true;
             }
+            list.push(source_key);
+            let mut dropped = Vec::new();
+            while list.len() > MAX_EPHEMERAL_SOURCES {
+                dropped.push(list.remove(0));
+            }
+            dropped
+        };
+        let id = format!("source-swarm:{}", hex(&source_key));
+        self.join_overlay_topic(&id, source_key);
+        for old in evicted {
+            let Some(net) = self.weak.upgrade() else {
+                break;
+            };
+            let drop_id = format!("source-swarm:{}", hex(&old));
+            tokio::spawn(async move {
+                net.leave_overlay_topic(&drop_id).await;
+            });
         }
+        true
+    }
+
+    /// Leaves an ephemeral watch-link source swarm.
+    pub async fn leave_ephemeral_source(&self, source_key: [u8; 32]) -> bool {
+        let removed = {
+            let mut list = lock(&self.ephemeral_sources);
+            let before = list.len();
+            list.retain(|held| held != &source_key);
+            list.len() < before
+        };
+        if !removed {
+            return false;
+        }
+        self.leave_overlay_topic(&format!("source-swarm:{}", hex(&source_key)))
+            .await;
+        true
+    }
+
+    /// Opt-in coarse 256-bucket content swarming (`00`..`ff`), capped and disabled under privateRouting.
+    pub fn join_content_bucket(&self, sha256_hex: &str, server: bool, client: bool) -> bool {
+        if !self.usable() {
+            return false;
+        }
+        let Ok(topic) = content_bucket_topic(sha256_hex) else {
+            return false;
+        };
+        let prefix = sha256_hex.get(..2).unwrap_or_default().to_ascii_lowercase();
+        let mut buckets = lock(&self.content_buckets);
+        if let Some(pos) = buckets.iter().position(|b| b.prefix == prefix) {
+            let mut entry = buckets.remove(pos);
+            let changed = (server && !entry.server) || (client && !entry.client);
+            entry.server |= server;
+            entry.client |= client;
+            let (srv, cli) = (entry.server, entry.client);
+            buckets.push(entry);
+            if changed {
+                let _ = self.topic_commands.send(TopicCommand::Join {
+                    topic,
+                    server: srv,
+                    client: cli,
+                });
+            }
+            return true;
+        }
+        if buckets.len() >= MAX_CONTENT_BUCKETS {
+            let victim = buckets.remove(0);
+            self.replication
+                .unregister_topic(victim.topic, &format!("bucket:{}", victim.prefix));
+            self.queue_topic_leave(victim.topic);
+            self.leave_lan_topic(victim.topic);
+        }
+        self.replication
+            .register_topic(topic, &format!("bucket:{prefix}"));
+        if let Some(lan) = lock(&self.lan).as_ref().map(|state| state.binding.clone()) {
+            lan.join(topic);
+        }
+        let _ = self.topic_commands.send(TopicCommand::Join {
+            topic,
+            server,
+            client,
+        });
+        buckets.push(BucketEntry {
+            prefix,
+            topic,
+            server,
+            client,
+        });
+        true
+    }
+
+    /// Leaves a coarse 256-bucket content topic by full sha256 or 2-hex prefix.
+    pub fn leave_content_bucket(&self, sha256_or_prefix: &str) -> bool {
+        let norm = sha256_or_prefix.trim().to_ascii_lowercase();
+        let valid_prefix = norm.len() == 2 && norm.bytes().all(|b| b.is_ascii_hexdigit());
+        if !is_hex64(&norm) && !valid_prefix {
+            return false;
+        }
+        let prefix = norm.get(..2).unwrap_or_default();
+        let mut buckets = lock(&self.content_buckets);
+        let Some(pos) = buckets.iter().position(|b| b.prefix == prefix) else {
+            return false;
+        };
+        let victim = buckets.remove(pos);
+        self.replication
+            .unregister_topic(victim.topic, &format!("bucket:{}", victim.prefix));
+        self.queue_topic_leave(victim.topic);
+        self.leave_lan_topic(victim.topic);
+        true
     }
 
     /// `usable(hex)`: topics may be announced, and this node is not closing.
@@ -1283,6 +1603,9 @@ impl Network {
     /// either order.
     fn join_topic(&self, key: [u8; 32], server: bool, client: bool) -> HeldTopic {
         let topic = hypercore::crypto::discovery_key(&key);
+        let scope = format!("watch:{}", hex(&key));
+        self.replication.register_topic(topic, &scope);
+        self.replication.register_discovery_key(topic, &scope);
         if let Some(lan) = lock(&self.lan).as_ref().map(|state| state.binding.clone()) {
             lan.join(topic);
         }
@@ -1340,6 +1663,10 @@ impl Network {
                 return;
             }
             let victim = state.announced.remove(0);
+            if !state.lookups.iter().any(|h| h.key == victim.key) {
+                self.replication
+                    .unregister_topic(victim.topic, &format!("watch:{}", hex(&victim.key)));
+            }
             self.queue_topic_leave(victim.topic);
             self.leave_lan_topic(victim.topic);
         }
@@ -1373,6 +1700,10 @@ impl Network {
         }
         if state.lookups.len() >= MAX_LOOKUPS {
             let victim = state.lookups.remove(0);
+            if !state.announced.iter().any(|h| h.key == victim.key) {
+                self.replication
+                    .unregister_topic(victim.topic, &format!("watch:{}", hex(&victim.key)));
+            }
             self.queue_topic_leave(victim.topic);
             self.leave_lan_topic(victim.topic);
         }
@@ -1416,15 +1747,22 @@ impl Network {
     /// `leaveContent`: forget both holds of a video's topic.
     pub fn leave_content(&self, key: &[u8; 32]) {
         let mut state = lock(&self.content);
+        let mut dropped = None;
         if let Some(position) = state.announced.iter().position(|held| &held.key == key) {
             let held = state.announced.remove(position);
             self.queue_topic_leave(held.topic);
             self.leave_lan_topic(held.topic);
+            dropped = Some(held.topic);
         }
         if let Some(position) = state.lookups.iter().position(|held| &held.key == key) {
             let held = state.lookups.remove(position);
             self.queue_topic_leave(held.topic);
             self.leave_lan_topic(held.topic);
+            dropped = Some(held.topic);
+        }
+        if let Some(topic) = dropped {
+            self.replication
+                .unregister_topic(topic, &format!("watch:{}", hex(key)));
         }
     }
 
@@ -1439,6 +1777,10 @@ impl Network {
             return;
         };
         let held = state.lookups.remove(position);
+        if !state.announced.iter().any(|h| h.key == held.key) {
+            self.replication
+                .unregister_topic(held.topic, &format!("watch:{}", hex(key)));
+        }
         self.queue_topic_leave(held.topic);
         self.leave_lan_topic(held.topic);
     }
@@ -1501,6 +1843,7 @@ impl Network {
         let previous = { lock(&self.lan).take() };
         if let Some(previous) = previous {
             (previous.closer)();
+            (previous.topic_closer)();
             previous.binding.destroy().await;
             self.fold_lan_bytes();
         }
@@ -1511,8 +1854,16 @@ impl Network {
             binding.destroy().await;
             return Ok(());
         }
-        for key in lock(&self.overlay_topics).values() {
-            binding.join(hypercore::crypto::discovery_key(key));
+        {
+            let topics = lock(&self.overlay_topics);
+            let discs = lock(&self.overlay_disc_keys);
+            for (oid, key) in topics.iter() {
+                let topic = discs
+                    .get(oid)
+                    .copied()
+                    .unwrap_or_else(|| hypercore::crypto::discovery_key(key));
+                binding.join(topic);
+            }
         }
         for topic in lock(&self.lan_topics).values() {
             binding.join(*topic);
@@ -1531,6 +1882,8 @@ impl Network {
                 (connection.close)();
                 return;
             }
+            let mux_for_direct = connection.mux.clone();
+            let direct_unscoped = connection.direct && connection.topics.is_empty();
             network.wire(
                 connection.mux,
                 connection.remote_public_key.unwrap_or_default(),
@@ -1539,8 +1892,17 @@ impl Network {
                 connection.close,
                 Vec::new(),
                 Some(connection.bytes),
-                Vec::new(),
+                connection.topics,
             );
+            if direct_unscoped {
+                network.replication.grant_non_strict_scopes(&mux_for_direct);
+            }
+        }));
+        let topic_weak = self.weak.clone();
+        let topic_closer = binding.on_peer_topic(Arc::new(move |mux, topic| {
+            if let Some(network) = topic_weak.upgrade() {
+                network.replication.grant_topics_on_conn(&mux, &[topic]);
+            }
         }));
         // Replay and install under the content lock: a slice that ends during the swap must
         // not leave its topic on the new binding.
@@ -1548,7 +1910,14 @@ impl Network {
         for held in state.announced.iter().chain(state.lookups.iter()) {
             binding.join(held.topic);
         }
-        *lock(&self.lan) = Some(LanState { binding, closer });
+        for bucket in lock(&self.content_buckets).iter() {
+            binding.join(bucket.topic);
+        }
+        *lock(&self.lan) = Some(LanState {
+            binding,
+            closer,
+            topic_closer,
+        });
         Ok(())
     }
 
@@ -1816,9 +2185,11 @@ impl Network {
         }
         lock(&self.connections).clear();
         lock(&self.wakeups).clear();
+        self.replication.close();
         let lan = { lock(&self.lan).take() };
         if let Some(state) = lan {
             (state.closer)();
+            (state.topic_closer)();
             state.binding.destroy().await;
         }
         let private = { lock(&self.private).take() };
@@ -2159,23 +2530,14 @@ mod tests {
                 lock(&network.overlay_topics)
                     .get(&format!("source-swarm:{source}"))
                     .copied(),
-                (!private_routing).then_some([17; 32]),
-                "a public watch joins the channel's swarm; private routing must not announce it",
+                Some([17; 32]),
+                "both public and private watch links join the channel's ephemeral swarm",
             );
             let sources = node.list_sources().await;
-            if private_routing {
-                assert_eq!(
-                    sources.len(),
-                    followed.len() + 1,
-                    "private routing reaches only followed channels, so the link follows its channel"
-                );
-                assert!(sources.iter().any(|item| item.key == source));
-            } else {
-                assert_eq!(
-                    sources, followed,
-                    "a public watch does not follow the channel"
-                );
-            }
+            assert_eq!(
+                sources, followed,
+                "neither public nor private watch links permanently follow the channel"
+            );
             node.close().await.unwrap();
         }
     }

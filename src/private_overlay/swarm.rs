@@ -98,6 +98,8 @@ impl PrivateRouting {
 pub type Firewall = Arc<dyn Fn(&[u8; 32]) -> bool + Send + Sync>;
 /// `swarm.on('connection', fn)`.
 pub type ConnectionHook = Arc<dyn Fn(NoiseConnection) + Send + Sync>;
+/// `swarm.on('peer-topic', fn)`: `(remote_public_key, topic)` on an already-open peer connection.
+pub type PeerTopicHook = Arc<dyn Fn([u8; 32], [u8; 32]) + Send + Sync>;
 /// `swarm.on('update', fn)`.
 pub type UpdateHook = Arc<dyn Fn() + Send + Sync>;
 
@@ -116,6 +118,8 @@ pub struct SwarmOptions {
     pub firewall: Option<Firewall>,
     /// `swarm.on('connection', ...)`.
     pub on_connection: Option<ConnectionHook>,
+    /// `swarm.on('peer-topic', ...)`.
+    pub on_peer_topic: Option<PeerTopicHook>,
     /// `swarm.on('update', ...)`: emitted after every connection add/remove.
     pub on_update: Option<UpdateHook>,
 }
@@ -255,9 +259,11 @@ struct SwarmInner {
     resolve_address: Option<ResolveAddress>,
     firewall: Firewall,
     on_connection: Option<ConnectionHook>,
+    on_peer_topic: Option<PeerTopicHook>,
     on_update: Option<UpdateHook>,
     guards: Mutex<Vec<Arc<Guard>>>,
     connections: Mutex<HashMap<u64, Arc<Admitted>>>,
+    conn_topics: Mutex<HashMap<u64, Vec<[u8; 32]>>>,
     active_by_peer: Mutex<HashMap<[u8; 32], u64>>,
     dialing: Mutex<HashSet<[u8; 32]>>,
     explicit_peers: Mutex<HashSet<[u8; 32]>>,
@@ -332,14 +338,19 @@ impl SwarmInner {
         true
     }
 
-    /// `admitInnerStream(enc, expectedRemoteKey)`: waits for `enc.opened`, then admits.
-    fn admit_inner_stream(self: &Arc<Self>, pending: PendingNoise, expected: Option<[u8; 32]>) {
+    /// `admitInnerStream(enc, expectedRemoteKey, topic)`: waits for `enc.opened`, then admits.
+    fn admit_inner_stream(
+        self: &Arc<Self>,
+        pending: PendingNoise,
+        expected: Option<[u8; 32]>,
+        topic: Option<[u8; 32]>,
+    ) {
         let inner = Arc::clone(self);
         let close = Arc::clone(&pending.close);
         let closed = pending.closed.clone();
         tokio::spawn(async move {
             match pending.opened.await {
-                Ok(opened) => inner.admit_opened(opened, close, closed, expected),
+                Ok(opened) => inner.admit_opened(opened, close, closed, expected, topic),
                 Err(_) => close(),
             }
         });
@@ -351,6 +362,7 @@ impl SwarmInner {
         close: Arc<dyn Fn() + Send + Sync>,
         closed: tokio::sync::watch::Receiver<bool>,
         expected: Option<[u8; 32]>,
+        topic: Option<[u8; 32]>,
     ) {
         let remote = opened.remote_public_key;
         if self.closing()
@@ -372,6 +384,7 @@ impl SwarmInner {
             close: Arc::clone(&close),
             closed: closed.clone(),
         });
+        let mut topics: Vec<[u8; 32]> = topic.into_iter().collect();
         let mut replaced = None;
         if let Some(previous_id) = previous {
             let previous = self
@@ -384,14 +397,44 @@ impl SwarmInner {
                 // Both ends keep the stream the lower key dialled, whatever order they open in
                 // (matches JS `keepDuplicateInnerStream`).
                 if opened.is_initiator != (remote > self.key_pair.public_key) {
-                    drop(active);
+                    if let Some(t) = topic {
+                        let mut ct = self.conn_topics.lock().unwrap_or_else(|e| e.into_inner());
+                        let list = ct.entry(previous_id).or_default();
+                        if !list.contains(&t) {
+                            list.push(t);
+                        }
+                        drop(ct);
+                        drop(active);
+                        if let Some(cb) = &self.on_peer_topic {
+                            cb(remote, t);
+                        }
+                    } else {
+                        drop(active);
+                    }
                     close();
                     return;
+                }
+                if let Some(inherited) = self
+                    .conn_topics
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&previous_id)
+                    .cloned()
+                {
+                    for t in inherited {
+                        if !topics.contains(&t) {
+                            topics.push(t);
+                        }
+                    }
                 }
                 replaced = Some(previous);
             }
         }
         let id = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
+        self.conn_topics
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, topics.clone());
         self.connections
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -407,6 +450,11 @@ impl SwarmInner {
             let _ = watcher.wait_for(|closed| *closed).await;
             inner
                 .connections
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&id);
+            inner
+                .conn_topics
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&id);
@@ -428,6 +476,7 @@ impl SwarmInner {
                 stream: opened.stream,
                 close,
                 closed,
+                topics,
             });
         }
         self.emit_update();
@@ -739,6 +788,25 @@ impl SwarmInner {
                 Ok(Body::GuardAck(GuardAck { status: 1 }))
             );
             if ok {
+                let still_joined = self
+                    .joined
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&source.id)
+                    .is_some_and(|cur| Arc::ptr_eq(cur, &source));
+                if !still_joined {
+                    if !primary.rpc_closed() {
+                        primary_rpc.push(
+                            op::RV_UNREGISTER,
+                            GuardRvSlot {
+                                topic,
+                                slot_id: source.slot_id,
+                            }
+                            .into(),
+                        );
+                    }
+                    continue;
+                }
                 source.set_stamp(SourceStamp {
                     epoch: epoch.clone(),
                     guard: primary.public_key,
@@ -790,18 +858,33 @@ impl SwarmInner {
         }
     }
 
-    /// `dialCard(card)`.
-    async fn dial_card(self: &Arc<Self>, card: SignedCard) {
+    /// `dialCard(card, topic)`.
+    async fn dial_card(self: &Arc<Self>, card: SignedCard, topic: Option<[u8; 32]>) {
         if self.closing() || self.suspended() {
             return;
         }
         let peer = card.inner_public_key;
+        let existing_id = self
+            .active_by_peer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&peer)
+            .copied();
+        if let Some(conn_id) = existing_id {
+            if let Some(t) = topic {
+                let mut ct = self.conn_topics.lock().unwrap_or_else(|e| e.into_inner());
+                let list = ct.entry(conn_id).or_default();
+                if !list.contains(&t) {
+                    list.push(t);
+                }
+                drop(ct);
+                if let Some(cb) = &self.on_peer_topic {
+                    cb(peer, t);
+                }
+            }
+            return;
+        }
         if peer == self.key_pair.public_key
-            || self
-                .active_by_peer
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .contains_key(&peer)
             || !self
                 .dialing
                 .lock()
@@ -888,7 +971,7 @@ impl SwarmInner {
                     guard.untrack(udx_id);
                     close();
                 });
-                self.admit_inner_stream(pending, Some(card.inner_public_key));
+                self.admit_inner_stream(pending, Some(card.inner_public_key), topic);
                 raw = None;
                 Ok(())
             }
@@ -970,7 +1053,7 @@ impl SwarmInner {
             return;
         };
         if self.accept_valid_card(&card) {
-            self.dial_card(card).await;
+            self.dial_card(card, None).await;
         }
     }
 
@@ -991,6 +1074,7 @@ impl SwarmInner {
         let now = now_ms();
         let epoch_now = now / RV_EPOCH_MS;
         let seal_key = rv_seal_key(&source.source_key);
+        let source_topic = hypercore::crypto::discovery_key(&source.source_key);
         for epoch in [epoch_now, epoch_now.saturating_sub(1)] {
             let topic = rv_topic(&source.source_key, &epoch.to_string());
             let key = GuardKey { key: topic };
@@ -1013,7 +1097,7 @@ impl SwarmInner {
                 }
                 let inner = Arc::clone(self);
                 tokio::spawn(async move {
-                    inner.dial_card(card).await;
+                    inner.dial_card(card, Some(source_topic)).await;
                 });
             }
         }
@@ -1028,8 +1112,12 @@ impl SwarmInner {
         if self.usable_guards() < 2 {
             return;
         }
+        let mut seen_keys = HashSet::new();
         let mut work: FuturesUnordered<BoxFuture<'static, ()>> = FuturesUnordered::new();
         for source in self.joined_list() {
+            if !seen_keys.insert(source.source_key) {
+                continue;
+            }
             let inner = Arc::clone(self);
             work.push(Box::pin(async move {
                 inner.refresh_source_discovery(source).await;
@@ -1129,7 +1217,7 @@ async fn inc_open(inner: Arc<SwarmInner>, guard: Arc<Guard>, open: GuardOpen) ->
             close();
             stream.destroy();
         });
-        inner.admit_inner_stream(pending, None);
+        inner.admit_inner_stream(pending, None, None);
         Ok::<u32, Error>(udx_id)
     }
     .await;
@@ -1164,9 +1252,11 @@ pub fn create_private_swarm(dht: Arc<dyn Dht>, opts: SwarmOptions) -> PrivateSwa
         resolve_address: opts.resolve_address,
         firewall: opts.firewall.unwrap_or_else(|| Arc::new(|_| false)),
         on_connection: opts.on_connection,
+        on_peer_topic: opts.on_peer_topic,
         on_update: opts.on_update,
         guards: Mutex::new(Vec::new()),
         connections: Mutex::new(HashMap::new()),
+        conn_topics: Mutex::new(HashMap::new()),
         active_by_peer: Mutex::new(HashMap::new()),
         dialing: Mutex::new(HashSet::new()),
         explicit_peers: Mutex::new(HashSet::new()),
@@ -1557,6 +1647,7 @@ pub async fn publish_standalone_route_card(
                                     stream: opened.stream,
                                     close,
                                     closed,
+                                    topics: Vec::new(),
                                 }),
                                 None => close(),
                             },
@@ -1786,7 +1877,7 @@ mod tests {
     fn admit(swarm: &PrivateSwarm, end: End) {
         swarm
             .inner
-            .admit_opened(end.opened, end.close, end.closed, end.expected);
+            .admit_opened(end.opened, end.close, end.closed, end.expected, None);
     }
 
     /// The one emitted connection that is still open.

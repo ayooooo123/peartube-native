@@ -102,6 +102,10 @@ pub trait SearchHost: Send + Sync + 'static {
     fn join_lan_topic(&self, _id: &str, _topic: [u8; 32]) {}
     /// `leaveLanTopic(id)`: drop one LAN hold on the search topic.
     fn release_lan_topic(&self, _id: &str) {}
+    /// `onSearchConn(conn)`: mark an unscoped inbound connection as strict search-only.
+    fn on_search_conn(&self, _conn: &ConnectionHandle) {}
+    /// `allowCoreOnConn(conn, blobsHex)`: explicitly admit a single offered/received search hit core.
+    fn allow_core_on_conn(&self, _mux: &protomux::Mux, _blobs_hex: &str) {}
     fn swarm(&self) -> peeroxide::SwarmHandle;
 }
 
@@ -634,6 +638,8 @@ impl Inner {
             }
             let uri = format_watch_uri(&watch_entry(&offer.entry), "", "");
             if uri.len() <= MAX_URI {
+                self.host
+                    .allow_core_on_conn(control.mux(), &offer.entry.blobs);
                 hits.push(SearchHit { uri });
             }
             if hits.len() >= limit {
@@ -665,10 +671,12 @@ impl Inner {
             return;
         }
         let conn_id = conn.id();
+        let conn_for_open = conn.clone();
         let on_open = {
             let weak = self.weak.clone();
             Arc::new(move |control: Control| {
                 if let Some(inner) = weak.upgrade() {
+                    inner.host.on_search_conn(&conn_for_open);
                     inner.track(control.clone());
                     let cell = Arc::new(OnceCell::new_with(Some(Some(control))));
                     lock(&inner.state).controls.insert(conn_id, cell);
@@ -829,6 +837,7 @@ impl Inner {
                 let Some(entry) = check_hit(&hit.uri) else {
                     continue;
                 };
+                self.host.allow_core_on_conn(conn.mux(), &entry.blobs);
                 let b = entry.blob.unwrap_or_default();
                 let key = format!(
                     "search/{}:{}:{}:{}:{}",

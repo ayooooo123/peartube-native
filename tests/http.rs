@@ -320,6 +320,7 @@ fn identity(reveal: bool) -> Identity {
             role: "owner".to_owned(),
             alias: "main".to_owned(),
             is_self: true,
+            indexer: None,
         }],
         epoch: 1,
         epoch_key: None,
@@ -575,6 +576,7 @@ impl Node for Fake {
             writer: writer.to_owned(),
             role: role.to_owned(),
             alias: alias.to_owned(),
+            indexer: None,
         })
     }
     async fn revoke_writer(&self, writer: &str, purge_entries: bool) -> Result<Revoke, FakeError> {
@@ -582,6 +584,10 @@ impl Node for Fake {
             revoked: true,
             writer: writer.to_owned(),
             purge_entries,
+            rotate_epoch: None,
+            epoch: None,
+            epoch_key: None,
+            access_uri: None,
         })
     }
     async fn claim_with_mnemonic(&self, _mnemonic: &str, _alias: &str) -> Result<Claim, FakeError> {

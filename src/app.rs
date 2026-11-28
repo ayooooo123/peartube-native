@@ -238,6 +238,9 @@ pub enum OpenUriReply {
         epoch: u64,
         source: Source,
     },
+    Meta {
+        source: crate::node::meta_helpers::MetaSourceInfo,
+    },
     Watch {
         entry: Box<SearchEntry>,
     },
@@ -895,6 +898,9 @@ where
                 "relayThrough": options.relay_through,
                 "bootstrap": options.bootstrap,
                 "privateRouting": options.private_routing,
+                "metaSources": options.meta_sources,
+                "p2pOnlyMetadata": options.p2p_only_metadata,
+                "seedFullMetadata": options.seed_full_metadata,
                 "worklet": true,
             }))
             .await
@@ -1315,6 +1321,7 @@ where
                 epoch,
                 source,
             },
+            OpenUri::Meta { source } => OpenUriReply::Meta { source },
             OpenUri::Watch { entry } => OpenUriReply::Watch {
                 entry: Box::new(with_download(entry, api_url.as_deref())?),
             },

@@ -31,11 +31,14 @@ enum Op {
     Del(Bytes),
 }
 
-fn writer_record(role: &str, alias: &str) -> Bytes {
+fn writer_record(role: &str, alias: &str, is_indexer: bool) -> Bytes {
     let mut record = Map::new();
     record.insert("role".to_string(), Value::String(role.to_string()));
     record.insert("alias".to_string(), Value::String(alias.to_string()));
-    Bytes::from(serde_json::to_vec(&Value::Object(record)).expect("writer record serializes"))
+    if is_indexer {
+        record.insert("indexer".to_string(), Value::Bool(true));
+    }
+    Bytes::from(serde_json::to_vec(&Value::Object(record)).unwrap_or_default())
 }
 
 fn host_error(error: hyperbee::Error) -> Error {
@@ -250,7 +253,6 @@ impl<'a, 'b> Context<'a, 'b> {
                 self.roles.get(&writer).cloned()
             };
             let mut claimed_here = false;
-            let mut legacy_granted_here = false;
             if !role_known(&role) && !self.roles.contains_key(&writer) {
                 if let Some(record) = self.get(format!("writer/{writer}").as_bytes()).await
                     && let Ok(parsed) = serde_json::from_slice::<Value>(&record)
@@ -274,24 +276,16 @@ impl<'a, 'b> Context<'a, 'b> {
                 let claim_sig = claim_sig
                     .filter(|_| !cur_owner.is_empty())
                     .and_then(Value::as_str);
-                if let Some(sig) = claim_sig {
-                    if !self.is_revoked(&writer).await
-                        && verify_claim(self.channel, &writer, &cur_owner, sig)
-                    {
-                        self.host
-                            .add_writer(node.key, AddWriterOptions::writer())
-                            .await?;
-                        role = Some("owner".to_string());
-                        self.roles.insert(writer.clone(), "owner".to_string());
-                        claimed_here = true;
-                    }
-                } else if cur_owner.is_empty() {
+                if let Some(sig) = claim_sig
+                    && !self.is_revoked(&writer).await
+                    && verify_claim(self.channel, &writer, &cur_owner, sig)
+                {
                     self.host
                         .add_writer(node.key, AddWriterOptions::writer())
                         .await?;
-                    role = Some("writer".to_string());
-                    self.roles.insert(writer.clone(), "writer".to_string());
-                    legacy_granted_here = true;
+                    role = Some("owner".to_string());
+                    self.roles.insert(writer.clone(), "owner".to_string());
+                    claimed_here = true;
                 } else {
                     self.roles.insert(writer.clone(), String::new());
                 }
@@ -301,12 +295,13 @@ impl<'a, 'b> Context<'a, 'b> {
             };
             if claimed_here {
                 let alias = clean_text(Some(&js_text(op.get("alias"))), "");
-                self.put(format!("writer/{writer}"), writer_record("owner", &alias));
+                self.put(
+                    format!("writer/{writer}"),
+                    writer_record("owner", &alias, false),
+                );
                 if op_type == "claim" {
                     continue;
                 }
-            } else if legacy_granted_here {
-                self.put(format!("writer/{writer}"), writer_record("writer", ""));
             }
             match op_type {
                 "init" => {
@@ -314,7 +309,7 @@ impl<'a, 'b> Context<'a, 'b> {
                         self.roles.insert(writer.clone(), "owner".to_string());
                         self.put(
                             format!("writer/{writer}"),
-                            writer_record("owner", "primary"),
+                            writer_record("owner", "primary", false),
                         );
                         if let Some(owner) = op.get("owner").and_then(Value::as_str)
                             && !owner.is_empty()
@@ -362,14 +357,22 @@ impl<'a, 'b> Context<'a, 'b> {
                             .filter(|role| truthy(Some(role)))
                             .and_then(Value::as_str)
                             .unwrap_or("writer");
+                        let is_indexer = next_role == "owner"
+                            && op.get("indexer").and_then(Value::as_bool) == Some(true);
                         self.revoked.insert(target.to_string(), false);
                         self.roles.insert(target.to_string(), next_role.to_string());
                         self.del(format!("revoked/{target}"));
-                        self.host
-                            .add_writer_id(target, AddWriterOptions::writer())
-                            .await?;
+                        let add_opts = if is_indexer {
+                            AddWriterOptions::indexer()
+                        } else {
+                            AddWriterOptions::writer()
+                        };
+                        self.host.add_writer_id(target, add_opts).await?;
                         let alias = clean_text(Some(&js_text(op.get("alias"))), "");
-                        self.put(format!("writer/{target}"), writer_record(next_role, &alias));
+                        self.put(
+                            format!("writer/{target}"),
+                            writer_record(next_role, &alias, is_indexer),
+                        );
                     }
                 }
                 "revoke" => {
