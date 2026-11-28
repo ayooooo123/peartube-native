@@ -32,7 +32,10 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 # `compress`: node/hash_state.rs keeps libsodium's exportable state and borrows the rounds.
 sha2 = { version = "0.10", features = ["compress"] }
+blake2b_simd = "1"
+curve25519-dalek = "4"
 xsalsa20poly1305 = "0.9"
+zeroize = "1"
 protomux-rs = { path = "../protomux-rs" }
 protomux-wakeup-rs = { path = "../protomux-wakeup-rs" }
 peeroxide-dht = "1.7.4"

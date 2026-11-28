@@ -314,6 +314,8 @@ fn identity(reveal: bool) -> Identity {
         role: Some("owner".to_owned()),
         writable: true,
         mnemonic_set: true,
+        vault_configured: None,
+        vault_locked: None,
         mnemonic: reveal.then(|| "a b c".to_owned()),
         writers: vec![Writer {
             key: "wr".to_owned(),

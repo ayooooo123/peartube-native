@@ -24,9 +24,13 @@ use tokio::sync::mpsc::{self, UnboundedSender};
 use crate::app_settings::{self, AppSettings};
 use crate::node::Node;
 use crate::node::api::{
-    ApiServer, CacheCleared, Cast, CastFactory, CastOptions, CastStatus, Clock, DiscoveredSource,
-    Epoch, FollowedSource, Identity, LanFactory, NodeFactory, OkResult, OpenUri, ReceiverStart,
-    Reciprocity, Revoke, Route, Routes, Source, SourceSpec, Status, Swarm,
+    AccountDeleteResult, AccountPutResult, AccountState, AccountSyncStatus, ApiServer,
+    CacheCleared, Cast, CastFactory, CastOptions, CastStatus, Claim, Clock, DiscoveredSource,
+    Epoch, FollowedSource, Identity, LanFactory, NodeFactory, OkResult, OpenUri,
+    PairApproveResult, PairDenyResult, PairJoinOptions, PairJoinResult, PairStartOptions,
+    PairStatus, PublicVaultSlot, ReceiverStart, Reciprocity, Revoke, Route, Routes, Source,
+    SourceSpec, Status, Swarm, VaultRemoveSlotResult, VaultSealPendingResult, VaultSetupResult,
+    VaultStatus, VaultUnlockResult,
 };
 use crate::protocol::{self, ParsedUri};
 use crate::suspend::{Lifecycle, Parker, Suspension};
@@ -152,6 +156,51 @@ pub struct ActiveRequest {
 #[serde(rename_all = "camelCase", default)]
 pub struct IdentityRequest {
     pub reveal_mnemonic: Option<Value>,
+}
+
+/// `vaultRemoveSlot`.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct VaultRemoveSlotRequest {
+    pub id: String,
+    pub force: Option<Value>,
+}
+
+/// `vaultSealPending`.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct VaultSealPendingRequest {
+    pub record: Value,
+}
+
+/// `accountPut`.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AccountPutRequest {
+    pub key: String,
+    pub value: Value,
+}
+
+/// `accountDelete`.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AccountDeleteRequest {
+    pub key: String,
+}
+
+/// `pairApprove` and `pairDeny`.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PairRequestIdRequest {
+    pub request_id: String,
+}
+
+/// `claimDevice`.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ClaimDeviceRequest {
+    pub mnemonic: String,
+    pub alias: String,
 }
 
 /// `revokeWriter`.
@@ -468,8 +517,15 @@ where
     }
 
     /// The app moved to the background; peers are dropped only if it lasts. `generation` is the
-    /// suspension thread's number for this host suspend.
-    pub(crate) fn suspend(&mut self, linger_ms: u64, generation: u64) {
+    /// suspension thread's number for this host suspend. Secret vault keys are zeroized
+    /// immediately on suspend, before the linger window, even if media stays active.
+    pub(crate) async fn suspend(&mut self, linger_ms: u64, generation: u64) {
+        if let Some(node) = self.node()
+            && node.vault_status().await.configured
+        {
+            let vault = node.lock_vault().await;
+            self.send(AppEvent::Vault { vault });
+        }
         let pending = self.suspending.take();
         self.cancel(pending);
         self.suspend_generation = generation;
@@ -743,6 +799,26 @@ where
         tokio::spawn(async move {
             while onchange.changed().await.is_ok() {
                 if changes.send(()).is_err() {
+                    return;
+                }
+            }
+        });
+        let account_events = self.events.clone();
+        let mut on_account = node.on_account_change();
+        tokio::spawn(async move {
+            while on_account.changed().await.is_ok() {
+                if account_events.send(AppEvent::Account).is_err() {
+                    return;
+                }
+            }
+        });
+        let pair_events = self.events.clone();
+        let pair_node = node.clone();
+        let mut on_pair = node.on_pair_change();
+        tokio::spawn(async move {
+            while on_pair.changed().await.is_ok() {
+                let pair = pair_node.pair_status().await;
+                if pair_events.send(AppEvent::Pair { pair }).is_err() {
                     return;
                 }
             }
@@ -1096,6 +1172,171 @@ where
         )
         .await
         .map_err(|error| error.to_string())
+    }
+
+    /// `vaultStatus`.
+    pub async fn vault_status(&mut self) -> Result<VaultStatus, String> {
+        let node = self.current()?;
+        Ok(node.vault_status().await)
+    }
+
+    /// `vaultSetup`.
+    pub async fn vault_setup(&mut self, params: Value) -> Result<VaultSetupResult, String> {
+        let node = self.current()?;
+        let res = node.setup_vault(params).await?;
+        self.send(AppEvent::Vault {
+            vault: res.status.clone(),
+        });
+        self.update();
+        Ok(res)
+    }
+
+    /// `vaultUnlock`.
+    pub async fn vault_unlock(&mut self, params: Value) -> Result<VaultUnlockResult, String> {
+        let node = self.current()?;
+        let res = node.unlock_vault(params).await?;
+        self.send(AppEvent::Vault {
+            vault: res.status.clone(),
+        });
+        self.update();
+        Ok(res)
+    }
+
+    /// `vaultLock`.
+    pub async fn vault_lock(&mut self) -> Result<VaultStatus, String> {
+        let node = self.current()?;
+        let vault = node.lock_vault().await;
+        self.send(AppEvent::Vault {
+            vault: vault.clone(),
+        });
+        self.update();
+        Ok(vault)
+    }
+
+    /// `vaultAddSlot`.
+    pub async fn vault_add_slot(&mut self, params: Value) -> Result<PublicVaultSlot, String> {
+        let node = self.current()?;
+        let slot = node.add_vault_slot(params).await?;
+        let vault = node.vault_status().await;
+        self.send(AppEvent::Vault { vault });
+        self.update();
+        Ok(slot)
+    }
+
+    /// `vaultRemoveSlot`.
+    pub async fn vault_remove_slot(
+        &mut self,
+        request: VaultRemoveSlotRequest,
+    ) -> Result<VaultRemoveSlotResult, String> {
+        let node = self.current()?;
+        let force = request
+            .force
+            .as_ref()
+            .is_some_and(app_settings::js_truthy);
+        let res = node.remove_vault_slot(&request.id, force).await?;
+        let vault = node.vault_status().await;
+        self.send(AppEvent::Vault { vault });
+        self.update();
+        Ok(res)
+    }
+
+    /// `vaultSealPending`.
+    pub async fn vault_seal_pending(
+        &mut self,
+        request: VaultSealPendingRequest,
+    ) -> Result<VaultSealPendingResult, String> {
+        let node = self.current()?;
+        node.seal_pending(request.record).await
+    }
+
+    /// `accountSyncStatus`.
+    pub async fn account_sync_status(&mut self) -> Result<AccountSyncStatus, String> {
+        let node = self.current()?;
+        Ok(node.account_sync_status().await)
+    }
+
+    /// `accountState`.
+    pub async fn account_state(&mut self) -> Result<AccountState, String> {
+        let node = self.current()?;
+        node.account_state().await
+    }
+
+    /// `accountPut`.
+    pub async fn account_put(
+        &mut self,
+        request: AccountPutRequest,
+    ) -> Result<AccountPutResult, String> {
+        let node = self.current()?;
+        let res = node.account_put(&request.key, request.value).await?;
+        self.send(AppEvent::Account);
+        Ok(res)
+    }
+
+    /// `accountDelete`.
+    pub async fn account_delete(
+        &mut self,
+        request: AccountDeleteRequest,
+    ) -> Result<AccountDeleteResult, String> {
+        let node = self.current()?;
+        let res = node.account_delete(&request.key).await?;
+        self.send(AppEvent::Account);
+        Ok(res)
+    }
+
+    /// `pairStart`.
+    pub async fn pair_start(&mut self, request: PairStartOptions) -> Result<PairStatus, String> {
+        let node = self.current()?;
+        node.pair_start(request).await
+    }
+
+    /// `pairCancel`.
+    pub async fn pair_cancel(&mut self) -> Result<PairStatus, String> {
+        let node = self.current()?;
+        Ok(node.pair_cancel().await)
+    }
+
+    /// `pairStatus`.
+    pub async fn pair_status(&mut self) -> Result<PairStatus, String> {
+        let node = self.current()?;
+        Ok(node.pair_status().await)
+    }
+
+    /// `pairApprove`.
+    pub async fn pair_approve(
+        &mut self,
+        request: PairRequestIdRequest,
+    ) -> Result<PairApproveResult, String> {
+        let node = self.current()?;
+        node.pair_approve(&request.request_id).await
+    }
+
+    /// `pairDeny`.
+    pub async fn pair_deny(
+        &mut self,
+        request: PairRequestIdRequest,
+    ) -> Result<PairDenyResult, String> {
+        let node = self.current()?;
+        node.pair_deny(&request.request_id).await
+    }
+
+    /// `pairJoin`.
+    pub async fn pair_join(&mut self, request: PairJoinOptions) -> Result<PairJoinResult, String> {
+        let node = self.current()?;
+        node.pair_join(request).await
+    }
+
+    /// `claimDevice`.
+    pub async fn claim_device(&mut self, request: ClaimDeviceRequest) -> Result<Claim, String> {
+        let node = self.current()?;
+        let res = node
+            .claim_with_mnemonic(&request.mnemonic, &request.alias)
+            .await
+            .map_err(|error| error.to_string())?;
+        if !res.reopen_needed {
+            let _ = node.account_claim_device(&request.alias).await;
+        }
+        self.update();
+        Ok(res)
     }
 
     /// `revokeWriter`.
@@ -1572,7 +1813,7 @@ impl AppHost {
                                 None => break,
                                 Some(Command::Call(call)) => call(&mut app).await,
                                 Some(Command::Suspend(linger, generation)) => {
-                                    app.suspend(linger, generation)
+                                    app.suspend(linger, generation).await
                                 }
                                 Some(Command::Resume(error)) => app.resume(error).await,
                                 Some(Command::Shutdown) => {

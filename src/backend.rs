@@ -203,7 +203,7 @@ impl Backend {
                                     }
                                 }
                                 Some(Command::Suspend(linger, generation)) => {
-                                    app.suspend(linger, generation)
+                                    app.suspend(linger, generation).await
                                 }
                                 Some(Command::Resume(error)) => app.resume(error).await,
                                 Some(Command::Barrier(reached)) => {

@@ -89,8 +89,27 @@ fn node_json_shapes() {
         json!({"event":"sources","sources":[{"key":"key","kind":"channel","alias":""}]}),
         json!({"event":"cast","cast":{"receivers":[],"session":null,"receiverMode":null}}),
         json!({"event":"receiverCommand","command":{"seq":1,"action":"pause"}}),
+        json!({"event":"account"}),
         json!({"event":"fatal","error":"failure"}),
     ] {
         roundtrip::<WorkerEvent>(event);
     }
+    roundtrip::<AccountSyncStatus>(
+        json!({"open":true,"writable":true,"blindMirror":false,"accountKey":"key","authenticatedPeers":1,"recordCount":2,"lastSyncAt":123}),
+    );
+    roundtrip::<AccountPutResult>(json!({"key":"music:state","slotKey":"aa","rev":1,"ts":100}));
+    roundtrip::<AccountDeleteResult>(
+        json!({"key":"music:state","slotKey":"aa","rev":2,"ts":101,"deleted":true}),
+    );
+    roundtrip::<AccountState>(json!({
+        "sources": [],
+        "watchHistory": {},
+        "musicState": null,
+        "discoverCreators": [],
+        "accessKeys": {},
+        "soulseek": null,
+        "visitedShelves": [],
+        "networkPrefs": null,
+        "raw": {}
+    }));
 }

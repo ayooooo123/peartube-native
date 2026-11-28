@@ -1,14 +1,18 @@
 #![forbid(unsafe_code)]
 #![doc = include_str!("../README.md")]
 
+pub mod account_apply;
 pub mod cast;
 pub mod control_channel;
 pub mod control_protocol;
 pub mod lan;
 pub mod mnemonic;
+pub mod pairing;
 pub mod protocol;
 
-pub use mnemonic::{Identity, MnemonicError, derive_identity};
+pub use mnemonic::{
+    Identity, MnemonicError, derive_identity, seal_for_public_key, unseal_with_keypair,
+};
 pub use protocol::{ParsedUri, UriError};
 pub mod acquire;
 pub mod adapters;
@@ -37,6 +41,7 @@ pub mod ssrf;
 mod suspend;
 pub mod tags;
 pub mod traffic;
+pub mod vault;
 pub mod wire {
     include!(concat!(env!("OUT_DIR"), "/peartube_wire.rs"));
 }

@@ -159,6 +159,7 @@ fn open(
     let opened = Identity::new(IdentityContext {
         storage: dir.to_path_buf(),
         mnemonic: mnemonic_of(case),
+        vault_key: None,
         channel,
     })
     .map_err(|error| error.message().to_owned());
@@ -185,7 +186,7 @@ fn run_step(
         "addAccessKey" => block_on(identity.add_access_key(&step["request"]))
             .map_err(|error| error.message().to_owned()),
         "ensureVault" => {
-            let vault = identity.ensure_vault();
+            let vault = identity.ensure_vault().expect("unlocked vault");
             Ok(json!({
                 "channelKey": vault.channel_key,
                 "ownerPublicKey": vault.owner_public_key,

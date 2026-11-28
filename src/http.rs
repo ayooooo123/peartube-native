@@ -986,6 +986,180 @@ impl<N: Node> Api<N> {
                 return Ok(Some(merge(claimed, identity)));
             }
         }
+        if path == "/v1/vault" || path.starts_with("/v1/vault/") {
+            // Covered by require_owner above.
+            let node = node
+                .clone()
+                .ok_or_else(|| HttpError::new(503, "Node still starting"))?;
+            if *method == Method::GET && path == "/v1/vault/status" {
+                return Ok(Some(value(node.vault_status().await)?));
+            }
+            if *method == Method::POST && path == "/v1/vault/passkey/challenge" {
+                let challenge: [u8; 32] = rand::random();
+                let salt: [u8; 32] = rand::random();
+                return Ok(Some(json!({
+                    "challengeHex": crate::protocol::hex_encode(&challenge),
+                    "saltHex": crate::protocol::hex_encode(&salt),
+                })));
+            }
+            if *method == Method::POST && path == "/v1/vault/setup" {
+                let body = self.read_body(req.body).await?;
+                let res = value(node.setup_vault(body).await.map_err(node_error)?)?;
+                broadcast(&self.sse, "update");
+                return Ok(Some(res));
+            }
+            if *method == Method::POST && path == "/v1/vault/unlock" {
+                let body = self.read_body(req.body).await?;
+                let res = value(node.unlock_vault(body).await.map_err(node_error)?)?;
+                broadcast(&self.sse, "update");
+                return Ok(Some(res));
+            }
+            if *method == Method::POST && path == "/v1/vault/lock" {
+                let st = value(node.lock_vault().await)?;
+                broadcast(&self.sse, "update");
+                return Ok(Some(st));
+            }
+            if *method == Method::POST && path == "/v1/vault/slots" {
+                let body = self.read_body(req.body).await?;
+                let slot = value(node.add_vault_slot(body).await.map_err(node_error)?)?;
+                broadcast(&self.sse, "update");
+                let vault = value(node.vault_status().await)?;
+                return Ok(Some(json!({ "slot": slot, "vault": vault })));
+            }
+            if *method == Method::DELETE
+                && let Some(id) = rest(path, "/v1/vault/slots/")
+            {
+                let force = query(url, "force").as_deref() == Some("1");
+                let res = value(
+                    node.remove_vault_slot(&percent_decode(&id), force)
+                        .await
+                        .map_err(node_error)?,
+                )?;
+                broadcast(&self.sse, "update");
+                let vault = value(node.vault_status().await)?;
+                return Ok(Some(merge(res, json!({ "vault": vault }))));
+            }
+        }
+        if path == "/v1/account" || path.starts_with("/v1/account/") {
+            // Covered by require_owner above.
+            let node = node
+                .clone()
+                .ok_or_else(|| HttpError::new(503, "Node still starting"))?;
+            if *method == Method::GET && path == "/v1/account/status" {
+                return Ok(Some(value(node.account_sync_status().await)?));
+            }
+            if *method == Method::GET && path == "/v1/account/state" {
+                return Ok(Some(value(
+                    node.account_state().await.map_err(node_error)?,
+                )?));
+            }
+            if *method == Method::PUT && path == "/v1/account/item" {
+                let body = self.read_body(req.body).await?;
+                let key = text(&body, "key");
+                let val = body.get("value").cloned().unwrap_or(Value::Null);
+                let res = value(node.account_put(&key, val).await.map_err(node_error)?)?;
+                broadcast(&self.sse, "update");
+                return Ok(Some(res));
+            }
+            if *method == Method::DELETE && path == "/v1/account/item" {
+                let key = match query(url, "key").filter(|k| !k.is_empty()) {
+                    Some(k) => k,
+                    None => {
+                        let body = self.read_body(req.body).await?;
+                        text(&body, "key")
+                    }
+                };
+                let res = value(node.account_delete(&key).await.map_err(node_error)?)?;
+                broadcast(&self.sse, "update");
+                return Ok(Some(res));
+            }
+        }
+        if path == "/v1/pair" || path.starts_with("/v1/pair/") {
+            // Covered by require_owner above.
+            let node = node
+                .clone()
+                .ok_or_else(|| HttpError::new(503, "Node still starting"))?;
+            let with_qr = |st: crate::node::api::PairStatus| -> Result<Value, HttpError> {
+                let qr = st
+                    .active
+                    .then(|| st.uri.as_deref().filter(|u| !u.is_empty()))
+                    .flatten()
+                    .map(crate::cast::qr::qr_svg);
+                let mut out = object(value(st)?);
+                if let Some(svg) = qr {
+                    out.insert("qrSvg".to_owned(), Value::String(svg));
+                }
+                Ok(Value::Object(out))
+            };
+            if *method == Method::GET && path == "/v1/pair/status" {
+                return Ok(Some(with_qr(node.pair_status().await)?));
+            }
+            if *method == Method::POST && path == "/v1/pair/start" {
+                let body = self.read_body(req.body).await?;
+                let opts = crate::node::api::PairStartOptions {
+                    ttl_ms: body.get("ttlMs").and_then(Value::as_u64),
+                    device_name: body
+                        .get("deviceName")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                };
+                let st = node.pair_start(opts).await.map_err(node_error)?;
+                broadcast(&self.sse, "update");
+                return Ok(Some(with_qr(st)?));
+            }
+            if *method == Method::POST && path == "/v1/pair/cancel" {
+                let st = node.pair_cancel().await;
+                broadcast(&self.sse, "update");
+                return Ok(Some(value(st)?));
+            }
+            if *method == Method::POST && path == "/v1/pair/approve" {
+                let body = self.read_body(req.body).await?;
+                let request_id = text(&body, "requestId");
+                let res = value(node.pair_approve(&request_id).await.map_err(node_error)?)?;
+                broadcast(&self.sse, "update");
+                let pair = value(node.pair_status().await)?;
+                return Ok(Some(merge(res, json!({ "pair": pair }))));
+            }
+            if *method == Method::POST && path == "/v1/pair/deny" {
+                let body = self.read_body(req.body).await?;
+                let request_id = text(&body, "requestId");
+                let res = value(node.pair_deny(&request_id).await.map_err(node_error)?)?;
+                broadcast(&self.sse, "update");
+                let pair = with_qr(node.pair_status().await)?;
+                return Ok(Some(merge(res, json!({ "pair": pair }))));
+            }
+            if *method == Method::POST && path == "/v1/pair/join" {
+                let body = self.read_body(req.body).await?;
+                let device_name = text(&body, "deviceName");
+                let opts = crate::node::api::PairJoinOptions {
+                    uri: body.get("uri").and_then(Value::as_str).map(str::to_owned),
+                    code: body.get("code").and_then(Value::as_str).map(str::to_owned),
+                    device_name: (!device_name.is_empty()).then(|| device_name.clone()),
+                    timeout_ms: body.get("timeoutMs").and_then(Value::as_u64),
+                    apply_now: Some(self.options.recover_mnemonic.is_none()),
+                };
+                let res = node.pair_join(opts).await.map_err(node_error)?;
+                if let Some(recover) = &self.options.recover_mnemonic
+                    && !res.mnemonic.is_empty()
+                {
+                    let alias = if device_name.is_empty() {
+                        "Relay".to_owned()
+                    } else {
+                        device_name
+                    };
+                    recover(res.mnemonic.clone(), alias).await?;
+                }
+                broadcast(&self.sse, "update");
+                return Ok(Some(json!({
+                    "paired": true,
+                    "sasCode": res.sas_code,
+                    "channelKey": res.channel_key,
+                    "accountKey": res.account_key,
+                    "inviterName": res.inviter_name,
+                    "reopenNeeded": res.reopen_needed,
+                })));
+            }
+        }
         if path.starts_with("/v1/discover") {
             let discover = self
                 .options
@@ -2270,6 +2444,9 @@ fn is_owner_path(path: &str) -> bool {
     path == "/v1/settings"
         || path == "/v1/restart"
         || path.starts_with("/v1/identity")
+        || path.starts_with("/v1/vault")
+        || path.starts_with("/v1/account")
+        || path.starts_with("/v1/pair")
         || path.starts_with("/v1/discover")
         || path == "/v1/meta/sources"
         || path.starts_with("/v1/meta/sources/")

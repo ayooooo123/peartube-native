@@ -20,6 +20,7 @@ use tokio::sync::watch;
 
 use super::Node;
 use super::PutSource;
+use super::account::{AccountHost, AccountOptions, AccountSync};
 use super::api::Identity as ApiIdentity;
 use super::api::PutMeta as BlobPutMeta;
 use super::api::*;
@@ -30,6 +31,7 @@ use super::channel::{AppendAuthority, Channel, ChannelError, Hooks};
 use super::meta::{MetaDeps, MetaStore};
 use super::meta_helpers::{MetaSourceSpec, parse_meta_spec_value};
 use super::network::{LanBinding, Network, NetworkSwarm};
+use super::pairing::{DevicePairing, PairHost};
 use super::replication::ScopedReplication;
 use super::sources::{Sources, SourcesDeps};
 use super::storage::Storage;
@@ -320,7 +322,9 @@ impl IdentityChannel for ChannelHandle {
     }
 
     fn update(&mut self) {
-        self.require().changed();
+        if let Some(channel) = self.get() {
+            channel.changed();
+        }
     }
 }
 
@@ -531,8 +535,12 @@ pub struct Shared {
     pub sources: OnceLock<Arc<Sources>>,
     pub catalog: OnceLock<Arc<Catalog>>,
     pub meta: OnceLock<Arc<MetaStore>>,
+    pub account: OnceLock<Arc<AccountSync>>,
+    pub pairing: OnceLock<Arc<DevicePairing>>,
     pub identity: tokio::sync::Mutex<Option<IdentityStore<ChannelHandle>>>,
     pub vault: Mutex<Option<crate::mnemonic::Identity>>,
+    pub vault_locked: AtomicBool,
+    pub founded_key: Mutex<String>,
     pub access_keys: Mutex<Map<String, Value>>,
     pub handle: ChannelHandle,
     pub changes: Mutex<Option<watch::Sender<u64>>>,
@@ -546,7 +554,14 @@ pub struct Shared {
 impl Shared {
     /// Copies the vault and saved access keys out for the synchronous callers.
     fn refresh_from(&self, identity: &IdentityStore<ChannelHandle>) {
-        *lock(&self.vault) = identity.id_vault().cloned();
+        let mut slot = lock(&self.vault);
+        if let Some(mut old) = slot.take() {
+            old.zeroize();
+        }
+        *slot = identity.id_vault().cloned();
+        self.vault_locked
+            .store(identity.is_vault_locked(), Ordering::Release);
+        *lock(&self.founded_key) = identity.founded_key().to_owned();
         *lock(&self.access_keys) = identity.access_keys().clone();
     }
 
@@ -972,6 +987,7 @@ impl CoreNode {
             *closed = true;
         }
         self.inner.closing.store(true, Ordering::Release);
+        let _ = self.lock_vault().await;
         // `close()` resumes a suspended store before anything else touches it; here first,
         // because a store access blocks its thread while the store is suspended. A store that
         // cannot reopen is closed instead, so the accesses waiting on it fail with `Closed`
@@ -991,8 +1007,14 @@ impl CoreNode {
         if let Some(blobs) = self.inner.blobs.get() {
             blobs.stop_server().await;
         }
+        if let Some(pairing) = self.inner.pairing.get() {
+            pairing.close();
+        }
         if let Some(net) = self.inner.net.get() {
             net.close().await;
+        }
+        if let Some(account) = self.inner.account.get() {
+            account.close().await;
         }
         if let Some(sources) = self.inner.sources.get() {
             for key in sources.keys() {
@@ -1093,8 +1115,12 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
         sources: OnceLock::new(),
         catalog: OnceLock::new(),
         meta: OnceLock::new(),
+        account: OnceLock::new(),
+        pairing: OnceLock::new(),
         identity: tokio::sync::Mutex::new(None),
         vault: Mutex::new(None),
+        vault_locked: AtomicBool::new(false),
+        founded_key: Mutex::new(String::new()),
         access_keys: Mutex::new(Map::new()),
         handle: handle.clone(),
         changes: Mutex::new(None),
@@ -1118,6 +1144,10 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
         storage: PathBuf::from(&storage_path),
         mnemonic: options
             .get("mnemonic")
+            .and_then(Value::as_str)
+            .map(|text| text.to_owned()),
+        vault_key: options
+            .get("vaultKey")
             .and_then(Value::as_str)
             .map(|text| text.to_owned()),
         channel: handle.clone(),
@@ -1178,7 +1208,23 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
             }
         }
         if target_key.is_none() {
-            if has_pre_mnemonic_local && identity.founded_key().is_empty() {
+            if identity.is_vault_locked() {
+                let meta = identity.vault_metadata();
+                let chosen = if !identity.founded_key().is_empty() {
+                    Some(identity.founded_key().to_owned())
+                } else if let Some(m) = meta {
+                    if !m.founded.is_empty() {
+                        Some(m.founded)
+                    } else if !m.channel_key.is_empty() {
+                        Some(m.channel_key)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                target_key = chosen.as_deref().and_then(parse_hex32);
+            } else if has_pre_mnemonic_local && identity.founded_key().is_empty() {
                 identity.ensure_vault();
             } else {
                 identity.ensure_vault();
@@ -1198,7 +1244,7 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
                     founder_channel = parse_hex32(&vault_key);
                 }
             }
-        } else if identity.id_vault().is_none() && !join_opt {
+        } else if identity.id_vault().is_none() && !join_opt && !identity.is_vault_locked() {
             identity.ensure_vault();
         }
     }
@@ -1544,6 +1590,28 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
         &initial_sources,
     );
     let _ = shared.sources.set(sources.clone());
+    let account_opts = AccountOptions {
+        storage: PathBuf::from(&storage_path),
+        wal,
+        join: join_opt,
+        has_tracker: options
+            .get("tracker")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty()),
+        blind_mirror_account: options.get("blindMirrorAccount").is_some_and(js_truthy),
+        account_key: options
+            .get("accountKey")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_lowercase())
+            .unwrap_or_default(),
+        account_auth_key: parse_bytes32_option(options.get("accountAuthKey")),
+    };
+    let account = AccountSync::create(account_opts, Arc::new(AccountHostImpl(weak.clone())))
+        .await
+        .map_err(NodeError)?;
+    let _ = shared.account.set(account);
+    let pairing = DevicePairing::create(Arc::new(PairHostImpl(weak.clone())));
+    let _ = shared.pairing.set(pairing);
     // Wake the first `cap` saved channels, as `createSources` does at boot.
     let mut woken = 0usize;
     for spec in initial_sources.iter().take(sources.cap()) {
@@ -1659,6 +1727,188 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
     });
 
     Ok(node)
+}
+
+/// What `AccountSync` reads from the node.
+struct AccountHostImpl(Weak<Shared>);
+
+impl AccountHost for AccountHostImpl {
+    fn closing(&self) -> bool {
+        self.0
+            .upgrade()
+            .is_none_or(|shared| shared.closing.load(Ordering::Acquire))
+    }
+
+    fn vault(&self) -> Option<crate::mnemonic::Identity> {
+        let shared = self.0.upgrade()?;
+        lock(&shared.vault).clone()
+    }
+
+    fn is_vault_locked(&self) -> bool {
+        self.0
+            .upgrade()
+            .is_some_and(|shared| shared.vault_locked.load(Ordering::Acquire))
+    }
+
+    fn founded_key(&self) -> String {
+        self.0
+            .upgrade()
+            .map(|shared| lock(&shared.founded_key).clone())
+            .unwrap_or_default()
+    }
+
+    fn network(&self) -> Arc<Network> {
+        self.0
+            .upgrade()
+            .and_then(|shared| shared.net.get().cloned())
+            .expect("network open")
+    }
+
+    fn update(&self) {
+        if let Some(shared) = self.0.upgrade() {
+            shared.changed();
+        }
+    }
+}
+
+/// What `DevicePairing` reads from and calls on the node.
+struct PairHostImpl(Weak<Shared>);
+
+impl PairHost for PairHostImpl {
+    fn closing(&self) -> bool {
+        self.0
+            .upgrade()
+            .is_none_or(|shared| shared.closing.load(Ordering::Acquire))
+    }
+
+    fn is_vault_locked(&self) -> bool {
+        self.0
+            .upgrade()
+            .is_some_and(|shared| shared.vault_locked.load(Ordering::Acquire))
+    }
+
+    fn vault(&self) -> Option<crate::mnemonic::Identity> {
+        let shared = self.0.upgrade()?;
+        lock(&shared.vault).clone()
+    }
+
+    fn primary_key(&self) -> String {
+        self.0
+            .upgrade()
+            .and_then(|shared| shared.channel.get().map(|ch| ch.primary_key()))
+            .unwrap_or_default()
+    }
+
+    fn channel_writable(&self) -> bool {
+        self.0
+            .upgrade()
+            .and_then(|shared| shared.channel.get().map(|ch| ch.writable()))
+            .unwrap_or(false)
+    }
+
+    fn channel_local_key(&self) -> [u8; 32] {
+        self.0
+            .upgrade()
+            .and_then(|shared| shared.channel.get().map(|ch| ch.local_key()))
+            .and_then(|hex_key| parse_hex32(&hex_key))
+            .unwrap_or([0u8; 32])
+    }
+
+    fn grant_writer(
+        &self,
+        writer: String,
+        role: String,
+        alias: String,
+    ) -> futures_util::future::BoxFuture<'static, Result<(), String>> {
+        let weak = self.0.clone();
+        Box::pin(async move {
+            let Some(channel) = weak
+                .upgrade()
+                .and_then(|shared| shared.channel.get().cloned())
+            else {
+                return Err("Channel unavailable".to_owned());
+            };
+            channel
+                .grant_writer(&writer, &role, &alias)
+                .await
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    fn claim_with_mnemonic(
+        &self,
+        mnemonic: String,
+        alias: String,
+    ) -> futures_util::future::BoxFuture<'static, Result<bool, String>> {
+        let weak = self.0.clone();
+        Box::pin(async move {
+            let Some(shared) = weak.upgrade() else {
+                return Err("Node closed".to_owned());
+            };
+            let value = {
+                let mut guard = shared.identity.lock().await;
+                let identity = guard
+                    .as_mut()
+                    .ok_or_else(|| "Identity unavailable".to_owned())?;
+                let value = identity
+                    .claim_with_mnemonic(&mnemonic, &alias)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                shared.refresh_from(identity);
+                value
+            };
+            Ok(value
+                .get("reopenNeeded")
+                .and_then(Value::as_bool)
+                .unwrap_or(false))
+        })
+    }
+
+    fn open_and_claim_account(
+        &self,
+        alias: String,
+    ) -> futures_util::future::BoxFuture<'static, ()> {
+        let weak = self.0.clone();
+        Box::pin(async move {
+            let Some(account) = weak
+                .upgrade()
+                .and_then(|shared| shared.account.get().cloned())
+            else {
+                return;
+            };
+            let _ = account.open().await;
+            let _ = account.claim_device(&alias).await;
+        })
+    }
+
+    fn network(&self) -> Arc<Network> {
+        self.0
+            .upgrade()
+            .and_then(|shared| shared.net.get().cloned())
+            .expect("network open")
+    }
+
+    fn update(&self) {
+        if let Some(shared) = self.0.upgrade() {
+            shared.changed();
+        }
+    }
+}
+
+fn parse_bytes32_option(value: Option<&Value>) -> Option<[u8; 32]> {
+    match value? {
+        Value::String(s) => parse_hex32(&s.trim().to_lowercase()),
+        Value::Array(items) if items.len() == 32 => {
+            let mut out = [0u8; 32];
+            for (slot, item) in out.iter_mut().zip(items.iter()) {
+                let n = item.as_u64()?;
+                *slot = u8::try_from(n).ok()?;
+            }
+            Some(out)
+        }
+        _ => None,
+    }
 }
 
 /// What global search reads from the node (`createGlobalSearch({ ... })` in `index.js`).
@@ -2502,6 +2752,185 @@ impl Node for CoreNode {
         serde_json::from_value(value).map_err(|error| NodeError(error.to_string()))
     }
 
+    async fn vault_status(&self) -> VaultStatus {
+        let guard = self.inner.identity.lock().await;
+        guard
+            .as_ref()
+            .expect("identity constructed")
+            .vault_status()
+    }
+
+    async fn setup_vault(&self, opts: Value) -> Result<VaultSetupResult, String> {
+        let res = {
+            let mut guard = self.inner.identity.lock().await;
+            let identity = guard.as_mut().expect("identity constructed");
+            let res = identity.setup_vault(&opts).map_err(|e| e.to_string())?;
+            self.inner.refresh_from(identity);
+            res
+        };
+        if let Some(account) = self.inner.account.get() {
+            let _ = account.open().await;
+        }
+        Ok(res)
+    }
+
+    async fn unlock_vault(&self, creds: Value) -> Result<VaultUnlockResult, String> {
+        let res = {
+            let mut guard = self.inner.identity.lock().await;
+            let identity = guard.as_mut().expect("identity constructed");
+            let res = identity.unlock_vault(&creds).map_err(|e| e.to_string())?;
+            self.inner.refresh_from(identity);
+            res
+        };
+        if let Some(account) = self.inner.account.get() {
+            account.on_vault_unlock(&res.pending).await;
+        }
+        Ok(res)
+    }
+
+    async fn lock_vault(&self) -> VaultStatus {
+        let st = {
+            let mut guard = self.inner.identity.lock().await;
+            let Some(identity) = guard.as_mut() else {
+                return VaultStatus {
+                    configured: false,
+                    locked: false,
+                    channel_key: String::new(),
+                    owner_public_key: String::new(),
+                    seal_public_key: String::new(),
+                    slots: Vec::new(),
+                    pending_count: 0,
+                };
+            };
+            let st = identity.lock_vault();
+            self.inner.refresh_from(identity);
+            st
+        };
+        if let Some(account) = self.inner.account.get() {
+            account.on_vault_lock().await;
+        }
+        st
+    }
+
+    async fn add_vault_slot(&self, slot_opts: Value) -> Result<PublicVaultSlot, String> {
+        let mut guard = self.inner.identity.lock().await;
+        let identity = guard.as_mut().expect("identity constructed");
+        identity
+            .add_vault_slot(&slot_opts)
+            .map_err(|e| e.to_string())
+    }
+
+    async fn remove_vault_slot(
+        &self,
+        id: &str,
+        force: bool,
+    ) -> Result<VaultRemoveSlotResult, String> {
+        let mut guard = self.inner.identity.lock().await;
+        let identity = guard.as_mut().expect("identity constructed");
+        identity
+            .remove_vault_slot(id, force)
+            .map_err(|e| e.to_string())
+    }
+
+    async fn seal_pending(&self, record: Value) -> Result<VaultSealPendingResult, String> {
+        let guard = self.inner.identity.lock().await;
+        let identity = guard.as_ref().expect("identity constructed");
+        identity.seal_pending(&record).map_err(|e| e.to_string())
+    }
+
+    async fn account_sync_status(&self) -> AccountSyncStatus {
+        match self.inner.account.get() {
+            Some(account) => account.status().await,
+            None => AccountSyncStatus::default(),
+        }
+    }
+
+    async fn account_state(&self) -> Result<AccountState, String> {
+        match self.inner.account.get() {
+            Some(account) => account.state().await,
+            None => Err("Account sync is not available".to_owned()),
+        }
+    }
+
+    async fn account_put(&self, key: &str, value: Value) -> Result<AccountPutResult, String> {
+        match self.inner.account.get() {
+            Some(account) => account.put(key, value).await,
+            None => Err("Account sync is not available".to_owned()),
+        }
+    }
+
+    async fn account_delete(&self, key: &str) -> Result<AccountDeleteResult, String> {
+        match self.inner.account.get() {
+            Some(account) => account.del(key).await,
+            None => Err("Account sync is not available".to_owned()),
+        }
+    }
+
+    async fn account_claim_device(&self, alias: &str) -> Result<AccountClaimResult, String> {
+        match self.inner.account.get() {
+            Some(account) => account.claim_device(alias).await,
+            None => Err("Account sync is not available".to_owned()),
+        }
+    }
+
+    fn on_account_change(&self) -> watch::Receiver<u64> {
+        self.inner
+            .account
+            .get()
+            .map(|account| account.onchange())
+            .unwrap_or_else(|| watch::channel(0u64).1)
+    }
+
+    async fn pair_start(&self, opts: PairStartOptions) -> Result<PairStatus, String> {
+        match self.inner.pairing.get() {
+            Some(pairing) => pairing.start(opts),
+            None => Err("Device pairing is not available".to_owned()),
+        }
+    }
+
+    async fn pair_cancel(&self) -> PairStatus {
+        match self.inner.pairing.get() {
+            Some(pairing) => pairing.cancel(),
+            None => PairStatus::default(),
+        }
+    }
+
+    async fn pair_status(&self) -> PairStatus {
+        match self.inner.pairing.get() {
+            Some(pairing) => pairing.status(),
+            None => PairStatus::default(),
+        }
+    }
+
+    async fn pair_approve(&self, request_id: &str) -> Result<PairApproveResult, String> {
+        match self.inner.pairing.get() {
+            Some(pairing) => pairing.approve(request_id).await,
+            None => Err("Device pairing is not available".to_owned()),
+        }
+    }
+
+    async fn pair_deny(&self, request_id: &str) -> Result<PairDenyResult, String> {
+        match self.inner.pairing.get() {
+            Some(pairing) => pairing.deny(request_id),
+            None => Err("Device pairing is not available".to_owned()),
+        }
+    }
+
+    async fn pair_join(&self, opts: PairJoinOptions) -> Result<PairJoinResult, String> {
+        match self.inner.pairing.get() {
+            Some(pairing) => pairing.join(opts).await,
+            None => Err("Device pairing is not available".to_owned()),
+        }
+    }
+
+    fn on_pair_change(&self) -> watch::Receiver<u64> {
+        self.inner
+            .pairing
+            .get()
+            .map(|pairing| pairing.onchange())
+            .unwrap_or_else(|| watch::channel(0u64).1)
+    }
+
     async fn grant_writer(
         &self,
         writer: &str,
@@ -2529,6 +2958,15 @@ impl Node for CoreNode {
             self.inner.refresh_from(identity);
             value
         };
+        let reopen_needed = value
+            .get("reopenNeeded")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if !reopen_needed
+            && let Some(account) = self.inner.account.get()
+        {
+            let _ = account.open().await;
+        }
         serde_json::from_value(value).map_err(|error| NodeError(error.to_string()))
     }
 

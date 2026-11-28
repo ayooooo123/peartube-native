@@ -488,6 +488,15 @@ pub enum ParsedUri {
         name: String,
         p2p: bool,
     },
+    Pair {
+        token: String,
+        #[serde(rename = "peerKey")]
+        peer_key: String,
+        #[serde(rename = "lanHost")]
+        lan_host: String,
+        #[serde(rename = "lanPort")]
+        lan_port: u16,
+    },
 }
 
 /// The announcement `parseUri` builds for a watch link.
@@ -564,6 +573,7 @@ pub fn parse_uri(input: &str) -> Result<ParsedUri, UriError> {
             })
         }
         "receiver" | "cast" => parse_receiver(body, &q),
+        "pair" => parse_pair(body, &q),
         "access" => parse_access(body, &q),
         "watch" => parse_watch(body, &q),
         other => Err(UriError::new(format!(
@@ -697,6 +707,43 @@ fn parse_receiver(body: &str, q: &Query) -> Result<ParsedUri, UriError> {
         port: JsNumber(port),
         token: q.get("token").cloned().unwrap_or_default(),
         name: clean_name(first_truthy(q, &["name", "alias"]), "Paired TV"),
+    })
+}
+
+fn parse_pair(body: &str, q: &Query) -> Result<ParsedUri, UriError> {
+    let token = js_trim(body);
+    if !(60..=80).contains(&token.len())
+        || !token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(UriError::new("Malformed peartube://pair invite token"));
+    }
+    let peer_key = q
+        .get("pk")
+        .map(|s| js_trim(s).to_lowercase())
+        .unwrap_or_default();
+    if !peer_key.is_empty() && !is_hex64(&peer_key) {
+        return Err(UriError::new("Malformed peartube://pair peer key"));
+    }
+    let mut lan_host = String::new();
+    let mut lan_port = 0u16;
+    if let Some(lan) = q.get("lan")
+        && !lan.is_empty()
+        && let Some(idx) = lan.rfind(':')
+        && idx > 0
+    {
+        lan_host = js_trim(&lan[..idx]).to_owned();
+        let port_num = js_number(&lan[idx + 1..]);
+        if port_num.is_finite() && port_num.fract() == 0.0 && (1.0..=65535.0).contains(&port_num) {
+            lan_port = port_num as u16;
+        }
+    }
+    Ok(ParsedUri::Pair {
+        token: token.to_owned(),
+        peer_key,
+        lan_host,
+        lan_port,
     })
 }
 

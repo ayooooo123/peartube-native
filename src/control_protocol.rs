@@ -84,6 +84,12 @@ bodies! {
     GuardOpen => "guard-open", false, |v| v.udx_id <= MAX_UINT;
     GuardReady => "guard-ready", false, |v| v.status <= MAX_UINT && v.udx_id <= MAX_UINT;
     GuardCircuitDead => "guard-circuit-dead", false, |v| v.udx_id <= MAX_UINT;
+    AccountAuthHello => "account-auth-hello", false, |_v| true;
+    AccountAuthChallenge => "account-auth-challenge", false, |_v| true;
+    AccountAuthConfirm => "account-auth-confirm", false, |_v| true;
+    AccountAuthAck => "account-auth-ack", true, |_v| true;
+    PairRequest => "pair-request", false, |_v| true;
+    PairDecision => "pair-decision", true, |_v| true;
 }
 
 impl Struct {
@@ -167,4 +173,23 @@ pub const GUARD: Protocol = Protocol {
         request("incOpen", Struct::GuardOpen, Struct::GuardReady),
         event("circuitDead", Struct::GuardCircuitDead),
     ],
+};
+pub const ACCOUNT_AUTH: Protocol = Protocol {
+    name: "peartube/account-auth/v1",
+    ops: &[
+        request(
+            "hello",
+            Struct::AccountAuthHello,
+            Struct::AccountAuthChallenge,
+        ),
+        request(
+            "confirm",
+            Struct::AccountAuthConfirm,
+            Struct::AccountAuthAck,
+        ),
+    ],
+};
+pub const PAIR: Protocol = Protocol {
+    name: "peartube/pair/v1",
+    ops: &[request("request", Struct::PairRequest, Struct::PairDecision)],
 };

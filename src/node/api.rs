@@ -6,6 +6,18 @@ use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::{Number, Value};
 
+pub use crate::node::account::{
+    AccountClaimResult, AccountDeleteResult, AccountPutResult, AccountState, AccountSyncStatus,
+};
+pub use crate::node::pairing::{
+    PairApproveResult, PairDenyResult, PairJoinOptions, PairJoinResult, PairJoining,
+    PairPendingRequest, PairStartOptions, PairStatus,
+};
+pub use crate::vault::{
+    PublicVaultSlot, VaultRemoveSlotResult, VaultSealPendingResult, VaultSetupResult, VaultStatus,
+    VaultUnlockResult,
+};
+
 fn present_nullable<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -257,6 +269,10 @@ pub struct Identity {
     pub role: Option<String>,
     pub writable: bool,
     pub mnemonic_set: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault_configured: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault_locked: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mnemonic: Option<String>,
     pub writers: Vec<Writer>,
@@ -414,6 +430,12 @@ pub enum WorkerEvent {
     Cast { cast: CastStatus },
     #[serde(rename = "receiverCommand")]
     ReceiverCommand { command: ReceiverCommand },
+    #[serde(rename = "vault")]
+    Vault { vault: VaultStatus },
+    #[serde(rename = "account")]
+    Account,
+    #[serde(rename = "pair")]
+    Pair { pair: PairStatus },
     #[serde(rename = "fatal")]
     Fatal { error: String },
 }

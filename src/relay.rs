@@ -538,9 +538,12 @@ impl Relay {
         self.0
             .p2p_only_metadata
             .store(p2p_only_meta, Ordering::Release);
+        let vault_key = crate::vault::read_relay_env_vmk(&self.0.env)
+            .map_err(|e| e.to_string())?;
         let mut options = json!({
             "storage": self.0.storage.display().to_string(),
             "tracker": non_empty(text(&cfg("channel"))),
+            "vaultKey": non_empty(vault_key),
             "sources": self.saved_sources(),
             "allowedPeers": list("allowedPeers"),
             // The blob server stays on loopback; clients stream through /v1/blob on the API port.

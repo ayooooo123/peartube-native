@@ -43,6 +43,8 @@
             "role": null,
             "writable": true,
             "mnemonicSet": false,
+            "vaultConfigured": false,
+            "vaultLocked": false,
             "writers": [
               {
                 "key": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
@@ -84,6 +86,8 @@
             "role": "mod",
             "writable": false,
             "mnemonicSet": false,
+            "vaultConfigured": false,
+            "vaultLocked": false,
             "writers": [],
             "epoch": 1
           }
@@ -112,6 +116,8 @@
             "role": "owner",
             "writable": true,
             "mnemonicSet": false,
+            "vaultConfigured": false,
+            "vaultLocked": false,
             "writers": [],
             "epoch": 1
           }
@@ -145,6 +151,8 @@
             "role": null,
             "writable": true,
             "mnemonicSet": true,
+            "vaultConfigured": false,
+            "vaultLocked": false,
             "writers": [],
             "epoch": 1
           }
@@ -158,6 +166,8 @@
             "role": null,
             "writable": true,
             "mnemonicSet": true,
+            "vaultConfigured": false,
+            "vaultLocked": false,
             "mnemonic": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
             "writers": [],
             "epoch": 1
@@ -181,6 +191,8 @@
           "role": null,
           "writable": true,
           "mnemonicSet": true,
+          "vaultConfigured": false,
+          "vaultLocked": false,
           "mnemonic": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
           "writers": [],
           "epoch": 1
@@ -213,6 +225,8 @@
             "role": null,
             "writable": true,
             "mnemonicSet": true,
+            "vaultConfigured": false,
+            "vaultLocked": false,
             "mnemonic": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
             "writers": [],
             "epoch": 1
@@ -228,6 +242,8 @@
           "role": null,
           "writable": true,
           "mnemonicSet": true,
+          "vaultConfigured": false,
+          "vaultLocked": false,
           "mnemonic": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
           "writers": [],
           "epoch": 1
@@ -260,6 +276,8 @@
             "role": null,
             "writable": true,
             "mnemonicSet": true,
+            "vaultConfigured": false,
+            "vaultLocked": false,
             "mnemonic": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art",
             "writers": [],
             "epoch": 1
@@ -275,6 +293,8 @@
           "role": null,
           "writable": true,
           "mnemonicSet": true,
+          "vaultConfigured": false,
+          "vaultLocked": false,
           "mnemonic": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art",
           "writers": [],
           "epoch": 1
@@ -303,6 +323,8 @@
             "role": null,
             "writable": true,
             "mnemonicSet": false,
+            "vaultConfigured": false,
+            "vaultLocked": false,
             "mnemonic": "",
             "writers": [],
             "epoch": 1
@@ -322,6 +344,8 @@
           "role": null,
           "writable": true,
           "mnemonicSet": false,
+          "vaultConfigured": false,
+          "vaultLocked": false,
           "mnemonic": "",
           "writers": [],
           "epoch": 1
@@ -345,6 +369,8 @@
             "role": null,
             "writable": true,
             "mnemonicSet": false,
+            "vaultConfigured": false,
+            "vaultLocked": false,
             "writers": [],
             "epoch": 1
           }
@@ -359,6 +385,8 @@
           "role": null,
           "writable": true,
           "mnemonicSet": false,
+          "vaultConfigured": false,
+          "vaultLocked": false,
           "mnemonic": "",
           "writers": [],
           "epoch": 1
@@ -383,6 +411,8 @@
             "role": null,
             "writable": true,
             "mnemonicSet": false,
+            "vaultConfigured": false,
+            "vaultLocked": false,
             "mnemonic": "",
             "writers": [],
             "epoch": 1
@@ -402,6 +432,8 @@
           "role": null,
           "writable": true,
           "mnemonicSet": false,
+          "vaultConfigured": false,
+          "vaultLocked": false,
           "mnemonic": "",
           "writers": [],
           "epoch": 1
@@ -425,6 +457,8 @@
             "role": null,
             "writable": true,
             "mnemonicSet": false,
+            "vaultConfigured": false,
+            "vaultLocked": false,
             "writers": [],
             "epoch": 1
           }
@@ -439,6 +473,8 @@
           "role": null,
           "writable": true,
           "mnemonicSet": false,
+          "vaultConfigured": false,
+          "vaultLocked": false,
           "mnemonic": "",
           "writers": [],
           "epoch": 1
@@ -462,6 +498,8 @@
             "role": null,
             "writable": true,
             "mnemonicSet": false,
+            "vaultConfigured": false,
+            "vaultLocked": false,
             "writers": [],
             "epoch": 1
           }
@@ -484,6 +522,8 @@
           "role": null,
           "writable": true,
           "mnemonicSet": false,
+          "vaultConfigured": false,
+          "vaultLocked": false,
           "mnemonic": "",
           "writers": [],
           "epoch": 1
@@ -507,6 +547,8 @@
             "role": null,
             "writable": true,
             "mnemonicSet": false,
+            "vaultConfigured": false,
+            "vaultLocked": false,
             "writers": [],
             "epoch": 1
           }
@@ -525,6 +567,8 @@
           "role": null,
           "writable": true,
           "mnemonicSet": false,
+          "vaultConfigured": false,
+          "vaultLocked": false,
           "mnemonic": "",
           "writers": [],
           "epoch": 1
@@ -548,6 +592,8 @@
             "role": null,
             "writable": true,
             "mnemonicSet": false,
+            "vaultConfigured": false,
+            "vaultLocked": false,
             "writers": [],
             "epoch": 1
           }
@@ -566,6 +612,8 @@
           "role": null,
           "writable": true,
           "mnemonicSet": false,
+          "vaultConfigured": false,
+          "vaultLocked": false,
           "mnemonic": "",
           "writers": [],
           "epoch": 1
@@ -589,6 +637,8 @@
             "role": null,
             "writable": true,
             "mnemonicSet": false,
+            "vaultConfigured": false,
+            "vaultLocked": false,
             "writers": [],
             "epoch": 1
           }
@@ -607,6 +657,8 @@
           "role": null,
           "writable": true,
           "mnemonicSet": false,
+          "vaultConfigured": false,
+          "vaultLocked": false,
           "mnemonic": "",
           "writers": [],
           "epoch": 1
@@ -630,6 +682,8 @@
             "role": null,
             "writable": true,
             "mnemonicSet": false,
+            "vaultConfigured": false,
+            "vaultLocked": false,
             "writers": [],
             "epoch": 1
           }
@@ -648,6 +702,8 @@
           "role": null,
           "writable": true,
           "mnemonicSet": false,
+          "vaultConfigured": false,
+          "vaultLocked": false,
           "mnemonic": "",
           "writers": [],
           "epoch": 1
@@ -684,6 +740,8 @@
           "role": null,
           "writable": true,
           "mnemonicSet": false,
+          "vaultConfigured": false,
+          "vaultLocked": false,
           "mnemonic": "",
           "writers": [],
           "epoch": 1
@@ -723,6 +781,8 @@
           "role": null,
           "writable": true,
           "mnemonicSet": false,
+          "vaultConfigured": false,
+          "vaultLocked": false,
           "mnemonic": "",
           "writers": [],
           "epoch": 1
@@ -759,6 +819,8 @@
           "role": null,
           "writable": true,
           "mnemonicSet": false,
+          "vaultConfigured": false,
+          "vaultLocked": false,
           "mnemonic": "",
           "writers": [],
           "epoch": 1
@@ -788,6 +850,8 @@
           "role": null,
           "writable": true,
           "mnemonicSet": false,
+          "vaultConfigured": false,
+          "vaultLocked": false,
           "mnemonic": "",
           "writers": [],
           "epoch": 1
@@ -815,6 +879,8 @@
             "role": null,
             "writable": true,
             "mnemonicSet": true,
+            "vaultConfigured": false,
+            "vaultLocked": false,
             "writers": [],
             "epoch": 1,
             "epochKey": "5293118103e314f45fed62314c77c87a6ed3705bd5794b90ce900a6305540d72",
@@ -831,6 +897,8 @@
           "role": null,
           "writable": true,
           "mnemonicSet": true,
+          "vaultConfigured": false,
+          "vaultLocked": false,
           "mnemonic": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
           "writers": [],
           "epoch": 1,
@@ -861,6 +929,8 @@
             "role": null,
             "writable": true,
             "mnemonicSet": true,
+            "vaultConfigured": false,
+            "vaultLocked": false,
             "writers": [],
             "epoch": 3,
             "epochKey": "327f5961e828c865d53ef17221fea8f7d12c8e7c2fb3c64d590dd3f2048b1f95",
@@ -877,6 +947,8 @@
           "role": null,
           "writable": true,
           "mnemonicSet": true,
+          "vaultConfigured": false,
+          "vaultLocked": false,
           "mnemonic": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
           "writers": [],
           "epoch": 3,
@@ -903,6 +975,8 @@
             "role": null,
             "writable": true,
             "mnemonicSet": true,
+            "vaultConfigured": false,
+            "vaultLocked": false,
             "writers": [],
             "epoch": 4,
             "epochKey": "94ebe4da19e82595202b4a37c875fc2135f66a34544f67d09d93d6109d5d5a60",
@@ -918,6 +992,8 @@
             "role": null,
             "writable": true,
             "mnemonicSet": true,
+            "vaultConfigured": false,
+            "vaultLocked": false,
             "mnemonic": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
             "writers": [],
             "epoch": 4,
@@ -935,6 +1011,8 @@
           "role": null,
           "writable": true,
           "mnemonicSet": true,
+          "vaultConfigured": false,
+          "vaultLocked": false,
           "mnemonic": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
           "writers": [],
           "epoch": 4,
@@ -963,6 +1041,8 @@
             "role": "writer",
             "writable": false,
             "mnemonicSet": true,
+            "vaultConfigured": false,
+            "vaultLocked": false,
             "writers": [],
             "epoch": 2
           }
@@ -977,6 +1057,8 @@
           "role": "writer",
           "writable": false,
           "mnemonicSet": true,
+          "vaultConfigured": false,
+          "vaultLocked": false,
           "mnemonic": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
           "writers": [],
           "epoch": 2
@@ -1000,6 +1082,8 @@
             "role": null,
             "writable": true,
             "mnemonicSet": true,
+            "vaultConfigured": false,
+            "vaultLocked": false,
             "writers": [],
             "epoch": 1
           }
@@ -1018,6 +1102,8 @@
           "role": null,
           "writable": true,
           "mnemonicSet": true,
+          "vaultConfigured": false,
+          "vaultLocked": false,
           "mnemonic": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
           "writers": [],
           "epoch": 1
@@ -1050,6 +1136,8 @@
             "role": null,
             "writable": true,
             "mnemonicSet": true,
+            "vaultConfigured": false,
+            "vaultLocked": false,
             "mnemonic": "legal winner thank year wave sausage worth useful legal winner thank yellow",
             "writers": [],
             "epoch": 1
@@ -1069,6 +1157,8 @@
           "role": null,
           "writable": true,
           "mnemonicSet": true,
+          "vaultConfigured": false,
+          "vaultLocked": false,
           "mnemonic": "legal winner thank year wave sausage worth useful legal winner thank yellow",
           "writers": [],
           "epoch": 1
@@ -1102,6 +1192,8 @@
           "role": null,
           "writable": true,
           "mnemonicSet": true,
+          "vaultConfigured": false,
+          "vaultLocked": false,
           "mnemonic": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
           "writers": [],
           "epoch": 1
@@ -1177,6 +1269,8 @@
             "role": null,
             "writable": true,
             "mnemonicSet": true,
+            "vaultConfigured": false,
+            "vaultLocked": false,
             "writers": [],
             "epoch": 1,
             "epochKey": "5293118103e314f45fed62314c77c87a6ed3705bd5794b90ce900a6305540d72",
@@ -1205,6 +1299,8 @@
           "role": null,
           "writable": true,
           "mnemonicSet": true,
+          "vaultConfigured": false,
+          "vaultLocked": false,
           "mnemonic": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
           "writers": [],
           "epoch": 1,
@@ -1245,6 +1341,8 @@
             "role": "writer",
             "writable": false,
             "mnemonicSet": true,
+            "vaultConfigured": false,
+            "vaultLocked": false,
             "mnemonic": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
             "writers": [],
             "epoch": 1,
@@ -1272,6 +1370,8 @@
           "role": "writer",
           "writable": false,
           "mnemonicSet": true,
+          "vaultConfigured": false,
+          "vaultLocked": false,
           "mnemonic": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
           "writers": [],
           "epoch": 1,
@@ -1322,6 +1422,8 @@
           "role": null,
           "writable": true,
           "mnemonicSet": true,
+          "vaultConfigured": false,
+          "vaultLocked": false,
           "mnemonic": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
           "writers": [],
           "epoch": 1
@@ -1401,6 +1503,8 @@
           "role": null,
           "writable": false,
           "mnemonicSet": true,
+          "vaultConfigured": false,
+          "vaultLocked": false,
           "mnemonic": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
           "writers": [],
           "epoch": 1,
@@ -1448,6 +1552,8 @@
             "role": null,
             "writable": false,
             "mnemonicSet": true,
+            "vaultConfigured": false,
+            "vaultLocked": false,
             "writers": [],
             "epoch": 2,
             "epochKey": "a156923ab19939b669dc63ed141141edfa8fa6d5debb32ed441b743caae86ad2",
@@ -1478,6 +1584,8 @@
           "role": null,
           "writable": false,
           "mnemonicSet": true,
+          "vaultConfigured": false,
+          "vaultLocked": false,
           "mnemonic": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
           "writers": [],
           "epoch": 1,
@@ -1537,6 +1645,8 @@
             "role": null,
             "writable": true,
             "mnemonicSet": true,
+            "vaultConfigured": false,
+            "vaultLocked": false,
             "writers": [],
             "epoch": 2,
             "epochKey": "a156923ab19939b669dc63ed141141edfa8fa6d5debb32ed441b743caae86ad2",
@@ -1562,6 +1672,8 @@
           "role": null,
           "writable": true,
           "mnemonicSet": true,
+          "vaultConfigured": false,
+          "vaultLocked": false,
           "mnemonic": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
           "writers": [],
           "epoch": 1,
@@ -1604,6 +1716,8 @@
             "role": null,
             "writable": true,
             "mnemonicSet": true,
+            "vaultConfigured": false,
+            "vaultLocked": false,
             "writers": [],
             "epoch": 7,
             "epochKey": "a864cf30a5a3b0ad74107b0217c1328cee7073a6d48793003d623bf1e260e358",
@@ -1633,6 +1747,8 @@
           "role": null,
           "writable": true,
           "mnemonicSet": true,
+          "vaultConfigured": false,
+          "vaultLocked": false,
           "mnemonic": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
           "writers": [],
           "epoch": 5,
@@ -1678,6 +1794,8 @@
           "role": null,
           "writable": true,
           "mnemonicSet": false,
+          "vaultConfigured": false,
+          "vaultLocked": false,
           "mnemonic": "",
           "writers": [],
           "epoch": 1
@@ -1723,6 +1841,8 @@
           "role": null,
           "writable": true,
           "mnemonicSet": false,
+          "vaultConfigured": false,
+          "vaultLocked": false,
           "mnemonic": "",
           "writers": [],
           "epoch": 1
@@ -1774,6 +1894,8 @@
           "role": null,
           "writable": true,
           "mnemonicSet": false,
+          "vaultConfigured": false,
+          "vaultLocked": false,
           "mnemonic": "",
           "writers": [],
           "epoch": 1
@@ -1981,6 +2103,8 @@
           "role": null,
           "writable": true,
           "mnemonicSet": true,
+          "vaultConfigured": false,
+          "vaultLocked": false,
           "mnemonic": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
           "writers": [],
           "epoch": 1
@@ -2025,6 +2149,8 @@
           "role": null,
           "writable": true,
           "mnemonicSet": false,
+          "vaultConfigured": false,
+          "vaultLocked": false,
           "mnemonic": "",
           "writers": [],
           "epoch": 1
@@ -2064,6 +2190,8 @@
           "role": null,
           "writable": true,
           "mnemonicSet": true,
+          "vaultConfigured": false,
+          "vaultLocked": false,
           "mnemonic": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
           "writers": [],
           "epoch": 1
@@ -2096,6 +2224,8 @@
             "role": null,
             "writable": true,
             "mnemonicSet": true,
+            "vaultConfigured": false,
+            "vaultLocked": false,
             "writers": [],
             "epoch": 1,
             "epochKey": "aebfc88176259cc5c302daa63f16b774d8fb4b64534a7d1f495013d566e6d0db",
@@ -2116,6 +2246,8 @@
           "role": null,
           "writable": true,
           "mnemonicSet": true,
+          "vaultConfigured": false,
+          "vaultLocked": false,
           "mnemonic": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
           "writers": [],
           "epoch": 1,
@@ -2156,6 +2288,8 @@
           "role": null,
           "writable": true,
           "mnemonicSet": true,
+          "vaultConfigured": false,
+          "vaultLocked": false,
           "mnemonic": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
           "writers": [],
           "epoch": 1,
@@ -2185,6 +2319,8 @@
             "role": null,
             "writable": true,
             "mnemonicSet": false,
+            "vaultConfigured": false,
+            "vaultLocked": false,
             "writers": [],
             "epoch": 1
           }
@@ -2203,6 +2339,8 @@
           "role": null,
           "writable": true,
           "mnemonicSet": false,
+          "vaultConfigured": false,
+          "vaultLocked": false,
           "mnemonic": "",
           "writers": [],
           "epoch": 1
@@ -2230,6 +2368,8 @@
             "role": "mod",
             "writable": false,
             "mnemonicSet": true,
+            "vaultConfigured": false,
+            "vaultLocked": false,
             "writers": [],
             "epoch": 9,
             "epochKey": "ff565177b2ae462491f533ba6504de5504a24e8863a273a4f2460ca3fabbecc7",
@@ -2249,6 +2389,8 @@
             "role": "mod",
             "writable": false,
             "mnemonicSet": true,
+            "vaultConfigured": false,
+            "vaultLocked": false,
             "mnemonic": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
             "writers": [],
             "epoch": 9,
@@ -2266,6 +2408,8 @@
           "role": "mod",
           "writable": false,
           "mnemonicSet": true,
+          "vaultConfigured": false,
+          "vaultLocked": false,
           "mnemonic": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
           "writers": [],
           "epoch": 9,
