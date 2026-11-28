@@ -394,6 +394,17 @@ pub fn format_watch_uri(entry: &WatchEntry, source: &str, source_kind: &str) -> 
     )
 }
 
+/// `formatMetaUri`: a metadata channel link (`peartube://meta/<64hex>[?name=...]`).
+pub fn format_meta_uri(key: &str, alias: &str) -> String {
+    let k = js_trim(key).to_lowercase();
+    let name = clean_text(Some(alias), "");
+    if name.is_empty() {
+        format!("peartube://meta/{k}")
+    } else {
+        format!("peartube://meta/{k}?name={}", encode_uri_component(&name))
+    }
+}
+
 /// Input of `formatReceiverUri`; every field defaults to empty/false.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -446,6 +457,10 @@ pub enum ParsedUri {
     Source {
         key: String,
         kind: &'static str,
+        alias: String,
+    },
+    Meta {
+        key: String,
         alias: String,
     },
     Access {
@@ -533,6 +548,18 @@ pub fn parse_uri(input: &str) -> Result<ParsedUri, UriError> {
             Ok(ParsedUri::Source {
                 key,
                 kind: "channel",
+                alias: clean_text(first_truthy(&q, &["name", "alias"]), ""),
+            })
+        }
+        "meta" => {
+            let key = body.to_lowercase();
+            if !is_hex64(&key) {
+                return Err(UriError::new(
+                    "Metadata channel key must be 64 hex characters",
+                ));
+            }
+            Ok(ParsedUri::Meta {
+                key,
                 alias: clean_text(first_truthy(&q, &["name", "alias"]), ""),
             })
         }
@@ -779,6 +806,9 @@ pub fn decode_op(value: impl AsRef<[u8]>) -> Option<Value> {
         "epoch" if safe_uint(op.get("epoch")).is_some_and(|e| e >= 1) => Some(op),
         "claim" if str_matches(op.get("sig"), is_hex128) => Some(op),
         "grant" if str_matches(op.get("writer"), is_hex64) && valid_role(op.get("role")) => {
+            if op.get("indexer").is_some_and(|v| !v.is_boolean()) {
+                return None;
+            }
             Some(op)
         }
         "revoke" if str_matches(op.get("writer"), is_hex64) => Some(op),

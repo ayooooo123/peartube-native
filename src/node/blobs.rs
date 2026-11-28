@@ -243,6 +243,14 @@ pub trait BlobHost: Send + Sync {
     fn free_bytes(&self) -> Option<u64>;
     fn flush(&self) -> SendFuture<'_, ()>;
     fn compact(&self, policy: Compact) -> SendFuture<'_, ()>;
+    /// Registers an owned video core's discovery key under the primary channel scope.
+    fn register_owned_disc(&self, _disc: [u8; 32]) {}
+    /// Registers a live slot/channel core under the primary channel scope.
+    fn register_channel_core(&self, _core: &hypercore::Core) {}
+    /// Registers an announced blob key under the primary channel scope.
+    fn register_channel_blob_key(&self, _key: [u8; 32]) {}
+    /// Registers an opened blob core under `watch:<hex>` plus its known scopes.
+    fn register_blob_core(&self, _core: &hypercore::Core, _key: [u8; 32]) {}
 }
 
 /// How the storage engine should compact. The engine maps this to RocksDB exactly as the JS
@@ -547,6 +555,7 @@ where
     ) -> Result<Self, BlobsError> {
         let mut slots: Vec<Slot> = Vec::new();
         let shared = store.get(StoreGetOptions::name("blobs")).await?;
+        host.register_channel_core(shared.core());
         slots.push(Slot {
             key: *shared.key(),
             session: Arc::new(shared),
@@ -562,6 +571,7 @@ where
                 }
                 continue;
             }
+            host.register_channel_core(session.core());
             slots.push(Slot {
                 key: *session.key(),
                 session: Arc::new(session),
@@ -1030,9 +1040,12 @@ where
 
     fn register_owned(&self, key: [u8; 32], meta: OwnedMeta) {
         let disc = hypercore::crypto::discovery_key(&key);
-        let mut ledger = lock(&self.inner.ledger);
-        ledger.owned.insert(key, meta);
-        ledger.owned_by_discovery.insert(disc, key);
+        {
+            let mut ledger = lock(&self.inner.ledger);
+            ledger.owned.insert(key, meta);
+            ledger.owned_by_discovery.insert(disc, key);
+        }
+        self.inner.host.register_owned_disc(disc);
     }
 
     fn drop_owned(&self, key: &[u8; 32]) {
@@ -1416,6 +1429,7 @@ where
             let Some(blobs) = parse_hex32(&announce.blobs) else {
                 continue;
             };
+            self.inner.host.register_channel_blob_key(blobs);
             if key.split('/').nth(1) == Some(&writer_hex)
                 && !self.inner.slot_set.contains(&blobs)
                 && seen.insert(blobs)
@@ -1495,7 +1509,11 @@ where
                     .map(|s| s.session.clone());
                 let session = match slot {
                     Some(session) => session,
-                    None => Arc::new(self.open_key(*key, false).await?),
+                    None => {
+                        let session = Arc::new(self.open_key(*key, false).await?);
+                        self.inner.host.register_blob_core(session.core(), *key);
+                        session
+                    }
                 };
                 let mut cores = lock(&self.inner.cores);
                 cores.next_seq += 1;

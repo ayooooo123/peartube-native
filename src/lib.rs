@@ -40,3 +40,10 @@ pub mod traffic;
 pub mod wire {
     include!(concat!(env!("OUT_DIR"), "/peartube_wire.rs"));
 }
+pub mod meta_http;
+pub mod meta_image;
+pub mod meta_mirror;
+pub mod meta_peer;
+pub mod meta_transcode;
+pub mod meta_tsv;
+pub mod meta_wire;

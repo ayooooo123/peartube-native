@@ -9,18 +9,18 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use autobee::Autobee;
 use autobee::types::Key;
 use corestore::Corestore;
 use hyperbee::Bee;
-use protomux_wakeup::WakeupSwarm;
 use serde_json::{Value, json};
 
 use super::api::{DiscoveredSource, Removed, Source, SourceSpec};
 use super::apply::Apply;
+use super::replication::ScopedReplication;
 use crate::protocol::{clean_text, decode_op, is_system_view_key};
 
 /// A view read waits at most this long for one block (`createReadStream({ timeout: 5_000 })`).
@@ -86,14 +86,38 @@ pub struct Item {
 }
 
 /// The persisted/merged catalog snapshot of a channel.
-#[derive(Default)]
 struct Cache {
     entries: Vec<Item>,
+    by_id: HashMap<String, Vec<Item>>,
+    by_sub: HashMap<String, Value>,
     discovered: Vec<DiscoveredSource>,
+    discovered_by_sub: HashMap<String, DiscoveredSource>,
     hydrated: bool,
+    keys_registered: bool,
     synced_at: u64,
     cached_rev: i64,
+    view_key: String,
     view_version: i64,
+    view_fork: i64,
+}
+
+impl Default for Cache {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            by_id: HashMap::new(),
+            by_sub: HashMap::new(),
+            discovered: Vec::new(),
+            discovered_by_sub: HashMap::new(),
+            hydrated: false,
+            keys_registered: false,
+            synced_at: 0,
+            cached_rev: -1,
+            view_key: String::new(),
+            view_version: -1,
+            view_fork: -1,
+        }
+    }
 }
 
 /// One followed channel.
@@ -103,6 +127,7 @@ pub struct SourceRecord {
     cache: Mutex<Cache>,
     bee: Mutex<Option<Arc<Autobee>>>,
     opening: tokio::sync::Mutex<()>,
+    refresh_gate: tokio::sync::Mutex<()>,
     pub touched_at: AtomicU64,
     rev: AtomicU64,
 }
@@ -110,6 +135,14 @@ pub struct SourceRecord {
 impl SourceRecord {
     pub fn entries(&self) -> Vec<Item> {
         lock(&self.cache).entries.clone()
+    }
+
+    pub fn entries_for_id(&self, id: &str) -> Vec<Item> {
+        lock(&self.cache).by_id.get(id).cloned().unwrap_or_default()
+    }
+
+    pub fn entry_by_sub(&self, sub: &str) -> Option<Value> {
+        lock(&self.cache).by_sub.get(sub).cloned()
     }
 
     pub fn discovered(&self) -> Vec<DiscoveredSource> {
@@ -142,6 +175,10 @@ impl SourceRecord {
         lock(&self.bee).clone()
     }
 
+    fn bump_rev(&self) {
+        self.rev.fetch_add(1, Ordering::AcqRel);
+    }
+
     fn touch(&self, clock: &AtomicU64) {
         let at = clock.fetch_add(1, Ordering::AcqRel) + 1;
         self.touched_at.store(at, Ordering::Release);
@@ -171,6 +208,7 @@ impl SourceRecord {
             }
         }
         cache.entries = items.into_values().collect();
+        rebuild_indexes(&mut cache);
         if cache.discovered != discovered {
             cache.discovered = discovered.to_vec();
         }
@@ -178,17 +216,29 @@ impl SourceRecord {
     }
 }
 
+fn rebuild_indexes(cache: &mut Cache) {
+    cache.by_id.clear();
+    cache.by_sub.clear();
+    for item in &cache.entries {
+        cache.by_sub.insert(item.sub.clone(), item.entry.clone());
+        if let Some(id) = item.entry.get("id").and_then(Value::as_str) {
+            cache
+                .by_id
+                .entry(id.to_owned())
+                .or_default()
+                .push(item.clone());
+        }
+    }
+}
+
 /// What the pool needs from the node.
 pub struct SourcesDeps {
     pub store: Corestore,
-    /// The node's wakeup swarm, shared with the primary channel: one pairing
-    /// owner per connection (`channel.js` passes `ctx.channel.wakeup`).
-    pub wakeup: Arc<WakeupSwarm>,
+    pub replication: Arc<ScopedReplication>,
     pub closing: Arc<AtomicBool>,
     pub update: Arc<dyn Fn() + Send + Sync>,
     pub join_topic: Arc<dyn Fn(&str) + Send + Sync>,
     pub leave_topic: Arc<dyn Fn(String) + Send + Sync>,
-    pub attach_wakeup: Arc<dyn Fn(Arc<Autobee>) + Send + Sync>,
     pub make_apply: Arc<dyn Fn(&str) -> Apply + Send + Sync>,
     pub flush: FlushHook,
     pub release_landing: ReleaseLandingHook,
@@ -267,6 +317,7 @@ impl Sources {
                 cache: Mutex::new(Cache::default()),
                 bee: Mutex::new(None),
                 opening: tokio::sync::Mutex::new(()),
+                refresh_gate: tokio::sync::Mutex::new(()),
                 touched_at: AtomicU64::new(0),
                 rev: AtomicU64::new(0),
             });
@@ -347,7 +398,58 @@ impl Sources {
         let mut cache = lock(&record.cache);
         cache.hydrated = true;
         cache.cached_rev = 0;
+        let cached_view_key = saved
+            .get("viewKey")
+            .and_then(Value::as_str)
+            .filter(|text| crate::protocol::is_hex64(&text.to_ascii_lowercase()))
+            .map(|text| text.to_ascii_lowercase())
+            .unwrap_or_default();
+        let cached_view_version = saved
+            .get("viewVersion")
+            .and_then(Value::as_i64)
+            .filter(|version| *version > 0)
+            .unwrap_or(-1);
+        let cached_view_fork = saved
+            .get("viewFork")
+            .and_then(Value::as_i64)
+            .filter(|fork| *fork >= 0)
+            .unwrap_or(0);
+        if !cached_view_key.is_empty() {
+            cache.view_key = cached_view_key;
+            cache.view_version = cached_view_version;
+            cache.view_fork = cached_view_fork;
+        } else {
+            cache.view_key.clear();
+            cache.view_version = -1;
+            cache.view_fork = -1;
+        }
         cache.synced_at = saved.get("syncedAt").and_then(Value::as_u64).unwrap_or(0);
+    }
+
+    fn register_cached_keys(&self, record: &SourceRecord) {
+        let keys: Vec<String> = {
+            let mut cache = lock(&record.cache);
+            if cache.keys_registered {
+                return;
+            }
+            cache.keys_registered = true;
+            cache
+                .entries
+                .iter()
+                .filter_map(|item| {
+                    item.entry
+                        .get("blobs")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                })
+                .collect()
+        };
+        let scope_id = format!("channel:{}", record.key);
+        for blob_hex in keys {
+            if let Some(blob_key) = parse_hex32(&blob_hex) {
+                self.deps.replication.register_key(blob_key, &scope_id);
+            }
+        }
     }
 
     pub fn get(&self, key: &str) -> Option<Arc<SourceRecord>> {
@@ -389,28 +491,45 @@ impl Sources {
             return None;
         }
         let primary = parse_hex32(&record.key)?;
-        let namespace = self.deps.store.namespace(format!("channel:{}", record.key));
+        let scope_id = format!("channel:{}", record.key);
+        let namespace = self.deps.store.namespace(scope_id.clone());
         let apply = (self.deps.make_apply)(&record.key);
-        let bee = Autobee::open_with_wakeup(
-            &namespace,
-            Some(primary),
-            Arc::new(HandlersWrap(apply)),
-            self.deps.wakeup.clone(),
-        )
-        .await
-        .ok()?;
-        if self.deps.closing.load(Ordering::Acquire) {
+        let wakeup = self.deps.replication.wakeup_for(&scope_id);
+        let bee_cell: Arc<OnceLock<Arc<Autobee>>> = Arc::new(OnceLock::new());
+        let handlers = Arc::new(HandlersWrap {
+            apply,
+            record: record.clone(),
+            replication: self.deps.replication.clone(),
+            scope_id: scope_id.clone(),
+            bee: bee_cell.clone(),
+        });
+        let bee = Autobee::open_with_wakeup(&namespace, Some(primary), handlers, wakeup)
+            .await
+            .ok()?;
+        let _ = bee_cell.set(bee.clone());
+        let still_followed = self
+            .get(&record.key)
+            .is_some_and(|current| Arc::ptr_eq(&current, &record));
+        if self.deps.closing.load(Ordering::Acquire) || !still_followed {
             let _ = bee.close().await;
+            self.deps.replication.destroy_wakeup(&scope_id);
             return None;
         }
+        self.deps
+            .replication
+            .register_topic(hypercore::crypto::discovery_key(&bee.key), &scope_id);
+        self.deps
+            .replication
+            .register_bee(&scope_id, bee.clone())
+            .await;
         *lock(&record.bee) = Some(bee.clone());
         lock(&self.active).insert(record.key.clone());
         if touch {
             record.touch(&self.clock);
         }
         lock(&record.cache).cached_rev = -1;
-        (self.deps.join_topic)(&format!("channel:{}", record.key));
-        (self.deps.attach_wakeup)(bee.clone());
+        self.register_cached_keys(&record);
+        (self.deps.join_topic)(&scope_id);
         // `sources.js`: hold this namespace's `findingPeers` while the topic lookups answer, so
         // the bee's first `update()` waits for a peer instead of concluding against whatever
         // spoke last. The flush is bounded so an unanswerable topic costs nothing, and private
@@ -453,13 +572,32 @@ impl Sources {
     }
 
     async fn hibernate_with(&self, record: &Arc<SourceRecord>, purge: bool) {
+        let scope_id = format!("channel:{}", record.key);
+        let should_refresh = if !self.deps.closing.load(Ordering::Acquire) {
+            record.bee().is_some_and(|bee| {
+                let (head_key, head_ver, head_fork) =
+                    view_head_info(bee.view.view()).unwrap_or_else(|| (String::new(), -1, -1));
+                let rev = record.rev.load(Ordering::Acquire) as i64;
+                let cache = lock(&record.cache);
+                rev != cache.cached_rev
+                    || cache.view_key != head_key
+                    || cache.view_version != head_ver
+                    || cache.view_fork != head_fork
+            })
+        } else {
+            false
+        };
+        if should_refresh {
+            let _ = self.refresh_with(&record.key, false, false).await;
+        }
         let old = lock(&record.bee).take();
         if old.is_some() {
             lock(&self.active).remove(&record.key);
-            (self.deps.leave_topic)(format!("channel:{}", record.key));
+            (self.deps.leave_topic)(scope_id.clone());
             if let Some(bee) = old {
                 let _ = bee.close().await;
             }
+            self.deps.replication.destroy_wakeup(&scope_id);
         }
         // The landing follows the Autobee: a sleeping channel keeps its landed cores only until
         // they are whole, and an unfollowed one purges them (the view and system cores go back to
@@ -479,23 +617,33 @@ impl Sources {
 
     /// `refreshSourceCache(src)`.
     pub async fn refresh(&self, key: &str, force: bool) -> bool {
-        self.refresh_entries(key, force).await.is_some()
+        self.refresh_with(key, true, force).await
     }
 
-    /// Refreshes the saved snapshot and returns this scan's authoritative awake view.
-    pub(crate) async fn refresh_entries(&self, key: &str, force: bool) -> Option<Vec<Item>> {
-        let record = self.get(key)?;
-        if self.deps.closing.load(Ordering::Acquire) {
-            return None;
+    /// Serialized per-channel refresh: uses incremental view diff when safe, else a clean full
+    /// scan with `merge: false` so deletions never turn into zombies.
+    pub(crate) async fn refresh_with(&self, key: &str, wait_sync: bool, force: bool) -> bool {
+        let Some(record) = self.get(key) else {
+            return false;
+        };
+        if self.deps.closing.load(Ordering::Acquire) || !record.active() {
+            return false;
         }
-        let bee = record.bee()?;
+        let _gate = record.refresh_gate.lock().await;
+        self.run_refresh(&record, wait_sync, force).await
+    }
+
+    async fn run_refresh(&self, record: &Arc<SourceRecord>, wait_sync: bool, force: bool) -> bool {
+        if self.deps.closing.load(Ordering::Acquire) {
+            return false;
+        }
+        let Some(bee) = record.bee() else {
+            return false;
+        };
         if force {
             if record.hydrated() {
                 record.touch(&self.clock);
             }
-            // A channel we already hold is a refresh: let the topic lookups answer first, or
-            // `update()` returns at once against whatever peer spoke last. This is throttled
-            // across the node — paying it per channel would stall rotating a large library.
             let now = now_ms();
             let last = self.last_flush_at.load(Ordering::Acquire);
             if record.hydrated() && now.saturating_sub(last) > FLUSH_INTERVAL_MS {
@@ -503,41 +651,115 @@ impl Sources {
                 let flush = (self.deps.flush)();
                 let _ = tokio::time::timeout(FLUSH_TIMEOUT, flush).await;
             }
-            // Autobee goes quiet once a writer looks whole against the first hint it heard, and
-            // the publisher's coupler skips announcing a core this peer already has open — so a
-            // follower that met a partial peer first stays partial forever. Asking again makes
-            // the publisher answer with its real length, which reactivates the writer.
             bee.wakeup.request_lookup();
             let _ = tokio::time::timeout(Duration::from_secs(2), bee.update()).await;
-        } else {
+        } else if wait_sync {
             let _ = tokio::time::timeout(Duration::from_secs(1), bee.update()).await;
         }
-        let (entries, discovered) = match self.scan(&record, &bee).await {
-            Ok(scan) => scan,
-            Err(_) => {
-                // A sparse landing ends at the read timeout: keep what this record already holds
-                // and mark it for a rescan instead of clearing a cache this scan cannot replace.
-                lock(&record.cache).cached_rev = -1;
-                return None;
-            }
+        if self.deps.closing.load(Ordering::Acquire) || !record.active() {
+            return false;
+        }
+        let Ok(snap) = bee.view.view().snapshot().await else {
+            return false;
         };
-        let changed = record.index(&entries, &discovered, true);
+        let rev_snap = record.rev.load(Ordering::Acquire) as i64;
+        let (cur_key, version, fork) =
+            view_head_info(&snap).unwrap_or_else(|| (String::new(), 0, 0));
+        if version == 0 {
+            let mut cache = lock(&record.cache);
+            if cache.hydrated {
+                cache.cached_rev = -1;
+            }
+            return false;
+        }
+        let (same_head, can_diff, prev_version) = {
+            let cache = lock(&record.cache);
+            let same = !cur_key.is_empty()
+                && cache.view_key == cur_key
+                && cache.view_version == version
+                && cache.view_fork == fork;
+            let diff = cache.hydrated
+                && !cur_key.is_empty()
+                && cache.view_key == cur_key
+                && cache.view_fork == fork
+                && cache.view_version > 0
+                && version > cache.view_version;
+            (cache.hydrated && same, diff, cache.view_version)
+        };
+        if same_head {
+            lock(&record.cache).cached_rev = rev_snap;
+            return true;
+        }
+        if can_diff
+            && let Some(head) = snap.head()
+            && let Some(changed) = try_incremental_diff(
+                &snap,
+                head,
+                prev_version as u64,
+                record,
+                &self.deps.replication,
+            )
+            .await
+        {
+            self.commit_sync(record, rev_snap, cur_key, version, fork, changed);
+            return true;
+        }
+        let (entries, discovered, discovered_by_sub) =
+            match scan_view_full(&snap, &record.key).await {
+                Ok(scan) => scan,
+                Err(_) => {
+                    lock(&record.cache).cached_rev = -1;
+                    return false;
+                }
+            };
+        let scope_id = format!("channel:{}", record.key);
+        for item in &entries {
+            if let Some(blob_key) = item
+                .entry
+                .get("blobs")
+                .and_then(Value::as_str)
+                .and_then(parse_hex32)
+            {
+                self.deps.replication.register_key(blob_key, &scope_id);
+            }
+        }
+        let changed = record.index(&entries, &discovered, false);
         {
             let mut cache = lock(&record.cache);
-            cache.view_version = cache.view_version.saturating_add(1);
-            cache.cached_rev = record.rev.load(Ordering::Acquire) as i64;
-            if !entries.is_empty() || !discovered.is_empty() {
-                cache.hydrated = true;
-            }
+            cache.discovered_by_sub = discovered_by_sub;
+            cache.keys_registered = true;
+        }
+        self.commit_sync(record, rev_snap, cur_key, version, fork, changed);
+        true
+    }
+
+    fn commit_sync(
+        &self,
+        record: &SourceRecord,
+        rev_snap: i64,
+        view_key: String,
+        view_version: i64,
+        view_fork: i64,
+        changed: bool,
+    ) {
+        let should_notify = {
+            let mut cache = lock(&record.cache);
+            let moved = cache.view_version >= 0
+                && (cache.view_version != view_version
+                    || cache.view_key != view_key
+                    || cache.view_fork != view_fork);
+            cache.cached_rev = rev_snap;
+            cache.view_key = view_key;
+            cache.view_version = view_version;
+            cache.view_fork = view_fork;
+            cache.hydrated = true;
             cache.synced_at = now_ms();
-        }
-        if lock(&record.cache).hydrated {
-            self.dirty.store(true, Ordering::Release);
-        }
-        if changed {
+            changed || moved
+        };
+        self.dirty.store(true, Ordering::Release);
+        if should_notify {
             (self.deps.update)();
         }
-        Some(entries)
     }
 
     /// `addSource(spec, wake)`.
@@ -689,6 +911,9 @@ impl Sources {
                 record.key.clone(),
                 json!({
                     "syncedAt": cache.synced_at,
+                    "viewKey": cache.view_key,
+                    "viewVersion": cache.view_version,
+                    "viewFork": cache.view_fork.max(0),
                     "entries": entries,
                     "discovered": cache.discovered,
                 }),
@@ -734,6 +959,168 @@ impl Sources {
     }
 }
 
+fn view_head_info(view: &Bee) -> Option<(String, i64, i64)> {
+    let head = view.head()?;
+    Some((hex(&head.key), head.length as i64, 0))
+}
+
+fn block_needs_full_scan(block: &hyperbee::Block) -> bool {
+    const OP_DEL: u8 = 2;
+    const OP_COHORT: u8 = 3;
+    // A block with no newly inserted keys, a deletion delta, or a compacted cohort rebuild
+    // (`DeltaArray::flush` replaces a shrinking node's deltas with an `OP_COHORT` rebuild)
+    // may have removed keys; fall back to a clean full scan with `merge = false`.
+    if block.keys.is_empty() || !block.cohorts.is_empty() {
+        return true;
+    }
+    block.tree.iter().any(|tree| {
+        tree.keys
+            .iter()
+            .any(|d| d.kind == OP_DEL || d.kind == OP_COHORT)
+            || tree
+                .children
+                .iter()
+                .any(|d| d.kind == OP_DEL || d.kind == OP_COHORT)
+    })
+}
+
+/// Fast incremental view sync when `prev_version < head.length` on the same view core with no
+/// B-tree deletions (`OP_DEL`) or cohort compactions (`OP_COHORT`). Any deletion, compaction,
+/// sparse missing block, timeout, or chain mismatch returns `None` so the caller performs a clean
+/// full scan (`merge = false`).
+async fn try_incremental_diff(
+    snap: &Bee,
+    head: hyperbee::Head,
+    prev_version: u64,
+    record: &SourceRecord,
+    replication: &ScopedReplication,
+) -> Option<bool> {
+    let mut stream = snap
+        .changes_with_options(Some(head), 16, hypercore::GetOptions::default())
+        .await
+        .ok()?;
+    let mut changed_keys: HashSet<Vec<u8>> = HashSet::new();
+    let mut reached_prev = false;
+    while let Some(change) = tokio::time::timeout(SCAN_TIMEOUT, stream.next())
+        .await
+        .ok()?
+        .ok()?
+    {
+        for block in &change.batch {
+            if block_needs_full_scan(block) {
+                return None;
+            }
+            for key_data in &block.keys {
+                changed_keys.insert(key_data.key.to_vec());
+            }
+        }
+        let Some(tail) = change.tail else {
+            break;
+        };
+        if tail.key == head.key && tail.length == prev_version {
+            reached_prev = true;
+            break;
+        }
+        if tail.key != head.key || tail.length < prev_version {
+            return None;
+        }
+    }
+    if !reached_prev {
+        return None;
+    }
+    apply_incremental_keys(snap, &changed_keys, record, replication).await
+}
+
+async fn apply_incremental_keys(
+    snap: &Bee,
+    keys: &HashSet<Vec<u8>>,
+    record: &SourceRecord,
+    replication: &ScopedReplication,
+) -> Option<bool> {
+    let mut resolved: Vec<(String, Option<Value>)> = Vec::with_capacity(keys.len());
+    for key in keys {
+        let sub = String::from_utf8_lossy(key).into_owned();
+        if !sub.starts_with("source/") && is_system_view_key(&sub) {
+            continue;
+        }
+        let entry = tokio::time::timeout(SCAN_TIMEOUT, snap.get(key))
+            .await
+            .ok()?
+            .ok()?;
+        let op = entry.and_then(|node| decode_op(node.value));
+        resolved.push((sub, op));
+    }
+    let scope_id = format!("channel:{}", record.key);
+    let mut cache = lock(&record.cache);
+    let mut changed = false;
+    let mut touched_disc = false;
+    let mut items: HashMap<String, Item> = std::mem::take(&mut cache.entries)
+        .into_iter()
+        .map(|item| (item.sub.clone(), item))
+        .collect();
+    for (sub, op) in resolved {
+        if sub.starts_with("source/") {
+            if let Some(op) = op
+                && op.get("type").and_then(Value::as_str) == Some("source")
+            {
+                let source_key = op
+                    .get("sourceKey")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                let fallback: String = source_key.chars().take(12).collect();
+                let item = DiscoveredSource {
+                    key: source_key,
+                    kind: "channel".to_owned(),
+                    title: clean_text(op.get("title").and_then(Value::as_str), &fallback),
+                    via: record.key.clone(),
+                };
+                cache.discovered_by_sub.insert(sub, item);
+                touched_disc = true;
+                changed = true;
+            } else if cache.discovered_by_sub.remove(&sub).is_some() {
+                touched_disc = true;
+                changed = true;
+            }
+            continue;
+        }
+        if let Some(op) = op
+            && op.get("type").and_then(Value::as_str) == Some("announce")
+        {
+            if let Some(blob_key) = op
+                .get("blobs")
+                .and_then(Value::as_str)
+                .and_then(parse_hex32)
+            {
+                replication.register_key(blob_key, &scope_id);
+            }
+            let item = Item {
+                sub: sub.clone(),
+                entry: op,
+            };
+            if items
+                .get(&sub)
+                .is_none_or(|existing| existing.entry != item.entry)
+            {
+                items.insert(sub, item);
+                changed = true;
+            }
+        } else if items.remove(&sub).is_some() {
+            changed = true;
+        }
+    }
+    cache.entries = items.into_values().collect();
+    rebuild_indexes(&mut cache);
+    if touched_disc {
+        let mut by_key: HashMap<String, DiscoveredSource> = HashMap::new();
+        for item in cache.discovered_by_sub.values() {
+            by_key.insert(item.key.clone(), item.clone());
+        }
+        cache.discovered = by_key.into_values().collect();
+    }
+    Some(changed)
+}
+
 /// `scanChannelView(view, viaKey)`: one pass over a channel view.
 ///
 /// Every block read waits at most [`SCAN_TIMEOUT`]: a landed view can be sparse where nobody
@@ -742,8 +1129,24 @@ pub async fn scan_view(
     view: &Bee,
     via: &str,
 ) -> Result<(Vec<Item>, Vec<DiscoveredSource>), ScanError> {
+    let (entries, discovered, _) = scan_view_full(view, via).await?;
+    Ok((entries, discovered))
+}
+
+async fn scan_view_full(
+    view: &Bee,
+    via: &str,
+) -> Result<
+    (
+        Vec<Item>,
+        Vec<DiscoveredSource>,
+        HashMap<String, DiscoveredSource>,
+    ),
+    ScanError,
+> {
     let mut entries = Vec::new();
     let mut discovered = Vec::new();
+    let mut discovered_by_sub = HashMap::new();
     let mut stream = view.range(hyperbee::RangeOptions::default());
     loop {
         let next = match tokio::time::timeout(SCAN_TIMEOUT, stream.next()).await {
@@ -763,15 +1166,15 @@ pub async fn scan_view(
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_owned();
-                discovered.push(DiscoveredSource {
-                    key: source_key.clone(),
+                let fallback: String = source_key.chars().take(12).collect();
+                let item = DiscoveredSource {
+                    key: source_key,
                     kind: "channel".to_owned(),
-                    title: clean_text(
-                        op.get("title").and_then(Value::as_str),
-                        &source_key[..source_key.len().min(12)],
-                    ),
+                    title: clean_text(op.get("title").and_then(Value::as_str), &fallback),
                     via: via.to_owned(),
-                });
+                };
+                discovered.push(item.clone());
+                discovered_by_sub.insert(sub, item);
             }
         } else if !is_system_view_key(&sub)
             && let Some(op) = decode_op(node.value)
@@ -780,11 +1183,17 @@ pub async fn scan_view(
             entries.push(Item { sub, entry: op });
         }
     }
-    Ok((entries, discovered))
+    Ok((entries, discovered, discovered_by_sub))
 }
 
 /// `Apply` as a `Handlers`, for a followed channel.
-struct HandlersWrap(Apply);
+struct HandlersWrap {
+    apply: Apply,
+    record: Arc<SourceRecord>,
+    replication: Arc<ScopedReplication>,
+    scope_id: String,
+    bee: Arc<OnceLock<Arc<Autobee>>>,
+}
 
 impl autobee::apply_view::Handlers for HandlersWrap {
     fn apply<'a, 'b>(
@@ -793,7 +1202,7 @@ impl autobee::apply_view::Handlers for HandlersWrap {
         view: &'a hyperbee::Bee,
         host: &'a autobee::apply_calls::ApplyCalls<'a, 'b>,
     ) -> autobee::apply_calls::BoxFuture<'a, autobee::apply_calls::Result<()>> {
-        self.0.apply(nodes, view, host)
+        self.apply.apply(nodes, view, host)
     }
 
     fn is_trusted<'a>(
@@ -801,7 +1210,7 @@ impl autobee::apply_view::Handlers for HandlersWrap {
         key: &'a Key,
         reference: Option<&'a hyperbee::Bee>,
     ) -> std::pin::Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
-        self.0.is_trusted(key, reference)
+        self.apply.is_trusted(key, reference)
     }
 
     fn update<'a>(
@@ -809,11 +1218,19 @@ impl autobee::apply_view::Handlers for HandlersWrap {
         view: &'a hyperbee::Bee,
         changes: &'a autobee::updates::Changes,
     ) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
-        self.0.update(view, changes)
+        self.record.bump_rev();
+        if let Some(bee) = self.bee.get().cloned() {
+            let replication = self.replication.clone();
+            let scope_id = self.scope_id.clone();
+            tokio::spawn(async move {
+                replication.sync_bee_cores(&scope_id, &bee).await;
+            });
+        }
+        self.apply.update(view, changes)
     }
 
     fn has_update(&self) -> bool {
-        self.0.has_update()
+        true
     }
 }
 
@@ -839,6 +1256,7 @@ mod tests {
             cache: Mutex::new(Cache::default()),
             bee: Mutex::new(None),
             opening: tokio::sync::Mutex::new(()),
+            refresh_gate: tokio::sync::Mutex::new(()),
             touched_at: AtomicU64::new(0),
             rev: AtomicU64::new(0),
         };

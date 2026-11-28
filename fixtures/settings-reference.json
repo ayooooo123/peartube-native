@@ -7,7 +7,10 @@
     "bootstrap": [],
     "lanDiscovery": true,
     "privateRouting": false,
-    "cacheMaxGb": 10
+    "cacheMaxGb": 10,
+    "metaSources": [],
+    "p2pOnlyMetadata": false,
+    "seedFullMetadata": false
   },
   "appSettings": [
     {
@@ -23,7 +26,10 @@
         "bootstrap": [],
         "lanDiscovery": true,
         "privateRouting": false,
-        "cacheMaxGb": 10
+        "cacheMaxGb": 10,
+        "metaSources": [],
+        "p2pOnlyMetadata": false,
+        "seedFullMetadata": false
       }
     },
     {
@@ -61,7 +67,10 @@
         "bootstrap": [],
         "lanDiscovery": true,
         "privateRouting": false,
-        "cacheMaxGb": 10
+        "cacheMaxGb": 10,
+        "metaSources": [],
+        "p2pOnlyMetadata": false,
+        "seedFullMetadata": false
       }
     },
     {
@@ -79,7 +88,10 @@
         "bootstrap": [],
         "lanDiscovery": true,
         "privateRouting": false,
-        "cacheMaxGb": 10
+        "cacheMaxGb": 10,
+        "metaSources": [],
+        "p2pOnlyMetadata": false,
+        "seedFullMetadata": false
       }
     },
     {
@@ -97,7 +109,10 @@
         "bootstrap": [],
         "lanDiscovery": true,
         "privateRouting": false,
-        "cacheMaxGb": 10
+        "cacheMaxGb": 10,
+        "metaSources": [],
+        "p2pOnlyMetadata": false,
+        "seedFullMetadata": false
       }
     },
     {
@@ -115,7 +130,10 @@
         "bootstrap": [],
         "lanDiscovery": true,
         "privateRouting": false,
-        "cacheMaxGb": 10
+        "cacheMaxGb": 10,
+        "metaSources": [],
+        "p2pOnlyMetadata": false,
+        "seedFullMetadata": false
       }
     },
     {
@@ -133,7 +151,10 @@
         "bootstrap": [],
         "lanDiscovery": true,
         "privateRouting": false,
-        "cacheMaxGb": 10
+        "cacheMaxGb": 10,
+        "metaSources": [],
+        "p2pOnlyMetadata": false,
+        "seedFullMetadata": false
       }
     },
     {
@@ -151,7 +172,10 @@
         "bootstrap": [],
         "lanDiscovery": true,
         "privateRouting": false,
-        "cacheMaxGb": 10
+        "cacheMaxGb": 10,
+        "metaSources": [],
+        "p2pOnlyMetadata": false,
+        "seedFullMetadata": false
       }
     },
     {
@@ -169,7 +193,10 @@
         "bootstrap": [],
         "lanDiscovery": true,
         "privateRouting": false,
-        "cacheMaxGb": 10
+        "cacheMaxGb": 10,
+        "metaSources": [],
+        "p2pOnlyMetadata": false,
+        "seedFullMetadata": false
       }
     },
     {
@@ -232,7 +259,10 @@
         "bootstrap": [],
         "lanDiscovery": true,
         "privateRouting": false,
-        "cacheMaxGb": 10
+        "cacheMaxGb": 10,
+        "metaSources": [],
+        "p2pOnlyMetadata": false,
+        "seedFullMetadata": false
       }
     },
     {
@@ -265,7 +295,10 @@
         "bootstrap": [],
         "lanDiscovery": true,
         "privateRouting": false,
-        "cacheMaxGb": 10
+        "cacheMaxGb": 10,
+        "metaSources": [],
+        "p2pOnlyMetadata": false,
+        "seedFullMetadata": false
       }
     },
     {
@@ -297,7 +330,10 @@
         "bootstrap": [],
         "lanDiscovery": true,
         "privateRouting": false,
-        "cacheMaxGb": 10
+        "cacheMaxGb": 10,
+        "metaSources": [],
+        "p2pOnlyMetadata": false,
+        "seedFullMetadata": false
       }
     },
     {
@@ -326,7 +362,10 @@
         "bootstrap": [],
         "lanDiscovery": true,
         "privateRouting": false,
-        "cacheMaxGb": 10
+        "cacheMaxGb": 10,
+        "metaSources": [],
+        "p2pOnlyMetadata": false,
+        "seedFullMetadata": false
       }
     },
     {
@@ -355,7 +394,10 @@
         "bootstrap": [],
         "lanDiscovery": true,
         "privateRouting": false,
-        "cacheMaxGb": 10
+        "cacheMaxGb": 10,
+        "metaSources": [],
+        "p2pOnlyMetadata": false,
+        "seedFullMetadata": false
       }
     },
     {
@@ -381,7 +423,10 @@
         "bootstrap": [],
         "lanDiscovery": true,
         "privateRouting": false,
-        "cacheMaxGb": 10
+        "cacheMaxGb": 10,
+        "metaSources": [],
+        "p2pOnlyMetadata": false,
+        "seedFullMetadata": false
       }
     },
     {
@@ -418,7 +463,10 @@
         "bootstrap": [],
         "lanDiscovery": true,
         "privateRouting": false,
-        "cacheMaxGb": 10
+        "cacheMaxGb": 10,
+        "metaSources": [],
+        "p2pOnlyMetadata": false,
+        "seedFullMetadata": false
       }
     },
     {
@@ -475,7 +523,10 @@
         "bootstrap": [],
         "lanDiscovery": true,
         "privateRouting": false,
-        "cacheMaxGb": 10
+        "cacheMaxGb": 10,
+        "metaSources": [],
+        "p2pOnlyMetadata": false,
+        "seedFullMetadata": false
       }
     },
     {
@@ -523,7 +574,10 @@
         "bootstrap": [],
         "lanDiscovery": true,
         "privateRouting": false,
-        "cacheMaxGb": 10
+        "cacheMaxGb": 10,
+        "metaSources": [],
+        "p2pOnlyMetadata": false,
+        "seedFullMetadata": false
       }
     },
     {
@@ -550,7 +604,10 @@
         "bootstrap": [],
         "lanDiscovery": true,
         "privateRouting": false,
-        "cacheMaxGb": 10
+        "cacheMaxGb": 10,
+        "metaSources": [],
+        "p2pOnlyMetadata": false,
+        "seedFullMetadata": false
       }
     },
     {
@@ -583,7 +640,10 @@
         "bootstrap": [],
         "lanDiscovery": true,
         "privateRouting": false,
-        "cacheMaxGb": 10
+        "cacheMaxGb": 10,
+        "metaSources": [],
+        "p2pOnlyMetadata": false,
+        "seedFullMetadata": false
       }
     },
     {
@@ -616,7 +676,10 @@
         "bootstrap": [],
         "lanDiscovery": true,
         "privateRouting": false,
-        "cacheMaxGb": 10
+        "cacheMaxGb": 10,
+        "metaSources": [],
+        "p2pOnlyMetadata": false,
+        "seedFullMetadata": false
       }
     },
     {
@@ -649,7 +712,10 @@
         "bootstrap": [],
         "lanDiscovery": true,
         "privateRouting": false,
-        "cacheMaxGb": 10
+        "cacheMaxGb": 10,
+        "metaSources": [],
+        "p2pOnlyMetadata": false,
+        "seedFullMetadata": false
       }
     },
     {
@@ -684,7 +750,10 @@
         "bootstrap": [],
         "lanDiscovery": true,
         "privateRouting": false,
-        "cacheMaxGb": 10
+        "cacheMaxGb": 10,
+        "metaSources": [],
+        "p2pOnlyMetadata": false,
+        "seedFullMetadata": false
       }
     },
     {
@@ -720,7 +789,10 @@
         "bootstrap": [],
         "lanDiscovery": true,
         "privateRouting": false,
-        "cacheMaxGb": 10
+        "cacheMaxGb": 10,
+        "metaSources": [],
+        "p2pOnlyMetadata": false,
+        "seedFullMetadata": false
       }
     },
     {
@@ -746,7 +818,10 @@
         "bootstrap": [],
         "lanDiscovery": true,
         "privateRouting": false,
-        "cacheMaxGb": 10
+        "cacheMaxGb": 10,
+        "metaSources": [],
+        "p2pOnlyMetadata": false,
+        "seedFullMetadata": false
       }
     },
     {
@@ -767,7 +842,10 @@
         "bootstrap": [],
         "lanDiscovery": true,
         "privateRouting": false,
-        "cacheMaxGb": 10
+        "cacheMaxGb": 10,
+        "metaSources": [],
+        "p2pOnlyMetadata": false,
+        "seedFullMetadata": false
       }
     },
     {
@@ -788,7 +866,10 @@
         "bootstrap": [],
         "lanDiscovery": true,
         "privateRouting": false,
-        "cacheMaxGb": 10
+        "cacheMaxGb": 10,
+        "metaSources": [],
+        "p2pOnlyMetadata": false,
+        "seedFullMetadata": false
       }
     },
     {
@@ -808,7 +889,10 @@
         "bootstrap": [],
         "lanDiscovery": true,
         "privateRouting": false,
-        "cacheMaxGb": 10
+        "cacheMaxGb": 10,
+        "metaSources": [],
+        "p2pOnlyMetadata": false,
+        "seedFullMetadata": false
       }
     },
     {
@@ -832,7 +916,10 @@
         "bootstrap": [],
         "lanDiscovery": true,
         "privateRouting": false,
-        "cacheMaxGb": 10
+        "cacheMaxGb": 10,
+        "metaSources": [],
+        "p2pOnlyMetadata": false,
+        "seedFullMetadata": false
       }
     },
     {
@@ -862,7 +949,10 @@
         ],
         "lanDiscovery": true,
         "privateRouting": false,
-        "cacheMaxGb": 10
+        "cacheMaxGb": 10,
+        "metaSources": [],
+        "p2pOnlyMetadata": false,
+        "seedFullMetadata": false
       }
     },
     {
@@ -922,7 +1012,10 @@
         "bootstrap": [],
         "lanDiscovery": true,
         "privateRouting": false,
-        "cacheMaxGb": 10
+        "cacheMaxGb": 10,
+        "metaSources": [],
+        "p2pOnlyMetadata": false,
+        "seedFullMetadata": false
       }
     },
     {
@@ -940,7 +1033,10 @@
         "bootstrap": [],
         "lanDiscovery": true,
         "privateRouting": false,
-        "cacheMaxGb": 10
+        "cacheMaxGb": 10,
+        "metaSources": [],
+        "p2pOnlyMetadata": false,
+        "seedFullMetadata": false
       }
     },
     {
@@ -985,7 +1081,10 @@
         "bootstrap": [],
         "lanDiscovery": true,
         "privateRouting": false,
-        "cacheMaxGb": 10
+        "cacheMaxGb": 10,
+        "metaSources": [],
+        "p2pOnlyMetadata": false,
+        "seedFullMetadata": false
       }
     },
     {
@@ -1003,7 +1102,10 @@
         "bootstrap": [],
         "lanDiscovery": true,
         "privateRouting": false,
-        "cacheMaxGb": 10
+        "cacheMaxGb": 10,
+        "metaSources": [],
+        "p2pOnlyMetadata": false,
+        "seedFullMetadata": false
       }
     },
     {
@@ -1022,7 +1124,10 @@
         "bootstrap": [],
         "lanDiscovery": true,
         "privateRouting": false,
-        "cacheMaxGb": 10
+        "cacheMaxGb": 10,
+        "metaSources": [],
+        "p2pOnlyMetadata": false,
+        "seedFullMetadata": false
       }
     },
     {
@@ -1040,7 +1145,10 @@
         "bootstrap": [],
         "lanDiscovery": true,
         "privateRouting": false,
-        "cacheMaxGb": 10
+        "cacheMaxGb": 10,
+        "metaSources": [],
+        "p2pOnlyMetadata": false,
+        "seedFullMetadata": false
       }
     },
     {
@@ -1058,7 +1166,10 @@
         "bootstrap": [],
         "lanDiscovery": false,
         "privateRouting": false,
-        "cacheMaxGb": 10
+        "cacheMaxGb": 10,
+        "metaSources": [],
+        "p2pOnlyMetadata": false,
+        "seedFullMetadata": false
       }
     },
     {
@@ -1076,7 +1187,10 @@
         "bootstrap": [],
         "lanDiscovery": false,
         "privateRouting": false,
-        "cacheMaxGb": 10
+        "cacheMaxGb": 10,
+        "metaSources": [],
+        "p2pOnlyMetadata": false,
+        "seedFullMetadata": false
       }
     },
     {
@@ -1094,7 +1208,10 @@
         "bootstrap": [],
         "lanDiscovery": true,
         "privateRouting": false,
-        "cacheMaxGb": 10
+        "cacheMaxGb": 10,
+        "metaSources": [],
+        "p2pOnlyMetadata": false,
+        "seedFullMetadata": false
       }
     },
     {
@@ -1112,7 +1229,10 @@
         "bootstrap": [],
         "lanDiscovery": true,
         "privateRouting": true,
-        "cacheMaxGb": 10
+        "cacheMaxGb": 10,
+        "metaSources": [],
+        "p2pOnlyMetadata": false,
+        "seedFullMetadata": false
       }
     },
     {
@@ -1130,7 +1250,10 @@
         "bootstrap": [],
         "lanDiscovery": true,
         "privateRouting": false,
-        "cacheMaxGb": 5
+        "cacheMaxGb": 5,
+        "metaSources": [],
+        "p2pOnlyMetadata": false,
+        "seedFullMetadata": false
       }
     },
     {
@@ -1148,7 +1271,10 @@
         "bootstrap": [],
         "lanDiscovery": true,
         "privateRouting": false,
-        "cacheMaxGb": 7
+        "cacheMaxGb": 7,
+        "metaSources": [],
+        "p2pOnlyMetadata": false,
+        "seedFullMetadata": false
       }
     },
     {
@@ -1166,7 +1292,10 @@
         "bootstrap": [],
         "lanDiscovery": true,
         "privateRouting": false,
-        "cacheMaxGb": 0
+        "cacheMaxGb": 0,
+        "metaSources": [],
+        "p2pOnlyMetadata": false,
+        "seedFullMetadata": false
       }
     },
     {
@@ -1184,7 +1313,10 @@
         "bootstrap": [],
         "lanDiscovery": true,
         "privateRouting": false,
-        "cacheMaxGb": 12
+        "cacheMaxGb": 12,
+        "metaSources": [],
+        "p2pOnlyMetadata": false,
+        "seedFullMetadata": false
       }
     },
     {
@@ -1202,7 +1334,10 @@
         "bootstrap": [],
         "lanDiscovery": true,
         "privateRouting": false,
-        "cacheMaxGb": 10
+        "cacheMaxGb": 10,
+        "metaSources": [],
+        "p2pOnlyMetadata": false,
+        "seedFullMetadata": false
       }
     },
     {
@@ -1220,7 +1355,10 @@
         "bootstrap": [],
         "lanDiscovery": true,
         "privateRouting": false,
-        "cacheMaxGb": 10
+        "cacheMaxGb": 10,
+        "metaSources": [],
+        "p2pOnlyMetadata": false,
+        "seedFullMetadata": false
       }
     },
     {
@@ -1238,7 +1376,10 @@
         "bootstrap": [],
         "lanDiscovery": true,
         "privateRouting": false,
-        "cacheMaxGb": 0
+        "cacheMaxGb": 0,
+        "metaSources": [],
+        "p2pOnlyMetadata": false,
+        "seedFullMetadata": false
       }
     },
     {
@@ -1256,7 +1397,10 @@
         "bootstrap": [],
         "lanDiscovery": true,
         "privateRouting": false,
-        "cacheMaxGb": 0
+        "cacheMaxGb": 0,
+        "metaSources": [],
+        "p2pOnlyMetadata": false,
+        "seedFullMetadata": false
       }
     },
     {
@@ -1274,7 +1418,10 @@
         "bootstrap": [],
         "lanDiscovery": true,
         "privateRouting": false,
-        "cacheMaxGb": 1
+        "cacheMaxGb": 1,
+        "metaSources": [],
+        "p2pOnlyMetadata": false,
+        "seedFullMetadata": false
       }
     },
     {
@@ -1343,7 +1490,10 @@
         ],
         "lanDiscovery": false,
         "privateRouting": true,
-        "cacheMaxGb": 20
+        "cacheMaxGb": 20,
+        "metaSources": [],
+        "p2pOnlyMetadata": false,
+        "seedFullMetadata": false
       }
     }
   ],
@@ -1373,7 +1523,10 @@
         ],
         "lanDiscovery": false,
         "privateRouting": true,
-        "cacheMaxGb": 20
+        "cacheMaxGb": 20,
+        "metaSources": [],
+        "p2pOnlyMetadata": false,
+        "seedFullMetadata": false
       },
       "trackersDir": "/var/peartube/trackers",
       "defaultFolder": ".peartube",
@@ -1402,7 +1555,10 @@
         ],
         "lan": false,
         "privateRouting": true,
-        "cacheMaxGb": 20
+        "cacheMaxGb": 20,
+        "metaSources": [],
+        "p2pOnlyMetadata": false,
+        "seedFullMetadata": false
       }
     },
     {
@@ -1430,7 +1586,10 @@
         ],
         "lanDiscovery": false,
         "privateRouting": true,
-        "cacheMaxGb": 20
+        "cacheMaxGb": 20,
+        "metaSources": [],
+        "p2pOnlyMetadata": false,
+        "seedFullMetadata": false
       },
       "trackersDir": "/var//peartube/trackers/",
       "defaultFolder": "sub",
@@ -1459,7 +1618,10 @@
         ],
         "lan": false,
         "privateRouting": true,
-        "cacheMaxGb": 20
+        "cacheMaxGb": 20,
+        "metaSources": [],
+        "p2pOnlyMetadata": false,
+        "seedFullMetadata": false
       }
     },
     {
@@ -1472,7 +1634,10 @@
         "bootstrap": [],
         "lanDiscovery": true,
         "privateRouting": false,
-        "cacheMaxGb": 10
+        "cacheMaxGb": 10,
+        "metaSources": [],
+        "p2pOnlyMetadata": false,
+        "seedFullMetadata": false
       },
       "trackersDir": "/data/trackers",
       "defaultFolder": "peartube-android",
@@ -1486,7 +1651,10 @@
         "bootstrap": null,
         "lan": true,
         "privateRouting": false,
-        "cacheMaxGb": 10
+        "cacheMaxGb": 10,
+        "metaSources": [],
+        "p2pOnlyMetadata": false,
+        "seedFullMetadata": false
       }
     },
     {
@@ -1499,7 +1667,10 @@
         "bootstrap": [],
         "lanDiscovery": true,
         "privateRouting": false,
-        "cacheMaxGb": 10
+        "cacheMaxGb": 10,
+        "metaSources": [],
+        "p2pOnlyMetadata": false,
+        "seedFullMetadata": false
       },
       "trackersDir": "/data/trackers",
       "defaultFolder": ".peartube",
@@ -1513,7 +1684,10 @@
         "bootstrap": null,
         "lan": true,
         "privateRouting": false,
-        "cacheMaxGb": 10
+        "cacheMaxGb": 10,
+        "metaSources": [],
+        "p2pOnlyMetadata": false,
+        "seedFullMetadata": false
       }
     },
     {
@@ -1532,7 +1706,10 @@
         "bootstrap": [],
         "lanDiscovery": true,
         "privateRouting": false,
-        "cacheMaxGb": 10
+        "cacheMaxGb": 10,
+        "metaSources": [],
+        "p2pOnlyMetadata": false,
+        "seedFullMetadata": false
       },
       "trackersDir": "/data/trackers",
       "defaultFolder": "peartube",
@@ -1552,7 +1729,10 @@
         "bootstrap": null,
         "lan": true,
         "privateRouting": false,
-        "cacheMaxGb": 10
+        "cacheMaxGb": 10,
+        "metaSources": [],
+        "p2pOnlyMetadata": false,
+        "seedFullMetadata": false
       }
     },
     {
@@ -1565,7 +1745,10 @@
         "bootstrap": [],
         "lanDiscovery": true,
         "privateRouting": false,
-        "cacheMaxGb": 10
+        "cacheMaxGb": 10,
+        "metaSources": [],
+        "p2pOnlyMetadata": false,
+        "seedFullMetadata": false
       },
       "trackersDir": "/data/trackers",
       "defaultFolder": "peartube",
@@ -1579,7 +1762,10 @@
         "bootstrap": null,
         "lan": true,
         "privateRouting": false,
-        "cacheMaxGb": 10
+        "cacheMaxGb": 10,
+        "metaSources": [],
+        "p2pOnlyMetadata": false,
+        "seedFullMetadata": false
       }
     },
     {
@@ -1592,7 +1778,10 @@
         "bootstrap": [],
         "lanDiscovery": true,
         "privateRouting": false,
-        "cacheMaxGb": 4096
+        "cacheMaxGb": 4096,
+        "metaSources": [],
+        "p2pOnlyMetadata": false,
+        "seedFullMetadata": false
       },
       "trackersDir": "/relay/trackers",
       "defaultFolder": "relay",
@@ -1606,7 +1795,10 @@
         "bootstrap": null,
         "lan": true,
         "privateRouting": false,
-        "cacheMaxGb": 4096
+        "cacheMaxGb": 4096,
+        "metaSources": [],
+        "p2pOnlyMetadata": false,
+        "seedFullMetadata": false
       }
     }
   ],
@@ -1841,6 +2033,38 @@
                 "envSet": false,
                 "value": "https://v3-cinemeta.strem.io"
               },
+              "metaSources": {
+                "type": "keys",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_META_SOURCES",
+                "envSet": false,
+                "value": []
+              },
+              "p2pOnlyMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_P2P_ONLY_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "seedFullMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_SEED_FULL_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "autoMirrorMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_AUTO_MIRROR_METADATA",
+                "envSet": false,
+                "value": false
+              },
               "slskUser": {
                 "type": "text",
                 "live": true,
@@ -1944,6 +2168,10 @@
             "hiverelayUploadMbps": "50",
             "rechunk": "false",
             "cinemetaUrl": "\"https://v3-cinemeta.strem.io\"",
+            "metaSources": "[]",
+            "p2pOnlyMetadata": "false",
+            "seedFullMetadata": "false",
+            "autoMirrorMetadata": "false",
             "slskUser": "\"\"",
             "slskPass": "\"\"",
             "slskServer": "\"vps.slsknet.org:2271\"",
@@ -2172,6 +2400,38 @@
             "env": "PEARTUBE_CINEMETA_URL",
             "envSet": false,
             "value": "https://v3-cinemeta.strem.io"
+          },
+          "metaSources": {
+            "type": "keys",
+            "live": true,
+            "source": "default",
+            "env": "PEARTUBE_META_SOURCES",
+            "envSet": false,
+            "value": []
+          },
+          "p2pOnlyMetadata": {
+            "type": "bool",
+            "live": true,
+            "source": "default",
+            "env": "PEARTUBE_P2P_ONLY_METADATA",
+            "envSet": false,
+            "value": false
+          },
+          "seedFullMetadata": {
+            "type": "bool",
+            "live": true,
+            "source": "default",
+            "env": "PEARTUBE_SEED_FULL_METADATA",
+            "envSet": false,
+            "value": false
+          },
+          "autoMirrorMetadata": {
+            "type": "bool",
+            "live": true,
+            "source": "default",
+            "env": "PEARTUBE_AUTO_MIRROR_METADATA",
+            "envSet": false,
+            "value": false
           },
           "slskUser": {
             "type": "text",
@@ -2470,6 +2730,38 @@
                 "envSet": false,
                 "value": "https://v3-cinemeta.strem.io"
               },
+              "metaSources": {
+                "type": "keys",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_META_SOURCES",
+                "envSet": false,
+                "value": []
+              },
+              "p2pOnlyMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_P2P_ONLY_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "seedFullMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_SEED_FULL_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "autoMirrorMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_AUTO_MIRROR_METADATA",
+                "envSet": false,
+                "value": false
+              },
               "slskUser": {
                 "type": "text",
                 "live": true,
@@ -2573,6 +2865,10 @@
             "hiverelayUploadMbps": "50",
             "rechunk": "false",
             "cinemetaUrl": "\"https://v3-cinemeta.strem.io\"",
+            "metaSources": "[]",
+            "p2pOnlyMetadata": "false",
+            "seedFullMetadata": "false",
+            "autoMirrorMetadata": "false",
             "slskUser": "\"\"",
             "slskPass": "\"\"",
             "slskServer": "\"vps.slsknet.org:2271\"",
@@ -2810,6 +3106,38 @@
             "env": "PEARTUBE_CINEMETA_URL",
             "envSet": false,
             "value": "https://v3-cinemeta.strem.io"
+          },
+          "metaSources": {
+            "type": "keys",
+            "live": true,
+            "source": "default",
+            "env": "PEARTUBE_META_SOURCES",
+            "envSet": false,
+            "value": []
+          },
+          "p2pOnlyMetadata": {
+            "type": "bool",
+            "live": true,
+            "source": "default",
+            "env": "PEARTUBE_P2P_ONLY_METADATA",
+            "envSet": false,
+            "value": false
+          },
+          "seedFullMetadata": {
+            "type": "bool",
+            "live": true,
+            "source": "default",
+            "env": "PEARTUBE_SEED_FULL_METADATA",
+            "envSet": false,
+            "value": false
+          },
+          "autoMirrorMetadata": {
+            "type": "bool",
+            "live": true,
+            "source": "default",
+            "env": "PEARTUBE_AUTO_MIRROR_METADATA",
+            "envSet": false,
+            "value": false
           },
           "slskUser": {
             "type": "text",
@@ -3103,6 +3431,38 @@
                 "envSet": false,
                 "value": "https://v3-cinemeta.strem.io"
               },
+              "metaSources": {
+                "type": "keys",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_META_SOURCES",
+                "envSet": false,
+                "value": []
+              },
+              "p2pOnlyMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_P2P_ONLY_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "seedFullMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_SEED_FULL_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "autoMirrorMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_AUTO_MIRROR_METADATA",
+                "envSet": false,
+                "value": false
+              },
               "slskUser": {
                 "type": "text",
                 "live": true,
@@ -3376,6 +3736,38 @@
             "env": "PEARTUBE_CINEMETA_URL",
             "envSet": false,
             "value": "https://v3-cinemeta.strem.io"
+          },
+          "metaSources": {
+            "type": "keys",
+            "live": true,
+            "source": "default",
+            "env": "PEARTUBE_META_SOURCES",
+            "envSet": false,
+            "value": []
+          },
+          "p2pOnlyMetadata": {
+            "type": "bool",
+            "live": true,
+            "source": "default",
+            "env": "PEARTUBE_P2P_ONLY_METADATA",
+            "envSet": false,
+            "value": false
+          },
+          "seedFullMetadata": {
+            "type": "bool",
+            "live": true,
+            "source": "default",
+            "env": "PEARTUBE_SEED_FULL_METADATA",
+            "envSet": false,
+            "value": false
+          },
+          "autoMirrorMetadata": {
+            "type": "bool",
+            "live": true,
+            "source": "default",
+            "env": "PEARTUBE_AUTO_MIRROR_METADATA",
+            "envSet": false,
+            "value": false
           },
           "slskUser": {
             "type": "text",
@@ -3662,6 +4054,38 @@
                 "envSet": false,
                 "value": "https://v3-cinemeta.strem.io"
               },
+              "metaSources": {
+                "type": "keys",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_META_SOURCES",
+                "envSet": false,
+                "value": []
+              },
+              "p2pOnlyMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_P2P_ONLY_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "seedFullMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_SEED_FULL_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "autoMirrorMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_AUTO_MIRROR_METADATA",
+                "envSet": false,
+                "value": false
+              },
               "slskUser": {
                 "type": "text",
                 "live": true,
@@ -3946,6 +4370,38 @@
                 "envSet": false,
                 "value": "https://v3-cinemeta.strem.io"
               },
+              "metaSources": {
+                "type": "keys",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_META_SOURCES",
+                "envSet": false,
+                "value": []
+              },
+              "p2pOnlyMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_P2P_ONLY_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "seedFullMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_SEED_FULL_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "autoMirrorMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_AUTO_MIRROR_METADATA",
+                "envSet": false,
+                "value": false
+              },
               "slskUser": {
                 "type": "text",
                 "live": true,
@@ -4222,6 +4678,38 @@
                 "env": "PEARTUBE_CINEMETA_URL",
                 "envSet": false,
                 "value": "https://v3-cinemeta.strem.io"
+              },
+              "metaSources": {
+                "type": "keys",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_META_SOURCES",
+                "envSet": false,
+                "value": []
+              },
+              "p2pOnlyMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_P2P_ONLY_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "seedFullMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_SEED_FULL_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "autoMirrorMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_AUTO_MIRROR_METADATA",
+                "envSet": false,
+                "value": false
               },
               "slskUser": {
                 "type": "text",
@@ -4504,6 +4992,38 @@
             "env": "PEARTUBE_CINEMETA_URL",
             "envSet": false,
             "value": "https://v3-cinemeta.strem.io"
+          },
+          "metaSources": {
+            "type": "keys",
+            "live": true,
+            "source": "default",
+            "env": "PEARTUBE_META_SOURCES",
+            "envSet": false,
+            "value": []
+          },
+          "p2pOnlyMetadata": {
+            "type": "bool",
+            "live": true,
+            "source": "default",
+            "env": "PEARTUBE_P2P_ONLY_METADATA",
+            "envSet": false,
+            "value": false
+          },
+          "seedFullMetadata": {
+            "type": "bool",
+            "live": true,
+            "source": "default",
+            "env": "PEARTUBE_SEED_FULL_METADATA",
+            "envSet": false,
+            "value": false
+          },
+          "autoMirrorMetadata": {
+            "type": "bool",
+            "live": true,
+            "source": "default",
+            "env": "PEARTUBE_AUTO_MIRROR_METADATA",
+            "envSet": false,
+            "value": false
           },
           "slskUser": {
             "type": "text",
@@ -4797,6 +5317,38 @@
                 "envSet": false,
                 "value": "https://v3-cinemeta.strem.io"
               },
+              "metaSources": {
+                "type": "keys",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_META_SOURCES",
+                "envSet": false,
+                "value": []
+              },
+              "p2pOnlyMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_P2P_ONLY_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "seedFullMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_SEED_FULL_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "autoMirrorMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_AUTO_MIRROR_METADATA",
+                "envSet": false,
+                "value": false
+              },
               "slskUser": {
                 "type": "text",
                 "live": true,
@@ -5073,6 +5625,38 @@
                 "envSet": false,
                 "value": "https://v3-cinemeta.strem.io"
               },
+              "metaSources": {
+                "type": "keys",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_META_SOURCES",
+                "envSet": false,
+                "value": []
+              },
+              "p2pOnlyMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_P2P_ONLY_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "seedFullMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_SEED_FULL_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "autoMirrorMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_AUTO_MIRROR_METADATA",
+                "envSet": false,
+                "value": false
+              },
               "slskUser": {
                 "type": "text",
                 "live": true,
@@ -5348,6 +5932,38 @@
             "env": "PEARTUBE_CINEMETA_URL",
             "envSet": false,
             "value": "https://v3-cinemeta.strem.io"
+          },
+          "metaSources": {
+            "type": "keys",
+            "live": true,
+            "source": "default",
+            "env": "PEARTUBE_META_SOURCES",
+            "envSet": false,
+            "value": []
+          },
+          "p2pOnlyMetadata": {
+            "type": "bool",
+            "live": true,
+            "source": "default",
+            "env": "PEARTUBE_P2P_ONLY_METADATA",
+            "envSet": false,
+            "value": false
+          },
+          "seedFullMetadata": {
+            "type": "bool",
+            "live": true,
+            "source": "default",
+            "env": "PEARTUBE_SEED_FULL_METADATA",
+            "envSet": false,
+            "value": false
+          },
+          "autoMirrorMetadata": {
+            "type": "bool",
+            "live": true,
+            "source": "default",
+            "env": "PEARTUBE_AUTO_MIRROR_METADATA",
+            "envSet": false,
+            "value": false
           },
           "slskUser": {
             "type": "text",
@@ -5832,6 +6448,38 @@
                 "envSet": false,
                 "value": "https://v3-cinemeta.strem.io"
               },
+              "metaSources": {
+                "type": "keys",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_META_SOURCES",
+                "envSet": false,
+                "value": []
+              },
+              "p2pOnlyMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_P2P_ONLY_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "seedFullMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_SEED_FULL_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "autoMirrorMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_AUTO_MIRROR_METADATA",
+                "envSet": false,
+                "value": false
+              },
               "slskUser": {
                 "type": "text",
                 "live": true,
@@ -6116,6 +6764,38 @@
                 "envSet": false,
                 "value": "https://v3-cinemeta.strem.io"
               },
+              "metaSources": {
+                "type": "keys",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_META_SOURCES",
+                "envSet": false,
+                "value": []
+              },
+              "p2pOnlyMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_P2P_ONLY_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "seedFullMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_SEED_FULL_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "autoMirrorMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_AUTO_MIRROR_METADATA",
+                "envSet": false,
+                "value": false
+              },
               "slskUser": {
                 "type": "text",
                 "live": true,
@@ -6395,6 +7075,38 @@
                 "envSet": false,
                 "value": "https://v3-cinemeta.strem.io"
               },
+              "metaSources": {
+                "type": "keys",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_META_SOURCES",
+                "envSet": false,
+                "value": []
+              },
+              "p2pOnlyMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_P2P_ONLY_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "seedFullMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_SEED_FULL_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "autoMirrorMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_AUTO_MIRROR_METADATA",
+                "envSet": false,
+                "value": false
+              },
               "slskUser": {
                 "type": "text",
                 "live": true,
@@ -6673,6 +7385,38 @@
             "env": "PEARTUBE_CINEMETA_URL",
             "envSet": false,
             "value": "https://v3-cinemeta.strem.io"
+          },
+          "metaSources": {
+            "type": "keys",
+            "live": true,
+            "source": "default",
+            "env": "PEARTUBE_META_SOURCES",
+            "envSet": false,
+            "value": []
+          },
+          "p2pOnlyMetadata": {
+            "type": "bool",
+            "live": true,
+            "source": "default",
+            "env": "PEARTUBE_P2P_ONLY_METADATA",
+            "envSet": false,
+            "value": false
+          },
+          "seedFullMetadata": {
+            "type": "bool",
+            "live": true,
+            "source": "default",
+            "env": "PEARTUBE_SEED_FULL_METADATA",
+            "envSet": false,
+            "value": false
+          },
+          "autoMirrorMetadata": {
+            "type": "bool",
+            "live": true,
+            "source": "default",
+            "env": "PEARTUBE_AUTO_MIRROR_METADATA",
+            "envSet": false,
+            "value": false
           },
           "slskUser": {
             "type": "text",
@@ -6966,6 +7710,38 @@
                 "env": "PEARTUBE_CINEMETA_URL",
                 "envSet": false,
                 "value": "https://v3-cinemeta.strem.io"
+              },
+              "metaSources": {
+                "type": "keys",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_META_SOURCES",
+                "envSet": false,
+                "value": []
+              },
+              "p2pOnlyMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_P2P_ONLY_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "seedFullMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_SEED_FULL_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "autoMirrorMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_AUTO_MIRROR_METADATA",
+                "envSet": false,
+                "value": false
               },
               "slskUser": {
                 "type": "text",
@@ -7263,6 +8039,38 @@
                 "env": "PEARTUBE_CINEMETA_URL",
                 "envSet": false,
                 "value": "https://v3-cinemeta.strem.io"
+              },
+              "metaSources": {
+                "type": "keys",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_META_SOURCES",
+                "envSet": false,
+                "value": []
+              },
+              "p2pOnlyMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_P2P_ONLY_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "seedFullMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_SEED_FULL_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "autoMirrorMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_AUTO_MIRROR_METADATA",
+                "envSet": false,
+                "value": false
               },
               "slskUser": {
                 "type": "text",
@@ -7568,6 +8376,38 @@
                 "envSet": false,
                 "value": "https://v3-cinemeta.strem.io"
               },
+              "metaSources": {
+                "type": "keys",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_META_SOURCES",
+                "envSet": false,
+                "value": []
+              },
+              "p2pOnlyMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_P2P_ONLY_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "seedFullMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_SEED_FULL_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "autoMirrorMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_AUTO_MIRROR_METADATA",
+                "envSet": false,
+                "value": false
+              },
               "slskUser": {
                 "type": "text",
                 "live": true,
@@ -7858,6 +8698,38 @@
                 "env": "PEARTUBE_CINEMETA_URL",
                 "envSet": false,
                 "value": "https://v3-cinemeta.strem.io"
+              },
+              "metaSources": {
+                "type": "keys",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_META_SOURCES",
+                "envSet": false,
+                "value": []
+              },
+              "p2pOnlyMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_P2P_ONLY_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "seedFullMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_SEED_FULL_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "autoMirrorMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_AUTO_MIRROR_METADATA",
+                "envSet": false,
+                "value": false
               },
               "slskUser": {
                 "type": "text",
@@ -8150,6 +9022,38 @@
             "envSet": false,
             "value": "https://v3-cinemeta.strem.io"
           },
+          "metaSources": {
+            "type": "keys",
+            "live": true,
+            "source": "default",
+            "env": "PEARTUBE_META_SOURCES",
+            "envSet": false,
+            "value": []
+          },
+          "p2pOnlyMetadata": {
+            "type": "bool",
+            "live": true,
+            "source": "default",
+            "env": "PEARTUBE_P2P_ONLY_METADATA",
+            "envSet": false,
+            "value": false
+          },
+          "seedFullMetadata": {
+            "type": "bool",
+            "live": true,
+            "source": "default",
+            "env": "PEARTUBE_SEED_FULL_METADATA",
+            "envSet": false,
+            "value": false
+          },
+          "autoMirrorMetadata": {
+            "type": "bool",
+            "live": true,
+            "source": "default",
+            "env": "PEARTUBE_AUTO_MIRROR_METADATA",
+            "envSet": false,
+            "value": false
+          },
           "slskUser": {
             "type": "text",
             "live": true,
@@ -8437,6 +9341,38 @@
                 "envSet": false,
                 "value": "https://v3-cinemeta.strem.io"
               },
+              "metaSources": {
+                "type": "keys",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_META_SOURCES",
+                "envSet": false,
+                "value": []
+              },
+              "p2pOnlyMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_P2P_ONLY_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "seedFullMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_SEED_FULL_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "autoMirrorMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_AUTO_MIRROR_METADATA",
+                "envSet": false,
+                "value": false
+              },
               "slskUser": {
                 "type": "text",
                 "live": true,
@@ -8710,6 +9646,38 @@
                 "env": "PEARTUBE_CINEMETA_URL",
                 "envSet": false,
                 "value": "https://v3-cinemeta.strem.io"
+              },
+              "metaSources": {
+                "type": "keys",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_META_SOURCES",
+                "envSet": false,
+                "value": []
+              },
+              "p2pOnlyMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_P2P_ONLY_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "seedFullMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_SEED_FULL_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "autoMirrorMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_AUTO_MIRROR_METADATA",
+                "envSet": false,
+                "value": false
               },
               "slskUser": {
                 "type": "text",
@@ -8992,6 +9960,38 @@
                 "envSet": false,
                 "value": "https://v3-cinemeta.strem.io"
               },
+              "metaSources": {
+                "type": "keys",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_META_SOURCES",
+                "envSet": false,
+                "value": []
+              },
+              "p2pOnlyMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_P2P_ONLY_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "seedFullMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_SEED_FULL_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "autoMirrorMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_AUTO_MIRROR_METADATA",
+                "envSet": false,
+                "value": false
+              },
               "slskUser": {
                 "type": "text",
                 "live": true,
@@ -9266,6 +10266,38 @@
                 "envSet": false,
                 "value": "https://v3-cinemeta.strem.io"
               },
+              "metaSources": {
+                "type": "keys",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_META_SOURCES",
+                "envSet": false,
+                "value": []
+              },
+              "p2pOnlyMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_P2P_ONLY_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "seedFullMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_SEED_FULL_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "autoMirrorMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_AUTO_MIRROR_METADATA",
+                "envSet": false,
+                "value": false
+              },
               "slskUser": {
                 "type": "text",
                 "live": true,
@@ -9539,6 +10571,38 @@
             "env": "PEARTUBE_CINEMETA_URL",
             "envSet": false,
             "value": "https://v3-cinemeta.strem.io"
+          },
+          "metaSources": {
+            "type": "keys",
+            "live": true,
+            "source": "default",
+            "env": "PEARTUBE_META_SOURCES",
+            "envSet": false,
+            "value": []
+          },
+          "p2pOnlyMetadata": {
+            "type": "bool",
+            "live": true,
+            "source": "default",
+            "env": "PEARTUBE_P2P_ONLY_METADATA",
+            "envSet": false,
+            "value": false
+          },
+          "seedFullMetadata": {
+            "type": "bool",
+            "live": true,
+            "source": "default",
+            "env": "PEARTUBE_SEED_FULL_METADATA",
+            "envSet": false,
+            "value": false
+          },
+          "autoMirrorMetadata": {
+            "type": "bool",
+            "live": true,
+            "source": "default",
+            "env": "PEARTUBE_AUTO_MIRROR_METADATA",
+            "envSet": false,
+            "value": false
           },
           "slskUser": {
             "type": "text",
@@ -9818,6 +10882,38 @@
                 "env": "PEARTUBE_CINEMETA_URL",
                 "envSet": false,
                 "value": "https://v3-cinemeta.strem.io"
+              },
+              "metaSources": {
+                "type": "keys",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_META_SOURCES",
+                "envSet": false,
+                "value": []
+              },
+              "p2pOnlyMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_P2P_ONLY_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "seedFullMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_SEED_FULL_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "autoMirrorMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_AUTO_MIRROR_METADATA",
+                "envSet": false,
+                "value": false
               },
               "slskUser": {
                 "type": "text",
@@ -10108,6 +11204,38 @@
                 "envSet": false,
                 "value": "https://v3-cinemeta.strem.io"
               },
+              "metaSources": {
+                "type": "keys",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_META_SOURCES",
+                "envSet": false,
+                "value": []
+              },
+              "p2pOnlyMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_P2P_ONLY_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "seedFullMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_SEED_FULL_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "autoMirrorMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_AUTO_MIRROR_METADATA",
+                "envSet": false,
+                "value": false
+              },
               "slskUser": {
                 "type": "text",
                 "live": true,
@@ -10389,6 +11517,38 @@
                 "env": "PEARTUBE_CINEMETA_URL",
                 "envSet": false,
                 "value": "https://v3-cinemeta.strem.io"
+              },
+              "metaSources": {
+                "type": "keys",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_META_SOURCES",
+                "envSet": false,
+                "value": []
+              },
+              "p2pOnlyMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_P2P_ONLY_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "seedFullMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_SEED_FULL_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "autoMirrorMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_AUTO_MIRROR_METADATA",
+                "envSet": false,
+                "value": false
               },
               "slskUser": {
                 "type": "text",
@@ -10674,6 +11834,38 @@
                 "envSet": false,
                 "value": "https://v3-cinemeta.strem.io"
               },
+              "metaSources": {
+                "type": "keys",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_META_SOURCES",
+                "envSet": false,
+                "value": []
+              },
+              "p2pOnlyMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_P2P_ONLY_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "seedFullMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_SEED_FULL_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "autoMirrorMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_AUTO_MIRROR_METADATA",
+                "envSet": false,
+                "value": false
+              },
               "slskUser": {
                 "type": "text",
                 "live": true,
@@ -10950,6 +12142,38 @@
                 "envSet": false,
                 "value": "https://v3-cinemeta.strem.io"
               },
+              "metaSources": {
+                "type": "keys",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_META_SOURCES",
+                "envSet": false,
+                "value": []
+              },
+              "p2pOnlyMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_P2P_ONLY_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "seedFullMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_SEED_FULL_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "autoMirrorMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_AUTO_MIRROR_METADATA",
+                "envSet": false,
+                "value": false
+              },
               "slskUser": {
                 "type": "text",
                 "live": true,
@@ -11225,6 +12449,38 @@
             "env": "PEARTUBE_CINEMETA_URL",
             "envSet": false,
             "value": "https://v3-cinemeta.strem.io"
+          },
+          "metaSources": {
+            "type": "keys",
+            "live": true,
+            "source": "default",
+            "env": "PEARTUBE_META_SOURCES",
+            "envSet": false,
+            "value": []
+          },
+          "p2pOnlyMetadata": {
+            "type": "bool",
+            "live": true,
+            "source": "default",
+            "env": "PEARTUBE_P2P_ONLY_METADATA",
+            "envSet": false,
+            "value": false
+          },
+          "seedFullMetadata": {
+            "type": "bool",
+            "live": true,
+            "source": "default",
+            "env": "PEARTUBE_SEED_FULL_METADATA",
+            "envSet": false,
+            "value": false
+          },
+          "autoMirrorMetadata": {
+            "type": "bool",
+            "live": true,
+            "source": "default",
+            "env": "PEARTUBE_AUTO_MIRROR_METADATA",
+            "envSet": false,
+            "value": false
           },
           "slskUser": {
             "type": "text",
@@ -11511,6 +12767,38 @@
                 "envSet": false,
                 "value": "https://v3-cinemeta.strem.io"
               },
+              "metaSources": {
+                "type": "keys",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_META_SOURCES",
+                "envSet": false,
+                "value": []
+              },
+              "p2pOnlyMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_P2P_ONLY_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "seedFullMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_SEED_FULL_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "autoMirrorMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_AUTO_MIRROR_METADATA",
+                "envSet": false,
+                "value": false
+              },
               "slskUser": {
                 "type": "text",
                 "live": true,
@@ -11796,6 +13084,38 @@
             "envSet": false,
             "value": "https://v3-cinemeta.strem.io"
           },
+          "metaSources": {
+            "type": "keys",
+            "live": true,
+            "source": "default",
+            "env": "PEARTUBE_META_SOURCES",
+            "envSet": false,
+            "value": []
+          },
+          "p2pOnlyMetadata": {
+            "type": "bool",
+            "live": true,
+            "source": "default",
+            "env": "PEARTUBE_P2P_ONLY_METADATA",
+            "envSet": false,
+            "value": false
+          },
+          "seedFullMetadata": {
+            "type": "bool",
+            "live": true,
+            "source": "default",
+            "env": "PEARTUBE_SEED_FULL_METADATA",
+            "envSet": false,
+            "value": false
+          },
+          "autoMirrorMetadata": {
+            "type": "bool",
+            "live": true,
+            "source": "default",
+            "env": "PEARTUBE_AUTO_MIRROR_METADATA",
+            "envSet": false,
+            "value": false
+          },
           "slskUser": {
             "type": "text",
             "live": true,
@@ -12075,6 +13395,38 @@
                 "envSet": false,
                 "value": "https://v3-cinemeta.strem.io"
               },
+              "metaSources": {
+                "type": "keys",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_META_SOURCES",
+                "envSet": false,
+                "value": []
+              },
+              "p2pOnlyMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_P2P_ONLY_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "seedFullMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_SEED_FULL_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "autoMirrorMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_AUTO_MIRROR_METADATA",
+                "envSet": false,
+                "value": false
+              },
               "slskUser": {
                 "type": "text",
                 "live": true,
@@ -12353,6 +13705,38 @@
             "env": "PEARTUBE_CINEMETA_URL",
             "envSet": false,
             "value": "https://v3-cinemeta.strem.io"
+          },
+          "metaSources": {
+            "type": "keys",
+            "live": true,
+            "source": "default",
+            "env": "PEARTUBE_META_SOURCES",
+            "envSet": false,
+            "value": []
+          },
+          "p2pOnlyMetadata": {
+            "type": "bool",
+            "live": true,
+            "source": "default",
+            "env": "PEARTUBE_P2P_ONLY_METADATA",
+            "envSet": false,
+            "value": false
+          },
+          "seedFullMetadata": {
+            "type": "bool",
+            "live": true,
+            "source": "default",
+            "env": "PEARTUBE_SEED_FULL_METADATA",
+            "envSet": false,
+            "value": false
+          },
+          "autoMirrorMetadata": {
+            "type": "bool",
+            "live": true,
+            "source": "default",
+            "env": "PEARTUBE_AUTO_MIRROR_METADATA",
+            "envSet": false,
+            "value": false
           },
           "slskUser": {
             "type": "text",
@@ -12638,6 +14022,38 @@
             "envSet": false,
             "value": "https://v3-cinemeta.strem.io"
           },
+          "metaSources": {
+            "type": "keys",
+            "live": true,
+            "source": "default",
+            "env": "PEARTUBE_META_SOURCES",
+            "envSet": false,
+            "value": []
+          },
+          "p2pOnlyMetadata": {
+            "type": "bool",
+            "live": true,
+            "source": "default",
+            "env": "PEARTUBE_P2P_ONLY_METADATA",
+            "envSet": false,
+            "value": false
+          },
+          "seedFullMetadata": {
+            "type": "bool",
+            "live": true,
+            "source": "default",
+            "env": "PEARTUBE_SEED_FULL_METADATA",
+            "envSet": false,
+            "value": false
+          },
+          "autoMirrorMetadata": {
+            "type": "bool",
+            "live": true,
+            "source": "default",
+            "env": "PEARTUBE_AUTO_MIRROR_METADATA",
+            "envSet": false,
+            "value": false
+          },
           "slskUser": {
             "type": "text",
             "live": true,
@@ -12917,6 +14333,38 @@
                 "envSet": false,
                 "value": "https://v3-cinemeta.strem.io"
               },
+              "metaSources": {
+                "type": "keys",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_META_SOURCES",
+                "envSet": false,
+                "value": []
+              },
+              "p2pOnlyMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_P2P_ONLY_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "seedFullMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_SEED_FULL_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "autoMirrorMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_AUTO_MIRROR_METADATA",
+                "envSet": false,
+                "value": false
+              },
               "slskUser": {
                 "type": "text",
                 "live": true,
@@ -13190,6 +14638,38 @@
             "env": "PEARTUBE_CINEMETA_URL",
             "envSet": false,
             "value": "https://v3-cinemeta.strem.io"
+          },
+          "metaSources": {
+            "type": "keys",
+            "live": true,
+            "source": "default",
+            "env": "PEARTUBE_META_SOURCES",
+            "envSet": false,
+            "value": []
+          },
+          "p2pOnlyMetadata": {
+            "type": "bool",
+            "live": true,
+            "source": "default",
+            "env": "PEARTUBE_P2P_ONLY_METADATA",
+            "envSet": false,
+            "value": false
+          },
+          "seedFullMetadata": {
+            "type": "bool",
+            "live": true,
+            "source": "default",
+            "env": "PEARTUBE_SEED_FULL_METADATA",
+            "envSet": false,
+            "value": false
+          },
+          "autoMirrorMetadata": {
+            "type": "bool",
+            "live": true,
+            "source": "default",
+            "env": "PEARTUBE_AUTO_MIRROR_METADATA",
+            "envSet": false,
+            "value": false
           },
           "slskUser": {
             "type": "text",
@@ -13477,6 +14957,38 @@
                 "envSet": false,
                 "value": "https://v3-cinemeta.strem.io"
               },
+              "metaSources": {
+                "type": "keys",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_META_SOURCES",
+                "envSet": false,
+                "value": []
+              },
+              "p2pOnlyMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_P2P_ONLY_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "seedFullMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_SEED_FULL_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "autoMirrorMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_AUTO_MIRROR_METADATA",
+                "envSet": false,
+                "value": false
+              },
               "slskUser": {
                 "type": "text",
                 "live": true,
@@ -13560,6 +15072,10 @@
             "hiverelayUploadMbps": "50",
             "rechunk": "false",
             "cinemetaUrl": "\"https://v3-cinemeta.strem.io\"",
+            "metaSources": "[]",
+            "p2pOnlyMetadata": "false",
+            "seedFullMetadata": "false",
+            "autoMirrorMetadata": "false",
             "slskUser": "\"\"",
             "slskPass": "\"\"",
             "slskServer": "\"vps.slsknet.org:2271\"",
@@ -13793,6 +15309,38 @@
                 "env": "PEARTUBE_CINEMETA_URL",
                 "envSet": false,
                 "value": "https://v3-cinemeta.strem.io"
+              },
+              "metaSources": {
+                "type": "keys",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_META_SOURCES",
+                "envSet": false,
+                "value": []
+              },
+              "p2pOnlyMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_P2P_ONLY_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "seedFullMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_SEED_FULL_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "autoMirrorMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_AUTO_MIRROR_METADATA",
+                "envSet": false,
+                "value": false
               },
               "slskUser": {
                 "type": "text",
@@ -14090,6 +15638,38 @@
                 "envSet": false,
                 "value": "https://v3-cinemeta.strem.io"
               },
+              "metaSources": {
+                "type": "keys",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_META_SOURCES",
+                "envSet": false,
+                "value": []
+              },
+              "p2pOnlyMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_P2P_ONLY_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "seedFullMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_SEED_FULL_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "autoMirrorMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_AUTO_MIRROR_METADATA",
+                "envSet": false,
+                "value": false
+              },
               "slskUser": {
                 "type": "text",
                 "live": true,
@@ -14378,6 +15958,38 @@
                 "env": "PEARTUBE_CINEMETA_URL",
                 "envSet": false,
                 "value": "https://v3-cinemeta.strem.io"
+              },
+              "metaSources": {
+                "type": "keys",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_META_SOURCES",
+                "envSet": false,
+                "value": []
+              },
+              "p2pOnlyMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_P2P_ONLY_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "seedFullMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_SEED_FULL_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "autoMirrorMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_AUTO_MIRROR_METADATA",
+                "envSet": false,
+                "value": false
               },
               "slskUser": {
                 "type": "text",
@@ -14668,6 +16280,38 @@
             "envSet": false,
             "value": "https://v3-cinemeta.strem.io"
           },
+          "metaSources": {
+            "type": "keys",
+            "live": true,
+            "source": "default",
+            "env": "PEARTUBE_META_SOURCES",
+            "envSet": false,
+            "value": []
+          },
+          "p2pOnlyMetadata": {
+            "type": "bool",
+            "live": true,
+            "source": "default",
+            "env": "PEARTUBE_P2P_ONLY_METADATA",
+            "envSet": false,
+            "value": false
+          },
+          "seedFullMetadata": {
+            "type": "bool",
+            "live": true,
+            "source": "default",
+            "env": "PEARTUBE_SEED_FULL_METADATA",
+            "envSet": false,
+            "value": false
+          },
+          "autoMirrorMetadata": {
+            "type": "bool",
+            "live": true,
+            "source": "default",
+            "env": "PEARTUBE_AUTO_MIRROR_METADATA",
+            "envSet": false,
+            "value": false
+          },
           "slskUser": {
             "type": "text",
             "live": true,
@@ -14953,6 +16597,38 @@
                 "envSet": false,
                 "value": "https://v3-cinemeta.strem.io"
               },
+              "metaSources": {
+                "type": "keys",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_META_SOURCES",
+                "envSet": false,
+                "value": []
+              },
+              "p2pOnlyMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_P2P_ONLY_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "seedFullMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_SEED_FULL_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "autoMirrorMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_AUTO_MIRROR_METADATA",
+                "envSet": false,
+                "value": false
+              },
               "slskUser": {
                 "type": "text",
                 "live": true,
@@ -15038,6 +16714,10 @@
             "hiverelayUploadMbps": "50",
             "rechunk": "false",
             "cinemetaUrl": "\"https://v3-cinemeta.strem.io\"",
+            "metaSources": "[]",
+            "p2pOnlyMetadata": "false",
+            "seedFullMetadata": "false",
+            "autoMirrorMetadata": "false",
             "slskUser": "\"\"",
             "slskPass": "\"\"",
             "slskServer": "\"vps.slsknet.org:2271\"",
@@ -15273,6 +16953,38 @@
                 "env": "PEARTUBE_CINEMETA_URL",
                 "envSet": false,
                 "value": "https://v3-cinemeta.strem.io"
+              },
+              "metaSources": {
+                "type": "keys",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_META_SOURCES",
+                "envSet": false,
+                "value": []
+              },
+              "p2pOnlyMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_P2P_ONLY_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "seedFullMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_SEED_FULL_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "autoMirrorMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_AUTO_MIRROR_METADATA",
+                "envSet": false,
+                "value": false
               },
               "slskUser": {
                 "type": "text",
@@ -15563,6 +17275,38 @@
             "envSet": false,
             "value": "https://v3-cinemeta.strem.io"
           },
+          "metaSources": {
+            "type": "keys",
+            "live": true,
+            "source": "default",
+            "env": "PEARTUBE_META_SOURCES",
+            "envSet": false,
+            "value": []
+          },
+          "p2pOnlyMetadata": {
+            "type": "bool",
+            "live": true,
+            "source": "default",
+            "env": "PEARTUBE_P2P_ONLY_METADATA",
+            "envSet": false,
+            "value": false
+          },
+          "seedFullMetadata": {
+            "type": "bool",
+            "live": true,
+            "source": "default",
+            "env": "PEARTUBE_SEED_FULL_METADATA",
+            "envSet": false,
+            "value": false
+          },
+          "autoMirrorMetadata": {
+            "type": "bool",
+            "live": true,
+            "source": "default",
+            "env": "PEARTUBE_AUTO_MIRROR_METADATA",
+            "envSet": false,
+            "value": false
+          },
           "slskUser": {
             "type": "text",
             "live": true,
@@ -15848,6 +17592,38 @@
                 "envSet": false,
                 "value": "https://v3-cinemeta.strem.io"
               },
+              "metaSources": {
+                "type": "keys",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_META_SOURCES",
+                "envSet": false,
+                "value": []
+              },
+              "p2pOnlyMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_P2P_ONLY_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "seedFullMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_SEED_FULL_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "autoMirrorMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_AUTO_MIRROR_METADATA",
+                "envSet": false,
+                "value": false
+              },
               "slskUser": {
                 "type": "text",
                 "live": true,
@@ -16122,6 +17898,38 @@
                 "envSet": false,
                 "value": "https://v3-cinemeta.strem.io"
               },
+              "metaSources": {
+                "type": "keys",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_META_SOURCES",
+                "envSet": false,
+                "value": []
+              },
+              "p2pOnlyMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_P2P_ONLY_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "seedFullMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_SEED_FULL_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "autoMirrorMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_AUTO_MIRROR_METADATA",
+                "envSet": false,
+                "value": false
+              },
               "slskUser": {
                 "type": "text",
                 "live": true,
@@ -16395,6 +18203,38 @@
             "env": "PEARTUBE_CINEMETA_URL",
             "envSet": false,
             "value": "https://v3-cinemeta.strem.io"
+          },
+          "metaSources": {
+            "type": "keys",
+            "live": true,
+            "source": "default",
+            "env": "PEARTUBE_META_SOURCES",
+            "envSet": false,
+            "value": []
+          },
+          "p2pOnlyMetadata": {
+            "type": "bool",
+            "live": true,
+            "source": "default",
+            "env": "PEARTUBE_P2P_ONLY_METADATA",
+            "envSet": false,
+            "value": false
+          },
+          "seedFullMetadata": {
+            "type": "bool",
+            "live": true,
+            "source": "default",
+            "env": "PEARTUBE_SEED_FULL_METADATA",
+            "envSet": false,
+            "value": false
+          },
+          "autoMirrorMetadata": {
+            "type": "bool",
+            "live": true,
+            "source": "default",
+            "env": "PEARTUBE_AUTO_MIRROR_METADATA",
+            "envSet": false,
+            "value": false
           },
           "slskUser": {
             "type": "text",
@@ -16686,6 +18526,38 @@
                 "envSet": false,
                 "value": "https://v3-cinemeta.strem.io"
               },
+              "metaSources": {
+                "type": "keys",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_META_SOURCES",
+                "envSet": false,
+                "value": []
+              },
+              "p2pOnlyMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_P2P_ONLY_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "seedFullMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_SEED_FULL_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "autoMirrorMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_AUTO_MIRROR_METADATA",
+                "envSet": false,
+                "value": false
+              },
               "slskUser": {
                 "type": "text",
                 "live": true,
@@ -16960,6 +18832,38 @@
                 "envSet": false,
                 "value": "https://v3-cinemeta.strem.io"
               },
+              "metaSources": {
+                "type": "keys",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_META_SOURCES",
+                "envSet": false,
+                "value": []
+              },
+              "p2pOnlyMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_P2P_ONLY_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "seedFullMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_SEED_FULL_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "autoMirrorMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_AUTO_MIRROR_METADATA",
+                "envSet": false,
+                "value": false
+              },
               "slskUser": {
                 "type": "text",
                 "live": true,
@@ -17233,6 +19137,38 @@
             "env": "PEARTUBE_CINEMETA_URL",
             "envSet": false,
             "value": "https://v3-cinemeta.strem.io"
+          },
+          "metaSources": {
+            "type": "keys",
+            "live": true,
+            "source": "default",
+            "env": "PEARTUBE_META_SOURCES",
+            "envSet": false,
+            "value": []
+          },
+          "p2pOnlyMetadata": {
+            "type": "bool",
+            "live": true,
+            "source": "default",
+            "env": "PEARTUBE_P2P_ONLY_METADATA",
+            "envSet": false,
+            "value": false
+          },
+          "seedFullMetadata": {
+            "type": "bool",
+            "live": true,
+            "source": "default",
+            "env": "PEARTUBE_SEED_FULL_METADATA",
+            "envSet": false,
+            "value": false
+          },
+          "autoMirrorMetadata": {
+            "type": "bool",
+            "live": true,
+            "source": "default",
+            "env": "PEARTUBE_AUTO_MIRROR_METADATA",
+            "envSet": false,
+            "value": false
           },
           "slskUser": {
             "type": "text",
@@ -17559,6 +19495,38 @@
                 "envSet": false,
                 "value": "https://v3-cinemeta.strem.io"
               },
+              "metaSources": {
+                "type": "keys",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_META_SOURCES",
+                "envSet": false,
+                "value": []
+              },
+              "p2pOnlyMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_P2P_ONLY_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "seedFullMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_SEED_FULL_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "autoMirrorMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_AUTO_MIRROR_METADATA",
+                "envSet": false,
+                "value": false
+              },
               "slskUser": {
                 "type": "text",
                 "live": true,
@@ -17642,6 +19610,10 @@
             "hiverelayUploadMbps": "50",
             "rechunk": "false",
             "cinemetaUrl": "\"https://v3-cinemeta.strem.io\"",
+            "metaSources": "[]",
+            "p2pOnlyMetadata": "false",
+            "seedFullMetadata": "false",
+            "autoMirrorMetadata": "false",
             "slskUser": "\"\"",
             "slskPass": "\"\"",
             "slskServer": "\"vps.slsknet.org:2271\"",
@@ -17870,6 +19842,38 @@
             "env": "PEARTUBE_CINEMETA_URL",
             "envSet": false,
             "value": "https://v3-cinemeta.strem.io"
+          },
+          "metaSources": {
+            "type": "keys",
+            "live": true,
+            "source": "default",
+            "env": "PEARTUBE_META_SOURCES",
+            "envSet": false,
+            "value": []
+          },
+          "p2pOnlyMetadata": {
+            "type": "bool",
+            "live": true,
+            "source": "default",
+            "env": "PEARTUBE_P2P_ONLY_METADATA",
+            "envSet": false,
+            "value": false
+          },
+          "seedFullMetadata": {
+            "type": "bool",
+            "live": true,
+            "source": "default",
+            "env": "PEARTUBE_SEED_FULL_METADATA",
+            "envSet": false,
+            "value": false
+          },
+          "autoMirrorMetadata": {
+            "type": "bool",
+            "live": true,
+            "source": "default",
+            "env": "PEARTUBE_AUTO_MIRROR_METADATA",
+            "envSet": false,
+            "value": false
           },
           "slskUser": {
             "type": "text",
@@ -18167,6 +20171,38 @@
                 "envSet": false,
                 "value": "https://v3-cinemeta.strem.io"
               },
+              "metaSources": {
+                "type": "keys",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_META_SOURCES",
+                "envSet": false,
+                "value": []
+              },
+              "p2pOnlyMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_P2P_ONLY_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "seedFullMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_SEED_FULL_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "autoMirrorMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_AUTO_MIRROR_METADATA",
+                "envSet": false,
+                "value": false
+              },
               "slskUser": {
                 "type": "text",
                 "live": true,
@@ -18449,6 +20485,38 @@
                 "envSet": false,
                 "value": "https://v3-cinemeta.strem.io"
               },
+              "metaSources": {
+                "type": "keys",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_META_SOURCES",
+                "envSet": false,
+                "value": []
+              },
+              "p2pOnlyMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_P2P_ONLY_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "seedFullMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_SEED_FULL_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "autoMirrorMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_AUTO_MIRROR_METADATA",
+                "envSet": false,
+                "value": false
+              },
               "slskUser": {
                 "type": "text",
                 "live": true,
@@ -18730,6 +20798,38 @@
             "env": "PEARTUBE_CINEMETA_URL",
             "envSet": false,
             "value": "https://v3-cinemeta.strem.io"
+          },
+          "metaSources": {
+            "type": "keys",
+            "live": true,
+            "source": "default",
+            "env": "PEARTUBE_META_SOURCES",
+            "envSet": false,
+            "value": []
+          },
+          "p2pOnlyMetadata": {
+            "type": "bool",
+            "live": true,
+            "source": "default",
+            "env": "PEARTUBE_P2P_ONLY_METADATA",
+            "envSet": false,
+            "value": false
+          },
+          "seedFullMetadata": {
+            "type": "bool",
+            "live": true,
+            "source": "default",
+            "env": "PEARTUBE_SEED_FULL_METADATA",
+            "envSet": false,
+            "value": false
+          },
+          "autoMirrorMetadata": {
+            "type": "bool",
+            "live": true,
+            "source": "default",
+            "env": "PEARTUBE_AUTO_MIRROR_METADATA",
+            "envSet": false,
+            "value": false
           },
           "slskUser": {
             "type": "text",
@@ -19016,6 +21116,38 @@
                 "env": "PEARTUBE_CINEMETA_URL",
                 "envSet": false,
                 "value": "https://v3-cinemeta.strem.io"
+              },
+              "metaSources": {
+                "type": "keys",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_META_SOURCES",
+                "envSet": false,
+                "value": []
+              },
+              "p2pOnlyMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_P2P_ONLY_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "seedFullMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_SEED_FULL_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "autoMirrorMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_AUTO_MIRROR_METADATA",
+                "envSet": false,
+                "value": false
               },
               "slskUser": {
                 "type": "text",
@@ -19359,6 +21491,38 @@
                 "envSet": false,
                 "value": "https://v3-cinemeta.strem.io"
               },
+              "metaSources": {
+                "type": "keys",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_META_SOURCES",
+                "envSet": false,
+                "value": []
+              },
+              "p2pOnlyMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_P2P_ONLY_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "seedFullMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_SEED_FULL_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "autoMirrorMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_AUTO_MIRROR_METADATA",
+                "envSet": false,
+                "value": false
+              },
               "slskUser": {
                 "type": "text",
                 "live": true,
@@ -19642,6 +21806,38 @@
                 "envSet": false,
                 "value": "https://v3-cinemeta.strem.io"
               },
+              "metaSources": {
+                "type": "keys",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_META_SOURCES",
+                "envSet": false,
+                "value": []
+              },
+              "p2pOnlyMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_P2P_ONLY_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "seedFullMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_SEED_FULL_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "autoMirrorMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_AUTO_MIRROR_METADATA",
+                "envSet": false,
+                "value": false
+              },
               "slskUser": {
                 "type": "text",
                 "live": true,
@@ -19727,6 +21923,10 @@
             "hiverelayUploadMbps": "50",
             "rechunk": "false",
             "cinemetaUrl": "\"https://v3-cinemeta.strem.io\"",
+            "metaSources": "[]",
+            "p2pOnlyMetadata": "false",
+            "seedFullMetadata": "false",
+            "autoMirrorMetadata": "false",
             "slskUser": "\"  alice  \"",
             "slskPass": "\"hunter2\"",
             "slskServer": "\"not a server\"",
@@ -19955,6 +22155,38 @@
             "env": "PEARTUBE_CINEMETA_URL",
             "envSet": false,
             "value": "https://v3-cinemeta.strem.io"
+          },
+          "metaSources": {
+            "type": "keys",
+            "live": true,
+            "source": "default",
+            "env": "PEARTUBE_META_SOURCES",
+            "envSet": false,
+            "value": []
+          },
+          "p2pOnlyMetadata": {
+            "type": "bool",
+            "live": true,
+            "source": "default",
+            "env": "PEARTUBE_P2P_ONLY_METADATA",
+            "envSet": false,
+            "value": false
+          },
+          "seedFullMetadata": {
+            "type": "bool",
+            "live": true,
+            "source": "default",
+            "env": "PEARTUBE_SEED_FULL_METADATA",
+            "envSet": false,
+            "value": false
+          },
+          "autoMirrorMetadata": {
+            "type": "bool",
+            "live": true,
+            "source": "default",
+            "env": "PEARTUBE_AUTO_MIRROR_METADATA",
+            "envSet": false,
+            "value": false
           },
           "slskUser": {
             "type": "text",
@@ -20239,6 +22471,38 @@
                 "envSet": false,
                 "value": "https://v3-cinemeta.strem.io"
               },
+              "metaSources": {
+                "type": "keys",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_META_SOURCES",
+                "envSet": false,
+                "value": []
+              },
+              "p2pOnlyMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_P2P_ONLY_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "seedFullMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_SEED_FULL_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "autoMirrorMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_AUTO_MIRROR_METADATA",
+                "envSet": false,
+                "value": false
+              },
               "slskUser": {
                 "type": "text",
                 "live": true,
@@ -20322,6 +22586,10 @@
             "hiverelayUploadMbps": "50",
             "rechunk": "false",
             "cinemetaUrl": "\"https://v3-cinemeta.strem.io\"",
+            "metaSources": "[]",
+            "p2pOnlyMetadata": "false",
+            "seedFullMetadata": "false",
+            "autoMirrorMetadata": "false",
             "slskUser": "\"\"",
             "slskPass": "\"\"",
             "slskServer": "\"vps.slsknet.org:2271\"",
@@ -20550,6 +22818,38 @@
             "env": "PEARTUBE_CINEMETA_URL",
             "envSet": false,
             "value": "https://v3-cinemeta.strem.io"
+          },
+          "metaSources": {
+            "type": "keys",
+            "live": true,
+            "source": "default",
+            "env": "PEARTUBE_META_SOURCES",
+            "envSet": false,
+            "value": []
+          },
+          "p2pOnlyMetadata": {
+            "type": "bool",
+            "live": true,
+            "source": "default",
+            "env": "PEARTUBE_P2P_ONLY_METADATA",
+            "envSet": false,
+            "value": false
+          },
+          "seedFullMetadata": {
+            "type": "bool",
+            "live": true,
+            "source": "default",
+            "env": "PEARTUBE_SEED_FULL_METADATA",
+            "envSet": false,
+            "value": false
+          },
+          "autoMirrorMetadata": {
+            "type": "bool",
+            "live": true,
+            "source": "default",
+            "env": "PEARTUBE_AUTO_MIRROR_METADATA",
+            "envSet": false,
+            "value": false
           },
           "slskUser": {
             "type": "text",
@@ -20840,6 +23140,38 @@
                 "envSet": false,
                 "value": "https://v3-cinemeta.strem.io"
               },
+              "metaSources": {
+                "type": "keys",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_META_SOURCES",
+                "envSet": false,
+                "value": []
+              },
+              "p2pOnlyMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_P2P_ONLY_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "seedFullMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_SEED_FULL_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "autoMirrorMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_AUTO_MIRROR_METADATA",
+                "envSet": false,
+                "value": false
+              },
               "slskUser": {
                 "type": "text",
                 "live": true,
@@ -21113,6 +23445,38 @@
                 "env": "PEARTUBE_CINEMETA_URL",
                 "envSet": false,
                 "value": "https://v3-cinemeta.strem.io"
+              },
+              "metaSources": {
+                "type": "keys",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_META_SOURCES",
+                "envSet": false,
+                "value": []
+              },
+              "p2pOnlyMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_P2P_ONLY_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "seedFullMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_SEED_FULL_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "autoMirrorMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_AUTO_MIRROR_METADATA",
+                "envSet": false,
+                "value": false
               },
               "slskUser": {
                 "type": "text",
@@ -21394,6 +23758,38 @@
                 "envSet": false,
                 "value": "https://v3-cinemeta.strem.io"
               },
+              "metaSources": {
+                "type": "keys",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_META_SOURCES",
+                "envSet": false,
+                "value": []
+              },
+              "p2pOnlyMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_P2P_ONLY_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "seedFullMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_SEED_FULL_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "autoMirrorMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_AUTO_MIRROR_METADATA",
+                "envSet": false,
+                "value": false
+              },
               "slskUser": {
                 "type": "text",
                 "live": true,
@@ -21674,6 +24070,38 @@
                 "envSet": false,
                 "value": "https://v3-cinemeta.strem.io"
               },
+              "metaSources": {
+                "type": "keys",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_META_SOURCES",
+                "envSet": false,
+                "value": []
+              },
+              "p2pOnlyMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_P2P_ONLY_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "seedFullMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_SEED_FULL_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "autoMirrorMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_AUTO_MIRROR_METADATA",
+                "envSet": false,
+                "value": false
+              },
               "slskUser": {
                 "type": "text",
                 "live": true,
@@ -21953,6 +24381,38 @@
                 "env": "PEARTUBE_CINEMETA_URL",
                 "envSet": false,
                 "value": "https://v3-cinemeta.strem.io"
+              },
+              "metaSources": {
+                "type": "keys",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_META_SOURCES",
+                "envSet": false,
+                "value": []
+              },
+              "p2pOnlyMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_P2P_ONLY_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "seedFullMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_SEED_FULL_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "autoMirrorMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_AUTO_MIRROR_METADATA",
+                "envSet": false,
+                "value": false
               },
               "slskUser": {
                 "type": "text",
@@ -22237,6 +24697,38 @@
                 "envSet": false,
                 "value": "https://v3-cinemeta.strem.io"
               },
+              "metaSources": {
+                "type": "keys",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_META_SOURCES",
+                "envSet": false,
+                "value": []
+              },
+              "p2pOnlyMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_P2P_ONLY_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "seedFullMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_SEED_FULL_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "autoMirrorMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_AUTO_MIRROR_METADATA",
+                "envSet": false,
+                "value": false
+              },
               "slskUser": {
                 "type": "text",
                 "live": true,
@@ -22516,6 +25008,38 @@
                 "env": "PEARTUBE_CINEMETA_URL",
                 "envSet": false,
                 "value": "https://v3-cinemeta.strem.io"
+              },
+              "metaSources": {
+                "type": "keys",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_META_SOURCES",
+                "envSet": false,
+                "value": []
+              },
+              "p2pOnlyMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_P2P_ONLY_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "seedFullMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_SEED_FULL_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "autoMirrorMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_AUTO_MIRROR_METADATA",
+                "envSet": false,
+                "value": false
               },
               "slskUser": {
                 "type": "text",
@@ -22797,6 +25321,38 @@
                 "envSet": false,
                 "value": "https://v3-cinemeta.strem.io"
               },
+              "metaSources": {
+                "type": "keys",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_META_SOURCES",
+                "envSet": false,
+                "value": []
+              },
+              "p2pOnlyMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_P2P_ONLY_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "seedFullMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_SEED_FULL_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "autoMirrorMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_AUTO_MIRROR_METADATA",
+                "envSet": false,
+                "value": false
+              },
               "slskUser": {
                 "type": "text",
                 "live": true,
@@ -23076,6 +25632,38 @@
                 "env": "PEARTUBE_CINEMETA_URL",
                 "envSet": false,
                 "value": "https://v3-cinemeta.strem.io"
+              },
+              "metaSources": {
+                "type": "keys",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_META_SOURCES",
+                "envSet": false,
+                "value": []
+              },
+              "p2pOnlyMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_P2P_ONLY_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "seedFullMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_SEED_FULL_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "autoMirrorMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_AUTO_MIRROR_METADATA",
+                "envSet": false,
+                "value": false
               },
               "slskUser": {
                 "type": "text",
@@ -23357,6 +25945,38 @@
                 "envSet": false,
                 "value": "https://v3-cinemeta.strem.io"
               },
+              "metaSources": {
+                "type": "keys",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_META_SOURCES",
+                "envSet": false,
+                "value": []
+              },
+              "p2pOnlyMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_P2P_ONLY_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "seedFullMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_SEED_FULL_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "autoMirrorMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_AUTO_MIRROR_METADATA",
+                "envSet": false,
+                "value": false
+              },
               "slskUser": {
                 "type": "text",
                 "live": true,
@@ -23636,6 +26256,38 @@
                 "env": "PEARTUBE_CINEMETA_URL",
                 "envSet": false,
                 "value": "https://v3-cinemeta.strem.io"
+              },
+              "metaSources": {
+                "type": "keys",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_META_SOURCES",
+                "envSet": false,
+                "value": []
+              },
+              "p2pOnlyMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_P2P_ONLY_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "seedFullMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_SEED_FULL_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "autoMirrorMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_AUTO_MIRROR_METADATA",
+                "envSet": false,
+                "value": false
               },
               "slskUser": {
                 "type": "text",
@@ -23917,6 +26569,38 @@
                 "envSet": false,
                 "value": "https://v3-cinemeta.strem.io"
               },
+              "metaSources": {
+                "type": "keys",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_META_SOURCES",
+                "envSet": false,
+                "value": []
+              },
+              "p2pOnlyMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_P2P_ONLY_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "seedFullMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_SEED_FULL_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "autoMirrorMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_AUTO_MIRROR_METADATA",
+                "envSet": false,
+                "value": false
+              },
               "slskUser": {
                 "type": "text",
                 "live": true,
@@ -24197,6 +26881,38 @@
                 "envSet": false,
                 "value": "https://v3-cinemeta.strem.io"
               },
+              "metaSources": {
+                "type": "keys",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_META_SOURCES",
+                "envSet": false,
+                "value": []
+              },
+              "p2pOnlyMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_P2P_ONLY_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "seedFullMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_SEED_FULL_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "autoMirrorMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_AUTO_MIRROR_METADATA",
+                "envSet": false,
+                "value": false
+              },
               "slskUser": {
                 "type": "text",
                 "live": true,
@@ -24476,6 +27192,38 @@
                 "env": "PEARTUBE_CINEMETA_URL",
                 "envSet": false,
                 "value": "https://v3-cinemeta.strem.io"
+              },
+              "metaSources": {
+                "type": "keys",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_META_SOURCES",
+                "envSet": false,
+                "value": []
+              },
+              "p2pOnlyMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_P2P_ONLY_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "seedFullMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_SEED_FULL_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "autoMirrorMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_AUTO_MIRROR_METADATA",
+                "envSet": false,
+                "value": false
               },
               "slskUser": {
                 "type": "text",
@@ -24759,6 +27507,38 @@
                 "envSet": false,
                 "value": "https://v3-cinemeta.strem.io"
               },
+              "metaSources": {
+                "type": "keys",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_META_SOURCES",
+                "envSet": false,
+                "value": []
+              },
+              "p2pOnlyMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_P2P_ONLY_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "seedFullMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_SEED_FULL_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "autoMirrorMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_AUTO_MIRROR_METADATA",
+                "envSet": false,
+                "value": false
+              },
               "slskUser": {
                 "type": "text",
                 "live": true,
@@ -25040,6 +27820,38 @@
                 "env": "PEARTUBE_CINEMETA_URL",
                 "envSet": false,
                 "value": "https://v3-cinemeta.strem.io"
+              },
+              "metaSources": {
+                "type": "keys",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_META_SOURCES",
+                "envSet": false,
+                "value": []
+              },
+              "p2pOnlyMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_P2P_ONLY_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "seedFullMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_SEED_FULL_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "autoMirrorMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_AUTO_MIRROR_METADATA",
+                "envSet": false,
+                "value": false
               },
               "slskUser": {
                 "type": "text",
@@ -25323,6 +28135,38 @@
                 "env": "PEARTUBE_CINEMETA_URL",
                 "envSet": false,
                 "value": "https://v3-cinemeta.strem.io"
+              },
+              "metaSources": {
+                "type": "keys",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_META_SOURCES",
+                "envSet": false,
+                "value": []
+              },
+              "p2pOnlyMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_P2P_ONLY_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "seedFullMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_SEED_FULL_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "autoMirrorMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_AUTO_MIRROR_METADATA",
+                "envSet": false,
+                "value": false
               },
               "slskUser": {
                 "type": "text",
@@ -25608,6 +28452,38 @@
                 "envSet": false,
                 "value": "https://v3-cinemeta.strem.io"
               },
+              "metaSources": {
+                "type": "keys",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_META_SOURCES",
+                "envSet": false,
+                "value": []
+              },
+              "p2pOnlyMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_P2P_ONLY_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "seedFullMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_SEED_FULL_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "autoMirrorMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_AUTO_MIRROR_METADATA",
+                "envSet": false,
+                "value": false
+              },
               "slskUser": {
                 "type": "text",
                 "live": true,
@@ -25892,6 +28768,38 @@
                 "envSet": false,
                 "value": "https://v3-cinemeta.strem.io"
               },
+              "metaSources": {
+                "type": "keys",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_META_SOURCES",
+                "envSet": false,
+                "value": []
+              },
+              "p2pOnlyMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_P2P_ONLY_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "seedFullMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_SEED_FULL_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "autoMirrorMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_AUTO_MIRROR_METADATA",
+                "envSet": false,
+                "value": false
+              },
               "slskUser": {
                 "type": "text",
                 "live": true,
@@ -26170,6 +29078,38 @@
                 "envSet": false,
                 "value": "https://v3-cinemeta.strem.io"
               },
+              "metaSources": {
+                "type": "keys",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_META_SOURCES",
+                "envSet": false,
+                "value": []
+              },
+              "p2pOnlyMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_P2P_ONLY_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "seedFullMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_SEED_FULL_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "autoMirrorMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_AUTO_MIRROR_METADATA",
+                "envSet": false,
+                "value": false
+              },
               "slskUser": {
                 "type": "text",
                 "live": true,
@@ -26447,6 +29387,38 @@
             "env": "PEARTUBE_CINEMETA_URL",
             "envSet": false,
             "value": "https://v3-cinemeta.strem.io"
+          },
+          "metaSources": {
+            "type": "keys",
+            "live": true,
+            "source": "default",
+            "env": "PEARTUBE_META_SOURCES",
+            "envSet": false,
+            "value": []
+          },
+          "p2pOnlyMetadata": {
+            "type": "bool",
+            "live": true,
+            "source": "default",
+            "env": "PEARTUBE_P2P_ONLY_METADATA",
+            "envSet": false,
+            "value": false
+          },
+          "seedFullMetadata": {
+            "type": "bool",
+            "live": true,
+            "source": "default",
+            "env": "PEARTUBE_SEED_FULL_METADATA",
+            "envSet": false,
+            "value": false
+          },
+          "autoMirrorMetadata": {
+            "type": "bool",
+            "live": true,
+            "source": "default",
+            "env": "PEARTUBE_AUTO_MIRROR_METADATA",
+            "envSet": false,
+            "value": false
           },
           "slskUser": {
             "type": "text",
@@ -26890,6 +29862,38 @@
                 "envSet": false,
                 "value": "https://v3-cinemeta.strem.io"
               },
+              "metaSources": {
+                "type": "keys",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_META_SOURCES",
+                "envSet": false,
+                "value": []
+              },
+              "p2pOnlyMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_P2P_ONLY_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "seedFullMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_SEED_FULL_METADATA",
+                "envSet": false,
+                "value": false
+              },
+              "autoMirrorMetadata": {
+                "type": "bool",
+                "live": true,
+                "source": "default",
+                "env": "PEARTUBE_AUTO_MIRROR_METADATA",
+                "envSet": false,
+                "value": false
+              },
               "slskUser": {
                 "type": "text",
                 "live": true,
@@ -27163,6 +30167,38 @@
             "env": "PEARTUBE_CINEMETA_URL",
             "envSet": false,
             "value": "https://v3-cinemeta.strem.io"
+          },
+          "metaSources": {
+            "type": "keys",
+            "live": true,
+            "source": "default",
+            "env": "PEARTUBE_META_SOURCES",
+            "envSet": false,
+            "value": []
+          },
+          "p2pOnlyMetadata": {
+            "type": "bool",
+            "live": true,
+            "source": "default",
+            "env": "PEARTUBE_P2P_ONLY_METADATA",
+            "envSet": false,
+            "value": false
+          },
+          "seedFullMetadata": {
+            "type": "bool",
+            "live": true,
+            "source": "default",
+            "env": "PEARTUBE_SEED_FULL_METADATA",
+            "envSet": false,
+            "value": false
+          },
+          "autoMirrorMetadata": {
+            "type": "bool",
+            "live": true,
+            "source": "default",
+            "env": "PEARTUBE_AUTO_MIRROR_METADATA",
+            "envSet": false,
+            "value": false
           },
           "slskUser": {
             "type": "text",

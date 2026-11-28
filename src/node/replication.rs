@@ -1,0 +1,1196 @@
+//! `src/node/replication.js`: single-Corestore scoped replication.
+//!
+//! Keeps ONE RocksDB Corestore while tracking which Hypercores and `WakeupSwarm` topics belong to
+//! each scope (`channel:<hex>`, `watch:<hex>`, `meta:<hex>`, `bucket:<xx>`, `search`). Unlike
+//! `store.replicate(&mux)` (which broadcasts every open core to every peer), each connection only
+//! receives proactive opens for scopes it actually shares, and strict scopes (`search`, `meta:*`)
+//! refuse discovery-key probes for cores outside their allowed boundary.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
+
+use autobee::Autobee;
+use corestore::{Corestore, GetOptions as StoreGetOptions};
+use hypercore::core::Session;
+use hypercore::{Core, replicator::PROTOCOL as ALPHA_PROTOCOL};
+use protomux::{Mux, PairRequest, StreamInfo};
+use protomux_wakeup::WakeupSwarm;
+use tokio::task::JoinHandle;
+
+use crate::protocol::hex_encode;
+
+const WAKEUP_PROTOCOL: &str = "wakeup";
+
+fn lock<T>(cell: &Mutex<T>) -> MutexGuard<'_, T> {
+    cell.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+fn mux_id(mux: &Mux) -> u64 {
+    std::ptr::from_ref::<StreamInfo>(mux.stream_info()) as usize as u64
+}
+
+fn is_meta_scope(scope_id: &str) -> bool {
+    scope_id.starts_with("meta:")
+}
+
+fn is_strict_scope(scope_id: &str) -> bool {
+    scope_id == "search" || is_meta_scope(scope_id)
+}
+
+fn has_non_strict_scope(scopes: &HashSet<String>) -> bool {
+    scopes.iter().any(|scope| !is_strict_scope(scope))
+}
+
+fn add_map_set<K: Eq + std::hash::Hash, V: Eq + std::hash::Hash>(
+    map: &mut HashMap<K, HashSet<V>>,
+    key: K,
+    val: V,
+) {
+    map.entry(key).or_default().insert(val);
+}
+
+fn del_map_set<K: Eq + std::hash::Hash, V: Eq + std::hash::Hash>(
+    map: &mut HashMap<K, HashSet<V>>,
+    key: &K,
+    val: &V,
+) {
+    let empty = match map.get_mut(key) {
+        Some(set) => {
+            set.remove(val);
+            set.is_empty()
+        }
+        None => false,
+    };
+    if empty {
+        map.remove(key);
+    }
+}
+
+struct ConnState {
+    mux: Mux,
+    scopes: HashSet<String>,
+    allowed_disc: HashSet<[u8; 32]>,
+    wakeup_scopes: HashSet<String>,
+    remote_offered: HashSet<[u8; 32]>,
+    weak_sessions: Vec<Session>,
+    strict: bool,
+    closed: bool,
+    wakeup_router: Option<JoinHandle<()>>,
+    tasks: Vec<JoinHandle<()>>,
+}
+
+impl ConnState {
+    fn new(mux: Mux) -> Self {
+        Self {
+            mux,
+            scopes: HashSet::new(),
+            allowed_disc: HashSet::new(),
+            wakeup_scopes: HashSet::new(),
+            remote_offered: HashSet::new(),
+            weak_sessions: Vec::new(),
+            strict: false,
+            closed: false,
+            wakeup_router: None,
+            tasks: Vec::new(),
+        }
+    }
+
+    fn cleanup(&mut self) {
+        self.closed = true;
+        if let Some(handle) = self.wakeup_router.take() {
+            handle.abort();
+        }
+        for handle in self.tasks.drain(..) {
+            handle.abort();
+        }
+        for session in self.weak_sessions.drain(..) {
+            session.close();
+        }
+    }
+}
+
+#[derive(Default)]
+struct State {
+    topic_scopes: HashMap<[u8; 32], HashSet<String>>,
+    scope_cores: HashMap<String, HashMap<[u8; 32], Vec<Core>>>,
+    core_scopes: HashMap<[u8; 32], HashSet<String>>,
+    scope_wakeups: HashMap<String, Arc<WakeupSwarm>>,
+    scope_bees: HashMap<String, Vec<Weak<Autobee>>>,
+    scope_aliases: HashMap<String, String>,
+    unscoped_cores: HashMap<[u8; 32], Core>,
+    conns: HashMap<u64, ConnState>,
+    watcher: Option<JoinHandle<()>>,
+}
+
+impl State {
+    fn resolve_scope(&self, raw: &str) -> String {
+        let mut cur = raw;
+        let mut hops = 0usize;
+        while let Some(next) = self.scope_aliases.get(cur) {
+            cur = next.as_str();
+            hops += 1;
+            if hops > 16 {
+                break;
+            }
+        }
+        cur.to_owned()
+    }
+
+    fn scopes_from_topics(&self, topics: &[[u8; 32]]) -> HashSet<String> {
+        let mut out = HashSet::new();
+        for topic in topics {
+            if let Some(scopes) = self.topic_scopes.get(topic) {
+                for raw in scopes {
+                    out.insert(self.resolve_scope(raw));
+                }
+            }
+        }
+        out
+    }
+
+    fn find_live_core(&self, disc: &[u8; 32]) -> Option<Core> {
+        if let Some(scopes) = self.core_scopes.get(disc) {
+            for scope_id in scopes {
+                if let Some(cores) = self
+                    .scope_cores
+                    .get(scope_id)
+                    .and_then(|by_disc| by_disc.get(disc))
+                    && let Some(core) = cores.iter().find(|core| !core.is_closed())
+                {
+                    return Some(core.clone());
+                }
+            }
+        }
+        self.unscoped_cores
+            .get(disc)
+            .filter(|core| !core.is_closed())
+            .cloned()
+    }
+
+    fn track_core_locked(&mut self, core: &Core, raw_scope: &str) -> Vec<Mux> {
+        if core.is_closed() {
+            return Vec::new();
+        }
+        let scope_id = self.resolve_scope(raw_scope);
+        let disc = *core.discovery_key();
+        self.unscoped_cores.remove(&disc);
+        add_map_set(&mut self.core_scopes, disc, scope_id.clone());
+        let list = self
+            .scope_cores
+            .entry(scope_id.clone())
+            .or_default()
+            .entry(disc)
+            .or_default();
+        list.retain(|existing| !existing.is_closed());
+        if !list.iter().any(|existing| existing.same_instance(core)) {
+            list.push(core.clone());
+        }
+        self.conns
+            .values()
+            .filter(|conn| {
+                !conn.closed
+                    && !conn.mux.is_destroyed()
+                    && (conn.scopes.contains(&scope_id) || conn.allowed_disc.contains(&disc))
+            })
+            .map(|conn| conn.mux.clone())
+            .collect()
+    }
+
+    fn live_cores_for_scope(&mut self, scope_id: &str) -> Vec<Core> {
+        let Some(by_disc) = self.scope_cores.get_mut(scope_id) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        by_disc.retain(|_, list| {
+            list.retain(|core| !core.is_closed());
+            if let Some(core) = list.first() {
+                out.push(core.clone());
+                true
+            } else {
+                false
+            }
+        });
+        out
+    }
+
+    fn live_bees_for_scope(&mut self, scope_id: &str) -> Vec<Arc<Autobee>> {
+        let Some(list) = self.scope_bees.get_mut(scope_id) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        list.retain(|weak| match weak.upgrade() {
+            Some(bee) => {
+                out.push(bee);
+                true
+            }
+            None => false,
+        });
+        out
+    }
+}
+
+/// Actions prepared while holding `State` and executed after releasing the lock.
+struct GrantEffects {
+    mux: Mux,
+    wakeups: Vec<Arc<WakeupSwarm>>,
+    bees: Vec<Arc<Autobee>>,
+    cores: Vec<Core>,
+    reinstall_router: bool,
+}
+
+/// Single-Corestore scoped replication manager.
+pub struct ScopedReplication {
+    weak: Weak<Self>,
+    store: Corestore,
+    closing: Arc<AtomicBool>,
+    state: Mutex<State>,
+}
+
+impl ScopedReplication {
+    /// Creates a new scoped replication manager and watches `store.watch()` for newly opened cores.
+    pub fn new(store: Corestore, closing: Arc<AtomicBool>) -> Arc<Self> {
+        let manager = Arc::new_cyclic(|weak| Self {
+            weak: weak.clone(),
+            store: store.clone(),
+            closing,
+            state: Mutex::new(State::default()),
+        });
+        let mut opened = store.watch();
+        let weak = manager.weak.clone();
+        let watcher = tokio::spawn(async move {
+            while let Some(core) = opened.recv().await {
+                let Some(manager) = weak.upgrade() else {
+                    break;
+                };
+                if manager.closing.load(Ordering::Acquire) {
+                    break;
+                }
+                manager.on_store_watch(core).await;
+            }
+        });
+        lock(&manager.state).watcher = Some(watcher);
+        manager
+    }
+
+    /// Associates a 32-byte topic with `scope_id`.
+    pub fn register_topic(&self, topic: [u8; 32], scope_id: &str) {
+        if scope_id.is_empty() {
+            return;
+        }
+        let mut st = lock(&self.state);
+        let resolved = st.resolve_scope(scope_id);
+        add_map_set(&mut st.topic_scopes, topic, resolved);
+    }
+
+    /// Removes a topic <-> scope association.
+    pub fn unregister_topic(&self, topic: [u8; 32], scope_id: &str) {
+        if scope_id.is_empty() {
+            return;
+        }
+        let mut st = lock(&self.state);
+        let resolved = st.resolve_scope(scope_id);
+        del_map_set(&mut st.topic_scopes, &topic, &resolved);
+    }
+
+    /// Associates a 32-byte core discovery key with `scope_id`.
+    pub fn register_discovery_key(&self, disc_key: [u8; 32], scope_id: &str) {
+        if scope_id.is_empty() {
+            return;
+        }
+        let mut st = lock(&self.state);
+        let resolved = st.resolve_scope(scope_id);
+        add_map_set(&mut st.core_scopes, disc_key, resolved);
+    }
+
+    /// Computes `discovery_key(&key)` and associates it with `scope_id`.
+    pub fn register_key(&self, key: [u8; 32], scope_id: &str) {
+        if scope_id.is_empty() {
+            return;
+        }
+        let disc = hypercore::crypto::discovery_key(&key);
+        self.register_discovery_key(disc, scope_id);
+    }
+
+    /// Registers a scope and all of its core discovery keys (high-level API for Wave 2 / tests).
+    pub fn register_scope(&self, scope_id: &str, discovery_keys: &[[u8; 32]]) {
+        if scope_id.is_empty() {
+            return;
+        }
+        let mut st = lock(&self.state);
+        let resolved = st.resolve_scope(scope_id);
+        for &disc in discovery_keys {
+            add_map_set(&mut st.core_scopes, disc, resolved.clone());
+        }
+        let mut open_matches = Vec::new();
+        let wanted: HashSet<[u8; 32]> = discovery_keys.iter().copied().collect();
+        drop(st);
+        if !wanted.is_empty() {
+            for core in self.store.open_cores() {
+                if wanted.contains(core.discovery_key()) {
+                    open_matches.push(core);
+                }
+            }
+        }
+        for core in &open_matches {
+            self.register_core(core, scope_id);
+        }
+    }
+
+    /// Unregisters a scope, removing its topic/core bindings and destroying its wakeup swarm.
+    pub fn unregister_scope(&self, scope_id: &str) {
+        if scope_id.is_empty() {
+            return;
+        }
+        let wakeup = {
+            let mut st = lock(&self.state);
+            let resolved = st.resolve_scope(scope_id);
+            st.topic_scopes.retain(|_, scopes| {
+                scopes.remove(&resolved);
+                !scopes.is_empty()
+            });
+            st.core_scopes.retain(|_, scopes| {
+                scopes.remove(&resolved);
+                !scopes.is_empty()
+            });
+            st.scope_cores.remove(&resolved);
+            st.scope_bees.remove(&resolved);
+            for conn in st.conns.values_mut() {
+                conn.scopes.remove(&resolved);
+                conn.wakeup_scopes.remove(&resolved);
+            }
+            st.scope_wakeups.remove(&resolved)
+        };
+        if let Some(wakeup) = wakeup {
+            wakeup.destroy();
+        }
+    }
+
+    /// Tracks a live `Core` under `scope_id` and attaches it to connections sharing `scope_id`.
+    pub fn register_core(&self, core: &Core, scope_id: &str) {
+        if self.closing.load(Ordering::Acquire) || core.is_closed() || scope_id.is_empty() {
+            return;
+        }
+        let muxes = lock(&self.state).track_core_locked(core, scope_id);
+        for mux in muxes {
+            if !mux.is_destroyed() && !core.is_closed() {
+                core.replicate(&mux);
+            }
+        }
+    }
+
+    /// Tracks a blob `Core` under `watch:<hex>` plus every scope already owning its discovery key.
+    pub fn register_blob_core(&self, core: &Core, key: [u8; 32]) {
+        if self.closing.load(Ordering::Acquire) || core.is_closed() {
+            return;
+        }
+        let disc = hypercore::crypto::discovery_key(&key);
+        let mut scopes = vec![format!("watch:{}", hex_encode(&key))];
+        {
+            let st = lock(&self.state);
+            if let Some(known) = st.core_scopes.get(&disc) {
+                for scope in known {
+                    if !scopes.contains(scope) {
+                        scopes.push(scope.clone());
+                    }
+                }
+            }
+        }
+        for scope in &scopes {
+            self.register_core(core, scope);
+        }
+    }
+
+    /// Tracks an `Autobee` under `scope_id`: registers its bootstrap/local/system/view/writer
+    /// cores and attaches its wakeup coupler to connections already holding `scope_id`.
+    pub async fn register_bee(&self, scope_id: &str, bee: Arc<Autobee>) {
+        if self.closing.load(Ordering::Acquire) || scope_id.is_empty() {
+            return;
+        }
+        let targets = {
+            let mut st = lock(&self.state);
+            let resolved = st.resolve_scope(scope_id);
+            let list = st.scope_bees.entry(resolved.clone()).or_default();
+            list.retain(|weak| weak.strong_count() > 0);
+            if !list
+                .iter()
+                .any(|weak| weak.upgrade().is_some_and(|cur| Arc::ptr_eq(&cur, &bee)))
+            {
+                list.push(Arc::downgrade(&bee));
+            }
+            st.conns
+                .iter()
+                .filter(|(_, conn)| {
+                    !conn.closed && !conn.mux.is_destroyed() && conn.scopes.contains(&resolved)
+                })
+                .map(|(&conn_id, conn)| (conn_id, conn.mux.clone()))
+                .collect::<Vec<_>>()
+        };
+        self.sync_bee_cores(scope_id, &bee).await;
+        for (conn_id, mux) in targets {
+            if mux.is_destroyed() {
+                continue;
+            }
+            bee.wakeup.add_stream(&mux);
+            bee.wakeup.request_lookup();
+            self.install_wakeup_router(conn_id, &mux);
+        }
+    }
+
+    /// Registers every core currently held by `bee` (bootstrap, local, system, view, working_view,
+    /// active writers) under `scope_id`.
+    pub async fn sync_bee_cores(&self, scope_id: &str, bee: &Arc<Autobee>) {
+        if self.closing.load(Ordering::Acquire) || scope_id.is_empty() {
+            return;
+        }
+        self.register_core(bee.bootstrap.core(), scope_id);
+        self.register_core(&bee.local, scope_id);
+        let mut keys: Vec<[u8; 32]> = Vec::new();
+        {
+            let system = bee.system.lock().await;
+            keys.push(system.bee.key());
+            if let Ok(cores) = system.bee.cores(false).await {
+                keys.extend(cores);
+            }
+        }
+        keys.push(bee.view.view().key());
+        if let Ok(cores) = bee.view.view().cores(false).await {
+            keys.extend(cores);
+        }
+        keys.push(bee.working_view.view().key());
+        if let Ok(cores) = bee.working_view.view().cores(false).await {
+            keys.extend(cores);
+        }
+        let writer_cores: Vec<Core> = {
+            let writers = bee.writers.lock().await;
+            let mut out = Vec::new();
+            for key in writers.keys() {
+                keys.push(key);
+                if let Some(writer) = writers.get(&key) {
+                    out.push(writer.core.core().clone());
+                }
+            }
+            for &key in writers.pending.as_slice() {
+                keys.push(key);
+            }
+            out
+        };
+        for core in &writer_cores {
+            self.register_core(core, scope_id);
+        }
+        let wanted_discs: HashSet<[u8; 32]> = keys
+            .iter()
+            .map(|key| {
+                self.register_key(*key, scope_id);
+                hypercore::crypto::discovery_key(key)
+            })
+            .collect();
+        for core in self.store.open_cores() {
+            if wanted_discs.contains(core.discovery_key()) {
+                self.register_core(&core, scope_id);
+            }
+        }
+    }
+
+    /// Renames `old_id` to `new_id`, preserving aliases, core registrations, wakeups, and active connections.
+    pub fn rename_scope(&self, old_id: &str, new_id: &str) {
+        if old_id.is_empty() || new_id.is_empty() || old_id == new_id {
+            return;
+        }
+        let mut st = lock(&self.state);
+        st.scope_aliases
+            .insert(old_id.to_owned(), new_id.to_owned());
+        for set in st.topic_scopes.values_mut() {
+            if set.remove(old_id) {
+                set.insert(new_id.to_owned());
+            }
+        }
+        if let Some(old_cores) = st.scope_cores.remove(old_id) {
+            let dest = st.scope_cores.entry(new_id.to_owned()).or_default();
+            for (disc, cores) in old_cores {
+                let entry = dest.entry(disc).or_default();
+                for core in cores {
+                    if !core.is_closed() && !entry.iter().any(|c| c.same_instance(&core)) {
+                        entry.push(core);
+                    }
+                }
+            }
+        }
+        for set in st.core_scopes.values_mut() {
+            if set.remove(old_id) {
+                set.insert(new_id.to_owned());
+            }
+        }
+        if let Some(wakeup) = st.scope_wakeups.remove(old_id) {
+            st.scope_wakeups.insert(new_id.to_owned(), wakeup);
+        }
+        if let Some(bees) = st.scope_bees.remove(old_id) {
+            st.scope_bees
+                .entry(new_id.to_owned())
+                .or_default()
+                .extend(bees);
+        }
+        for conn in st.conns.values_mut() {
+            if conn.scopes.remove(old_id) {
+                conn.scopes.insert(new_id.to_owned());
+            }
+            if conn.wakeup_scopes.remove(old_id) {
+                conn.wakeup_scopes.insert(new_id.to_owned());
+            }
+        }
+    }
+
+    /// Returns or creates the per-scope `WakeupSwarm` and attaches it to connections sharing `scope_id`.
+    pub fn wakeup_for(&self, scope_id: &str) -> Arc<WakeupSwarm> {
+        let (wakeup, targets) = {
+            let mut st = lock(&self.state);
+            let resolved = st.resolve_scope(scope_id);
+            if let Some(existing) = st.scope_wakeups.get(&resolved) {
+                return existing.clone();
+            }
+            let wakeup = Arc::new(WakeupSwarm::new(|_, _| {}));
+            st.scope_wakeups.insert(resolved.clone(), wakeup.clone());
+            let mut targets = Vec::new();
+            for (&conn_id, conn) in &mut st.conns {
+                if !conn.closed
+                    && !conn.mux.is_destroyed()
+                    && conn.scopes.contains(&resolved)
+                    && conn.wakeup_scopes.insert(resolved.clone())
+                {
+                    targets.push((conn_id, conn.mux.clone()));
+                }
+            }
+            (wakeup, targets)
+        };
+        for (conn_id, mux) in targets {
+            if !mux.is_destroyed() {
+                wakeup.add_stream(&mux);
+                self.install_wakeup_router(conn_id, &mux);
+            }
+        }
+        wakeup
+    }
+
+    /// Destroys the per-scope `WakeupSwarm` (e.g. when a followed channel hibernates).
+    pub fn destroy_wakeup(&self, scope_id: &str) {
+        let wakeup = {
+            let mut st = lock(&self.state);
+            let resolved = st.resolve_scope(scope_id);
+            for conn in st.conns.values_mut() {
+                conn.wakeup_scopes.remove(&resolved);
+            }
+            st.scope_wakeups.remove(&resolved)
+        };
+        if let Some(wakeup) = wakeup {
+            wakeup.destroy();
+        }
+    }
+
+    /// Attaches scoped replication to `mux` (replacing `Corestore::replicate(&mux)`).
+    pub fn replicate_conn(self: &Arc<Self>, mux: &Mux, initial_topics: &[[u8; 32]]) -> u64 {
+        let conn_id = mux_id(mux);
+        let (already_attached, initial_scopes) = {
+            let mut st = lock(&self.state);
+            let initial = st.scopes_from_topics(initial_topics);
+            if let Some(existing) = st.conns.get(&conn_id)
+                && !existing.closed
+            {
+                let extra: Vec<String> = initial
+                    .into_iter()
+                    .filter(|scope| !existing.strict || existing.scopes.contains(scope))
+                    .collect();
+                (true, extra)
+            } else {
+                let mut conn = ConnState::new(mux.clone());
+                if !initial.is_empty() && initial.iter().all(|s| is_strict_scope(s)) {
+                    conn.strict = true;
+                }
+                st.conns.insert(conn_id, conn);
+                (false, initial.into_iter().collect())
+            }
+        };
+
+        if !already_attached {
+            self.install_alpha_pairer(conn_id, mux);
+            self.install_wakeup_router(conn_id, mux);
+            self.watch_conn_close(conn_id, mux);
+        }
+
+        for scope_id in initial_scopes {
+            self.grant_scope_by_id(conn_id, &scope_id);
+        }
+        conn_id
+    }
+
+    /// Marks an unscoped connection as strict for `scope_id`.
+    pub fn mark_strict_if_unscoped(&self, mux: &Mux, scope_id: &str) {
+        let conn_id = mux_id(mux);
+        let mut st = lock(&self.state);
+        let resolved = st.resolve_scope(scope_id);
+        if let Some(conn) = st.conns.get_mut(&conn_id)
+            && !conn.closed
+            && conn.scopes.is_empty()
+        {
+            conn.strict = true;
+            conn.scopes.insert(resolved);
+        }
+    }
+
+    /// Marks an unscoped connection as strictly `search`-only.
+    pub fn mark_search_only_conn(&self, mux: &Mux) {
+        self.mark_strict_if_unscoped(mux, "search");
+    }
+
+    /// True when the connection is strictly limited to `"search"` and no other scope.
+    pub fn is_search_only_conn(&self, mux: &Mux) -> bool {
+        let conn_id = mux_id(mux);
+        let st = lock(&self.state);
+        st.conns.get(&conn_id).is_some_and(|conn| {
+            !conn.closed && conn.strict && conn.scopes.len() == 1 && conn.scopes.contains("search")
+        })
+    }
+
+    /// Grants `scope_id` on an already-attached connection.
+    pub fn grant_scope(&self, mux: &Mux, scope_id: &str) {
+        self.grant_scope_by_id(mux_id(mux), scope_id);
+    }
+
+    /// Grants every non-strict scope (channels/watches — never `search` or `meta:*`) on an
+    /// explicit direct connection (`dial_direct` without mDNS topic exchange) so the dialer
+    /// initiates channel opens while the remote side still admits only proved 256-bit topics.
+    pub fn grant_non_strict_scopes(&self, mux: &Mux) {
+        let conn_id = mux_id(mux);
+        let scopes: Vec<String> = {
+            let st = lock(&self.state);
+            let mut out = HashSet::new();
+            for set in st.topic_scopes.values() {
+                for raw in set {
+                    let resolved = st.resolve_scope(raw);
+                    if !is_strict_scope(&resolved) {
+                        out.insert(resolved);
+                    }
+                }
+            }
+            out.into_iter().collect()
+        };
+        for scope in scopes {
+            self.grant_scope_by_id(conn_id, &scope);
+        }
+    }
+
+    /// Grants scopes corresponding to locally discovered `topics` (Swarm / LAN / private overlay),
+    /// upgrading a connection out of strict search-only mode when a non-strict scope is shared.
+    pub fn grant_topics_on_conn(&self, mux: &Mux, topics: &[[u8; 32]]) {
+        let conn_id = mux_id(mux);
+        let scopes: Vec<String> = {
+            let mut st = lock(&self.state);
+            let scopes: Vec<String> = st.scopes_from_topics(topics).into_iter().collect();
+            let Some(conn) = st.conns.get_mut(&conn_id) else {
+                return;
+            };
+            if conn.closed {
+                return;
+            }
+            for scope in &scopes {
+                if !is_strict_scope(scope) {
+                    if conn.strict {
+                        conn.strict = false;
+                    }
+                } else if !has_non_strict_scope(&conn.scopes) {
+                    conn.strict = true;
+                }
+            }
+            scopes
+        };
+        for scope in scopes {
+            self.grant_scope_by_id(conn_id, &scope);
+        }
+    }
+
+    /// Allows a single core (by 32-byte public key) on a specific connection.
+    pub fn allow_core_on_conn(&self, mux: &Mux, key: [u8; 32]) {
+        self.allow_disc_on_conn(mux, hypercore::crypto::discovery_key(&key));
+    }
+
+    /// Allows a single core (by 32-byte discovery key) on a specific connection.
+    pub fn allow_disc_on_conn(&self, mux: &Mux, disc_key: [u8; 32]) {
+        let conn_id = mux_id(mux);
+        let live = {
+            let mut st = lock(&self.state);
+            let Some(conn) = st.conns.get_mut(&conn_id) else {
+                return;
+            };
+            if conn.closed || conn.mux.is_destroyed() {
+                return;
+            }
+            conn.allowed_disc.insert(disc_key);
+            st.find_live_core(&disc_key)
+        };
+        if let Some(core) = live
+            && !mux.is_destroyed()
+            && !core.is_closed()
+        {
+            core.replicate(mux);
+        }
+    }
+
+    /// Stops all watchers, pairers, and per-scope wakeups.
+    pub fn close(&self) {
+        let wakeups = {
+            let mut st = lock(&self.state);
+            if let Some(watcher) = st.watcher.take() {
+                watcher.abort();
+            }
+            for conn in st.conns.values_mut() {
+                conn.cleanup();
+            }
+            st.conns.clear();
+            st.unscoped_cores.clear();
+            st.scope_wakeups.drain().map(|(_, w)| w).collect::<Vec<_>>()
+        };
+        for wakeup in wakeups {
+            wakeup.destroy();
+        }
+    }
+
+    fn grant_scope_by_id(&self, conn_id: u64, raw_scope: &str) {
+        let effects = {
+            let mut st = lock(&self.state);
+            self.prepare_grant_locked(&mut st, conn_id, raw_scope)
+        };
+        if let Some(effects) = effects {
+            self.apply_grant_effects(conn_id, effects);
+        }
+    }
+
+    fn prepare_grant_locked(
+        &self,
+        st: &mut State,
+        conn_id: u64,
+        raw_scope: &str,
+    ) -> Option<GrantEffects> {
+        if raw_scope.is_empty() {
+            return None;
+        }
+        let scope_id = st.resolve_scope(raw_scope);
+        let (mux, already_had_scope, need_wakeup) = {
+            let conn = st.conns.get_mut(&conn_id)?;
+            if conn.closed || conn.mux.is_destroyed() {
+                return None;
+            }
+            let had = !conn.scopes.insert(scope_id.clone());
+            let need_wakeup = !conn.wakeup_scopes.contains(&scope_id);
+            (conn.mux.clone(), had, need_wakeup)
+        };
+        let mut wakeups = Vec::new();
+        let mut bees = Vec::new();
+        if need_wakeup {
+            if let Some(wakeup) = st.scope_wakeups.get(&scope_id).cloned() {
+                wakeups.push(wakeup);
+            }
+            bees = st.live_bees_for_scope(&scope_id);
+            if (!wakeups.is_empty() || !bees.is_empty())
+                && let Some(conn) = st.conns.get_mut(&conn_id)
+            {
+                conn.wakeup_scopes.insert(scope_id.clone());
+            }
+        }
+        let cores = if already_had_scope {
+            Vec::new()
+        } else {
+            st.live_cores_for_scope(&scope_id)
+        };
+        let reinstall_router = !wakeups.is_empty() || !bees.is_empty();
+        Some(GrantEffects {
+            mux,
+            wakeups,
+            bees,
+            cores,
+            reinstall_router,
+        })
+    }
+
+    fn apply_grant_effects(&self, conn_id: u64, effects: GrantEffects) {
+        if effects.mux.is_destroyed() {
+            return;
+        }
+        for wakeup in &effects.wakeups {
+            wakeup.add_stream(&effects.mux);
+        }
+        for bee in &effects.bees {
+            bee.wakeup.add_stream(&effects.mux);
+            bee.wakeup.request_lookup();
+        }
+        if effects.reinstall_router {
+            self.install_wakeup_router(conn_id, &effects.mux);
+        }
+        for core in &effects.cores {
+            if !core.is_closed() && !effects.mux.is_destroyed() {
+                core.replicate(&effects.mux);
+            }
+        }
+    }
+
+    fn install_alpha_pairer(self: &Arc<Self>, conn_id: u64, mux: &Mux) {
+        let mut requests = mux.pair(ALPHA_PROTOCOL, None);
+        let weak = self.weak.clone();
+        let mux = mux.clone();
+        let handle = tokio::spawn(async move {
+            while let Some(req) = requests.recv().await {
+                let Some(manager) = weak.upgrade() else {
+                    break;
+                };
+                if manager.closing.load(Ordering::Acquire) || mux.is_destroyed() {
+                    break;
+                }
+                manager.on_alpha_pair(conn_id, &mux, req).await;
+            }
+        });
+        if let Some(conn) = lock(&self.state).conns.get_mut(&conn_id) {
+            conn.tasks.push(handle);
+        } else {
+            handle.abort();
+        }
+    }
+
+    fn install_wakeup_router(&self, conn_id: u64, mux: &Mux) {
+        if mux.is_destroyed() || self.closing.load(Ordering::Acquire) {
+            return;
+        }
+        let mut requests = mux.pair(WAKEUP_PROTOCOL, None);
+        let weak = self.weak.clone();
+        let mux = mux.clone();
+        let handle = tokio::spawn(async move {
+            while let Some(req) = requests.recv().await {
+                let Some(manager) = weak.upgrade() else {
+                    break;
+                };
+                if manager.closing.load(Ordering::Acquire) || mux.is_destroyed() {
+                    break;
+                }
+                manager.on_wakeup_pair(conn_id, &mux, req);
+            }
+        });
+        let mut st = lock(&self.state);
+        if let Some(conn) = st.conns.get_mut(&conn_id) {
+            if let Some(prev) = conn.wakeup_router.replace(handle) {
+                prev.abort();
+            }
+        } else {
+            handle.abort();
+        }
+    }
+
+    fn watch_conn_close(self: &Arc<Self>, conn_id: u64, mux: &Mux) {
+        let weak = self.weak.clone();
+        let mux = mux.clone();
+        tokio::spawn(async move {
+            mux.closed().await;
+            let Some(manager) = weak.upgrade() else {
+                return;
+            };
+            let mut st = lock(&manager.state);
+            if let Some(mut conn) = st.conns.remove(&conn_id) {
+                conn.cleanup();
+            }
+        });
+    }
+
+    fn on_wakeup_pair(&self, conn_id: u64, mux: &Mux, req: PairRequest) {
+        let Some(id) = req
+            .id
+            .as_deref()
+            .and_then(|raw| <[u8; 32]>::try_from(raw).ok())
+        else {
+            return;
+        };
+        let (effects, repairs) = {
+            let mut st = lock(&self.state);
+            let Some(raw_scopes) = st.topic_scopes.get(&id).cloned() else {
+                return;
+            };
+            let mut effects_list = Vec::new();
+            let mut repairs = Vec::new();
+            for raw_scope in raw_scopes {
+                let scope_id = st.resolve_scope(&raw_scope);
+                let is_meta = is_meta_scope(&scope_id);
+                if is_strict_scope(&scope_id) && !is_meta {
+                    continue;
+                }
+                let Some(conn) = st.conns.get_mut(&conn_id) else {
+                    return;
+                };
+                if conn.closed || conn.mux.is_destroyed() {
+                    return;
+                }
+                if conn.strict
+                    && !conn.scopes.contains(&scope_id)
+                    && !scope_id.starts_with("channel:")
+                    && !is_meta
+                {
+                    continue;
+                }
+                if is_meta && !has_non_strict_scope(&conn.scopes) {
+                    conn.strict = true;
+                }
+                if conn.scopes.contains(&scope_id) && conn.wakeup_scopes.contains(&scope_id) {
+                    if let Some(wakeup) = st.scope_wakeups.get(&scope_id).cloned() {
+                        repairs.push(wakeup);
+                    }
+                    continue;
+                }
+                if let Some(effects) = self.prepare_grant_locked(&mut st, conn_id, &scope_id) {
+                    effects_list.push(effects);
+                }
+            }
+            (effects_list, repairs)
+        };
+        // Keep `req` alive while wakeups open and pair with `info.incoming`.
+        for effects in effects {
+            self.apply_grant_effects(conn_id, effects);
+        }
+        let mut repaired = false;
+        for wakeup in repairs {
+            if !mux.is_destroyed() {
+                wakeup.add_stream(mux);
+                repaired = true;
+            }
+        }
+        if repaired {
+            self.install_wakeup_router(conn_id, mux);
+        }
+        drop(req);
+    }
+
+    fn admit_direct_topic_scopes(
+        &self,
+        st: &mut State,
+        conn_id: u64,
+        disc: &[u8; 32],
+        allow_channel: bool,
+    ) -> (bool, Vec<GrantEffects>) {
+        let Some(raw_scopes) = st.topic_scopes.get(disc).cloned() else {
+            return (false, Vec::new());
+        };
+        let mut admitted = false;
+        let mut effects_list = Vec::new();
+        for raw_scope in raw_scopes {
+            let scope_id = st.resolve_scope(&raw_scope);
+            let is_meta = is_meta_scope(&scope_id);
+            if !is_meta && (!allow_channel || is_strict_scope(&scope_id)) {
+                continue;
+            }
+            let Some(conn) = st.conns.get_mut(&conn_id) else {
+                break;
+            };
+            if conn.strict && !scope_id.starts_with("channel:") && !is_meta {
+                continue;
+            }
+            if is_meta && !has_non_strict_scope(&conn.scopes) {
+                conn.strict = true;
+            }
+            if let Some(effects) = self.prepare_grant_locked(st, conn_id, &scope_id) {
+                effects_list.push(effects);
+            }
+            admitted = true;
+        }
+        (admitted, effects_list)
+    }
+
+    fn authorize_disc(
+        &self,
+        st: &mut State,
+        conn_id: u64,
+        disc: [u8; 32],
+    ) -> (bool, Vec<GrantEffects>) {
+        let Some(conn) = st.conns.get_mut(&conn_id) else {
+            return (false, Vec::new());
+        };
+        if conn.closed || conn.mux.is_destroyed() {
+            return (false, Vec::new());
+        }
+        conn.remote_offered.insert(disc);
+        if conn.allowed_disc.contains(&disc) {
+            return (true, Vec::new());
+        }
+        if let Some(scopes) = st.core_scopes.get(&disc).cloned() {
+            if scopes.iter().any(|scope| conn.scopes.contains(scope)) {
+                return (true, Vec::new());
+            }
+            let (admitted, effects) = self.admit_direct_topic_scopes(st, conn_id, &disc, true);
+            if admitted {
+                return (true, effects);
+            }
+            let Some(conn) = st.conns.get_mut(&conn_id) else {
+                return (false, Vec::new());
+            };
+            if conn.strict {
+                return (false, Vec::new());
+            }
+            if scopes.iter().any(|scope| !is_strict_scope(scope)) {
+                conn.allowed_disc.insert(disc);
+                return (true, Vec::new());
+            }
+            return (false, Vec::new());
+        }
+        let (admitted, effects) = self.admit_direct_topic_scopes(st, conn_id, &disc, false);
+        if admitted {
+            return (true, effects);
+        }
+        let is_unscoped_live = st.unscoped_cores.contains_key(&disc);
+        let Some(conn) = st.conns.get_mut(&conn_id) else {
+            return (false, Vec::new());
+        };
+        if !conn.strict && (conn.scopes.is_empty() || is_unscoped_live) {
+            if is_unscoped_live {
+                conn.allowed_disc.insert(disc);
+            }
+            return (true, Vec::new());
+        }
+        (false, Vec::new())
+    }
+
+    async fn on_alpha_pair(&self, conn_id: u64, mux: &Mux, req: PairRequest) {
+        let Some(disc) = req
+            .id
+            .as_deref()
+            .and_then(|raw| <[u8; 32]>::try_from(raw).ok())
+        else {
+            return;
+        };
+        let (authorized, effects, live) = {
+            let mut st = lock(&self.state);
+            let (ok, effects) = self.authorize_disc(&mut st, conn_id, disc);
+            let live = ok.then(|| st.find_live_core(&disc)).flatten();
+            (ok, effects, live)
+        };
+        for effect in effects {
+            self.apply_grant_effects(conn_id, effect);
+        }
+        if !authorized || !req.is_wanted() {
+            return;
+        }
+        if let Some(core) = live
+            && !core.is_closed()
+        {
+            core.replicate_paired(mux, req);
+            return;
+        }
+        if let Some(core) = self
+            .store
+            .open_cores()
+            .into_iter()
+            .find(|core| core.discovery_key() == &disc && !core.is_closed())
+        {
+            core.replicate_paired(mux, req);
+            return;
+        }
+        // Core is closed at rest on disk: open an inactive session only if stored locally.
+        let opts = StoreGetOptions {
+            discovery_key: Some(disc),
+            inactive: true,
+            ..StoreGetOptions::default()
+        };
+        let Ok(session) = self.store.get(opts).await else {
+            return;
+        };
+        if self.closing.load(Ordering::Acquire) || mux.is_destroyed() || !req.is_wanted() {
+            session.close();
+            return;
+        }
+        session.core().replicate_paired(mux, req);
+        let mut st = lock(&self.state);
+        if let Some(conn) = st.conns.get_mut(&conn_id)
+            && !conn.closed
+        {
+            conn.weak_sessions.push(session);
+        } else {
+            session.close();
+        }
+    }
+
+    async fn on_store_watch(&self, core: Core) {
+        if self.closing.load(Ordering::Acquire) || core.is_closed() {
+            return;
+        }
+        let disc = *core.discovery_key();
+        let known_scopes: Vec<String> = {
+            let st = lock(&self.state);
+            st.core_scopes
+                .get(&disc)
+                .map(|set| set.iter().cloned().collect())
+                .unwrap_or_default()
+        };
+        if !known_scopes.is_empty() {
+            for scope in known_scopes {
+                self.register_core(&core, &scope);
+            }
+            return;
+        }
+        // Check if an open Autobee owns this dynamically opened core (remote writer / view).
+        let candidate_bees: Vec<(String, Arc<Autobee>)> = {
+            let mut st = lock(&self.state);
+            let mut out = Vec::new();
+            for (scope, list) in &mut st.scope_bees {
+                list.retain(|weak| match weak.upgrade() {
+                    Some(bee) => {
+                        out.push((scope.clone(), bee));
+                        true
+                    }
+                    None => false,
+                });
+            }
+            out
+        };
+        let key = *core.key();
+        for (scope, bee) in candidate_bees {
+            if self.bee_owns_core(&bee, &key).await {
+                self.register_core(&core, &scope);
+                return;
+            }
+        }
+        // Unscoped ad-hoc core: replicate ONLY on unscoped non-strict direct connections
+        // or connections that already sent a PairRequest for this discovery key.
+        let muxes = {
+            let mut st = lock(&self.state);
+            if let Some(scopes) = st.core_scopes.get(&disc).cloned() {
+                drop(st);
+                for scope in scopes {
+                    self.register_core(&core, &scope);
+                }
+                return;
+            }
+            st.unscoped_cores.retain(|_, c| !c.is_closed());
+            st.unscoped_cores.insert(disc, core.clone());
+            st.conns
+                .values()
+                .filter(|conn| {
+                    !conn.closed
+                        && !conn.mux.is_destroyed()
+                        && !conn.strict
+                        && (conn.scopes.is_empty()
+                            || conn.allowed_disc.contains(&disc)
+                            || conn.remote_offered.contains(&disc))
+                })
+                .map(|conn| conn.mux.clone())
+                .collect::<Vec<_>>()
+        };
+        for mux in muxes {
+            if !mux.is_destroyed() && !core.is_closed() {
+                core.replicate(&mux);
+            }
+        }
+    }
+
+    async fn bee_owns_core(&self, bee: &Arc<Autobee>, key: &[u8; 32]) -> bool {
+        if bee.bootstrap.key() == key
+            || bee.local.key() == key
+            || &bee.view.view().key() == key
+            || &bee.working_view.view().key() == key
+        {
+            return true;
+        }
+        let writers = bee.writers.lock().await;
+        writers.get(key).is_some() || writers.pending.contains(key)
+    }
+}

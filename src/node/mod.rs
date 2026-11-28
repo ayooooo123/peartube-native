@@ -228,6 +228,9 @@ pub trait Node: Send + Sync + 'static {
         lan: Option<Self::Lan>,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
     fn lan_stats(&self) -> impl Future<Output = Option<Value>> + Send;
+    fn meta(&self) -> Option<std::sync::Arc<meta::MetaStore>> {
+        None
+    }
     fn close(&self) -> impl Future<Output = Result<(), Self::Error>> + Send;
 }
 
@@ -237,7 +240,10 @@ pub mod channel;
 pub mod core;
 pub mod factory;
 pub mod hash_state;
+pub mod meta;
+pub mod meta_helpers;
 pub mod network;
+pub mod replication;
 pub mod sources;
 pub mod storage;
 

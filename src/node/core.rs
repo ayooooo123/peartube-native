@@ -12,10 +12,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::Duration;
 
-use autobee::Autobee;
 use corestore::Corestore;
 use hypercore::core::Session;
-use protomux_wakeup::WakeupSwarm;
 use serde_json::{Map, Value, json};
 use tokio::io::AsyncRead;
 use tokio::sync::watch;
@@ -29,7 +27,10 @@ use super::apply::{Apply, Mirror};
 use super::blobs::{BlobHost, Blobs, BlobsError, Compact, EvictOptions, RechunkOptions};
 use super::catalog::{Catalog, CatalogBlobs};
 use super::channel::{AppendAuthority, Channel, ChannelError, Hooks};
+use super::meta::{MetaDeps, MetaStore};
+use super::meta_helpers::{MetaSourceSpec, parse_meta_spec_value};
 use super::network::{LanBinding, Network, NetworkSwarm};
+use super::replication::ScopedReplication;
 use super::sources::{Sources, SourcesDeps};
 use super::storage::Storage;
 use crate::acquire::JobSource;
@@ -346,6 +347,16 @@ impl AppendAuthority for Authority {
             .as_ref()
             .map(|vault| vault.sign_claim(channel, writer))
     }
+
+    fn epoch_access(&self, epoch: u64) -> Option<(String, String)> {
+        let shared = self.0.upgrade()?;
+        let channel_key = shared.channel.get()?.primary_key();
+        let vault = lock(&shared.vault);
+        let vault = vault.as_ref()?;
+        let epoch_key = hex(&vault.epoch_key(&channel_key, epoch));
+        let access_uri = crate::mnemonic::format_access_uri(&channel_key, epoch, &epoch_key);
+        Some((epoch_key, access_uri))
+    }
 }
 
 /// `BlobHost` over the node.
@@ -450,6 +461,42 @@ impl BlobHost for Host {
             }
         })
     }
+
+    fn register_owned_disc(&self, disc: [u8; 32]) {
+        if let Some(shared) = self.0.upgrade()
+            && let Some(channel) = shared.channel.get()
+        {
+            shared
+                .replication
+                .register_discovery_key(disc, &format!("channel:{}", channel.primary_key()));
+        }
+    }
+
+    fn register_channel_core(&self, core: &hypercore::Core) {
+        if let Some(shared) = self.0.upgrade()
+            && let Some(channel) = shared.channel.get()
+        {
+            shared
+                .replication
+                .register_core(core, &format!("channel:{}", channel.primary_key()));
+        }
+    }
+
+    fn register_channel_blob_key(&self, key: [u8; 32]) {
+        if let Some(shared) = self.0.upgrade()
+            && let Some(channel) = shared.channel.get()
+        {
+            shared
+                .replication
+                .register_key(key, &format!("channel:{}", channel.primary_key()));
+        }
+    }
+
+    fn register_blob_core(&self, core: &hypercore::Core, key: [u8; 32]) {
+        if let Some(shared) = self.0.upgrade() {
+            shared.replication.register_blob_core(core, key);
+        }
+    }
 }
 
 fn dir_bytes(path: &Path) -> u64 {
@@ -476,14 +523,14 @@ pub struct Shared {
     pub opts: Value,
     memory_window_budget: Option<Arc<tokio::sync::Semaphore>>,
     pub closing: Arc<AtomicBool>,
-    /// The node's one wakeup swarm, shared by the channel and every followed
-    /// channel: a connection pairs wakeup once, so there can only be one.
-    pub wakeup: Arc<WakeupSwarm>,
+    /// Scoped per-connection core & wakeup replication controller.
+    pub replication: Arc<ScopedReplication>,
     pub channel: OnceLock<Arc<Channel>>,
     pub net: OnceLock<Arc<Network>>,
     pub blobs: OnceLock<Blobs<Arc<Channel>, Arc<Network>, Host>>,
     pub sources: OnceLock<Arc<Sources>>,
     pub catalog: OnceLock<Arc<Catalog>>,
+    pub meta: OnceLock<Arc<MetaStore>>,
     pub identity: tokio::sync::Mutex<Option<IdentityStore<ChannelHandle>>>,
     pub vault: Mutex<Option<crate::mnemonic::Identity>>,
     pub access_keys: Mutex<Map<String, Value>>,
@@ -517,6 +564,14 @@ pub struct CoreNode {
 }
 
 impl CoreNode {
+    pub fn replication(&self) -> &Arc<ScopedReplication> {
+        &self.inner.replication
+    }
+
+    pub fn meta(&self) -> &Arc<MetaStore> {
+        self.inner.meta.get().expect("meta open")
+    }
+
     pub fn memory_window_budget(&self) -> Option<Arc<tokio::sync::Semaphore>> {
         self.inner.memory_window_budget.clone()
     }
@@ -927,6 +982,9 @@ impl CoreNode {
         if let Some(search) = self.inner.net.get().and_then(|net| net.search.get()) {
             search.close();
         }
+        if let Some(meta) = self.inner.meta.get() {
+            meta.close().await;
+        }
         if let Some(sources) = self.inner.sources.get() {
             sources.flush();
         }
@@ -946,10 +1004,38 @@ impl CoreNode {
         if let Some(channel) = self.inner.channel.get() {
             channel.close().await;
         }
-        // Every bee shares this swarm and none of them owns it.
-        self.inner.wakeup.destroy();
+        self.inner.replication.close();
         self.inner.storage.close().await;
         Ok(())
+    }
+
+    /// `grantWriter(writer, { role, alias, indexer })`.
+    pub async fn grant_writer_with_options(
+        &self,
+        writer: &str,
+        role: &str,
+        alias: &str,
+        indexer: bool,
+    ) -> Result<Grant, NodeError> {
+        let value = self
+            .channel()
+            .grant_writer_with_options(writer, role, alias, indexer)
+            .await?;
+        serde_json::from_value(value).map_err(|error| NodeError(error.to_string()))
+    }
+
+    /// `revokeWriter(writer, { purgeEntries, rotateEpoch })`.
+    pub async fn revoke_writer_with_options(
+        &self,
+        writer: &str,
+        purge_entries: bool,
+        rotate_epoch: bool,
+    ) -> Result<Revoke, NodeError> {
+        let value = self
+            .channel()
+            .revoke_writer_with_options(writer, purge_entries, rotate_epoch)
+            .await?;
+        serde_json::from_value(value).map_err(|error| NodeError(error.to_string()))
     }
 }
 
@@ -984,7 +1070,7 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
     let storage = Storage::open(&storage_path, worklet, wal)?;
     let closing = Arc::new(AtomicBool::new(false));
     let handle = ChannelHandle::default();
-    let wakeup = Arc::new(WakeupSwarm::new(|_, _| {}));
+    let replication = ScopedReplication::new(storage.store().clone(), closing.clone());
 
     let shared: Arc<Shared> = Arc::new_cyclic(|_weak| Shared {
         storage,
@@ -1000,12 +1086,13 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
             },
         ),
         closing: closing.clone(),
-        wakeup: wakeup.clone(),
+        replication: replication.clone(),
         channel: OnceLock::new(),
         net: OnceLock::new(),
         blobs: OnceLock::new(),
         sources: OnceLock::new(),
         catalog: OnceLock::new(),
+        meta: OnceLock::new(),
         identity: tokio::sync::Mutex::new(None),
         vault: Mutex::new(None),
         access_keys: Mutex::new(Map::new()),
@@ -1143,6 +1230,12 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
             };
             let hex = channel.primary_key();
             channel.landings().mirror_landing(changes, &hex);
+            let repl = shared.replication.clone();
+            let scope_id = format!("channel:{hex}");
+            let bee = channel.auto().clone();
+            tokio::spawn(async move {
+                repl.sync_bee_cores(&scope_id, &bee).await;
+            });
             if let Some(shared) = apply_writer_sync.upgrade()
                 && let Some(channel) = shared.channel.get().cloned()
             {
@@ -1179,18 +1272,28 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
             }) as Arc<dyn Fn(&str) + Send + Sync>)
         },
     };
-    let channel = Channel::open(
+    let primary_scope = format!("channel:{primary_hex}");
+    let primary_wakeup = replication.wakeup_for(&primary_scope);
+    let channel = Channel::open_with_replication(
         tracker_store,
         target_key,
         primary,
         founder,
         apply,
         hooks,
-        wakeup.clone(),
+        primary_wakeup,
         closing.clone(),
         worklet,
+        Some(replication.clone()),
     )
     .await?;
+    replication.register_topic(
+        hypercore::crypto::discovery_key(&channel.auto().key),
+        &primary_scope,
+    );
+    replication
+        .register_bee(&primary_scope, channel.auto().clone())
+        .await;
     {
         let mut guard = shared.identity.lock().await;
         let identity = guard.as_mut().expect("identity constructed");
@@ -1267,8 +1370,9 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
         });
     // `createNode({ keyPair })`: a TV receiver keeps the key senders paired with.
     let key_pair = options.get("keyPair").and_then(key_pair_option);
-    let net = Network::open_with_key(
+    let net = Network::open_with_replication(
         shared.storage.store().clone(),
+        replication.clone(),
         bootstrap,
         private_host,
         dht_port,
@@ -1280,7 +1384,6 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
         key_pair,
     )
     .await?;
-    net.attach_wakeup(channel.auto().clone());
     if channel.use_primary() {
         net.join_overlay_topic(&format!("channel:{}", channel.primary_key()), channel.key());
     }
@@ -1329,7 +1432,7 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
     let sources = Sources::new(
         Arc::new(SourcesDeps {
             store: shared.storage.store().clone(),
-            wakeup: wakeup.clone(),
+            replication: replication.clone(),
             closing: closing.clone(),
             update: {
                 let weak = weak.clone();
@@ -1362,16 +1465,6 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
                     tokio::spawn(async move {
                         net.leave_overlay_topic(&id).await;
                     });
-                })
-            },
-            attach_wakeup: {
-                let weak = weak.clone();
-                Arc::new(move |bee: Arc<Autobee>| {
-                    if let Some(shared) = weak.upgrade()
-                        && let Some(net) = shared.net.get()
-                    {
-                        net.attach_wakeup_now(bee);
-                    }
                 })
             },
             make_apply: {
@@ -1486,6 +1579,54 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
         let _detach = net.on_connection(Arc::new(move |conn| search.connected(conn)));
     }
 
+    let initial_meta_sources: Vec<MetaSourceSpec> = options
+        .get("metaSources")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| parse_meta_spec_value(item).ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    let p2p_only_metadata = options.get("p2pOnlyMetadata").is_some_and(js_truthy);
+    let seed_full_metadata = options.get("seedFullMetadata").is_some_and(js_truthy);
+    let art_cache_max_bytes = options.get("artCacheMaxBytes").and_then(Value::as_u64);
+    let meta = MetaStore::open(
+        MetaDeps {
+            store: shared.storage.store().clone(),
+            replication: replication.clone(),
+            net: net.clone(),
+            storage_dir: PathBuf::from(&storage_path),
+            worklet,
+            private_routing,
+            p2p_only_metadata,
+            seed_full_metadata,
+            art_cache_max_bytes,
+            owner_public_key: {
+                let weak = weak.clone();
+                Arc::new(move || {
+                    weak.upgrade()
+                        .and_then(|s| lock(&s.vault).as_ref().map(|v| v.owner_public_key.clone()))
+                        .unwrap_or_default()
+                })
+            },
+            update: {
+                let weak = weak.clone();
+                Arc::new(move || {
+                    if let Some(shared) = weak.upgrade() {
+                        shared.changed();
+                    }
+                })
+            },
+            closing: closing.clone(),
+        },
+        &initial_meta_sources,
+    )
+    .await
+    .map_err(NodeError)?;
+    let _ = shared.meta.set(meta);
+
     // A primary channel is hydrated once the update that follows the swarm's join has run.
     if channel.use_primary() {
         // `network.js`: the tracker's own `findingPeers` is held until the swarm's flush answers
@@ -1589,6 +1730,18 @@ impl crate::search::SearchHost for SearchOps {
     }
     fn swarm(&self) -> peeroxide::SwarmHandle {
         self.swarm.clone()
+    }
+    fn on_search_conn(&self, conn: &super::network::ConnectionHandle) {
+        if let Some(shared) = self.shared.upgrade() {
+            shared.replication.mark_search_only_conn(conn.mux());
+        }
+    }
+    fn allow_core_on_conn(&self, mux: &protomux::Mux, blobs_hex: &str) {
+        if let Some(shared) = self.shared.upgrade()
+            && let Some(key) = parse_hex32(blobs_hex)
+        {
+            shared.replication.allow_core_on_conn(mux, key);
+        }
     }
 }
 /// `createNetwork` reading `ctx.blobs.ownedBlobs`/`cachedBlobs`: the announcement rotation's list.
@@ -1851,6 +2004,22 @@ impl CatalogBlobs for BlobOps {
             && !net.private_routing()
         {
             net.join_overlay_topic(&format!("source-swarm:{}", hex(source)), *source);
+        }
+    }
+
+    fn join_ephemeral_source(&self, source: &[u8; 32]) {
+        if let Some(net) = self
+            .0
+            .upgrade()
+            .and_then(|shared| shared.net.get().cloned())
+        {
+            net.join_ephemeral_source(*source);
+        }
+    }
+
+    fn register_blob_scope(&self, blob: [u8; 32], scope: &str) {
+        if let Some(shared) = self.0.upgrade() {
+            shared.replication.register_key(blob, scope);
         }
     }
 
@@ -2160,6 +2329,10 @@ impl Node for CoreNode {
     }
 
     async fn open_uri(&self, uri: &str, join_source: bool) -> Result<OpenUri, Self::Error> {
+        if let Ok(crate::protocol::ParsedUri::Meta { .. }) = crate::protocol::parse_uri(uri) {
+            let source = self.meta().add_source(uri, None).await.map_err(NodeError)?;
+            return Ok(OpenUri::Meta { source });
+        }
         Ok(self.catalog().open_uri(uri, join_source).await?)
     }
 
@@ -2429,6 +2602,10 @@ impl Node for CoreNode {
         self.net().lan_stats()
     }
 
+    fn meta(&self) -> Option<Arc<MetaStore>> {
+        Some(Arc::clone(self.meta()))
+    }
+
     async fn close(&self) -> Result<(), Self::Error> {
         CoreNode::close(self).await
     }
@@ -2648,17 +2825,20 @@ mod tests {
         let record = node.sources().get(&source).unwrap();
         assert!(record.active());
         assert_eq!(record.entries().len(), 2, "keep the hibernation snapshot");
-        assert!(
-            node.search(None, SearchOptions::default())
-                .await
-                .unwrap()
-                .is_empty()
-        );
-        assert!(
+        // PR #634: an awake source at genesis (head length 0) preserves its cached snapshot
+        // until real view blocks apply so rebooting offline never blanks the catalog.
+        let genesis = node
+            .search(None, SearchOptions::default())
+            .await
+            .expect("genesis search");
+        assert_eq!(genesis.len(), 1);
+        assert!(genesis[0].key.ends_with(":0"), "JS deduplication ranking");
+        assert_eq!(
             node.search(Some("deleted"), SearchOptions::default())
                 .await
-                .unwrap()
-                .is_empty()
+                .expect("genesis id search")
+                .len(),
+            1
         );
 
         node.sources().hibernate(&record).await;
@@ -2678,10 +2858,10 @@ mod tests {
     async fn a_landed_core_is_seeded_by_its_own_byte_length() {
         let dir = tempfile::tempdir().unwrap();
         let node = create_node(json!({
-            "storage": dir.path(), "bootstrap": ["127.0.0.1:9"], "worklet": true
+            "storage": dir.path(), "bootstrap": ["127.0.0.1:9"], "worklet": false
         }))
         .await
-        .unwrap();
+        .expect("relay node");
         // A landed core with content: written under a name, so the same store reopens it writable.
         let store = node.storage().store().clone();
         let landed = store

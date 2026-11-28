@@ -340,23 +340,29 @@ impl<C: Channel> Identity<C> {
         Ok(Value::Object(out))
     }
 
+    /// `epochAccess(epoch)`: returns `(epochKey, accessUri)` when this device manages the channel's epoch.
+    pub fn epoch_access(&self, epoch: u64) -> Option<(String, String)> {
+        let vault = self.vault.as_ref()?;
+        let primary = self.channel.primary_key();
+        let can_manage = primary == self.founded_key || vault.channel_key == primary;
+        if !can_manage {
+            return None;
+        }
+        let epoch_key = hex_encode(&vault.epoch_key(&primary, epoch));
+        let access_uri = format_access_uri(&primary, epoch, &epoch_key);
+        Some((epoch_key, access_uri))
+    }
+
     /// `identity`: the channel, this device's writer, role and epoch key for the apps.
     pub async fn identity(&mut self, reveal_mnemonic: bool) -> Result<Value, IdentityError> {
         let epoch = self.channel.current_channel_epoch().await;
         let role = self.channel.local_role().await;
         let primary = self.channel.primary_key();
-        let manages_epoch = self
-            .vault
-            .as_ref()
-            .is_some_and(|vault| primary == self.founded_key || vault.channel_key == primary);
-        let epoch_key = match &self.vault {
-            Some(vault) if manages_epoch => hex_encode(&vault.epoch_key(&primary, epoch)),
-            _ => String::new(),
-        };
+        let access = self.epoch_access(epoch);
         let writable = self.channel.writable() || role.as_deref() == Some("owner");
         let writers = self.channel.list_writers().await;
         let mut out = Map::new();
-        out.insert("channel".to_owned(), Value::String(primary.clone()));
+        out.insert("channel".to_owned(), Value::String(primary));
         out.insert("writer".to_owned(), Value::String(self.channel.local_key()));
         out.insert("role".to_owned(), role.map_or(Value::Null, Value::String));
         out.insert("writable".to_owned(), Value::Bool(writable));
@@ -372,12 +378,9 @@ impl<C: Channel> Identity<C> {
         }
         out.insert("writers".to_owned(), Value::Array(writers));
         out.insert("epoch".to_owned(), Value::from(epoch));
-        if !epoch_key.is_empty() {
-            out.insert("epochKey".to_owned(), Value::String(epoch_key.clone()));
-            out.insert(
-                "accessUri".to_owned(),
-                Value::String(format_access_uri(&primary, epoch, &epoch_key)),
-            );
+        if let Some((epoch_key, access_uri)) = access {
+            out.insert("epochKey".to_owned(), Value::String(epoch_key));
+            out.insert("accessUri".to_owned(), Value::String(access_uri));
         }
         Ok(Value::Object(out))
     }

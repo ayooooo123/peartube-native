@@ -246,6 +246,8 @@ pub struct Writer {
     pub alias: String,
     #[serde(rename = "self")]
     pub is_self: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub indexer: Option<bool>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -270,6 +272,8 @@ pub struct Grant {
     pub writer: String,
     pub role: String,
     pub alias: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub indexer: Option<bool>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -277,6 +281,14 @@ pub struct Revoke {
     pub revoked: bool,
     pub writer: String,
     pub purge_entries: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotate_epoch: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epoch: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epoch_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_uri: Option<String>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -369,6 +381,9 @@ pub enum OpenUri {
         channel: String,
         epoch: u64,
         source: Source,
+    },
+    Meta {
+        source: crate::node::meta_helpers::MetaSourceInfo,
     },
     Watch {
         entry: Entry,
