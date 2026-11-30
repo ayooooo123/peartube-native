@@ -513,11 +513,7 @@ impl Inner {
             let entry_key = text(params, "key");
             let entry_id = text(params, "id");
             let entry_title = text(params, "title");
-            let entry_size = params
-                .get("size")
-                .map(state::num)
-                .unwrap_or(0.0)
-                .max(0.0);
+            let entry_size = params.get("size").map(state::num).unwrap_or(0.0).max(0.0);
             let command = json!({
                 "action": "load",
                 "entry": {

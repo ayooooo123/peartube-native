@@ -176,6 +176,8 @@ pub struct NodeOptions {
     pub storage: String,
     pub tracker: Option<String>,
     pub mnemonic: Option<String>,
+    #[serde(rename = "masterSeed")]
+    pub master_seed: Option<String>,
     #[serde(rename = "join")]
     pub join: bool,
     pub sources: Vec<ChannelSource>,
@@ -212,6 +214,7 @@ pub fn node_options(
         storage: join(trackers_dir, &folder),
         tracker: (!settings.tracker.is_empty()).then(|| settings.tracker.clone()),
         mnemonic: (!settings.mnemonic.is_empty()).then(|| settings.mnemonic.clone()),
+        master_seed: None,
         join: !settings.mnemonic.is_empty() && settings.tracker.is_empty(),
         sources: settings.sources.clone(),
         relay_through: (!settings.relay_through.is_empty()).then(|| settings.relay_through.clone()),

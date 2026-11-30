@@ -15,8 +15,7 @@ use crate::external::http_client::{HttpFetchOptions, RequestBody, http_fetch_byt
 use crate::http::HttpError;
 use crate::virtual_webm::Chapter;
 
-pub const YT_ANDROID_UA: &str =
-    "com.google.android.youtube/20.10.38 (Linux; U; Android 15) gzip";
+pub const YT_ANDROID_UA: &str = "com.google.android.youtube/20.10.38 (Linux; U; Android 15) gzip";
 const YT_WEB_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const TIMEOUT_MS: u64 = 12_000;
 
@@ -200,7 +199,7 @@ pub fn extract_chapters_from_description(description: &str, duration_sec: u64) -
             if dlen == 0 {
                 break;
             }
-            let Ok(val) = s[start..i].parse::<u64>() else {
+            let Ok(val) = s.get(start..i).unwrap_or("").parse::<u64>() else {
                 break;
             };
             nums[count] = val;
@@ -224,7 +223,7 @@ pub fn extract_chapters_from_description(description: &str, duration_sec: u64) -
         if mins >= 60 || secs >= 60 {
             continue;
         }
-        let mut rest = &s[i..];
+        let mut rest = s.get(i..).unwrap_or("");
         if let Some(after_bracket) = rest.strip_prefix(']') {
             rest = after_bracket;
         }
@@ -423,7 +422,9 @@ pub(crate) fn parse_lockup_view_model(
     };
     let author = truncate_chars(
         meta.and_then(|m| {
-            m.pointer("/metadata/contentMetadataViewModel/metadataRows/0/metadataParts/0/text/content")
+            m.pointer(
+                "/metadata/contentMetadataViewModel/metadataRows/0/metadataParts/0/text/content",
+            )
         })
         .and_then(Value::as_str)
         .unwrap_or("YouTube")
@@ -533,7 +534,9 @@ pub async fn fetch_youtube_innertube_player(
     }
     let data: Value = serde_json::from_slice(&res.body)
         .map_err(|_| HttpError::new(502, "YouTube returned invalid JSON"))?;
-    if let Some(p_status) = data.pointer("/playabilityStatus/status").and_then(Value::as_str)
+    if let Some(p_status) = data
+        .pointer("/playabilityStatus/status")
+        .and_then(Value::as_str)
         && p_status != "OK"
     {
         let reason = data
@@ -623,7 +626,9 @@ pub(crate) fn parse_youtube_next_json(
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_owned();
-            out.subscriber_text = text_runs(owner.get("subscriberCountText")).trim().to_owned();
+            out.subscriber_text = text_runs(owner.get("subscriberCountText"))
+                .trim()
+                .to_owned();
             break;
         }
     }
@@ -635,8 +640,11 @@ pub(crate) fn parse_youtube_next_json(
         let mut seen = HashSet::new();
         seen.insert(video_id.to_owned());
         for entry in sec_list {
-            let item = parse_compact_video_renderer(entry.get("compactVideoRenderer"), register_thumb)
-                .or_else(|| parse_lockup_view_model(entry.get("lockupViewModel"), register_thumb));
+            let item =
+                parse_compact_video_renderer(entry.get("compactVideoRenderer"), register_thumb)
+                    .or_else(|| {
+                        parse_lockup_view_model(entry.get("lockupViewModel"), register_thumb)
+                    });
             let Some(item) = item else {
                 continue;
             };
@@ -681,7 +689,12 @@ fn value_as_u64(v: Option<&Value>) -> Option<u64> {
                 .filter(|f| f.is_finite() && *f >= 0.0)
                 .map(|f| f.round() as u64)
         }),
-        Value::String(s) => s.trim().parse::<f64>().ok().filter(|f| f.is_finite() && *f >= 0.0).map(|f| f.round() as u64),
+        Value::String(s) => s
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|f| f.is_finite() && *f >= 0.0)
+            .map(|f| f.round() as u64),
         _ => None,
     }
 }
@@ -722,8 +735,8 @@ async fn odysee_rpc(
             format!("Odysee API answered {}", res.status),
         ));
     }
-    let data: Value = serde_json::from_slice(&res.body)
-        .map_err(|_| HttpError::new(502, "Odysee API error"))?;
+    let data: Value =
+        serde_json::from_slice(&res.body).map_err(|_| HttpError::new(502, "Odysee API error"))?;
     if let Some(err) = data.get("error").filter(|v| !v.is_null()) {
         let msg = err
             .get("message")
@@ -786,9 +799,10 @@ fn odysee_claim_to_item(
         .and_then(Value::as_str)
         .unwrap_or("")
         .trim();
-    let dur = value_as_u64(
-        val.and_then(|v| v.pointer("/video/duration").or_else(|| v.pointer("/audio/duration"))),
-    )
+    let dur = value_as_u64(val.and_then(|v| {
+        v.pointer("/video/duration")
+            .or_else(|| v.pointer("/audio/duration"))
+    }))
     .filter(|&d| d > 0);
     let rel_sec = value_as_u64(
         val.and_then(|v| v.get("release_time"))
@@ -886,7 +900,9 @@ pub async fn search_odysee(
     let resolved = odysee_rpc("resolve", json!({ "urls": uris }), api_base, allow_private).await?;
     let mut items = Vec::new();
     for uri in &uris {
-        if let Some(item) = odysee_claim_to_item(resolved.get(uri), register_thumb, DEFAULT_ODYSEE_SITE) {
+        if let Some(item) =
+            odysee_claim_to_item(resolved.get(uri), register_thumb, DEFAULT_ODYSEE_SITE)
+        {
             items.push(item);
         }
     }
@@ -901,7 +917,13 @@ pub async fn resolve_odysee_creator(
 ) -> Result<PlatformCreator, HttpError> {
     let lbry_uri = odysee_url_to_lbry_uri(raw_url)
         .ok_or_else(|| HttpError::new(400, "Invalid Odysee channel URL"))?;
-    let resolved = odysee_rpc("resolve", json!({ "urls": [lbry_uri] }), api_base, allow_private).await?;
+    let resolved = odysee_rpc(
+        "resolve",
+        json!({ "urls": [lbry_uri] }),
+        api_base,
+        allow_private,
+    )
+    .await?;
     let first = resolved
         .as_object()
         .and_then(|m| m.values().next())
@@ -1009,7 +1031,13 @@ pub async fn resolve_odysee_video(
 ) -> Result<DirectVideoResolution, HttpError> {
     let lbry_uri = odysee_url_to_lbry_uri(raw_url)
         .ok_or_else(|| HttpError::new(400, "Invalid Odysee video URL"))?;
-    let resolved = odysee_rpc("resolve", json!({ "urls": [lbry_uri] }), api_base, allow_private).await?;
+    let resolved = odysee_rpc(
+        "resolve",
+        json!({ "urls": [lbry_uri] }),
+        api_base,
+        allow_private,
+    )
+    .await?;
     let claim = resolved
         .as_object()
         .and_then(|m| m.values().next())
@@ -1047,9 +1075,10 @@ pub async fn resolve_odysee_video(
             .trim(),
         120,
     );
-    let dur = value_as_u64(
-        val.and_then(|v| v.pointer("/video/duration").or_else(|| v.pointer("/audio/duration"))),
-    )
+    let dur = value_as_u64(val.and_then(|v| {
+        v.pointer("/video/duration")
+            .or_else(|| v.pointer("/audio/duration"))
+    }))
     .filter(|&d| d > 0);
     let rel_sec = value_as_u64(
         val.and_then(|v| v.get("release_time"))
@@ -1072,9 +1101,16 @@ pub async fn resolve_odysee_video(
     let related = if ch_id.is_empty() {
         Vec::new()
     } else {
-        fetch_odysee_channel_items(&ch_id, 10, api_base, site_origin, allow_private, register_thumb)
-            .await
-            .unwrap_or_default()
+        fetch_odysee_channel_items(
+            &ch_id,
+            10,
+            api_base,
+            site_origin,
+            allow_private,
+            register_thumb,
+        )
+        .await
+        .unwrap_or_default()
     };
 
     Ok(DirectVideoResolution {
@@ -1176,12 +1212,12 @@ fn parse_iso_ms(raw: &str) -> u64 {
         return 0;
     }
     let (Ok(y), Ok(m), Ok(d), Ok(hh), Ok(mm), Ok(ss)) = (
-        s[0..4].parse::<i64>(),
-        s[5..7].parse::<i64>(),
-        s[8..10].parse::<i64>(),
-        s[11..13].parse::<i64>(),
-        s[14..16].parse::<i64>(),
-        s[17..19].parse::<i64>(),
+        s.get(0..4).unwrap_or("").parse::<i64>(),
+        s.get(5..7).unwrap_or("").parse::<i64>(),
+        s.get(8..10).unwrap_or("").parse::<i64>(),
+        s.get(11..13).unwrap_or("").parse::<i64>(),
+        s.get(14..16).unwrap_or("").parse::<i64>(),
+        s.get(17..19).unwrap_or("").parse::<i64>(),
     ) else {
         return 0;
     };
@@ -1372,7 +1408,8 @@ pub fn parse_peertube_video_path(path: &str) -> Option<String> {
         }
         [first, second, id, ..]
             if first.eq_ignore_ascii_case("videos")
-                && (second.eq_ignore_ascii_case("watch") || second.eq_ignore_ascii_case("embed"))
+                && (second.eq_ignore_ascii_case("watch")
+                    || second.eq_ignore_ascii_case("embed"))
                 && !id.is_empty() =>
         {
             Some((*id).to_owned())
@@ -1491,8 +1528,8 @@ pub async fn fetch_peertube_channel_items(
     allow_private: bool,
     register_thumb: &(dyn Fn(&str) -> String + Sync),
 ) -> Result<Vec<Value>, HttpError> {
-    let u = Url::parse(creator_url)
-        .map_err(|_| HttpError::new(400, "Invalid PeerTube channel URL"))?;
+    let u =
+        Url::parse(creator_url).map_err(|_| HttpError::new(400, "Invalid PeerTube channel URL"))?;
     let origin = url_origin(&u);
     let parts: Vec<&str> = channel_id.split('/').collect();
     let kind = if parts.len() >= 3 {
@@ -1553,8 +1590,7 @@ pub async fn resolve_peertube_video(
     allow_private: bool,
     register_thumb: &(dyn Fn(&str) -> String + Sync),
 ) -> Result<DirectVideoResolution, HttpError> {
-    let u = Url::parse(raw_url)
-        .map_err(|_| HttpError::new(400, "Invalid PeerTube video URL"))?;
+    let u = Url::parse(raw_url).map_err(|_| HttpError::new(400, "Invalid PeerTube video URL"))?;
     let origin = url_origin(&u);
     let host = url_host_with_port(&u);
     let video_id = parse_peertube_video_path(u.path())
@@ -1656,7 +1692,10 @@ pub async fn resolve_peertube_video(
         .unwrap_or("")
         .trim();
     let av_path = ch
-        .and_then(|c| c.pointer("/avatars/0/path").or_else(|| c.pointer("/avatar/path")))
+        .and_then(|c| {
+            c.pointer("/avatars/0/path")
+                .or_else(|| c.pointer("/avatar/path"))
+        })
         .and_then(Value::as_str)
         .unwrap_or("");
     let ch_url = ch
@@ -1687,19 +1726,23 @@ pub async fn resolve_peertube_video(
     let related = if ch_url.is_empty() {
         Vec::new()
     } else {
-        fetch_peertube_channel_items(&ch_url, &ch_id, ch_raw_name, 10, allow_private, register_thumb)
-            .await
-            .unwrap_or_default()
+        fetch_peertube_channel_items(
+            &ch_url,
+            &ch_id,
+            ch_raw_name,
+            10,
+            allow_private,
+            register_thumb,
+        )
+        .await
+        .unwrap_or_default()
     };
 
     Ok(DirectVideoResolution {
         id: format!("peertube:{host}:{uuid}"),
         source: "peertube".to_owned(),
         title: truncate_chars(
-            v.get("name")
-                .and_then(Value::as_str)
-                .unwrap_or(uuid)
-                .trim(),
+            v.get("name").and_then(Value::as_str).unwrap_or(uuid).trim(),
             300,
         ),
         chapters: extract_chapters_from_description(&description, dur.unwrap_or(0)),
@@ -1878,7 +1921,12 @@ mod tests {
             }
         });
         let mut out = YoutubeNextMeta::default();
-        parse_youtube_next_json(&payload, "self1234567", &|u| format!("/thumb/{}", u.len()), &mut out);
+        parse_youtube_next_json(
+            &payload,
+            "self1234567",
+            &|u| format!("/thumb/{}", u.len()),
+            &mut out,
+        );
         assert_eq!(out.avatar_url, "https://img/av.jpg");
         assert_eq!(out.subscriber_text, "1.2M subscribers");
         assert_eq!(out.related.len(), 2);

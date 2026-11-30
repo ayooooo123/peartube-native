@@ -279,11 +279,21 @@ pub trait DiscoverBridge: Send + Sync {
     fn thumb<'a>(&'a self, token: &'a str) -> BoxFuture<'a, Result<Option<Picture>, HttpError>>;
     fn watch<'a>(&'a self, payload: Value) -> BoxFuture<'a, Result<Value, HttpError>> {
         let _ = payload;
-        Box::pin(async { Err(HttpError::new(404, "Discover watch unavailable on this peer")) })
+        Box::pin(async {
+            Err(HttpError::new(
+                404,
+                "Discover watch unavailable on this peer",
+            ))
+        })
     }
     fn channel<'a>(&'a self, payload: Value) -> BoxFuture<'a, Result<Value, HttpError>> {
         let _ = payload;
-        Box::pin(async { Err(HttpError::new(404, "Discover channel unavailable on this peer")) })
+        Box::pin(async {
+            Err(HttpError::new(
+                404,
+                "Discover channel unavailable on this peer",
+            ))
+        })
     }
     fn stream<'a>(
         &'a self,
@@ -466,15 +476,15 @@ impl<N: Node> Api<N> {
     /// `state.cast`: `None` while no node (and so no cast stack) is open, as the app's routes
     /// answer 404 until it exists.
     pub fn set_cast(&self, cast: Option<Arc<dyn CastBridge>>) {
-        *self.cast.lock().unwrap() = cast;
+        *self.cast.lock().unwrap_or_else(|e| e.into_inner()) = cast;
     }
 
     fn cast(&self) -> Option<Arc<dyn CastBridge>> {
-        self.cast.lock().unwrap().clone()
+        self.cast.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     fn blob(&self) -> Option<BlobAddr> {
-        self.blob.lock().unwrap().clone()
+        self.blob.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// Every stream URL the API hands out goes through `/v1/blob` on the address the client
@@ -2102,10 +2112,7 @@ impl<N: Node> Api<N> {
             let headers = response.headers_mut();
             cors(headers);
             headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
-            headers.insert(
-                header::CONTENT_LENGTH,
-                HeaderValue::from_str(&len.to_string()).unwrap(),
-            );
+            headers.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
             headers.insert(
                 header::CACHE_CONTROL,
                 HeaderValue::from_static("max-age=86400"),

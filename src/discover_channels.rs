@@ -443,7 +443,9 @@ pub(crate) fn parse_youtube_search_json(
     register_thumb: &(dyn Fn(&str) -> String + Sync),
 ) -> YoutubeSearchResult {
     let sections = data
-        .pointer("/contents/twoColumnSearchResultsRenderer/primaryContents/sectionListRenderer/contents")
+        .pointer(
+            "/contents/twoColumnSearchResultsRenderer/primaryContents/sectionListRenderer/contents",
+        )
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or(&[]);
@@ -601,9 +603,9 @@ fn extract_vanity_handle(vanity: &str) -> String {
     let Some(pos) = vanity.find('@') else {
         return String::new();
     };
-    let rest = &vanity[pos..];
+    let rest = vanity.get(pos..).unwrap_or("");
     let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    rest[..end].to_owned()
+    rest.get(..end).unwrap_or("").to_owned()
 }
 
 pub(crate) fn parse_youtube_channel_browse_json(
@@ -722,7 +724,8 @@ pub async fn fetch_youtube_channel_page(
     allow_private: bool,
     register_thumb: &(dyn Fn(&str) -> String + Sync),
 ) -> Result<YoutubeChannelPage, HttpError> {
-    let channel_id = resolve_youtube_channel_id_innertube(raw_input, api_base, allow_private).await?;
+    let channel_id =
+        resolve_youtube_channel_id_innertube(raw_input, api_base, allow_private).await?;
     let mut payload = Map::new();
     payload.insert("browseId".to_owned(), Value::String(channel_id.clone()));
     payload.insert(
@@ -749,7 +752,11 @@ fn extract_rumble_embed_id(text: &str) -> Option<String> {
         let Some(rest) = text.get(start..) else {
             break;
         };
-        if !rest.as_bytes().first().is_some_and(|b| b.eq_ignore_ascii_case(&b'v')) {
+        if !rest
+            .as_bytes()
+            .first()
+            .is_some_and(|b| b.eq_ignore_ascii_case(&b'v'))
+        {
             continue;
         }
         let end = rest
@@ -772,7 +779,10 @@ pub async fn resolve_rumble_video(
     let mut oembed: Option<Value> = None;
 
     if embed_id.is_empty() {
-        let oe_url = format!("{origin}/api/Media/oembed.json?url={}", percent_encode(raw_url));
+        let oe_url = format!(
+            "{origin}/api/Media/oembed.json?url={}",
+            percent_encode(raw_url)
+        );
         let oe_res = http_fetch_bytes(
             &oe_url,
             HttpFetchOptions {
@@ -1172,11 +1182,17 @@ mod tests {
             res.creators[0]["url"],
             "https://www.youtube.com/channel/UC1234567890123456789012"
         );
-        assert_eq!(res.creators[0]["avatar"], "/thumb?u=https://yt3.ggpht.com/av.jpg");
+        assert_eq!(
+            res.creators[0]["avatar"],
+            "/thumb?u=https://yt3.ggpht.com/av.jpg"
+        );
 
         assert_eq!(res.items.len(), 1);
         assert_eq!(res.items[0]["id"], "youtube:dQw4w9WgXcQ");
-        assert_eq!(res.items[0]["creatorId"], "youtube:UC1234567890123456789012");
+        assert_eq!(
+            res.items[0]["creatorId"],
+            "youtube:UC1234567890123456789012"
+        );
         assert_eq!(
             res.items[0]["creatorUrl"],
             "https://www.youtube.com/channel/UC1234567890123456789012"
@@ -1268,12 +1284,10 @@ mod tests {
             }
         });
 
-        let page = parse_youtube_channel_browse_json(
-            "UCsBjURrPoezykLs9EqgamOA",
-            &payload,
-            30,
-            &|u| format!("/t/{}", u.len()),
-        );
+        let page =
+            parse_youtube_channel_browse_json("UCsBjURrPoezykLs9EqgamOA", &payload, 30, &|u| {
+                format!("/t/{}", u.len())
+            });
         assert_eq!(page.creator.id, "youtube:UCsBjURrPoezykLs9EqgamOA");
         assert_eq!(page.creator.handle, "@Fireship");
         assert_eq!(page.creator.subscriber_text, "3.5M subscribers");
@@ -1360,13 +1374,9 @@ mod tests {
             }
         });
 
-        let resolved = resolve_rumble_video(
-            "https://rumble.com/v6abc12-video.html",
-            &origin,
-            true,
-        )
-        .await
-        .expect("resolve rumble");
+        let resolved = resolve_rumble_video("https://rumble.com/v6abc12-video.html", &origin, true)
+            .await
+            .expect("resolve rumble");
 
         assert_eq!(resolved.id, "rumble:v6abc12");
         assert_eq!(resolved.title, "Full Rumble Video");

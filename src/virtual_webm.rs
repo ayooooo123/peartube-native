@@ -332,7 +332,10 @@ pub struct ParsedWebm {
     pub clusters: Vec<WebmCluster>,
 }
 
-pub fn parse_webm_init_and_cues(buf: &[u8], total_bytes: u64) -> Result<ParsedWebm, VirtualWebmError> {
+pub fn parse_webm_init_and_cues(
+    buf: &[u8],
+    total_bytes: u64,
+) -> Result<ParsedWebm, VirtualWebmError> {
     let mut pos = 0usize;
     let mut segment_data_start: Option<u64> = None;
     let mut info_payload: Option<Vec<u8>> = None;
@@ -388,7 +391,10 @@ pub fn parse_webm_init_and_cues(buf: &[u8], total_bytes: u64) -> Result<ParsedWe
 
     let cues = parse_cues_points(&cues_raw, seg_start);
     if cues.is_empty() {
-        return Err(VirtualWebmError::new(502, "No CuePoints found in WebM Cues"));
+        return Err(VirtualWebmError::new(
+            502,
+            "No CuePoints found in WebM Cues",
+        ));
     }
 
     let mut clusters = Vec::with_capacity(cues.len());
@@ -460,9 +466,17 @@ fn build_chapters_element(chapters: &[Chapter]) -> Option<Vec<u8>> {
             continue;
         }
         let mut parts = Vec::new();
-        parts.extend_from_slice(&make_elem(ID_CHAPTER_UID, &encode_uint((i + 1) as u64), None));
+        parts.extend_from_slice(&make_elem(
+            ID_CHAPTER_UID,
+            &encode_uint((i + 1) as u64),
+            None,
+        ));
         let start_ns = (ch.start_sec * 1_000_000_000.0).round() as u64;
-        parts.extend_from_slice(&make_elem(ID_CHAPTER_TIME_START, &encode_uint(start_ns), None));
+        parts.extend_from_slice(&make_elem(
+            ID_CHAPTER_TIME_START,
+            &encode_uint(start_ns),
+            None,
+        ));
         if let Some(end_sec) = ch.end_sec
             && end_sec.is_finite()
             && end_sec > ch.start_sec
@@ -737,10 +751,10 @@ fn parse_range_header(raw_header: Option<&str>, total: u64) -> Option<ParsedRang
         });
     };
     let trimmed = raw.trim();
-    if trimmed.len() < 6 || !trimmed[..6].eq_ignore_ascii_case("bytes=") {
+    let (prefix, spec) = trimmed.split_at_checked(6)?;
+    if !prefix.eq_ignore_ascii_case("bytes=") {
         return None;
     }
-    let spec = &trimmed[6..];
     let (start_str, end_str) = spec.split_once('-')?;
     if !start_str.bytes().all(|b| b.is_ascii_digit())
         || !end_str.bytes().all(|b| b.is_ascii_digit())
@@ -1017,10 +1031,7 @@ impl VirtualWebmSession {
             return Err(VirtualWebmError::new(
                 502,
                 stream_err.unwrap_or_else(|| {
-                    format!(
-                        "Upstream truncated ({}/{expected} bytes)",
-                        cursor - start
-                    )
+                    format!("Upstream truncated ({}/{expected} bytes)", cursor - start)
                 }),
             ));
         }
@@ -1245,8 +1256,8 @@ impl VirtualWebmSession {
                             .await
                         {
                             Ok(cluster) => {
-                                let slice = cluster
-                                    .slice(local_start as usize..=local_end as usize);
+                                let slice =
+                                    cluster.slice(local_start as usize..=local_end as usize);
                                 if tx.send(Ok(Frame::data(slice))).await.is_err() {
                                     return;
                                 }
@@ -1425,10 +1436,7 @@ impl UrlState {
             return Err(VirtualWebmError::new(
                 502,
                 stream_err.unwrap_or_else(|| {
-                    format!(
-                        "Upstream truncated ({}/{expected} bytes)",
-                        cursor - start
-                    )
+                    format!("Upstream truncated ({}/{expected} bytes)", cursor - start)
                 }),
             ));
         }
@@ -1450,7 +1458,12 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
-    fn make_cluster(timecode: u64, payload_byte: u8, payload_len: usize, use_block_group: bool) -> Vec<u8> {
+    fn make_cluster(
+        timecode: u64,
+        payload_byte: u8,
+        payload_len: usize,
+        use_block_group: bool,
+    ) -> Vec<u8> {
         let mut body = Vec::new();
         // Timecode element 0xe7
         body.extend_from_slice(&make_elem(0xe7, &encode_uint(timecode), None));
@@ -1467,11 +1480,19 @@ mod tests {
 
     fn make_synthetic_webm(track_uid: u64, clusters: &[(u64, Vec<u8>)]) -> (Vec<u8>, u64) {
         let ebml = build_ebml_header("webm");
-        let info = make_elem(ID_INFO, &make_elem(0x2ad7b1, &encode_uint(1_000_000), None), None);
+        let info = make_elem(
+            ID_INFO,
+            &make_elem(0x2ad7b1, &encode_uint(1_000_000), None),
+            None,
+        );
         let mut track_entry_body = Vec::new();
         track_entry_body.extend_from_slice(&make_elem(ID_TRACK_NUMBER, &encode_uint(1), None));
         track_entry_body.extend_from_slice(&make_elem(ID_TRACK_UID, &encode_uint(track_uid), None));
-        let tracks = make_elem(ID_TRACKS, &make_elem(ID_TRACK_ENTRY, &track_entry_body, None), None);
+        let tracks = make_elem(
+            ID_TRACKS,
+            &make_elem(ID_TRACK_ENTRY, &track_entry_body, None),
+            None,
+        );
 
         // Compute cues with 2-pass convergence
         let mut cues_len = 64u64;
@@ -1511,13 +1532,29 @@ mod tests {
         let c_simple = make_cluster(0, 0xaa, 8, false);
         let patched_simple = patch_audio_cluster_track_number(&c_simple, 0x82);
         assert_ne!(c_simple, patched_simple);
-        assert!(patched_simple.windows(4).any(|w| w == [0x82, 0x00, 0x00, 0x80]));
-        assert!(!patched_simple.windows(4).any(|w| w == [0x81, 0x00, 0x00, 0x80]));
+        assert!(
+            patched_simple
+                .windows(4)
+                .any(|w| w == [0x82, 0x00, 0x00, 0x80])
+        );
+        assert!(
+            !patched_simple
+                .windows(4)
+                .any(|w| w == [0x81, 0x00, 0x00, 0x80])
+        );
 
         let c_group = make_cluster(1000, 0xbb, 8, true);
         let patched_group = patch_audio_cluster_track_number(&c_group, 0x82);
-        assert!(patched_group.windows(4).any(|w| w == [0x82, 0x00, 0x00, 0x80]));
-        assert!(!patched_group.windows(4).any(|w| w == [0x81, 0x00, 0x00, 0x80]));
+        assert!(
+            patched_group
+                .windows(4)
+                .any(|w| w == [0x82, 0x00, 0x00, 0x80])
+        );
+        assert!(
+            !patched_group
+                .windows(4)
+                .any(|w| w == [0x81, 0x00, 0x00, 0x80])
+        );
     }
 
     #[tokio::test]
@@ -1527,8 +1564,10 @@ mod tests {
         let a_c0 = make_cluster(0, 0xaa, 24, false);
         let a_c1 = make_cluster(5000, 0xbb, 24, true);
 
-        let (v_file, v_idx_end) = make_synthetic_webm(100, &[(0, v_c0.clone()), (5000, v_c1.clone())]);
-        let (a_file, a_idx_end) = make_synthetic_webm(200, &[(0, a_c0.clone()), (5000, a_c1.clone())]);
+        let (v_file, v_idx_end) =
+            make_synthetic_webm(100, &[(0, v_c0.clone()), (5000, v_c1.clone())]);
+        let (a_file, a_idx_end) =
+            make_synthetic_webm(200, &[(0, a_c0.clone()), (5000, a_c1.clone())]);
 
         let v_bytes = Arc::new(v_file);
         let a_bytes = Arc::new(a_file);
@@ -1549,13 +1588,18 @@ mod tests {
                         let vb = Arc::clone(&vb);
                         let ab = Arc::clone(&ab);
                         async move {
-                            let data = if req.uri().path() == "/video" { &vb } else { &ab };
+                            let data = if req.uri().path() == "/video" {
+                                &vb
+                            } else {
+                                &ab
+                            };
                             let range_hdr = req
                                 .headers()
                                 .get("range")
                                 .and_then(|v| v.to_str().ok())
                                 .unwrap_or("");
-                            if let Some(r) = parse_range_header(Some(range_hdr), data.len() as u64) {
+                            if let Some(r) = parse_range_header(Some(range_hdr), data.len() as u64)
+                            {
                                 let slice = data[r.start as usize..=r.end as usize].to_vec();
                                 return Ok::<_, std::convert::Infallible>(
                                     Response::builder()
@@ -1626,7 +1670,10 @@ mod tests {
         // HEAD returns 200 with exact total length.
         let head = Arc::clone(&session).serve(&Method::HEAD, None);
         assert_eq!(head.status, 200);
-        assert_eq!(head.header("content-length"), Some(total.to_string().as_str()));
+        assert_eq!(
+            head.header("content-length"),
+            Some(total.to_string().as_str())
+        );
         assert_eq!(head.header("content-type"), Some("video/x-matroska"));
         assert_eq!(head.header("accept-ranges"), Some("bytes"));
 
@@ -1698,7 +1745,9 @@ mod tests {
         //   the TCP socket after only 40 bytes (simulating mid-slice truncation!)
         // - On /video-fresh second request (resumed at exact byte offset cursor = start + 40),
         //   delivers the remaining bytes cleanly.
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind raw mock");
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind raw mock");
         let port = listener.local_addr().expect("addr").port();
         let fresh_hits = Arc::new(AtomicUsize::new(0));
         let fresh_hits_srv = Arc::clone(&fresh_hits);

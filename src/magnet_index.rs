@@ -2109,6 +2109,7 @@ mod tests {
         let guard_run = run.clone();
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
             let _guard = PendingAskGuard { run: guard_run };
+            // ast-grep-ignore: no-prod-unwrap -- test exercises PendingAskGuard Drop on unwind
             panic!("simulated ask panic");
         }));
         assert!(panicked.is_err());

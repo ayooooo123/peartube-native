@@ -95,11 +95,11 @@ async fn disconnect(
     client.write_all(request.as_bytes()).await.unwrap();
     let settings = if let Some(gate) = save_gate {
         // The master seed is durable. Disconnect before the relay can save the corresponding channel.
-        let phrase = serde_json::from_str::<Value>(&body).unwrap()["mnemonic"]
+        let phrase = serde_json::from_str::<Value>(&body).expect("json body")["mnemonic"]
             .as_str()
-            .unwrap()
+            .expect("mnemonic string")
             .to_owned();
-        let expected_seed = derive_identity(&phrase).unwrap().master_seed_hex();
+        let expected_seed = derive_identity(&phrase).expect("derive").master_seed_hex();
         let file = dir.path().join("identity.json");
         wait_for("recovery did not save the master seed", || {
             std::fs::read(&file)

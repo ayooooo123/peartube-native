@@ -1907,7 +1907,11 @@ async fn prewarm_sets_prewarmed_flag_only_on_cache_hit() {
         Some(json!({ "id": "imdb:tt4000001", "title": "Prewarm Uncached", "year": 2024 })),
     )
     .await;
-    assert_eq!(uncached_st, StatusCode::OK, "uncached play: {uncached_json}");
+    assert_eq!(
+        uncached_st,
+        StatusCode::OK,
+        "uncached play: {uncached_json}"
+    );
     assert_eq!(uncached_json["provider"], "realdebrid");
     assert!(
         uncached_json.get("prewarmed").is_none(),

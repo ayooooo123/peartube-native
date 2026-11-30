@@ -117,6 +117,7 @@ fn node_json_shapes() {
         "soulseek": null,
         "visitedShelves": [],
         "networkPrefs": null,
+        "albumArt": {},
         "raw": {}
     }));
 }

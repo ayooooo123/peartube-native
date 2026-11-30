@@ -34,9 +34,18 @@ async fn fresh_onboarding_founds_channel_and_account_without_hanging_or_duplicat
     .expect("create_node failed");
 
     let status = node.status().await;
-    assert_eq!(status.channel, channel_key, "channel key must match derived key");
-    assert_eq!(status.writer, channel_key, "founder must be primary indexer (writer == channel)");
-    assert!(status.writable, "founder channel must be writable immediately");
+    assert_eq!(
+        status.channel, channel_key,
+        "channel key must match derived key"
+    );
+    assert_eq!(
+        status.writer, channel_key,
+        "founder must be primary indexer (writer == channel)"
+    );
+    assert!(
+        status.writable,
+        "founder channel must be writable immediately"
+    );
 
     // 2. Claim device + account sync claim (this is the exact call that used to hang forever!)
     let claim = tokio::time::timeout(
@@ -63,7 +72,12 @@ async fn fresh_onboarding_founds_channel_and_account_without_hanging_or_duplicat
         .await
         .expect("identity timed out")
         .expect("identity failed");
-    assert_eq!(ident.writers.len(), 1, "expected 1 writer (no duplicate primary), got {:?}", ident.writers);
+    assert_eq!(
+        ident.writers.len(),
+        1,
+        "expected 1 writer (no duplicate primary), got {:?}",
+        ident.writers
+    );
     assert_eq!(ident.writers[0].key, channel_key);
     assert_eq!(ident.writers[0].role, "owner");
 
@@ -92,11 +106,17 @@ async fn fresh_onboarding_founds_channel_and_account_without_hanging_or_duplicat
 
     let status2 = reopened.status().await;
     assert_eq!(status2.channel, channel_key);
-    assert_eq!(status2.writer, channel_key, "reopened founder must remain primary indexer");
+    assert_eq!(
+        status2.writer, channel_key,
+        "reopened founder must remain primary indexer"
+    );
     assert!(status2.writable, "reopened founder must remain writable");
 
     let acc_st2 = reopened.account_sync_status().await;
-    assert!(acc_st2.open && acc_st2.writable, "reopened founder account sync must remain writable");
+    assert!(
+        acc_st2.open && acc_st2.writable,
+        "reopened founder account sync must remain writable"
+    );
 
     reopened.close().await.expect("close reopened node");
 }

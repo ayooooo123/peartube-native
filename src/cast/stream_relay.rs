@@ -83,10 +83,7 @@ impl CastStreamRelay {
         }
         let port = self.ensure_listening().await?;
         let token = random_hex(16);
-        *self
-            .route
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()) = Some(ActiveRoute {
+        *self.route.lock().unwrap_or_else(|error| error.into_inner()) = Some(ActiveRoute {
             token: token.clone(),
             target_url: target_url.to_owned(),
         });
@@ -95,10 +92,7 @@ impl CastStreamRelay {
 
     /// Revokes any active cast relay token (listener stays ready until `close`).
     pub(crate) fn clear(&self) {
-        *self
-            .route
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()) = None;
+        *self.route.lock().unwrap_or_else(|error| error.into_inner()) = None;
     }
 
     /// Revokes the active token and stops the relay listener.
@@ -119,7 +113,9 @@ impl CastStreamRelay {
             .map_err(|error| CastError::new(format!("Could not bind cast relay: {error}"), 500))?;
         let port = listener
             .local_addr()
-            .map_err(|error| CastError::new(format!("Could not read cast relay port: {error}"), 500))?
+            .map_err(|error| {
+                CastError::new(format!("Could not read cast relay port: {error}"), 500)
+            })?
             .port();
         let (stop_tx, mut stop_rx) = watch::channel(false);
         let route = self.route.clone();
@@ -326,17 +322,21 @@ mod tests {
                     let svc = service_fn(move |req: Request<Incoming>| {
                         let data = data.clone();
                         async move {
-                            if let Some(r) = req.headers().get("range").and_then(|v| v.to_str().ok())
+                            if let Some(r) =
+                                req.headers().get("range").and_then(|v| v.to_str().ok())
                                 && r == "bytes=4-9"
                             {
                                 return Ok::<_, hyper::Error>(
                                     Response::builder()
                                         .status(StatusCode::PARTIAL_CONTENT)
                                         .header("content-type", "video/mp2t")
-                                        .header("content-range", format!("bytes 4-9/{}", data.len()))
+                                        .header(
+                                            "content-range",
+                                            format!("bytes 4-9/{}", data.len()),
+                                        )
                                         .header("accept-ranges", "bytes")
                                         .body(Full::new(Bytes::from(data[4..=9].to_vec())))
-                                        .unwrap(),
+                                        .expect("partial response"),
                                 );
                             }
                             Ok(Response::builder()
@@ -344,7 +344,7 @@ mod tests {
                                 .header("content-type", "video/mp2t")
                                 .header("accept-ranges", "bytes")
                                 .body(Full::new(Bytes::from(data)))
-                                .unwrap())
+                                .expect("ok response"))
                         }
                     });
                     let _ = http1::Builder::new()
@@ -356,7 +356,10 @@ mod tests {
 
         let relay = CastStreamRelay::new();
         let exposed = relay
-            .expose(&format!("http://127.0.0.1:{port}/v1/discover/stream/abc"), "192.168.1.25")
+            .expose(
+                &format!("http://127.0.0.1:{port}/v1/discover/stream/abc"),
+                "192.168.1.25",
+            )
             .await
             .expect("expose");
         assert!(exposed.starts_with("http://192.168.1.25:"));

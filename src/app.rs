@@ -960,7 +960,10 @@ where
                 obj.insert("privateRouting".to_owned(), json!(opts.private_routing));
                 obj.insert("metaSources".to_owned(), json!(opts.meta_sources));
                 obj.insert("p2pOnlyMetadata".to_owned(), json!(opts.p2p_only_metadata));
-                obj.insert("seedFullMetadata".to_owned(), json!(opts.seed_full_metadata));
+                obj.insert(
+                    "seedFullMetadata".to_owned(),
+                    json!(opts.seed_full_metadata),
+                );
             } else {
                 obj.insert("join".to_owned(), json!(master_seed.is_some()));
             }
@@ -2614,12 +2617,12 @@ mod suspend_tests {
     #[test]
     fn receiver_start_opens_loopback_api_and_returns_api_url() {
         use std::io::{Read, Write};
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().expect("tempdir");
         let cast_dir = dir.path().join("cast");
         let peer_dir = dir.path().join("peer");
-        std::fs::create_dir_all(&cast_dir).unwrap();
-        std::fs::create_dir_all(&peer_dir).unwrap();
-        let host = Arc::new(AppHost::spawn(Some(cast_dir.display().to_string())).unwrap());
+        std::fs::create_dir_all(&cast_dir).expect("create cast dir");
+        std::fs::create_dir_all(&peer_dir).expect("create peer dir");
+        let host = Arc::new(AppHost::spawn(Some(cast_dir.display().to_string())).expect("spawn"));
         let peer_str = peer_dir.display().to_string();
         let (reply, status_api_url) = done(&call(
             &host,
@@ -2640,7 +2643,7 @@ mod suspend_tests {
                 })
             }),
         ))
-        .unwrap();
+        .expect("receiver_start call");
         let api_url = reply
             .get("apiUrl")
             .and_then(Value::as_str)
@@ -2656,14 +2659,16 @@ mod suspend_tests {
         let mut stream = std::net::TcpStream::connect(addr).expect("loopback api must listen");
         stream
             .set_read_timeout(Some(std::time::Duration::from_secs(5)))
-            .unwrap();
+            .expect("set read timeout");
         write!(
             stream,
             "GET /v1/status HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
         )
-        .unwrap();
+        .expect("write http request");
         let mut resp = String::new();
-        stream.read_to_string(&mut resp).unwrap();
+        stream
+            .read_to_string(&mut resp)
+            .expect("read http response");
         assert!(
             resp.starts_with("HTTP/1.1 200"),
             "expected 200 from /v1/status, got: {}",

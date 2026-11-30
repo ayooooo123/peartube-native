@@ -549,9 +549,7 @@ impl DiscoverHost {
         if let Ok((status, html)) = self.fetch_text(&canonical, 2 * 1024 * 1024, true).await
             && (200..300).contains(&status)
         {
-            if !named
-                && let Some(og) = meta_content(&html, "og:title")
-            {
+            if !named && let Some(og) = meta_content(&html, "og:title") {
                 let cleaned = og
                     .strip_suffix(" - Rumble")
                     .or_else(|| og.strip_suffix("- Rumble"))
@@ -971,10 +969,7 @@ impl DiscoverCreatorOps for DiscoverHost {
     ) -> BoxFuture<'a, Result<PlatformCreator, HttpError>> {
         Box::pin(async move {
             let detected = detect_source_from_input(url);
-            let target_url = detected
-                .as_ref()
-                .map(|d| d.url.as_str())
-                .unwrap_or(url);
+            let target_url = detected.as_ref().map(|d| d.url.as_str()).unwrap_or(url);
             let saved = match source {
                 "youtube" => {
                     let cid = detected
@@ -1102,23 +1097,18 @@ impl DiscoverBridge for DiscoverHost {
                         self.resolve_soundcloud(&detected.url, &fallback_name)
                             .await?
                     }
-                    "odysee" => {
-                        saved_from_platform(
-                            resolve_odysee_creator(
-                                &detected.url,
-                                DEFAULT_ODYSEE_API_BASE,
-                                DEFAULT_ODYSEE_SITE,
-                                self.allow_private_urls,
-                            )
-                            .await?,
+                    "odysee" => saved_from_platform(
+                        resolve_odysee_creator(
+                            &detected.url,
+                            DEFAULT_ODYSEE_API_BASE,
+                            DEFAULT_ODYSEE_SITE,
+                            self.allow_private_urls,
                         )
-                    }
-                    "peertube" => {
-                        saved_from_platform(
-                            resolve_peertube_creator(&detected.url, self.allow_private_urls)
-                                .await?,
-                        )
-                    }
+                        .await?,
+                    ),
+                    "peertube" => saved_from_platform(
+                        resolve_peertube_creator(&detected.url, self.allow_private_urls).await?,
+                    ),
                     _ => self.resolve_rumble(&detected.url, &fallback_name).await?,
                 }
             };
@@ -1392,7 +1382,8 @@ impl DiscoverBridge for DiscoverHost {
                             .into_iter()
                             .filter_map(|e| serde_json::to_value(e).ok())
                             .map(|mut e| {
-                                let is_rmb = e.get("source").and_then(Value::as_str) == Some("rumble");
+                                let is_rmb =
+                                    e.get("source").and_then(Value::as_str) == Some("rumble");
                                 let has_403 = e
                                     .get("message")
                                     .and_then(Value::as_str)
@@ -2409,10 +2400,7 @@ fn percent_decode(input: &str) -> String {
 /// Minimal ISO-8601 (`YYYY-MM-DDTHH:MM:SSZ` or `+00:00`) parser -> epoch ms.
 fn parse_iso_timestamp_ms(raw: &str) -> Option<u64> {
     let s = raw.trim();
-    if s.len() >= 19
-        && s.as_bytes().get(4) == Some(&b'-')
-        && s.as_bytes().get(7) == Some(&b'-')
-    {
+    if s.len() >= 19 && s.as_bytes().get(4) == Some(&b'-') && s.as_bytes().get(7) == Some(&b'-') {
         let y: i64 = s.get(0..4)?.parse().ok()?;
         let m: i64 = s.get(5..7)?.parse().ok()?;
         let d: i64 = s.get(8..10)?.parse().ok()?;
@@ -2532,7 +2520,8 @@ mod tests {
         let pt_ch = detect_source_from_input("https://tilvids.com/c/linux_channel").expect("pt ch");
         assert_eq!(pt_ch.source, "peertube");
 
-        let pt_vid = detect_source_from_input("https://tilvids.com/w/abcd1234EFGH").expect("pt vid");
+        let pt_vid =
+            detect_source_from_input("https://tilvids.com/w/abcd1234EFGH").expect("pt vid");
         assert_eq!(pt_vid.source, "peertube");
     }
 }

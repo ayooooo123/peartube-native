@@ -1534,6 +1534,7 @@
         "storage": "/var/peartube/trackers/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
         "tracker": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
         "mnemonic": null,
+        "masterSeed": null,
         "join": false,
         "sources": [
           {
@@ -1597,6 +1598,7 @@
         "storage": "/var/peartube/trackers/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
         "tracker": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
         "mnemonic": null,
+        "masterSeed": null,
         "join": false,
         "sources": [
           {
@@ -1645,6 +1647,7 @@
         "storage": "/data/trackers/linked",
         "tracker": null,
         "mnemonic": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+        "masterSeed": null,
         "join": true,
         "sources": [],
         "relayThrough": null,
@@ -1678,6 +1681,7 @@
         "storage": "/data/trackers/.peartube",
         "tracker": null,
         "mnemonic": null,
+        "masterSeed": null,
         "join": false,
         "sources": [],
         "relayThrough": null,
@@ -1717,6 +1721,7 @@
         "storage": "/data/trackers/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
         "tracker": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
         "mnemonic": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+        "masterSeed": null,
         "join": false,
         "sources": [
           {
@@ -1756,6 +1761,7 @@
         "storage": "/data/trackers/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
         "tracker": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
         "mnemonic": null,
+        "masterSeed": null,
         "join": false,
         "sources": [],
         "relayThrough": null,
@@ -1789,6 +1795,7 @@
         "storage": "/relay/trackers/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
         "tracker": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
         "mnemonic": null,
+        "masterSeed": null,
         "join": false,
         "sources": [],
         "relayThrough": null,

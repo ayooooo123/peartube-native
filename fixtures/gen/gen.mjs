@@ -39,7 +39,7 @@ for (let i = 0; i < 20; i++) {
     genesisSecretKey: hex(id.genesisKeyPair.secretKey),
     channelKey: id.channelKey,
     ownerPublicKey: id.ownerPublicKey,
-    vaultKey: hex(id.vaultKey)
+    vaultKey: hex(id.vaultKey ?? id.epochRootKey)
   })
 }
 
