@@ -96,6 +96,7 @@ where
         "generateRecoveryPhrase" => value(app.generate_recovery_phrase(decode(params)?).await),
         "claimDevice" => value(app.claim_device(decode(params)?).await),
         "revokeWriter" => value(app.revoke_writer(decode(params)?).await),
+        "renameWriter" => value(app.rename_writer(decode(params)?).await),
         "rotateEpoch" => value(app.rotate_epoch().await),
         "clearCache" => value(app.clear_cache(decode(params)?).await),
         "setCacheMax" => value(app.set_cache_max(decode(params)?).await),

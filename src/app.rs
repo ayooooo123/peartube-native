@@ -28,8 +28,8 @@ use crate::node::api::{
     CacheCleared, Cast, CastFactory, CastOptions, CastStatus, Claim, Clock, DiscoveredSource,
     Epoch, FollowedSource, Identity, LanFactory, NodeFactory, OkResult, OpenUri, PairApproveResult,
     PairDenyResult, PairJoinOptions, PairJoinResult, PairStartOptions, PairStatus, PublicVaultSlot,
-    ReceiverStart, Reciprocity, RecoveryPhrase, Revoke, Route, Routes, Source, SourceSpec, Status,
-    Swarm, VaultRemoveSlotResult, VaultSealPendingResult, VaultSetupResult, VaultStatus,
+    ReceiverStart, Reciprocity, RecoveryPhrase, Rename, Revoke, Route, Routes, Source, SourceSpec,
+    Status, Swarm, VaultRemoveSlotResult, VaultSealPendingResult, VaultSetupResult, VaultStatus,
     VaultUnlockResult,
 };
 use crate::protocol::{self, ParsedUri};
@@ -220,6 +220,14 @@ pub struct ClaimDeviceRequest {
 pub struct RevokeWriterRequest {
     pub writer: String,
     pub purge_entries: Option<Value>,
+}
+
+/// `renameWriter`.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct RenameWriterRequest {
+    pub writer: String,
+    pub name: String,
 }
 
 /// `clearCache`: no key clears every entry's cache.
@@ -1512,6 +1520,17 @@ where
             .map_err(|error| error.to_string())?;
         self.update();
         Ok(revoke)
+    }
+
+    /// `renameWriter`.
+    pub async fn rename_writer(&mut self, request: RenameWriterRequest) -> Result<Rename, String> {
+        let node = self.current()?;
+        let renamed = node
+            .rename_writer(&request.writer, &request.name)
+            .await
+            .map_err(|error| error.to_string())?;
+        self.update();
+        Ok(renamed)
     }
 
     /// `rotateEpoch`.

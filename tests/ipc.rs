@@ -388,6 +388,14 @@ mod fake {
                 writer: None,
             })
         }
+        async fn rename_writer(&self, writer: &str, name: &str) -> Result<Rename, FakeError> {
+            Ok(Rename {
+                renamed: true,
+                writer: writer.to_owned(),
+                name: name.to_owned(),
+                private: false,
+            })
+        }
         async fn claim_with_mnemonic(
             &self,
             _mnemonic: &str,

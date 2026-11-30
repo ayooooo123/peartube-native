@@ -322,6 +322,11 @@ pub trait Node: Send + Sync + 'static {
         master_seed: &str,
         alias: &str,
     ) -> impl Future<Output = Result<Claim, Self::Error>> + Send;
+    fn rename_writer(
+        &self,
+        writer: &str,
+        name: &str,
+    ) -> impl Future<Output = Result<Rename, Self::Error>> + Send;
     fn claim_with_mnemonic(
         &self,
         mnemonic: &str,

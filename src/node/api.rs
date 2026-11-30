@@ -313,6 +313,15 @@ pub struct Revoke {
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct Rename {
+    pub renamed: bool,
+    pub writer: String,
+    pub name: String,
+    #[serde(default)]
+    pub private: bool,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Claim {
     pub claimed: bool,
     pub reopen_needed: bool,

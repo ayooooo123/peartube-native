@@ -141,11 +141,8 @@ impl Apply {
 /// a record nobody serves in time counts as untrusted.
 async fn is_trusted(channel: &str, key: &Key, reference: Option<&Bee>) -> bool {
     let hex = hex_encode(key);
-    if hex == channel {
-        return true;
-    }
     let Some(reference) = reference else {
-        return false;
+        return hex == channel;
     };
     let read = |path: String| {
         let reference = reference.clone();
@@ -159,6 +156,9 @@ async fn is_trusted(channel: &str, key: &Key, reference: Option<&Bee>) -> bool {
     };
     if !matches!(read(format!("revoked/{hex}")).await, Ok(None)) {
         return false;
+    }
+    if hex == channel {
+        return true;
     }
     let Ok(Some(record)) = read(format!("writer/{hex}")).await else {
         return false;
@@ -248,7 +248,12 @@ impl<'a, 'b> Context<'a, 'b> {
             let writer = hex_encode(&node.key);
             let op_type = op.get("type").and_then(Value::as_str).unwrap_or_default();
             let mut role = if writer == self.channel {
-                Some("owner".to_string())
+                if self.is_revoked(&writer).await {
+                    self.roles.insert(writer.clone(), String::new());
+                    Some(String::new())
+                } else {
+                    Some("owner".to_string())
+                }
             } else {
                 self.roles.get(&writer).cloned()
             };
@@ -280,6 +285,8 @@ impl<'a, 'b> Context<'a, 'b> {
                     && !self.is_revoked(&writer).await
                     && verify_claim(self.channel, &writer, &cur_owner, sig)
                 {
+                    // Note: stays `writer()` while `JS_REF` is pinned pre-#646;
+                    // promote to `indexer()` when `JS_REF` advances to >= 1ed63dde6.
                     self.host
                         .add_writer(node.key, AddWriterOptions::writer())
                         .await?;
@@ -378,7 +385,35 @@ impl<'a, 'b> Context<'a, 'b> {
                 "revoke" => {
                     if role == "owner" {
                         let target = op.get("writer").and_then(Value::as_str).unwrap_or_default();
-                        if target != self.channel {
+                        if !target.is_empty() && target != writer {
+                            let target_rec = self
+                                .get(format!("writer/{target}").as_bytes())
+                                .await
+                                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+                            let target_was_indexer = target == self.channel
+                                || target_rec
+                                    .as_ref()
+                                    .and_then(|v| v.get("indexer"))
+                                    .and_then(Value::as_bool)
+                                    == Some(true);
+                            if target_was_indexer {
+                                let self_rec = self
+                                    .get(format!("writer/{writer}").as_bytes())
+                                    .await
+                                    .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+                                let self_alias = self_rec
+                                    .as_ref()
+                                    .and_then(|v| v.get("alias"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("");
+                                self.host
+                                    .add_writer(node.key, AddWriterOptions::indexer())
+                                    .await?;
+                                self.put(
+                                    format!("writer/{writer}"),
+                                    writer_record("owner", self_alias, true),
+                                );
+                            }
                             self.host.remove_writer_id(target).await?;
                             self.roles.insert(target.to_string(), String::new());
                             self.revoked.insert(target.to_string(), true);
