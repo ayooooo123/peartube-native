@@ -450,51 +450,85 @@ impl TorrentEngine {
         let hint_peers = parse_magnet_peer_hints(magnet);
         let initial_peers = merge_peers(&opts.initial_peers, &hint_peers);
         let timeout = Duration::from_millis(opts.timeout_ms.max(1000));
+        let cached_shared = librqbit_core::magnet::Magnet::parse(magnet)
+            .ok()
+            .and_then(|m| m.as_id20())
+            .and_then(|ih| self.torrents.get(&ih).map(|r| Arc::clone(r.value())));
 
         tokio::select! {
             _ = self.shutdown_token.cancelled() => {
                 anyhow::bail!("Torrent engine is shutting down")
             }
             res = tokio::time::timeout(timeout, async {
-            let list_resp = sess
-                .add_torrent(
-                    AddTorrent::from_url(magnet),
-                    Some(AddTorrentOptions {
-                        list_only: true,
-                        initial_peers: (!initial_peers.is_empty()).then_some(initial_peers.clone()),
-                        disable_trackers: !cfg.trackers_enabled,
-                        ..Default::default()
-                    }),
-                )
-                .await?;
-            let list = match list_resp {
-                AddTorrentResponse::ListOnly(l) => l,
-                _ => anyhow::bail!("Expected list_only response for magnet"),
-            };
-
-            let files: Vec<TorrentFileCandidate> = list
-                .info
-                .iter_file_details_ext()
-                .enumerate()
-                .map(|(idx, fd)| TorrentFileCandidate {
-                    idx,
-                    name: fd.details.filename.to_string(),
-                    len: fd.details.len,
-                    padding: fd.details.attrs().padding,
-                })
-                .collect();
+            let (info_hash, files, merged_peers, list_torrent_bytes, fast_shared) =
+                if let Some(existing_shared) = cached_shared {
+                    let parsed = librqbit::torrent_from_bytes(&existing_shared.torrent_bytes)?;
+                    let validated = parsed.info.data.validate()?;
+                    let files: Vec<TorrentFileCandidate> = validated
+                        .iter_file_details_ext()
+                        .enumerate()
+                        .map(|(idx, fd)| TorrentFileCandidate {
+                            idx,
+                            name: fd.details.filename.to_string(),
+                            len: fd.details.len,
+                            padding: fd.details.attrs().padding,
+                        })
+                        .collect();
+                    (
+                        existing_shared.info_hash,
+                        files,
+                        initial_peers.clone(),
+                        None,
+                        Some(existing_shared),
+                    )
+                } else {
+                    let list_resp = sess
+                        .add_torrent(
+                            AddTorrent::from_url(magnet),
+                            Some(AddTorrentOptions {
+                                list_only: true,
+                                initial_peers: (!initial_peers.is_empty())
+                                    .then_some(initial_peers.clone()),
+                                disable_trackers: !cfg.trackers_enabled,
+                                ..Default::default()
+                            }),
+                        )
+                        .await?;
+                    let list = match list_resp {
+                        AddTorrentResponse::ListOnly(l) => l,
+                        _ => anyhow::bail!("Expected list_only response for magnet"),
+                    };
+                    let files: Vec<TorrentFileCandidate> = list
+                        .info
+                        .iter_file_details_ext()
+                        .enumerate()
+                        .map(|(idx, fd)| TorrentFileCandidate {
+                            idx,
+                            name: fd.details.filename.to_string(),
+                            len: fd.details.len,
+                            padding: fd.details.attrs().padding,
+                        })
+                        .collect();
+                    let merged_peers = merge_peers(&initial_peers, &list.seen_peers);
+                    (
+                        list.info_hash,
+                        files,
+                        merged_peers,
+                        Some(list.torrent_bytes),
+                        None,
+                    )
+                };
 
             let picked = pick_file(&files, &opts)?;
             let file_idx = picked.idx;
             let filename = picked.name.clone();
             let size_bytes = picked.len;
-            let merged_peers = merge_peers(&initial_peers, &list.seen_peers);
 
-            let shared = if let Some(existing_shared) = self
-                .torrents
-                .get(&list.info_hash)
-                .map(|r| Arc::clone(r.value()))
-            {
+            let shared = if let Some(existing_shared) = fast_shared.or_else(|| {
+                self.torrents
+                    .get(&info_hash)
+                    .map(|r| Arc::clone(r.value()))
+            }) {
                 {
                     let _reload = existing_shared.reload_lock.lock().await;
                     let next_peers = merge_peers(&existing_shared.peers.read(), &merged_peers);
@@ -517,6 +551,8 @@ impl TorrentEngine {
                 }
                 existing_shared
             } else {
+                let torrent_bytes = list_torrent_bytes
+                    .ok_or_else(|| anyhow::anyhow!("missing torrent metadata bytes"))?;
                 struct GateGuard<'a> {
                     gates: &'a DashMap<Id20, Arc<TorrentSeedingGate>>,
                     ih: Id20,
@@ -539,14 +575,14 @@ impl TorrentEngine {
                     Arc::clone(&self.seed_ratio_limit_bits),
                     Arc::clone(&self.seeding_wake),
                 ));
-                self.seeding_gates.insert(list.info_hash, Arc::clone(&gate));
+                self.seeding_gates.insert(info_hash, Arc::clone(&gate));
                 let mut gate_guard = GateGuard {
                     gates: &self.seeding_gates,
-                    ih: list.info_hash,
+                    ih: info_hash,
                     armed: true,
                 };
 
-                let handle = if let Some(existing) = sess.get(TorrentIdOrHash::Hash(list.info_hash))
+                let handle = if let Some(existing) = sess.get(TorrentIdOrHash::Hash(info_hash))
                 {
                     let mut set: HashSet<usize> = existing
                         .only_files()
@@ -566,7 +602,7 @@ impl TorrentEngine {
                 } else {
                     let added = sess
                         .add_torrent(
-                            AddTorrent::from_bytes(list.torrent_bytes.clone()),
+                            AddTorrent::from_bytes(torrent_bytes.clone()),
                             Some(AddTorrentOptions {
                                 paused: false,
                                 only_files: Some(vec![file_idx]),
@@ -586,8 +622,8 @@ impl TorrentEngine {
                 };
                 gate.set_handle(Some(Arc::clone(&handle)));
                 let created = Arc::new(SharedTorrent {
-                    info_hash: list.info_hash,
-                    torrent_bytes: list.torrent_bytes,
+                    info_hash,
+                    torrent_bytes,
                     peers: RwLock::new(merged_peers),
                     handle: RwLock::new(handle),
                     active_readers,
@@ -596,7 +632,7 @@ impl TorrentEngine {
                     gate,
                     reload_lock: AsyncMutex::new(()),
                 });
-                self.torrents.insert(list.info_hash, Arc::clone(&created));
+                self.torrents.insert(info_hash, Arc::clone(&created));
                 gate_guard.armed = false;
                 created
             };
@@ -610,7 +646,7 @@ impl TorrentEngine {
                 (off, m.lengths().default_piece_length())
             })?;
 
-            let info_hash_hex = format!("{:?}", list.info_hash);
+            let info_hash_hex = format!("{info_hash:?}");
             let seq = self.next_seq.fetch_add(1, Ordering::AcqRel);
             let prefix: String = info_hash_hex.chars().take(32).collect();
             let session_id = format!("{seq:016x}{prefix}");

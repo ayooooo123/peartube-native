@@ -151,7 +151,7 @@ pub struct AccountState {
     pub network_prefs: Option<Value>,
     #[serde(default)]
     pub album_art: Map<String, Value>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
     pub devices: Map<String, Value>,
     pub raw: Map<String, Value>,
 }
