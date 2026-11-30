@@ -26,7 +26,7 @@ use crate::node::Node;
 use crate::node::api::{
     ApiServer, CacheCleared, Cast, CastFactory, CastOptions, CastStatus, Clock, DiscoveredSource,
     Epoch, FollowedSource, Identity, LanFactory, NodeFactory, OkResult, OpenUri, ReceiverStart,
-    Reciprocity, Revoke, Route, Routes, Source, SourceSpec, Status, Swarm,
+    Reciprocity, Rename, Revoke, Route, Routes, Source, SourceSpec, Status, Swarm,
 };
 use crate::protocol::{self, ParsedUri};
 use crate::suspend::{Lifecycle, Parker, Suspension};
@@ -160,6 +160,14 @@ pub struct IdentityRequest {
 pub struct RevokeWriterRequest {
     pub writer: String,
     pub purge_entries: Option<Value>,
+}
+
+/// `renameWriter`.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct RenameWriterRequest {
+    pub writer: String,
+    pub name: String,
 }
 
 /// `clearCache`: no key clears every entry's cache.
@@ -1113,6 +1121,17 @@ where
             .map_err(|error| error.to_string())?;
         self.update();
         Ok(revoke)
+    }
+
+    /// `renameWriter`.
+    pub async fn rename_writer(&mut self, request: RenameWriterRequest) -> Result<Rename, String> {
+        let node = self.current()?;
+        let renamed = node
+            .rename_writer(&request.writer, &request.name)
+            .await
+            .map_err(|error| error.to_string())?;
+        self.update();
+        Ok(renamed)
     }
 
     /// `rotateEpoch`.

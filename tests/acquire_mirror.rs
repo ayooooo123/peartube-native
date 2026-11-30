@@ -955,6 +955,14 @@ impl Node for FakeNode {
         unimplemented!("the mirror host does not manage writers")
     }
 
+    async fn rename_writer(
+        &self,
+        _writer: &str,
+        _name: &str,
+    ) -> Result<peartube_native::node::api::Rename, Self::Error> {
+        unimplemented!("the mirror host does not manage writers")
+    }
+
     async fn claim_with_mnemonic(
         &self,
         _mnemonic: &str,

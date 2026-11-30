@@ -713,3 +713,87 @@ async fn acl_indexer_revoke_epoch_and_diff_sync_purge_deletions() {
     writer.close().await.expect("close writer");
     owner.close().await.expect("close owner");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn paired_owner_renames_and_revokes_founder_with_indexer_handoff() {
+    let testnet = LocalTestnet::start().await;
+    let dir_a = tempfile::tempdir().expect("tempdir a");
+    let dir_b = tempfile::tempdir().expect("tempdir b");
+
+    let a: Arc<CoreNode> = create_node(json!({
+        "storage": dir_a.path(), "bootstrap": testnet.bootstrap,
+    }))
+    .await
+    .expect("node a");
+    let channel_key = a.status_value().await.channel;
+
+    let b: Arc<CoreNode> = create_node(json!({
+        "storage": dir_b.path(), "bootstrap": testnet.bootstrap, "tracker": channel_key,
+    }))
+    .await
+    .expect("node b");
+    let b_writer = b.status_value().await.writer;
+
+    // Last-owner and self-removal guards.
+    let self_err = a.revoke_writer(&channel_key, false).await.unwrap_err();
+    assert!(self_err.to_string().contains("from itself"));
+
+    // Grant B as equal owner indexer.
+    a.grant_writer_with_options(&b_writer, "owner", "Phone", true)
+        .await
+        .expect("grant b owner");
+    until(Duration::from_secs(30), "b becomes writable", || async {
+        b.status_value().await.writable.then_some(())
+    })
+    .await;
+
+    // B renames A and itself.
+    let renamed = b
+        .rename_writer(&channel_key, "Living Room Mac")
+        .await
+        .expect("rename a");
+    assert!(renamed.renamed);
+    assert_eq!(renamed.name, "Living Room Mac");
+    let id_b = b.identity(false).await.expect("id b");
+    assert_eq!(
+        id_b.writers
+            .iter()
+            .find(|w| w.key == channel_key)
+            .map(|w| w.alias.as_str()),
+        Some("Living Room Mac")
+    );
+
+    // B revokes founding device A and continues publishing as sole owner.
+    let rev = b
+        .revoke_writer(&channel_key, false)
+        .await
+        .expect("b revokes founder a");
+    assert!(rev.revoked);
+    let id_after = b.identity(false).await.expect("id b after");
+    assert!(
+        !id_after.writers.iter().any(|w| w.key == channel_key),
+        "revoked founder must be absent from writers"
+    );
+    assert!(
+        id_after
+            .writers
+            .iter()
+            .any(|w| w.key == b_writer && w.indexer == Some(true))
+    );
+
+    // B can still publish after removing A.
+    let pub_after = b
+        .publish(
+            put_meta("imdb:tt0000901", "After Founder Removal"),
+            NodeSource::bytes(vec![9u8; 512]),
+        )
+        .await
+        .expect("publish after founder removal");
+    assert_eq!(pub_after.announce.id, "imdb:tt0000901");
+
+    // Self-removal / last-owner guard blocks removing B.
+    assert!(b.revoke_writer(&b_writer, false).await.is_err());
+
+    b.close().await.expect("close b");
+    a.close().await.expect("close a");
+}

@@ -763,16 +763,36 @@ impl Channel {
         }
     }
 
+    /// Raw bytes for `key` under a timeout so sparse reads never hang.
+    pub async fn view_get_raw_timeout(&self, key: &[u8]) -> Option<Bytes> {
+        match tokio::time::timeout(Duration::from_secs(5), self.view().get(key)).await {
+            Ok(Ok(Some(entry))) => Some(entry.value),
+            _ => None,
+        }
+    }
+
+    /// True when `key` is present in the applied view (including raw non-JSON sentinels like `revoked/<key>`).
+    pub async fn view_has_key_timeout(&self, key: &[u8]) -> bool {
+        self.view_get_raw_timeout(key).await.is_some()
+    }
+
     /// `localRole()`: owner, the granted role, or `None`.
     pub async fn local_role(&self) -> Option<String> {
         let writer = self.local_key();
+        self.applied().await;
+        if self
+            .view_has_key_timeout(format!("revoked/{writer}").as_bytes())
+            .await
+        {
+            return None;
+        }
         if writer == self.primary_key {
             return Some("owner".to_owned());
         }
-        self.applied().await;
-        if let Some(value) = self
-            .view_get_timeout(format!("writer/{writer}").as_bytes())
+        if let Some(raw) = self
+            .view_get_raw_timeout(format!("writer/{writer}").as_bytes())
             .await
+            && let Ok(value) = serde_json::from_slice::<Value>(&raw)
             && let Some(role) = value.get("role").and_then(Value::as_str)
             && !role.is_empty()
         {
@@ -782,8 +802,8 @@ impl Channel {
         if authority.vault_channel_key().as_deref() == Some(self.primary_key.as_str()) {
             return Some("owner".to_owned());
         }
-        let owner = self.view_get_timeout(b"meta/owner").await?;
-        let owner_key = crate::app_settings::js_string(&owner);
+        let owner_raw = self.view_get_raw_timeout(b"meta/owner").await?;
+        let owner_key = String::from_utf8_lossy(&owner_raw).trim().to_owned();
         (authority.owner_public_key().as_deref() == Some(owner_key.as_str()))
             .then(|| "owner".to_owned())
     }
@@ -792,40 +812,49 @@ impl Channel {
     pub async fn list_writers(&self) -> Vec<Value> {
         self.applied().await;
         let self_hex = self.local_key();
+        let primary_revoked = self
+            .view_has_key_timeout(format!("revoked/{}", self.primary_key).as_bytes())
+            .await;
         let mut out: Vec<Value> = Vec::new();
-        out.push(serde_json::json!({
-            "key": self.primary_key,
-            "role": "owner",
-            "alias": "primary",
-            "self": self.primary_key == self_hex,
-            "indexer": true,
-        }));
-        let mut seen: HashSet<String> = HashSet::new();
+        let mut index_by_key: HashMap<String, usize> = HashMap::new();
+        if !primary_revoked {
+            index_by_key.insert(self.primary_key.clone(), 0);
+            out.push(serde_json::json!({
+                "key": self.primary_key,
+                "role": "owner",
+                "alias": "primary",
+                "self": self.primary_key == self_hex,
+                "indexer": true,
+            }));
+        }
         if let Ok(entries) = self.view_prefix("writer/").await {
             for (full, value) in entries {
                 let key = full.get("writer/".len()..).unwrap_or_default().to_owned();
-                if !seen.insert(key.clone()) {
-                    continue;
-                }
-                let meta: Value = decode_op(value).unwrap_or(Value::Null);
+                let meta: Value = serde_json::from_slice(&value).unwrap_or(Value::Null);
                 let role = meta
                     .get("role")
                     .and_then(Value::as_str)
                     .unwrap_or("writer")
                     .to_owned();
                 let alias = clean_text(meta.get("alias").and_then(Value::as_str), "");
-                let indexer = key == self.primary_key
+                let indexer = (key == self.primary_key && !primary_revoked)
                     || meta
                         .get("indexer")
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
-                out.push(serde_json::json!({
+                let item = serde_json::json!({
                     "key": key,
                     "role": role,
                     "alias": alias,
                     "self": key == self_hex,
                     "indexer": indexer,
-                }));
+                });
+                if let Some(&idx) = index_by_key.get(&key) {
+                    out[idx] = item;
+                } else {
+                    index_by_key.insert(key, out.len());
+                    out.push(item);
+                }
             }
         }
         out
@@ -848,9 +877,9 @@ impl Channel {
             Some(authority) => {
                 let mut claim =
                     authority.vault_channel_key().as_deref() == Some(self.primary_key.as_str());
-                if !claim && let Some(owner) = self.view_get_timeout(b"meta/owner").await {
-                    claim = authority.owner_public_key().as_deref()
-                        == Some(crate::app_settings::js_string(&owner).as_str());
+                if !claim && let Some(owner_raw) = self.view_get_raw_timeout(b"meta/owner").await {
+                    let owner_key = String::from_utf8_lossy(&owner_raw).trim().to_owned();
+                    claim = authority.owner_public_key().as_deref() == Some(owner_key.as_str());
                 }
                 claim
             }
@@ -1044,9 +1073,17 @@ impl Channel {
         if !is_hex64(&writer_key) {
             return Err(ChannelError("Writer key must be 64 hex characters".into()));
         }
-        if writer_key == self.primary_key {
+        if writer_key == self.local_key() {
+            return Err(ChannelError("Cannot remove this device from itself".into()));
+        }
+        let writers = self.list_writers().await;
+        let has_other_owner = writers.iter().any(|w| {
+            w.get("role").and_then(Value::as_str) == Some("owner")
+                && w.get("key").and_then(Value::as_str) != Some(writer_key.as_str())
+        });
+        if !has_other_owner {
             return Err(ChannelError(
-                "Cannot revoke the genesis channel founder".into(),
+                "Cannot remove the last remaining owner device".into(),
             ));
         }
         self.append(serde_json::json!({
@@ -1081,6 +1118,40 @@ impl Channel {
             }
         }
         Ok(Value::Object(out))
+    }
+
+    /// `renameWriter(writerKey, name)`.
+    pub async fn rename_writer(&self, writer_key: &str, name: &str) -> Result<Value, ChannelError> {
+        let writer_key = writer_key.trim().to_lowercase();
+        if !is_hex64(&writer_key) {
+            return Err(ChannelError("Writer key must be 64 hex characters".into()));
+        }
+        let clean = clean_text(Some(name), "");
+        if clean.is_empty() {
+            return Err(ChannelError("Device name cannot be empty".into()));
+        }
+        let writers = self.list_writers().await;
+        let target = writers
+            .iter()
+            .find(|w| w.get("key").and_then(Value::as_str) == Some(writer_key.as_str()))
+            .ok_or_else(|| ChannelError("Device not found in this channel".into()))?;
+        let role = target
+            .get("role")
+            .and_then(Value::as_str)
+            .unwrap_or("writer");
+        let indexer = target
+            .get("indexer")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        self.grant_writer_with_options(&writer_key, role, &clean, indexer)
+            .await?;
+        self.changed();
+        Ok(serde_json::json!({
+            "renamed": true,
+            "writer": writer_key,
+            "name": clean,
+            "private": false,
+        }))
     }
 
     /// `ctx.update()`: the view changed.
