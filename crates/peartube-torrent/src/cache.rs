@@ -708,7 +708,7 @@ fn parse_id20_hex(s: &str) -> Option<Id20> {
         return None;
     }
     let mut raw = [0u8; 20];
-    for (idx, chunk) in s.as_bytes().chunks_exact(2).enumerate() {
+    for (idx, chunk) in s.as_bytes().as_chunks::<2>().0.iter().enumerate() {
         let hi = hex_nibble(chunk[0])?;
         let lo = hex_nibble(chunk[1])?;
         raw[idx] = (hi << 4) | lo;
@@ -1065,8 +1065,8 @@ impl Sha1State {
 
     fn compress(h: &mut [u32; 5], block: &[u8; 64]) {
         let mut w = [0u32; 80];
-        for (slot, chunk) in w[..16].iter_mut().zip(block.chunks_exact(4)) {
-            *slot = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        for (slot, chunk) in w[..16].iter_mut().zip(block.as_chunks::<4>().0) {
+            *slot = u32::from_be_bytes(*chunk);
         }
         for i in 16..80 {
             w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
@@ -1111,15 +1111,13 @@ impl Sha1State {
                 self.buf_len = 0;
             }
         }
-        for chunk in data.chunks_exact(64) {
-            let mut block = [0u8; 64];
-            block.copy_from_slice(chunk);
-            Self::compress(&mut self.h, &block);
+        let (blocks, tail) = data.as_chunks::<64>();
+        for block in blocks {
+            Self::compress(&mut self.h, block);
         }
-        let rem = data.len() % 64;
-        if rem > 0 {
-            self.buf[..rem].copy_from_slice(&data[data.len() - rem..]);
-            self.buf_len = rem;
+        if !tail.is_empty() {
+            self.buf[..tail.len()].copy_from_slice(tail);
+            self.buf_len = tail.len();
         }
     }
 
@@ -1139,8 +1137,8 @@ impl Sha1State {
         Self::compress(&mut self.h, &block);
 
         let mut out = [0u8; 20];
-        for (slot, word) in out.chunks_exact_mut(4).zip(self.h.iter()) {
-            slot.copy_from_slice(&word.to_be_bytes());
+        for (slot, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(self.h.iter()) {
+            *slot = word.to_be_bytes();
         }
         out
     }
