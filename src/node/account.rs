@@ -151,6 +151,8 @@ pub struct AccountState {
     pub network_prefs: Option<Value>,
     #[serde(default)]
     pub album_art: Map<String, Value>,
+    #[serde(default)]
+    pub devices: Map<String, Value>,
     pub raw: Map<String, Value>,
 }
 
@@ -252,6 +254,8 @@ fn group_account_records(decrypted: Vec<(String, Value, u64, u64, String)>) -> A
             out.network_prefs = Some(v);
         } else if let Some(rest) = k.strip_prefix("art:") {
             out.album_art.insert(rest.to_owned(), v);
+        } else if let Some(rest) = k.strip_prefix("device:") {
+            out.devices.insert(rest.to_owned(), v);
         }
     }
     out
@@ -1086,6 +1090,44 @@ impl AccountSync {
             ts,
             deleted: true,
         })
+    }
+
+    /// Hex public key of this device's local Account Sync writer core, if open.
+    pub fn local_writer_key(&self) -> Option<String> {
+        lock(&self.state)
+            .bee
+            .as_ref()
+            .map(|bee| hex_encode(bee.local.key()))
+    }
+
+    /// True when the Account Sync Autobee is open and currently writable by this device.
+    pub fn is_bee_writable(&self) -> bool {
+        let st = lock(&self.state);
+        !st.blind_mirror && st.bee.as_ref().is_some_and(|bee| bee.writable())
+    }
+
+    /// Revokes another owner writer from the private Account Sync Autobee.
+    pub async fn revoke_writer(&self, writer_key: &str) -> Result<Value, String> {
+        let w_hex = writer_key.trim().to_lowercase();
+        if !is_hex64(&w_hex) {
+            return Err("Writer key must be 64 hex characters".to_owned());
+        }
+        if self.host.is_vault_locked() || self.host.vault().is_none() {
+            return Err("Vault is locked".to_owned());
+        }
+        self.open().await?;
+        let self_hex = self
+            .local_writer_key()
+            .ok_or_else(|| "Account sync requires an unlocked vault".to_owned())?;
+        if w_hex == self_hex {
+            return Err("Cannot remove this device from itself".to_owned());
+        }
+        self.append_op(json!({
+            "type": "revoke",
+            "writer": w_hex,
+        }))
+        .await?;
+        Ok(json!({ "revoked": true, "writer": w_hex }))
     }
 
     /// Claims this device as an owner writer of the private Account Sync Autobee.

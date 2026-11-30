@@ -571,6 +571,49 @@ impl Shared {
             sender.send_modify(|value| *value += 1);
         }
     }
+
+    pub fn is_vault_locked(&self) -> bool {
+        self.vault_locked.load(Ordering::Acquire)
+    }
+
+    pub async fn record_self_device_link(&self, alias: &str) {
+        if self.is_vault_locked() {
+            return;
+        }
+        let (Some(channel), Some(account)) = (self.channel.get(), self.account.get()) else {
+            return;
+        };
+        let st = account.status().await;
+        if !st.open {
+            return;
+        }
+        let self_hex = channel.local_key();
+        let Some(acc_writer_key) = account.local_writer_key() else {
+            return;
+        };
+        let mut name = crate::protocol::clean_text(Some(alias), "");
+        if name.is_empty()
+            && let Ok(acc_state) = account.state().await
+            && let Some(prev) = acc_state
+                .devices
+                .get(&self_hex)
+                .and_then(|d| d.get("name"))
+                .and_then(Value::as_str)
+        {
+            name = crate::protocol::clean_text(Some(prev), "");
+        }
+        let _ = account
+            .put(
+                &format!("device:{self_hex}"),
+                json!({
+                    "key": self_hex,
+                    "name": name,
+                    "accountWriterKey": acc_writer_key,
+                    "updatedAt": now_ms(),
+                }),
+            )
+            .await;
+    }
 }
 
 /// The real node: `createNode(opts)`.
@@ -1105,7 +1148,8 @@ fn key_pair_option(value: &Value) -> Option<peeroxide::KeyPair> {
     }
     let mut seed = [0u8; 32];
     for (index, byte) in seed.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&secret[index * 2..index * 2 + 2], 16).ok()?;
+        let pair = secret.get(index * 2..index * 2 + 2)?;
+        *byte = u8::from_str_radix(pair, 16).ok()?;
     }
     Some(peeroxide::KeyPair::from_seed(seed))
 }
@@ -1907,7 +1951,7 @@ impl PairHost for PairHostImpl {
                 return Err("Channel unavailable".to_owned());
             };
             channel
-                .grant_writer(&writer, &role, &alias)
+                .grant_writer_with_options(&writer, &role, &alias, role == "owner")
                 .await
                 .map(|_| ())
                 .map_err(|e| e.to_string())
@@ -1949,14 +1993,15 @@ impl PairHost for PairHostImpl {
     ) -> futures_util::future::BoxFuture<'static, ()> {
         let weak = self.0.clone();
         Box::pin(async move {
-            let Some(account) = weak
-                .upgrade()
-                .and_then(|shared| shared.account.get().cloned())
-            else {
+            let Some(shared) = weak.upgrade() else {
+                return;
+            };
+            let Some(account) = shared.account.get().cloned() else {
                 return;
             };
             let _ = account.open().await;
             let _ = account.claim_device(&alias).await;
+            shared.record_self_device_link(&alias).await;
         })
     }
 
@@ -2903,13 +2948,35 @@ impl Node for CoreNode {
     }
 
     async fn identity(&self, _reveal_mnemonic: bool) -> Result<ApiIdentity, Self::Error> {
-        let value = {
+        let mut value = {
             let mut guard = self.inner.identity.lock().await;
             let identity = guard.as_mut().expect("identity constructed");
             let value = identity.identity(false).await?;
             self.inner.refresh_from(identity);
             value
         };
+        if let Some(account) = self.inner.account.get()
+            && let Ok(state) = account.state().await
+            && !state.devices.is_empty()
+            && let Some(writers) = value.get_mut("writers").and_then(Value::as_array_mut)
+        {
+            for w in writers.iter_mut() {
+                let Some(key) = w.get("key").and_then(Value::as_str).map(str::to_lowercase) else {
+                    continue;
+                };
+                if let Some(name) = state
+                    .devices
+                    .get(&key)
+                    .and_then(|d| d.get("name"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    && let Some(obj) = w.as_object_mut()
+                {
+                    obj.insert("alias".to_owned(), Value::String(name.to_owned()));
+                }
+            }
+        }
         serde_json::from_value(value).map_err(|error| NodeError(error.to_string()))
     }
 
@@ -3104,7 +3171,32 @@ impl Node for CoreNode {
         writer: &str,
         purge_entries: bool,
     ) -> Result<Revoke, Self::Error> {
-        let value = self.channel().revoke_writer(writer, purge_entries).await?;
+        let w_hex = writer.trim().to_lowercase();
+        let mut account_writer_key: Option<String> = None;
+        if let Some(account) = self.inner.account.get()
+            && let Ok(state) = account.state().await
+            && let Some(k) = state
+                .devices
+                .get(&w_hex)
+                .and_then(|d| d.get("accountWriterKey"))
+                .and_then(Value::as_str)
+                .filter(|k| is_hex64(k))
+        {
+            account_writer_key = Some(k.to_owned());
+        }
+        if account_writer_key.is_none() && w_hex == self.channel().primary_key() {
+            let guard = self.inner.identity.lock().await;
+            if let Some(vault) = guard.as_ref().and_then(|id| id.id_vault()) {
+                account_writer_key = Some(vault.account_key.clone());
+            }
+        }
+        let value = self.channel().revoke_writer(&w_hex, purge_entries).await?;
+        if let Some(account) = self.inner.account.get() {
+            if let Some(acc_writer) = account_writer_key {
+                let _ = account.revoke_writer(&acc_writer).await;
+            }
+            let _ = account.del(&format!("device:{w_hex}")).await;
+        }
         serde_json::from_value(value).map_err(|error| NodeError(error.to_string()))
     }
 
@@ -3122,12 +3214,71 @@ impl Node for CoreNode {
             .unwrap_or(false);
         if !reopen_needed && let Some(account) = self.inner.account.get() {
             let _ = account.open().await;
+            let _ = account.claim_device(alias).await;
+            self.inner.record_self_device_link(alias).await;
         }
         serde_json::from_value(value).map_err(|error| NodeError(error.to_string()))
     }
 
     async fn rename_writer(&self, writer: &str, name: &str) -> Result<Rename, Self::Error> {
-        let value = self.channel().rename_writer(writer, name).await?;
+        let w_hex = writer.trim().to_lowercase();
+        if !is_hex64(&w_hex) {
+            return Err(NodeError("Writer key must be 64 hex characters".to_owned()));
+        }
+        let clean = crate::protocol::clean_text(Some(name), "");
+        if clean.is_empty() {
+            return Err(NodeError("Device name cannot be empty".to_owned()));
+        }
+        let writers = self.channel().list_writers().await;
+        if !writers
+            .iter()
+            .any(|w| w.get("key").and_then(Value::as_str) == Some(w_hex.as_str()))
+        {
+            return Err(NodeError("Device not found in this channel".to_owned()));
+        }
+        if let Some(account) = self.inner.account.get() {
+            let vault_locked = self.inner.is_vault_locked();
+            if account.is_bee_writable() && !vault_locked {
+                let mut record = json!({
+                    "key": w_hex,
+                    "name": clean,
+                    "updatedAt": now_ms(),
+                });
+                if let Ok(acc_state) = account.state().await
+                    && let Some(acc_writer) = acc_state
+                        .devices
+                        .get(&w_hex)
+                        .and_then(|d| d.get("accountWriterKey"))
+                        .and_then(Value::as_str)
+                        .filter(|k| is_hex64(k))
+                    && let Some(obj) = record.as_object_mut()
+                {
+                    obj.insert(
+                        "accountWriterKey".to_owned(),
+                        Value::String(acc_writer.to_owned()),
+                    );
+                } else if w_hex == self.channel().local_key()
+                    && let Some(acc_local) = account.local_writer_key()
+                    && let Some(obj) = record.as_object_mut()
+                {
+                    obj.insert("accountWriterKey".to_owned(), Value::String(acc_local));
+                }
+                if account
+                    .put(&format!("device:{w_hex}"), record)
+                    .await
+                    .is_ok()
+                {
+                    self.inner.changed();
+                    return Ok(Rename {
+                        renamed: true,
+                        writer: w_hex,
+                        name: clean,
+                        private: true,
+                    });
+                }
+            }
+        }
+        let value = self.channel().rename_writer(&w_hex, &clean).await?;
         serde_json::from_value(value).map_err(|error| NodeError(error.to_string()))
     }
 
@@ -3145,6 +3296,8 @@ impl Node for CoreNode {
             .unwrap_or(false);
         if !reopen_needed && let Some(account) = self.inner.account.get() {
             let _ = account.open().await;
+            let _ = account.claim_device(alias).await;
+            self.inner.record_self_device_link(alias).await;
         }
         serde_json::from_value(value).map_err(|error| NodeError(error.to_string()))
     }

@@ -413,10 +413,13 @@ enum Op {
     Del(Bytes),
 }
 
-fn writer_record(role: &str, alias: &str) -> Bytes {
+fn writer_record(role: &str, alias: &str, is_indexer: bool) -> Bytes {
     let mut record = Map::new();
     record.insert("role".to_owned(), Value::String(role.to_owned()));
     record.insert("alias".to_owned(), Value::String(alias.to_owned()));
+    if is_indexer {
+        record.insert("indexer".to_owned(), Value::Bool(true));
+    }
     Bytes::from(serde_json::to_vec(&Value::Object(record)).expect("writer record serializes"))
 }
 
@@ -476,11 +479,8 @@ impl AccountApply {
 
 async fn is_trusted_account(account: &str, key: &Key, reference: Option<&Bee>) -> bool {
     let hex = hex_encode(key);
-    if hex == account {
-        return true;
-    }
     let Some(reference) = reference else {
-        return false;
+        return hex == account;
     };
     let read = |path: String| {
         let reference = reference.clone();
@@ -494,6 +494,9 @@ async fn is_trusted_account(account: &str, key: &Key, reference: Option<&Bee>) -
     };
     if !matches!(read(format!("revoked/{hex}")).await, Ok(None)) {
         return false;
+    }
+    if hex == account {
+        return true;
     }
     let Ok(Some(record)) = read(format!("writer/{hex}")).await else {
         return false;
@@ -592,7 +595,12 @@ impl<'a, 'b> ApplyContext<'a, 'b> {
             let writer = hex_encode(&node.key);
             let op_type = op.get("type").and_then(Value::as_str).unwrap_or_default();
             let mut is_owner = if writer == self.account {
-                Some(true)
+                if self.is_revoked(&writer).await {
+                    self.owners.insert(writer.clone(), false);
+                    Some(false)
+                } else {
+                    Some(true)
+                }
             } else {
                 self.owners.get(&writer).copied()
             };
@@ -624,7 +632,7 @@ impl<'a, 'b> ApplyContext<'a, 'b> {
                     && verify_claim(self.account, &writer, &cur_owner, sig)
                 {
                     self.host
-                        .add_writer(node.key, AddWriterOptions::writer())
+                        .add_writer(node.key, AddWriterOptions::indexer())
                         .await?;
                     is_owner = Some(true);
                     self.owners.insert(writer.clone(), true);
@@ -638,7 +646,10 @@ impl<'a, 'b> ApplyContext<'a, 'b> {
             }
             if claimed_here {
                 let alias = clean_text(Some(&js_text(op.get("alias"))), "");
-                self.put(format!("writer/{writer}"), writer_record("owner", &alias));
+                self.put(
+                    format!("writer/{writer}"),
+                    writer_record("owner", &alias, true),
+                );
                 if op_type == "claim" {
                     continue;
                 }
@@ -648,7 +659,7 @@ impl<'a, 'b> ApplyContext<'a, 'b> {
                     self.owners.insert(writer.clone(), true);
                     self.put(
                         format!("writer/{writer}"),
-                        writer_record("owner", "primary"),
+                        writer_record("owner", "primary", true),
                     );
                     if let Some(owner) = op
                         .get("owner")
@@ -666,7 +677,35 @@ impl<'a, 'b> ApplyContext<'a, 'b> {
                 }
                 "revoke" => {
                     let target = op.get("writer").and_then(Value::as_str).unwrap_or_default();
-                    if target != self.account {
+                    if !target.is_empty() && target != writer {
+                        let target_rec = self
+                            .get(format!("writer/{target}").as_bytes())
+                            .await
+                            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+                        let target_was_indexer = target == self.account
+                            || target_rec
+                                .as_ref()
+                                .and_then(|v| v.get("indexer"))
+                                .and_then(Value::as_bool)
+                                == Some(true);
+                        if target_was_indexer {
+                            let self_rec = self
+                                .get(format!("writer/{writer}").as_bytes())
+                                .await
+                                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+                            let self_alias = self_rec
+                                .as_ref()
+                                .and_then(|v| v.get("alias"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            self.host
+                                .add_writer(node.key, AddWriterOptions::indexer())
+                                .await?;
+                            self.put(
+                                format!("writer/{writer}"),
+                                writer_record("owner", self_alias, true),
+                            );
+                        }
                         self.host.remove_writer_id(target).await?;
                         self.owners.insert(target.to_owned(), false);
                         self.revoked.insert(target.to_owned(), true);
