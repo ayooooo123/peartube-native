@@ -2521,6 +2521,11 @@ impl Node for CoreNode {
         serde_json::from_value(value).map_err(|error| NodeError(error.to_string()))
     }
 
+    async fn rename_writer(&self, writer: &str, name: &str) -> Result<Rename, Self::Error> {
+        let value = self.channel().rename_writer(writer, name).await?;
+        serde_json::from_value(value).map_err(|error| NodeError(error.to_string()))
+    }
+
     async fn claim_with_mnemonic(&self, mnemonic: &str, alias: &str) -> Result<Claim, Self::Error> {
         let value = {
             let mut guard = self.inner.identity.lock().await;

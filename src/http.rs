@@ -963,6 +963,24 @@ impl<N: Node> Api<N> {
                 let identity = value(node.identity(false).await.map_err(node_error)?)?;
                 return Ok(Some(merge(revoked, identity)));
             }
+            if matches!(*method, Method::PATCH | Method::PUT)
+                && let Some(writer) = hex_tail(path, "/v1/identity/writers/", 64)
+            {
+                let body = self.read_body(req.body).await?;
+                let name = if !text(&body, "name").is_empty() {
+                    text(&body, "name")
+                } else {
+                    text(&body, "alias")
+                };
+                let renamed = value(
+                    node.rename_writer(&writer, &name)
+                        .await
+                        .map_err(node_error)?,
+                )?;
+                broadcast(&self.sse, "update");
+                let identity = value(node.identity(false).await.map_err(node_error)?)?;
+                return Ok(Some(merge(renamed, identity)));
+            }
             if *method == Method::POST && path == "/v1/identity/epoch" {
                 let epoch = value(node.rotate_epoch().await.map_err(node_error)?)?;
                 broadcast(&self.sse, "update");
@@ -2276,7 +2294,10 @@ fn is_owner_path(path: &str) -> bool {
 }
 
 fn is_write(method: &Method) -> bool {
-    matches!(*method, Method::POST | Method::PUT | Method::DELETE)
+    matches!(
+        *method,
+        Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+    )
 }
 
 fn is_local_host(raw: Option<&str>) -> bool {

@@ -192,6 +192,11 @@ pub trait Node: Send + Sync + 'static {
         writer: &str,
         purge_entries: bool,
     ) -> impl Future<Output = Result<Revoke, Self::Error>> + Send;
+    fn rename_writer(
+        &self,
+        writer: &str,
+        name: &str,
+    ) -> impl Future<Output = Result<Rename, Self::Error>> + Send;
     fn claim_with_mnemonic(
         &self,
         mnemonic: &str,

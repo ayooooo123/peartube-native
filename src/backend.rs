@@ -555,6 +555,13 @@ impl crate::node::Node for MissingNode {
     ) -> Result<crate::node::api::Revoke, Self::Error> {
         match *self {}
     }
+    async fn rename_writer(
+        &self,
+        _writer: &str,
+        _name: &str,
+    ) -> Result<crate::node::api::Rename, Self::Error> {
+        match *self {}
+    }
     async fn claim_with_mnemonic(
         &self,
         _mnemonic: &str,
