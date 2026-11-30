@@ -3,7 +3,8 @@
 use std::process::Command;
 
 use peartube_native::mnemonic::{
-    derive_identity, format_access_uri, unwrap_video_key, verify_claim, wrap_video_key,
+    derive_identity, derive_identity_from_seed_hex, format_access_uri, mnemonic_to_master_seed,
+    unwrap_video_key, verify_claim, wrap_video_key,
 };
 use peartube_native::protocol::{
     BlobSize, ReceiverUriInput, WatchEntry, clean_music, clean_name, clean_text, decode_op,
@@ -53,7 +54,9 @@ fn identities_match() {
             assert_eq!(phrase.split(' ').count(), 24);
         }
         let id = derive_identity(phrase).unwrap();
-        assert_eq!(id.mnemonic, phrase);
+        assert_eq!(id.master_seed, mnemonic_to_master_seed(phrase).unwrap());
+        let from_seed = derive_identity_from_seed_hex(&id.master_seed_hex()).unwrap();
+        assert_eq!(from_seed.channel_key, id.channel_key);
         assert_eq!(
             hex(&id.genesis_key_pair.public_key),
             case["genesisPublicKey"]

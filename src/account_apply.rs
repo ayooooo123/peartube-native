@@ -254,8 +254,11 @@ pub fn decrypt_account_value(
 
     let mut out = match XSalsa20Poly1305::new_from_slice(&op_key)
         .ok()
-        .and_then(|cipher| cipher.decrypt(Nonce::from_slice(&nonce), boxed.as_slice()).ok())
-    {
+        .and_then(|cipher| {
+            cipher
+                .decrypt(Nonce::from_slice(&nonce), boxed.as_slice())
+                .ok()
+        }) {
         Some(plain) => plain,
         None => {
             op_key.zeroize();
@@ -598,11 +601,7 @@ impl<'a, 'b> ApplyContext<'a, 'b> {
                 if let Some(rec) = self.get(format!("writer/{writer}").as_bytes()).await {
                     let ok = serde_json::from_slice::<Value>(&rec)
                         .ok()
-                        .and_then(|v| {
-                            v.get("role")
-                                .and_then(Value::as_str)
-                                .map(|r| r == "owner")
-                        })
+                        .and_then(|v| v.get("role").and_then(Value::as_str).map(|r| r == "owner"))
                         .unwrap_or(false);
                     is_owner = Some(ok);
                 }
@@ -676,7 +675,10 @@ impl<'a, 'b> ApplyContext<'a, 'b> {
                     }
                 }
                 "set" => {
-                    let slot_key = op.get("slotKey").and_then(Value::as_str).unwrap_or_default();
+                    let slot_key = op
+                        .get("slotKey")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
                     let rev = safe_uint(op.get("rev")).unwrap_or(0);
                     let ts = safe_uint(op.get("ts")).unwrap_or(0);
                     let nonce = op.get("nonce").and_then(Value::as_str).unwrap_or_default();
@@ -757,8 +759,7 @@ mod tests {
     use crate::mnemonic::derive_identity;
     use serde_json::json;
 
-    const PHRASE: &str =
-        "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+    const PHRASE: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
 
     #[test]
     fn js_parity_account_apply_crypto_vectors() {
@@ -776,10 +777,12 @@ mod tests {
         );
         assert!(account_topic("not-hex").is_err());
 
-        let slot1 = derive_account_slot_key(&id.account_encryption_key, "source:aaaa").unwrap();
-        let slot2 =
-            derive_account_slot_key(&id.account_encryption_key, "watch:imdb:tt0000001").unwrap();
-        let slot3 = derive_account_slot_key(&id.account_encryption_key, "music:state").unwrap();
+        let slot1 =
+            derive_account_slot_key(&id.account_encryption_key, "source:aaaa").expect("slot1");
+        let slot2 = derive_account_slot_key(&id.account_encryption_key, "watch:imdb:tt0000001")
+            .expect("slot2");
+        let slot3 =
+            derive_account_slot_key(&id.account_encryption_key, "music:state").expect("slot3");
         assert_eq!(
             slot1,
             "ec52e0864ac0d1855ac408411c4850b9765678cfba8c9946150891f6d320559d"
@@ -972,9 +975,15 @@ mod tests {
             )
             .is_none()
         );
-        assert!(decode_account_op(json!({ "type": "init", "owner": "11".repeat(32) }).to_string()).is_some());
+        assert!(
+            decode_account_op(json!({ "type": "init", "owner": "11".repeat(32) }).to_string())
+                .is_some()
+        );
         assert!(decode_account_op(json!({ "type": "init", "owner": "bad" }).to_string()).is_none());
-        assert!(decode_account_op(json!({ "type": "revoke", "writer": "22".repeat(32) }).to_string()).is_some());
+        assert!(
+            decode_account_op(json!({ "type": "revoke", "writer": "22".repeat(32) }).to_string())
+                .is_some()
+        );
         assert!(decode_account_op(json!({ "type": "unknown" }).to_string()).is_none());
 
         let cur = SlotViewRecord {

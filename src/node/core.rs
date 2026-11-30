@@ -671,6 +671,14 @@ impl CoreNode {
         self.net().search.get().cloned().expect("search open")
     }
 
+    fn magnet_index(&self) -> crate::magnet_index::MagnetIndex {
+        self.net()
+            .magnet_index
+            .get()
+            .cloned()
+            .expect("magnet index open")
+    }
+
     /// The first block of the file at `blobs:block_offset`, from this disk only, never the
     /// network (`media-check`'s `readFirstBlock`).
     pub async fn first_block(&self, blobs_hex: &str, block_offset: u64) -> Option<Vec<u8>> {
@@ -711,6 +719,28 @@ impl CoreNode {
     /// `node.serveSearch(opts)`: answer global searches with the files `is_media` accepts, or stop.
     pub fn serve_search(&self, is_media: Option<crate::search::IsMedia>) {
         self.global_search().serve(is_media);
+    }
+
+    /// `node.publishMagnets(records, strict)`.
+    pub async fn publish_magnets(
+        &self,
+        records: Vec<crate::magnet_index::MagnetRecord>,
+        strict: bool,
+    ) -> Result<crate::magnet_index::PublishStats, String> {
+        self.magnet_index().publish_magnets(records, strict).await
+    }
+
+    /// `node.searchMagnets(query)`.
+    pub async fn search_magnets(
+        &self,
+        query: crate::magnet_index::MagnetQuery,
+    ) -> Result<Vec<crate::magnet_index::MagnetHit>, String> {
+        self.magnet_index().search_magnets(query).await
+    }
+
+    /// `node.serveMagnetIndex(enabled)`.
+    pub fn serve_magnet_index(&self, enabled: bool) {
+        self.magnet_index().serve(enabled);
     }
     /// `status()`.
     pub async fn status_value(&self) -> Status {
@@ -998,6 +1028,9 @@ impl CoreNode {
         if let Some(search) = self.inner.net.get().and_then(|net| net.search.get()) {
             search.close();
         }
+        if let Some(magnet_index) = self.inner.net.get().and_then(|net| net.magnet_index.get()) {
+            magnet_index.close();
+        }
         if let Some(meta) = self.inner.meta.get() {
             meta.close().await;
         }
@@ -1146,6 +1179,10 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
             .get("mnemonic")
             .and_then(Value::as_str)
             .map(|text| text.to_owned()),
+        master_seed: options
+            .get("masterSeed")
+            .and_then(Value::as_str)
+            .map(|text| text.to_owned()),
         vault_key: options
             .get("vaultKey")
             .and_then(Value::as_str)
@@ -1171,6 +1208,7 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
         return Err(NodeError("Channel key must be 64 hex characters".into()));
     }
     let join_opt = options.get("join").is_some_and(js_truthy);
+    let found_opt = options.get("found").is_some_and(js_truthy);
     let initial_sources: Vec<SourceSpec> = options
         .get("sources")
         .and_then(Value::as_array)
@@ -1198,7 +1236,26 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
     {
         let mut guard = shared.identity.lock().await;
         let identity = guard.as_mut().expect("identity constructed");
-        if target_key.is_none() {
+        if !join_opt
+            && !identity.is_vault_locked()
+            && let Some(tk) = target_key
+        {
+            let vault_key = identity
+                .id_vault()
+                .map(|vault| vault.channel_key.clone())
+                .unwrap_or_default();
+            let founded = identity.founded_key().to_owned();
+            if parse_hex32(&vault_key) == Some(tk)
+                && (found_opt || parse_hex32(&founded) == Some(tk))
+            {
+                founder = identity
+                    .id_vault()
+                    .map(|vault| vault.genesis_key_pair.clone());
+                founder_channel = Some(tk);
+                target_key = None;
+            }
+        }
+        if target_key.is_none() && founder.is_none() {
             let join_vault = join_opt
                 .then(|| identity.id_vault())
                 .flatten()
@@ -1207,7 +1264,7 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
                 target_key = parse_hex32(&vault_key);
             }
         }
-        if target_key.is_none() {
+        if target_key.is_none() && founder.is_none() {
             if identity.is_vault_locked() {
                 let meta = identity.vault_metadata();
                 let chosen = if !identity.founded_key().is_empty() {
@@ -1646,6 +1703,27 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
         let search = search.clone();
         let _detach = net.on_connection(Arc::new(move |conn| search.connected(conn)));
     }
+    let share_magnet_index = options.get("shareMagnetIndex").is_none_or(js_truthy);
+    let magnet_idle_ms = options
+        .get("magnetIndexIdleMs")
+        .and_then(Value::as_u64)
+        .map(Duration::from_millis);
+    let magnet_host = Arc::new(MagnetIndexOps {
+        shared: weak.clone(),
+        swarm: net.swarm().clone(),
+    });
+    let magnet_path = Some(PathBuf::from(&storage_path).join("magnet-index.json"));
+    let magnet_index = crate::magnet_index::MagnetIndex::open_with_options(
+        magnet_path,
+        magnet_host,
+        share_magnet_index,
+        magnet_idle_ms.unwrap_or(crate::magnet_index::IDLE),
+    );
+    let _ = net.magnet_index.set(magnet_index.clone());
+    {
+        let magnet_index = magnet_index.clone();
+        let _detach = net.on_connection(Arc::new(move |conn| magnet_index.connected(conn)));
+    }
 
     let initial_meta_sources: Vec<MetaSourceSpec> = options
         .get("metaSources")
@@ -1836,9 +1914,9 @@ impl PairHost for PairHostImpl {
         })
     }
 
-    fn claim_with_mnemonic(
+    fn claim_with_seed(
         &self,
-        mnemonic: String,
+        master_seed: String,
         alias: String,
     ) -> futures_util::future::BoxFuture<'static, Result<bool, String>> {
         let weak = self.0.clone();
@@ -1852,7 +1930,7 @@ impl PairHost for PairHostImpl {
                     .as_mut()
                     .ok_or_else(|| "Identity unavailable".to_owned())?;
                 let value = identity
-                    .claim_with_mnemonic(&mnemonic, &alias)
+                    .claim_with_seed(&master_seed, &alias)
                     .await
                     .map_err(|e| e.to_string())?;
                 shared.refresh_from(identity);
@@ -1992,6 +2070,70 @@ impl crate::search::SearchHost for SearchOps {
         {
             shared.replication.allow_core_on_conn(mux, key);
         }
+    }
+}
+
+struct MagnetIndexOps {
+    shared: Weak<Shared>,
+    swarm: peeroxide::SwarmHandle,
+}
+
+impl crate::magnet_index::MagnetIndexHost for MagnetIndexOps {
+    fn closing(&self) -> bool {
+        self.shared
+            .upgrade()
+            .is_none_or(|shared| shared.closing.load(Ordering::Acquire))
+    }
+    fn private_routing(&self) -> bool {
+        self.shared
+            .upgrade()
+            .and_then(|shared| shared.net.get().map(|net| net.private_routing()))
+            .unwrap_or(true)
+    }
+    fn connections(&self) -> Vec<super::network::ConnectionHandle> {
+        self.shared
+            .upgrade()
+            .and_then(|shared| shared.net.get().map(|net| net.connections()))
+            .unwrap_or_default()
+    }
+    fn is_source_peer(&self, key_hex: &str) -> bool {
+        self.shared.upgrade().is_some_and(|shared| {
+            shared
+                .blobs
+                .get()
+                .is_some_and(|blobs| blobs.is_source_peer(key_hex))
+        })
+    }
+    fn update(&self) {
+        if let Some(shared) = self.shared.upgrade() {
+            shared.changed();
+        }
+    }
+    fn join_lan_topic(&self, id: &str, topic: [u8; 32]) {
+        if let Some(net) = self
+            .shared
+            .upgrade()
+            .and_then(|shared| shared.net.get().cloned())
+        {
+            net.join_lan_topic(id, topic);
+        }
+    }
+    fn release_lan_topic(&self, id: &str) {
+        if let Some(net) = self
+            .shared
+            .upgrade()
+            .and_then(|shared| shared.net.get().cloned())
+        {
+            net.release_lan_topic(id);
+        }
+    }
+    fn on_index_conn(&self, conn: &super::network::ConnectionHandle) {
+        if let Some(shared) = self.shared.upgrade() {
+            shared.replication.mark_search_only_conn(conn.mux());
+        }
+    }
+    fn swarm(&self) -> peeroxide::SwarmHandle {
+        self.swarm.clone()
     }
 }
 /// `createNetwork` reading `ctx.blobs.ownedBlobs`/`cachedBlobs`: the announcement rotation's list.
@@ -2461,6 +2603,25 @@ impl Node for CoreNode {
         CoreNode::serve_search(self, is_media);
     }
 
+    async fn publish_magnets(
+        &self,
+        records: Vec<crate::magnet_index::MagnetRecord>,
+        strict: bool,
+    ) -> Result<crate::magnet_index::PublishStats, String> {
+        CoreNode::publish_magnets(self, records, strict).await
+    }
+
+    async fn search_magnets(
+        &self,
+        query: crate::magnet_index::MagnetQuery,
+    ) -> Result<Vec<crate::magnet_index::MagnetHit>, String> {
+        CoreNode::search_magnets(self, query).await
+    }
+
+    fn serve_magnet_index(&self, enabled: bool) {
+        CoreNode::serve_magnet_index(self, enabled);
+    }
+
     async fn put(
         &self,
         meta: super::api::PutMeta,
@@ -2741,11 +2902,11 @@ impl Node for CoreNode {
         Ok(actual == sha256_expected)
     }
 
-    async fn identity(&self, reveal_mnemonic: bool) -> Result<ApiIdentity, Self::Error> {
+    async fn identity(&self, _reveal_mnemonic: bool) -> Result<ApiIdentity, Self::Error> {
         let value = {
             let mut guard = self.inner.identity.lock().await;
             let identity = guard.as_mut().expect("identity constructed");
-            let value = identity.identity(reveal_mnemonic).await?;
+            let value = identity.identity(false).await?;
             self.inner.refresh_from(identity);
             value
         };
@@ -2754,10 +2915,7 @@ impl Node for CoreNode {
 
     async fn vault_status(&self) -> VaultStatus {
         let guard = self.inner.identity.lock().await;
-        guard
-            .as_ref()
-            .expect("identity constructed")
-            .vault_status()
+        guard.as_ref().expect("identity constructed").vault_status()
     }
 
     async fn setup_vault(&self, opts: Value) -> Result<VaultSetupResult, String> {
@@ -2950,6 +3108,24 @@ impl Node for CoreNode {
         serde_json::from_value(value).map_err(|error| NodeError(error.to_string()))
     }
 
+    async fn claim_with_seed(&self, master_seed: &str, alias: &str) -> Result<Claim, Self::Error> {
+        let value = {
+            let mut guard = self.inner.identity.lock().await;
+            let identity = guard.as_mut().expect("identity constructed");
+            let value = identity.claim_with_seed(master_seed, alias).await?;
+            self.inner.refresh_from(identity);
+            value
+        };
+        let reopen_needed = value
+            .get("reopenNeeded")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if !reopen_needed && let Some(account) = self.inner.account.get() {
+            let _ = account.open().await;
+        }
+        serde_json::from_value(value).map_err(|error| NodeError(error.to_string()))
+    }
+
     async fn claim_with_mnemonic(&self, mnemonic: &str, alias: &str) -> Result<Claim, Self::Error> {
         let value = {
             let mut guard = self.inner.identity.lock().await;
@@ -2962,9 +3138,7 @@ impl Node for CoreNode {
             .get("reopenNeeded")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        if !reopen_needed
-            && let Some(account) = self.inner.account.get()
-        {
+        if !reopen_needed && let Some(account) = self.inner.account.get() {
             let _ = account.open().await;
         }
         serde_json::from_value(value).map_err(|error| NodeError(error.to_string()))

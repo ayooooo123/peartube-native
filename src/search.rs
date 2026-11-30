@@ -11,11 +11,10 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
-use tokio::sync::Notify;
+use tokio::sync::{Notify, OnceCell, mpsc, oneshot, watch};
 
 use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
-use tokio::sync::OnceCell;
 use unicode_normalization::UnicodeNormalization;
 
 use crate::control_channel::{
@@ -61,6 +60,9 @@ const IDLE: Duration = Duration::from_secs(60);
 const KEEP_RUNS: usize = 8;
 /// The same search asked again after this asks every relay again, so newer files show up.
 const FRESH: Duration = Duration::from_secs(10);
+const REFRESH_COOLDOWN: Duration = Duration::from_millis(2500);
+const REFUSED_TTL: Duration = Duration::from_secs(10);
+const MAX_REFUSED: usize = 256;
 /// A relay rebuilds its list of offered files at most this often.
 const LIST_EVERY: Duration = Duration::from_secs(15);
 const SERVE_CHANNELS: usize = 64;
@@ -72,21 +74,55 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|error| error.into_inner())
 }
 
-/// Waits until every ask answered or failed, and never past `COLLECT`.
-async fn wait_for_asks(run: &Arc<Mutex<Run>>) {
+async fn wait_for_asks_inner(run: &Arc<Mutex<Run>>, inner: Option<&Inner>, wait_for_hits: bool) {
+    let mut state_rx = inner.map(|i| i.state_rx.clone());
+    let (mut run_rx, notify) = {
+        let r = lock(run);
+        (r.wake_rx.clone(), r.wake.clone())
+    };
     let _ = tokio::time::timeout(COLLECT, async {
         loop {
-            let wake = {
-                let r = lock(run);
-                if r.pending == 0 && r.answered > 0 {
+            if let Some(i) = inner {
+                if let Some(rx) = state_rx.as_mut() {
+                    rx.borrow_and_update();
+                }
+                let state = lock(&i.state);
+                if state.closed || !state.session || i.host.closing() {
                     return;
                 }
-                r.wake.clone().notified_owned()
-            };
-            wake.await;
+            }
+            run_rx.borrow_and_update();
+            let notified = notify.clone().notified_owned();
+            {
+                let r = lock(run);
+                if r.pending == 0 && r.answered > 0 && (!wait_for_hits || !r.rows.is_empty()) {
+                    return;
+                }
+            }
+            match state_rx.as_mut() {
+                Some(srx) => {
+                    tokio::select! {
+                        _ = srx.changed() => {}
+                        _ = run_rx.changed() => {}
+                        _ = notified => {}
+                    }
+                }
+                None => {
+                    tokio::select! {
+                        _ = run_rx.changed() => {}
+                        _ = notified => {}
+                    }
+                }
+            }
         }
     })
     .await;
+}
+
+/// Waits until every ask answered or failed, and never past `COLLECT`.
+#[cfg(test)]
+async fn wait_for_asks(run: &Arc<Mutex<Run>>) {
+    wait_for_asks_inner(run, None, false).await;
 }
 
 /// What the node gives global search.
@@ -240,6 +276,13 @@ struct Row {
     exact: bool,
 }
 
+enum TopicOp {
+    Sync {
+        refresh: bool,
+        done: Option<oneshot::Sender<()>>,
+    },
+}
+
 struct Run {
     q: String,
     mid: Option<String>,
@@ -247,6 +290,8 @@ struct Run {
     asked: HashSet<String>,
     buckets: HashMap<String, usize>,
     topic_asked: usize,
+    topic_budget: usize,
+    non_topic_asked: usize,
     /// Asks that reached a peer and got a search reply, even zero rows.
     answered: usize,
     /// True once at least one `search_global` call returned to the caller, so later hits trigger `update()`.
@@ -254,6 +299,16 @@ struct Run {
     at: std::time::Instant,
     pending: usize,
     wake: Arc<Notify>,
+    wake_tx: watch::Sender<u64>,
+    wake_rx: watch::Receiver<u64>,
+}
+
+struct PreparedRun {
+    run: Arc<Mutex<Run>>,
+    join: bool,
+    refresh: bool,
+    topic_conns: Vec<ConnectionHandle>,
+    topic_rx: Option<oneshot::Receiver<()>>,
 }
 
 #[derive(Default)]
@@ -262,6 +317,9 @@ struct State {
     serving: Option<IsMedia>,
     session: bool,
     announcing: bool,
+    lan_serving: bool,
+    lan_asking: bool,
+    last_refresh: Option<Instant>,
     idle: Option<tokio::task::JoinHandle<()>>,
     current: Option<Arc<Mutex<Run>>>,
     runs: Vec<(String, Arc<Mutex<Run>>)>,
@@ -270,13 +328,20 @@ struct State {
     peer_hits: Vec<([u8; 32], VecDeque<Instant>)>,
     anon_hits: VecDeque<Instant>,
     unpairs: HashMap<u64, ServeHandle>,
+    refused_conns: HashMap<u64, Instant>,
     node_hits: VecDeque<Instant>,
     list: Option<(Instant, Arc<Vec<Offer>>)>,
 }
 
 struct Inner {
     host: Arc<dyn SearchHost>,
+    idle_duration: Duration,
+    refresh_cooldown: Duration,
+    refused_ttl: Duration,
     state: Mutex<State>,
+    topic_tx: mpsc::UnboundedSender<TopicOp>,
+    state_tx: watch::Sender<u64>,
+    state_rx: watch::Receiver<u64>,
     weak: Weak<Inner>,
 }
 
@@ -304,13 +369,121 @@ fn hex_key(conn: &ConnectionHandle) -> String {
     conn.remote_public_key()
 }
 
+fn prune_refused(refused: &mut HashMap<u64, Instant>, now: Instant) {
+    refused.retain(|_, until| *until > now);
+}
+
+fn mark_refused(
+    refused: &mut HashMap<u64, Instant>,
+    conn_id: u64,
+    now: Instant,
+    refused_ttl: Duration,
+) {
+    prune_refused(refused, now);
+    if refused.len() >= MAX_REFUSED
+        && !refused.contains_key(&conn_id)
+        && let Some(oldest_id) = refused
+            .iter()
+            .min_by_key(|(_, until)| *until)
+            .map(|(id, _)| *id)
+    {
+        refused.remove(&oldest_id);
+    }
+    refused.insert(conn_id, now + refused_ttl);
+}
+
+fn is_refused(refused: &HashMap<u64, Instant>, conn_id: u64, now: Instant) -> bool {
+    refused.get(&conn_id).is_some_and(|until| *until > now)
+}
+
+fn desired_topic_flags(inner: &Inner) -> (bool, bool) {
+    let state = lock(&inner.state);
+    if state.closed || inner.host.private_routing() || inner.host.closing() {
+        (false, false)
+    } else {
+        (state.announcing, state.session)
+    }
+}
+
+async fn topic_worker(weak: Weak<Inner>, mut rx: mpsc::UnboundedReceiver<TopicOp>) {
+    let (mut cur_server, mut cur_client) = (false, false);
+    while let Some(TopicOp::Sync { mut refresh, done }) = rx.recv().await {
+        let Some(inner) = weak.upgrade() else {
+            break;
+        };
+        let swarm = inner.host.swarm();
+        loop {
+            let (want_server, want_client) = desired_topic_flags(&inner);
+            if !want_server && !want_client {
+                if cur_server || cur_client {
+                    let _ = swarm.leave(*SEARCH_TOPIC).await;
+                    cur_server = false;
+                    cur_client = false;
+                }
+            } else if (refresh && (cur_server || cur_client))
+                || (cur_server && !want_server)
+                || (cur_client && !want_client)
+            {
+                if cur_server || cur_client {
+                    let _ = swarm.leave(*SEARCH_TOPIC).await;
+                    cur_server = false;
+                    cur_client = false;
+                }
+                let (next_server, next_client) = desired_topic_flags(&inner);
+                if next_server || next_client {
+                    let mut opts = peeroxide::JoinOpts::default();
+                    opts.server = next_server;
+                    opts.client = next_client;
+                    let _ = swarm.join(*SEARCH_TOPIC, opts).await;
+                    cur_server = next_server;
+                    cur_client = next_client;
+                }
+            } else if (want_server, want_client) != (cur_server, cur_client) {
+                let mut opts = peeroxide::JoinOpts::default();
+                opts.server = want_server;
+                opts.client = want_client;
+                let _ = swarm.join(*SEARCH_TOPIC, opts).await;
+                cur_server = want_server;
+                cur_client = want_client;
+            }
+            refresh = false;
+            if desired_topic_flags(&inner) == (cur_server, cur_client) {
+                break;
+            }
+        }
+        if let Some(tx) = done {
+            let _ = tx.send(());
+        }
+    }
+}
+
 impl GlobalSearch {
     pub fn new(host: Arc<dyn SearchHost>) -> Self {
+        Self::new_with_options(host, IDLE, REFRESH_COOLDOWN, REFUSED_TTL)
+    }
+
+    fn new_with_options(
+        host: Arc<dyn SearchHost>,
+        idle_duration: Duration,
+        refresh_cooldown: Duration,
+        refused_ttl: Duration,
+    ) -> Self {
+        let (topic_tx, topic_rx) = mpsc::unbounded_channel();
+        let (state_tx, state_rx) = watch::channel(0u64);
         let inner = Arc::new_cyclic(|weak| Inner {
             host,
+            idle_duration,
+            refresh_cooldown,
+            refused_ttl,
             state: Mutex::new(State::default()),
+            topic_tx,
+            state_tx,
+            state_rx,
             weak: weak.clone(),
         });
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(topic_worker(Arc::downgrade(&inner), topic_rx));
+        }
         Self { inner }
     }
 
@@ -319,9 +492,15 @@ impl GlobalSearch {
     pub fn connected(&self, conn: ConnectionHandle) {
         self.inner.pair(&conn);
         let (current, from_topic) = {
-            let state = lock(&self.inner.state);
+            let mut state = lock(&self.inner.state);
+            let now = Instant::now();
+            prune_refused(&mut state.refused_conns, now);
             let from_topic = conn.topics().contains(&*SEARCH_TOPIC);
-            if !state.session || (!from_topic && !conn.is_lan()) {
+            if state.closed
+                || !state.session
+                || (!from_topic && !conn.is_lan())
+                || is_refused(&state.refused_conns, conn.id(), now)
+            {
                 return;
             }
             (state.current.clone(), from_topic)
@@ -335,7 +514,6 @@ impl GlobalSearch {
     /// `<blobs>:<blockOffset>` is media.
     pub fn serve(&self, is_media: Option<IsMedia>) {
         let inner = &self.inner;
-        let swarm = inner.host.swarm();
         let mut state = lock(&inner.state);
         if state.closed {
             return;
@@ -343,20 +521,14 @@ impl GlobalSearch {
         if let Some(is_media) = is_media.filter(|_| !inner.host.private_routing()) {
             state.serving = Some(is_media);
             state.list = None;
-            let join = !state.announcing;
+            let need_sync = !state.announcing || !state.lan_serving;
             state.announcing = true;
+            if need_sync {
+                let _ = inner.sync_lan_and_queue(&mut state, false, false);
+            }
             drop(state);
             for conn in inner.host.connections() {
                 inner.pair(&conn);
-            }
-            inner.host.join_lan_topic("search:serve", *SEARCH_TOPIC);
-            if join {
-                tokio::spawn(async move {
-                    let mut opts = peeroxide::JoinOpts::default();
-                    opts.server = true;
-                    opts.client = false;
-                    let _ = swarm.join(*SEARCH_TOPIC, opts).await;
-                });
             }
             return;
         }
@@ -367,23 +539,13 @@ impl GlobalSearch {
         state.peer_hits.clear();
         state.anon_hits.clear();
         let was = std::mem::replace(&mut state.announcing, false);
-        let session = state.session;
+        if was || state.lan_serving {
+            let _ = inner.sync_lan_and_queue(&mut state, false, false);
+        }
         drop(state);
         drop(unpairs);
         for (_, control) in served {
             control.close();
-        }
-        inner.host.release_lan_topic("search:serve");
-        if was {
-            tokio::spawn(async move {
-                let _ = swarm.leave(*SEARCH_TOPIC).await;
-                if session {
-                    let mut opts = peeroxide::JoinOpts::default();
-                    opts.server = false;
-                    opts.client = true;
-                    let _ = swarm.join(*SEARCH_TOPIC, opts).await;
-                }
-            });
         }
     }
 
@@ -410,75 +572,33 @@ impl GlobalSearch {
         }
         let q = ws.join(" ");
         let run_key = format!("{q}\n{}", mid.clone().unwrap_or_default());
-        let (run, join, topic_conns) = {
-            let mut state = lock(&inner.state);
-            let reuse = state
-                .runs
-                .iter()
-                .position(|(key, _)| key == &run_key)
-                .map(|index| state.runs.remove(index).1)
-                .filter(|run| lock(run).at.elapsed() <= FRESH);
-            let run = reuse.unwrap_or_else(|| {
-                Arc::new(Mutex::new(Run {
-                    q,
-                    mid,
-                    rows: Vec::new(),
-                    asked: HashSet::new(),
-                    buckets: HashMap::new(),
-                    topic_asked: 0,
-                    answered: 0,
-                    delivered: false,
-                    at: std::time::Instant::now(),
-                    pending: 0,
-                    wake: Arc::new(Notify::new()),
-                }))
-            });
-            state.runs.push((run_key, run.clone()));
-            while state.runs.len() > KEEP_RUNS {
-                state.runs.remove(0);
-            }
-            state.current = Some(run.clone());
-            let join = !state.session;
-            state.session = true;
-            if let Some(idle) = state.idle.take() {
-                idle.abort();
-            }
-            let weak = inner.weak.clone();
-            state.idle = Some(tokio::spawn(async move {
-                tokio::time::sleep(IDLE).await;
-                if let Some(inner) = weak.upgrade() {
-                    inner.end_search();
-                }
-            }));
-            let topic_conns: Vec<_> = inner
-                .host
-                .connections()
-                .into_iter()
-                .filter(|conn| conn.topics().contains(&*SEARCH_TOPIC))
-                .collect();
-            (run, join, topic_conns)
+        let PreparedRun {
+            run,
+            join,
+            refresh,
+            topic_conns,
+            topic_rx,
+        } = inner.prepare_run(run_key, q, mid)?;
+        if let Some(rx) = topic_rx {
+            let _ = rx.await;
+        }
+        if !inner.check_search_active()? {
+            return Ok(Vec::new());
+        }
+        inner.ask_current_peers(&run, &topic_conns);
+        let wait_for_hits = join || refresh;
+        let should_wait = {
+            let r = lock(&run);
+            r.answered == 0 || (wait_for_hits && r.rows.is_empty())
         };
-        if join {
-            inner.host.join_lan_topic("search:ask", *SEARCH_TOPIC);
-            let swarm = inner.host.swarm();
-            tokio::spawn(async move {
-                let mut opts = peeroxide::JoinOpts::default();
-                opts.server = false;
-                opts.client = true;
-                let _ = swarm.join(*SEARCH_TOPIC, opts).await;
-            });
+        if should_wait {
+            wait_for_asks_inner(&run, Some(inner), wait_for_hits).await;
         }
-        for conn in &topic_conns {
-            inner.spawn_ask(run.clone(), conn.clone(), true);
+        if !inner.check_search_active()? {
+            return Ok(Vec::new());
         }
-        let topic_ids: HashSet<u64> = topic_conns.iter().map(|conn| conn.id()).collect();
-        for conn in inner.host.connections() {
-            if !topic_ids.contains(&conn.id()) {
-                inner.spawn_ask(run.clone(), conn, false);
-            }
-        }
-        if lock(&run).answered == 0 {
-            wait_for_asks(&run).await;
+        if !wait_for_hits && lock(&run).rows.is_empty() && !inner.fallback_refresh(&run).await? {
+            return Ok(Vec::new());
         }
         let mut run = lock(&run);
         run.delivered = true;
@@ -496,9 +616,44 @@ impl GlobalSearch {
     }
 
     pub fn close(&self) {
-        self.inner.end_search();
-        self.serve(None);
-        lock(&self.inner.state).closed = true;
+        let inner = &self.inner;
+        let (unpairs, served, runs_to_wake) = {
+            let mut state = lock(&inner.state);
+            state.closed = true;
+            if let Some(idle) = state.idle.take() {
+                idle.abort();
+            }
+            state.serving = None;
+            state.list = None;
+            state.announcing = false;
+            state.session = false;
+            state.last_refresh = None;
+            let current = state.current.take();
+            let mut runs_to_wake: Vec<Arc<Mutex<Run>>> =
+                state.runs.drain(..).map(|(_, run)| run).collect();
+            if let Some(cur) = current {
+                runs_to_wake.push(cur);
+            }
+            let unpairs = std::mem::take(&mut state.unpairs);
+            let served = std::mem::take(&mut state.served);
+            state.peer_hits.clear();
+            state.anon_hits.clear();
+            state.controls.clear();
+            state.refused_conns.clear();
+            let _ = inner.sync_lan_and_queue(&mut state, false, false);
+            (unpairs, served, runs_to_wake)
+        };
+        inner.state_tx.send_modify(|n| *n = n.wrapping_add(1));
+        for run in runs_to_wake {
+            let r = lock(&run);
+            r.wake_tx.send_modify(|n| *n = n.wrapping_add(1));
+            r.wake.notify_waiters();
+        }
+        drop(unpairs);
+        for (_, control) in served {
+            control.close();
+        }
+        inner.close_topic_only_conns();
     }
 }
 
@@ -649,6 +804,208 @@ impl Inner {
         Ok(SearchHits { hits })
     }
 
+    fn sync_lan_and_queue(
+        &self,
+        state: &mut State,
+        refresh: bool,
+        wait: bool,
+    ) -> Option<oneshot::Receiver<()>> {
+        let private = self.host.private_routing();
+        let want_serve = state.announcing && !state.closed && !private;
+        let want_ask = state.session && !state.closed && !private;
+        if want_serve != state.lan_serving {
+            state.lan_serving = want_serve;
+            if want_serve {
+                self.host.join_lan_topic("search:serve", *SEARCH_TOPIC);
+            } else {
+                self.host.release_lan_topic("search:serve");
+            }
+        }
+        if want_ask != state.lan_asking {
+            state.lan_asking = want_ask;
+            if want_ask {
+                self.host.join_lan_topic("search:ask", *SEARCH_TOPIC);
+            } else {
+                self.host.release_lan_topic("search:ask");
+            }
+        }
+        let (done, rx) = if wait {
+            let (tx, rx) = oneshot::channel();
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
+        let _ = self.topic_tx.send(TopicOp::Sync { refresh, done });
+        rx
+    }
+
+    fn check_search_active(&self) -> Result<bool, String> {
+        let state = lock(&self.state);
+        if state.closed || self.host.closing() {
+            return Err("Node is closing".to_owned());
+        }
+        Ok(state.session)
+    }
+
+    fn eligible_topic_conns(&self, state: &mut State, now: Instant) -> Vec<ConnectionHandle> {
+        prune_refused(&mut state.refused_conns, now);
+        self.host
+            .connections()
+            .into_iter()
+            .filter(|conn| {
+                conn.topics().contains(&*SEARCH_TOPIC)
+                    && !is_refused(&state.refused_conns, conn.id(), now)
+            })
+            .collect()
+    }
+
+    fn ask_current_peers(&self, run: &Arc<Mutex<Run>>, topic_conns: &[ConnectionHandle]) {
+        let refused_snapshot: HashSet<u64> = {
+            let mut state = lock(&self.state);
+            let now = Instant::now();
+            prune_refused(&mut state.refused_conns, now);
+            state.refused_conns.keys().copied().collect()
+        };
+        for conn in topic_conns {
+            if !refused_snapshot.contains(&conn.id()) {
+                self.spawn_ask(run.clone(), conn.clone(), true);
+            }
+        }
+        let topic_ids: HashSet<u64> = topic_conns.iter().map(ConnectionHandle::id).collect();
+        for conn in self.host.connections() {
+            if !topic_ids.contains(&conn.id()) && !refused_snapshot.contains(&conn.id()) {
+                self.spawn_ask(run.clone(), conn, false);
+            }
+        }
+    }
+
+    async fn fallback_refresh(&self, run: &Arc<Mutex<Run>>) -> Result<bool, String> {
+        let fallback_rx = {
+            let mut state = lock(&self.state);
+            let now = Instant::now();
+            let can_refresh = !state.closed
+                && state.session
+                && !self.host.closing()
+                && state
+                    .last_refresh
+                    .is_none_or(|at| now.duration_since(at) >= self.refresh_cooldown);
+            if can_refresh {
+                state.last_refresh = Some(now);
+                self.sync_lan_and_queue(&mut state, true, true)
+            } else {
+                None
+            }
+        };
+        let Some(rx) = fallback_rx else {
+            return Ok(true);
+        };
+        lock(run).topic_budget += ASK_TOPIC;
+        let _ = rx.await;
+        if !self.check_search_active()? {
+            return Ok(false);
+        }
+        if lock(run).rows.is_empty() {
+            let topic_conns = {
+                let mut state = lock(&self.state);
+                self.eligible_topic_conns(&mut state, Instant::now())
+            };
+            self.ask_current_peers(run, &topic_conns);
+            wait_for_asks_inner(run, Some(self), true).await;
+        }
+        self.check_search_active()
+    }
+
+    fn close_topic_only_conns(&self) {
+        for conn in self.host.connections() {
+            let topics = conn.topics();
+            let only_search = !topics.is_empty() && topics.iter().all(|t| t == &*SEARCH_TOPIC);
+            if only_search && !conn.is_lan() && !self.host.is_source_peer(&hex_key(&conn)) {
+                conn.close();
+            }
+        }
+    }
+
+    fn prepare_run(
+        &self,
+        run_key: String,
+        q: String,
+        mid: Option<String>,
+    ) -> Result<PreparedRun, String> {
+        let mut state = lock(&self.state);
+        if state.closed || self.host.closing() {
+            return Err("Node is closing".to_owned());
+        }
+        let reuse = state
+            .runs
+            .iter()
+            .position(|(key, _)| key == &run_key)
+            .map(|index| state.runs.remove(index).1)
+            .filter(|run| {
+                let r = lock(run);
+                r.at.elapsed() <= FRESH && !r.rows.is_empty()
+            });
+        let run = reuse.unwrap_or_else(|| {
+            let (wake_tx, wake_rx) = watch::channel(0u64);
+            Arc::new(Mutex::new(Run {
+                q,
+                mid,
+                rows: Vec::new(),
+                asked: HashSet::new(),
+                buckets: HashMap::new(),
+                topic_asked: 0,
+                topic_budget: ASK_TOPIC,
+                non_topic_asked: 0,
+                answered: 0,
+                delivered: false,
+                at: std::time::Instant::now(),
+                pending: 0,
+                wake: Arc::new(Notify::new()),
+                wake_tx,
+                wake_rx,
+            }))
+        });
+        state.runs.push((run_key, run.clone()));
+        while state.runs.len() > KEEP_RUNS {
+            state.runs.remove(0);
+        }
+        state.current = Some(run.clone());
+        let now = Instant::now();
+        let topic_conns = self.eligible_topic_conns(&mut state, now);
+        let join = !state.session;
+        let refresh = !join
+            && topic_conns.len() < ASK_TOPIC
+            && state
+                .last_refresh
+                .is_none_or(|at| now.duration_since(at) >= self.refresh_cooldown);
+        if join || refresh {
+            state.last_refresh = Some(now);
+        }
+        state.session = true;
+        if let Some(idle) = state.idle.take() {
+            idle.abort();
+        }
+        let weak = self.weak.clone();
+        let idle_dur = self.idle_duration;
+        state.idle = Some(tokio::spawn(async move {
+            tokio::time::sleep(idle_dur).await;
+            if let Some(inner) = weak.upgrade() {
+                inner.end_search();
+            }
+        }));
+        let topic_rx = if join || refresh {
+            self.sync_lan_and_queue(&mut state, refresh, true)
+        } else {
+            None
+        };
+        Ok(PreparedRun {
+            run,
+            join,
+            refresh,
+            topic_conns,
+            topic_rx,
+        })
+    }
+
     fn track(&self, control: Control) {
         let mut state = lock(&self.state);
         let id = control.id();
@@ -679,7 +1036,9 @@ impl Inner {
                     inner.host.on_search_conn(&conn_for_open);
                     inner.track(control.clone());
                     let cell = Arc::new(OnceCell::new_with(Some(Some(control))));
-                    lock(&inner.state).controls.insert(conn_id, cell);
+                    let mut state = lock(&inner.state);
+                    state.controls.insert(conn_id, cell);
+                    state.refused_conns.remove(&conn_id);
                 }
             })
         };
@@ -715,6 +1074,7 @@ impl Inner {
                 let mut state = lock(&inner.state);
                 state.unpairs.remove(&conn_id);
                 state.controls.remove(&conn_id);
+                state.refused_conns.remove(&conn_id);
             }
         });
     }
@@ -768,52 +1128,37 @@ impl Inner {
     }
 
     fn spawn_ask(&self, run: Arc<Mutex<Run>>, conn: ConnectionHandle, from_topic: bool) {
-        let Some(inner) = self.weak.upgrade() else {
-            return;
-        };
+        let _ = self.spawn_ask_handle(run, conn, from_topic);
+    }
+
+    fn spawn_ask_handle(
+        &self,
+        run: Arc<Mutex<Run>>,
+        conn: ConnectionHandle,
+        from_topic: bool,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        let inner = self.weak.upgrade()?;
         lock(&run).pending += 1;
-        tokio::spawn(async move {
-            inner.ask(run.clone(), conn, from_topic).await;
-            let mut r = lock(&run);
-            r.pending = r.pending.saturating_sub(1);
-            r.wake.notify_waiters();
-        });
+        let guard = PendingAskGuard { run: run.clone() };
+        Some(tokio::spawn(async move {
+            let _guard = guard;
+            inner.ask(run, conn, from_topic).await;
+        }))
     }
 
     async fn ask(&self, run: Arc<Mutex<Run>>, conn: ConnectionHandle, from_topic: bool) {
         let hex = hex_key(&conn);
-        let (q, mid) = {
-            let mut r = lock(&run);
-            if hex.is_empty() || conn.destroyed() || r.asked.contains(&hex) {
-                return;
-            }
-            if from_topic {
-                if r.topic_asked >= ASK_TOPIC {
-                    return;
-                }
-                let bucket = conn
-                    .remote_addr()
-                    .and_then(|addr| {
-                        diversity_bucket_for_address(
-                            &addr.ip().to_string(),
-                            Some(u32::from(addr.port())),
-                            true,
-                        )
-                    })
-                    .unwrap_or_else(|| hex.clone());
-                let count = r.buckets.get(&bucket).copied().unwrap_or(0);
-                if count >= PER_BUCKET {
-                    return;
-                }
-                r.buckets.insert(bucket, count + 1);
-                r.topic_asked += 1;
-            } else if r.asked.len() - r.topic_asked >= ASK_CONNECTED {
-                return;
-            }
-            r.asked.insert(hex.clone());
-            (r.q.clone(), r.mid.clone())
+        let Some((q, mid, bucket)) = claim_ask(&run, &conn, &hex, from_topic) else {
+            return;
         };
         let Some(control) = self.control(&conn).await else {
+            rollback_ask(&run, from_topic, bucket.as_deref());
+            mark_refused(
+                &mut lock(&self.state).refused_conns,
+                conn.id(),
+                Instant::now(),
+                self.refused_ttl,
+            );
             return;
         };
         let query = SearchQuery {
@@ -823,9 +1168,25 @@ impl Inner {
         };
         let result = match control.call(0, query.into(), ASK_TIMEOUT).await {
             Ok(Body::SearchHits(result)) => result,
-            Ok(_) => return,
+            Ok(_) => {
+                rollback_ask(&run, from_topic, bucket.as_deref());
+                mark_refused(
+                    &mut lock(&self.state).refused_conns,
+                    conn.id(),
+                    Instant::now(),
+                    self.refused_ttl,
+                );
+                return;
+            }
             Err(error) => {
                 eprintln!("search: asking a relay failed: {error}");
+                rollback_ask(&run, from_topic, bucket.as_deref());
+                mark_refused(
+                    &mut lock(&self.state).refused_conns,
+                    conn.id(),
+                    Instant::now(),
+                    self.refused_ttl,
+                );
                 return;
             }
         };
@@ -871,37 +1232,103 @@ impl Inner {
     /// Ends the lookup and closes the connections only it made: not LAN links, not peers in a
     /// shared topic, and not a peer that has served this node a block (a hit being played).
     fn end_search(&self) {
-        let (session, announcing) = {
+        let (session, current_run) = {
             let mut state = lock(&self.state);
             if let Some(idle) = state.idle.take() {
                 idle.abort();
             }
-            state.current = None;
+            let current_run = state.current.take();
+            state.last_refresh = None;
             let session = std::mem::replace(&mut state.session, false);
-            (session, state.announcing)
+            if session || state.lan_asking {
+                let _ = self.sync_lan_and_queue(&mut state, false, false);
+            }
+            (session, current_run)
         };
+        self.state_tx.send_modify(|n| *n = n.wrapping_add(1));
+        if let Some(run) = current_run {
+            let r = lock(&run);
+            r.wake_tx.send_modify(|n| *n = n.wrapping_add(1));
+            r.wake.notify_waiters();
+        }
         if !session {
             return;
         }
-        self.host.release_lan_topic("search:ask");
-        let swarm = self.host.swarm();
-        tokio::spawn(async move {
-            let _ = swarm.leave(*SEARCH_TOPIC).await;
-            if announcing {
-                let mut opts = peeroxide::JoinOpts::default();
-                opts.server = true;
-                opts.client = false;
-                let _ = swarm.join(*SEARCH_TOPIC, opts).await;
-            }
-        });
-        for conn in self.host.connections() {
-            let topics = conn.topics();
-            let only_search = !topics.is_empty() && topics.iter().all(|t| t == &*SEARCH_TOPIC);
-            if only_search && !conn.is_lan() && !self.host.is_source_peer(&hex_key(&conn)) {
-                conn.close();
+        self.close_topic_only_conns();
+    }
+}
+
+struct PendingAskGuard {
+    run: Arc<Mutex<Run>>,
+}
+
+impl Drop for PendingAskGuard {
+    fn drop(&mut self) {
+        let mut r = lock(&self.run);
+        r.pending = r.pending.saturating_sub(1);
+        r.wake_tx.send_modify(|n| *n = n.wrapping_add(1));
+        r.wake.notify_waiters();
+    }
+}
+
+fn rollback_ask(run: &Arc<Mutex<Run>>, from_topic: bool, bucket: Option<&str>) {
+    let mut r = lock(run);
+    if from_topic {
+        r.topic_asked = r.topic_asked.saturating_sub(1);
+        if let Some(bucket) = bucket
+            && let Some(count) = r.buckets.get_mut(bucket)
+        {
+            if *count <= 1 {
+                r.buckets.remove(bucket);
+            } else {
+                *count -= 1;
             }
         }
+    } else {
+        r.non_topic_asked = r.non_topic_asked.saturating_sub(1);
     }
+}
+
+fn claim_ask(
+    run: &Arc<Mutex<Run>>,
+    conn: &ConnectionHandle,
+    hex: &str,
+    from_topic: bool,
+) -> Option<(String, Option<String>, Option<String>)> {
+    let mut r = lock(run);
+    if hex.is_empty() || conn.destroyed() || r.asked.contains(hex) {
+        return None;
+    }
+    let bucket = if from_topic {
+        if r.topic_asked >= r.topic_budget {
+            return None;
+        }
+        let bucket = conn
+            .remote_addr()
+            .and_then(|addr| {
+                diversity_bucket_for_address(
+                    &addr.ip().to_string(),
+                    Some(u32::from(addr.port())),
+                    true,
+                )
+            })
+            .unwrap_or_else(|| hex.to_owned());
+        let count = r.buckets.get(&bucket).copied().unwrap_or(0);
+        if count >= PER_BUCKET {
+            return None;
+        }
+        r.buckets.insert(bucket.clone(), count + 1);
+        r.topic_asked += 1;
+        Some(bucket)
+    } else {
+        if r.non_topic_asked >= ASK_CONNECTED {
+            return None;
+        }
+        r.non_topic_asked += 1;
+        None
+    };
+    r.asked.insert(hex.to_owned());
+    Some((r.q.clone(), r.mid.clone(), bucket))
 }
 
 #[cfg(test)]
@@ -913,6 +1340,7 @@ mod tests {
         if asked {
             peers.insert("peer".to_owned());
         }
+        let (wake_tx, wake_rx) = watch::channel(0u64);
         Arc::new(Mutex::new(Run {
             q: String::new(),
             mid: None,
@@ -920,11 +1348,15 @@ mod tests {
             asked: peers,
             buckets: HashMap::new(),
             topic_asked: 0,
+            topic_budget: ASK_TOPIC,
+            non_topic_asked: 0,
             answered: if asked { 1 } else { 0 },
             delivered: false,
             at: std::time::Instant::now(),
             pending,
             wake: Arc::new(Notify::new()),
+            wake_tx,
+            wake_rx,
         }))
     }
 
@@ -1205,5 +1637,285 @@ mod tests {
         assert_eq!(fold("ışık"), "isik");
         assert_eq!(words("ёлка"), vec![fold("Ёлка")]);
         assert_ne!(fold("Ёлка"), fold("елка"));
+    }
+
+    #[tokio::test]
+    async fn fallback_refresh_asks_skipped_over_budget_topic_peers_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+        let host = FakeHost::new().await;
+        let gs = GlobalSearch::new(host.clone());
+        let hit_uri = format_watch_uri(
+            &WatchEntry {
+                id: "imdb:tt0133093".to_owned(),
+                title: "The Matrix".to_owned(),
+                sha256: Some("a".repeat(64)),
+                blobs: "b".repeat(64),
+                blob: Some(BlobPointer {
+                    block_offset: 0,
+                    block_length: 10,
+                    byte_offset: 0,
+                    byte_length: 5000,
+                }),
+            },
+            "",
+            "",
+        );
+
+        let mut servers = Vec::new();
+        let mut counts = Vec::new();
+        let mut handles = Vec::new();
+
+        for i in 1u8..=6u8 {
+            let (client_mux, server_mux) = mux_pair();
+            let count = Arc::new(AtomicUsize::new(0));
+            let count_cb = count.clone();
+            let uri_cb = hit_uri.clone();
+            let handler: RequestHandler = Arc::new(move |_, _, _| {
+                let count_cb = count_cb.clone();
+                let uri_cb = uri_cb.clone();
+                Box::pin(async move {
+                    count_cb.fetch_add(1, AtomicOrdering::AcqRel);
+                    let hits = if i == 5 {
+                        vec![SearchHit { uri: uri_cb }]
+                    } else {
+                        Vec::new()
+                    };
+                    Ok(SearchHits { hits }.into())
+                })
+            });
+            let serve = serve_channel(
+                &server_mux,
+                &SEARCH,
+                ControlHandlers {
+                    handled: 1,
+                    on_request: Some(handler),
+                    on_event: None,
+                    on_open: None,
+                    on_close: None,
+                },
+            );
+            server_mux.ready();
+            client_mux.ready();
+            let conn = ConnectionHandle::for_test([i; 32], client_mux, false, vec![*SEARCH_TOPIC]);
+            handles.push(conn);
+            counts.push(count);
+            servers.push((server_mux, serve));
+        }
+        *lock(&host.conns) = handles;
+        {
+            let mut state = lock(&gs.inner.state);
+            state.session = true;
+            state.last_refresh = None;
+        }
+
+        let rows = tokio::time::timeout(
+            Duration::from_secs(5),
+            gs.search_global("matrix", Some(&json!("imdb:tt0133093")), 20),
+        )
+        .await
+        .expect("search_global timeout")
+        .expect("search_global");
+
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["id"], "imdb:tt0133093");
+        for (idx, count) in counts.iter().take(ASK_TOPIC).enumerate() {
+            assert_eq!(
+                count.load(AtomicOrdering::Acquire),
+                1,
+                "initial topic peer {} must be queried exactly once",
+                idx + 1
+            );
+        }
+        assert_eq!(
+            counts[4].load(AtomicOrdering::Acquire),
+            1,
+            "skipped topic peer 5 must be queried once by fallback_refresh"
+        );
+
+        drop(servers);
+        gs.close();
+    }
+
+    #[tokio::test]
+    async fn pending_ask_guard_clears_pending_on_abort_and_panic() {
+        let host = FakeHost::new().await;
+        let gs = GlobalSearch::new(host);
+        let run = run_with(0, false);
+        let mut wake_rx = lock(&run).wake_rx.clone();
+
+        let (client_mux, _server_mux) = mux_pair();
+        let conn = ConnectionHandle::for_test([9u8; 32], client_mux, false, vec![*SEARCH_TOPIC]);
+        let task = gs
+            .inner
+            .spawn_ask_handle(run.clone(), conn, true)
+            .expect("spawn_ask_handle");
+        assert_eq!(lock(&run).pending, 1);
+        task.abort();
+        let _ = task.await;
+        assert_eq!(lock(&run).pending, 0);
+        assert!(*wake_rx.borrow_and_update() >= 1);
+
+        lock(&run).pending = 1;
+        let guard_run = run.clone();
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _guard = PendingAskGuard { run: guard_run };
+            panic!("simulated ask panic");
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(lock(&run).pending, 0);
+        assert!(*wake_rx.borrow_and_update() >= 2);
+
+        gs.close();
+    }
+
+    #[tokio::test]
+    async fn fresh_empty_run_allows_retry_and_refused_recovers_after_ttl() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
+
+        let host = FakeHost::new().await;
+        let gs = GlobalSearch::new_with_options(
+            host.clone(),
+            Duration::from_secs(60),
+            Duration::from_millis(20),
+            Duration::from_millis(80),
+        );
+
+        let (client_mux, server_mux) = mux_pair();
+        let serving = Arc::new(AtomicBool::new(false));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let serving_cb = serving.clone();
+        let calls_cb = calls.clone();
+        let hit_uri = format_watch_uri(
+            &WatchEntry {
+                id: "imdb:tt2222222".to_owned(),
+                title: "Beta Film".to_owned(),
+                sha256: Some("c".repeat(64)),
+                blobs: "d".repeat(64),
+                blob: Some(BlobPointer {
+                    block_offset: 0,
+                    block_length: 10,
+                    byte_offset: 0,
+                    byte_length: 5000,
+                }),
+            },
+            "",
+            "",
+        );
+        let _serve = serve_channel(
+            &server_mux,
+            &SEARCH,
+            ControlHandlers {
+                handled: 1,
+                on_request: Some(Arc::new(move |_, _, _| {
+                    let serving_cb = serving_cb.clone();
+                    let calls_cb = calls_cb.clone();
+                    let uri_cb = hit_uri.clone();
+                    Box::pin(async move {
+                        calls_cb.fetch_add(1, AtomicOrdering::AcqRel);
+                        if !serving_cb.load(AtomicOrdering::Acquire) {
+                            return Err("off".to_owned());
+                        }
+                        Ok(SearchHits {
+                            hits: vec![SearchHit { uri: uri_cb }],
+                        }
+                        .into())
+                    })
+                })),
+                on_event: None,
+                on_open: None,
+                on_close: None,
+            },
+        );
+        server_mux.ready();
+        client_mux.ready();
+        let conn = ConnectionHandle::for_test([0x33u8; 32], client_mux, false, vec![*SEARCH_TOPIC]);
+        lock(&host.conns).push(conn.clone());
+        {
+            let mut state = lock(&gs.inner.state);
+            state.session = true;
+            state.last_refresh = None;
+        }
+
+        // First search: peer refuses -> conn not destroyed, refused_conns populated, empty result.
+        let first = tokio::time::timeout(
+            Duration::from_secs(5),
+            gs.search_global("beta film", None, 20),
+        )
+        .await
+        .expect("first timeout")
+        .expect("first");
+        assert!(first.is_empty());
+        assert!(!conn.destroyed());
+        let calls_after_refusal = calls.load(AtomicOrdering::Acquire);
+        assert!(calls_after_refusal >= 1);
+
+        // Wait past refused_ttl (80ms): empty run was NOT cached in FRESH, so peer is queried again and returns hit!
+        serving.store(true, AtomicOrdering::Release);
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let second = tokio::time::timeout(
+            Duration::from_secs(5),
+            gs.search_global("beta film", None, 20),
+        )
+        .await
+        .expect("second timeout")
+        .expect("second");
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0]["id"], "imdb:tt2222222");
+        assert!(calls.load(AtomicOrdering::Acquire) > calls_after_refusal);
+
+        // Non-empty FRESH run still deduplicates immediate repeat searches.
+        let calls_before_third = calls.load(AtomicOrdering::Acquire);
+        let third = tokio::time::timeout(
+            Duration::from_secs(5),
+            gs.search_global("beta film", None, 20),
+        )
+        .await
+        .expect("third timeout")
+        .expect("third");
+        assert_eq!(third.len(), 1);
+        assert_eq!(calls.load(AtomicOrdering::Acquire), calls_before_third);
+
+        gs.close();
+    }
+
+    #[tokio::test]
+    async fn mid_await_close_and_suspend_wake_search_global_immediately() {
+        let host_a = FakeHost::new().await;
+        let gs_a = GlobalSearch::new(host_a.clone());
+        let gs_a_task = gs_a.clone();
+        let handle =
+            tokio::spawn(async move { gs_a_task.search_global("harbour light", None, 20).await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let t0 = std::time::Instant::now();
+        gs_a.close();
+        let res_a = tokio::time::timeout(Duration::from_millis(500), handle)
+            .await
+            .expect("close must wake search_global immediately")
+            .expect("join");
+        assert!(res_a.is_err());
+        assert!(t0.elapsed() < Duration::from_millis(400));
+        assert!(lock(&host_a.lan_topics).is_empty());
+
+        let host_b = FakeHost::new().await;
+        let gs_b = GlobalSearch::new(host_b.clone());
+        let (res_b, _) = tokio::join!(
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                gs_b.search_global("harbour light", None, 20)
+            ),
+            async {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                gs_b.suspend();
+            }
+        );
+        assert!(
+            res_b
+                .expect("suspend timeout")
+                .expect("suspend search")
+                .is_empty()
+        );
+        assert!(!lock(&host_b.lan_topics).contains_key("search:ask"));
+        gs_b.close();
     }
 }

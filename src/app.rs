@@ -26,11 +26,11 @@ use crate::node::Node;
 use crate::node::api::{
     AccountDeleteResult, AccountPutResult, AccountState, AccountSyncStatus, ApiServer,
     CacheCleared, Cast, CastFactory, CastOptions, CastStatus, Claim, Clock, DiscoveredSource,
-    Epoch, FollowedSource, Identity, LanFactory, NodeFactory, OkResult, OpenUri,
-    PairApproveResult, PairDenyResult, PairJoinOptions, PairJoinResult, PairStartOptions,
-    PairStatus, PublicVaultSlot, ReceiverStart, Reciprocity, Revoke, Route, Routes, Source,
-    SourceSpec, Status, Swarm, VaultRemoveSlotResult, VaultSealPendingResult, VaultSetupResult,
-    VaultStatus, VaultUnlockResult,
+    Epoch, FollowedSource, Identity, LanFactory, NodeFactory, OkResult, OpenUri, PairApproveResult,
+    PairDenyResult, PairJoinOptions, PairJoinResult, PairStartOptions, PairStatus, PublicVaultSlot,
+    ReceiverStart, Reciprocity, RecoveryPhrase, Revoke, Route, Routes, Source, SourceSpec, Status,
+    Swarm, VaultRemoveSlotResult, VaultSealPendingResult, VaultSetupResult, VaultStatus,
+    VaultUnlockResult,
 };
 use crate::protocol::{self, ParsedUri};
 use crate::suspend::{Lifecycle, Parker, Suspension};
@@ -107,6 +107,9 @@ pub struct StartRequest {
     pub default_folder: Option<String>,
     /// The app's settings form, validated by [`crate::app_settings`].
     pub settings: Value,
+    pub vault_key: Option<String>,
+    pub master_seed: Option<String>,
+    pub use_receiver_key: Option<Value>,
 }
 
 /// `normalizeSettings`: the settings form, and whether it must name a channel.
@@ -195,10 +198,18 @@ pub struct PairRequestIdRequest {
     pub request_id: String,
 }
 
+/// `generateRecoveryPhrase`.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct GenerateRecoveryPhraseRequest {
+    pub word_count: Option<usize>,
+}
+
 /// `claimDevice`.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ClaimDeviceRequest {
+    pub master_seed: String,
     pub mnemonic: String,
     pub alias: String,
 }
@@ -239,6 +250,9 @@ pub struct ReceiverStartRequest {
     pub peer_storage: Option<String>,
     pub name: Option<String>,
     pub open_auth: Option<Value>,
+    pub settings: Option<Value>,
+    pub vault_key: Option<String>,
+    pub master_seed: Option<String>,
 }
 
 /// `openUri`: every link an app can paste.
@@ -829,9 +843,47 @@ where
         }
     }
 
+    /// Starts the loopback HTTP API for `node` if it is not already running.
+    async fn start_loopback_api(
+        &mut self,
+        node: Arc<N>,
+        require_configured: bool,
+    ) -> Result<(), String> {
+        if self.api_url.is_some() && self.api().is_some() {
+            return Ok(());
+        }
+        let Some(api_factory) = self.api_factory.clone() else {
+            return if require_configured {
+                Err("The loopback API is not configured".to_owned())
+            } else {
+                Ok(())
+            };
+        };
+        let events = self.events.clone();
+        let on_sources = Arc::new(move |list: Vec<Source>| {
+            let _ = events.send(AppEvent::Sources {
+                sources: followed_sources(&list),
+            });
+        });
+        let url = api_factory
+            .start(node, on_sources)
+            .await
+            .map_err(|error| error.to_string())?;
+        self.api_url = url.clone();
+        self.set_api(url.is_some().then_some(api_factory));
+        Ok(())
+    }
+
     /// A receiver's own node, when no start opened one.
-    async fn open_receiver_node(&mut self) -> Result<Arc<N>, String> {
+    async fn open_receiver_node(
+        &mut self,
+        request: Option<&ReceiverStartRequest>,
+    ) -> Result<Arc<N>, String> {
         if let Some(node) = self.node() {
+            if let Err(error) = self.start_loopback_api(node.clone(), false).await {
+                self.close_worker().await;
+                return Err(error);
+            }
             return Ok(node);
         }
         let factory = self
@@ -849,6 +901,37 @@ where
         let budget =
             receiver_memory_bytes(&std::fs::read_to_string("/proc/meminfo").unwrap_or_default());
         let live_bytes = budget * 2 / 5;
+        let raw_settings = request
+            .and_then(|req| req.settings.as_ref())
+            .filter(|value| !value.is_null());
+        let clean_settings = match raw_settings {
+            Some(raw) => Some(
+                app_settings::normalize_app_settings(raw, false, None)
+                    .map_err(|error| error.to_string())?,
+            ),
+            None => None,
+        };
+        let node_opts = clean_settings
+            .as_ref()
+            .map(|settings| app_settings::node_options(settings, &peer_dir, "."));
+        let settings_seed = raw_settings
+            .and_then(|raw| raw.get("masterSeed"))
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| protocol::is_hex64(s));
+        let master_seed = request
+            .and_then(|req| req.master_seed.as_deref())
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| protocol::is_hex64(s))
+            .or(settings_seed);
+        let vault_key = request
+            .and_then(|req| req.vault_key.as_deref())
+            .map(str::trim)
+            .filter(|key| !key.is_empty())
+            .map(str::to_owned);
+        if let Some(settings) = clean_settings {
+            self.last_settings = Some(settings);
+        }
         // Under the receiver's saved key, so the senders that paired with this TV find it again
         // after a restart.
         let key_pair = factory.receiver_key_pair(&storage);
@@ -859,10 +942,28 @@ where
         // memory budget.
         let mut options = json!({
             "storage": peer_dir, "worklet": true, "storageWal": false,
-            "memoryCacheBytes": live_bytes
+            "memoryCacheBytes": live_bytes,
+            "masterSeed": master_seed,
+            "vaultKey": vault_key,
         });
-        if let (Some(key_pair), Some(options)) = (key_pair, options.as_object_mut()) {
-            options.insert("keyPair".to_owned(), key_pair);
+        if let Some(obj) = options.as_object_mut() {
+            if let Some(key_pair) = key_pair {
+                obj.insert("keyPair".to_owned(), key_pair);
+            }
+            if let Some(ref opts) = node_opts {
+                obj.insert("tracker".to_owned(), json!(opts.tracker));
+                obj.insert("mnemonic".to_owned(), json!(opts.mnemonic));
+                obj.insert("join".to_owned(), json!(opts.join));
+                obj.insert("sources".to_owned(), json!(opts.sources));
+                obj.insert("relayThrough".to_owned(), json!(opts.relay_through));
+                obj.insert("bootstrap".to_owned(), json!(opts.bootstrap));
+                obj.insert("privateRouting".to_owned(), json!(opts.private_routing));
+                obj.insert("metaSources".to_owned(), json!(opts.meta_sources));
+                obj.insert("p2pOnlyMetadata".to_owned(), json!(opts.p2p_only_metadata));
+                obj.insert("seedFullMetadata".to_owned(), json!(opts.seed_full_metadata));
+            } else {
+                obj.insert("join".to_owned(), json!(master_seed.is_some()));
+            }
         }
         let node = self
             .factory
@@ -870,9 +971,17 @@ where
             .await
             .map_err(|error| error.to_string())?;
         self.attach_node(node.clone(), Owner::Receiver).await;
-        node.set_cache_max_bytes(live_bytes as f64).await;
-        self.lan_wanted = true;
+        let cache_max_bytes = node_opts
+            .as_ref()
+            .map(|opts| opts.cache_max_gb * 1e9)
+            .unwrap_or(live_bytes as f64);
+        node.set_cache_max_bytes(cache_max_bytes).await;
+        self.lan_wanted = node_opts.as_ref().map(|opts| opts.lan).unwrap_or(true);
         self.move_lan().await;
+        if let Err(error) = self.start_loopback_api(node.clone(), false).await {
+            self.close_worker().await;
+            return Err(error);
+        }
         Ok(node)
     }
 
@@ -961,45 +1070,78 @@ where
         self.close_worker().await;
         let settings = app_settings::normalize_app_settings(&request.settings, false, None)
             .map_err(|error| error.to_string())?;
-        let options = app_settings::node_options(&settings, trackers_dir, default_folder);
+        let mut options = app_settings::node_options(&settings, trackers_dir, default_folder);
+        let found = request
+            .settings
+            .get("found")
+            .is_some_and(app_settings::js_truthy);
+        if found {
+            options.join = false;
+        }
+        let settings_seed = request
+            .settings
+            .get("masterSeed")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| protocol::is_hex64(s));
+        let master_seed = request
+            .master_seed
+            .as_deref()
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| protocol::is_hex64(s))
+            .or_else(|| settings_seed.clone());
+        if settings_seed.is_some() && options.tracker.is_none() && options.mnemonic.is_none() {
+            options.storage = if trackers_dir.is_empty() {
+                "linked".to_owned()
+            } else {
+                format!("{}/linked", trackers_dir.trim_end_matches('/'))
+            };
+            options.join = true;
+        }
+        let vault_key = request.vault_key.filter(|k| !k.is_empty());
+        let use_receiver_key = request
+            .use_receiver_key
+            .as_ref()
+            .is_some_and(app_settings::js_truthy);
+        let key_pair = if use_receiver_key {
+            self.cast_factory
+                .as_ref()
+                .zip(self.cast_storage.as_deref())
+                .and_then(|(factory, storage)| factory.receiver_key_pair(storage))
+        } else {
+            None
+        };
         self.last_settings = Some(settings);
+        let mut node_cfg = json!({
+            "storage": options.storage,
+            "tracker": options.tracker,
+            "mnemonic": options.mnemonic,
+            "masterSeed": master_seed,
+            "vaultKey": vault_key,
+            "join": options.join,
+            "found": found,
+            "sources": options.sources,
+            "relayThrough": options.relay_through,
+            "bootstrap": options.bootstrap,
+            "privateRouting": options.private_routing,
+            "metaSources": options.meta_sources,
+            "p2pOnlyMetadata": options.p2p_only_metadata,
+            "seedFullMetadata": options.seed_full_metadata,
+            "worklet": true,
+        });
+        if let (Some(key_pair), Some(obj)) = (key_pair, node_cfg.as_object_mut()) {
+            obj.insert("keyPair".to_owned(), key_pair);
+        }
         let node = self
             .factory
-            .create(json!({
-                "storage": options.storage,
-                "tracker": options.tracker,
-                "mnemonic": options.mnemonic,
-                "join": options.join,
-                "sources": options.sources,
-                "relayThrough": options.relay_through,
-                "bootstrap": options.bootstrap,
-                "privateRouting": options.private_routing,
-                "metaSources": options.meta_sources,
-                "p2pOnlyMetadata": options.p2p_only_metadata,
-                "seedFullMetadata": options.seed_full_metadata,
-                "worklet": true,
-            }))
+            .create(node_cfg)
             .await
             .map_err(|error| error.to_string())?;
         self.attach_node(node.clone(), Owner::App).await;
         node.set_cache_max_bytes(options.cache_max_gb * 1e9).await;
         self.lan_wanted = options.lan;
         self.move_lan().await;
-        let Some(api_factory) = self.api_factory.clone() else {
-            return Err("The loopback API is not configured".to_owned());
-        };
-        let events = self.events.clone();
-        let on_sources = Arc::new(move |list: Vec<Source>| {
-            let _ = events.send(AppEvent::Sources {
-                sources: followed_sources(&list),
-            });
-        });
-        let url = api_factory
-            .start(node.clone(), on_sources)
-            .await
-            .map_err(|error| error.to_string())?;
-        self.api_url = url.clone();
-        self.set_api(url.is_some().then_some(api_factory));
+        self.start_loopback_api(node.clone(), true).await?;
         let discovered = node
             .discovered_sources()
             .await
@@ -1161,17 +1303,12 @@ where
         })
     }
 
-    /// `identity`.
-    pub async fn identity(&mut self, request: IdentityRequest) -> Result<Identity, String> {
+    /// `identity`. The 12-word recovery phrase is never revealed here.
+    pub async fn identity(&mut self, _request: IdentityRequest) -> Result<Identity, String> {
         let node = self.current()?;
-        node.identity(
-            request
-                .reveal_mnemonic
-                .as_ref()
-                .is_some_and(app_settings::js_truthy),
-        )
-        .await
-        .map_err(|error| error.to_string())
+        node.identity(false)
+            .await
+            .map_err(|error| error.to_string())
     }
 
     /// `vaultStatus`.
@@ -1229,10 +1366,7 @@ where
         request: VaultRemoveSlotRequest,
     ) -> Result<VaultRemoveSlotResult, String> {
         let node = self.current()?;
-        let force = request
-            .force
-            .as_ref()
-            .is_some_and(app_settings::js_truthy);
+        let force = request.force.as_ref().is_some_and(app_settings::js_truthy);
         let res = node.remove_vault_slot(&request.id, force).await?;
         let vault = node.vault_status().await;
         self.send(AppEvent::Vault { vault });
@@ -1325,13 +1459,32 @@ where
         node.pair_join(request).await
     }
 
+    /// `generateRecoveryPhrase`: generates a show-once 12/24-word recovery phrase without storing it.
+    pub async fn generate_recovery_phrase(
+        &mut self,
+        request: GenerateRecoveryPhraseRequest,
+    ) -> Result<RecoveryPhrase, String> {
+        let (mnemonic, channel_key, account_key) =
+            crate::mnemonic::generate_recovery_phrase(request.word_count.unwrap_or(12));
+        Ok(RecoveryPhrase {
+            mnemonic,
+            channel_key,
+            account_key,
+        })
+    }
+
     /// `claimDevice`.
     pub async fn claim_device(&mut self, request: ClaimDeviceRequest) -> Result<Claim, String> {
         let node = self.current()?;
-        let res = node
-            .claim_with_mnemonic(&request.mnemonic, &request.alias)
-            .await
-            .map_err(|error| error.to_string())?;
+        let res = if !request.master_seed.trim().is_empty() {
+            node.claim_with_seed(&request.master_seed, &request.alias)
+                .await
+                .map_err(|error| error.to_string())?
+        } else {
+            node.claim_with_mnemonic(&request.mnemonic, &request.alias)
+                .await
+                .map_err(|error| error.to_string())?
+        };
         if !res.reopen_needed {
             let _ = node.account_claim_device(&request.alias).await;
         }
@@ -1484,7 +1637,7 @@ where
             self.cast_peer_storage = Some(next);
         }
         let cast = self.ensure_cast().await?;
-        self.open_receiver_node().await?;
+        self.open_receiver_node(Some(&request)).await?;
         let events = self.events.clone();
         let options = ReceiverStart {
             name: request.name.unwrap_or_else(|| "PearTube TV".to_owned()),
@@ -1494,15 +1647,20 @@ where
                 .is_some_and(app_settings::js_truthy),
             peer_storage: self.cast_peer_storage.clone(),
         };
-        cast.start_local_receiver(
-            options,
-            Arc::new(move |command| {
-                if let Ok(command) = serde_json::from_value(command) {
-                    let _ = events.send(AppEvent::ReceiverCommand { command });
-                }
-            }),
-        )
-        .await
+        let mut info = cast
+            .start_local_receiver(
+                options,
+                Arc::new(move |command| {
+                    if let Ok(command) = serde_json::from_value(command) {
+                        let _ = events.send(AppEvent::ReceiverCommand { command });
+                    }
+                }),
+            )
+            .await?;
+        if let Some(obj) = info.as_object_mut() {
+            obj.insert("apiUrl".to_owned(), json!(self.api_url));
+        }
+        Ok(info)
     }
 
     /// `receiverReportState`: the TV's playback state, or the whole request when it has none.
@@ -2449,5 +2607,68 @@ mod suspend_tests {
         assert!(fatal.try_recv().is_err(), "one fatal event");
         host.shutdown();
         assert_eq!(titles_after_reopen(dir.path()), ["imdb:tt0000001"]);
+    }
+
+    /// `receiverStart` (standalone TV mode without a prior `start`) opens its loopback HTTP API
+    /// and returns a reachable `apiUrl` in both the `receiverStart` reply and `status()`.
+    #[test]
+    fn receiver_start_opens_loopback_api_and_returns_api_url() {
+        use std::io::{Read, Write};
+        let dir = tempfile::tempdir().unwrap();
+        let cast_dir = dir.path().join("cast");
+        let peer_dir = dir.path().join("peer");
+        std::fs::create_dir_all(&cast_dir).unwrap();
+        std::fs::create_dir_all(&peer_dir).unwrap();
+        let host = Arc::new(AppHost::spawn(Some(cast_dir.display().to_string())).unwrap());
+        let peer_str = peer_dir.display().to_string();
+        let (reply, status_api_url) = done(&call(
+            &host,
+            Box::new(move |app| {
+                Box::pin(async move {
+                    let reply = app
+                        .receiver_start(ReceiverStartRequest {
+                            peer_storage: Some(peer_str),
+                            name: Some("PearTube Test TV".to_owned()),
+                            open_auth: Some(json!(true)),
+                            settings: Some(json!({ "lanDiscovery": false })),
+                            vault_key: None,
+                            master_seed: None,
+                        })
+                        .await?;
+                    let st = app.status().await?;
+                    Ok((reply, st.api_url))
+                })
+            }),
+        ))
+        .unwrap();
+        let api_url = reply
+            .get("apiUrl")
+            .and_then(Value::as_str)
+            .expect("receiverStart reply must include apiUrl")
+            .to_owned();
+        assert!(
+            api_url.starts_with("http://127.0.0.1:"),
+            "expected loopback http URL, got {api_url}"
+        );
+        assert_eq!(status_api_url.as_deref(), Some(api_url.as_str()));
+
+        let addr = api_url.trim_start_matches("http://");
+        let mut stream = std::net::TcpStream::connect(addr).expect("loopback api must listen");
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        write!(
+            stream,
+            "GET /v1/status HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut resp = String::new();
+        stream.read_to_string(&mut resp).unwrap();
+        assert!(
+            resp.starts_with("HTTP/1.1 200"),
+            "expected 200 from /v1/status, got: {}",
+            resp.lines().next().unwrap_or("")
+        );
+        host.shutdown();
     }
 }

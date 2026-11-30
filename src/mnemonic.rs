@@ -38,12 +38,13 @@ impl fmt::Display for MnemonicError {
 
 impl std::error::Error for MnemonicError {}
 
-/// A phrase-derived identity: a genesis writer, the channel key it signs, the detached owner
-/// signer, the vault root epoch keys are derived from, private account sync keys, and the
-/// write-only X25519 sealed-box keypair.
+/// A seed-derived identity: the 32-byte master seed, genesis writer, the channel key it signs,
+/// the detached owner signer, the vault root epoch keys are derived from, private account sync
+/// keys, and the write-only X25519 sealed-box keypair. The 12/24-word recovery phrase is never
+/// retained in this struct.
 #[derive(Debug, Clone)]
 pub struct Identity {
-    pub mnemonic: String,
+    pub master_seed: [u8; 32],
     pub genesis_key_pair: KeyPair,
     pub channel_key: String,
     pub owner_public_key: String,
@@ -59,6 +60,11 @@ pub struct Identity {
 }
 
 impl Identity {
+    /// `masterSeedHex`: lowercase 64-hex encoding of the 32-byte master seed.
+    pub fn master_seed_hex(&self) -> String {
+        hex_encode(&self.master_seed)
+    }
+
     /// `signClaim`.
     pub fn sign_claim(&self, target_channel_hex: &str, writer_hex: &str) -> String {
         let message = format!("peartube:claim:{target_channel_hex}:{writer_hex}");
@@ -72,7 +78,7 @@ impl Identity {
 
     /// `zeroize`: wipe every secret key buffer in RAM.
     pub fn zeroize(&mut self) {
-        self.mnemonic.zeroize();
+        self.master_seed.zeroize();
         self.vault_key.zeroize();
         self.account_encryption_key.zeroize();
         self.account_auth_key.zeroize();
@@ -141,33 +147,49 @@ fn manifest_channel_key(public_key: [u8; 32]) -> String {
     }))
 }
 
-/// `deriveIdentity`.
-pub fn derive_identity(phrase: &str) -> Result<Identity, MnemonicError> {
-    let mnemonic = normalize_mnemonic(phrase);
+/// `mnemonicToMasterSeed`: one-way 32-byte master seed derived from a validated 12/24-word BIP-39
+/// recovery phrase. After initial show-once backup, devices keep only this derived seed and discard
+/// the English words forever.
+pub fn mnemonic_to_master_seed(phrase: &str) -> Result<[u8; 32], MnemonicError> {
+    let mut mnemonic = normalize_mnemonic(phrase);
     if !validate_mnemonic(&mnemonic) {
+        mnemonic.zeroize();
         return Err(MnemonicError);
     }
-    let mut seed = sha256(&[b"peartube:mnemonic:v1:", mnemonic.as_bytes()]);
-    let genesis_key_pair = KeyPair::from_seed(&sha256(&[b"peartube:genesis:v1:", &seed]));
+    let seed = sha256(&[b"peartube:mnemonic:v1:", mnemonic.as_bytes()]);
+    mnemonic.zeroize();
+    Ok(seed)
+}
+
+/// `deriveIdentityFromSeed`: derives the deterministic genesis keypair, detached owner-claim
+/// signer, paid-epoch vault root, private account sync keys, and write-only sealed-box keypair
+/// from a 32-byte master seed.
+pub fn derive_identity_from_seed(master_seed: [u8; 32]) -> Identity {
+    let mut genesis_seed = sha256(&[b"peartube:genesis:v1:", &master_seed]);
+    let genesis_key_pair = KeyPair::from_seed(&genesis_seed);
+    genesis_seed.zeroize();
     let channel_key = manifest_channel_key(genesis_key_pair.public_key);
-    let owner_key_pair = KeyPair::from_seed(&sha256(&[b"peartube:owner:v1:", &seed]));
+    let mut owner_seed = sha256(&[b"peartube:owner:v1:", &master_seed]);
+    let owner_key_pair = KeyPair::from_seed(&owner_seed);
+    owner_seed.zeroize();
     let owner_public_key = hex_encode(&owner_key_pair.public_key);
-    let vault_key = sha256(&[b"peartube:vault:v1:", &seed]);
-    let account_key_pair = KeyPair::from_seed(&sha256(&[b"peartube:account-genesis:v1:", &seed]));
+    let vault_key = sha256(&[b"peartube:vault:v1:", &master_seed]);
+    let mut account_seed = sha256(&[b"peartube:account-genesis:v1:", &master_seed]);
+    let account_key_pair = KeyPair::from_seed(&account_seed);
+    account_seed.zeroize();
     let account_key = manifest_channel_key(account_key_pair.public_key);
-    let account_encryption_key = sha256(&[b"peartube:account-enc:v1:", &seed]);
-    let account_auth_key = sha256(&[b"peartube:account-auth:v1:", &seed]);
-    let mut seal_seed = sha256(&[b"peartube:seal:v1:", &seed]);
+    let account_encryption_key = sha256(&[b"peartube:account-enc:v1:", &master_seed]);
+    let account_auth_key = sha256(&[b"peartube:account-auth:v1:", &master_seed]);
+    let mut seal_seed = sha256(&[b"peartube:seal:v1:", &master_seed]);
     let mut seal_hash: [u8; 64] = Sha512::digest(seal_seed).into();
     let mut seal_secret_key = [0u8; 32];
     seal_secret_key.copy_from_slice(&seal_hash[..32]);
     seal_hash.zeroize();
     seal_seed.zeroize();
-    seed.zeroize();
     let seal_public_key = MontgomeryPoint::mul_base_clamped(seal_secret_key).to_bytes();
     let seal_public_key_hex = hex_encode(&seal_public_key);
-    Ok(Identity {
-        mnemonic,
+    Identity {
+        master_seed,
         genesis_key_pair,
         channel_key,
         owner_public_key,
@@ -180,7 +202,47 @@ pub fn derive_identity(phrase: &str) -> Result<Identity, MnemonicError> {
         seal_secret_key,
         seal_public_key_hex,
         owner_key_pair,
-    })
+    }
+}
+
+/// `deriveIdentityFromSeed` for a 64-hex string.
+pub fn derive_identity_from_seed_hex(seed_hex: &str) -> Result<Identity, MnemonicError> {
+    let clean = js_trim(seed_hex).to_lowercase();
+    if !is_hex64(&clean) {
+        return Err(MnemonicError);
+    }
+    let mut raw = hex_decode(&clean).ok_or(MnemonicError)?;
+    let mut seed = match <[u8; 32]>::try_from(raw.as_slice()) {
+        Ok(seed) => seed,
+        Err(_) => {
+            raw.zeroize();
+            return Err(MnemonicError);
+        }
+    };
+    raw.zeroize();
+    let id = derive_identity_from_seed(seed);
+    seed.zeroize();
+    Ok(id)
+}
+
+/// `deriveIdentity`: derives identity deterministically from a validated 12/24-word recovery
+/// phrase without retaining the words.
+pub fn derive_identity(phrase: &str) -> Result<Identity, MnemonicError> {
+    let mut seed = mnemonic_to_master_seed(phrase)?;
+    let id = derive_identity_from_seed(seed);
+    seed.zeroize();
+    Ok(id)
+}
+
+/// `generateRecoveryPhrase`: generates a fresh show-once 12/24-word recovery phrase and returns
+/// `(mnemonic, channel_key, account_key)` without storing anything.
+pub fn generate_recovery_phrase(word_count: usize) -> (String, String, String) {
+    let mnemonic = generate_mnemonic(word_count);
+    let mut derived = derive_identity(&mnemonic).expect("generated mnemonic is valid");
+    let channel_key = derived.channel_key.clone();
+    let account_key = derived.account_key.clone();
+    derived.zeroize();
+    (mnemonic, channel_key, account_key)
 }
 
 /// `sealForPublicKey`: libsodium `crypto_box_seal` (`epk || XSalsa20Poly1305(HSalsa20(X25519), BLAKE2b-192(epk || pk), pt)`).
@@ -427,8 +489,7 @@ fn entropy_to_mnemonic(entropy: &[u8]) -> Option<String> {
 mod tests {
     use super::*;
 
-    const PHRASE: &str =
-        "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+    const PHRASE: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
 
     #[test]
     fn wordlist_is_sorted_bip39() {
@@ -440,10 +501,11 @@ mod tests {
 
     #[test]
     fn all_zero_vectors() {
-        assert!(validate_mnemonic(PHRASE));
+        let phrase = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+        assert!(validate_mnemonic(phrase));
         assert_eq!(
-            normalize_mnemonic(&format!("  {}\n", PHRASE.to_uppercase())),
-            PHRASE
+            normalize_mnemonic(&format!("  {}\n", phrase.to_uppercase())),
+            phrase
         );
 
         let phrase24 = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art";
@@ -546,9 +608,29 @@ mod tests {
             None
         );
 
+        // master_seed derivation parity with derive_identity_from_seed / derive_identity_from_seed_hex.
+        let seed = mnemonic_to_master_seed(PHRASE).expect("master seed");
+        assert_eq!(id.master_seed, seed);
+        let seed_hex = id.master_seed_hex();
+        assert_eq!(seed_hex, hex_encode(&seed));
+        let from_seed = derive_identity_from_seed(seed);
+        assert_eq!(from_seed.channel_key, id.channel_key);
+        assert_eq!(from_seed.account_key, id.account_key);
+        let from_hex = derive_identity_from_seed_hex(&seed_hex.to_uppercase()).expect("from hex");
+        assert_eq!(from_hex.channel_key, id.channel_key);
+        assert_eq!(from_hex.owner_public_key, id.owner_public_key);
+        assert!(derive_identity_from_seed_hex("not-hex").is_err());
+
+        let (gen_phrase, gen_channel, gen_account) = generate_recovery_phrase(12);
+        assert!(validate_mnemonic(&gen_phrase));
+        assert_eq!(gen_phrase.split(' ').count(), 12);
+        let gen_id = derive_identity(&gen_phrase).expect("derive generated");
+        assert_eq!(gen_channel, gen_id.channel_key);
+        assert_eq!(gen_account, gen_id.account_key);
+
         // Zeroize wipes every secret buffer in RAM.
         id.zeroize();
-        assert!(id.mnemonic.is_empty());
+        assert!(id.master_seed.iter().all(|&b| b == 0));
         assert!(id.vault_key.iter().all(|&b| b == 0));
         assert!(id.account_encryption_key.iter().all(|&b| b == 0));
         assert!(id.account_auth_key.iter().all(|&b| b == 0));

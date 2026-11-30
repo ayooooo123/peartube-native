@@ -24,7 +24,10 @@ use crate::control_channel::{
     Control, ControlHandlers, RequestHandler, ServeHandle, Spec, open_channel, serve_channel,
 };
 use crate::control_protocol::Body;
-use crate::mnemonic::{Identity as VaultIdentity, derive_identity, validate_mnemonic};
+use crate::mnemonic::{
+    Identity as VaultIdentity, derive_identity_from_seed_hex, mnemonic_to_master_seed,
+    validate_mnemonic,
+};
 use crate::pairing::{
     PAIR_DEFAULT_TTL_MS, compute_pair_request_mac, compute_pair_sas_code, create_pair_invite,
     decrypt_pair_payload, derive_pair_keys, derive_pair_session_key, encrypt_pair_payload,
@@ -80,8 +83,22 @@ fn random_uuid() -> String {
     b[8] = (b[8] & 0x3f) | 0x80;
     format!(
         "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13],
-        b[14], b[15]
+        b[0],
+        b[1],
+        b[2],
+        b[3],
+        b[4],
+        b[5],
+        b[6],
+        b[7],
+        b[8],
+        b[9],
+        b[10],
+        b[11],
+        b[12],
+        b[13],
+        b[14],
+        b[15]
     )
 }
 
@@ -164,7 +181,7 @@ pub struct PairJoinOptions {
 pub struct PairJoinResult {
     pub paired: bool,
     pub sas_code: String,
-    pub mnemonic: String,
+    pub master_seed: String,
     pub channel_key: String,
     pub account_key: String,
     pub inviter_name: String,
@@ -185,9 +202,9 @@ pub trait PairHost: Send + Sync + 'static {
         role: String,
         alias: String,
     ) -> BoxFuture<'static, Result<(), String>>;
-    fn claim_with_mnemonic(
+    fn claim_with_seed(
         &self,
-        mnemonic: String,
+        master_seed: String,
         alias: String,
     ) -> BoxFuture<'static, Result<bool, String>>;
     fn open_and_claim_account(&self, alias: String) -> BoxFuture<'static, ()>;
@@ -394,7 +411,10 @@ impl DevicePairing {
                 let Body::PairRequest(req) = body else {
                     return Err("Invalid pairing request".to_owned());
                 };
-                pairing.handle_pair_request(&conn, req).await.map(Into::into)
+                pairing
+                    .handle_pair_request(&conn, req)
+                    .await
+                    .map(Into::into)
             })
         });
 
@@ -639,7 +659,12 @@ impl DevicePairing {
             derive_pair_session_key(&invite_enc_key, &session_id, &candidate_pub, &nonce_c);
         invite_enc_key.zeroize();
 
-        if self.host.channel_writable() && !channel_writer_key_hex.is_empty() {
+        let primary_key = self.host.primary_key();
+        if self.host.channel_writable()
+            && !channel_writer_key_hex.is_empty()
+            && !channel_writer_key_hex.bytes().all(|b| b == b'0')
+            && channel_writer_key_hex != primary_key
+        {
             let _ = self
                 .host
                 .grant_writer(
@@ -649,12 +674,14 @@ impl DevicePairing {
                 )
                 .await;
         }
+        let mut master_seed_hex = id_vault.master_seed_hex();
         let payload = json!({
-            "mnemonic": id_vault.mnemonic,
-            "channelKey": self.host.primary_key(),
+            "masterSeed": master_seed_hex,
+            "channelKey": primary_key,
             "accountKey": id_vault.account_key,
             "inviterName": inviter_name,
         });
+        master_seed_hex.zeroize();
         id_vault.zeroize();
 
         let encrypted = encrypt_pair_payload(&session_key, &payload, None);
@@ -916,12 +943,26 @@ impl DevicePairing {
             session_key = Some(sk);
             let payload = decrypt_pair_payload(&sk, &decision.nonce, &decision.ciphertext)
                 .ok_or_else(|| "Received invalid pairing payload".to_owned())?;
-            let mnemonic = payload
+            let master_seed = if let Some(seed_hex) = payload
+                .get("masterSeed")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_lowercase())
+                .filter(|s| is_hex64(s))
+            {
+                seed_hex
+            } else if let Some(mnemonic) = payload
                 .get("mnemonic")
                 .and_then(|v| v.as_str())
                 .filter(|m| validate_mnemonic(m))
-                .ok_or_else(|| "Received invalid pairing payload".to_owned())?
-                .to_owned();
+            {
+                let mut seed_buf = mnemonic_to_master_seed(mnemonic)
+                    .map_err(|_| "Received invalid pairing payload".to_owned())?;
+                let hex = hex_encode(&seed_buf);
+                seed_buf.zeroize();
+                hex
+            } else {
+                return Err("Received invalid pairing payload".to_owned());
+            };
             let channel_key = payload
                 .get("channelKey")
                 .and_then(|v| v.as_str())
@@ -938,8 +979,8 @@ impl DevicePairing {
                 .unwrap_or("")
                 .to_owned();
 
-            let mut derived =
-                derive_identity(&mnemonic).map_err(|_| "Received invalid pairing payload".to_owned())?;
+            let mut derived = derive_identity_from_seed_hex(&master_seed)
+                .map_err(|_| "Received invalid pairing payload".to_owned())?;
             let key_mismatch = !channel_key.is_empty() && derived.channel_key != channel_key;
             derived.zeroize();
             if key_mismatch {
@@ -950,7 +991,7 @@ impl DevicePairing {
             if apply_now && !self.host.is_vault_locked() {
                 reopen_needed = self
                     .host
-                    .claim_with_mnemonic(mnemonic.clone(), clean_dev_name.clone())
+                    .claim_with_seed(master_seed.clone(), clean_dev_name.clone())
                     .await?;
                 if !reopen_needed {
                     self.host
@@ -962,7 +1003,7 @@ impl DevicePairing {
             Ok(PairJoinResult {
                 paired: true,
                 sas_code,
-                mnemonic,
+                master_seed,
                 channel_key,
                 account_key,
                 inviter_name,

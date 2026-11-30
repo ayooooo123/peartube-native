@@ -93,6 +93,7 @@ where
         "pairApprove" => value(app.pair_approve(decode(params)?).await),
         "pairDeny" => value(app.pair_deny(decode(params)?).await),
         "pairJoin" => value(app.pair_join(decode(params)?).await),
+        "generateRecoveryPhrase" => value(app.generate_recovery_phrase(decode(params)?).await),
         "claimDevice" => value(app.claim_device(decode(params)?).await),
         "revokeWriter" => value(app.revoke_writer(decode(params)?).await),
         "rotateEpoch" => value(app.rotate_epoch().await),

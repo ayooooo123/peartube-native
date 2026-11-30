@@ -76,8 +76,22 @@ fn random_uuid() -> String {
     b[8] = (b[8] & 0x3f) | 0x80;
     format!(
         "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13],
-        b[14], b[15]
+        b[0],
+        b[1],
+        b[2],
+        b[3],
+        b[4],
+        b[5],
+        b[6],
+        b[7],
+        b[8],
+        b[9],
+        b[10],
+        b[11],
+        b[12],
+        b[13],
+        b[14],
+        b[15]
     )
 }
 
@@ -215,9 +229,7 @@ pub fn encrypt_vault_payload(
 pub fn decrypt_vault_payload(nonce_hex: &str, ct_hex: &str, vmk: &[u8; 32]) -> Option<Value> {
     let n_hex = nonce_hex.trim().to_lowercase();
     let c_hex = ct_hex.trim().to_lowercase();
-    if !is_hex48(&n_hex)
-        || c_hex.len() < SECRETBOX_MAC_BYTES * 2
-        || !c_hex.len().is_multiple_of(2)
+    if !is_hex48(&n_hex) || c_hex.len() < SECRETBOX_MAC_BYTES * 2 || !c_hex.len().is_multiple_of(2)
     {
         return None;
     }
@@ -398,7 +410,9 @@ fn build_slot_record(vmk: &[u8; 32], opts: &Value) -> Result<VaultSlot, VaultErr
         raw_kind
     };
     if !SLOT_KINDS.contains(&kind.as_str()) {
-        return Err(VaultError::new(format!("Unsupported vault slot kind: {kind}")));
+        return Err(VaultError::new(format!(
+            "Unsupported vault slot kind: {kind}"
+        )));
     }
     let fallback_id = random_uuid();
     let id = slice_utf16(
@@ -453,7 +467,10 @@ fn build_slot_record(vmk: &[u8; 32], opts: &Value) -> Result<VaultSlot, VaultErr
         if credential_id.is_empty() || credential_id.encode_utf16().count() > 512 {
             return Err(VaultError::new("Passkey credentialId is required"));
         }
-        let rp_id = slice_utf16(&clean_text(opts.get("rpId").and_then(Value::as_str), ""), 128);
+        let rp_id = slice_utf16(
+            &clean_text(opts.get("rpId").and_then(Value::as_str), ""),
+            128,
+        );
         let salt = opts
             .get("saltHex")
             .and_then(Value::as_str)
@@ -877,7 +894,9 @@ impl VaultManager {
         let raw = serde_json::to_string(&json!({ "ts": now_ms(), "record": record }))
             .map_err(|e| VaultError::new(e.to_string()))?;
         if raw.len() > MAX_PENDING_BYTES {
-            return Err(VaultError::new("Pending sealed record exceeds 64 KiB limit"));
+            return Err(VaultError::new(
+                "Pending sealed record exceeds 64 KiB limit",
+            ));
         }
         let sealed = seal_for_public_key(raw.as_bytes(), pub_key)
             .map_err(|_| VaultError::new("Invalid seal public key"))?;
@@ -945,8 +964,7 @@ mod tests {
     use super::*;
     use crate::mnemonic::derive_identity;
 
-    const PHRASE: &str =
-        "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+    const PHRASE: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
 
     #[test]
     fn primitives_match_rfc6070_and_js_vectors() {

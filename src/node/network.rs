@@ -34,6 +34,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadHalf, WriteHalf};
 
 use super::api::{LanEndpoint, Route, Routes};
 use super::replication::ScopedReplication;
+use crate::magnet_index::MAGNET_INDEX_TOPIC;
 use crate::protocol::is_hex64;
 use crate::search::SEARCH_TOPIC;
 
@@ -826,6 +827,8 @@ pub struct Network {
     closing: Arc<AtomicBool>,
     /// Global search (`search`), set once the catalog exists; the swarm's suspend ends its lookup.
     pub search: std::sync::OnceLock<crate::search::GlobalSearch>,
+    /// P2P public magnet index (`peartube/magnet-index/v1`), set on open; suspend ends its lookup.
+    pub magnet_index: std::sync::OnceLock<crate::magnet_index::MagnetIndex>,
 }
 
 impl Network {
@@ -905,6 +908,7 @@ impl Network {
         key_pair: Option<peeroxide::KeyPair>,
     ) -> Result<Arc<Self>, std::io::Error> {
         replication.register_topic(*SEARCH_TOPIC, "search");
+        replication.register_topic(*MAGNET_INDEX_TOPIC, "search");
         // Resolve before choosing the bind: wildcard Noise addresses omit loopback interfaces.
         let bootstrap = resolve_bind_bootstrap(resolve_bootstrap(bootstrap)).await;
         let host = base.unwrap_or_else(|| {
@@ -987,6 +991,7 @@ impl Network {
             inflight: Mutex::new(None),
             closing,
             search: std::sync::OnceLock::new(),
+            magnet_index: std::sync::OnceLock::new(),
         });
         let weak = network.weak.clone();
         tokio::spawn(async move {
@@ -2256,6 +2261,9 @@ impl super::api::Swarm for NetworkSwarm {
     async fn suspend(&self) -> Result<(), Self::Error> {
         if let Some(search) = self.network.search.get() {
             search.suspend();
+        }
+        if let Some(magnet_index) = self.network.magnet_index.get() {
+            magnet_index.suspend();
         }
         for connection in self.network.connections() {
             connection.close();

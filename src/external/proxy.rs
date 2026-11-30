@@ -1,0 +1,824 @@
+//! Ephemeral Range-capable HTTP and NNTP/yEnc stream proxy (`src/external/proxy.js`).
+//!
+//! Keeps upstream debrid tokens and raw URLs private from players while supporting full HTTP
+//! `Range`, `HEAD`, and clean upstream teardown on client disconnect.
+
+use std::io;
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use http_body_util::combinators::UnsyncBoxBody;
+use http_body_util::{BodyExt, Empty, Full, StreamBody};
+use hyper::Method;
+use hyper::body::Frame;
+use serde_json::json;
+use tokio::io::AsyncReadExt;
+
+use crate::protocol::js_trim;
+
+use super::http_client::open_upstream_stream;
+use super::store::UsenetServerConfig;
+use super::torrent::NativeTorrentResolver;
+use super::usenet::{NzbFile, ResolvedUsenet, read_nntp_stream_range};
+
+#[derive(Debug, Clone)]
+pub enum ResolvedStream {
+    Http {
+        url: String,
+        filename: String,
+        size_bytes: u64,
+        provider: String,
+    },
+    Nntp {
+        server: UsenetServerConfig,
+        file: NzbFile,
+        filename: String,
+        size_bytes: u64,
+        provider: String,
+    },
+    Torrent {
+        session_id: String,
+        filename: String,
+        size_bytes: u64,
+        provider: String,
+    },
+}
+
+impl ResolvedStream {
+    pub fn from_usenet(u: ResolvedUsenet) -> Self {
+        match u {
+            ResolvedUsenet::Http {
+                url,
+                filename,
+                size_bytes,
+                provider,
+            } => Self::Http {
+                url,
+                filename,
+                size_bytes,
+                provider,
+            },
+            ResolvedUsenet::Nntp {
+                server,
+                file,
+                filename,
+                size_bytes,
+                provider,
+            } => Self::Nntp {
+                server,
+                file,
+                filename,
+                size_bytes,
+                provider,
+            },
+        }
+    }
+
+    pub fn filename(&self) -> &str {
+        match self {
+            Self::Http { filename, .. }
+            | Self::Nntp { filename, .. }
+            | Self::Torrent { filename, .. } => filename,
+        }
+    }
+
+    pub fn size_bytes(&self) -> u64 {
+        match self {
+            Self::Http { size_bytes, .. }
+            | Self::Nntp { size_bytes, .. }
+            | Self::Torrent { size_bytes, .. } => *size_bytes,
+        }
+    }
+
+    pub fn provider(&self) -> &str {
+        match self {
+            Self::Http { provider, .. }
+            | Self::Nntp { provider, .. }
+            | Self::Torrent { provider, .. } => provider,
+        }
+    }
+
+    pub fn http_url(&self) -> Option<&str> {
+        match self {
+            Self::Http { url, .. } if !url.is_empty() => Some(url.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn torrent_session_id(&self) -> Option<&str> {
+        match self {
+            Self::Torrent { session_id, .. } if !session_id.is_empty() => Some(session_id.as_str()),
+            _ => None,
+        }
+    }
+}
+
+pub enum ProxyBody {
+    Empty,
+    Bytes(Bytes),
+    Stream(UnsyncBoxBody<Bytes, io::Error>),
+}
+
+impl ProxyBody {
+    pub fn into_http_body(self) -> crate::http::Body {
+        match self {
+            Self::Empty => Empty::new().map_err(|never| match never {}).boxed_unsync(),
+            Self::Bytes(b) => Full::new(b).map_err(|never| match never {}).boxed_unsync(),
+            Self::Stream(s) => s,
+        }
+    }
+}
+
+pub struct StreamProxyResponse {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: ProxyBody,
+}
+
+impl StreamProxyResponse {
+    pub fn json_error(status: u16, message: &str) -> Self {
+        Self {
+            status,
+            headers: vec![("content-type".to_owned(), "application/json".to_owned())],
+            body: ProxyBody::Bytes(Bytes::from(json!({ "error": message }).to_string())),
+        }
+    }
+
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+pub fn guess_content_type(filename: &str) -> &'static str {
+    let low = filename.to_ascii_lowercase();
+    if low.ends_with(".mp4") || low.ends_with(".m4v") {
+        "video/mp4"
+    } else if low.ends_with(".webm") {
+        "video/webm"
+    } else if low.ends_with(".mov") {
+        "video/quicktime"
+    } else if low.ends_with(".avi") {
+        "video/x-msvideo"
+    } else if low.ends_with(".ts") || low.ends_with(".m2ts") {
+        "video/mp2t"
+    } else {
+        "video/x-matroska"
+    }
+}
+
+pub fn parse_byte_range(header: &str, total_size: u64) -> Option<(u64, u64)> {
+    if total_size == 0 {
+        return None;
+    }
+    let trimmed = js_trim(header);
+    let prefix_ok = trimmed
+        .as_bytes()
+        .get(..6)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"bytes="));
+    if !prefix_ok {
+        return None;
+    }
+    let spec = trimmed.get(6..)?;
+    let (start_str, end_str) = spec.split_once('-')?;
+    if !start_str.bytes().all(|b| b.is_ascii_digit())
+        || !end_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    if start_str.is_empty() && end_str.is_empty() {
+        return None;
+    }
+    if start_str.is_empty() {
+        let suffix = end_str.parse::<u64>().ok()?;
+        if suffix == 0 {
+            return None;
+        }
+        let start = total_size.saturating_sub(suffix);
+        return Some((start, total_size - 1));
+    }
+    let start = start_str.parse::<u64>().ok()?;
+    if start >= total_size {
+        return None;
+    }
+    let end = if end_str.is_empty() {
+        total_size - 1
+    } else {
+        end_str.parse::<u64>().ok()?.min(total_size - 1)
+    };
+    if end < start {
+        return None;
+    }
+    Some((start, end))
+}
+
+fn upsert_header(headers: &mut Vec<(String, String)>, name: &str, value: String) {
+    if let Some((_, v)) = headers
+        .iter_mut()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+    {
+        *v = value;
+    } else {
+        headers.push((name.to_ascii_lowercase(), value));
+    }
+}
+
+async fn serve_nntp_range(
+    server: &UsenetServerConfig,
+    file: &NzbFile,
+    total: u64,
+    content_type: &'static str,
+    method: &Method,
+    range_header: Option<&str>,
+    allow_private_urls: bool,
+) -> StreamProxyResponse {
+    let parsed_range = match range_header {
+        Some(h) => parse_byte_range(h, total),
+        None if total > 0 => Some((0, total - 1)),
+        None => None,
+    };
+    let Some((start, end)) = parsed_range.filter(|_| total > 0) else {
+        return StreamProxyResponse {
+            status: 416,
+            headers: vec![("content-range".to_owned(), format!("bytes */{total}"))],
+            body: ProxyBody::Empty,
+        };
+    };
+
+    let len = end - start + 1;
+    let status = if range_header.is_some() { 206 } else { 200 };
+    let mut headers = vec![
+        ("content-type".to_owned(), content_type.to_owned()),
+        ("accept-ranges".to_owned(), "bytes".to_owned()),
+        ("content-length".to_owned(), len.to_string()),
+    ];
+    if status == 206 {
+        headers.push((
+            "content-range".to_owned(),
+            format!("bytes {start}-{end}/{total}"),
+        ));
+    }
+
+    if *method == Method::HEAD {
+        return StreamProxyResponse {
+            status,
+            headers,
+            body: ProxyBody::Empty,
+        };
+    }
+
+    match read_nntp_stream_range(
+        server,
+        file,
+        start,
+        end,
+        allow_private_urls,
+        Duration::from_secs(15),
+    )
+    .await
+    {
+        Ok(bytes) => StreamProxyResponse {
+            status,
+            headers,
+            body: ProxyBody::Bytes(Bytes::from(bytes)),
+        },
+        Err(err) => StreamProxyResponse::json_error(502, &err.message),
+    }
+}
+
+async fn serve_torrent_range(
+    resolver: Option<&Arc<dyn NativeTorrentResolver>>,
+    session_id: &str,
+    total: u64,
+    content_type: &'static str,
+    method: &Method,
+    range_header: Option<&str>,
+) -> StreamProxyResponse {
+    let Some(resolver) = resolver else {
+        return StreamProxyResponse::json_error(503, "Embedded BitTorrent engine unavailable");
+    };
+    if total == 0 && *method == Method::HEAD && range_header.is_none() {
+        return StreamProxyResponse {
+            status: 200,
+            headers: vec![
+                ("content-type".to_owned(), content_type.to_owned()),
+                ("accept-ranges".to_owned(), "bytes".to_owned()),
+                ("content-length".to_owned(), "0".to_owned()),
+            ],
+            body: ProxyBody::Empty,
+        };
+    }
+    if total == 0 {
+        return StreamProxyResponse {
+            status: 416,
+            headers: vec![("content-range".to_owned(), "bytes */0".to_owned())],
+            body: ProxyBody::Empty,
+        };
+    }
+    let parsed_range = match range_header {
+        Some(h) => parse_byte_range(h, total),
+        None => Some((0, total - 1)),
+    };
+    let Some((start, end)) = parsed_range else {
+        return StreamProxyResponse {
+            status: 416,
+            headers: vec![("content-range".to_owned(), format!("bytes */{total}"))],
+            body: ProxyBody::Empty,
+        };
+    };
+
+    let len = end - start + 1;
+    let status = if range_header.is_some() { 206 } else { 200 };
+    let mut headers = vec![
+        ("content-type".to_owned(), content_type.to_owned()),
+        ("accept-ranges".to_owned(), "bytes".to_owned()),
+        ("content-length".to_owned(), len.to_string()),
+    ];
+    if status == 206 {
+        headers.push((
+            "content-range".to_owned(),
+            format!("bytes {start}-{end}/{total}"),
+        ));
+    }
+
+    if *method == Method::HEAD {
+        return StreamProxyResponse {
+            status,
+            headers,
+            body: ProxyBody::Empty,
+        };
+    }
+
+    match resolver.open_range_stream(session_id, start, end).await {
+        Ok(reader) => {
+            let stream = futures_util::stream::unfold(Some(reader), |state| async move {
+                let mut r = state?;
+                let mut buf = vec![0u8; 64 * 1024];
+                match r.read(&mut buf).await {
+                    Ok(0) => None,
+                    Ok(n) => {
+                        buf.truncate(n);
+                        Some((Ok::<_, io::Error>(Frame::data(Bytes::from(buf))), Some(r)))
+                    }
+                    Err(e) => Some((Err(e), None)),
+                }
+            });
+            StreamProxyResponse {
+                status,
+                headers,
+                body: ProxyBody::Stream(StreamBody::new(stream).boxed_unsync()),
+            }
+        }
+        Err(err) => {
+            let st = if err.status > 0 { err.status } else { 502 };
+            StreamProxyResponse::json_error(st, &err.message)
+        }
+    }
+}
+
+pub async fn serve_proxied_stream(
+    resolved: &ResolvedStream,
+    method: &Method,
+    range_header: Option<&str>,
+    allow_private_urls: bool,
+) -> StreamProxyResponse {
+    serve_proxied_stream_with_torrent(resolved, method, range_header, allow_private_urls, None)
+        .await
+}
+
+pub async fn serve_proxied_stream_with_torrent(
+    resolved: &ResolvedStream,
+    method: &Method,
+    range_header: Option<&str>,
+    allow_private_urls: bool,
+    torrent_resolver: Option<&Arc<dyn NativeTorrentResolver>>,
+) -> StreamProxyResponse {
+    let content_type = guess_content_type(resolved.filename());
+    match resolved {
+        ResolvedStream::Torrent {
+            session_id,
+            size_bytes,
+            ..
+        } => {
+            serve_torrent_range(
+                torrent_resolver,
+                session_id,
+                *size_bytes,
+                content_type,
+                method,
+                range_header,
+            )
+            .await
+        }
+        ResolvedStream::Nntp {
+            server,
+            file,
+            size_bytes,
+            ..
+        } => {
+            serve_nntp_range(
+                server,
+                file,
+                *size_bytes,
+                content_type,
+                method,
+                range_header,
+                allow_private_urls,
+            )
+            .await
+        }
+        ResolvedStream::Http { url, .. } => {
+            let mut up_headers = Vec::new();
+            if let Some(r) = range_header {
+                up_headers.push(("range".to_owned(), r.to_owned()));
+            }
+            let upstream = match open_upstream_stream(
+                url,
+                method.clone(),
+                up_headers,
+                Duration::from_secs(20),
+                allow_private_urls,
+            )
+            .await
+            {
+                Ok(u) => u,
+                Err(err) => {
+                    let st = if err.status > 0 { err.status } else { 502 };
+                    return StreamProxyResponse::json_error(st, &err.message);
+                }
+            };
+
+            let mut out_headers = vec![("accept-ranges".to_owned(), "bytes".to_owned())];
+            for name in [
+                "content-type",
+                "content-length",
+                "content-range",
+                "accept-ranges",
+                "etag",
+                "last-modified",
+            ] {
+                if let Some(val) = upstream.header(name) {
+                    upsert_header(&mut out_headers, name, val.to_owned());
+                }
+            }
+            let current_ct = out_headers
+                .iter()
+                .find(|(k, _)| k == "content-type")
+                .map(|(_, v)| v.as_str())
+                .unwrap_or("");
+            if current_ct.is_empty() || current_ct == "application/octet-stream" {
+                upsert_header(&mut out_headers, "content-type", content_type.to_owned());
+            }
+
+            let status = if upstream.status > 0 {
+                upstream.status
+            } else {
+                200
+            };
+            if *method == Method::HEAD {
+                drop(upstream.body);
+                return StreamProxyResponse {
+                    status,
+                    headers: out_headers,
+                    body: ProxyBody::Empty,
+                };
+            }
+
+            StreamProxyResponse {
+                status,
+                headers: out_headers,
+                body: ProxyBody::Stream(upstream.body.map_err(io::Error::other).boxed_unsync()),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::usenet::NzbSegment;
+    use super::*;
+    use http_body_util::BodyExt;
+    use hyper::body::Incoming;
+    use hyper::server::conn::http1;
+    use hyper::service::service_fn;
+    use hyper::{Request, Response, StatusCode};
+    use hyper_util::rt::TokioIo;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    const TEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+    #[test]
+    fn parse_byte_range_and_content_type_cases() {
+        assert_eq!(parse_byte_range("bytes=0-9", 100), Some((0, 9)));
+        assert_eq!(parse_byte_range("BYTES=10-", 100), Some((10, 99)));
+        assert_eq!(parse_byte_range("bytes=-5", 100), Some((95, 99)));
+        assert_eq!(parse_byte_range("bytes=-500", 100), Some((0, 99)));
+        assert_eq!(parse_byte_range("bytes=-0", 100), None);
+        assert_eq!(parse_byte_range("bytes=-", 100), None);
+        assert_eq!(parse_byte_range("bytes=100-50", 100), None);
+        assert_eq!(parse_byte_range("bytes=500-", 100), None);
+        assert_eq!(parse_byte_range("bytes=0-1", 0), None);
+
+        assert_eq!(guess_content_type("film.mp4"), "video/mp4");
+        assert_eq!(guess_content_type("film.M4V"), "video/mp4");
+        assert_eq!(guess_content_type("clip.webm"), "video/webm");
+        assert_eq!(guess_content_type("clip.mov"), "video/quicktime");
+        assert_eq!(guess_content_type("clip.avi"), "video/x-msvideo");
+        assert_eq!(guess_content_type("clip.m2ts"), "video/mp2t");
+        assert_eq!(guess_content_type("movie.mkv"), "video/x-matroska");
+    }
+
+    #[tokio::test]
+    async fn http_proxy_serves_head_200_206_and_upstream_error() {
+        let payload = b"0123456789abcdefghij";
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind http cdn mock");
+        let port = listener.local_addr().expect("addr").port();
+
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let svc = service_fn(|req: Request<Incoming>| async move {
+                        if req.uri().path() != "/video.mp4" {
+                            return Ok::<_, std::convert::Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::NOT_FOUND)
+                                    .body(Full::new(Bytes::new()))
+                                    .expect("resp"),
+                            );
+                        }
+                        if req.method() == Method::HEAD {
+                            return Ok(Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-length", payload.len().to_string())
+                                .header("content-type", "application/octet-stream")
+                                .body(Full::new(Bytes::new()))
+                                .expect("resp"));
+                        }
+                        if let Some(r) = req.headers().get("range").and_then(|v| v.to_str().ok())
+                            && let Some((s, e)) = parse_byte_range(r, payload.len() as u64)
+                        {
+                            let slice = payload[s as usize..=e as usize].to_vec();
+                            return Ok(Response::builder()
+                                .status(StatusCode::PARTIAL_CONTENT)
+                                .header("content-range", format!("bytes {s}-{e}/{}", payload.len()))
+                                .header("content-length", slice.len().to_string())
+                                .body(Full::new(Bytes::from(slice)))
+                                .expect("resp"));
+                        }
+                        Ok(Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-length", payload.len().to_string())
+                            .body(Full::new(Bytes::from_static(payload)))
+                            .expect("resp"))
+                    });
+                    let _ = http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        let stream_res = ResolvedStream::Http {
+            url: format!("http://127.0.0.1:{port}/video.mp4"),
+            filename: "video.mp4".to_owned(),
+            size_bytes: payload.len() as u64,
+            provider: "mock-cdn".to_owned(),
+        };
+
+        let head = tokio::time::timeout(
+            TEST_TIMEOUT,
+            serve_proxied_stream(&stream_res, &Method::HEAD, None, true),
+        )
+        .await
+        .expect("head timeout");
+        assert_eq!(head.status, 200);
+        assert_eq!(head.header("content-length"), Some("20"));
+        assert_eq!(head.header("content-type"), Some("video/mp4"));
+        assert!(matches!(head.body, ProxyBody::Empty));
+
+        let partial = tokio::time::timeout(
+            TEST_TIMEOUT,
+            serve_proxied_stream(&stream_res, &Method::GET, Some("bytes=5-14"), true),
+        )
+        .await
+        .expect("range timeout");
+        assert_eq!(partial.status, 206);
+        assert_eq!(partial.header("content-range"), Some("bytes 5-14/20"));
+        let body_bytes =
+            tokio::time::timeout(TEST_TIMEOUT, partial.body.into_http_body().collect())
+                .await
+                .expect("collect timeout")
+                .expect("collect")
+                .to_bytes();
+        assert_eq!(body_bytes.as_ref(), b"56789abcde");
+
+        handle.abort();
+
+        // Connection refused -> JSON 502
+        let err_resp = tokio::time::timeout(
+            TEST_TIMEOUT,
+            serve_proxied_stream(&stream_res, &Method::GET, None, true),
+        )
+        .await
+        .expect("err timeout");
+        assert_eq!(err_resp.status, 502);
+        assert_eq!(err_resp.header("content-type"), Some("application/json"));
+    }
+
+    #[tokio::test]
+    async fn nntp_proxy_serves_head_206_and_416() {
+        let connections = Arc::new(AtomicUsize::new(0));
+        let conn_srv = Arc::clone(&connections);
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind nntp mock");
+        let port = listener.local_addr().expect("addr").port();
+
+        let payload = b"0123456789abcdefghij";
+        let mut yenc = Vec::new();
+        yenc.extend_from_slice(b"=ybegin part=1 line=128 size=20 name=nntp.mkv\r\n");
+        yenc.extend_from_slice(b"=ypart begin=1 end=20\r\n");
+        for &b in payload {
+            let e = b.wrapping_add(42);
+            if matches!(e, 0x00 | 0x0a | 0x0d | b'=') {
+                yenc.push(b'=');
+                yenc.push(e.wrapping_add(64));
+            } else {
+                yenc.push(e);
+            }
+        }
+        yenc.extend_from_slice(b"\r\n=yend size=20 part=1\r\n");
+
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                conn_srv.fetch_add(1, Ordering::Relaxed);
+                let y = yenc.clone();
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(stream);
+                    let _ = reader.get_mut().write_all(b"200 Ready\r\n").await;
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        let Ok(n) = reader.read_line(&mut line).await else {
+                            break;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        let cmd = line.trim_end();
+                        if cmd == "BODY <seg1>" {
+                            let _ = reader.get_mut().write_all(b"222 body\r\n").await;
+                            let _ = reader.get_mut().write_all(&y).await;
+                            let _ = reader.get_mut().write_all(b"\r\n.\r\n").await;
+                        } else if cmd == "QUIT" {
+                            let _ = reader.get_mut().write_all(b"205 bye\r\n").await;
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let resolved = ResolvedStream::Nntp {
+            server: UsenetServerConfig {
+                id: "u1".to_owned(),
+                name: "NNTP".to_owned(),
+                enabled: true,
+                host: "127.0.0.1".to_owned(),
+                port,
+                tls: false,
+                username: String::new(),
+                password: String::new(),
+                connections: 1,
+            },
+            file: NzbFile {
+                subject: "movie".to_owned(),
+                filename: "movie.mkv".to_owned(),
+                segments: vec![NzbSegment {
+                    bytes: 20,
+                    number: 1,
+                    message_id: "seg1".to_owned(),
+                }],
+                total_bytes: 20,
+            },
+            filename: "movie.mkv".to_owned(),
+            size_bytes: 20,
+            provider: "nntp:NNTP".to_owned(),
+        };
+
+        let head = serve_proxied_stream(&resolved, &Method::HEAD, None, true).await;
+        assert_eq!(head.status, 200);
+        assert_eq!(head.header("content-length"), Some("20"));
+        assert_eq!(connections.load(Ordering::Relaxed), 0);
+
+        let bad_range =
+            serve_proxied_stream(&resolved, &Method::GET, Some("bytes=100-200"), true).await;
+        assert_eq!(bad_range.status, 416);
+        assert_eq!(bad_range.header("content-range"), Some("bytes */20"));
+
+        let partial = tokio::time::timeout(
+            TEST_TIMEOUT,
+            serve_proxied_stream(&resolved, &Method::GET, Some("bytes=5-14"), true),
+        )
+        .await
+        .expect("nntp range timeout");
+        assert_eq!(partial.status, 206);
+        assert_eq!(partial.header("content-range"), Some("bytes 5-14/20"));
+        let bytes = partial
+            .body
+            .into_http_body()
+            .collect()
+            .await
+            .expect("collect")
+            .to_bytes();
+        assert_eq!(bytes.as_ref(), b"56789abcde");
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn torrent_proxy_zero_byte_get_416_head_200_and_range_416() {
+        use super::super::torrent::{ResolvedTorrent, TorrentResolveOptions};
+        use futures_util::future::BoxFuture;
+
+        struct ZeroResolver;
+        impl NativeTorrentResolver for ZeroResolver {
+            fn resolve_magnet<'a>(
+                &'a self,
+                _magnet: &'a str,
+                _opts: TorrentResolveOptions,
+            ) -> BoxFuture<'a, Result<ResolvedTorrent, super::super::ExternalError>> {
+                Box::pin(async {
+                    Ok(ResolvedTorrent {
+                        url: String::new(),
+                        session_id: Some("zero".to_owned()),
+                        filename: "empty.mp4".to_owned(),
+                        size_bytes: 0,
+                        provider: "mock".to_owned(),
+                    })
+                })
+            }
+        }
+
+        let resolver: Arc<dyn NativeTorrentResolver> = Arc::new(ZeroResolver);
+        let resolved = ResolvedStream::Torrent {
+            session_id: "zero".to_owned(),
+            filename: "empty.mp4".to_owned(),
+            size_bytes: 0,
+            provider: "mock".to_owned(),
+        };
+
+        let head = tokio::time::timeout(
+            TEST_TIMEOUT,
+            serve_proxied_stream_with_torrent(
+                &resolved,
+                &Method::HEAD,
+                None,
+                true,
+                Some(&resolver),
+            ),
+        )
+        .await
+        .expect("head timeout");
+        assert_eq!(head.status, 200);
+        assert_eq!(head.header("content-length"), Some("0"));
+
+        let get = tokio::time::timeout(
+            TEST_TIMEOUT,
+            serve_proxied_stream_with_torrent(&resolved, &Method::GET, None, true, Some(&resolver)),
+        )
+        .await
+        .expect("get timeout");
+        assert_eq!(get.status, 416);
+        assert_eq!(get.header("content-range"), Some("bytes */0"));
+
+        let range = tokio::time::timeout(
+            TEST_TIMEOUT,
+            serve_proxied_stream_with_torrent(
+                &resolved,
+                &Method::GET,
+                Some("bytes=0-0"),
+                true,
+                Some(&resolver),
+            ),
+        )
+        .await
+        .expect("range timeout");
+        assert_eq!(range.status, 416);
+        assert_eq!(range.header("content-range"), Some("bytes */0"));
+    }
+}

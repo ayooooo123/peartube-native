@@ -101,6 +101,23 @@ pub trait Node: Send + Sync + 'static {
     }
     /// `serveSearch(opts)`: answer global searches with the files `is_media` accepts, or stop.
     fn serve_search(&self, _is_media: Option<crate::search::IsMedia>) {}
+    /// `publishMagnets(records, strict)`: validate, normalize, deduplicate, and store public magnet records.
+    fn publish_magnets(
+        &self,
+        _records: Vec<crate::magnet_index::MagnetRecord>,
+        _strict: bool,
+    ) -> impl Future<Output = Result<crate::magnet_index::PublishStats, String>> + Send {
+        async { Err("Magnet index is not available".to_owned()) }
+    }
+    /// `searchMagnets(query)`: query PearTube's P2P public magnet index.
+    fn search_magnets(
+        &self,
+        _query: crate::magnet_index::MagnetQuery,
+    ) -> impl Future<Output = Result<Vec<crate::magnet_index::MagnetHit>, String>> + Send {
+        async { Err("Magnet index is not available".to_owned()) }
+    }
+    /// `serveMagnetIndex(enabled)`: enable or disable answering `peartube/magnet-index/v1` queries.
+    fn serve_magnet_index(&self, _enabled: bool) {}
     fn put(
         &self,
         meta: PutMeta,
@@ -300,11 +317,25 @@ pub trait Node: Send + Sync + 'static {
         writer: &str,
         purge_entries: bool,
     ) -> impl Future<Output = Result<Revoke, Self::Error>> + Send;
+    fn claim_with_seed(
+        &self,
+        master_seed: &str,
+        alias: &str,
+    ) -> impl Future<Output = Result<Claim, Self::Error>> + Send;
     fn claim_with_mnemonic(
         &self,
         mnemonic: &str,
         alias: &str,
     ) -> impl Future<Output = Result<Claim, Self::Error>> + Send;
+    fn generate_recovery_phrase(&self, word_count: usize) -> RecoveryPhrase {
+        let (mnemonic, channel_key, account_key) =
+            crate::mnemonic::generate_recovery_phrase(word_count);
+        RecoveryPhrase {
+            mnemonic,
+            channel_key,
+            account_key,
+        }
+    }
     fn rotate_epoch(&self) -> impl Future<Output = Result<Epoch, Self::Error>> + Send;
     fn set_allowed_peers(
         &self,

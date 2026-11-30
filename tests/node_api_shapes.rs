@@ -56,7 +56,13 @@ fn node_json_shapes() {
         json!({"channel":"key","writer":"key","role":null,"writable":false,"mnemonicSet":false,"writers":[writer],"epoch":1}),
     );
     roundtrip::<Identity>(
-        json!({"channel":"key","writer":"key","role":"owner","writable":true,"mnemonicSet":true,"mnemonic":"","writers":[],"epoch":1,"epochKey":"key","accessUri":"pear://access"}),
+        json!({"channel":"key","writer":"key","role":"owner","writable":true,"mnemonicSet":true,"vaultConfigured":true,"vaultLocked":false,"writers":[],"epoch":1,"epochKey":"key","accessUri":"pear://access"}),
+    );
+    roundtrip::<RecoveryPhrase>(
+        json!({"mnemonic":"abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about","channelKey":"key","accountKey":"acc"}),
+    );
+    roundtrip::<PairJoinResult>(
+        json!({"paired":true,"sasCode":"1234","masterSeed":"aa","channelKey":"key","accountKey":"acc","inviterName":"Relay","reopenNeeded":false}),
     );
     roundtrip::<Grant>(json!({"granted":true,"writer":"key","role":"writer","alias":""}));
     roundtrip::<Revoke>(json!({"revoked":true,"writer":"key","purgeEntries":false}));
@@ -103,6 +109,7 @@ fn node_json_shapes() {
     );
     roundtrip::<AccountState>(json!({
         "sources": [],
+        "metaSources": [],
         "watchHistory": {},
         "musicState": null,
         "discoverCreators": [],

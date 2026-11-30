@@ -801,24 +801,32 @@ impl Channel {
             "indexer": true,
         }));
         let mut seen: HashSet<String> = HashSet::new();
+        seen.insert(self.primary_key.clone());
         if let Ok(entries) = self.view_prefix("writer/").await {
             for (full, value) in entries {
                 let key = full.get("writer/".len()..).unwrap_or_default().to_owned();
+                let meta: Value = decode_op(value).unwrap_or(Value::Null);
+                let alias = clean_text(meta.get("alias").and_then(Value::as_str), "");
+                if key == self.primary_key {
+                    if !alias.is_empty()
+                        && let Some(primary) = out.first_mut().and_then(Value::as_object_mut)
+                    {
+                        primary.insert("alias".to_owned(), Value::String(alias));
+                    }
+                    continue;
+                }
                 if !seen.insert(key.clone()) {
                     continue;
                 }
-                let meta: Value = decode_op(value).unwrap_or(Value::Null);
                 let role = meta
                     .get("role")
                     .and_then(Value::as_str)
                     .unwrap_or("writer")
                     .to_owned();
-                let alias = clean_text(meta.get("alias").and_then(Value::as_str), "");
-                let indexer = key == self.primary_key
-                    || meta
-                        .get("indexer")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
+                let indexer = meta
+                    .get("indexer")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
                 out.push(serde_json::json!({
                     "key": key,
                     "role": role,
@@ -881,10 +889,15 @@ impl Channel {
             .append(vec![Bytes::from(text.into_bytes())], !writable)
             .await
             .map_err(|error| ChannelError(error.to_string()))?;
-        self.auto
-            .updated()
-            .await
-            .map_err(|error| ChannelError(error.to_string()))?;
+        if writable {
+            self.auto
+                .updated()
+                .await
+                .map_err(|error| ChannelError(error.to_string()))?;
+        } else {
+            let _ = tokio::time::timeout(Duration::from_secs(5), self.auto.updated()).await;
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
             if self.auto.local.length() > before {
                 break;
@@ -894,8 +907,11 @@ impl Channel {
                     "Node closed before the write was durable".into(),
                 ));
             }
+            if !writable && tokio::time::Instant::now() >= deadline {
+                break;
+            }
             tokio::time::sleep(WRITE_POLL).await;
-            let _ = self.auto.update().await;
+            let _ = tokio::time::timeout(APPLIED_TIMEOUT, self.auto.update()).await;
         }
         self.sync_writer_cores().await;
         Ok(())

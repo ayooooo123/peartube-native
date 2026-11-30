@@ -273,14 +273,19 @@ pub struct Identity {
     pub vault_configured: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vault_locked: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub mnemonic: Option<String>,
     pub writers: Vec<Writer>,
     pub epoch: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub epoch_key: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub access_uri: Option<String>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecoveryPhrase {
+    pub mnemonic: String,
+    pub channel_key: String,
+    pub account_key: String,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Grant {

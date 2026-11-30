@@ -321,23 +321,46 @@ pub struct Music {
     pub title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artist: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mbid: Option<String>,
+    #[serde(rename = "dzAlbum", default, skip_serializing_if = "Option::is_none")]
+    pub dz_album: Option<String>,
 }
 
 /// `cleanMusic`: every value is free text a peer wrote, so it is clamped to `MAX_TITLE` and made
 /// well-formed here, once, on the way in. `None` when it says nothing.
 pub fn clean_music(music: Option<&Value>) -> Option<Music> {
+    let obj = music?.as_object()?;
     let field = |key: &str| {
-        music?
-            .get(key)?
+        obj.get(key)?
             .as_str()
             .filter(|text| !text.is_empty())
             .map(|text| truncate_utf16(text, MAX_TITLE))
     };
+    let mbid = obj
+        .get("mbid")
+        .and_then(Value::as_str)
+        .map(|raw| js_trim(raw).to_ascii_lowercase().replace('-', ""))
+        .filter(|s| is_hex(s, 32));
+    let dz_album = obj
+        .get("dzAlbum")
+        .and_then(|v| match v {
+            Value::String(s) => Some(js_trim(s).to_owned()),
+            Value::Number(n) => Some(n.to_string()),
+            _ => None,
+        })
+        .filter(|s| (1..=15).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit()));
     let music = Music {
         title: field("title"),
         artist: field("artist"),
+        mbid,
+        dz_album,
     };
-    (music.title.is_some() || music.artist.is_some()).then_some(music)
+    (music.title.is_some()
+        || music.artist.is_some()
+        || music.mbid.is_some()
+        || music.dz_album.is_some())
+    .then_some(music)
 }
 
 /// A blob pointer inside a video announcement.
@@ -1305,5 +1328,67 @@ mod tests {
         assert_eq!(out.chars().count(), 300);
         assert!(out.ends_with('\u{fffd}'));
         assert_eq!(utf16_len(&out), 300);
+    }
+
+    #[test]
+    fn clean_music_validates_mbid_and_dz_album() {
+        let valid_mbid = "0123456789abcdef0123456789ABCDEF";
+        let hyphenated = "01234567-89ab-cdef-0123-456789abcdef";
+
+        let cleaned = clean_music(Some(&serde_json::json!({
+            "title": "Song",
+            "artist": "Band",
+            "mbid": format!("  {valid_mbid}  "),
+            "dzAlbum": "  123456789  "
+        })))
+        .expect("valid music");
+        assert_eq!(cleaned.title.as_deref(), Some("Song"));
+        assert_eq!(cleaned.artist.as_deref(), Some("Band"));
+        assert_eq!(
+            cleaned.mbid.as_deref(),
+            Some("0123456789abcdef0123456789abcdef")
+        );
+        assert_eq!(cleaned.dz_album.as_deref(), Some("123456789"));
+
+        let serialized = serde_json::to_value(&cleaned).expect("serialize");
+        assert_eq!(serialized["dzAlbum"], "123456789");
+        assert_eq!(serialized["mbid"], "0123456789abcdef0123456789abcdef");
+
+        // Hyphenated UUID and numeric dzAlbum alone are accepted.
+        let id_only = clean_music(Some(&serde_json::json!({
+            "mbid": hyphenated,
+            "dzAlbum": 42u64
+        })))
+        .expect("ids only");
+        assert_eq!(id_only.title, None);
+        assert_eq!(id_only.artist, None);
+        assert_eq!(
+            id_only.mbid.as_deref(),
+            Some("0123456789abcdef0123456789abcdef")
+        );
+        assert_eq!(id_only.dz_album.as_deref(), Some("42"));
+
+        // Invalid mbid (wrong length, non-hex) and invalid dzAlbum (0 digits, 16 digits, non-digit).
+        assert_eq!(
+            clean_music(Some(&serde_json::json!({
+                "mbid": "0123456789abcdef",
+                "dzAlbum": "abc123"
+            }))),
+            None
+        );
+        assert_eq!(
+            clean_music(Some(&serde_json::json!({
+                "mbid": "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+                "dzAlbum": "1234567890123456"
+            }))),
+            None
+        );
+        assert_eq!(
+            clean_music(Some(&serde_json::json!({
+                "mbid": "",
+                "dzAlbum": ""
+            }))),
+            None
+        );
     }
 }

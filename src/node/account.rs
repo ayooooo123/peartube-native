@@ -138,13 +138,19 @@ pub struct AccountClaimResult {
 #[serde(rename_all = "camelCase")]
 pub struct AccountState {
     pub sources: Vec<Value>,
+    #[serde(default)]
+    pub meta_sources: Vec<Value>,
     pub watch_history: Map<String, Value>,
     pub music_state: Option<Value>,
     pub discover_creators: Vec<Value>,
     pub access_keys: Map<String, Value>,
     pub soulseek: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_config: Option<Value>,
     pub visited_shelves: Vec<Value>,
     pub network_prefs: Option<Value>,
+    #[serde(default)]
+    pub album_art: Map<String, Value>,
     pub raw: Map<String, Value>,
 }
 
@@ -226,6 +232,8 @@ fn group_account_records(decrypted: Vec<(String, Value, u64, u64, String)>) -> A
         );
         if k.starts_with("source:") {
             out.sources.push(v);
+        } else if k.starts_with("meta:") {
+            out.meta_sources.push(v);
         } else if let Some(rest) = k.strip_prefix("watch:") {
             out.watch_history.insert(rest.to_owned(), v);
         } else if k == "music:state" {
@@ -236,10 +244,14 @@ fn group_account_records(decrypted: Vec<(String, Value, u64, u64, String)>) -> A
             out.access_keys.insert(rest.to_owned(), v);
         } else if k == "soulseek:config" {
             out.soulseek = Some(v);
+        } else if k == "external:config" {
+            out.external_config = Some(v);
         } else if k.starts_with("shelf:") {
             out.visited_shelves.push(v);
         } else if k == "prefs:network" {
             out.network_prefs = Some(v);
+        } else if let Some(rest) = k.strip_prefix("art:") {
+            out.album_art.insert(rest.to_owned(), v);
         }
     }
     out
@@ -675,8 +687,11 @@ impl AccountSync {
             let served = std::mem::take(&mut st.served);
             st.pending_nonces.clear();
             st.auth_peers.clear();
-            let writer_cores: Vec<Session> =
-                st.writer_cores.drain().map(|(_, session)| session).collect();
+            let writer_cores: Vec<Session> = st
+                .writer_cores
+                .drain()
+                .map(|(_, session)| session)
+                .collect();
             let bee = st.bee.take();
             let wakeup = st.wakeup.take();
             let store = st.store.take();
@@ -689,11 +704,8 @@ impl AccountSync {
             let net = self.host.network();
             net.release_lan_topic(ACCOUNT_LAN_TOPIC_ID);
             if !self.host.closing() {
-                let _ = tokio::time::timeout(
-                    Duration::from_secs(2),
-                    net.swarm().leave(topic),
-                )
-                .await;
+                let _ =
+                    tokio::time::timeout(Duration::from_secs(2), net.swarm().leave(topic)).await;
             }
         }
         for c in writer_cores {
@@ -791,14 +803,17 @@ impl AccountSync {
         };
 
         let is_existing_founder = has_local && local_hex == target_acc_key;
+        let is_channel_founder = !self.opts.join
+            && id_vault
+                .as_ref()
+                .is_some_and(|v| !founded.is_empty() && founded == v.channel_key);
         let is_new_founder = !has_local
             && !self.opts.join
             && !self.opts.has_tracker
-            && (founded.is_empty()
-                || id_vault
-                    .as_ref()
-                    .is_some_and(|v| founded == v.channel_key));
-        let use_founder = !can_blind && id_vault.is_some() && (is_existing_founder || is_new_founder);
+            && (founded.is_empty() || is_channel_founder);
+        let use_founder = !can_blind
+            && id_vault.is_some()
+            && (is_existing_founder || is_channel_founder || is_new_founder);
 
         let weak = self.weak.clone();
         let apply = AccountApply::new(target_acc_key.clone())
@@ -947,13 +962,21 @@ impl AccountSync {
         bee.append(vec![Bytes::from(text.into_bytes())], !writable)
             .await
             .map_err(|e| e.to_string())?;
-        bee.updated().await.map_err(|e| e.to_string())?;
+        if writable {
+            bee.updated().await.map_err(|e| e.to_string())?;
+        } else {
+            let _ = tokio::time::timeout(Duration::from_secs(5), bee.updated()).await;
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         while bee.local.length() <= before {
             if self.host.closing() || lock(&self.state).bee.is_none() {
                 return Err("Account sync closed before write was durable".to_owned());
             }
+            if !writable && tokio::time::Instant::now() >= deadline {
+                break;
+            }
             tokio::time::sleep(WRITE_POLL).await;
-            let _ = bee.update().await;
+            let _ = tokio::time::timeout(APPLIED_TIMEOUT, bee.update()).await;
         }
         self.sync_writer_cores().await;
         self.notify_change();
@@ -987,7 +1010,8 @@ impl AccountSync {
             return Err("Vault is locked".to_owned());
         };
         let acc_key = lock(&self.state).account_key.clone();
-        let slot_key = match derive_account_slot_key(&id_vault.account_encryption_key, logical_key) {
+        let slot_key = match derive_account_slot_key(&id_vault.account_encryption_key, logical_key)
+        {
             Ok(s) => s,
             Err(err) => {
                 id_vault.zeroize();
@@ -1031,7 +1055,8 @@ impl AccountSync {
             return Err("Vault is locked".to_owned());
         };
         let acc_key = lock(&self.state).account_key.clone();
-        let slot_key = match derive_account_slot_key(&id_vault.account_encryption_key, logical_key) {
+        let slot_key = match derive_account_slot_key(&id_vault.account_encryption_key, logical_key)
+        {
             Ok(s) => s,
             Err(err) => {
                 id_vault.zeroize();
@@ -1228,10 +1253,7 @@ impl AccountSync {
                         .and_then(Value::as_str)
                         .or_else(|| rec.get("id").and_then(Value::as_str));
                     if let Some(entry_key) = entry_key {
-                        let id = rec
-                            .get("id")
-                            .and_then(Value::as_str)
-                            .unwrap_or(entry_key);
+                        let id = rec.get("id").and_then(Value::as_str).unwrap_or(entry_key);
                         let position_ms = json_u64(rec.get("positionMs"))
                             .or_else(|| json_u64(rec.get("posMs")))
                             .unwrap_or(0);
@@ -1256,5 +1278,78 @@ impl AccountSync {
                 _ => {}
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn group_account_records_separates_meta_sources() {
+        let state = group_account_records(vec![
+            (
+                "source:aaa".to_owned(),
+                json!({ "key": "aaa", "alias": "Movies" }),
+                1,
+                100,
+                "w1".to_owned(),
+            ),
+            (
+                "meta:bbb".to_owned(),
+                json!({ "key": "bbb", "title": "Meta" }),
+                2,
+                101,
+                "w1".to_owned(),
+            ),
+            (
+                "watch:tt1".to_owned(),
+                json!({ "posMs": 5000 }),
+                3,
+                102,
+                "w1".to_owned(),
+            ),
+        ]);
+        assert_eq!(state.sources.len(), 1);
+        assert_eq!(state.sources[0]["key"], "aaa");
+        assert_eq!(state.meta_sources.len(), 1);
+        assert_eq!(state.meta_sources[0]["key"], "bbb");
+        assert_eq!(state.watch_history["tt1"]["posMs"], 5000);
+        assert!(state.raw.contains_key("meta:bbb"));
+    }
+
+    #[test]
+    fn group_account_records_groups_album_art() {
+        let state = group_account_records(vec![
+            (
+                "art:album:deadbeef".to_owned(),
+                json!({ "url": "https://img.example/cover.jpg", "updatedAt": 1234 }),
+                1,
+                100,
+                "w1".to_owned(),
+            ),
+            (
+                "art:mb:0123456789abcdef0123456789abcdef".to_owned(),
+                json!({ "url": "https://img.example/mb.jpg" }),
+                2,
+                101,
+                "w1".to_owned(),
+            ),
+        ]);
+        assert_eq!(state.album_art.len(), 2);
+        assert_eq!(
+            state.album_art["album:deadbeef"]["url"],
+            "https://img.example/cover.jpg"
+        );
+        assert_eq!(
+            state.album_art["mb:0123456789abcdef0123456789abcdef"]["url"],
+            "https://img.example/mb.jpg"
+        );
+        assert!(state.raw.contains_key("art:album:deadbeef"));
+        let serialized = serde_json::to_value(&state).expect("serialize");
+        assert_eq!(
+            serialized["albumArt"]["album:deadbeef"]["url"],
+            "https://img.example/cover.jpg"
+        );
     }
 }

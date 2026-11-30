@@ -61,10 +61,12 @@ const node = {
   }),
   unpublishSource: async key => ({ unpublished: true, key }),
   openUri: async () => ({ action: 'watch', entry: MOVIE }),
-  identity: async ({ revealMnemonic } = {}) => (revealMnemonic ? { ...IDENTITY, mnemonic: 'a b c' } : IDENTITY),
+  identity: async () => IDENTITY,
+  generateRecoveryPhrase: wordCount => ({ mnemonic: 'a b c', channelKey: 'chan', accountKey: 'acc', wordCount }),
   grantWriter: async (writer, { role, alias }) => ({ granted: true, writer, role, alias }),
   revokeWriter: async (writer, { purgeEntries }) => ({ revoked: true, writer, purgeEntries }),
   rotateEpoch: async () => ({ epoch: 2, epochKey: 'ek', accessUri: 'pear://access' }),
+  claimWithSeed: async () => ({ claimed: true, reopenNeeded: false, channel: 'chan' }),
   claimWithMnemonic: async () => ({ claimed: true, reopenNeeded: false, channel: 'chan' }),
   clearCache: async () => ({ clearedBytes: 1, reclaimedBytes: 2 })
 }

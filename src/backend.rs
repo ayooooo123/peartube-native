@@ -555,6 +555,13 @@ impl crate::node::Node for MissingNode {
     ) -> Result<crate::node::api::Revoke, Self::Error> {
         match *self {}
     }
+    async fn claim_with_seed(
+        &self,
+        _master_seed: &str,
+        _alias: &str,
+    ) -> Result<crate::node::api::Claim, Self::Error> {
+        match *self {}
+    }
     async fn claim_with_mnemonic(
         &self,
         _mnemonic: &str,

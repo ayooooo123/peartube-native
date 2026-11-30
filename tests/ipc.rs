@@ -376,6 +376,18 @@ mod fake {
         ) -> Result<Revoke, FakeError> {
             Ok(self.typed("revoke"))
         }
+        async fn claim_with_seed(
+            &self,
+            _master_seed: &str,
+            _alias: &str,
+        ) -> Result<Claim, FakeError> {
+            Ok(Claim {
+                claimed: true,
+                reopen_needed: false,
+                channel: String::new(),
+                writer: None,
+            })
+        }
         async fn claim_with_mnemonic(
             &self,
             _mnemonic: &str,

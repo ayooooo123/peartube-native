@@ -150,6 +150,10 @@ fn mnemonic_of(case: &Value) -> Option<String> {
     case["mnemonic"].as_str().map(str::to_owned)
 }
 
+fn master_seed_of(case: &Value) -> Option<String> {
+    case["masterSeed"].as_str().map(str::to_owned)
+}
+
 fn open(
     dir: &Path,
     case: &Value,
@@ -159,6 +163,7 @@ fn open(
     let opened = Identity::new(IdentityContext {
         storage: dir.to_path_buf(),
         mnemonic: mnemonic_of(case),
+        master_seed: master_seed_of(case),
         vault_key: None,
         channel,
     })
@@ -182,6 +187,11 @@ fn run_step(
             step["alias"].as_str().unwrap_or_default(),
         ))
         .map_err(|error| error.message().to_owned()),
+        "claimSeed" => block_on(identity.claim_with_seed(
+            step["seed"].as_str().expect("seed"),
+            step["alias"].as_str().unwrap_or_default(),
+        ))
+        .map_err(|error| error.message().to_owned()),
         "rotate" => block_on(identity.rotate_epoch()).map_err(|error| error.message().to_owned()),
         "addAccessKey" => block_on(identity.add_access_key(&step["request"]))
             .map_err(|error| error.message().to_owned()),
@@ -190,7 +200,7 @@ fn run_step(
             Ok(json!({
                 "channelKey": vault.channel_key,
                 "ownerPublicKey": vault.owner_public_key,
-                "mnemonic": vault.mnemonic,
+                "masterSeed": vault.master_seed_hex(),
             }))
         }
         "save" => identity
@@ -206,7 +216,7 @@ fn run_step(
             Some(vault) => json!({
                 "channelKey": vault.channel_key,
                 "ownerPublicKey": vault.owner_public_key,
-                "mnemonic": vault.mnemonic,
+                "masterSeed": vault.master_seed_hex(),
             }),
             None => Value::Null,
         }),
@@ -334,6 +344,7 @@ fn rust_written_identity_files_load_in_js() {
         let mut entry = Map::new();
         entry.insert("dir".to_owned(), json!(dir.to_str().expect("utf-8 path")));
         entry.insert("mnemonic".to_owned(), case["mnemonic"].clone());
+        entry.insert("masterSeed".to_owned(), case["masterSeed"].clone());
         entry.insert("channel".to_owned(), case["channel"].clone());
         entry.insert("value".to_owned(), reloaded(&dir, case));
         entries.push(Value::Object(entry));
@@ -353,4 +364,105 @@ fn rust_written_identity_files_load_in_js() {
         String::from_utf8_lossy(&output.stderr)
     );
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn master_seed_only_storage_and_legacy_vault_migration() {
+    use peartube_native::mnemonic::derive_identity;
+    use peartube_native::vault::{VaultManager, VaultMetadata};
+
+    const PHRASE: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+    let expected = derive_identity(PHRASE).expect("derive");
+    let expected_seed = expected.master_seed_hex();
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    // 1. Legacy plaintext identity.json with `mnemonic` auto-migrates to `masterSeed`-only.
+    fs::write(
+        dir.path().join("identity.json"),
+        serde_json::to_string_pretty(&json!({
+            "mnemonic": PHRASE,
+            "founded": "",
+            "accessKeys": {}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let channel = MockChannel::from_config(&json!({ "primaryKey": expected.channel_key }));
+    let mut id = Identity::new(IdentityContext {
+        storage: dir.path().to_path_buf(),
+        mnemonic: None,
+        master_seed: None,
+        vault_key: None,
+        channel: channel.clone(),
+    })
+    .expect("open legacy identity.json");
+    assert!(id.is_dirty(), "legacy mnemonic should mark identity dirty");
+    assert_eq!(id.id_vault().unwrap().master_seed_hex(), expected_seed);
+    id.save_identity().expect("save migrated");
+    let saved: Value =
+        serde_json::from_str(&fs::read_to_string(dir.path().join("identity.json")).unwrap())
+            .unwrap();
+    assert_eq!(saved["masterSeed"], expected_seed);
+    assert!(saved.get("mnemonic").is_none());
+
+    // identity(true) never returns `mnemonic`.
+    let view = block_on(id.identity(true)).expect("identity");
+    assert_eq!(view["mnemonicSet"], true);
+    assert!(view.get("mnemonic").is_none());
+
+    // 2. switch_master_seed validates 64-hex and persists only `masterSeed`.
+    let bad = id.switch_master_seed("not-hex");
+    assert_eq!(
+        bad.unwrap_err().message(),
+        "Master seed must be 64 hex characters"
+    );
+    let other_seed = "ab".repeat(32);
+    id.switch_master_seed(&other_seed).expect("switch seed");
+    assert_eq!(id.id_vault().unwrap().master_seed_hex(), other_seed);
+    let saved2: Value =
+        serde_json::from_str(&fs::read_to_string(dir.path().join("identity.json")).unwrap())
+            .unwrap();
+    assert_eq!(saved2["masterSeed"], other_seed);
+    assert!(saved2.get("mnemonic").is_none());
+
+    // 3. Legacy encrypted vault.enc with `mnemonic` auto-migrates to `masterSeed`-only on unlock.
+    let vdir = tempfile::tempdir().expect("vault tempdir");
+    let mut vm = VaultManager::new(vdir.path());
+    let setup = vm
+        .setup(
+            &json!({ "mnemonic": PHRASE, "accessKeys": {} }),
+            VaultMetadata {
+                channel_key: expected.channel_key.clone(),
+                owner_public_key: expected.owner_public_key.clone(),
+                founded: expected.channel_key.clone(),
+                seal_public_key: expected.seal_public_key_hex.clone(),
+            },
+            "",
+            Some(&json!({
+                "kind": "passphrase",
+                "label": "Pass",
+                "passphrase": "secret pass",
+                "iterations": 10_000
+            })),
+        )
+        .expect("setup legacy vault");
+    let mut vid = Identity::new(IdentityContext {
+        storage: vdir.path().to_path_buf(),
+        mnemonic: None,
+        master_seed: None,
+        vault_key: None,
+        channel,
+    })
+    .expect("open locked vault");
+    assert!(vid.is_vault_locked());
+    vid.unlock_vault(&json!({ "vmkHex": setup.vmk_hex }))
+        .expect("unlock legacy vault");
+    assert_eq!(vid.id_vault().unwrap().master_seed_hex(), expected_seed);
+    // Re-open raw VaultManager to verify the decrypted payload now stores `masterSeed` and NOT `mnemonic`.
+    let mut vm2 = VaultManager::new(vdir.path());
+    let decrypted = vm2
+        .unlock(&json!({ "vmkHex": setup.vmk_hex }))
+        .expect("decrypt migrated vault");
+    assert_eq!(decrypted["masterSeed"], expected_seed);
+    assert!(decrypted.get("mnemonic").is_none());
 }

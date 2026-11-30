@@ -24,6 +24,12 @@ use crate::app_settings::{js_string, js_truthy};
 use crate::cast::adapters::NodePeer;
 use crate::cast::traits::CastPeer;
 use crate::cast::{CastController, ControllerOptions};
+use crate::external::bridge::{
+    CoreExternalAcquirer, CoreExternalNode, ExternalHttpOpen, LiveExternalSettings,
+};
+use crate::external::store::ExternalStore;
+use crate::external::torrent::open_embedded_torrent_resolver;
+use crate::external::{ExternalAcquirer, ExternalHost, ExternalNode, ExternalOptions};
 use crate::http::{self, Api, ApiServer, BlobAddr, HttpError, Options};
 use crate::mirror::{
     ArtFeed, ArtPictures, LocalMirrorFiles, MirrorConfig, MirrorHost, MirrorOptions,
@@ -54,6 +60,7 @@ struct Open {
     /// `mirrorStarting`: true once the host's start runs have ended, or a close has ended them.
     started: tokio::sync::watch::Receiver<bool>,
     changes: tokio::task::JoinHandle<()>,
+    account_sync: tokio::task::JoinHandle<()>,
     replication: Replication,
     /// The files global search may offer.
     media_check: Arc<crate::media_check::MediaCheck>,
@@ -96,6 +103,8 @@ struct Inner {
     /// `privateGuard`: the forwarder for other peers' private routing, with the settings it runs.
     guard: Arc<Mutex<Option<(String, PrivateGuard)>>>,
     p2p_only_metadata: Arc<AtomicBool>,
+    external: Arc<ExternalHost>,
+    external_settings: Arc<LiveExternalSettings>,
     retry_pending: AtomicBool,
     shutdown_state: AtomicU8,
 }
@@ -145,8 +154,53 @@ impl Relay {
             env.get("PEARTUBE_ALLOW_PRIVATE_URLS").map(String::as_str),
             Some("1" | "true")
         );
+        let private_routing = js_truthy(&settings.lock().await.get("privateRouting"));
+        let initial_torrent_cfg = ExternalStore::open(&storage).get().torrent;
+        let torrent_resolver =
+            open_embedded_torrent_resolver(&storage, &initial_torrent_cfg, private_routing)
+                .await
+                .map_err(|e| format!("torrent engine: {e}"))?;
+        let external_settings =
+            LiveExternalSettings::new(p2p_only_metadata.clone(), cinemeta.clone());
         let relay = Arc::new_cyclic(|weak: &std::sync::Weak<Inner>| {
             let weak = weak.clone();
+            let external = ExternalHost::open(ExternalOptions {
+                storage: storage.clone(),
+                node: {
+                    let weak = weak.clone();
+                    Arc::new(move || {
+                        weak.upgrade()
+                            .and_then(|inner| inner.api.node())
+                            .map(|n| Arc::new(CoreExternalNode(n)) as Arc<dyn ExternalNode>)
+                    })
+                },
+                acquirer: {
+                    let weak = weak.clone();
+                    Arc::new(move || {
+                        weak.upgrade().and_then(|inner| {
+                            inner
+                                .acquirer
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .clone()
+                                .map(|a| {
+                                    Arc::new(CoreExternalAcquirer(a)) as Arc<dyn ExternalAcquirer>
+                                })
+                        })
+                    })
+                },
+                settings: external_settings.clone(),
+                native_torrent_resolver: Some(torrent_resolver),
+                allow_private_urls,
+                onchange: Some({
+                    let weak = weak.clone();
+                    Arc::new(move || {
+                        if let Some(inner) = weak.upgrade() {
+                            Relay(inner).notify("update");
+                        }
+                    })
+                }),
+            });
             let jobs_file = storage.join("jobs.json");
             let options = Options {
                 api_token: env
@@ -303,6 +357,7 @@ impl Relay {
                         })
                     },
                 )),
+                external: Some(external.clone()),
             };
             Inner {
                 env: env.clone(),
@@ -319,6 +374,8 @@ impl Relay {
                 extra: extra.clone(),
                 guard: guard.clone(),
                 p2p_only_metadata: p2p_only_metadata.clone(),
+                external,
+                external_settings,
                 retry_pending: AtomicBool::new(false),
                 shutdown_state: AtomicU8::new(RUNNING),
             }
@@ -417,6 +474,7 @@ impl Relay {
         let mut open = self.0.open.lock().await;
         self.close_locked(&mut open, host.as_ref()).await;
         self.stop_guard().await;
+        self.0.external.shutdown().await;
         // Still holding the node lock: nothing that arrives behind this stop may reopen storage.
         self.0.shutdown_state.store(STOPPED, Ordering::SeqCst);
     }
@@ -480,7 +538,12 @@ impl Relay {
     }
 
     async fn stop_guard(&self) {
-        let running = self.0.guard.lock().unwrap().take();
+        let running = self
+            .0
+            .guard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
         if let Some((_, guard)) = running {
             let _ = guard.close().await;
         }
@@ -538,8 +601,7 @@ impl Relay {
         self.0
             .p2p_only_metadata
             .store(p2p_only_meta, Ordering::Release);
-        let vault_key = crate::vault::read_relay_env_vmk(&self.0.env)
-            .map_err(|e| e.to_string())?;
+        let vault_key = crate::vault::read_relay_env_vmk(&self.0.env).map_err(|e| e.to_string())?;
         let mut options = json!({
             "storage": self.0.storage.display().to_string(),
             "tracker": non_empty(text(&cfg("channel"))),
@@ -548,6 +610,8 @@ impl Relay {
             "allowedPeers": list("allowedPeers"),
             // The blob server stays on loopback; clients stream through /v1/blob on the API port.
             "privateRouting": js_truthy(&cfg("privateRouting")),
+            "shareMagnetIndex": self.0.external.capabilities().p2p_magnet_index
+                && !js_truthy(&cfg("privateRouting")),
             "relayThrough": list("relayThrough"),
             "metaSources": cfg("metaSources"),
             "p2pOnlyMetadata": p2p_only_meta,
@@ -648,15 +712,18 @@ impl Relay {
             Arc::new(UbitPages {
                 ubit: ubit_bin(&self.0.env),
             }),
-            Arc::new(HyperHttp {
-                allow_private_urls: matches!(
-                    self.0
-                        .env
-                        .get("PEARTUBE_ALLOW_PRIVATE_URLS")
-                        .map(String::as_str),
-                    Some("1" | "true")
-                ),
-            }),
+            Arc::new(ExternalHttpOpen::new(
+                Arc::downgrade(&self.0.external),
+                HyperHttp {
+                    allow_private_urls: matches!(
+                        self.0
+                            .env
+                            .get("PEARTUBE_ALLOW_PRIVATE_URLS")
+                            .map(String::as_str),
+                        Some("1" | "true")
+                    ),
+                },
+            )),
             Arc::new(NodeStreams),
             Arc::new(OsRandom),
             AcquireOptions {
@@ -813,6 +880,15 @@ impl Relay {
                 kick.notify_one();
             }
         });
+        self.0.external.sync_from_account().await;
+        self.0.external.apply_torrent_config().await;
+        let mut acc_rx = node.on_account_change();
+        let ext_sync = self.0.external.clone();
+        let account_sync = tokio::spawn(async move {
+            while acc_rx.changed().await.is_ok() {
+                ext_sync.sync_from_account().await;
+            }
+        });
         let auto_mirror: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>> =
             Arc::new(Mutex::new(None));
         self.trigger_auto_mirror_metadata(&node, &auto_mirror).await;
@@ -822,6 +898,7 @@ impl Relay {
             mirror,
             started,
             changes,
+            account_sync,
             replication,
             media_check,
             auto_mirror,
@@ -896,6 +973,7 @@ impl Relay {
             mirror,
             started,
             changes,
+            account_sync,
             replication,
             media_check: _,
             auto_mirror,
@@ -924,6 +1002,7 @@ impl Relay {
         *self.0.acquirer.lock().unwrap() = None;
         acquirer.close();
         changes.abort();
+        account_sync.abort();
         self.0.api.clear_node();
         self.0.api.set_blob(None);
         if let Err(error) = node.close().await {
@@ -1028,6 +1107,11 @@ impl Relay {
         }
         self.apply_meta_settings(&node, &changed, &auto_mirror)
             .await;
+        if has(&["cinemetaUrl"]) {
+            self.0
+                .external_settings
+                .set_cinemeta_url(&text(&self.cfg("cinemetaUrl").await));
+        }
         // `await mirrorStarting`: these changes go to the plugins, which must have started.
         let convert = has(&["rechunk"]) && js_truthy(&self.cfg("rechunk").await);
         if convert
@@ -1101,31 +1185,66 @@ impl Relay {
         Ok(())
     }
 
-    async fn recover_mnemonic(&self, mnemonic: String, alias: String) -> Result<Value, HttpError> {
+    async fn recover_mnemonic(
+        &self,
+        mut secret: String,
+        alias: String,
+    ) -> Result<Value, HttpError> {
+        use zeroize::Zeroize;
         let node = self
             .0
             .api
             .node()
             .ok_or_else(|| HttpError::new(503, "Node still starting"))?;
-        let claim = node
-            .claim_with_mnemonic(&mnemonic, &alias)
-            .await
-            .map_err(|e| HttpError::new(400, e.to_string()))?;
+        let mut trimmed = secret.trim().to_lowercase();
+        let is_seed = crate::protocol::is_hex64(&trimmed);
+        let claim = if is_seed {
+            node.claim_with_seed(&trimmed, &alias)
+                .await
+                .map_err(|e| HttpError::new(400, e.to_string()))
+        } else {
+            node.claim_with_mnemonic(&secret, &alias)
+                .await
+                .map_err(|e| HttpError::new(400, e.to_string()))
+        };
+        let claim = match claim {
+            Ok(claim) => claim,
+            Err(err) => {
+                trimmed.zeroize();
+                secret.zeroize();
+                return Err(err);
+            }
+        };
         if claim.reopen_needed {
             // Finish reopening if the client leaves. The later claim may need a peer;
             // leave that wait with the request so it can release the identity lock.
             let patch = json!({ "channel": claim.channel });
             let relay = self.clone();
-            http::finish_node_change(async move {
+            let reopen = http::finish_node_change(async move {
                 let _ = relay.0.settings.lock().await.update(&patch);
                 relay.reopen().await
             })
-            .await?
-            .map_err(|e| HttpError::new(500, e))?;
+            .await;
+            let reopen = match reopen {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(e)) => Err(HttpError::new(500, e)),
+                Err(e) => Err(e),
+            };
+            if let Err(err) = reopen {
+                trimmed.zeroize();
+                secret.zeroize();
+                return Err(err);
+            }
             if let Some(node) = self.0.api.node() {
-                let _ = node.claim_with_mnemonic(&mnemonic, &alias).await;
+                if is_seed {
+                    let _ = node.claim_with_seed(&trimmed, &alias).await;
+                } else {
+                    let _ = node.claim_with_mnemonic(&secret, &alias).await;
+                }
             }
         }
+        trimmed.zeroize();
+        secret.zeroize();
         self.notify("update");
         match self.0.api.node() {
             Some(node) => node

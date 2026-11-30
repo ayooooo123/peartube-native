@@ -11,7 +11,9 @@ pub mod pairing;
 pub mod protocol;
 
 pub use mnemonic::{
-    Identity, MnemonicError, derive_identity, seal_for_public_key, unseal_with_keypair,
+    Identity, MnemonicError, derive_identity, derive_identity_from_seed,
+    derive_identity_from_seed_hex, generate_recovery_phrase, mnemonic_to_master_seed,
+    seal_for_public_key, unseal_with_keypair,
 };
 pub use protocol::{ParsedUri, UriError};
 pub mod acquire;
@@ -21,12 +23,17 @@ pub mod app_settings;
 pub mod art;
 pub mod backend;
 pub mod discover;
+pub mod discover_channels;
+pub mod discover_platforms;
+pub mod discover_video;
+pub mod external;
 pub mod hiverelay;
 pub mod http;
 pub mod identify;
 pub mod identity;
 pub mod ipc;
 pub mod lifecycle;
+pub mod magnet_index;
 pub mod media_check;
 pub mod mirror;
 pub mod node;
@@ -42,6 +49,7 @@ mod suspend;
 pub mod tags;
 pub mod traffic;
 pub mod vault;
+pub mod virtual_webm;
 pub mod wire {
     include!(concat!(env!("OUT_DIR"), "/peartube_wire.rs"));
 }

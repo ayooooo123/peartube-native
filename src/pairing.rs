@@ -433,14 +433,14 @@ mod tests {
     fn js_cross_engine_parity_vectors() {
         // Vectors generated directly from peartube/src/pairing.js and peartube/src/protocol.js.
         let session_id: [u8; 16] = hex_decode("00112233445566778899aabbccddeeff")
-            .unwrap()
+            .expect("session_id hex")
             .try_into()
-            .unwrap();
+            .expect("session_id len");
         let invite_secret: [u8; 32] =
             hex_decode("0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20")
-                .unwrap()
+                .expect("invite_secret hex")
                 .try_into()
-                .unwrap();
+                .expect("invite_secret len");
         let peer_key = "aa".repeat(32);
 
         let inv = create_pair_invite(
