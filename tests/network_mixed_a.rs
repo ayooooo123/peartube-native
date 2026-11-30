@@ -762,9 +762,11 @@ fn rust_acquire_before_first_sync_survives_a_restart() {
     let mut js = Js::spawn(3);
     let bootstrap = js.bootstrap();
     let isolated = js.call("testnet", json!({"size": 3}))["bootstrap"].clone();
-    let _a = js.call("node", json!({"name": "a", "bootstrap": bootstrap}));
-    let identity = js.call("identity", json!({"name": "a", "revealMnemonic": true}));
-    let mnemonic = identity["mnemonic"].as_str().expect("mnemonic").to_owned();
+    let mnemonic = peartube_native::mnemonic::generate_mnemonic(12);
+    let _a = js.call(
+        "node",
+        json!({"name": "a", "bootstrap": bootstrap, "mnemonic": mnemonic}),
+    );
 
     let storage = tempdir("restart-rust");
     let mut node = rust_node(
@@ -839,9 +841,11 @@ fn js_acquire_before_first_sync_survives_a_restart() {
     let mut js = Js::spawn(3);
     let bootstrap = js.bootstrap();
     let isolated = js.call("testnet", json!({"size": 3}))["bootstrap"].clone();
-    let a = js.call("node", json!({"name": "a", "bootstrap": bootstrap}));
-    let identity = js.call("identity", json!({"name": "a", "revealMnemonic": true}));
-    let mnemonic = identity["mnemonic"].as_str().expect("mnemonic").to_owned();
+    let mnemonic = peartube_native::mnemonic::generate_mnemonic(12);
+    let a = js.call(
+        "node",
+        json!({"name": "a", "bootstrap": bootstrap, "mnemonic": mnemonic}),
+    );
 
     let dir = tempdir("restart-js");
     let jobs = dir.join("jobs.json");

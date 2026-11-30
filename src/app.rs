@@ -1141,6 +1141,8 @@ where
             .await
             .map_err(|error| error.to_string())?;
         self.attach_node(node.clone(), Owner::App).await;
+        let vault = node.vault_status().await;
+        self.send(AppEvent::Vault { vault });
         node.set_cache_max_bytes(options.cache_max_gb * 1e9).await;
         self.lan_wanted = options.lan;
         self.move_lan().await;

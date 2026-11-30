@@ -45,6 +45,7 @@ const node = {
   rotateEpoch: async () => clone(fixtures.epoch),
   clearCache: async () => clone(fixtures.cacheCleared),
   openUri: async () => clone(fixtures.openUri),
+  vaultStatus: () => ({ configured: false, locked: false, channelKey: '', ownerPublicKey: '', sealPublicKey: '', slots: [], pendingCount: 0 }),
   close: async () => {}
 }
 

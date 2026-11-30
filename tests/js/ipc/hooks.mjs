@@ -15,7 +15,9 @@ const shared = {
 }
 
 const fromWorklet = {
+  './addons.js': './stubs/bare-process.mjs',
   '../src/index.js': './stubs/index.mjs',
+  '../src/mnemonic.js': './stubs/mnemonic.mjs',
   '../src/http.js': './stubs/http.mjs',
   '../src/peer-api.js': './stubs/peer-api.mjs',
   '../src/lan.js': './stubs/lan.mjs',

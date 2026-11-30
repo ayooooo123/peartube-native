@@ -984,13 +984,26 @@ async fn external_torrent_http_performance_benchmarks() {
         t_stat.cache_bytes
     );
 
-    assert!(startup_ms <= 3000, "startup_ms {startup_ms} > 3000 ms");
+    let max_startup_ms: u128 = if cfg!(debug_assertions) { 15_000 } else { 3000 };
+    let max_ext_startup_ms: u128 = if cfg!(debug_assertions) { 5000 } else { 1000 };
+    let max_seek_ms: u128 = if cfg!(debug_assertions) { 10_000 } else { 3000 };
+    let min_mib_per_sec: f64 = if cfg!(debug_assertions) { 1.0 } else { 5.0 };
     assert!(
-        prefer_ext_startup_ms <= 1000,
-        "prefer_ext_startup_ms {prefer_ext_startup_ms} > 1000 ms"
+        startup_ms <= max_startup_ms,
+        "startup_ms {startup_ms} > {max_startup_ms} ms"
     );
-    assert!(seek_ms <= 3000, "seek_ms {seek_ms} > 3000 ms");
-    assert!(mib_per_sec >= 5.0, "seq_mib_s {mib_per_sec:.2} < 5.0 MiB/s");
+    assert!(
+        prefer_ext_startup_ms <= max_ext_startup_ms,
+        "prefer_ext_startup_ms {prefer_ext_startup_ms} > {max_ext_startup_ms} ms"
+    );
+    assert!(
+        seek_ms <= max_seek_ms,
+        "seek_ms {seek_ms} > {max_seek_ms} ms"
+    );
+    assert!(
+        mib_per_sec >= min_mib_per_sec,
+        "seq_mib_s {mib_per_sec:.2} < {min_mib_per_sec:.1} MiB/s"
+    );
 
     mock_srv.abort();
     server.close().await;

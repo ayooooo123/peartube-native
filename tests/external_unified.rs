@@ -793,8 +793,19 @@ async fn rust_multi_file_stremio_and_torznab_distinct_ids_and_resolve_file_idx()
         .await
         .expect("create multi-file torrent");
     assert_eq!(artifact.files.len(), 2);
-    assert_eq!(artifact.files[0].1, "MultiFile.S01E01.mkv");
-    assert_eq!(artifact.files[1].1, "MultiFile.S01E02.mkv");
+    let ep1_idx = artifact
+        .files
+        .iter()
+        .find(|(_, name, _)| name == "MultiFile.S01E01.mkv")
+        .expect("S01E01 in torrent")
+        .0;
+    let ep2_idx = artifact
+        .files
+        .iter()
+        .find(|(_, name, _)| name == "MultiFile.S01E02.mkv")
+        .expect("S01E02 in torrent")
+        .0;
+    assert_ne!(ep1_idx, ep2_idx);
 
     let mut seeder_cfg = test_engine_cfg(&dir.path().join("seed-eng"));
     seeder_cfg.seeding_enabled = true;
@@ -835,7 +846,7 @@ async fn rust_multi_file_stremio_and_torznab_distinct_ids_and_resolve_file_idx()
                                         "name": "MultiStremio\n1080p",
                                         "title": "MultiFile.S01E01.mkv",
                                         "infoHash": ih,
-                                        "fileIdx": 0,
+                                        "fileIdx": ep1_idx,
                                         "behaviorHints": {
                                             "filename": "MultiFile.S01E01.mkv",
                                             "videoSize": ep1_len
@@ -845,7 +856,7 @@ async fn rust_multi_file_stremio_and_torznab_distinct_ids_and_resolve_file_idx()
                                         "name": "MultiStremio\n1080p",
                                         "title": "MultiFile.S01E02.mkv",
                                         "infoHash": ih,
-                                        "fileIdx": 1,
+                                        "fileIdx": ep2_idx,
                                         "behaviorHints": {
                                             "filename": "MultiFile.S01E02.mkv",
                                             "videoSize": ep2_len
@@ -948,12 +959,12 @@ async fn rust_multi_file_stremio_and_torznab_distinct_ids_and_resolve_file_idx()
     );
     let c0 = same_hash
         .iter()
-        .find(|c| c["fileIdx"] == 0)
-        .expect("fileIdx 0 candidate");
+        .find(|c| c["fileIdx"] == ep1_idx)
+        .expect("ep1_idx candidate");
     let c1 = same_hash
         .iter()
-        .find(|c| c["fileIdx"] == 1)
-        .expect("fileIdx 1 candidate");
+        .find(|c| c["fileIdx"] == ep2_idx)
+        .expect("ep2_idx candidate");
     let c_null = same_hash
         .iter()
         .find(|c| c["fileIdx"].is_null())
