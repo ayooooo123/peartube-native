@@ -2535,6 +2535,17 @@ impl DiscoverVideo {
 
         if source == "youtube" || extract_youtube_video_id(&raw_url).is_some() {
             let can_ubit_fallback = self.youtube_ubit_fallback_enabled();
+            let custom_yt_origin = self.config.youtube_api_base != DEFAULT_YT_API_BASE;
+            // Raw ANDROID InnerTube URLs without a PoToken return HTTP 403 past ~10 MB;
+            // prefer ubit on real youtube.com so full-length playback and seeking never stall.
+            if !custom_yt_origin
+                && can_ubit_fallback
+                && let Ok(watched) = self
+                    .watch_via_ubit(&raw_url, "youtube", &quality, audio_only, ops)
+                    .await
+            {
+                return Ok(watched);
+            }
             if can_ubit_fallback {
                 let failed_at = self.yt_direct_failed_at.load(Ordering::Acquire);
                 if failed_at > 0 && now_ms().saturating_sub(failed_at) < YT_DIRECT_BYPASS_MS {
