@@ -9,27 +9,41 @@
 //!   receiver page and Default Media Receiver (`CC1AD845`).
 
 use std::collections::HashMap;
+use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use bytes::Bytes;
+use http_body_util::combinators::UnsyncBoxBody;
+use http_body_util::{BodyExt, Full, StreamBody};
+use hyper::body::{Frame, Incoming};
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper::{Method, Request, Response, StatusCode};
+use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use simple_dns::rdata::RData;
 use simple_dns::{CLASS, Name, Packet, PacketFlag, Question, TYPE};
 use socket2::{Domain, Protocol, Socket, Type};
-use tokio::net::UdpSocket;
+use tokio::net::{TcpListener, UdpSocket};
+use tokio::sync::{mpsc, watch};
 use url::Url;
+
+use crate::external::http_client::open_upstream_stream;
 
 use super::castv2::{
     APP_DASHCAST, APP_DEFAULT_MEDIA_RECEIVER, CastV2Client, DEFAULT_CAST_PORT, NS_MEDIA, NS_PROBE,
 };
 use super::device_profile::{DeviceProfile, profile_for_device};
+use super::pairing::{random_hex, safe_equal};
 use super::source_resolver::{
     FormatSummary, ResolvedRendition, candidate_from_direct_url, candidates_from_value,
     resolve_for_profile,
 };
+use super::stream_relay::{is_http_stream_url, is_loopback_host, url_is_loopback};
 
 pub const GOOGLECAST_SERVICE_DOMAIN: &str = "_googlecast._tcp.local.";
 const MDNS_GROUP: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 251);
@@ -1143,6 +1157,239 @@ fn merge_discovered(
 }
 
 // ---------------------------------------------------------------------------
+// Ephemeral LAN HTTP Bridge for Desktop loopback streams & CAF v3 receiver
+// ---------------------------------------------------------------------------
+
+type BridgeBody = UnsyncBoxBody<Bytes, io::Error>;
+
+#[derive(Clone)]
+struct BridgeMediaRoute {
+    token: String,
+    target_url: String,
+}
+
+struct BridgeRunning {
+    port: u16,
+    stop: watch::Sender<bool>,
+}
+
+struct ChromecastLanBridge {
+    route: Arc<Mutex<Option<BridgeMediaRoute>>>,
+    running: tokio::sync::Mutex<Option<BridgeRunning>>,
+}
+
+impl ChromecastLanBridge {
+    fn new() -> Self {
+        Self {
+            route: Arc::new(Mutex::new(None)),
+            running: tokio::sync::Mutex::new(None),
+        }
+    }
+
+    async fn ensure_port(&self) -> Result<u16, String> {
+        let mut guard = self.running.lock().await;
+        if let Some(r) = guard.as_ref() {
+            return Ok(r.port);
+        }
+        let listener = TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], 0)))
+            .await
+            .map_err(|e| format!("Could not bind Chromecast LAN bridge: {e}"))?;
+        let port = listener
+            .local_addr()
+            .map_err(|e| format!("Could not read Chromecast LAN bridge port: {e}"))?
+            .port();
+        let (stop_tx, mut stop_rx) = watch::channel(false);
+        let route = Arc::clone(&self.route);
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = stop_rx.changed() => {
+                        if *stop_rx.borrow() {
+                            break;
+                        }
+                    }
+                    accepted = listener.accept() => {
+                        let Ok((stream, _)) = accepted else { continue };
+                        let route = Arc::clone(&route);
+                        tokio::spawn(async move {
+                            let svc = service_fn(move |req: Request<Incoming>| {
+                                let route = Arc::clone(&route);
+                                async move { Ok::<_, hyper::Error>(handle_bridge_req(req, &route).await) }
+                            });
+                            let _ = http1::Builder::new()
+                                .serve_connection(TokioIo::new(stream), svc)
+                                .await;
+                        });
+                    }
+                }
+            }
+        });
+        *guard = Some(BridgeRunning {
+            port,
+            stop: stop_tx,
+        });
+        Ok(port)
+    }
+
+    async fn receiver_url(&self, lan_ip: &str) -> Result<String, String> {
+        let port = self.ensure_port().await?;
+        Ok(format!("http://{lan_ip}:{port}/v1/chromecast/receiver"))
+    }
+
+    async fn expose_loopback(&self, target_url: &str, lan_ip: &str) -> Result<String, String> {
+        let port = self.ensure_port().await?;
+        let token = random_hex(16);
+        *self.route.lock().unwrap_or_else(|e| e.into_inner()) = Some(BridgeMediaRoute {
+            token: token.clone(),
+            target_url: target_url.to_owned(),
+        });
+        Ok(format!("http://{lan_ip}:{port}/cc-stream/{token}"))
+    }
+
+    fn clear(&self) {
+        *self.route.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    async fn close(&self) {
+        self.clear();
+        if let Some(r) = self.running.lock().await.take() {
+            let _ = r.stop.send(true);
+        }
+    }
+}
+
+fn lan_ip_for_peer(host: &str, port: u16) -> Option<String> {
+    let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    let p = if port == 0 { DEFAULT_CAST_PORT } else { port };
+    sock.connect((host, p)).ok()?;
+    let ip = sock.local_addr().ok()?.ip();
+    if ip.is_loopback() || ip.is_unspecified() {
+        return None;
+    }
+    Some(ip.to_string())
+}
+
+fn bridge_full(status: StatusCode, ct: &str, body: &'static str, head_only: bool) -> Response<BridgeBody> {
+    let len = body.len().to_string();
+    let payload = if head_only {
+        Full::new(Bytes::new())
+    } else {
+        Full::new(Bytes::from_static(body.as_bytes()))
+    };
+    Response::builder()
+        .status(status)
+        .header("content-type", ct)
+        .header("content-length", len)
+        .header("access-control-allow-origin", "*")
+        .header("access-control-allow-methods", "GET, HEAD, OPTIONS")
+        .header("access-control-allow-headers", "range, content-type")
+        .header("access-control-expose-headers", "content-length, content-range, accept-ranges")
+        .body(payload.map_err(|never| match never {}).boxed_unsync())
+        .expect("static bridge response")
+}
+
+async fn handle_bridge_req(
+    req: Request<Incoming>,
+    route: &Arc<Mutex<Option<BridgeMediaRoute>>>,
+) -> Response<BridgeBody> {
+    let method = req.method().clone();
+    if method == Method::OPTIONS {
+        return bridge_full(StatusCode::NO_CONTENT, "text/plain", "", true);
+    }
+    if !matches!(method, Method::GET | Method::HEAD) {
+        return bridge_full(StatusCode::METHOD_NOT_ALLOWED, "text/plain", "Method Not Allowed", false);
+    }
+    let head_only = method == Method::HEAD;
+    let path = req.uri().path();
+    if path == "/v1/chromecast/receiver" || path == "/v1/chromecast/receiver.html" {
+        return bridge_full(StatusCode::OK, "text/html; charset=utf-8", RECEIVER_HTML, head_only);
+    }
+    if path == "/v1/chromecast/receiver.js" {
+        return bridge_full(
+            StatusCode::OK,
+            "application/javascript; charset=utf-8",
+            RECEIVER_JS,
+            head_only,
+        );
+    }
+    let Some(token) = path.strip_prefix("/cc-stream/") else {
+        return bridge_full(StatusCode::NOT_FOUND, "text/plain", "Not Found", head_only);
+    };
+    let target_url = {
+        let guard = route.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.as_ref() {
+            Some(r) if safe_equal(Some(token), Some(&r.token)) => r.target_url.clone(),
+            _ => return bridge_full(StatusCode::NOT_FOUND, "text/plain", "Not Found", head_only),
+        }
+    };
+    let mut up_headers = Vec::new();
+    if let Some(range) = req.headers().get(hyper::header::RANGE).and_then(|v| v.to_str().ok()) {
+        up_headers.push(("range".to_owned(), range.to_owned()));
+    }
+    let Ok(up) = open_upstream_stream(&target_url, method, up_headers, Duration::from_secs(20), true).await
+    else {
+        return bridge_full(StatusCode::BAD_GATEWAY, "text/plain", "Upstream unavailable", head_only);
+    };
+    let status = StatusCode::from_u16(up.status).unwrap_or(StatusCode::BAD_GATEWAY);
+    let mut builder = Response::builder()
+        .status(status)
+        .header("access-control-allow-origin", "*")
+        .header("access-control-allow-methods", "GET, HEAD, OPTIONS")
+        .header("access-control-allow-headers", "range, content-type")
+        .header("access-control-expose-headers", "content-length, content-range, accept-ranges")
+        .header("accept-ranges", "bytes");
+    for name in ["content-type", "content-length", "content-range"] {
+        if let Some(val) = up.header(name) {
+            builder = builder.header(name, val);
+        }
+    }
+    if head_only {
+        drop(up.body);
+        return builder
+            .body(Full::new(Bytes::new()).map_err(|never| match never {}).boxed_unsync())
+            .expect("bridge head response");
+    }
+    let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, io::Error>>(8);
+    let mut up_body = up.body;
+    tokio::spawn(async move {
+        while let Some(next) = up_body.frame().await {
+            match next {
+                Ok(frame) => {
+                    if let Ok(data) = frame.into_data()
+                        && !data.is_empty()
+                        && tx.send(Ok(Frame::data(data))).await.is_err()
+                    {
+                        break;
+                    }
+                }
+                Err(err) => {
+                    let _ = tx.send(Err(io::Error::other(err.to_string()))).await;
+                    break;
+                }
+            }
+        }
+    });
+    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    });
+    builder
+        .body(StreamBody::new(stream).boxed_unsync())
+        .expect("bridge stream response")
+}
+
+async fn probe_loopback_content_type(url: &str) -> Option<String> {
+    if !is_http_stream_url(url) || !url_is_loopback(url) {
+        return None;
+    }
+    let up = open_upstream_stream(url, Method::HEAD, Vec::new(), Duration::from_secs(5), true)
+        .await
+        .ok()?;
+    let ct = up.header("content-type").map(str::to_owned);
+    drop(up.body);
+    ct
+}
+
+// ---------------------------------------------------------------------------
 // ChromecastManager
 // ---------------------------------------------------------------------------
 
@@ -1161,6 +1408,7 @@ struct ActiveSession {
 pub struct ChromecastManager {
     devices: Mutex<HashMap<String, ChromecastDevice>>,
     active: tokio::sync::Mutex<Option<ActiveSession>>,
+    bridge: ChromecastLanBridge,
     loads_sent: AtomicU64,
 }
 
@@ -1175,6 +1423,7 @@ impl ChromecastManager {
         Self {
             devices: Mutex::new(HashMap::new()),
             active: tokio::sync::Mutex::new(None),
+            bridge: ChromecastLanBridge::new(),
             loads_sent: AtomicU64::new(0),
         }
     }
@@ -1378,10 +1627,21 @@ impl ChromecastManager {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
+            let probed_ct = if params
+                .get("contentType")
+                .or_else(|| params.get("mimeType"))
+                .and_then(Value::as_str)
+                .is_none()
+            {
+                probe_loopback_content_type(url).await
+            } else {
+                None
+            };
             let ct = params
                 .get("contentType")
                 .or_else(|| params.get("mimeType"))
-                .and_then(Value::as_str);
+                .and_then(Value::as_str)
+                .or(probed_ct.as_deref());
             let vc = params.get("vcodec").and_then(Value::as_str);
             let ac = params.get("acodec").and_then(Value::as_str);
             let h = params
@@ -1394,7 +1654,7 @@ impl ChromecastManager {
         };
 
         // Fail closed BEFORE any TCP/TLS connection or CastV2 LAUNCH/LOAD!
-        let rendition = resolve_for_profile(&candidates, &device.profile).map_err(|err| {
+        let mut rendition = resolve_for_profile(&candidates, &device.profile).map_err(|err| {
             ChromecastPlayError::Incompatible {
                 error: err.error,
                 formats: err.formats,
@@ -1420,7 +1680,19 @@ impl ChromecastManager {
             .filter(|t| t.is_finite() && *t >= 0.0)
             .unwrap_or(0.0);
 
-        let receiver_url = params
+        let lan_ip = lan_ip_for_peer(&device.host, device.port);
+        if url_is_loopback(&rendition.url)
+            && let Some(ref ip) = lan_ip
+            && !is_loopback_host(ip)
+        {
+            rendition.url = self
+                .bridge
+                .expose_loopback(&rendition.url, ip)
+                .await
+                .map_err(|e| ChromecastPlayError::other(500, e))?;
+        }
+
+        let explicit_receiver = params
             .get("receiverUrl")
             .and_then(Value::as_str)
             .map(str::trim)
@@ -1431,6 +1703,13 @@ impl ChromecastManager {
                     .filter(|origin| !origin.contains("127.0.0.1") && !origin.contains("localhost"))
                     .map(|origin| format!("{origin}/v1/chromecast/receiver"))
             });
+        let receiver_url = match explicit_receiver {
+            Some(u) => Some(u),
+            None => match lan_ip.as_deref() {
+                Some(ip) if !is_loopback_host(ip) => self.bridge.receiver_url(ip).await.ok(),
+                _ => None,
+            },
+        };
         let use_dashcast = params
             .get("mode")
             .and_then(Value::as_str)
@@ -1707,6 +1986,7 @@ impl ChromecastManager {
             .and_then(Value::as_bool)
             .unwrap_or(true);
         let prev = self.active.lock().await.take();
+        self.bridge.clear();
         let Some(sess) = prev else {
             return Ok(json!({ "ok": true, "stopped": false }));
         };
@@ -1737,6 +2017,7 @@ impl ChromecastManager {
             }
             sess.client.close();
         }
+        self.bridge.close().await;
     }
 }
 
