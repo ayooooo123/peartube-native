@@ -149,10 +149,10 @@ enum StreamKind {
 }
 
 const HLS_MAX_PARTIAL_BYTES: u64 = 4 * 1024 * 1024;
-const HLS_CACHE_MAX_SEGMENTS: usize = 8;
-const HLS_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
+const HLS_CACHE_MAX_SEGMENTS: usize = 6;
+const HLS_CACHE_MAX_BYTES: usize = 48 * 1024 * 1024;
 const HLS_CACHE_SEG_CAP: u64 = 24 * 1024 * 1024;
-const HLS_PREFETCH_AHEAD: usize = 3;
+const HLS_PREFETCH_AHEAD: usize = 1;
 
 #[derive(Debug, Clone)]
 struct HlsTsSegment {
@@ -362,17 +362,16 @@ impl HlsTsSession {
             allow_private,
             cache: Mutex::new(HlsSegCache::default()),
         });
-        if session.total_size > 0 && !session.segments.is_empty() {
-            for ahead in 0..=HLS_PREFETCH_AHEAD {
-                if ahead < session.segments.len() {
-                    session.prefetch_segment(ahead);
-                }
-            }
-            if session.segments.len() > 1 {
-                session.prefetch_segment(session.segments.len() - 1);
-            }
-        }
         Ok(session)
+    }
+
+    fn get_cached_segment(&self, idx: usize) -> Option<Bytes> {
+        let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let pos = guard.entries.iter().position(|(i, _)| *i == idx)?;
+        let (k, data) = guard.entries.remove(pos)?;
+        let out = data.clone();
+        guard.entries.push_back((k, data));
+        Some(out)
     }
 
     fn prefetch_segment(self: &Arc<Self>, idx: usize) {
@@ -649,31 +648,28 @@ impl HlsTsSession {
                 }
                 let seg_local_start = start.saturating_sub(seg.offset);
                 let seg_local_end = end.min(seg.offset + seg.size - 1) - seg.offset;
-                if seg.size <= HLS_CACHE_SEG_CAP {
+                if seg.size <= HLS_CACHE_SEG_CAP
+                    && seg_idx + 1 < sess.segments.len()
+                    && (seg_local_start == 0 || seg_local_end + 1 >= seg.size)
+                {
                     for ahead in 1..=HLS_PREFETCH_AHEAD {
                         if seg_idx + ahead < sess.segments.len() {
                             sess.prefetch_segment(seg_idx + ahead);
                         }
                     }
-                    match sess.fetch_segment_cached(seg_idx).await {
-                        Ok(full) => {
-                            let s_idx = (seg_local_start as usize).min(full.len());
-                            let e_idx = ((seg_local_end as usize) + 1).min(full.len());
-                            if s_idx < e_idx
-                                && tx
-                                    .send(Ok(Frame::data(full.slice(s_idx..e_idx))))
-                                    .await
-                                    .is_err()
-                            {
-                                return;
-                            }
-                            continue;
-                        }
-                        Err(err) => {
-                            let _ = tx.send(Err(err)).await;
-                            return;
-                        }
+                }
+                if let Some(full) = sess.get_cached_segment(seg_idx) {
+                    let s_idx = (seg_local_start as usize).min(full.len());
+                    let e_idx = ((seg_local_end as usize) + 1).min(full.len());
+                    if s_idx < e_idx
+                        && tx
+                            .send(Ok(Frame::data(full.slice(s_idx..e_idx))))
+                            .await
+                            .is_err()
+                    {
+                        return;
                     }
+                    continue;
                 }
                 let mut cursor = seg_local_start;
                 let mut retry_idx = 0usize;

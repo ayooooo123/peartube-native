@@ -159,6 +159,32 @@ pub async fn open_embedded_torrent_resolver(
     )))
 }
 
+const FALLBACK_PUBLIC_TRACKERS: &[&str] = &[
+    "udp://tracker.opentrackr.org:1337/announce",
+    "udp://open.stealth.si:80/announce",
+    "udp://tracker.torrent.eu.org:451/announce",
+    "udp://exodus.desync.com:6969/announce",
+    "udp://open.demonii.com:1337/announce",
+    "http://tracker.opentrackr.org:1337/announce",
+];
+
+fn ensure_magnet_trackers(magnet: &str) -> String {
+    let mut out = magnet.to_owned();
+    let lower = magnet.to_ascii_lowercase();
+    let existing_count = lower.matches("&tr=").count() + usize::from(lower.contains("?tr="));
+    if existing_count >= 3 {
+        return out;
+    }
+    for tr in FALLBACK_PUBLIC_TRACKERS {
+        let enc = encode_uri_component(tr);
+        if !lower.contains(&enc.to_ascii_lowercase()) && !lower.contains(&tr.to_ascii_lowercase()) {
+            out.push_str("&tr=");
+            out.push_str(&enc);
+        }
+    }
+    out
+}
+
 impl NativeTorrentResolver for EmbeddedTorrentResolver {
     fn resolve_magnet<'a>(
         &'a self,
@@ -166,15 +192,17 @@ impl NativeTorrentResolver for EmbeddedTorrentResolver {
         opts: TorrentResolveOptions,
     ) -> BoxFuture<'a, Result<ResolvedTorrent, ExternalError>> {
         Box::pin(async move {
+            let enriched = ensure_magnet_trackers(magnet);
             let resolved = self
                 .engine
                 .resolve_magnet(
-                    magnet,
+                    &enriched,
                     ResolveOpts {
                         file_idx: opts.file_idx,
                         title: opts.title,
                         season: opts.season,
                         episode: opts.episode,
+                        timeout_ms: 30_000,
                         ..ResolveOpts::default()
                     },
                 )
