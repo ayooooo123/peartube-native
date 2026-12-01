@@ -21,7 +21,8 @@ use url::Url;
 
 use crate::art::{SendOptions, send_bytes};
 use crate::discover_channels::{
-    RUMBLE_CHALLENGE_ERROR, is_cloudflare_challenge, search_youtube_innertube,
+    DEFAULT_RUMBLE_SITE, RUMBLE_CHALLENGE_ERROR, RumbleCreatorSearchOptions,
+    is_cloudflare_challenge, search_rumble_creators_via_ubit, search_youtube_innertube,
 };
 use crate::discover_platforms::{
     DEFAULT_ODYSEE_API_BASE, DEFAULT_ODYSEE_SEARCH_BASE, DEFAULT_ODYSEE_SITE,
@@ -1632,96 +1633,19 @@ impl DiscoverBridge for DiscoverHost {
                 if !want_rumble {
                     return Vec::new();
                 }
-                let ch_url = format!(
-                    "https://rumble.com/search/channel?q={}",
-                    percent_encode(&query)
-                );
-                let Ok(info) = ubit_info(
-                    &self.ubit_bin,
-                    &ch_url,
-                    &self.ubit_config_dir,
-                    Duration::from_secs(12),
+                let reg = |u: &str| self.lock_state().register_thumb(u);
+                search_rumble_creators_via_ubit(
+                    &query,
+                    RumbleCreatorSearchOptions {
+                        site_origin: DEFAULT_RUMBLE_SITE,
+                        ubit_bin: &self.ubit_bin,
+                        ubit_config_dir: &self.ubit_config_dir,
+                        allow_private: self.allow_private_urls,
+                        limit: 8,
+                    },
+                    &reg,
                 )
                 .await
-                else {
-                    return Vec::new();
-                };
-                let entries = info
-                    .get("entries")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
-                let mut state = self.lock_state();
-                let mut out = Vec::new();
-                for entry in entries.into_iter().take(8) {
-                    let cid = entry
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .trim()
-                        .to_owned();
-                    let url = entry
-                        .get("url")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .trim()
-                        .to_owned();
-                    if cid.is_empty() || url.is_empty() {
-                        continue;
-                    }
-                    let slug = entry
-                        .get("author")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| cid.split('/').nth(1).unwrap_or(&cid));
-                    let handle = if slug.is_empty() {
-                        String::new()
-                    } else if slug.starts_with('@') {
-                        slug.to_owned()
-                    } else {
-                        format!("@{slug}")
-                    };
-                    let name = truncate_chars(
-                        entry
-                            .get("title")
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or(slug),
-                        120,
-                    );
-                    let avatar = entry
-                        .get("thumbnail")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                        .map(|u| state.register_thumb(u))
-                        .unwrap_or_default();
-                    let subscriber_text = entry
-                        .get("subscriberText")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .trim()
-                        .to_owned();
-                    let verified = entry
-                        .get("verified")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
-                    out.push(json!({
-                        "id": format!("rumble:{cid}"),
-                        "source": "rumble",
-                        "handle": handle,
-                        "name": name,
-                        "url": url,
-                        "channelId": cid,
-                        "avatar": avatar,
-                        "subscriberText": subscriber_text,
-                        "verified": verified,
-                        "followedAt": 0,
-                        "followed": false,
-                    }));
-                }
-                out
             };
 
             let odysee_creators_fut = async {

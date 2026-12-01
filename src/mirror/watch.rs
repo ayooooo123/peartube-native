@@ -1116,6 +1116,9 @@ where
         ctx: &'a Ctx<N>,
     ) -> Pin<Box<dyn Future<Output = Result<Option<Value>, MirrorError>> + Send + 'a>> {
         Box::pin(async move {
+            if !ctx.node.status().await.writable {
+                return Ok(None);
+            }
             Ok(self
                 .sweep(ctx)
                 .await

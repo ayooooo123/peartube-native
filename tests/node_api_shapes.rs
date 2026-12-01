@@ -64,6 +64,9 @@ fn node_json_shapes() {
     roundtrip::<PairJoinResult>(
         json!({"paired":true,"sasCode":"1234","masterSeed":"aa","channelKey":"key","accountKey":"acc","inviterName":"Relay","reopenNeeded":false}),
     );
+    roundtrip::<PairPendingRequest>(
+        json!({"requestId":"req-1","deviceName":"Phone","sasCode":"4242","channelWriterKey":"0000000000000000000000000000000000000000000000000000000000000000","peerKey":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}),
+    );
     roundtrip::<Grant>(json!({"granted":true,"writer":"key","role":"writer","alias":""}));
     roundtrip::<Revoke>(json!({"revoked":true,"writer":"key","purgeEntries":false}));
     roundtrip::<Claim>(json!({"claimed":false,"reopenNeeded":true,"channel":"key"}));

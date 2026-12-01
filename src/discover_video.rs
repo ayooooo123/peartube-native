@@ -6,6 +6,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -43,6 +44,7 @@ use crate::virtual_webm::{
 };
 
 const TOKEN_TTL_MS: u64 = 4 * 60 * 60 * 1000;
+const YT_DIRECT_BYPASS_MS: u64 = 30 * 60 * 1000;
 const MAX_STREAM_TOKENS: usize = 128;
 const MAX_SUB_TOKENS: usize = 128;
 const WEBM_VIDEO_ITAGS: &[u32] = &[313, 271, 248, 247, 244, 243, 242, 278];
@@ -111,6 +113,8 @@ struct QualityItem {
     label: String,
     height: u32,
     codec: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    direct_url: Option<String>,
     stream_url: String,
 }
 
@@ -128,6 +132,8 @@ enum StreamKind {
         audio_index_end: u64,
         chapters: Vec<Chapter>,
         headers: Vec<(String, String)>,
+        refresh_url: String,
+        from_ubit: bool,
         session: Arc<tokio::sync::Mutex<Option<Arc<VirtualWebmSession>>>>,
     },
     Http {
@@ -792,6 +798,7 @@ struct TokenStore {
 pub struct DiscoverVideo {
     config: DiscoverVideoConfig,
     tokens: Mutex<TokenStore>,
+    yt_direct_failed_at: Arc<AtomicU64>,
 }
 
 fn now_ms() -> u64 {
@@ -1297,7 +1304,12 @@ impl DiscoverVideo {
         Self {
             config,
             tokens: Mutex::new(TokenStore::default()),
+            yt_direct_failed_at: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    fn youtube_ubit_fallback_enabled(&self) -> bool {
+        self.config.youtube_api_base == DEFAULT_YT_API_BASE || !self.config.ubit_bin.is_empty()
     }
 
     fn lock_tokens(&self) -> std::sync::MutexGuard<'_, TokenStore> {
@@ -1454,6 +1466,7 @@ impl DiscoverVideo {
                     label: quality_label_for(h, fps, ""),
                     height: h,
                     codec: "vp9+opus".to_owned(),
+                    direct_url: None,
                     stream_url: self.register_stream(StreamKind::VirtualWebm {
                         video_id: video_id.to_owned(),
                         video_itag,
@@ -1466,6 +1479,8 @@ impl DiscoverVideo {
                         audio_index_end,
                         chapters: chapters.to_vec(),
                         headers: headers.clone(),
+                        refresh_url: String::new(),
+                        from_ubit: false,
                         session: Arc::new(tokio::sync::Mutex::new(None)),
                     }),
                 });
@@ -1491,6 +1506,7 @@ impl DiscoverVideo {
                 label: quality_label_for(h, fps, "MP4"),
                 height: h,
                 codec: "h264+aac".to_owned(),
+                direct_url: None,
                 stream_url: self.register_stream(StreamKind::Http {
                     url: url.to_owned(),
                     content_type: "video/mp4".to_owned(),
@@ -1514,10 +1530,285 @@ impl DiscoverVideo {
                 label: "Audio only".to_owned(),
                 height: 0,
                 codec: if is_webm { "opus" } else { "aac" }.to_owned(),
+                direct_url: None,
                 stream_url: self.register_stream(StreamKind::Http {
                     url: url.to_owned(),
                     content_type: if is_webm { "audio/webm" } else { "audio/mp4" }.to_owned(),
                     headers,
+                }),
+            });
+        }
+
+        qualities
+    }
+
+    fn build_ubit_qualities(&self, info: &Value, webpage_url: &str) -> Vec<QualityItem> {
+        let raw_formats = info
+            .get("formats")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+
+        let is_timeline_strip = |f: &Value| -> bool {
+            f.get("id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| id.to_ascii_lowercase().starts_with("timeline-"))
+        };
+        let is_hls_url = |f: &Value| -> bool {
+            let Some(u) = f
+                .get("url")
+                .and_then(Value::as_str)
+                .filter(|u| !u.is_empty())
+            else {
+                return false;
+            };
+            if f.get("proto").and_then(Value::as_str) == Some("hls") {
+                return true;
+            }
+            let low = u.to_ascii_lowercase();
+            let path = low.split('?').next().unwrap_or(&low);
+            path.ends_with(".m3u8") || low.contains(".m3u8")
+        };
+        let is_direct_url = |f: &Value| -> bool {
+            f.get("url")
+                .and_then(Value::as_str)
+                .is_some_and(|u| !u.is_empty())
+                && !is_hls_url(f)
+        };
+
+        let mut direct_muxed: Vec<&Value> = raw_formats
+            .iter()
+            .filter(|f| {
+                !is_timeline_strip(f)
+                    && is_direct_url(f)
+                    && f.get("vcodec").and_then(Value::as_str) != Some("none")
+                    && f.get("acodec").and_then(Value::as_str) != Some("none")
+            })
+            .collect();
+        direct_muxed.sort_by(|a, b| {
+            value_as_u64(b.get("height"))
+                .unwrap_or(0)
+                .cmp(&value_as_u64(a.get("height")).unwrap_or(0))
+        });
+
+        let mut hls_muxed: Vec<&Value> = raw_formats
+            .iter()
+            .filter(|f| {
+                !is_timeline_strip(f)
+                    && is_hls_url(f)
+                    && f.get("vcodec").and_then(Value::as_str) != Some("none")
+                    && f.get("acodec").and_then(Value::as_str) != Some("none")
+            })
+            .collect();
+        hls_muxed.sort_by(|a, b| {
+            value_as_u64(b.get("height"))
+                .unwrap_or(0)
+                .cmp(&value_as_u64(a.get("height")).unwrap_or(0))
+        });
+
+        let mut audio_fmts: Vec<&Value> = raw_formats
+            .iter()
+            .filter(|f| {
+                !is_timeline_strip(f)
+                    && is_direct_url(f)
+                    && f.get("vcodec").and_then(Value::as_str) == Some("none")
+                    && f.get("acodec").and_then(Value::as_str) != Some("none")
+            })
+            .collect();
+        audio_fmts.sort_by(|a, b| {
+            value_as_u64(b.get("bitrate"))
+                .unwrap_or(0)
+                .cmp(&value_as_u64(a.get("bitrate")).unwrap_or(0))
+        });
+
+        let webm_audio = audio_fmts.iter().copied().find(|f| {
+            f.get("ext")
+                .and_then(Value::as_str)
+                .is_some_and(|e| e.eq_ignore_ascii_case("webm"))
+                && value_as_u64(f.get("filesize")).unwrap_or(0) > 0
+        });
+        let mut webm_videos: Vec<&Value> = if webm_audio.is_some() {
+            raw_formats
+                .iter()
+                .filter(|f| {
+                    !is_timeline_strip(f)
+                        && is_direct_url(f)
+                        && f.get("ext")
+                            .and_then(Value::as_str)
+                            .is_some_and(|e| e.eq_ignore_ascii_case("webm"))
+                        && f.get("vcodec").and_then(Value::as_str) != Some("none")
+                        && f.get("acodec").and_then(Value::as_str) == Some("none")
+                        && value_as_u64(f.get("filesize")).unwrap_or(0) > 0
+                        && value_as_u64(f.get("height")).unwrap_or(0) > 0
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        webm_videos.sort_by(|a, b| {
+            value_as_u64(b.get("height"))
+                .unwrap_or(0)
+                .cmp(&value_as_u64(a.get("height")).unwrap_or(0))
+                .then_with(|| {
+                    value_as_u64(b.get("fps"))
+                        .unwrap_or(0)
+                        .cmp(&value_as_u64(a.get("fps")).unwrap_or(0))
+                })
+        });
+
+        let info_id = info.get("id").and_then(Value::as_str).unwrap_or("");
+        let mut seen = HashSet::new();
+        let mut qualities = Vec::new();
+
+        if let Some(wa) = webm_audio {
+            let audio_itag = value_as_u64(wa.get("id")).unwrap_or(0) as u32;
+            let audio_url = wa
+                .get("url")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let audio_size = value_as_u64(wa.get("filesize")).unwrap_or(0);
+            for f in webm_videos {
+                let h = value_as_u64(f.get("height")).unwrap_or(0) as u32;
+                if h == 0 || !seen.insert(h) {
+                    continue;
+                }
+                let fps = value_as_u64(f.get("fps")).unwrap_or(0) as u32;
+                let video_itag = value_as_u64(f.get("id")).unwrap_or(0) as u32;
+                let video_url = f
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let video_size = value_as_u64(f.get("filesize")).unwrap_or(0);
+                qualities.push(QualityItem {
+                    id: format!("{h}p"),
+                    label: quality_label_for(h, fps, ""),
+                    height: h,
+                    codec: "vp9+opus".to_owned(),
+                    direct_url: None,
+                    stream_url: self.register_stream(StreamKind::VirtualWebm {
+                        video_id: info_id.to_owned(),
+                        video_itag,
+                        audio_itag,
+                        video_url,
+                        video_size,
+                        video_index_end: 0,
+                        audio_url: audio_url.clone(),
+                        audio_size,
+                        audio_index_end: 0,
+                        chapters: Vec::new(),
+                        headers: Vec::new(),
+                        refresh_url: webpage_url.to_owned(),
+                        from_ubit: true,
+                        session: Arc::new(tokio::sync::Mutex::new(None)),
+                    }),
+                });
+            }
+        }
+
+        for f in direct_muxed {
+            let h = value_as_u64(f.get("height")).unwrap_or(720) as u32;
+            let h = if h == 0 { 720 } else { h };
+            if !seen.insert(h) {
+                continue;
+            }
+            let ext = if f
+                .get("ext")
+                .and_then(Value::as_str)
+                .is_some_and(|e| e.eq_ignore_ascii_case("webm"))
+            {
+                "webm"
+            } else {
+                "mp4"
+            };
+            let ct = if ext == "webm" {
+                "video/webm"
+            } else {
+                "video/mp4"
+            };
+            let fps = value_as_u64(f.get("fps")).unwrap_or(0) as u32;
+            let url = f
+                .get("url")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            qualities.push(QualityItem {
+                id: format!("{h}p"),
+                label: quality_label_for(h, fps, ""),
+                height: h,
+                codec: ext.to_owned(),
+                direct_url: (!url.is_empty()).then(|| url.clone()),
+                stream_url: self.register_stream(StreamKind::Http {
+                    url,
+                    content_type: ct.to_owned(),
+                    headers: Vec::new(),
+                }),
+            });
+        }
+
+        for f in hls_muxed {
+            let h = value_as_u64(f.get("height")).unwrap_or(720) as u32;
+            let h = if h == 0 { 720 } else { h };
+            if !seen.insert(h) {
+                continue;
+            }
+            let fps = value_as_u64(f.get("fps")).unwrap_or(0) as u32;
+            let url = f
+                .get("url")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            qualities.push(QualityItem {
+                id: format!("{h}p"),
+                label: quality_label_for(h, fps, ""),
+                height: h,
+                codec: "mpegts".to_owned(),
+                direct_url: None,
+                stream_url: self.register_stream(StreamKind::HlsTs {
+                    playlist_url: url,
+                    headers: Vec::new(),
+                    session: Arc::new(tokio::sync::Mutex::new(None)),
+                }),
+            });
+        }
+
+        qualities.sort_by_key(|b| std::cmp::Reverse(b.height));
+
+        if let Some(first_audio) = audio_fmts.first().copied() {
+            let m4a_hi = audio_fmts.iter().copied().find(|f| {
+                f.get("ext")
+                    .and_then(Value::as_str)
+                    .is_some_and(|e| e.eq_ignore_ascii_case("m4a") || e.eq_ignore_ascii_case("mp4"))
+                    && value_as_u64(f.get("bitrate")).unwrap_or(0) >= 96_000
+            });
+            let af = m4a_hi.unwrap_or(first_audio);
+            let ext = af
+                .get("ext")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("m4a")
+                .to_ascii_lowercase();
+            let ct = if ext == "webm" {
+                "audio/webm"
+            } else {
+                "audio/mp4"
+            };
+            let url = af
+                .get("url")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            qualities.push(QualityItem {
+                id: "audio".to_owned(),
+                label: "Audio only".to_owned(),
+                height: 0,
+                codec: ext,
+                direct_url: (!url.is_empty()).then(|| url.clone()),
+                stream_url: self.register_stream(StreamKind::Http {
+                    url,
+                    content_type: ct.to_owned(),
+                    headers: Vec::new(),
                 }),
             });
         }
@@ -1765,173 +2056,13 @@ impl DiscoverVideo {
             .map_err(|e| HttpError::new(e.status().unwrap_or(502), e.message()))?
         };
 
-        let raw_formats = info
-            .get("formats")
-            .and_then(Value::as_array)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-
-        let is_timeline_strip = |f: &Value| -> bool {
-            f.get("id")
-                .and_then(Value::as_str)
-                .is_some_and(|id| id.to_ascii_lowercase().starts_with("timeline-"))
-        };
-        let is_hls_url = |f: &Value| -> bool {
-            let Some(u) = f
-                .get("url")
-                .and_then(Value::as_str)
-                .filter(|u| !u.is_empty())
-            else {
-                return false;
-            };
-            if f.get("proto").and_then(Value::as_str) == Some("hls") {
-                return true;
-            }
-            let low = u.to_ascii_lowercase();
-            let path = low.split('?').next().unwrap_or(&low);
-            path.ends_with(".m3u8") || low.contains(".m3u8")
-        };
-        let is_direct_url = |f: &Value| -> bool {
-            let Some(_u) = f
-                .get("url")
-                .and_then(Value::as_str)
-                .filter(|u| !u.is_empty())
-            else {
-                return false;
-            };
-            !is_hls_url(f)
-        };
-
-        let mut direct_muxed: Vec<&Value> = raw_formats
-            .iter()
-            .filter(|f| {
-                !is_timeline_strip(f)
-                    && is_direct_url(f)
-                    && f.get("vcodec").and_then(Value::as_str) != Some("none")
-                    && f.get("acodec").and_then(Value::as_str) != Some("none")
-            })
-            .collect();
-        direct_muxed.sort_by(|a, b| {
-            value_as_u64(b.get("height"))
-                .unwrap_or(0)
-                .cmp(&value_as_u64(a.get("height")).unwrap_or(0))
-        });
-
-        let mut hls_muxed: Vec<&Value> = raw_formats
-            .iter()
-            .filter(|f| {
-                !is_timeline_strip(f)
-                    && is_hls_url(f)
-                    && f.get("vcodec").and_then(Value::as_str) != Some("none")
-                    && f.get("acodec").and_then(Value::as_str) != Some("none")
-            })
-            .collect();
-        hls_muxed.sort_by(|a, b| {
-            value_as_u64(b.get("height"))
-                .unwrap_or(0)
-                .cmp(&value_as_u64(a.get("height")).unwrap_or(0))
-        });
-
-        let mut audio_fmts: Vec<&Value> = raw_formats
-            .iter()
-            .filter(|f| {
-                !is_timeline_strip(f)
-                    && is_direct_url(f)
-                    && f.get("vcodec").and_then(Value::as_str) == Some("none")
-                    && f.get("acodec").and_then(Value::as_str) != Some("none")
-            })
-            .collect();
-        audio_fmts.sort_by(|a, b| {
-            value_as_u64(b.get("bitrate"))
-                .unwrap_or(0)
-                .cmp(&value_as_u64(a.get("bitrate")).unwrap_or(0))
-        });
-
-        let mut seen = HashSet::new();
-        let mut qualities = Vec::new();
-        for f in direct_muxed {
-            let h = value_as_u64(f.get("height")).unwrap_or(720) as u32;
-            let h = if h == 0 { 720 } else { h };
-            if !seen.insert(h) {
-                continue;
-            }
-            let ext = if f.get("ext").and_then(Value::as_str) == Some("webm") {
-                "webm"
-            } else {
-                "mp4"
-            };
-            let ct = if ext == "webm" {
-                "video/webm"
-            } else {
-                "video/mp4"
-            };
-            let fps = value_as_u64(f.get("fps")).unwrap_or(0) as u32;
-            let url = f
-                .get("url")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned();
-            qualities.push(QualityItem {
-                id: format!("{h}p"),
-                label: quality_label_for(h, fps, ""),
-                height: h,
-                codec: ext.to_owned(),
-                stream_url: self.register_stream(StreamKind::Http {
-                    url,
-                    content_type: ct.to_owned(),
-                    headers: Vec::new(),
-                }),
-            });
-        }
-        for f in hls_muxed {
-            let h = value_as_u64(f.get("height")).unwrap_or(720) as u32;
-            let h = if h == 0 { 720 } else { h };
-            if !seen.insert(h) {
-                continue;
-            }
-            let fps = value_as_u64(f.get("fps")).unwrap_or(0) as u32;
-            let url = f
-                .get("url")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned();
-            qualities.push(QualityItem {
-                id: format!("{h}p"),
-                label: quality_label_for(h, fps, ""),
-                height: h,
-                codec: "mpegts".to_owned(),
-                stream_url: self.register_stream(StreamKind::HlsTs {
-                    playlist_url: url,
-                    headers: Vec::new(),
-                    session: Arc::new(tokio::sync::Mutex::new(None)),
-                }),
-            });
-        }
-        qualities.sort_by_key(|b| std::cmp::Reverse(b.height));
-        if let Some(af) = audio_fmts.first() {
-            let ext = af.get("ext").and_then(Value::as_str).unwrap_or("m4a");
-            let ct = if ext == "webm" {
-                "audio/webm"
-            } else {
-                "audio/mp4"
-            };
-            let url = af
-                .get("url")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned();
-            qualities.push(QualityItem {
-                id: "audio".to_owned(),
-                label: "Audio only".to_owned(),
-                height: 0,
-                codec: ext.to_owned(),
-                stream_url: self.register_stream(StreamKind::Http {
-                    url,
-                    content_type: ct.to_owned(),
-                    headers: Vec::new(),
-                }),
-            });
-        }
+        let webpage_url = info
+            .get("webpageURL")
+            .and_then(Value::as_str)
+            .filter(|s| !(s.is_empty() || (want_rumble_oembed && s.contains("/embed/"))))
+            .unwrap_or(raw_url)
+            .to_owned();
+        let qualities = self.build_ubit_qualities(&info, &webpage_url);
 
         let site = info.get("site").and_then(Value::as_str).unwrap_or("");
         let picked = pick_preferred_quality(&qualities, quality, audio_only)
@@ -1953,12 +2084,6 @@ impl DiscoverVideo {
         } else {
             "web".to_owned()
         };
-        let webpage_url = info
-            .get("webpageURL")
-            .and_then(Value::as_str)
-            .filter(|s| !(s.is_empty() || (want_rumble_oembed && s.contains("/embed/"))))
-            .unwrap_or(raw_url)
-            .to_owned();
         let acquire_id = acquire_id_for(&src, &webpage_url);
         let duration = value_as_u64(info.get("duration")).filter(|&d| d > 0);
         let description = truncate_chars(
@@ -2205,7 +2330,7 @@ impl DiscoverVideo {
         let creator_followed =
             !creator_url.is_empty() && is_followed(&followed, &src, &creator_url, &creator_id);
 
-        Ok(json!({
+        let mut resp = json!({
             "id": format!("{src}:{item_id}"),
             "source": src,
             "title": title,
@@ -2236,7 +2361,11 @@ impl DiscoverVideo {
             "related": related,
             "acquireId": acquire_id,
             "inLibrary": in_lib,
-        }))
+        });
+        if let Some(ref direct_url) = picked.direct_url {
+            resp["directUrl"] = Value::String(direct_url.clone());
+        }
+        Ok(resp)
     }
 
     async fn finalize_direct_watch(
@@ -2254,6 +2383,7 @@ impl DiscoverVideo {
                 label: s.label,
                 height: s.height,
                 codec: s.codec,
+                direct_url: None,
                 stream_url: self.register_stream(StreamKind::Http {
                     url: s.url,
                     content_type: "video/mp4".to_owned(),
@@ -2358,9 +2488,30 @@ impl DiscoverVideo {
         };
 
         if source == "youtube" || extract_youtube_video_id(&raw_url).is_some() {
-            return self
+            let can_ubit_fallback = self.youtube_ubit_fallback_enabled();
+            if can_ubit_fallback {
+                let failed_at = self.yt_direct_failed_at.load(Ordering::Acquire);
+                if failed_at > 0 && now_ms().saturating_sub(failed_at) < YT_DIRECT_BYPASS_MS {
+                    return self
+                        .watch_via_ubit(&raw_url, "youtube", &quality, audio_only, ops)
+                        .await;
+                }
+            }
+            return match self
                 .watch_youtube(&raw_url, &quality, audio_only, ops)
-                .await;
+                .await
+            {
+                Ok(watched) => Ok(watched),
+                Err(err) => {
+                    if can_ubit_fallback && err.status() != 400 {
+                        self.yt_direct_failed_at.store(now_ms(), Ordering::Release);
+                        return self
+                            .watch_via_ubit(&raw_url, "youtube", &quality, audio_only, ops)
+                            .await;
+                    }
+                    Err(err)
+                }
+            };
         }
         if source == "rumble" || raw_url.to_ascii_lowercase().contains("rumble.com") {
             let custom_origin = self.config.rumble_site_origin != DEFAULT_RUMBLE_SITE;
@@ -2915,6 +3066,8 @@ impl DiscoverVideo {
                 audio_index_end,
                 chapters,
                 headers,
+                refresh_url,
+                from_ubit,
                 session: session_cell,
             } => {
                 let sess = {
@@ -2926,48 +3079,74 @@ impl DiscoverVideo {
                             let vid = video_id.clone();
                             let api_base = self.config.youtube_api_base.clone();
                             let allow_priv = self.config.allow_private_urls;
+                            let ubit_bin = self.config.ubit_bin.clone();
+                            let ubit_cfg = self.config.ubit_config_dir.clone();
+                            let can_ubit_fallback = self.youtube_ubit_fallback_enabled();
+                            let yt_failed_at = Arc::clone(&self.yt_direct_failed_at);
+                            let ubit_target = if !refresh_url.is_empty() {
+                                refresh_url.clone()
+                            } else {
+                                format!("https://www.youtube.com/watch?v={vid}")
+                            };
                             Some(Arc::new(move || {
                                 let vid = vid.clone();
                                 let api_base = api_base.clone();
+                                let ubit_bin = ubit_bin.clone();
+                                let ubit_cfg = ubit_cfg.clone();
+                                let yt_failed_at = Arc::clone(&yt_failed_at);
+                                let ubit_target = ubit_target.clone();
                                 Box::pin(async move {
-                                    let data =
-                                        fetch_youtube_innertube_player(&vid, &api_base, allow_priv)
-                                            .await
-                                            .map_err(|e| {
-                                                VirtualWebmError::new(e.status(), e.message())
-                                            })?;
-                                    let adaptive = data
-                                        .pointer("/streamingData/adaptiveFormats")
-                                        .and_then(Value::as_array)
-                                        .map(Vec::as_slice)
-                                        .unwrap_or(&[]);
-                                    let fresh_video = adaptive
-                                        .iter()
-                                        .find(|f| {
-                                            value_as_u64(f.get("itag"))
-                                                == Some(u64::from(video_itag))
-                                                && f.get("url")
-                                                    .and_then(Value::as_str)
-                                                    .is_some_and(|u| !u.is_empty())
-                                        })
-                                        .and_then(|f| f.get("url"))
-                                        .and_then(Value::as_str)
-                                        .map(str::to_owned);
-                                    let fresh_audio = adaptive
-                                        .iter()
-                                        .find(|f| {
-                                            value_as_u64(f.get("itag"))
-                                                == Some(u64::from(audio_itag))
-                                                && f.get("url")
-                                                    .and_then(Value::as_str)
-                                                    .is_some_and(|u| !u.is_empty())
-                                        })
-                                        .and_then(|f| f.get("url"))
-                                        .and_then(Value::as_str)
-                                        .map(str::to_owned);
+                                    let use_ubit = from_ubit
+                                        || (can_ubit_fallback
+                                            && yt_failed_at.load(Ordering::Acquire) > 0);
+                                    let fmts_owned: Vec<Value> = if use_ubit {
+                                        let info = ubit_info(
+                                            &ubit_bin,
+                                            &ubit_target,
+                                            &ubit_cfg,
+                                            Duration::from_secs(25),
+                                        )
+                                        .await
+                                        .map_err(|e| {
+                                            VirtualWebmError::new(
+                                                e.status().unwrap_or(502),
+                                                e.message(),
+                                            )
+                                        })?;
+                                        info.get("formats")
+                                            .and_then(Value::as_array)
+                                            .cloned()
+                                            .unwrap_or_default()
+                                    } else {
+                                        let data = fetch_youtube_innertube_player(
+                                            &vid, &api_base, allow_priv,
+                                        )
+                                        .await
+                                        .map_err(|e| {
+                                            VirtualWebmError::new(e.status(), e.message())
+                                        })?;
+                                        data.pointer("/streamingData/adaptiveFormats")
+                                            .and_then(Value::as_array)
+                                            .cloned()
+                                            .unwrap_or_default()
+                                    };
+                                    let find_url = |itag: u32| -> Option<String> {
+                                        fmts_owned
+                                            .iter()
+                                            .find(|f| {
+                                                value_as_u64(f.get("itag").or_else(|| f.get("id")))
+                                                    == Some(u64::from(itag))
+                                                    && f.get("url")
+                                                        .and_then(Value::as_str)
+                                                        .is_some_and(|u| !u.is_empty())
+                                            })
+                                            .and_then(|f| f.get("url"))
+                                            .and_then(Value::as_str)
+                                            .map(str::to_owned)
+                                    };
                                     Ok(RefreshedUrls {
-                                        video_url: fresh_video,
-                                        audio_url: fresh_audio,
+                                        video_url: find_url(video_itag),
+                                        audio_url: find_url(audio_itag),
                                     })
                                 })
                             }))
@@ -3571,6 +3750,389 @@ mod tests {
         expected.extend_from_slice(&seg0[180..188]);
         expected.extend_from_slice(&seg1[0..12]);
         assert_eq!(out, expected);
+
+        srv.abort();
+    }
+
+    fn make_test_webm_elem(id: u32, payload: &[u8]) -> Vec<u8> {
+        let mut out = crate::virtual_webm::encode_id(id);
+        out.extend_from_slice(&crate::virtual_webm::encode_vint_size(
+            payload.len() as u64,
+            None,
+        ));
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn make_mini_test_webm(codec_id: &str, track_uid: u64, payload_byte: u8) -> Vec<u8> {
+        let mut ebml_body = Vec::new();
+        ebml_body.extend_from_slice(&make_test_webm_elem(
+            0x4286,
+            &crate::virtual_webm::encode_uint(1),
+        ));
+        ebml_body.extend_from_slice(&make_test_webm_elem(0x4282, b"webm"));
+        let ebml = make_test_webm_elem(0x1a45_dfa3, &ebml_body);
+
+        let info = make_test_webm_elem(
+            0x1549_a966,
+            &make_test_webm_elem(0x2ad7b1, &crate::virtual_webm::encode_uint(1_000_000)),
+        );
+        let mut te_body = Vec::new();
+        te_body.extend_from_slice(&make_test_webm_elem(
+            0xd7,
+            &crate::virtual_webm::encode_uint(1),
+        ));
+        te_body.extend_from_slice(&make_test_webm_elem(
+            0x73c5,
+            &crate::virtual_webm::encode_uint(track_uid),
+        ));
+        te_body.extend_from_slice(&make_test_webm_elem(0x86, codec_id.as_bytes()));
+        let tracks = make_test_webm_elem(0x1654_ae6b, &make_test_webm_elem(0xae, &te_body));
+
+        let mut cl_body = Vec::new();
+        cl_body.extend_from_slice(&make_test_webm_elem(
+            0xe7,
+            &crate::virtual_webm::encode_uint(0),
+        ));
+        cl_body.extend_from_slice(&make_test_webm_elem(
+            0xa3,
+            &[0x81, 0x00, 0x00, 0x80, payload_byte, payload_byte],
+        ));
+        let cluster = make_test_webm_elem(0x1f43_b675, &cl_body);
+
+        let mut cues_len = 24u64;
+        let cues = loop {
+            let rel = info.len() as u64 + tracks.len() as u64 + cues_len;
+            let mut tp = Vec::new();
+            tp.extend_from_slice(&make_test_webm_elem(
+                0xf7,
+                &crate::virtual_webm::encode_uint(1),
+            ));
+            tp.extend_from_slice(&make_test_webm_elem(
+                0xf1,
+                &crate::virtual_webm::encode_uint(rel),
+            ));
+            let mut cp = Vec::new();
+            cp.extend_from_slice(&make_test_webm_elem(
+                0xb3,
+                &crate::virtual_webm::encode_uint(0),
+            ));
+            cp.extend_from_slice(&make_test_webm_elem(0xb7, &tp));
+            let next = make_test_webm_elem(0x1c53_bb6b, &make_test_webm_elem(0xbb, &cp));
+            if next.len() as u64 == cues_len {
+                break next;
+            }
+            cues_len = next.len() as u64;
+        };
+
+        let mut seg_body = Vec::new();
+        seg_body.extend_from_slice(&info);
+        seg_body.extend_from_slice(&tracks);
+        seg_body.extend_from_slice(&cues);
+        seg_body.extend_from_slice(&cluster);
+
+        let mut file = Vec::new();
+        file.extend_from_slice(&ebml);
+        file.extend_from_slice(&crate::virtual_webm::encode_id(0x1853_8067));
+        file.extend_from_slice(&crate::virtual_webm::encode_vint_size(
+            seg_body.len() as u64,
+            Some(8),
+        ));
+        file.extend_from_slice(&seg_body);
+        file
+    }
+
+    #[test]
+    fn build_ubit_qualities_prioritizes_m4a_96kbps_and_attaches_direct_url() {
+        let dv = DiscoverVideo::new(DiscoverVideoConfig::new(true));
+
+        // m4a >= 96 kbps beats higher-bitrate opus/webm for audio-only playback.
+        let info_hi = json!({
+            "id": "abc12345678",
+            "formats": [
+                { "id": "251", "ext": "webm", "vcodec": "none", "acodec": "opus", "bitrate": 140000, "filesize": 1000, "url": "https://cdn.example/a251.webm" },
+                { "id": "140", "ext": "m4a", "vcodec": "none", "acodec": "mp4a", "bitrate": 96000, "filesize": 900, "url": "https://cdn.example/a140.m4a" },
+                { "id": "248", "ext": "webm", "vcodec": "vp9", "acodec": "none", "height": 1080, "fps": 30, "filesize": 5000, "url": "https://cdn.example/v1080.webm" },
+                { "id": "18", "ext": "mp4", "vcodec": "avc1", "acodec": "mp4a", "height": 360, "fps": 30, "filesize": 2000, "url": "https://cdn.example/m360.mp4" },
+                { "id": "hls-720", "ext": "mp4", "proto": "hls", "vcodec": "avc1", "acodec": "mp4a", "height": 720, "url": "https://cdn.example/720.m3u8" }
+            ]
+        });
+        let qs = dv.build_ubit_qualities(&info_hi, "https://www.youtube.com/watch?v=abc12345678");
+        let ids: Vec<&str> = qs.iter().map(|q| q.id.as_str()).collect();
+        assert_eq!(ids, vec!["1080p", "720p", "360p", "audio"]);
+        assert_eq!(qs[0].codec, "vp9+opus");
+        assert_eq!(qs[0].direct_url, None);
+        assert_eq!(qs[1].codec, "mpegts");
+        assert_eq!(qs[1].direct_url, None);
+        assert_eq!(qs[2].codec, "mp4");
+        assert_eq!(
+            qs[2].direct_url.as_deref(),
+            Some("https://cdn.example/m360.mp4")
+        );
+        assert_eq!(qs[3].codec, "m4a");
+        assert_eq!(
+            qs[3].direct_url.as_deref(),
+            Some("https://cdn.example/a140.m4a")
+        );
+
+        // When m4a is below 96 kbps, fall back to the highest-bitrate audio format (webm).
+        let info_lo = json!({
+            "id": "abc12345678",
+            "formats": [
+                { "id": "251", "ext": "webm", "vcodec": "none", "acodec": "opus", "bitrate": 128000, "filesize": 1000, "url": "https://cdn.example/a251.webm" },
+                { "id": "139", "ext": "m4a", "vcodec": "none", "acodec": "mp4a", "bitrate": 48000, "filesize": 500, "url": "https://cdn.example/a139.m4a" }
+            ]
+        });
+        let qs_lo =
+            dv.build_ubit_qualities(&info_lo, "https://www.youtube.com/watch?v=abc12345678");
+        assert_eq!(qs_lo.len(), 1);
+        assert_eq!(qs_lo[0].id, "audio");
+        assert_eq!(qs_lo[0].codec, "webm");
+        assert_eq!(
+            qs_lo[0].direct_url.as_deref(),
+            Some("https://cdn.example/a251.webm")
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn youtube_innertube_failure_falls_back_to_ubit_bypasses_30min_and_streams_virtual_webm()
+    {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::AtomicUsize;
+
+        let v_webm = Arc::new(make_mini_test_webm("V_VP9", 11, 0x33));
+        let a_webm = Arc::new(make_mini_test_webm("A_OPUS", 22, 0x44));
+        let innertube_hits = Arc::new(AtomicUsize::new(0));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let base = format!("http://127.0.0.1:{port}");
+        let vb = Arc::clone(&v_webm);
+        let ab = Arc::clone(&a_webm);
+        let hits_srv = Arc::clone(&innertube_hits);
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let vb = Arc::clone(&vb);
+                let ab = Arc::clone(&ab);
+                let hits = Arc::clone(&hits_srv);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let vb = Arc::clone(&vb);
+                        let ab = Arc::clone(&ab);
+                        let hits = Arc::clone(&hits);
+                        async move {
+                            let path = req.uri().path().to_owned();
+                            if path == "/youtubei/v1/player" {
+                                hits.fetch_add(1, Ordering::SeqCst);
+                                return Ok::<_, std::convert::Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::FORBIDDEN)
+                                        .body(Full::new(Bytes::from_static(b"bot gate")))
+                                        .expect("resp"),
+                                );
+                            }
+                            if path == "/youtubei/v1/next" {
+                                return Ok(Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("content-type", "application/json")
+                                    .body(Full::new(Bytes::from_static(b"{}")))
+                                    .expect("resp"));
+                            }
+                            let data: &[u8] = if path == "/v1080.webm" {
+                                &vb
+                            } else if path == "/a251.webm" {
+                                &ab
+                            } else {
+                                b"0123456789"
+                            };
+                            if let Some(r) =
+                                req.headers().get("range").and_then(|v| v.to_str().ok())
+                                && let Some((s, e)) = parse_client_byte_range(r, data.len() as u64)
+                            {
+                                let slice = data[s as usize..=e as usize].to_vec();
+                                return Ok(Response::builder()
+                                    .status(StatusCode::PARTIAL_CONTENT)
+                                    .header(
+                                        "content-range",
+                                        format!("bytes {s}-{e}/{}", data.len()),
+                                    )
+                                    .header("content-length", slice.len().to_string())
+                                    .body(Full::new(Bytes::from(slice)))
+                                    .expect("resp"));
+                            }
+                            Ok(Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-length", data.len().to_string())
+                                .body(Full::new(Bytes::from(data.to_vec())))
+                                .expect("resp"))
+                        }
+                    });
+                    let _ = http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let payload_path = tmp.path().join("ubit-info.json");
+        let ubit_json = json!({
+            "id": "dQw4w9WgXcQ",
+            "site": "YouTube",
+            "title": "Ubit Fallback Video",
+            "author": "Fallback Creator",
+            "duration": 212,
+            "webpageURL": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            "formats": [
+                {
+                    "id": "248",
+                    "ext": "webm",
+                    "height": 1080,
+                    "fps": 30,
+                    "vcodec": "vp9",
+                    "acodec": "none",
+                    "filesize": v_webm.len(),
+                    "url": format!("{base}/v1080.webm")
+                },
+                {
+                    "id": "18",
+                    "ext": "mp4",
+                    "height": 360,
+                    "fps": 30,
+                    "vcodec": "avc1",
+                    "acodec": "mp4a",
+                    "filesize": 10,
+                    "url": format!("{base}/mux360.mp4")
+                },
+                {
+                    "id": "251",
+                    "ext": "webm",
+                    "vcodec": "none",
+                    "acodec": "opus",
+                    "bitrate": 135000,
+                    "filesize": a_webm.len(),
+                    "url": format!("{base}/a251.webm")
+                },
+                {
+                    "id": "140",
+                    "ext": "m4a",
+                    "vcodec": "none",
+                    "acodec": "mp4a",
+                    "bitrate": 128000,
+                    "filesize": 10,
+                    "url": format!("{base}/a140.m4a")
+                }
+            ]
+        });
+        std::fs::write(&payload_path, ubit_json.to_string()).expect("write ubit json");
+        let script_path = tmp.path().join("mock-ubit.sh");
+        std::fs::write(
+            &script_path,
+            format!("#!/bin/sh\ncat '{}'\n", payload_path.display()),
+        )
+        .expect("write script");
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod");
+
+        let mut cfg = DiscoverVideoConfig::new(true);
+        cfg.youtube_api_base = base.clone();
+        cfg.ubit_bin = script_path.to_string_lossy().into_owned();
+        let dv = DiscoverVideo::new(cfg);
+
+        // 1st watch: InnerTube fails with 403 -> falls back to ubit and sets yt_direct_failed_at.
+        let w1 = tokio::time::timeout(
+            Duration::from_secs(5),
+            dv.watch(
+                json!({ "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ" }),
+                &DummyOps,
+            ),
+        )
+        .await
+        .expect("w1 timeout")
+        .expect("w1 fallback watch");
+
+        assert_eq!(innertube_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(w1["title"], "Ubit Fallback Video");
+        assert_eq!(w1["selectedQuality"], "1080p");
+        assert!(
+            w1.get("directUrl").is_none(),
+            "virtual-webm quality must not set top-level directUrl"
+        );
+
+        // Stream the virtual-webm 1080p quality (auto-detecting EBML Init + Cues since indexEnd=0).
+        let tok = w1["streamUrl"]
+            .as_str()
+            .and_then(|s| s.strip_prefix("/v1/discover/stream/"))
+            .expect("stream token");
+        let head = tokio::time::timeout(
+            Duration::from_secs(5),
+            dv.serve_stream(&Method::HEAD, tok, None),
+        )
+        .await
+        .expect("head timeout");
+        assert_eq!(head.status, 200);
+        assert_eq!(head.header("content-type"), Some("video/webm"));
+        let stream_resp = tokio::time::timeout(
+            Duration::from_secs(5),
+            dv.serve_stream(&Method::GET, tok, None),
+        )
+        .await
+        .expect("get timeout");
+        assert_eq!(stream_resp.status, 200);
+        let muxed = tokio::time::timeout(
+            Duration::from_secs(5),
+            stream_resp.body.into_http_body().collect(),
+        )
+        .await
+        .expect("collect timeout")
+        .expect("collect muxed")
+        .to_bytes();
+        assert!(muxed.windows(5).any(|w| w == b"V_VP9"));
+        assert!(muxed.windows(6).any(|w| w == b"A_OPUS"));
+        assert!(
+            muxed
+                .windows(6)
+                .any(|w| w == [0x82, 0x00, 0x00, 0x80, 0x44, 0x44])
+        );
+
+        // 2nd watch (audioOnly): bypasses InnerTube completely (still 1 hit) and exposes directUrl.
+        let w2 = tokio::time::timeout(
+            Duration::from_secs(5),
+            dv.watch(
+                json!({ "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ", "audioOnly": true }),
+                &DummyOps,
+            ),
+        )
+        .await
+        .expect("w2 timeout")
+        .expect("w2 audio watch");
+        assert_eq!(
+            innertube_hits.load(Ordering::SeqCst),
+            1,
+            "30-minute bypass must skip InnerTube on subsequent YouTube watch"
+        );
+        assert_eq!(w2["selectedQuality"], "audio");
+        assert_eq!(w2["directUrl"], format!("{base}/a140.m4a"));
+
+        // 3rd watch (360p direct muxed mp4): bypasses InnerTube and exposes top-level directUrl.
+        let w3 = tokio::time::timeout(
+            Duration::from_secs(5),
+            dv.watch(
+                json!({ "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ", "quality": "360p" }),
+                &DummyOps,
+            ),
+        )
+        .await
+        .expect("w3 timeout")
+        .expect("w3 360p watch");
+        assert_eq!(innertube_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(w3["selectedQuality"], "360p");
+        assert_eq!(w3["directUrl"], format!("{base}/mux360.mp4"));
 
         srv.abort();
     }

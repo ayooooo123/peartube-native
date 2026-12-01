@@ -110,6 +110,8 @@ pub struct PairPendingRequest {
     pub device_name: String,
     pub sas_code: String,
     pub channel_writer_key: String,
+    #[serde(default)]
+    pub peer_key: String,
 }
 
 /// Candidate-side pairing progress while waiting for the inviter owner to approve.
@@ -331,6 +333,7 @@ impl DevicePairing {
                     device_name: p.device_name.clone(),
                     sas_code: p.sas_code.clone(),
                     channel_writer_key: p.channel_writer_key_hex.clone(),
+                    peer_key: hex_encode(&p.candidate_pub),
                 }),
                 joining: st.joining.clone(),
             },
@@ -545,7 +548,17 @@ impl DevicePairing {
         let Some(mut vault) = self.host.vault() else {
             return Err("Unlock your vault before adding a device".to_owned());
         };
+        let primary_key = self.host.primary_key();
+        let read_only_foreign = !primary_key.is_empty()
+            && !self.host.channel_writable()
+            && vault.channel_key != primary_key;
         vault.zeroize();
+        if read_only_foreign {
+            return Err(
+                "This device is read-only for this channel — link it from an owner device first"
+                    .to_owned(),
+            );
+        }
 
         self.end_active("Replaced by a new pairing session");
         let bounded_ttl = opts
@@ -914,7 +927,7 @@ impl DevicePairing {
                 nonce_c,
                 mac,
                 device_name: clean_dev_name.clone(),
-                channel_writer_key: self.host.channel_local_key(),
+                channel_writer_key: [0u8; 32],
                 account_writer_key: [0u8; 32],
             };
             let decision = match ctrl
@@ -1043,5 +1056,179 @@ impl DevicePairing {
         let served = std::mem::take(&mut lock(&self.state).served);
         drop(served);
         self.end_active("Node closed");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::node::Node as _;
+    use crate::node::core::create_node;
+
+    struct FakeHost {
+        network: Arc<Network>,
+        vault: Option<VaultIdentity>,
+        primary_key: String,
+        writable: bool,
+    }
+
+    impl PairHost for FakeHost {
+        fn closing(&self) -> bool {
+            false
+        }
+        fn is_vault_locked(&self) -> bool {
+            self.vault.is_none()
+        }
+        fn vault(&self) -> Option<VaultIdentity> {
+            self.vault.clone()
+        }
+        fn primary_key(&self) -> String {
+            self.primary_key.clone()
+        }
+        fn channel_writable(&self) -> bool {
+            self.writable
+        }
+        fn channel_local_key(&self) -> [u8; 32] {
+            [0x11; 32]
+        }
+        fn grant_writer(
+            &self,
+            _writer: String,
+            _role: String,
+            _alias: String,
+        ) -> BoxFuture<'static, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn claim_with_seed(
+            &self,
+            _master_seed: String,
+            _alias: String,
+        ) -> BoxFuture<'static, Result<bool, String>> {
+            Box::pin(async { Ok(false) })
+        }
+        fn open_and_claim_account(&self, _alias: String) -> BoxFuture<'static, ()> {
+            Box::pin(async {})
+        }
+        fn network(&self) -> Arc<Network> {
+            Arc::clone(&self.network)
+        }
+        fn update(&self) {}
+    }
+
+    #[tokio::test]
+    async fn pair_start_rejects_read_only_foreign_channel_and_allows_owner() {
+        let dir_owner = tempfile::tempdir().unwrap();
+        let owner = create_node(json!({
+            "storage": dir_owner.path(),
+            "bootstrap": ["127.0.0.1:9"],
+            "worklet": true,
+        }))
+        .await
+        .unwrap();
+        let owner_channel = owner.status().await.channel;
+
+        // Owner node can start pairing.
+        let started = owner
+            .pair_start(PairStartOptions {
+                device_name: Some("Owner Relay".to_owned()),
+                ..Default::default()
+            })
+            .await
+            .expect("owner node can pairStart");
+        assert!(started.active);
+        owner.pair_cancel().await;
+
+        // Read-only follower relay on a foreign channel (has its own local vault whose
+        // derived channelKey != primary channel) cannot start pairing.
+        let dir_ro = tempfile::tempdir().unwrap();
+        let follower = create_node(json!({
+            "storage": dir_ro.path(),
+            "tracker": owner_channel,
+            "bootstrap": ["127.0.0.1:9"],
+            "worklet": true,
+        }))
+        .await
+        .unwrap();
+        assert!(!follower.status().await.writable);
+        let err = follower
+            .pair_start(PairStartOptions::default())
+            .await
+            .expect_err("read-only foreign follower must not start pairing");
+        assert_eq!(
+            err,
+            "This device is read-only for this channel — link it from an owner device first"
+        );
+
+        // Owner whose vault matches primary_key can still pairStart even when !channel_writable.
+        let vault = derive_identity_from_seed_hex(&"42".repeat(32)).unwrap();
+        let host = Arc::new(FakeHost {
+            network: owner.net().clone(),
+            primary_key: vault.channel_key.clone(),
+            vault: Some(vault),
+            writable: false,
+        });
+        let pairing = DevicePairing::create(host);
+        let st = pairing
+            .start(PairStartOptions::default())
+            .expect("vault owner matching primary channel can pairStart");
+        assert!(st.active);
+        pairing.close();
+
+        follower.close().await.unwrap();
+        owner.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn pair_status_exposes_lowercase_peer_key_and_zero_channel_writer_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = create_node(json!({
+            "storage": dir.path(),
+            "bootstrap": ["127.0.0.1:9"],
+            "worklet": true,
+        }))
+        .await
+        .unwrap();
+        let vault = derive_identity_from_seed_hex(&"77".repeat(32)).unwrap();
+        let host = Arc::new(FakeHost {
+            network: node.net().clone(),
+            primary_key: vault.channel_key.clone(),
+            vault: Some(vault),
+            writable: true,
+        });
+        let pairing = DevicePairing::create(host);
+        pairing.start(PairStartOptions::default()).unwrap();
+
+        let candidate_pub = [0xABu8; 32];
+        let zero_writer = "00".repeat(32);
+        {
+            let mut st = lock(&pairing.state);
+            let cur = st.active.as_mut().expect("active session");
+            let (tx, _rx) = oneshot::channel();
+            cur.pending = Some(PendingRequest {
+                request_id: "req-test-1".to_owned(),
+                device_name: "Cross-Channel Phone".to_owned(),
+                sas_code: "0420".to_owned(),
+                candidate_pub,
+                nonce_c: [0x22; 32],
+                channel_writer_key_hex: zero_writer.clone(),
+                reply: Some(tx),
+                timer: tokio::spawn(async {}),
+            });
+        }
+
+        let status = pairing.status();
+        let pending = status.pending_request.as_ref().expect("pending request");
+        assert_eq!(pending.peer_key, "ab".repeat(32));
+        assert_eq!(pending.channel_writer_key, zero_writer);
+
+        let serialized = serde_json::to_value(&status).unwrap();
+        assert_eq!(serialized["pendingRequest"]["peerKey"], "ab".repeat(32));
+        assert_eq!(
+            serialized["pendingRequest"]["channelWriterKey"],
+            zero_writer
+        );
+
+        pairing.close();
+        node.close().await.unwrap();
     }
 }

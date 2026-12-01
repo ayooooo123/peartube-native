@@ -3,31 +3,42 @@
 //! Combines separate video-only WebM (VP9 720p-4K) and audio-only WebM (Opus) into one
 //! seekable Matroska/WebM HTTP byte stream with:
 //! - Up-front `SeekHead`, `Info`, `Tracks` (video track 1, audio track 2), optional native
-//!   Matroska `Chapters`, and `Cues`
+//!   Matroska `Chapters`, and `Cues` (auto-parsed from EBML when `index_end == 0`)
 //! - Interleaved cluster layout (audio before video at equal timestamps)
-//! - 1 MiB partial-range cap (`MAX_VIDEO_SPAN`) for `206 Partial Content`, full stream (`200 OK`)
+//! - 4 MiB partial-range cap (`MAX_VIDEO_SPAN`) for `206 Partial Content`, full stream (`200 OK`)
 //!   for non-Range requests, and exact `HEAD` sizing
-//! - 16-cluster patched audio cache
+//! - 64-cluster deduplicated patched audio cache
+//! - Per-session SSRF-guarded HTTP/1.1 keep-alive connection pool and immediate upstream
+//!   cancellation on downstream drop (rapid seeking)
 //! - PiP-resilient upstream reads: exponential backoff retries, mid-slice exact byte-offset
 //!   resume on dropped connections, and single-flight URL refresh on `401/403/404/410`.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
-use http_body_util::{BodyExt, StreamBody};
-use hyper::Method;
-use hyper::body::Frame;
+use http_body_util::{BodyExt, Full, StreamBody};
+use hyper::body::{Body as _, Frame, Incoming};
+use hyper::client::conn::http1;
+use hyper::header::{HeaderName, HeaderValue};
+use hyper::{Method, Request};
+use hyper_rustls::{
+    ConfigBuilderExt, DefaultServerNameResolver, MaybeHttpsStream, ResolveServerName,
+};
+use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize, Serializer};
-use tokio::sync::mpsc;
+use tokio::net::TcpStream;
+use tokio::sync::{broadcast, mpsc};
+use tokio_rustls::TlsConnector;
+use url::Url;
 
-use crate::external::http_client::open_upstream_stream;
 use crate::external::proxy::{ProxyBody, StreamProxyResponse};
+use crate::ssrf::{SsrfError, check_url_host, resolve_guarded};
 
 const ID_EBML: u32 = 0x1a45_dfa3;
 const ID_SEGMENT: u32 = 0x1853_8067;
@@ -61,13 +72,27 @@ const ID_BLOCK: u32 = 0xa1;
 const ID_SIMPLE_BLOCK: u32 = 0xa3;
 
 pub const MAX_VIDEO_SPAN: u64 = 4 * 1024 * 1024;
-pub const AUDIO_CLUSTER_CACHE_MAX: usize = 32;
+pub const AUDIO_CLUSTER_CACHE_MAX: usize = 64;
 const VIDEO_CLUSTER_CACHE_MAX: usize = 6;
 const VIDEO_CLUSTER_CACHE_MAX_BYTES: usize = 24 * 1024 * 1024;
 const VIDEO_CLUSTER_SEG_CAP: u64 = 6 * 1024 * 1024;
 const PREFETCH_AHEAD_CLUSTERS: usize = 2;
-const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(20);
-const DEFAULT_RETRY_DELAYS_MS: &[u64] = &[200, 600, 1400];
+const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(15);
+const DEFAULT_RETRY_DELAYS_MS: &[u64] = &[150, 450, 1000];
+const HEADER_PROBE_END: u64 = 65_535;
+const POOL_MAX_IDLE_PER_HOST: usize = 6;
+const POOL_IDLE_TTL: Duration = Duration::from_secs(15);
+const MAX_REDIRECTS: u8 = 6;
+const DEFAULT_UA: &str = "PearTube/1.0";
+
+static POOL_TLS_CONFIG: LazyLock<Arc<tokio_rustls::rustls::ClientConfig>> = LazyLock::new(|| {
+    let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
+    Arc::new(
+        tokio_rustls::rustls::ClientConfig::builder()
+            .with_webpki_roots()
+            .with_no_client_auth(),
+    )
+});
 
 fn is_refresh_status(status: u16) -> bool {
     matches!(status, 401 | 403 | 404 | 410)
@@ -814,87 +839,440 @@ pub struct VirtualWebmOptions {
     pub on_refresh: Option<RefreshUrlsFn>,
 }
 
+type PoolKey = (String, String, u16);
+
+struct PooledConn {
+    sender: http1::SendRequest<Full<Bytes>>,
+    idle_since: Instant,
+}
+
+/// Per-session SSRF-guarded HTTP/1.1 keep-alive connection pool.
+///
+/// Every hop checks `crate::ssrf::check_url_host`, and every fresh socket resolves DNS
+/// through `crate::ssrf::resolve_guarded`. Because the pool is owned by a single
+/// [`VirtualWebmSession`] with a fixed `allow_private` flag, it can never share sockets
+/// with unguarded requests or cross `allow_private` boundaries.
+struct GuardedHttpPool {
+    allow_private: bool,
+    idle: Mutex<HashMap<PoolKey, VecDeque<PooledConn>>>,
+}
+
+struct PoolRecycle {
+    pool: Arc<GuardedHttpPool>,
+    key: PoolKey,
+    sender: http1::SendRequest<Full<Bytes>>,
+    keep_alive: bool,
+}
+
+impl PoolRecycle {
+    async fn finish_if_clean(self, mut body: Incoming) {
+        if !self.keep_alive || self.sender.is_closed() {
+            return;
+        }
+        if body.is_end_stream() {
+            drop(body);
+            self.pool.checkin(self.key, self.sender);
+            return;
+        }
+        if let Ok(None) = tokio::time::timeout(Duration::from_millis(5), body.frame()).await {
+            drop(body);
+            self.pool.checkin(self.key, self.sender);
+        }
+    }
+}
+
+struct PooledUpstream {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Incoming,
+    recycle: PoolRecycle,
+}
+
+impl PooledUpstream {
+    fn from_response(
+        pool: Arc<GuardedHttpPool>,
+        key: PoolKey,
+        sender: http1::SendRequest<Full<Bytes>>,
+        resp: hyper::Response<Incoming>,
+    ) -> Self {
+        let status = resp.status().as_u16();
+        let headers = collect_resp_headers(resp.headers());
+        let conn_close = headers
+            .iter()
+            .any(|(k, v)| k == "connection" && v.to_ascii_lowercase().contains("close"));
+        let keep_alive = !conn_close && resp.version() == hyper::Version::HTTP_11;
+        Self {
+            status,
+            headers,
+            body: resp.into_body(),
+            recycle: PoolRecycle {
+                pool,
+                key,
+                sender,
+                keep_alive,
+            },
+        }
+    }
+
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+fn parse_http_url(raw_url: &str) -> Result<Url, VirtualWebmError> {
+    let parsed = Url::parse(raw_url).map_err(|_| VirtualWebmError::new(400, "Invalid URL"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(VirtualWebmError::new(400, "Only http(s) URLs are allowed"));
+    }
+    Ok(parsed)
+}
+
+fn strip_cross_origin_auth(headers: Vec<(String, String)>) -> Vec<(String, String)> {
+    headers
+        .into_iter()
+        .filter(|(k, _)| {
+            !k.eq_ignore_ascii_case("authorization") && !k.eq_ignore_ascii_case("cookie")
+        })
+        .collect()
+}
+
+fn upsert_header(headers: &mut Vec<(String, String)>, name: &str, value: String) {
+    if let Some((_, existing)) = headers
+        .iter_mut()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+    {
+        *existing = value;
+    } else {
+        headers.push((name.to_ascii_lowercase(), value));
+    }
+}
+
+fn collect_resp_headers(map: &hyper::HeaderMap) -> Vec<(String, String)> {
+    let mut collected: Vec<(String, String)> = Vec::new();
+    for (name, value) in map {
+        let name = name.as_str().to_ascii_lowercase();
+        let value = value.to_str().unwrap_or_default().to_owned();
+        match collected.iter_mut().find(|(k, _)| *k == name) {
+            Some((_, seen)) => {
+                seen.push_str(", ");
+                seen.push_str(&value);
+            }
+            None => collected.push((name, value)),
+        }
+    }
+    collected
+}
+
+fn build_http1_request(
+    url: &Url,
+    headers: &[(String, String)],
+) -> Result<Request<Full<Bytes>>, VirtualWebmError> {
+    let target = match url.query() {
+        Some(q) => format!("{}?{q}", url.path()),
+        None => url.path().to_owned(),
+    };
+    let uri: hyper::Uri = target
+        .parse()
+        .unwrap_or_else(|_| hyper::Uri::from_static("/"));
+    let mut req = Request::builder()
+        .method(Method::GET)
+        .uri(uri)
+        .body(Full::new(Bytes::new()))
+        .map_err(|e| VirtualWebmError::new(400, e.to_string()))?;
+    let map = req.headers_mut();
+    for (name, value) in headers {
+        if let (Ok(k), Ok(v)) = (
+            HeaderName::from_bytes(name.as_bytes()),
+            HeaderValue::from_str(value),
+        ) {
+            map.insert(k, v);
+        }
+    }
+    if !map.contains_key(hyper::header::HOST) {
+        let host = url.host_str().unwrap_or_default();
+        let host_header = match url.port() {
+            Some(p) => format!("{host}:{p}"),
+            None => host.to_owned(),
+        };
+        if let Ok(hv) = HeaderValue::from_str(&host_header) {
+            map.insert(hyper::header::HOST, hv);
+        }
+    }
+    if !map.contains_key(hyper::header::CONNECTION) {
+        map.insert(
+            hyper::header::CONNECTION,
+            HeaderValue::from_static("keep-alive"),
+        );
+    }
+    Ok(req)
+}
+
+impl GuardedHttpPool {
+    fn new(allow_private: bool) -> Arc<Self> {
+        Arc::new(Self {
+            allow_private,
+            idle: Mutex::new(HashMap::new()),
+        })
+    }
+
+    fn checkout(&self, key: &PoolKey) -> Option<http1::SendRequest<Full<Bytes>>> {
+        let mut map = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+        let queue = map.get_mut(key)?;
+        while let Some(conn) = queue.pop_back() {
+            if conn.idle_since.elapsed() <= POOL_IDLE_TTL && !conn.sender.is_closed() {
+                return Some(conn.sender);
+            }
+        }
+        map.remove(key);
+        None
+    }
+
+    fn checkin(&self, key: PoolKey, sender: http1::SendRequest<Full<Bytes>>) {
+        if sender.is_closed() {
+            return;
+        }
+        let mut map = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+        let queue = map.entry(key).or_default();
+        queue.retain(|c| c.idle_since.elapsed() <= POOL_IDLE_TTL && !c.sender.is_closed());
+        queue.push_back(PooledConn {
+            sender,
+            idle_since: Instant::now(),
+        });
+        while queue.len() > POOL_MAX_IDLE_PER_HOST {
+            queue.pop_front();
+        }
+    }
+
+    async fn connect_fresh(
+        &self,
+        url: &Url,
+    ) -> Result<http1::SendRequest<Full<Bytes>>, VirtualWebmError> {
+        check_url_host(url, self.allow_private)
+            .map_err(|e| VirtualWebmError::new(e.status, e.message))?;
+        let https = url.scheme() == "https";
+        let host = url.host_str().unwrap_or_default();
+        let port = url.port().unwrap_or(if https { 443 } else { 80 });
+        let mut addrs = resolve_guarded(host, port, self.allow_private)
+            .await
+            .map_err(|err| {
+                if let Some(ssrf) = err.get_ref().and_then(|e| e.downcast_ref::<SsrfError>()) {
+                    VirtualWebmError::new(ssrf.status, ssrf.message.clone())
+                } else {
+                    VirtualWebmError::new(502, err.to_string())
+                }
+            })?;
+        addrs.sort_by_key(|a| a.is_ipv6());
+        let mut last_err: Option<io::Error> = None;
+        let mut connected: Option<TcpStream> = None;
+        for addr in addrs {
+            match tokio::time::timeout(Duration::from_secs(4), TcpStream::connect(addr)).await {
+                Ok(Ok(sock)) => {
+                    let _ = sock.set_nodelay(true);
+                    connected = Some(sock);
+                    break;
+                }
+                Ok(Err(err)) => last_err = Some(err),
+                Err(_) => {
+                    last_err = Some(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("Connect timed out for {addr}"),
+                    ));
+                }
+            }
+        }
+        let tcp = match connected {
+            Some(sock) => TokioIo::new(sock),
+            None => {
+                let msg = last_err
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| format!("Failed to connect to {host}:{port}"));
+                return Err(VirtualWebmError::new(502, msg));
+            }
+        };
+        let io: MaybeHttpsStream<TokioIo<TcpStream>> = if https {
+            let uri: hyper::Uri =
+                url.as_str()
+                    .parse()
+                    .map_err(|e: hyper::http::uri::InvalidUri| {
+                        VirtualWebmError::new(502, e.to_string())
+                    })?;
+            let server_name = DefaultServerNameResolver::default()
+                .resolve(&uri)
+                .map_err(|e| VirtualWebmError::new(502, e.to_string()))?;
+            let tls = TlsConnector::from(POOL_TLS_CONFIG.clone())
+                .connect(server_name, TokioIo::new(tcp))
+                .await
+                .map_err(|e| VirtualWebmError::new(502, e.to_string()))?;
+            MaybeHttpsStream::Https(TokioIo::new(tls))
+        } else {
+            MaybeHttpsStream::Http(tcp)
+        };
+        let (sender, conn) = http1::handshake(io)
+            .await
+            .map_err(|e| VirtualWebmError::new(502, e.to_string()))?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        Ok(sender)
+    }
+
+    async fn send_hop(
+        self: &Arc<Self>,
+        url: &Url,
+        headers: &[(String, String)],
+    ) -> Result<PooledUpstream, VirtualWebmError> {
+        check_url_host(url, self.allow_private)
+            .map_err(|e| VirtualWebmError::new(e.status, e.message))?;
+        let https = url.scheme() == "https";
+        let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+        let port = url.port().unwrap_or(if https { 443 } else { 80 });
+        let key: PoolKey = (url.scheme().to_owned(), host, port);
+
+        while let Some(mut sender) = self.checkout(&key) {
+            if sender.ready().await.is_err() {
+                continue;
+            }
+            let req = build_http1_request(url, headers)?;
+            if let Ok(resp) = sender.send_request(req).await {
+                return Ok(PooledUpstream::from_response(
+                    Arc::clone(self),
+                    key,
+                    sender,
+                    resp,
+                ));
+            }
+        }
+
+        let mut sender = self.connect_fresh(url).await?;
+        let req = build_http1_request(url, headers)?;
+        let resp = sender
+            .send_request(req)
+            .await
+            .map_err(|e| VirtualWebmError::new(502, e.to_string()))?;
+        Ok(PooledUpstream::from_response(
+            Arc::clone(self),
+            key,
+            sender,
+            resp,
+        ))
+    }
+
+    async fn open_stream(
+        self: &Arc<Self>,
+        raw_url: &str,
+        mut headers: Vec<(String, String)>,
+        timeout: Duration,
+    ) -> Result<PooledUpstream, VirtualWebmError> {
+        let mut current = parse_http_url(raw_url)?;
+        check_url_host(&current, self.allow_private)
+            .map_err(|e| VirtualWebmError::new(e.status, e.message))?;
+
+        let connect_and_redirects = async {
+            for redirects in 0..=MAX_REDIRECTS {
+                let mut merged_headers = vec![
+                    ("user-agent".to_owned(), DEFAULT_UA.to_owned()),
+                    ("accept".to_owned(), "*/*".to_owned()),
+                    ("accept-encoding".to_owned(), "identity".to_owned()),
+                ];
+                for (k, v) in &headers {
+                    upsert_header(&mut merged_headers, k, v.clone());
+                }
+                let up = self.send_hop(&current, &merged_headers).await?;
+                if (300..400).contains(&up.status)
+                    && redirects < MAX_REDIRECTS
+                    && let Some(location) = up.header("location").map(str::to_owned)
+                {
+                    drop(up);
+                    let next_url = current
+                        .join(&location)
+                        .map_err(|_| VirtualWebmError::new(400, "Invalid URL"))?;
+                    if !matches!(next_url.scheme(), "http" | "https") {
+                        return Err(VirtualWebmError::new(400, "Only http(s) URLs are allowed"));
+                    }
+                    if next_url.origin() != current.origin() {
+                        headers = strip_cross_origin_auth(headers);
+                    }
+                    current = next_url;
+                    continue;
+                }
+                return Ok(up);
+            }
+            Err(VirtualWebmError::new(502, "Too many redirects"))
+        };
+
+        tokio::time::timeout(timeout, connect_and_redirects)
+            .await
+            .map_err(|_| VirtualWebmError::new(504, "Upstream stream timed out"))?
+    }
+}
+
+fn scan_webm_cues_end(buf: &[u8], max_byte: u64, default_end: u64) -> u64 {
+    let mut pos = 0usize;
+    while pos < buf.len() {
+        let Some((id, id_len)) = read_ebml_id(buf, pos) else {
+            break;
+        };
+        let Some((sz_opt, sz_len)) = read_ebml_size(buf, pos + id_len) else {
+            break;
+        };
+        let data_start = pos + id_len + sz_len;
+        if id == ID_SEGMENT {
+            let mut p = data_start;
+            while p < buf.len() {
+                let Some((cid, cid_len)) = read_ebml_id(buf, p) else {
+                    break;
+                };
+                let Some((Some(csz), csz_len)) = read_ebml_size(buf, p + cid_len) else {
+                    break;
+                };
+                if cid == ID_CLUSTER {
+                    break;
+                }
+                let next_p = (p as u64)
+                    .saturating_add((cid_len + csz_len) as u64)
+                    .saturating_add(csz);
+                if cid == ID_CUES {
+                    return max_byte.min(next_p.saturating_sub(1));
+                }
+                let Ok(next_idx) = usize::try_from(next_p) else {
+                    break;
+                };
+                p = next_idx;
+            }
+            break;
+        }
+        let Some(sz) = sz_opt else {
+            break;
+        };
+        let Ok(sz_usize) = usize::try_from(sz) else {
+            break;
+        };
+        pos = data_start.saturating_add(sz_usize);
+    }
+    default_end
+}
+
 struct SharedUrls {
     video: String,
     audio: String,
 }
 
-#[derive(Default)]
-struct VideoClusterCache {
-    entries: VecDeque<(u64, Bytes)>,
-    total_bytes: usize,
-    inflight: std::collections::HashSet<u64>,
-}
-
-/// Live virtual WebM/Matroska muxing session supporting concurrent Range requests,
-/// audio and video cluster caching with lookahead prefetch, mid-slice resume,
-/// and single-flight upstream URL refresh.
-pub struct VirtualWebmSession {
-    pub layout: VirtualWebmLayout,
+/// Shared upstream state (URLs, refresh single-flight, and per-session keep-alive HTTP pool)
+/// used both during header auto-detection in `create` and for live cluster streaming.
+struct UpstreamState {
     urls: Mutex<SharedUrls>,
     headers: Vec<(String, String)>,
-    allow_private: bool,
     on_refresh: Option<RefreshUrlsFn>,
     refresh_lock: tokio::sync::Mutex<()>,
     refresh_gen: AtomicU64,
-    audio_cache: Mutex<VecDeque<(u64, Bytes)>>,
-    video_cache: Mutex<VideoClusterCache>,
     retry_delays_ms: Vec<u64>,
+    pool: Arc<GuardedHttpPool>,
 }
 
-impl VirtualWebmSession {
-    pub async fn create(opts: VirtualWebmOptions) -> Result<Arc<Self>, VirtualWebmError> {
-        Self::create_with_delays(opts, DEFAULT_RETRY_DELAYS_MS.to_vec()).await
-    }
-
-    async fn create_with_delays(
-        opts: VirtualWebmOptions,
-        retry_delays_ms: Vec<u64>,
-    ) -> Result<Arc<Self>, VirtualWebmError> {
-        let state = Arc::new(UrlState {
-            urls: Mutex::new(SharedUrls {
-                video: opts.video_url,
-                audio: opts.audio_url,
-            }),
-            headers: opts.headers.clone(),
-            allow_private: opts.allow_private,
-            on_refresh: opts.on_refresh.clone(),
-            refresh_lock: tokio::sync::Mutex::new(()),
-            refresh_gen: AtomicU64::new(0),
-            retry_delays_ms: retry_delays_ms.clone(),
-        });
-
-        let (v_hdr, a_hdr) = tokio::try_join!(
-            state.fetch_range_bytes(true, 0, opts.video_index_end),
-            state.fetch_range_bytes(false, 0, opts.audio_index_end),
-        )?;
-
-        let video_parsed = parse_webm_init_and_cues(&v_hdr, opts.video_size)?;
-        let audio_parsed = parse_webm_init_and_cues(&a_hdr, opts.audio_size)?;
-        let layout = build_virtual_webm_layout(&video_parsed, &audio_parsed, &opts.chapters)?;
-
-        let (video_url, audio_url) = {
-            let guard = state.urls.lock().unwrap_or_else(|e| e.into_inner());
-            (guard.video.clone(), guard.audio.clone())
-        };
-
-        Ok(Arc::new(Self {
-            layout,
-            urls: Mutex::new(SharedUrls {
-                video: video_url,
-                audio: audio_url,
-            }),
-            headers: opts.headers,
-            allow_private: opts.allow_private,
-            on_refresh: opts.on_refresh,
-            refresh_lock: tokio::sync::Mutex::new(()),
-            refresh_gen: AtomicU64::new(state.refresh_gen.load(Ordering::Acquire)),
-            audio_cache: Mutex::new(VecDeque::with_capacity(AUDIO_CLUSTER_CACHE_MAX)),
-            video_cache: Mutex::new(VideoClusterCache::default()),
-            retry_delays_ms,
-        }))
-    }
-
+impl UpstreamState {
     fn current_url(&self, is_video: bool) -> String {
         let guard = self.urls.lock().unwrap_or_else(|e| e.into_inner());
         if is_video {
@@ -927,6 +1305,221 @@ impl VirtualWebmSession {
         Ok(())
     }
 
+    async fn fetch_range_bytes(
+        &self,
+        is_video: bool,
+        start: u64,
+        end: u64,
+    ) -> Result<Vec<u8>, VirtualWebmError> {
+        let expected = (end - start + 1) as usize;
+        let mut out = Vec::with_capacity(expected);
+        let mut cursor = start;
+        let mut attempt = 0usize;
+        let mut refreshed = false;
+
+        while cursor <= end {
+            let url = self.current_url(is_video);
+            let mut req_headers = self.headers.clone();
+            upsert_header(&mut req_headers, "range", format!("bytes={cursor}-{end}"));
+
+            let up = match self
+                .pool
+                .open_stream(&url, req_headers, UPSTREAM_TIMEOUT)
+                .await
+            {
+                Ok(u) => u,
+                Err(err) => {
+                    if err.status != 400
+                        && err.status != 403
+                        && attempt < self.retry_delays_ms.len()
+                    {
+                        tokio::time::sleep(Duration::from_millis(self.retry_delays_ms[attempt]))
+                            .await;
+                        attempt += 1;
+                        continue;
+                    }
+                    return Err(err);
+                }
+            };
+
+            if is_refresh_status(up.status) && self.on_refresh.is_some() && !refreshed {
+                drop(up);
+                refreshed = true;
+                self.refresh_single_flight().await?;
+                continue;
+            }
+            if is_retryable_status(up.status) && attempt < self.retry_delays_ms.len() {
+                drop(up);
+                tokio::time::sleep(Duration::from_millis(self.retry_delays_ms[attempt])).await;
+                attempt += 1;
+                continue;
+            }
+            if !(200..300).contains(&up.status) {
+                let st = up.status;
+                drop(up);
+                return Err(VirtualWebmError::new(
+                    st,
+                    format!("Upstream answered HTTP {st}"),
+                ));
+            }
+
+            let PooledUpstream {
+                mut body, recycle, ..
+            } = up;
+            let need = (end - cursor + 1) as usize;
+            let mut got = 0usize;
+            let mut stream_err: Option<String> = None;
+            while got < need {
+                match tokio::time::timeout(UPSTREAM_TIMEOUT, body.frame()).await {
+                    Ok(Some(Ok(frame))) => {
+                        if let Some(chunk) = frame.data_ref() {
+                            let take = chunk.len().min(need - got);
+                            if take > 0 {
+                                out.extend_from_slice(&chunk[..take]);
+                                got += take;
+                            }
+                        }
+                    }
+                    Ok(Some(Err(e))) => {
+                        stream_err = Some(e.to_string());
+                        break;
+                    }
+                    Ok(None) => break,
+                    Err(_) => {
+                        stream_err = Some("Upstream stream timed out".to_owned());
+                        break;
+                    }
+                }
+            }
+            if stream_err.is_none() && got == need {
+                recycle.finish_if_clean(body).await;
+            } else {
+                drop(body);
+                drop(recycle);
+            }
+            cursor += got as u64;
+            if cursor > end {
+                break;
+            }
+            if attempt < self.retry_delays_ms.len() {
+                tokio::time::sleep(Duration::from_millis(self.retry_delays_ms[attempt])).await;
+                attempt += 1;
+                continue;
+            }
+            return Err(VirtualWebmError::new(
+                502,
+                stream_err.unwrap_or_else(|| {
+                    format!("Upstream truncated ({}/{expected} bytes)", cursor - start)
+                }),
+            ));
+        }
+
+        Ok(out)
+    }
+
+    async fn fetch_webm_header_auto(
+        &self,
+        is_video: bool,
+        total_size: u64,
+        index_end: u64,
+    ) -> Result<Vec<u8>, VirtualWebmError> {
+        if total_size == 0 {
+            return Err(VirtualWebmError::new(502, "Empty WebM stream"));
+        }
+        let max_byte = total_size - 1;
+        if index_end > 0 {
+            return self
+                .fetch_range_bytes(is_video, 0, max_byte.min(index_end))
+                .await;
+        }
+        let end0 = max_byte.min(HEADER_PROBE_END);
+        let mut buf = self.fetch_range_bytes(is_video, 0, end0).await?;
+        let need_end = scan_webm_cues_end(&buf, max_byte, end0);
+        if need_end > end0 {
+            let tail = self.fetch_range_bytes(is_video, end0 + 1, need_end).await?;
+            buf.extend_from_slice(&tail);
+        }
+        Ok(buf)
+    }
+}
+
+#[derive(Default)]
+struct AudioClusterCache {
+    entries: VecDeque<(u64, Bytes)>,
+    inflight: HashMap<u64, broadcast::Sender<Result<Bytes, VirtualWebmError>>>,
+}
+
+struct AudioInflightGuard<'a> {
+    cache: &'a Mutex<AudioClusterCache>,
+    key: u64,
+    armed: bool,
+}
+
+impl Drop for AudioInflightGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            guard.inflight.remove(&self.key);
+        }
+    }
+}
+
+#[derive(Default)]
+struct VideoClusterCache {
+    entries: VecDeque<(u64, Bytes)>,
+    total_bytes: usize,
+    inflight: HashSet<u64>,
+}
+
+/// Live virtual WebM/Matroska muxing session supporting concurrent Range requests,
+/// deduplicated audio and video cluster caching with lookahead prefetch, mid-slice resume,
+/// immediate upstream cancellation on downstream drop, and single-flight upstream URL refresh.
+pub struct VirtualWebmSession {
+    pub layout: VirtualWebmLayout,
+    upstream: UpstreamState,
+    audio_cache: Mutex<AudioClusterCache>,
+    video_cache: Mutex<VideoClusterCache>,
+}
+
+impl VirtualWebmSession {
+    pub async fn create(opts: VirtualWebmOptions) -> Result<Arc<Self>, VirtualWebmError> {
+        Self::create_with_delays(opts, DEFAULT_RETRY_DELAYS_MS.to_vec()).await
+    }
+
+    async fn create_with_delays(
+        opts: VirtualWebmOptions,
+        retry_delays_ms: Vec<u64>,
+    ) -> Result<Arc<Self>, VirtualWebmError> {
+        let upstream = UpstreamState {
+            urls: Mutex::new(SharedUrls {
+                video: opts.video_url,
+                audio: opts.audio_url,
+            }),
+            headers: opts.headers,
+            on_refresh: opts.on_refresh,
+            refresh_lock: tokio::sync::Mutex::new(()),
+            refresh_gen: AtomicU64::new(0),
+            retry_delays_ms,
+            pool: GuardedHttpPool::new(opts.allow_private),
+        };
+
+        let (v_hdr, a_hdr) = tokio::try_join!(
+            upstream.fetch_webm_header_auto(true, opts.video_size, opts.video_index_end),
+            upstream.fetch_webm_header_auto(false, opts.audio_size, opts.audio_index_end),
+        )?;
+
+        let video_parsed = parse_webm_init_and_cues(&v_hdr, opts.video_size)?;
+        let audio_parsed = parse_webm_init_and_cues(&a_hdr, opts.audio_size)?;
+        let layout = build_virtual_webm_layout(&video_parsed, &audio_parsed, &opts.chapters)?;
+
+        Ok(Arc::new(Self {
+            layout,
+            upstream,
+            audio_cache: Mutex::new(AudioClusterCache::default()),
+            video_cache: Mutex::new(VideoClusterCache::default()),
+        }))
+    }
+
     fn find_segment_index(&self, virt_offset: u64) -> Option<usize> {
         let segs = &self.layout.segments;
         if segs.is_empty() {
@@ -950,109 +1543,6 @@ impl VirtualWebmSession {
         None
     }
 
-    async fn fetch_range_bytes(
-        &self,
-        is_video: bool,
-        start: u64,
-        end: u64,
-    ) -> Result<Vec<u8>, VirtualWebmError> {
-        let expected = (end - start + 1) as usize;
-        let mut out = Vec::with_capacity(expected);
-        let mut cursor = start;
-        let mut attempt = 0usize;
-        let mut refreshed = false;
-
-        while cursor <= end {
-            let url = self.current_url(is_video);
-            let mut req_headers = self.headers.clone();
-            req_headers.push(("range".to_owned(), format!("bytes={cursor}-{end}")));
-
-            let up = match open_upstream_stream(
-                &url,
-                Method::GET,
-                req_headers,
-                UPSTREAM_TIMEOUT,
-                self.allow_private,
-            )
-            .await
-            {
-                Ok(u) => u,
-                Err(err) => {
-                    if attempt < self.retry_delays_ms.len() {
-                        tokio::time::sleep(Duration::from_millis(self.retry_delays_ms[attempt]))
-                            .await;
-                        attempt += 1;
-                        continue;
-                    }
-                    return Err(VirtualWebmError::new(
-                        if err.status > 0 { err.status } else { 502 },
-                        err.message,
-                    ));
-                }
-            };
-
-            if is_refresh_status(up.status) && self.on_refresh.is_some() && !refreshed {
-                drop(up.body);
-                refreshed = true;
-                self.refresh_single_flight().await?;
-                continue;
-            }
-            if is_retryable_status(up.status) && attempt < self.retry_delays_ms.len() {
-                drop(up.body);
-                tokio::time::sleep(Duration::from_millis(self.retry_delays_ms[attempt])).await;
-                attempt += 1;
-                continue;
-            }
-            if !(200..300).contains(&up.status) {
-                drop(up.body);
-                return Err(VirtualWebmError::new(
-                    up.status,
-                    format!("Upstream answered HTTP {}", up.status),
-                ));
-            }
-
-            let need = (end - cursor + 1) as usize;
-            let mut got = 0usize;
-            let mut stream_err: Option<String> = None;
-            let mut body = up.body;
-            while got < need {
-                match body.frame().await {
-                    Some(Ok(frame)) => {
-                        if let Some(chunk) = frame.data_ref() {
-                            let take = chunk.len().min(need - got);
-                            if take > 0 {
-                                out.extend_from_slice(&chunk[..take]);
-                                got += take;
-                            }
-                        }
-                    }
-                    Some(Err(e)) => {
-                        stream_err = Some(e.to_string());
-                        break;
-                    }
-                    None => break,
-                }
-            }
-            cursor += got as u64;
-            if cursor > end {
-                break;
-            }
-            if attempt < self.retry_delays_ms.len() {
-                tokio::time::sleep(Duration::from_millis(self.retry_delays_ms[attempt])).await;
-                attempt += 1;
-                continue;
-            }
-            return Err(VirtualWebmError::new(
-                502,
-                stream_err.unwrap_or_else(|| {
-                    format!("Upstream truncated ({}/{expected} bytes)", cursor - start)
-                }),
-            ));
-        }
-
-        Ok(out)
-    }
-
     fn prefetch_upcoming(self: &Arc<Self>, from_idx: usize) {
         let segs = &self.layout.segments;
         let mut audio_n = 0usize;
@@ -1066,12 +1556,11 @@ impl VirtualWebmSession {
                     audio_n += 1;
                     let key = seg.upstream_start;
                     let size = seg.size;
-                    let already = self
-                        .audio_cache
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .iter()
-                        .any(|(k, _)| *k == key);
+                    let already = {
+                        let guard = self.audio_cache.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.entries.iter().any(|(k, _)| *k == key)
+                            || guard.inflight.contains_key(&key)
+                    };
                     if !already {
                         let sess = Arc::clone(self);
                         tokio::spawn(async move {
@@ -1100,6 +1589,7 @@ impl VirtualWebmSession {
                         let sess = Arc::clone(self);
                         tokio::spawn(async move {
                             let res = sess
+                                .upstream
                                 .fetch_range_bytes(true, key, key + size.saturating_sub(1))
                                 .await;
                             let mut guard =
@@ -1144,26 +1634,69 @@ impl VirtualWebmSession {
         upstream_start: u64,
         size: u64,
     ) -> Result<Bytes, VirtualWebmError> {
-        {
-            let cache = self.audio_cache.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((_, hit)) = cache.iter().find(|(k, _)| *k == upstream_start) {
-                return Ok(hit.clone());
-            }
+        enum WaitMode {
+            Hit(Bytes),
+            Wait(broadcast::Receiver<Result<Bytes, VirtualWebmError>>),
+            Fetch(broadcast::Sender<Result<Bytes, VirtualWebmError>>),
         }
-        let raw = self
-            .fetch_range_bytes(false, upstream_start, upstream_start + size - 1)
-            .await?;
-        let patched = Bytes::from(patch_audio_cluster_track_number(&raw, 0x82));
-        {
-            let mut cache = self.audio_cache.lock().unwrap_or_else(|e| e.into_inner());
-            if !cache.iter().any(|(k, _)| *k == upstream_start) {
-                cache.push_back((upstream_start, patched.clone()));
-                while cache.len() > AUDIO_CLUSTER_CACHE_MAX {
-                    cache.pop_front();
+
+        loop {
+            let mode = {
+                let mut cache = self.audio_cache.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some((_, hit)) = cache.entries.iter().find(|(k, _)| *k == upstream_start) {
+                    WaitMode::Hit(hit.clone())
+                } else if let Some(tx) = cache.inflight.get(&upstream_start) {
+                    WaitMode::Wait(tx.subscribe())
+                } else {
+                    let (tx, _) = broadcast::channel(1);
+                    cache.inflight.insert(upstream_start, tx.clone());
+                    WaitMode::Fetch(tx)
+                }
+            };
+
+            match mode {
+                WaitMode::Hit(bytes) => return Ok(bytes),
+                WaitMode::Wait(mut rx) => match rx.recv().await {
+                    Ok(res) => return res,
+                    Err(
+                        broadcast::error::RecvError::Closed
+                        | broadcast::error::RecvError::Lagged(_),
+                    ) => {
+                        continue;
+                    }
+                },
+                WaitMode::Fetch(tx) => {
+                    // Declared after `tx` so if this future is dropped on cancel, `guard`
+                    // removes `upstream_start` from `inflight` before `tx` drops and wakes waiters.
+                    let mut guard = AudioInflightGuard {
+                        cache: &self.audio_cache,
+                        key: upstream_start,
+                        armed: true,
+                    };
+                    let end = upstream_start.saturating_add(size).saturating_sub(1);
+                    let res = self
+                        .upstream
+                        .fetch_range_bytes(false, upstream_start, end)
+                        .await
+                        .map(|raw| Bytes::from(patch_audio_cluster_track_number(&raw, 0x82)));
+                    {
+                        let mut cache = self.audio_cache.lock().unwrap_or_else(|e| e.into_inner());
+                        cache.inflight.remove(&upstream_start);
+                        guard.armed = false;
+                        if let Ok(ref patched) = res
+                            && !cache.entries.iter().any(|(k, _)| *k == upstream_start)
+                        {
+                            cache.entries.push_back((upstream_start, patched.clone()));
+                            while cache.entries.len() > AUDIO_CLUSTER_CACHE_MAX {
+                                cache.entries.pop_front();
+                            }
+                        }
+                    }
+                    let _ = tx.send(res.clone());
+                    return res;
                 }
             }
         }
-        Ok(patched)
     }
 
     async fn pipe_video_slice(
@@ -1177,24 +1710,31 @@ impl VirtualWebmSession {
         let mut refreshed = false;
 
         while cursor <= slice_end && !tx.is_closed() {
-            let url = self.current_url(true);
-            let mut req_headers = self.headers.clone();
-            req_headers.push(("range".to_owned(), format!("bytes={cursor}-{slice_end}")));
+            let url = self.upstream.current_url(true);
+            let mut req_headers = self.upstream.headers.clone();
+            upsert_header(
+                &mut req_headers,
+                "range",
+                format!("bytes={cursor}-{slice_end}"),
+            );
 
-            let up = match open_upstream_stream(
-                &url,
-                Method::GET,
-                req_headers,
-                UPSTREAM_TIMEOUT,
-                self.allow_private,
-            )
-            .await
+            let up = match self
+                .upstream
+                .pool
+                .open_stream(&url, req_headers, UPSTREAM_TIMEOUT)
+                .await
             {
                 Ok(u) => u,
                 Err(err) => {
-                    if attempt < self.retry_delays_ms.len() && !tx.is_closed() {
-                        tokio::time::sleep(Duration::from_millis(self.retry_delays_ms[attempt]))
-                            .await;
+                    if err.status != 400
+                        && err.status != 403
+                        && attempt < self.upstream.retry_delays_ms.len()
+                        && !tx.is_closed()
+                    {
+                        tokio::time::sleep(Duration::from_millis(
+                            self.upstream.retry_delays_ms[attempt],
+                        ))
+                        .await;
                         attempt += 1;
                         continue;
                     }
@@ -1202,36 +1742,42 @@ impl VirtualWebmSession {
                 }
             };
 
-            if is_refresh_status(up.status) && self.on_refresh.is_some() && !refreshed {
-                drop(up.body);
+            if is_refresh_status(up.status) && self.upstream.on_refresh.is_some() && !refreshed {
+                drop(up);
                 refreshed = true;
-                self.refresh_single_flight()
+                self.upstream
+                    .refresh_single_flight()
                     .await
                     .map_err(|e| io::Error::other(e.message))?;
                 continue;
             }
-            if is_retryable_status(up.status) && attempt < self.retry_delays_ms.len() {
-                drop(up.body);
-                tokio::time::sleep(Duration::from_millis(self.retry_delays_ms[attempt])).await;
+            if is_retryable_status(up.status) && attempt < self.upstream.retry_delays_ms.len() {
+                drop(up);
+                tokio::time::sleep(Duration::from_millis(
+                    self.upstream.retry_delays_ms[attempt],
+                ))
+                .await;
                 attempt += 1;
                 continue;
             }
             if !(200..300).contains(&up.status) {
-                drop(up.body);
+                let st = up.status;
+                drop(up);
                 return Err(io::Error::other(format!(
-                    "Video upstream answered HTTP {}",
-                    up.status
+                    "Video upstream answered HTTP {st}"
                 )));
             }
 
+            let PooledUpstream {
+                mut body, recycle, ..
+            } = up;
             let need = slice_end - cursor + 1;
             let mut written = 0u64;
             let mut stream_err: Option<io::Error> = None;
-            let mut body = up.body;
 
             while written < need && !tx.is_closed() {
-                match body.frame().await {
-                    Some(Ok(frame)) => {
+                match tokio::time::timeout(UPSTREAM_TIMEOUT, body.frame()).await {
+                    Ok(Some(Ok(frame))) => {
                         if let Ok(chunk) = frame.into_data() {
                             if chunk.is_empty() {
                                 continue;
@@ -1248,20 +1794,37 @@ impl VirtualWebmSession {
                             }
                         }
                     }
-                    Some(Err(e)) => {
+                    Ok(Some(Err(e))) => {
                         stream_err = Some(io::Error::other(e.to_string()));
                         break;
                     }
-                    None => break,
+                    Ok(None) => break,
+                    Err(_) => {
+                        stream_err = Some(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "Video upstream timed out",
+                        ));
+                        break;
+                    }
                 }
+            }
+
+            if stream_err.is_none() && written == need && !tx.is_closed() {
+                recycle.finish_if_clean(body).await;
+            } else {
+                drop(body);
+                drop(recycle);
             }
 
             cursor += written;
             if cursor > slice_end || tx.is_closed() {
                 return Ok(());
             }
-            if attempt < self.retry_delays_ms.len() {
-                tokio::time::sleep(Duration::from_millis(self.retry_delays_ms[attempt])).await;
+            if attempt < self.upstream.retry_delays_ms.len() {
+                tokio::time::sleep(Duration::from_millis(
+                    self.upstream.retry_delays_ms[attempt],
+                ))
+                .await;
                 attempt += 1;
                 continue;
             }
@@ -1274,6 +1837,79 @@ impl VirtualWebmSession {
         }
 
         Ok(())
+    }
+
+    async fn stream_range(
+        self: &Arc<Self>,
+        range: ParsedRange,
+        tx: &mpsc::Sender<Result<Frame<Bytes>, io::Error>>,
+    ) {
+        let mut cursor = range.start;
+        let hdr_len = self.layout.header_buf.len() as u64;
+        if cursor < hdr_len {
+            let hdr_end = (range.end + 1).min(hdr_len);
+            let slice = self
+                .layout
+                .header_buf
+                .slice(cursor as usize..hdr_end as usize);
+            if tx.send(Ok(Frame::data(slice))).await.is_err() {
+                return;
+            }
+            cursor = hdr_end;
+        }
+
+        while cursor <= range.end && !tx.is_closed() {
+            let Some(idx) = self.find_segment_index(cursor) else {
+                break;
+            };
+            let seg = &self.layout.segments[idx];
+            let seg_end = range.end.min(seg.virt_end);
+            let local_start = cursor - seg.virt_start;
+            let local_end = seg_end - seg.virt_start;
+
+            match seg.kind {
+                SegmentKind::Audio => {
+                    match self
+                        .read_patched_audio_cluster(seg.upstream_start, seg.size)
+                        .await
+                    {
+                        Ok(cluster) => {
+                            let slice = cluster.slice(local_start as usize..=local_end as usize);
+                            if tx.send(Ok(Frame::data(slice))).await.is_err() {
+                                return;
+                            }
+                        }
+                        Err(err) => {
+                            let _ = tx.send(Err(io::Error::other(err.message))).await;
+                            return;
+                        }
+                    }
+                }
+                SegmentKind::Video => {
+                    if let Some(cluster) = self.cached_video_cluster(seg.upstream_start) {
+                        let s = (local_start as usize).min(cluster.len());
+                        let e = ((local_end as usize) + 1).min(cluster.len());
+                        if s < e && tx.send(Ok(Frame::data(cluster.slice(s..e)))).await.is_err() {
+                            return;
+                        }
+                    } else if let Err(err) = self
+                        .pipe_video_slice(
+                            seg.upstream_start + local_start,
+                            seg.upstream_start + local_end,
+                            tx,
+                        )
+                        .await
+                    {
+                        let _ = tx.send(Err(err)).await;
+                        return;
+                    }
+                }
+            }
+            if !tx.is_closed() {
+                self.prefetch_upcoming(idx);
+            }
+            cursor = seg_end + 1;
+        }
     }
 
     /// Serves a `HEAD` or `GET` (full or `Range`) request against the virtual WebM/Matroska stream.
@@ -1326,71 +1962,10 @@ impl VirtualWebmSession {
         let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, io::Error>>(8);
         let session = Arc::clone(&self);
         tokio::spawn(async move {
-            let mut cursor = range.start;
-            let hdr_len = session.layout.header_buf.len() as u64;
-            if cursor < hdr_len {
-                let hdr_end = (range.end + 1).min(hdr_len);
-                let slice = session
-                    .layout
-                    .header_buf
-                    .slice(cursor as usize..hdr_end as usize);
-                if tx.send(Ok(Frame::data(slice))).await.is_err() {
-                    return;
-                }
-                cursor = hdr_end;
-            }
-
-            while cursor <= range.end && !tx.is_closed() {
-                let Some(idx) = session.find_segment_index(cursor) else {
-                    break;
-                };
-                let seg = &session.layout.segments[idx];
-                let seg_end = range.end.min(seg.virt_end);
-                let local_start = cursor - seg.virt_start;
-                let local_end = seg_end - seg.virt_start;
-
-                session.prefetch_upcoming(idx);
-                match seg.kind {
-                    SegmentKind::Audio => {
-                        match session
-                            .read_patched_audio_cluster(seg.upstream_start, seg.size)
-                            .await
-                        {
-                            Ok(cluster) => {
-                                let slice =
-                                    cluster.slice(local_start as usize..=local_end as usize);
-                                if tx.send(Ok(Frame::data(slice))).await.is_err() {
-                                    return;
-                                }
-                            }
-                            Err(err) => {
-                                let _ = tx.send(Err(io::Error::other(err.message))).await;
-                                return;
-                            }
-                        }
-                    }
-                    SegmentKind::Video => {
-                        if let Some(cluster) = session.cached_video_cluster(seg.upstream_start) {
-                            let s = (local_start as usize).min(cluster.len());
-                            let e = ((local_end as usize) + 1).min(cluster.len());
-                            if s < e && tx.send(Ok(Frame::data(cluster.slice(s..e)))).await.is_err()
-                            {
-                                return;
-                            }
-                        } else if let Err(err) = session
-                            .pipe_video_slice(
-                                seg.upstream_start + local_start,
-                                seg.upstream_start + local_end,
-                                &tx,
-                            )
-                            .await
-                        {
-                            let _ = tx.send(Err(err)).await;
-                            return;
-                        }
-                    }
-                }
-                cursor = seg_end + 1;
+            tokio::select! {
+                biased;
+                _ = tx.closed() => {}
+                _ = session.stream_range(range, &tx) => {}
             }
         });
 
@@ -1402,154 +1977,6 @@ impl VirtualWebmSession {
             headers,
             body: ProxyBody::Stream(StreamBody::new(stream).boxed_unsync()),
         }
-    }
-}
-
-/// Internal bootstrap helper used during `VirtualWebmSession::create` before the layout exists.
-struct UrlState {
-    urls: Mutex<SharedUrls>,
-    headers: Vec<(String, String)>,
-    allow_private: bool,
-    on_refresh: Option<RefreshUrlsFn>,
-    refresh_lock: tokio::sync::Mutex<()>,
-    refresh_gen: AtomicU64,
-    retry_delays_ms: Vec<u64>,
-}
-
-impl UrlState {
-    fn current_url(&self, is_video: bool) -> String {
-        let guard = self.urls.lock().unwrap_or_else(|e| e.into_inner());
-        if is_video {
-            guard.video.clone()
-        } else {
-            guard.audio.clone()
-        }
-    }
-
-    async fn refresh_single_flight(&self) -> Result<(), VirtualWebmError> {
-        let Some(ref cb) = self.on_refresh else {
-            return Err(VirtualWebmError::new(502, "No URL refresh handler"));
-        };
-        let gen_before = self.refresh_gen.load(Ordering::Acquire);
-        let _guard = self.refresh_lock.lock().await;
-        if self.refresh_gen.load(Ordering::Acquire) != gen_before {
-            return Ok(());
-        }
-        let next = cb().await?;
-        {
-            let mut urls = self.urls.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(v) = next.video_url.filter(|s| !s.is_empty()) {
-                urls.video = v;
-            }
-            if let Some(a) = next.audio_url.filter(|s| !s.is_empty()) {
-                urls.audio = a;
-            }
-        }
-        self.refresh_gen.fetch_add(1, Ordering::Release);
-        Ok(())
-    }
-
-    async fn fetch_range_bytes(
-        &self,
-        is_video: bool,
-        start: u64,
-        end: u64,
-    ) -> Result<Vec<u8>, VirtualWebmError> {
-        let expected = (end - start + 1) as usize;
-        let mut out = Vec::with_capacity(expected);
-        let mut cursor = start;
-        let mut attempt = 0usize;
-        let mut refreshed = false;
-
-        while cursor <= end {
-            let url = self.current_url(is_video);
-            let mut req_headers = self.headers.clone();
-            req_headers.push(("range".to_owned(), format!("bytes={cursor}-{end}")));
-
-            let up = match open_upstream_stream(
-                &url,
-                Method::GET,
-                req_headers,
-                UPSTREAM_TIMEOUT,
-                self.allow_private,
-            )
-            .await
-            {
-                Ok(u) => u,
-                Err(err) => {
-                    if attempt < self.retry_delays_ms.len() {
-                        tokio::time::sleep(Duration::from_millis(self.retry_delays_ms[attempt]))
-                            .await;
-                        attempt += 1;
-                        continue;
-                    }
-                    return Err(VirtualWebmError::new(
-                        if err.status > 0 { err.status } else { 502 },
-                        err.message,
-                    ));
-                }
-            };
-
-            if is_refresh_status(up.status) && self.on_refresh.is_some() && !refreshed {
-                drop(up.body);
-                refreshed = true;
-                self.refresh_single_flight().await?;
-                continue;
-            }
-            if is_retryable_status(up.status) && attempt < self.retry_delays_ms.len() {
-                drop(up.body);
-                tokio::time::sleep(Duration::from_millis(self.retry_delays_ms[attempt])).await;
-                attempt += 1;
-                continue;
-            }
-            if !(200..300).contains(&up.status) {
-                drop(up.body);
-                return Err(VirtualWebmError::new(
-                    up.status,
-                    format!("Upstream answered HTTP {}", up.status),
-                ));
-            }
-
-            let need = (end - cursor + 1) as usize;
-            let mut got = 0usize;
-            let mut stream_err: Option<String> = None;
-            let mut body = up.body;
-            while got < need {
-                match body.frame().await {
-                    Some(Ok(frame)) => {
-                        if let Some(chunk) = frame.data_ref() {
-                            let take = chunk.len().min(need - got);
-                            if take > 0 {
-                                out.extend_from_slice(&chunk[..take]);
-                                got += take;
-                            }
-                        }
-                    }
-                    Some(Err(e)) => {
-                        stream_err = Some(e.to_string());
-                        break;
-                    }
-                    None => break,
-                }
-            }
-            cursor += got as u64;
-            if cursor > end {
-                break;
-            }
-            if attempt < self.retry_delays_ms.len() {
-                tokio::time::sleep(Duration::from_millis(self.retry_delays_ms[attempt])).await;
-                attempt += 1;
-                continue;
-            }
-            return Err(VirtualWebmError::new(
-                502,
-                stream_err.unwrap_or_else(|| {
-                    format!("Upstream truncated ({}/{expected} bytes)", cursor - start)
-                }),
-            ));
-        }
-
-        Ok(out)
     }
 }
 
@@ -1974,5 +2401,428 @@ mod tests {
         assert_eq!(fresh_hits.load(Ordering::SeqCst), 2);
 
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn auto_detects_webm_init_and_cues_including_beyond_64k() {
+        assert_eq!(MAX_VIDEO_SPAN, 4 * 1024 * 1024);
+        assert_eq!(AUDIO_CLUSTER_CACHE_MAX, 64);
+
+        // Build a video WebM with ~4500 tiny clusters so Cues starts before 64 KiB
+        // and extends well past 65,536 bytes, exercising the second auto-probe fetch.
+        let mut v_clusters = Vec::with_capacity(4500);
+        for i in 0..4500u64 {
+            v_clusters.push((i * 1000, make_cluster(i * 1000, (i % 251) as u8, 4, false)));
+        }
+        let (v_file, v_idx_end) = make_synthetic_webm(101, &v_clusters);
+        assert!(
+            v_idx_end > HEADER_PROBE_END,
+            "expected synthetic video Cues ({v_idx_end}) to exceed 64 KiB"
+        );
+        let a_c0 = make_cluster(0, 0xaa, 16, false);
+        let (a_file, a_idx_end) = make_synthetic_webm(202, &[(0, a_c0.clone())]);
+        assert!(a_idx_end < HEADER_PROBE_END);
+
+        let v_bytes = Arc::new(v_file);
+        let a_bytes = Arc::new(a_file);
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let vb = Arc::clone(&v_bytes);
+        let ab = Arc::clone(&a_bytes);
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let vb = Arc::clone(&vb);
+                let ab = Arc::clone(&ab);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let vb = Arc::clone(&vb);
+                        let ab = Arc::clone(&ab);
+                        async move {
+                            let data = if req.uri().path() == "/video" {
+                                &vb
+                            } else {
+                                &ab
+                            };
+                            let range_hdr = req
+                                .headers()
+                                .get("range")
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("");
+                            let r = parse_range_header(Some(range_hdr), data.len() as u64)
+                                .expect("valid range");
+                            let slice = data[r.start as usize..=r.end as usize].to_vec();
+                            Ok::<_, std::convert::Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::PARTIAL_CONTENT)
+                                    .header(
+                                        "content-range",
+                                        format!("bytes {}-{}/{}", r.start, r.end, data.len()),
+                                    )
+                                    .header("content-length", slice.len().to_string())
+                                    .body(Full::new(Bytes::from(slice)))
+                                    .expect("resp"),
+                            )
+                        }
+                    });
+                    let _ = http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        let session = tokio::time::timeout(
+            Duration::from_secs(5),
+            VirtualWebmSession::create_with_delays(
+                VirtualWebmOptions {
+                    video_url: format!("http://127.0.0.1:{port}/video"),
+                    video_size: v_bytes.len() as u64,
+                    video_index_end: 0,
+                    audio_url: format!("http://127.0.0.1:{port}/audio"),
+                    audio_size: a_bytes.len() as u64,
+                    audio_index_end: 0,
+                    chapters: Vec::new(),
+                    headers: Vec::new(),
+                    allow_private: true,
+                    on_refresh: None,
+                },
+                vec![10],
+            ),
+        )
+        .await
+        .expect("create timeout")
+        .expect("create with auto-detected cues");
+
+        assert_eq!(session.layout.segments.len(), 4501);
+        assert_eq!(session.layout.segments[0].kind, SegmentKind::Audio);
+        assert_eq!(session.layout.segments[1].kind, SegmentKind::Video);
+
+        let seg_audio = &session.layout.segments[0];
+        let seg_video = &session.layout.segments[1];
+        let range_hdr = format!("bytes={}-{}", seg_audio.virt_start, seg_video.virt_end);
+        let resp = Arc::clone(&session).serve(&Method::GET, Some(&range_hdr));
+        assert_eq!(resp.status, 206);
+        let got =
+            tokio::time::timeout(Duration::from_secs(5), resp.body.into_http_body().collect())
+                .await
+                .expect("collect timeout")
+                .expect("collect body")
+                .to_bytes();
+
+        let mut expected = patch_audio_cluster_track_number(&a_c0, 0x82);
+        expected.extend_from_slice(&v_clusters[0].1);
+        assert_eq!(got.as_ref(), expected.as_slice());
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn deduplicates_inflight_audio_fetches_and_reuses_keepalive_pool() {
+        let v_c0 = make_cluster(0, 0x11, 32, false);
+        let v_c1 = make_cluster(5000, 0x22, 32, false);
+        let a_c0 = make_cluster(0, 0xaa, 24, false);
+        let a_c1 = make_cluster(5000, 0xbb, 24, false);
+
+        let (v_file, v_idx_end) =
+            make_synthetic_webm(10, &[(0, v_c0.clone()), (5000, v_c1.clone())]);
+        let (a_file, a_idx_end) =
+            make_synthetic_webm(20, &[(0, a_c0.clone()), (5000, a_c1.clone())]);
+
+        let v_bytes = Arc::new(v_file);
+        let a_bytes = Arc::new(a_file);
+        let tcp_conns = Arc::new(AtomicUsize::new(0));
+        let audio_cluster0_hits = Arc::new(AtomicUsize::new(0));
+        let total_reqs = Arc::new(AtomicUsize::new(0));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let vb = Arc::clone(&v_bytes);
+        let ab = Arc::clone(&a_bytes);
+        let tcp_conns_srv = Arc::clone(&tcp_conns);
+        let audio_hits_srv = Arc::clone(&audio_cluster0_hits);
+        let total_reqs_srv = Arc::clone(&total_reqs);
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tcp_conns_srv.fetch_add(1, Ordering::SeqCst);
+                let vb = Arc::clone(&vb);
+                let ab = Arc::clone(&ab);
+                let audio_hits = Arc::clone(&audio_hits_srv);
+                let total_reqs = Arc::clone(&total_reqs_srv);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let vb = Arc::clone(&vb);
+                        let ab = Arc::clone(&ab);
+                        let audio_hits = Arc::clone(&audio_hits);
+                        let total_reqs = Arc::clone(&total_reqs);
+                        async move {
+                            total_reqs.fetch_add(1, Ordering::SeqCst);
+                            let is_audio = req.uri().path() == "/audio";
+                            let data = if is_audio { &ab } else { &vb };
+                            let range_hdr = req
+                                .headers()
+                                .get("range")
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("");
+                            let r = parse_range_header(Some(range_hdr), data.len() as u64)
+                                .expect("valid range");
+                            if is_audio && r.start == a_idx_end + 1 {
+                                audio_hits.fetch_add(1, Ordering::SeqCst);
+                                tokio::time::sleep(Duration::from_millis(80)).await;
+                            }
+                            let slice = data[r.start as usize..=r.end as usize].to_vec();
+                            Ok::<_, std::convert::Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::PARTIAL_CONTENT)
+                                    .header(
+                                        "content-range",
+                                        format!("bytes {}-{}/{}", r.start, r.end, data.len()),
+                                    )
+                                    .header("content-length", slice.len().to_string())
+                                    .body(Full::new(Bytes::from(slice)))
+                                    .expect("resp"),
+                            )
+                        }
+                    });
+                    let _ = http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        let session = tokio::time::timeout(
+            Duration::from_secs(5),
+            VirtualWebmSession::create_with_delays(
+                VirtualWebmOptions {
+                    video_url: format!("http://127.0.0.1:{port}/video"),
+                    video_size: v_bytes.len() as u64,
+                    video_index_end: v_idx_end,
+                    audio_url: format!("http://127.0.0.1:{port}/audio"),
+                    audio_size: a_bytes.len() as u64,
+                    audio_index_end: a_idx_end,
+                    chapters: Vec::new(),
+                    headers: Vec::new(),
+                    allow_private: true,
+                    on_refresh: None,
+                },
+                vec![10],
+            ),
+        )
+        .await
+        .expect("create timeout")
+        .expect("create session");
+
+        // Fire two concurrent Range requests for audio cluster 0 while it takes 80ms upstream.
+        let a0_seg = &session.layout.segments[0];
+        let a0_range = format!("bytes={}-{}", a0_seg.virt_start, a0_seg.virt_end);
+        let r1 = Arc::clone(&session).serve(&Method::GET, Some(&a0_range));
+        let r2 = Arc::clone(&session).serve(&Method::GET, Some(&a0_range));
+        let (b1, b2) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                r1.body.into_http_body().collect(),
+                r2.body.into_http_body().collect(),
+            )
+        })
+        .await
+        .expect("concurrent audio timeout");
+        let expected_a0 = patch_audio_cluster_track_number(&a_c0, 0x82);
+        assert_eq!(b1.expect("b1").to_bytes().as_ref(), expected_a0.as_slice());
+        assert_eq!(b2.expect("b2").to_bytes().as_ref(), expected_a0.as_slice());
+        assert_eq!(
+            audio_cluster0_hits.load(Ordering::SeqCst),
+            1,
+            "concurrent requests for the same audio cluster must deduplicate to 1 upstream fetch"
+        );
+
+        // Fetch sequential video slices and confirm keep-alive sockets are reused across requests.
+        for seg_idx in [1usize, 3usize] {
+            let seg = &session.layout.segments[seg_idx];
+            let range = format!("bytes={}-{}", seg.virt_start, seg.virt_end);
+            let resp = Arc::clone(&session).serve(&Method::GET, Some(&range));
+            let _ =
+                tokio::time::timeout(Duration::from_secs(5), resp.body.into_http_body().collect())
+                    .await
+                    .expect("video timeout")
+                    .expect("video collect");
+        }
+
+        let conns = tcp_conns.load(Ordering::SeqCst);
+        let reqs = total_reqs.load(Ordering::SeqCst);
+        assert!(
+            reqs >= 5 && conns < reqs,
+            "expected keep-alive pool reuse (tcp_conns={conns}, total_reqs={reqs})"
+        );
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn cancels_upstream_range_fetch_immediately_on_downstream_drop() {
+        let v_c0 = make_cluster(0, 0x77, 1024, false);
+        let a_c0 = make_cluster(0, 0x44, 32, false);
+        let (v_file, v_idx_end) = make_synthetic_webm(10, &[(0, v_c0.clone())]);
+        let (a_file, a_idx_end) = make_synthetic_webm(20, &[(0, a_c0.clone())]);
+
+        let v_bytes = Arc::new(v_file);
+        let a_bytes = Arc::new(a_file);
+        let upstream_closed = Arc::new(tokio::sync::Notify::new());
+        let upstream_closed_srv = Arc::clone(&upstream_closed);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let vb = Arc::clone(&v_bytes);
+        let ab = Arc::clone(&a_bytes);
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let vb = Arc::clone(&vb);
+                let ab = Arc::clone(&ab);
+                let upstream_closed = Arc::clone(&upstream_closed_srv);
+                tokio::spawn(async move {
+                    let mut req_buf = vec![0u8; 4096];
+                    let Ok(n) = sock.read(&mut req_buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    let text = String::from_utf8_lossy(&req_buf[..n]);
+                    let path = text
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let range_val = text
+                        .lines()
+                        .find(|l| l.to_ascii_lowercase().starts_with("range:"))
+                        .and_then(|l| l.split_once(':'))
+                        .map(|(_, v)| v.trim())
+                        .unwrap_or("");
+                    let data = if path == "/audio" { &ab } else { &vb };
+                    let (start, end) = parse_range_header(Some(range_val), data.len() as u64)
+                        .map(|r| (r.start, r.end))
+                        .unwrap_or((0, data.len() as u64 - 1));
+                    let slice = &data[start as usize..=end as usize];
+                    let header = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        data.len(),
+                        slice.len()
+                    );
+                    let _ = sock.write_all(header.as_bytes()).await;
+
+                    if path == "/video" && start > v_idx_end {
+                        // Send first 16 bytes then stall indefinitely until peer drops the socket.
+                        let _ = sock.write_all(&slice[..16.min(slice.len())]).await;
+                        let mut drain = [0u8; 64];
+                        let _ = sock.read(&mut drain).await;
+                        upstream_closed.notify_one();
+                        return;
+                    }
+                    let _ = sock.write_all(slice).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let session = tokio::time::timeout(
+            Duration::from_secs(5),
+            VirtualWebmSession::create_with_delays(
+                VirtualWebmOptions {
+                    video_url: format!("http://127.0.0.1:{port}/video"),
+                    video_size: v_bytes.len() as u64,
+                    video_index_end: v_idx_end,
+                    audio_url: format!("http://127.0.0.1:{port}/audio"),
+                    audio_size: a_bytes.len() as u64,
+                    audio_index_end: a_idx_end,
+                    chapters: Vec::new(),
+                    headers: Vec::new(),
+                    allow_private: true,
+                    on_refresh: None,
+                },
+                vec![10],
+            ),
+        )
+        .await
+        .expect("create timeout")
+        .expect("create session");
+
+        let v_seg = &session.layout.segments[1];
+        let range_hdr = format!("bytes={}-{}", v_seg.virt_start, v_seg.virt_end);
+        let resp = Arc::clone(&session).serve(&Method::GET, Some(&range_hdr));
+        assert_eq!(resp.status, 206);
+        let mut body = resp.body.into_http_body();
+
+        // Read the first chunk, then immediately drop the response body (simulating rapid scrub).
+        let first = tokio::time::timeout(Duration::from_secs(2), body.frame())
+            .await
+            .expect("first frame timeout");
+        assert!(first.is_some());
+        drop(body);
+
+        // Upstream stalled socket must be cancelled promptly (well below 15s UPSTREAM_TIMEOUT).
+        tokio::time::timeout(Duration::from_secs(2), upstream_closed.notified())
+            .await
+            .expect("upstream socket was not cancelled promptly on downstream drop");
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn pooled_client_preserves_ssrf_guards() {
+        let err_loopback = tokio::time::timeout(
+            Duration::from_secs(2),
+            VirtualWebmSession::create_with_delays(
+                VirtualWebmOptions {
+                    video_url: "http://127.0.0.1:9/video".to_owned(),
+                    video_size: 1000,
+                    video_index_end: 100,
+                    audio_url: "http://127.0.0.1:9/audio".to_owned(),
+                    audio_size: 1000,
+                    audio_index_end: 100,
+                    chapters: Vec::new(),
+                    headers: Vec::new(),
+                    allow_private: false,
+                    on_refresh: None,
+                },
+                vec![10],
+            ),
+        )
+        .await
+        .expect("ssrf loopback timeout")
+        .err()
+        .expect("loopback must be refused when allow_private is false");
+        assert_eq!(err_loopback.status, 403);
+
+        let err_link_local = tokio::time::timeout(
+            Duration::from_secs(2),
+            VirtualWebmSession::create_with_delays(
+                VirtualWebmOptions {
+                    video_url: "http://169.254.169.254/latest/meta-data".to_owned(),
+                    video_size: 1000,
+                    video_index_end: 100,
+                    audio_url: "http://169.254.169.254/latest/meta-data".to_owned(),
+                    audio_size: 1000,
+                    audio_index_end: 100,
+                    chapters: Vec::new(),
+                    headers: Vec::new(),
+                    allow_private: true,
+                    on_refresh: None,
+                },
+                vec![10],
+            ),
+        )
+        .await
+        .expect("ssrf link-local timeout")
+        .err()
+        .expect("link-local must always be refused");
+        assert_eq!(err_link_local.status, 403);
     }
 }

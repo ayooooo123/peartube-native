@@ -847,6 +847,9 @@ where
         ctx: &'a Ctx<N>,
     ) -> Pin<Box<dyn Future<Output = Result<Value, MirrorError>> + Send + 'a>> {
         Box::pin(async move {
+            if !ctx.node.status().await.writable {
+                return Ok(json!({ "backfilled": 0, "skipped": true }));
+            }
             let result = ctx
                 .node
                 .sync_local_channel()
@@ -1841,12 +1844,13 @@ where
         let Some(startup) = self.startup.lock().expect("mirror startup").take() else {
             return;
         };
-        if startup.mirror_channel {
+        let writable = self.node.status().await.writable;
+        if startup.mirror_channel && writable {
             let _ = self.run("channel-backfill", Value::Null).await;
         }
-        if startup.rechunk && !self.is_closed() {
+        if writable && startup.rechunk && !self.is_closed() {
             self.spawn_run("blob-rechunk", Value::Null);
-        } else if !self.is_closed() {
+        } else if writable && !self.is_closed() {
             // Count legacy blobs without moving any, so the UI offers the migration only when there is something.
             let progress = self.rechunk_progress.clone();
             let node = self.node.clone();
@@ -1876,7 +1880,9 @@ where
                 }
             });
         }
-        if let Some(dir) = startup.watch_dir.as_deref().filter(|_| !self.is_closed()) {
+        if writable
+            && let Some(dir) = startup.watch_dir.as_deref().filter(|_| !self.is_closed())
+        {
             startup.files.mkdirs(dir);
             let _ = self.run("watch-dir", Value::Null).await;
         }
@@ -1884,7 +1890,11 @@ where
             .watch_dir
             .as_deref()
             .is_none_or(|dir| watch::resolved(dir) != watch::resolved(&startup.staging_dir));
-        if startup.files.exists(&startup.staging_dir) && own_staging && !self.is_closed() {
+        if writable
+            && startup.files.exists(&startup.staging_dir)
+            && own_staging
+            && !self.is_closed()
+        {
             self.watch_state
                 .scan(Some(&startup.staging_dir), &self.ctx, "staging:")
                 .await;

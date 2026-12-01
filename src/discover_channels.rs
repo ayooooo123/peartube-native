@@ -2,7 +2,10 @@
 //! via Rumble's public oEmbed and embedJS endpoints (`src/discover-channels.js`).
 
 use std::collections::HashSet;
+use std::future::Future;
+use std::time::Duration;
 
+use futures_util::future::join_all;
 use hyper::Method;
 use serde_json::{Map, Value, json};
 
@@ -12,6 +15,7 @@ use crate::discover_platforms::{
 };
 use crate::external::http_client::{HttpFetchOptions, RequestBody, http_fetch_bytes};
 use crate::http::HttpError;
+use crate::identify::ubit_info;
 
 const YT_WEB_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const YT_VIDEOS_TAB_PARAMS: &str = "EgZ2aWRlb3PyBgQKAjoA";
@@ -1291,6 +1295,9 @@ pub async fn resolve_rumble_video(
 /// `(kind, slug, canonical_url)`.
 pub fn parse_rumble_channel_url(raw_url: &str) -> Option<(String, String, String)> {
     let parsed = url::Url::parse(raw_url.trim()).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
     let host = parsed.host_str()?.to_ascii_lowercase();
     let host = host.strip_prefix("www.").unwrap_or(&host);
     let host = host.strip_prefix("m.").unwrap_or(host);
@@ -1338,6 +1345,353 @@ pub async fn fetch_rumble_oembed(
     serde_json::from_slice::<Value>(&oe_res.body)
         .ok()
         .filter(Value::is_object)
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct RumbleCreatorSearchOptions<'a> {
+    pub site_origin: &'a str,
+    pub ubit_bin: &'a str,
+    pub ubit_config_dir: &'a str,
+    pub allow_private: bool,
+    pub limit: usize,
+}
+
+struct RumbleVideoSample {
+    url: String,
+    author: String,
+    thumbnail: String,
+}
+
+fn rumble_direct_slug(query: &str) -> Option<String> {
+    let clean = query.trim().trim_start_matches('@');
+    let slug: String = clean
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(*c, '_' | '-'))
+        .collect();
+    (3..=48).contains(&slug.len()).then_some(slug)
+}
+
+fn push_rumble_creator(out: &mut Vec<Value>, seen: &mut HashSet<String>, creator: Value) {
+    let Some(id) = creator
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return;
+    };
+    if seen.insert(id.to_ascii_lowercase()) {
+        out.push(creator);
+    }
+}
+
+fn parse_rumble_channel_search_entries(
+    info: &Value,
+    limit: usize,
+    register_thumb: &(dyn Fn(&str) -> String + Sync),
+    out: &mut Vec<Value>,
+    seen: &mut HashSet<String>,
+) {
+    let Some(entries) = info.get("entries").and_then(Value::as_array) else {
+        return;
+    };
+    for entry in entries.iter().take(limit) {
+        let cid = entry
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let url = entry
+            .get("url")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        if cid.is_empty() || url.is_empty() {
+            continue;
+        }
+        let slug = entry
+            .get("author")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                cid.split('/')
+                    .nth(1)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(cid)
+            });
+        let handle = if slug.is_empty() {
+            String::new()
+        } else if slug.starts_with('@') {
+            slug.to_owned()
+        } else {
+            format!("@{slug}")
+        };
+        let name = truncate_chars(
+            entry
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(slug),
+            120,
+        );
+        let avatar = entry
+            .get("thumbnail")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(register_thumb)
+            .unwrap_or_default();
+        let subscriber_text = entry
+            .get("subscriberText")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let verified = entry
+            .get("verified")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        push_rumble_creator(
+            out,
+            seen,
+            json!({
+                "id": format!("rumble:{cid}"),
+                "source": "rumble",
+                "handle": handle,
+                "name": name,
+                "url": url,
+                "channelId": cid,
+                "avatar": avatar,
+                "subscriberText": subscriber_text,
+                "verified": verified,
+                "followedAt": 0,
+                "followed": false,
+            }),
+        );
+    }
+}
+
+fn parse_rumble_direct_channel(
+    direct: &Value,
+    slug: &str,
+    ch_url: &str,
+    register_thumb: &(dyn Fn(&str) -> String + Sync),
+) -> Option<Value> {
+    let entries = direct.get("entries").and_then(Value::as_array)?;
+    let first = entries.first()?;
+    let display_raw = first
+        .get("author")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            direct
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or(slug);
+    let raw_thumb = direct
+        .get("thumbnail")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            first
+                .get("thumbnail")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or("");
+    let avatar = if raw_thumb.is_empty() {
+        String::new()
+    } else {
+        register_thumb(raw_thumb)
+    };
+    Some(json!({
+        "id": format!("rumble:c/{}", slug.to_ascii_lowercase()),
+        "source": "rumble",
+        "handle": format!("@{slug}"),
+        "name": truncate_chars(display_raw, 120),
+        "url": ch_url,
+        "channelId": format!("c/{slug}"),
+        "avatar": avatar,
+        "subscriberText": "",
+        "verified": false,
+        "followedAt": 0,
+        "followed": false,
+    }))
+}
+
+fn sample_unique_rumble_authors(vids: &Value, max: usize) -> Vec<RumbleVideoSample> {
+    let Some(entries) = vids.get("entries").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut sample = Vec::new();
+    let mut seen_author = HashSet::new();
+    for entry in entries {
+        let url = entry
+            .get("url")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let author = entry
+            .get("author")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        if url.is_empty() || author.is_empty() || !seen_author.insert(author.to_ascii_lowercase()) {
+            continue;
+        }
+        let thumbnail = entry
+            .get("thumbnail")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        sample.push(RumbleVideoSample {
+            url: url.to_owned(),
+            author: author.to_owned(),
+            thumbnail,
+        });
+        if sample.len() >= max {
+            break;
+        }
+    }
+    sample
+}
+
+fn rumble_creator_from_oembed(
+    sample: &RumbleVideoSample,
+    oembed: &Value,
+    origin: &str,
+    register_thumb: &(dyn Fn(&str) -> String + Sync),
+) -> Option<Value> {
+    let author_url = oembed.get("author_url").and_then(Value::as_str)?;
+    let (kind, slug, _) = parse_rumble_channel_url(author_url)?;
+    let cid = format!("{kind}/{slug}");
+    let name_raw = oembed
+        .get("author_name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| (!sample.author.is_empty()).then_some(sample.author.as_str()))
+        .unwrap_or(&slug);
+    let thumb_raw = if !sample.thumbnail.is_empty() {
+        sample.thumbnail.as_str()
+    } else {
+        oembed
+            .get("thumbnail_url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+    };
+    let avatar = if thumb_raw.is_empty() {
+        String::new()
+    } else {
+        register_thumb(thumb_raw)
+    };
+    Some(json!({
+        "id": format!("rumble:{}", cid.to_ascii_lowercase()),
+        "source": "rumble",
+        "handle": format!("@{slug}"),
+        "name": truncate_chars(name_raw, 120),
+        "url": format!("{origin}/{cid}"),
+        "channelId": cid,
+        "avatar": avatar,
+        "subscriberText": "",
+        "verified": false,
+        "followedAt": 0,
+        "followed": false,
+    }))
+}
+
+async fn search_rumble_creators_with<F, Fut>(
+    query: &str,
+    site_origin: &str,
+    limit: usize,
+    allow_private: bool,
+    register_thumb: &(dyn Fn(&str) -> String + Sync),
+    run_ubit: F,
+) -> Vec<Value>
+where
+    F: Fn(String, Duration) -> Fut + Sync,
+    Fut: Future<Output = Option<Value>> + Send,
+{
+    let trimmed_origin = site_origin.trim().trim_end_matches('/');
+    let origin = if trimmed_origin.is_empty() {
+        DEFAULT_RUMBLE_SITE
+    } else {
+        trimmed_origin
+    };
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+
+    let ch_search_url = format!("{origin}/search/channel?q={}", percent_encode(query));
+    if let Some(info) = run_ubit(ch_search_url, Duration::from_secs(12)).await {
+        parse_rumble_channel_search_entries(&info, limit, register_thumb, &mut out, &mut seen);
+    }
+
+    if out.is_empty()
+        && limit > 0
+        && let Some(slug) = rumble_direct_slug(query)
+    {
+        let ch_url = format!("{origin}/c/{slug}");
+        if let Some(direct) = run_ubit(ch_url.clone(), Duration::from_secs(6)).await
+            && let Some(creator) =
+                parse_rumble_direct_channel(&direct, &slug, &ch_url, register_thumb)
+        {
+            push_rumble_creator(&mut out, &mut seen, creator);
+        }
+    }
+
+    if out.len() < 3 && out.len() < limit {
+        let vid_search_url = format!("{origin}/search/video?q={}", percent_encode(query));
+        if let Some(vids) = run_ubit(vid_search_url, Duration::from_secs(10)).await {
+            let samples = sample_unique_rumble_authors(&vids, 4);
+            let resolved = join_all(samples.iter().map(|sample| async {
+                let oe = fetch_rumble_oembed(&sample.url, origin, allow_private).await?;
+                rumble_creator_from_oembed(sample, &oe, origin, register_thumb)
+            }))
+            .await;
+            for creator in resolved.into_iter().flatten() {
+                if out.len() >= limit {
+                    break;
+                }
+                push_rumble_creator(&mut out, &mut seen, creator);
+            }
+        }
+    }
+
+    out
+}
+
+/// Searches Rumble creators via `ubit` on `/search/channel?q=...`, falling back to a direct
+/// `/c/<slug>` probe and `/search/video?q=...` + Rumble's public oEmbed endpoint when channel
+/// search fails or returns fewer than 3 creators (`searchRumbleCreatorsViaUbit` parity).
+pub async fn search_rumble_creators_via_ubit(
+    query: &str,
+    opts: RumbleCreatorSearchOptions<'_>,
+    register_thumb: &(dyn Fn(&str) -> String + Sync),
+) -> Vec<Value> {
+    let ubit_bin = opts.ubit_bin.to_owned();
+    let ubit_config_dir = opts.ubit_config_dir.to_owned();
+    search_rumble_creators_with(
+        query,
+        opts.site_origin,
+        opts.limit,
+        opts.allow_private,
+        register_thumb,
+        move |url, timeout| {
+            let bin = ubit_bin.clone();
+            let cfg = ubit_config_dir.clone();
+            async move { ubit_info(&bin, &url, &cfg, timeout).await.ok() }
+        },
+    )
+    .await
 }
 
 pub fn default_yt_api_base() -> &'static str {
@@ -1645,5 +1999,434 @@ mod tests {
         assert_eq!(resolved.subtitles[0].lang, "en");
 
         srv.abort();
+    }
+
+    async fn spawn_rumble_oembed_server(
+        routes: Vec<(&'static str, StatusCode, Value)>,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let origin = format!("http://127.0.0.1:{port}");
+        let routes = std::sync::Arc::new(routes);
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let routes = routes.clone();
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let routes = routes.clone();
+                        async move {
+                            let path = req.uri().path();
+                            let query = req.uri().query().unwrap_or("");
+                            if path == "/api/Media/oembed.json" {
+                                for (needle, status, body) in routes.iter() {
+                                    if query.contains(needle) {
+                                        return Ok::<_, std::convert::Infallible>(
+                                            Response::builder()
+                                                .status(*status)
+                                                .header("content-type", "application/json")
+                                                .body(Full::new(Bytes::from(body.to_string())))
+                                                .expect("resp"),
+                                        );
+                                    }
+                                }
+                            }
+                            Ok(Response::builder()
+                                .status(StatusCode::NOT_FOUND)
+                                .body(Full::new(Bytes::new()))
+                                .expect("resp"))
+                        }
+                    });
+                    let _ = http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+        (origin, srv)
+    }
+
+    #[tokio::test]
+    async fn rumble_creator_search_keeps_primary_channel_results_without_fallbacks() {
+        let called = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let called_cb = called.clone();
+        let creators = search_rumble_creators_with(
+            "tech",
+            "https://rumble.com",
+            8,
+            true,
+            &|u| format!("/thumb?u={u}"),
+            move |url, _timeout| {
+                let called_cb = called_cb.clone();
+                async move {
+                    called_cb.lock().expect("lock").push(url.clone());
+                    if url.contains("/search/channel?") {
+                        return Some(json!({
+                            "entries": [
+                                {
+                                    "id": "c/TechOne",
+                                    "url": "https://rumble.com/c/TechOne",
+                                    "title": "Tech One",
+                                    "author": "TechOne",
+                                    "thumbnail": "https://sp.rmbl.ws/t1.jpg",
+                                    "subscriberText": "10K followers",
+                                    "verified": true
+                                },
+                                {
+                                    "id": "c/TechTwo",
+                                    "url": "https://rumble.com/c/TechTwo",
+                                    "title": "Tech Two"
+                                },
+                                {
+                                    "id": "user/TechThree",
+                                    "url": "https://rumble.com/user/TechThree",
+                                    "title": "Tech Three",
+                                    "author": "@TechThree"
+                                }
+                            ]
+                        }));
+                    }
+                    None
+                }
+            },
+        )
+        .await;
+
+        assert_eq!(creators.len(), 3);
+        assert_eq!(creators[0]["id"], "rumble:c/TechOne");
+        assert_eq!(creators[0]["handle"], "@TechOne");
+        assert_eq!(creators[0]["avatar"], "/thumb?u=https://sp.rmbl.ws/t1.jpg");
+        assert_eq!(creators[0]["subscriberText"], "10K followers");
+        assert_eq!(creators[0]["verified"], true);
+        assert_eq!(creators[1]["handle"], "@TechTwo");
+        assert_eq!(creators[2]["handle"], "@TechThree");
+
+        let urls = called.lock().expect("lock").clone();
+        assert_eq!(urls, vec!["https://rumble.com/search/channel?q=tech"]);
+    }
+
+    #[tokio::test]
+    async fn rumble_creator_search_falls_back_to_direct_slug_and_video_oembed_deduped() {
+        let (origin, srv) = spawn_rumble_oembed_server(vec![
+            (
+                "v1dup",
+                StatusCode::OK,
+                json!({
+                    "author_name": "The Dan Bongino Show",
+                    "author_url": "https://rumble.com/c/DanBongino",
+                    "thumbnail_url": "https://sp.rmbl.ws/oe1.jpg"
+                }),
+            ),
+            (
+                "v2user",
+                StatusCode::OK,
+                json!({
+                    "author_name": "Bongino Clips",
+                    "author_url": "https://www.rumble.com/user/BonginoClips/",
+                    "thumbnail_url": "https://sp.rmbl.ws/oe2.jpg"
+                }),
+            ),
+            (
+                "v3chan",
+                StatusCode::OK,
+                json!({
+                    "author_name": "News Desk",
+                    "author_url": "https://m.rumble.com/c/News_Desk-1?ref=1",
+                    "thumbnail_url": "https://sp.rmbl.ws/oe3.jpg"
+                }),
+            ),
+            (
+                "v4bad",
+                StatusCode::OK,
+                json!({
+                    "author_name": "Other Host",
+                    "author_url": "https://example.com/c/NotRumble"
+                }),
+            ),
+            (
+                "v5fifth",
+                StatusCode::OK,
+                json!({
+                    "author_name": "Should Not Be Sampled",
+                    "author_url": "https://rumble.com/c/FifthAuthor"
+                }),
+            ),
+        ])
+        .await;
+
+        let called = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let called_cb = called.clone();
+        let creators = tokio::time::timeout(
+            Duration::from_secs(10),
+            search_rumble_creators_with(
+                "@Dan Bongino!",
+                &origin,
+                8,
+                true,
+                &|u| format!("/thumb?u={u}"),
+                move |url, _timeout| {
+                    let called_cb = called_cb.clone();
+                    async move {
+                        called_cb.lock().expect("lock").push(url.clone());
+                        if url.contains("/search/channel?") {
+                            return None; // Simulated Cloudflare 403 / empty error
+                        }
+                        if url.ends_with("/c/DanBongino") {
+                            return Some(json!({
+                                "title": "Dan Bongino Channel",
+                                "thumbnail": "https://sp.rmbl.ws/direct-avatar.jpg",
+                                "entries": [
+                                    {
+                                        "id": "v100",
+                                        "author": "The Dan Bongino Show",
+                                        "thumbnail": "https://sp.rmbl.ws/entry-thumb.jpg"
+                                    }
+                                ]
+                            }));
+                        }
+                        if url.contains("/search/video?") {
+                            return Some(json!({
+                                "entries": [
+                                    {
+                                        "url": "https://rumble.com/v1dup-a.html",
+                                        "author": "Dan Bongino",
+                                        "thumbnail": "https://sp.rmbl.ws/v1.jpg"
+                                    },
+                                    {
+                                        "url": "https://rumble.com/v1dup-b.html",
+                                        "author": "dan bongino",
+                                        "thumbnail": "https://sp.rmbl.ws/v1b.jpg"
+                                    },
+                                    {
+                                        "url": "https://rumble.com/v2user-a.html",
+                                        "author": "Bongino Clips"
+                                    },
+                                    {
+                                        "url": "https://rumble.com/v3chan-a.html",
+                                        "author": "News Desk",
+                                        "thumbnail": "https://sp.rmbl.ws/v3.jpg"
+                                    },
+                                    {
+                                        "url": "https://rumble.com/v4bad-a.html",
+                                        "author": "Other Host"
+                                    },
+                                    {
+                                        "url": "https://rumble.com/v5fifth-a.html",
+                                        "author": "Fifth Author"
+                                    }
+                                ]
+                            }));
+                        }
+                        None
+                    }
+                },
+            ),
+        )
+        .await
+        .expect("fallback search timeout");
+
+        srv.abort();
+
+        // Direct channel + 2 new oEmbed channels (v1dup deduplicated against direct, v4bad invalid host, v5fifth beyond 4-author cap)
+        assert_eq!(creators.len(), 3);
+        assert_eq!(creators[0]["id"], "rumble:c/danbongino");
+        assert_eq!(creators[0]["channelId"], "c/DanBongino");
+        assert_eq!(creators[0]["handle"], "@DanBongino");
+        assert_eq!(creators[0]["name"], "The Dan Bongino Show");
+        assert_eq!(creators[0]["url"], format!("{origin}/c/DanBongino"));
+        assert_eq!(
+            creators[0]["avatar"],
+            "/thumb?u=https://sp.rmbl.ws/direct-avatar.jpg"
+        );
+
+        assert_eq!(creators[1]["id"], "rumble:user/bonginoclips");
+        assert_eq!(creators[1]["channelId"], "user/BonginoClips");
+        assert_eq!(creators[1]["handle"], "@BonginoClips");
+        assert_eq!(creators[1]["name"], "Bongino Clips");
+        assert_eq!(creators[1]["url"], format!("{origin}/user/BonginoClips"));
+        assert_eq!(creators[1]["avatar"], "/thumb?u=https://sp.rmbl.ws/oe2.jpg");
+
+        assert_eq!(creators[2]["id"], "rumble:c/news_desk-1");
+        assert_eq!(creators[2]["channelId"], "c/News_Desk-1");
+        assert_eq!(creators[2]["handle"], "@News_Desk-1");
+        assert_eq!(creators[2]["name"], "News Desk");
+        assert_eq!(creators[2]["avatar"], "/thumb?u=https://sp.rmbl.ws/v3.jpg");
+
+        let urls = called.lock().expect("lock").clone();
+        assert_eq!(urls.len(), 3);
+        assert!(urls[0].contains("/search/channel?q="));
+        assert_eq!(urls[1], format!("{origin}/c/DanBongino"));
+        assert!(urls[2].contains("/search/video?q="));
+    }
+
+    #[tokio::test]
+    async fn rumble_creator_search_skips_direct_probe_for_invalid_slug_and_supplements_partial_results()
+    {
+        let (origin, srv) = spawn_rumble_oembed_server(vec![
+            (
+                "va1",
+                StatusCode::OK,
+                json!({
+                    "author_name": "Alpha Channel",
+                    "author_url": "https://rumble.com/c/AlphaChannel"
+                }),
+            ),
+            (
+                "vb2",
+                StatusCode::OK,
+                json!({
+                    "author_name": "Beta User",
+                    "author_url": "https://rumble.com/user/BetaUser"
+                }),
+            ),
+        ])
+        .await;
+
+        // 1. Short query ("ab" -> len 2) skips /c/ab and uses /search/video + oEmbed.
+        let called_short = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let called_short_cb = called_short.clone();
+        let short_res = tokio::time::timeout(
+            Duration::from_secs(10),
+            search_rumble_creators_with("ab", &origin, 8, true, &|_| String::new(), move |url, _| {
+                let called_short_cb = called_short_cb.clone();
+                async move {
+                    called_short_cb.lock().expect("lock").push(url.clone());
+                    if url.contains("/search/video?") {
+                        return Some(json!({
+                            "entries": [{ "url": "https://rumble.com/vb2.html", "author": "Beta" }]
+                        }));
+                    }
+                    None
+                }
+            }),
+        )
+        .await
+        .expect("short query timeout");
+        assert_eq!(short_res.len(), 1);
+        assert_eq!(short_res[0]["id"], "rumble:user/betauser");
+        let short_urls = called_short.lock().expect("lock").clone();
+        assert_eq!(short_urls.len(), 2);
+        assert!(short_urls.iter().all(|u| !u.contains("/c/ab")));
+
+        // 2. Partial primary result (< 3) skips /c/{slug} and supplements from /search/video + oEmbed without duplicating.
+        let called_partial = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let called_partial_cb = called_partial.clone();
+        let partial_res = tokio::time::timeout(
+            Duration::from_secs(10),
+            search_rumble_creators_with(
+                "AlphaChannel",
+                &origin,
+                8,
+                true,
+                &|_| String::new(),
+                move |url, _| {
+                    let called_partial_cb = called_partial_cb.clone();
+                    async move {
+                        called_partial_cb.lock().expect("lock").push(url.clone());
+                        if url.contains("/search/channel?") {
+                            return Some(json!({
+                                "entries": [{
+                                    "id": "c/AlphaChannel",
+                                    "url": "https://rumble.com/c/AlphaChannel",
+                                    "title": "Alpha Channel"
+                                }]
+                            }));
+                        }
+                        if url.contains("/search/video?") {
+                            return Some(json!({
+                                "entries": [
+                                    { "url": "https://rumble.com/va1.html", "author": "Alpha" },
+                                    { "url": "https://rumble.com/vb2.html", "author": "Beta" }
+                                ]
+                            }));
+                        }
+                        None
+                    }
+                },
+            ),
+        )
+        .await
+        .expect("partial query timeout");
+
+        srv.abort();
+
+        assert_eq!(partial_res.len(), 2);
+        assert_eq!(partial_res[0]["id"], "rumble:c/AlphaChannel");
+        assert_eq!(partial_res[1]["id"], "rumble:user/betauser");
+        let partial_urls = called_partial.lock().expect("lock").clone();
+        assert_eq!(partial_urls.len(), 2);
+        assert!(partial_urls.iter().all(|u| !u.contains("/c/AlphaChannel")));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rumble_creator_search_via_ubit_subprocess_end_to_end() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (origin, srv) = spawn_rumble_oembed_server(vec![(
+            "v7oembed",
+            StatusCode::OK,
+            json!({
+                "author_name": "Fallback Creator",
+                "author_url": "https://rumble.com/user/FallbackCreator",
+                "thumbnail_url": "https://sp.rmbl.ws/fb.jpg"
+            }),
+        )])
+        .await;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script_path = dir.path().join("fake-ubit.sh");
+        let script = r#"#!/bin/sh
+url="$2"
+case "$url" in
+  */search/channel*)
+    echo "ERROR: HTTP 403 Cloudflare" >&2
+    exit 1
+    ;;
+  */c/MySlug)
+    printf '{"title":"My Slug","entries":[{"id":"v1","author":"My Slug Official","thumbnail":"https://sp.rmbl.ws/s.jpg"}]}\n'
+    exit 0
+    ;;
+  */search/video*)
+    printf '{"entries":[{"url":"https://rumble.com/v7oembed-clip.html","author":"Fallback Creator"}]}\n'
+    exit 0
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+"#;
+        std::fs::write(&script_path, script).expect("write script");
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod");
+
+        let creators = tokio::time::timeout(
+            Duration::from_secs(10),
+            search_rumble_creators_via_ubit(
+                "MySlug",
+                RumbleCreatorSearchOptions {
+                    site_origin: &origin,
+                    ubit_bin: script_path.to_str().expect("path"),
+                    ubit_config_dir: dir.path().to_str().expect("cfg"),
+                    allow_private: true,
+                    limit: 8,
+                },
+                &|u| format!("/thumb?u={u}"),
+            ),
+        )
+        .await
+        .expect("e2e timeout");
+
+        srv.abort();
+
+        assert_eq!(creators.len(), 2);
+        assert_eq!(creators[0]["id"], "rumble:c/myslug");
+        assert_eq!(creators[0]["name"], "My Slug Official");
+        assert_eq!(creators[0]["avatar"], "/thumb?u=https://sp.rmbl.ws/s.jpg");
+        assert_eq!(creators[1]["id"], "rumble:user/fallbackcreator");
+        assert_eq!(creators[1]["name"], "Fallback Creator");
+        assert_eq!(creators[1]["avatar"], "/thumb?u=https://sp.rmbl.ws/fb.jpg");
     }
 }
