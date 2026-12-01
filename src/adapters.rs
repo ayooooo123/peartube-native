@@ -506,7 +506,37 @@ impl ApiServerTrait<CoreNode> for LoopbackApi {
             })),
             acquirer: Some(Arc::new(PeerAcquirer(acquirer.clone()))),
             mirror: Some(Arc::new(PeerMirror(mirror.clone()))),
-            chromecast: Some(Arc::new(crate::cast::chromecast::ChromecastManager::new())),
+            chromecast: Some(Arc::new(
+                crate::cast::chromecast::ChromecastManager::with_direct_resolver({
+                    let ext = external.clone();
+                    let disc = discover.clone();
+                    Arc::new(move |raw_url: &str| {
+                        let parsed = url::Url::parse(raw_url).ok()?;
+                        let path = parsed.path();
+                        if let Some(tok) = path.strip_prefix("/v1/external/stream/") {
+                            let (url, filename, _size) = ext.direct_stream_info(tok)?;
+                            let ct =
+                                crate::external::proxy::guess_content_type(&filename).to_owned();
+                            return Some(crate::cast::chromecast::DirectStreamInfo {
+                                url,
+                                content_type: Some(ct),
+                                filename: Some(filename),
+                                is_hls: false,
+                            });
+                        }
+                        if let Some(tok) = path.strip_prefix("/v1/discover/stream/") {
+                            let (url, ct, is_hls) = disc.direct_stream_info(tok)?;
+                            return Some(crate::cast::chromecast::DirectStreamInfo {
+                                url,
+                                content_type: (!ct.is_empty()).then_some(ct),
+                                filename: None,
+                                is_hls,
+                            });
+                        }
+                        None
+                    })
+                }),
+            )),
             discover: Some(discover),
             external: Some(external.clone()),
             ..Options::default()

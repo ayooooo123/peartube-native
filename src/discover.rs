@@ -241,6 +241,12 @@ impl DiscoverHost {
         })
     }
 
+    /// Look up a direct upstream URL for an active `/v1/discover/stream/<token>` when it does not
+    /// require proxy-only muxing or custom request headers.
+    pub fn direct_stream_info(&self, token: &str) -> Option<(String, String, bool)> {
+        self.video.direct_stream_info(token)
+    }
+
     fn lock_state(&self) -> std::sync::MutexGuard<'_, State> {
         self.state
             .lock()

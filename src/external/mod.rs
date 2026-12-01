@@ -861,6 +861,21 @@ impl ExternalHost {
         active
     }
 
+    /// Look up the direct upstream HTTP(S) URL and filename for an active external/debrid stream
+    /// token, returning `None` for NNTP/torrent streams or expired tokens.
+    pub fn direct_stream_info(&self, token: &str) -> Option<(String, String, u64)> {
+        let entry = self.get_active_token(token)?;
+        match entry.resolved {
+            ResolvedStream::Http {
+                url,
+                filename,
+                size_bytes,
+                ..
+            } if !url.is_empty() => Some((url, filename, size_bytes)),
+            _ => None,
+        }
+    }
+
     pub async fn apply_torrent_config(&self) {
         let cfg = self.store.get();
         let node = (self.node)();

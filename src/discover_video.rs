@@ -1345,6 +1345,19 @@ async fn serve_direct_http_stream(
     }
 }
 
+fn headers_allow_direct_passthrough(headers: &[(String, String)]) -> bool {
+    !headers.iter().any(|(k, v)| {
+        if v.trim().is_empty() {
+            return false;
+        }
+        let low = k.trim().to_ascii_lowercase();
+        matches!(
+            low.as_str(),
+            "authorization" | "cookie" | "referer" | "origin" | "proxy-authorization"
+        ) || low.starts_with("x-")
+    })
+}
+
 impl DiscoverVideo {
     pub fn new(config: DiscoverVideoConfig) -> Self {
         Self {
@@ -1383,6 +1396,34 @@ impl DiscoverVideo {
             kind,
         });
         format!("/v1/discover/stream/{token}")
+    }
+
+    /// Look up an upstream HTTP(S) or HLS URL for an active discover stream token when no custom
+    /// auth/session/referer headers are required (so a Cast receiver can fetch it directly).
+    pub fn direct_stream_info(&self, token: &str) -> Option<(String, String, bool)> {
+        let now = now_ms();
+        let store = self.lock_tokens();
+        let entry = store
+            .streams
+            .iter()
+            .find(|e| e.token == token && now.saturating_sub(e.at) <= TOKEN_TTL_MS)?;
+        match &entry.kind {
+            StreamKind::Http {
+                url,
+                content_type,
+                headers,
+            } if !url.is_empty() && headers_allow_direct_passthrough(headers) => {
+                Some((url.clone(), content_type.clone(), false))
+            }
+            StreamKind::HlsTs {
+                playlist_url,
+                headers,
+                ..
+            } if !playlist_url.is_empty() && headers_allow_direct_passthrough(headers) => {
+                Some((playlist_url.clone(), "application/x-mpegURL".to_owned(), true))
+            }
+            _ => None,
+        }
     }
 
     fn register_sub(&self, url: &str) -> String {

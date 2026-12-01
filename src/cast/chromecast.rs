@@ -40,8 +40,8 @@ use super::castv2::{
 use super::device_profile::{DeviceProfile, profile_for_device};
 use super::pairing::{random_hex, safe_equal};
 use super::source_resolver::{
-    FormatSummary, ResolvedRendition, candidate_from_direct_url, candidates_from_value,
-    resolve_for_profile,
+    FormatCandidate, FormatSummary, ResolvedRendition, candidate_from_direct_url,
+    candidates_from_value, normalize_container, resolve_for_profile,
 };
 use super::stream_relay::{is_http_stream_url, is_loopback_host, url_is_loopback};
 
@@ -1550,6 +1550,205 @@ async fn probe_loopback_content_type(url: &str) -> Option<String> {
 }
 
 // ---------------------------------------------------------------------------
+// Direct URL Passthrough Helpers
+// ---------------------------------------------------------------------------
+
+/// Direct upstream stream metadata unwrapped from an internal loopback proxy token
+/// (`/v1/external/stream/<token>` or `/v1/discover/stream/<token>`).
+#[derive(Debug, Clone)]
+pub struct DirectStreamInfo {
+    pub url: String,
+    pub content_type: Option<String>,
+    pub filename: Option<String>,
+    pub is_hls: bool,
+}
+
+/// Callback that unwraps an internal loopback stream proxy URL to its direct public upstream URL
+/// when the stream requires no local muxing or custom request headers.
+pub type DirectUrlResolver = Arc<dyn Fn(&str) -> Option<DirectStreamInfo> + Send + Sync>;
+
+fn ipv4_is_private_or_local(ip: Ipv4Addr) -> bool {
+    let oct = ip.octets();
+    let is_cgnat = oct[0] == 100 && (oct[1] & 0xc0) == 64;
+    ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_broadcast()
+        || ip.is_multicast()
+        || ip.is_documentation()
+        || is_cgnat
+}
+
+/// Returns `true` when `raw` is a public `http://` or `https://` URL that a Chromecast can fetch
+/// directly from the internet without going through this device.
+pub fn is_public_passthrough_url(raw: &str) -> bool {
+    let Ok(parsed) = Url::parse(raw.trim()) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    match parsed.host() {
+        Some(url::Host::Ipv4(ip)) => !ipv4_is_private_or_local(ip),
+        Some(url::Host::Ipv6(ip)) => {
+            let seg = ip.segments();
+            let is_ula = (seg[0] & 0xfe00) == 0xfc00;
+            let is_link_local = (seg[0] & 0xffc0) == 0xfe80;
+            let mapped_local = ip.to_ipv4_mapped().is_some_and(ipv4_is_private_or_local);
+            !(ip.is_loopback()
+                || ip.is_unspecified()
+                || ip.is_multicast()
+                || is_ula
+                || is_link_local
+                || mapped_local)
+        }
+        Some(url::Host::Domain(host)) => {
+            let low = host.trim_end_matches('.').to_ascii_lowercase();
+            if low.is_empty()
+                || low == "localhost"
+                || low.ends_with(".localhost")
+                || low.ends_with(".local")
+                || low.ends_with(".lan")
+                || low.ends_with(".home.arpa")
+                || !low.contains('.')
+            {
+                return false;
+            }
+            true
+        }
+        None => false,
+    }
+}
+
+#[derive(Default)]
+struct FilenameHints {
+    container: Option<String>,
+    mime_type: Option<String>,
+    vcodec: Option<String>,
+    acodec: Option<String>,
+    height: Option<u32>,
+}
+
+fn infer_hints_from_filename(name: &str) -> FilenameHints {
+    let mut hints = FilenameHints::default();
+    let low = name.trim().to_ascii_lowercase();
+    if low.is_empty() {
+        return hints;
+    }
+    if low.ends_with(".mp4") || low.ends_with(".m4v") || low.ends_with(".mov") {
+        hints.container = Some("mp4".to_owned());
+        hints.mime_type = Some("video/mp4".to_owned());
+    } else if low.ends_with(".m4a") {
+        hints.container = Some("mp4".to_owned());
+        hints.mime_type = Some("audio/mp4".to_owned());
+    } else if low.ends_with(".mkv") {
+        hints.container = Some("mkv".to_owned());
+        hints.mime_type = Some("video/x-matroska".to_owned());
+    } else if low.ends_with(".webm") {
+        hints.container = Some("webm".to_owned());
+        hints.mime_type = Some("video/webm".to_owned());
+    } else if low.ends_with(".m3u8") {
+        hints.container = Some("ts".to_owned());
+        hints.mime_type = Some("application/x-mpegURL".to_owned());
+    } else if low.ends_with(".ts") || low.ends_with(".m2ts") {
+        hints.container = Some("ts".to_owned());
+        hints.mime_type = Some("video/mp2t".to_owned());
+    } else if low.ends_with(".avi") {
+        hints.container = Some("avi".to_owned());
+        hints.mime_type = Some("video/x-msvideo".to_owned());
+    }
+
+    if low.contains("h.265") {
+        hints.vcodec = Some("hevc".to_owned());
+    } else if low.contains("h.264") {
+        hints.vcodec = Some("h264".to_owned());
+    }
+
+    for tok in low.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if tok.is_empty() {
+            continue;
+        }
+        if hints.height.is_none() {
+            hints.height = match tok {
+                "2160p" | "4k" | "uhd" => Some(2160),
+                "1440p" => Some(1440),
+                "1080p" => Some(1080),
+                "720p" => Some(720),
+                "480p" => Some(480),
+                "360p" => Some(360),
+                _ => None,
+            };
+        }
+        if hints.vcodec.is_none() {
+            hints.vcodec = match tok {
+                "hevc" | "h265" | "x265" => Some("hevc".to_owned()),
+                "av1" | "av01" => Some("av1".to_owned()),
+                "vp9" | "vp09" => Some("vp9".to_owned()),
+                "h264" | "x264" | "avc" | "avc1" => Some("h264".to_owned()),
+                _ => None,
+            };
+        }
+        if hints.acodec.is_none() {
+            hints.acodec = match tok {
+                "truehd" | "dts" | "dtshd" | "atmos" => Some("dts".to_owned()),
+                "eac3" | "ddp" | "ddp5" | "ddp51" | "ddp20" => Some("eac3".to_owned()),
+                "ac3" | "dd5" | "dd51" => Some("ac3".to_owned()),
+                "opus" => Some("opus".to_owned()),
+                "aac" | "aac2" | "aac20" | "aac51" => Some("aac".to_owned()),
+                _ => None,
+            };
+        }
+    }
+    hints
+}
+
+fn apply_direct_info(candidate: &mut FormatCandidate, info: &DirectStreamInfo) {
+    candidate.url = info.url.clone();
+    if info.is_hls {
+        candidate.is_hls = true;
+        candidate.container = "ts".to_owned();
+        candidate.mime_type = "application/x-mpegURL".to_owned();
+    }
+    if let Some(ct) = info.content_type.as_deref().filter(|s| !s.is_empty()) {
+        if candidate.mime_type.is_empty() {
+            candidate.mime_type = ct.to_owned();
+        }
+        if candidate.container.is_empty() {
+            candidate.container = normalize_container(None, Some(ct), &candidate.url, candidate.is_hls);
+        }
+    }
+    if let Some(fname) = info.filename.as_deref().filter(|s| !s.is_empty()) {
+        let hints = infer_hints_from_filename(fname);
+        if let Some(cont) = hints.container {
+            candidate.container = cont;
+        }
+        if let Some(mime) = hints.mime_type {
+            candidate.mime_type = mime;
+        }
+        if candidate.vcodec.is_none() {
+            candidate.vcodec = hints.vcodec;
+        }
+        if candidate.acodec.is_none() {
+            candidate.acodec = hints.acodec;
+        }
+        if candidate.height == 0
+            && let Some(h) = hints.height
+        {
+            candidate.height = h;
+        }
+    }
+    if candidate.container.is_empty() {
+        candidate.container = normalize_container(
+            None,
+            (!candidate.mime_type.is_empty()).then_some(candidate.mime_type.as_str()),
+            &candidate.url,
+            candidate.is_hls,
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
 // ChromecastManager
 // ---------------------------------------------------------------------------
 
@@ -1560,6 +1759,7 @@ struct ActiveSession {
     session_id: String,
     transport_id: String,
     use_probe_ns: bool,
+    passthrough: bool,
     title: String,
     rendition: ResolvedRendition,
 }
@@ -1569,6 +1769,7 @@ pub struct ChromecastManager {
     devices: Mutex<HashMap<String, ChromecastDevice>>,
     active: tokio::sync::Mutex<Option<ActiveSession>>,
     bridge: ChromecastLanBridge,
+    direct_resolver: Option<DirectUrlResolver>,
     loads_sent: AtomicU64,
 }
 
@@ -1584,6 +1785,20 @@ impl ChromecastManager {
             devices: Mutex::new(HashMap::new()),
             active: tokio::sync::Mutex::new(None),
             bridge: ChromecastLanBridge::new(),
+            direct_resolver: None,
+            loads_sent: AtomicU64::new(0),
+        }
+    }
+
+    /// Construct a `ChromecastManager` that unwraps internal loopback stream tokens
+    /// (`/v1/external/stream/...`, `/v1/discover/stream/...`) to direct public URLs whenever
+    /// possible so playback runs directly on the TV without proxying through this device.
+    pub fn with_direct_resolver(resolver: DirectUrlResolver) -> Self {
+        Self {
+            devices: Mutex::new(HashMap::new()),
+            active: tokio::sync::Mutex::new(None),
+            bridge: ChromecastLanBridge::new(),
+            direct_resolver: Some(resolver),
             loads_sent: AtomicU64::new(0),
         }
     }
@@ -1631,6 +1846,20 @@ impl ChromecastManager {
 
     /// Return the current Chromecast session and device listing status JSON.
     pub async fn status(&self) -> Value {
+        let dmr_poll = {
+            let active = self.active.lock().await;
+            active
+                .as_ref()
+                .filter(|s| !s.use_probe_ns)
+                .map(|s| (Arc::clone(&s.client), s.transport_id.clone()))
+        };
+        if let Some((client, transport_id)) = dmr_poll {
+            let _ = tokio::time::timeout(
+                Duration::from_millis(1_500),
+                client.media_get_status(&transport_id),
+            )
+            .await;
+        }
         let devices = self.devices();
         let active = self.active.lock().await;
         match active.as_ref() {
@@ -1653,6 +1882,8 @@ impl ChromecastManager {
                     "title": sess.title,
                     "mediaUrl": sess.rendition.url,
                     "rendition": sess.rendition,
+                    "passthrough": sess.passthrough,
+                    "mode": if sess.use_probe_ns { "dashcast" } else { "dmr" },
                     "devices": devices,
                 })
             }
@@ -1670,6 +1901,8 @@ impl ChromecastManager {
                 "muted": null,
                 "title": null,
                 "mediaUrl": null,
+                "passthrough": false,
+                "mode": null,
                 "devices": devices,
             }),
         }
@@ -1774,7 +2007,8 @@ impl ChromecastManager {
     ) -> Result<Value, ChromecastPlayError> {
         let device = self.resolve_target_device(params)?;
 
-        let candidates = if params.get("formats").is_some()
+        let mut fallback_urls: HashMap<String, String> = HashMap::new();
+        let mut candidates = if params.get("formats").is_some()
             || params.get("streamingData").is_some()
             || params.get("adaptiveFormats").is_some()
         {
@@ -1787,11 +2021,20 @@ impl ChromecastManager {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            let probed_ct = if params
-                .get("contentType")
-                .or_else(|| params.get("mimeType"))
-                .and_then(Value::as_str)
-                .is_none()
+            let direct_hint = if url_is_loopback(url) {
+                self.direct_resolver
+                    .as_ref()
+                    .and_then(|resolve| resolve(url))
+                    .filter(|info| is_public_passthrough_url(&info.url))
+            } else {
+                None
+            };
+            let probed_ct = if direct_hint.is_none()
+                && params
+                    .get("contentType")
+                    .or_else(|| params.get("mimeType"))
+                    .and_then(Value::as_str)
+                    .is_none()
             {
                 probe_loopback_content_type(url).await
             } else {
@@ -1808,10 +2051,30 @@ impl ChromecastManager {
                 .get("height")
                 .and_then(Value::as_u64)
                 .map(|n| n as u32);
-            vec![candidate_from_direct_url(url, ct, vc, ac, h)]
+            let mut cand = candidate_from_direct_url(url, ct, vc, ac, h);
+            if let Some(info) = direct_hint {
+                fallback_urls.insert(info.url.clone(), url.to_owned());
+                apply_direct_info(&mut cand, &info);
+            }
+            vec![cand]
         } else {
             return Err(ChromecastPlayError::other(400, "url or formats is required"));
         };
+
+        // Unwrap loopback proxy tokens inside multi-format ladders too (e.g. Discover Video
+        // Rumble/MP4/HLS qualities) so compatible public streams pass directly to the TV.
+        if let Some(resolve) = &self.direct_resolver {
+            for cand in &mut candidates {
+                if url_is_loopback(&cand.url)
+                    && let Some(info) = resolve(&cand.url)
+                    && is_public_passthrough_url(&info.url)
+                {
+                    let orig = cand.url.clone();
+                    fallback_urls.insert(info.url.clone(), orig);
+                    apply_direct_info(cand, &info);
+                }
+            }
+        }
 
         let lan_ip = lan_ip_for_peer(&device.host, device.port);
         let auto_transcode = params
@@ -1821,6 +2084,7 @@ impl ChromecastManager {
 
         // Fail closed BEFORE any TCP/TLS connection or CastV2 LAUNCH/LOAD unless autoTranscode
         // is explicitly enabled and a local transcoder can convert the source to H.264/AAC fMP4.
+        let mut is_transcoded = false;
         let mut rendition = match resolve_for_profile(&candidates, &device.profile) {
             Ok(r) => r,
             Err(err) => {
@@ -1835,11 +2099,16 @@ impl ChromecastManager {
                     && !is_loopback_host(ip)
                     && let Some(src) = best_src
                 {
+                    let transcode_input = fallback_urls
+                        .get(&src.url)
+                        .map(String::as_str)
+                        .unwrap_or(&src.url);
                     let live_url = self
                         .bridge
-                        .expose_transcode(&src.url, ip, device.profile.max_height)
+                        .expose_transcode(transcode_input, ip, device.profile.max_height)
                         .await
                         .map_err(|e| ChromecastPlayError::other(500, e))?;
+                    is_transcoded = true;
                     ResolvedRendition {
                         url: live_url,
                         audio_url: None,
@@ -1893,30 +2162,44 @@ impl ChromecastManager {
                 .map_err(|e| ChromecastPlayError::other(500, e))?;
         }
 
+        let is_direct_passthrough = !is_transcoded && is_public_passthrough_url(&rendition.url);
+
         let explicit_receiver = params
             .get("receiverUrl")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .or_else(|| {
-                request_origin
-                    .filter(|origin| !origin.contains("127.0.0.1") && !origin.contains("localhost"))
-                    .map(|origin| format!("{origin}/v1/chromecast/receiver"))
-            });
-        let receiver_url = match explicit_receiver {
+            .map(str::to_owned);
+        let receiver_url = match explicit_receiver.clone().or_else(|| {
+            request_origin
+                .filter(|origin| !origin.contains("127.0.0.1") && !origin.contains("localhost"))
+                .map(|origin| format!("{origin}/v1/chromecast/receiver"))
+        }) {
             Some(u) => Some(u),
             None => match lan_ip.as_deref() {
                 Some(ip) if !is_loopback_host(ip) => self.bridge.receiver_url(ip).await.ok(),
                 _ => None,
             },
         };
-        let use_dashcast = params
+        let mode_param = params
             .get("mode")
             .and_then(Value::as_str)
-            .map(|m| !m.eq_ignore_ascii_case("dmr"))
-            .unwrap_or(true)
-            && receiver_url.is_some();
+            .map(|m| m.trim().to_ascii_lowercase());
+        let use_dashcast = match mode_param.as_deref() {
+            Some("dmr") => false,
+            Some("dashcast") => receiver_url.is_some(),
+            _ => {
+                if explicit_receiver.is_some() {
+                    receiver_url.is_some()
+                } else if is_direct_passthrough {
+                    // Direct public stream: launch Google's Default Media Receiver (CC1AD845)
+                    // so playback has zero dependency on this device and survives sleep/lid-close.
+                    false
+                } else {
+                    receiver_url.is_some()
+                }
+            }
+        };
 
         let client = Arc::new(
             CastV2Client::connect(&device.host, device.port, None)
@@ -2033,6 +2316,7 @@ impl ChromecastManager {
         let snap = client.media_status();
         let response = json!({
             "ok": true,
+            "connected": true,
             "device": device,
             "profile": device.profile,
             "rendition": rendition,
@@ -2042,6 +2326,8 @@ impl ChromecastManager {
             "mediaSessionId": snap.media_session_id,
             "playerState": snap.player_state,
             "title": title,
+            "passthrough": is_direct_passthrough,
+            "mode": if use_probe_ns { "dashcast" } else { "dmr" },
         });
 
         let mut active = self.active.lock().await;
@@ -2055,6 +2341,7 @@ impl ChromecastManager {
             session_id,
             transport_id,
             use_probe_ns,
+            passthrough: is_direct_passthrough,
             title,
             rendition,
         });
@@ -2554,5 +2841,81 @@ mod tests {
         assert_eq!(stop_json["stopped"], false);
 
         server.close().await;
+    }
+
+    #[test]
+    fn public_passthrough_url_filters_private_and_local_hosts() {
+        assert!(is_public_passthrough_url(
+            "https://cdn.example.com/movies/film.mp4"
+        ));
+        assert!(is_public_passthrough_url("http://93.184.216.34/video.mp4"));
+        assert!(!is_public_passthrough_url(
+            "http://127.0.0.1:8174/v1/blob?key=abc"
+        ));
+        assert!(!is_public_passthrough_url("http://localhost:8174/v1/blob"));
+        assert!(!is_public_passthrough_url(
+            "http://192.168.8.50:5555/cc-stream/tok"
+        ));
+        assert!(!is_public_passthrough_url("http://10.0.0.5/file.mp4"));
+        assert!(!is_public_passthrough_url("http://172.16.0.9/file.mp4"));
+        assert!(!is_public_passthrough_url("http://169.254.1.1/file.mp4"));
+        assert!(!is_public_passthrough_url("http://100.64.0.1/file.mp4"));
+        assert!(!is_public_passthrough_url("http://livingroom.local/video.mp4"));
+        assert!(!is_public_passthrough_url("http://nas/video.mp4"));
+        assert!(!is_public_passthrough_url("file:///tmp/movie.mp4"));
+    }
+
+    #[test]
+    fn filename_hints_detect_container_codecs_and_height() {
+        let mkv = infer_hints_from_filename("Dune.2021.2160p.WEB-DL.H.265.DTS-HD.mkv");
+        assert_eq!(mkv.container.as_deref(), Some("mkv"));
+        assert_eq!(mkv.vcodec.as_deref(), Some("hevc"));
+        assert_eq!(mkv.acodec.as_deref(), Some("dts"));
+        assert_eq!(mkv.height, Some(2160));
+
+        let mp4 = infer_hints_from_filename("Big.Buck.Bunny.2008.1080p.WEB-DL.x264.AAC.mp4");
+        assert_eq!(mp4.container.as_deref(), Some("mp4"));
+        assert_eq!(mp4.vcodec.as_deref(), Some("h264"));
+        assert_eq!(mp4.acodec.as_deref(), Some("aac"));
+        assert_eq!(mp4.height, Some(1080));
+    }
+
+    #[tokio::test]
+    async fn direct_resolver_unwraps_loopback_and_enforces_profile_on_inferred_mkv_hevc() {
+        let mgr = ChromecastManager::with_direct_resolver(Arc::new(|url| {
+            if url.contains("/v1/external/stream/hevc_mkv") {
+                Some(DirectStreamInfo {
+                    url: "https://rd.example.com/d/abc/Movie.2024.2160p.HEVC.mkv".to_owned(),
+                    content_type: Some("video/x-matroska".to_owned()),
+                    filename: Some("Movie.2024.2160p.HEVC.mkv".to_owned()),
+                    is_hls: false,
+                })
+            } else {
+                None
+            }
+        }));
+        mgr.register_device(ChromecastDevice {
+            id: "gen2-direct".to_owned(),
+            name: "Guest room TV".to_owned(),
+            host: "192.0.2.30".to_owned(),
+            port: 8009,
+            model: "Chromecast".to_owned(),
+            profile: DeviceProfile::legacy_cast(),
+            online: true,
+        });
+
+        // Must fail closed 422 on gen-2 Chromecast because the unwrapped file is 2160p HEVC MKV!
+        let err = mgr
+            .play(
+                &json!({
+                    "deviceId": "gen2-direct",
+                    "url": "http://127.0.0.1:8174/v1/external/stream/hevc_mkv"
+                }),
+                None,
+            )
+            .await
+            .expect_err("unwrapped 2160p HEVC MKV must fail closed on gen-2");
+        assert_eq!(err.status(), 422);
+        assert_eq!(mgr.loads_sent(), 0);
     }
 }
