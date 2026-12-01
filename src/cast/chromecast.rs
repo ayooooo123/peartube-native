@@ -1166,6 +1166,34 @@ type BridgeBody = UnsyncBoxBody<Bytes, io::Error>;
 struct BridgeMediaRoute {
     token: String,
     target_url: String,
+    transcode_max_height: Option<u32>,
+}
+
+fn find_ffmpeg_bin() -> Option<String> {
+    if let Ok(custom) = std::env::var("PEARTUBE_FFMPEG_BIN") {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() && std::path::Path::new(trimmed).is_file() {
+            return Some(trimmed.to_owned());
+        }
+    }
+    for candidate in [
+        "/opt/homebrew/bin/ffmpeg",
+        "/usr/local/bin/ffmpeg",
+        "/usr/bin/ffmpeg",
+    ] {
+        if std::path::Path::new(candidate).is_file() {
+            return Some(candidate.to_owned());
+        }
+    }
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let p = dir.join("ffmpeg");
+            if p.is_file() {
+                return Some(p.to_string_lossy().into_owned());
+            }
+        }
+    }
+    None
 }
 
 struct BridgeRunning {
@@ -1242,6 +1270,23 @@ impl ChromecastLanBridge {
         *self.route.lock().unwrap_or_else(|e| e.into_inner()) = Some(BridgeMediaRoute {
             token: token.clone(),
             target_url: target_url.to_owned(),
+            transcode_max_height: None,
+        });
+        Ok(format!("http://{lan_ip}:{port}/cc-stream/{token}"))
+    }
+
+    async fn expose_transcode(
+        &self,
+        target_url: &str,
+        lan_ip: &str,
+        max_height: u32,
+    ) -> Result<String, String> {
+        let port = self.ensure_port().await?;
+        let token = random_hex(16);
+        *self.route.lock().unwrap_or_else(|e| e.into_inner()) = Some(BridgeMediaRoute {
+            token: token.clone(),
+            target_url: target_url.to_owned(),
+            transcode_max_height: Some(if max_height == 0 { 1080 } else { max_height }),
         });
         Ok(format!("http://{lan_ip}:{port}/cc-stream/{token}"))
     }
@@ -1315,13 +1360,128 @@ async fn handle_bridge_req(
     let Some(token) = path.strip_prefix("/cc-stream/") else {
         return bridge_full(StatusCode::NOT_FOUND, "text/plain", "Not Found", head_only);
     };
-    let target_url = {
+    let active_route = {
         let guard = route.lock().unwrap_or_else(|e| e.into_inner());
         match guard.as_ref() {
-            Some(r) if safe_equal(Some(token), Some(&r.token)) => r.target_url.clone(),
+            Some(r) if safe_equal(Some(token), Some(&r.token)) => r.clone(),
             _ => return bridge_full(StatusCode::NOT_FOUND, "text/plain", "Not Found", head_only),
         }
     };
+    if let Some(max_h) = active_route.transcode_max_height {
+        let Some(ffmpeg_bin) = find_ffmpeg_bin() else {
+            return bridge_full(
+                StatusCode::BAD_GATEWAY,
+                "text/plain",
+                "Transcoder unavailable",
+                head_only,
+            );
+        };
+        let builder = Response::builder()
+            .status(StatusCode::OK)
+            .header("content-type", "video/mp4")
+            .header("access-control-allow-origin", "*")
+            .header("access-control-allow-methods", "GET, HEAD, OPTIONS")
+            .header("access-control-allow-headers", "range, content-type")
+            .header(
+                "access-control-expose-headers",
+                "content-length, content-range, accept-ranges",
+            );
+        if head_only {
+            return builder
+                .body(Full::new(Bytes::new()).map_err(|never| match never {}).boxed_unsync())
+                .expect("transcode head response");
+        }
+        let mut cmd = tokio::process::Command::new(&ffmpeg_bin);
+        cmd.kill_on_drop(true)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-i",
+                &active_route.target_url,
+                "-vf",
+                &format!("scale=-2:'min({max_h},ih)'"),
+            ]);
+        #[cfg(target_os = "macos")]
+        cmd.args([
+            "-c:v",
+            "h264_videotoolbox",
+            "-b:v",
+            "4500k",
+            "-maxrate",
+            "6000k",
+            "-bufsize",
+            "9000k",
+        ]);
+        #[cfg(not(target_os = "macos"))]
+        cmd.args(["-c:v", "libx264", "-preset", "ultrafast", "-crf", "22"]);
+        cmd.args([
+            "-pix_fmt",
+            "yuv420p",
+            "-profile:v",
+            "high",
+            "-level",
+            "4.1",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-ac",
+            "2",
+            "-movflags",
+            "frag_keyframe+empty_moov+default_base_moof",
+            "-f",
+            "mp4",
+            "pipe:1",
+        ]);
+        let Ok(mut child) = cmd.spawn() else {
+            return bridge_full(
+                StatusCode::BAD_GATEWAY,
+                "text/plain",
+                "Failed to spawn transcoder",
+                false,
+            );
+        };
+        let Some(mut stdout) = child.stdout.take() else {
+            return bridge_full(
+                StatusCode::BAD_GATEWAY,
+                "text/plain",
+                "Transcoder stdout unavailable",
+                false,
+            );
+        };
+        let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, io::Error>>(8);
+        tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            let _child_guard = child;
+            let mut buf = vec![0u8; 64 * 1024];
+            loop {
+                match stdout.read(&mut buf).await {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let chunk = Bytes::copy_from_slice(&buf[..n]);
+                        if tx.send(Ok(Frame::data(chunk))).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        let _ = tx.send(Err(err)).await;
+                        break;
+                    }
+                }
+            }
+        });
+        let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        });
+        return builder
+            .body(StreamBody::new(stream).boxed_unsync())
+            .expect("transcode stream response");
+    }
+    let target_url = active_route.target_url;
     let mut up_headers = Vec::new();
     if let Some(range) = req.headers().get(hyper::header::RANGE).and_then(|v| v.to_str().ok()) {
         up_headers.push(("range".to_owned(), range.to_owned()));
@@ -1653,14 +1813,56 @@ impl ChromecastManager {
             return Err(ChromecastPlayError::other(400, "url or formats is required"));
         };
 
-        // Fail closed BEFORE any TCP/TLS connection or CastV2 LAUNCH/LOAD!
-        let mut rendition = resolve_for_profile(&candidates, &device.profile).map_err(|err| {
-            ChromecastPlayError::Incompatible {
-                error: err.error,
-                formats: err.formats,
-                profile: Box::new(device.profile.clone()),
+        let lan_ip = lan_ip_for_peer(&device.host, device.port);
+        let auto_transcode = params
+            .get("autoTranscode")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        // Fail closed BEFORE any TCP/TLS connection or CastV2 LAUNCH/LOAD unless autoTranscode
+        // is explicitly enabled and a local transcoder can convert the source to H.264/AAC fMP4.
+        let mut rendition = match resolve_for_profile(&candidates, &device.profile) {
+            Ok(r) => r,
+            Err(err) => {
+                let best_src = candidates
+                    .iter()
+                    .filter(|c| !c.url.is_empty() && c.height > 0 && c.height <= device.profile.max_height)
+                    .max_by_key(|c| c.height)
+                    .or_else(|| candidates.iter().find(|c| !c.url.is_empty()));
+                if auto_transcode
+                    && find_ffmpeg_bin().is_some()
+                    && let Some(ref ip) = lan_ip
+                    && !is_loopback_host(ip)
+                    && let Some(src) = best_src
+                {
+                    let live_url = self
+                        .bridge
+                        .expose_transcode(&src.url, ip, device.profile.max_height)
+                        .await
+                        .map_err(|e| ChromecastPlayError::other(500, e))?;
+                    ResolvedRendition {
+                        url: live_url,
+                        audio_url: None,
+                        content_type: "video/mp4".to_owned(),
+                        container: "mp4".to_owned(),
+                        vcodec: Some("h264".to_owned()),
+                        acodec: Some("aac".to_owned()),
+                        height: src.height.min(device.profile.max_height),
+                        fps: src.fps,
+                        is_hls: false,
+                        muxed: true,
+                        video_id: "transcode".to_owned(),
+                        audio_id: None,
+                    }
+                } else {
+                    return Err(ChromecastPlayError::Incompatible {
+                        error: err.error,
+                        formats: err.formats,
+                        profile: Box::new(device.profile.clone()),
+                    });
+                }
             }
-        })?;
+        };
 
         let title = params
             .get("title")
@@ -1680,7 +1882,6 @@ impl ChromecastManager {
             .filter(|t| t.is_finite() && *t >= 0.0)
             .unwrap_or(0.0);
 
-        let lan_ip = lan_ip_for_peer(&device.host, device.port);
         if url_is_loopback(&rendition.url)
             && let Some(ref ip) = lan_ip
             && !is_loopback_host(ip)
