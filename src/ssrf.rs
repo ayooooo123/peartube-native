@@ -243,7 +243,7 @@ pub async fn send_guarded_request(
     };
     let host = url.host_str().unwrap_or_default();
     let port = url.port().unwrap_or(if https { 443 } else { 80 });
-    let addrs = resolve_guarded(host, port, allow_private)
+    let mut addrs = resolve_guarded(host, port, allow_private)
         .await
         .map_err(|err| {
             if let Some(ssrf) = err.get_ref().and_then(|e| e.downcast_ref::<SsrfError>()) {
@@ -252,16 +252,27 @@ pub async fn send_guarded_request(
                 GuardedRequestError::Transport(err.to_string())
             }
         })?;
+    // Prefer IPv4 before IPv6 so unroutable AAAA records do not fail with
+    // EADDRNOTAVAIL or stall before a reachable IPv4 edge is tried.
+    addrs.sort_by_key(|a| a.is_ipv6());
     let mut last_err = None;
     let mut stream = None;
     for addr in addrs {
-        match TcpStream::connect(addr).await {
-            Ok(sock) => {
+        match tokio::time::timeout(std::time::Duration::from_secs(4), TcpStream::connect(addr))
+            .await
+        {
+            Ok(Ok(sock)) => {
                 let _ = sock.set_nodelay(true);
                 stream = Some(sock);
                 break;
             }
-            Err(err) => last_err = Some(err),
+            Ok(Err(err)) => last_err = Some(err),
+            Err(_) => {
+                last_err = Some(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("Connect timed out for {addr}"),
+                ));
+            }
         }
     }
     let tcp = match stream {
@@ -300,6 +311,12 @@ pub async fn send_guarded_request(
         if let Ok(hv) = hyper::header::HeaderValue::from_str(&host_header) {
             request.headers_mut().insert(hyper::header::HOST, hv);
         }
+    }
+    if !request.headers().contains_key(hyper::header::CONNECTION) {
+        request.headers_mut().insert(
+            hyper::header::CONNECTION,
+            hyper::header::HeaderValue::from_static("close"),
+        );
     }
     // HTTP/1.1 origin-form request target.
     let target = match url.query() {

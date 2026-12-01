@@ -518,7 +518,12 @@ impl youtube::Fetch for ArtPictures {
         &self,
         url: &str,
     ) -> Pin<Box<dyn Future<Output = Result<youtube::Fetched, String>> + Send>> {
-        self.fetch_opts(url, 8000, 512 * 1024, None)
+        self.fetch_opts(
+            url,
+            8000,
+            4 * 1024 * 1024,
+            Some("image/webp,image/png,image/jpeg,image/gif,*/*;q=0.8"),
+        )
     }
 
     fn fetch_opts(
@@ -530,9 +535,13 @@ impl youtube::Fetch for ArtPictures {
     ) -> Pin<Box<dyn Future<Output = Result<youtube::Fetched, String>> + Send>> {
         let url = url.to_owned();
         let allow_private = self.allow_private_urls;
-        let headers = accept
-            .map(|value| vec![("accept".to_owned(), value.to_owned())])
-            .unwrap_or_default();
+        let mut headers = vec![(
+            "user-agent".to_owned(),
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36".to_owned(),
+        )];
+        if let Some(value) = accept {
+            headers.push(("accept".to_owned(), value.to_owned()));
+        }
         Box::pin(async move {
             let reply = art::send_bytes(
                 &url,

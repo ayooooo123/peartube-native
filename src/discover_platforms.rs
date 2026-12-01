@@ -24,6 +24,8 @@ pub const DEFAULT_ODYSEE_SEARCH_BASE: &str = "https://lighthouse.odysee.tv/searc
 pub const DEFAULT_ODYSEE_API_BASE: &str = "https://api.na-backend.odysee.com/api/v1/proxy";
 pub const DEFAULT_ODYSEE_SITE: &str = "https://odysee.com";
 pub const DEFAULT_SEPIA_SEARCH_BASE: &str = "https://sepiasearch.org/api/v1/search/videos";
+pub const DEFAULT_SEPIA_CHANNEL_SEARCH_BASE: &str =
+    "https://sepiasearch.org/api/v1/search/video-channels";
 
 #[derive(Debug, Clone, Default)]
 pub struct YoutubeNextMeta {
@@ -779,12 +781,12 @@ fn odysee_claim_to_item(
         .trim();
     let site = site_origin.trim_end_matches('/');
     let url = if !ch_handle.is_empty() && !ch_id.is_empty() {
-        let ch_slug = format!("{ch_handle}:{}", &ch_id[..1]);
+        let ch_slug = format!("{ch_handle}:{ch_id}");
         format!(
             "{site}/{}/{}:{}",
             percent_encode(&ch_slug),
             percent_encode(name),
-            &claim_id[..1]
+            claim_id
         )
     } else {
         format!("{site}/{}:{}", percent_encode(name), claim_id)
@@ -816,18 +818,28 @@ fn odysee_claim_to_item(
             .trim(),
         300,
     );
+    let height = value_as_u64(val.and_then(|v| v.pointer("/video/height"))).filter(|&h| h > 0);
+    let description = truncate_chars(
+        val.and_then(|v| v.get("description"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim(),
+        280,
+    );
     Some(json!({
         "id": format!("odysee:{claim_id}"),
         "source": "odysee",
         "kind": "video",
         "itemId": claim_id,
         "title": title,
+        "description": description,
         "creatorId": if ch_id.is_empty() { String::new() } else { format!("odysee:{ch_id}") },
         "creatorName": ch_name,
         "creatorUrl": creator_url,
         "url": url,
         "thumbnail": if raw_thumb.is_empty() { String::new() } else { register_thumb(raw_thumb) },
         "duration": dur,
+        "height": height,
         "publishedAt": rel_sec.saturating_mul(1000),
         "acquireId": acquire_id_for("odysee", &url),
         "audioOnly": false,
@@ -907,6 +919,118 @@ pub async fn search_odysee(
         }
     }
     Ok(items)
+}
+
+pub async fn search_odysee_creators(
+    query: &str,
+    limit: usize,
+    search_base: &str,
+    api_base: &str,
+    allow_private: bool,
+    register_thumb: &(dyn Fn(&str) -> String + Sync),
+) -> Result<Vec<Value>, HttpError> {
+    let url = format!(
+        "{search_base}?s={}&size={}&from=0&claimType=channel",
+        percent_encode(query),
+        limit.clamp(1, 10)
+    );
+    let res = http_fetch_bytes(
+        &url,
+        HttpFetchOptions {
+            method: Method::GET,
+            headers: vec![("accept".to_owned(), "application/json".to_owned())],
+            body: RequestBody::None,
+            timeout_ms: TIMEOUT_MS,
+            max_bytes: 512 * 1024,
+            allow_private,
+        },
+    )
+    .await
+    .map_err(|e| HttpError::new(if e.status > 0 { e.status } else { 502 }, e.message))?;
+
+    if !(200..300).contains(&res.status) {
+        return Err(HttpError::new(
+            502,
+            format!("Odysee channel search answered {}", res.status),
+        ));
+    }
+    let Ok(Value::Array(hits)) = serde_json::from_slice::<Value>(&res.body) else {
+        return Ok(Vec::new());
+    };
+    let uris: Vec<String> = hits
+        .iter()
+        .filter_map(|h| {
+            let name = h.get("name").and_then(Value::as_str)?;
+            let cid = h.get("claimId").and_then(Value::as_str)?;
+            if name.is_empty() || cid.is_empty() {
+                return None;
+            }
+            Some(format!("lbry://{name}#{cid}"))
+        })
+        .collect();
+    if uris.is_empty() {
+        return Ok(Vec::new());
+    }
+    let resolved = odysee_rpc("resolve", json!({ "urls": uris }), api_base, allow_private).await?;
+    let mut creators = Vec::new();
+    let mut seen = HashSet::new();
+    for uri in &uris {
+        let Some(ch) = resolved.get(uri) else {
+            continue;
+        };
+        let claim_id = ch
+            .get("claim_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("");
+        if claim_id.is_empty() || !seen.insert(claim_id.to_owned()) {
+            continue;
+        }
+        let handle = ch
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        let val = ch.get("value");
+        let display = val
+            .and_then(|v| v.get("title"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| (!handle.is_empty()).then_some(handle.as_str()))
+            .unwrap_or(claim_id);
+        let raw_avatar = val
+            .and_then(|v| v.pointer("/thumbnail/url"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let clean_handle = if handle.starts_with('@') || handle.is_empty() {
+            handle.clone()
+        } else {
+            format!("@{handle}")
+        };
+        let url_seg = if handle.is_empty() {
+            claim_id.to_owned()
+        } else {
+            format!("{}:{claim_id}", percent_encode(&handle))
+        };
+        creators.push(json!({
+            "id": format!("odysee:{claim_id}"),
+            "source": "odysee",
+            "handle": clean_handle,
+            "name": truncate_chars(display, 120),
+            "url": format!("{}/{url_seg}", DEFAULT_ODYSEE_SITE.trim_end_matches('/')),
+            "channelId": claim_id,
+            "avatar": if raw_avatar.is_empty() { String::new() } else { register_thumb(raw_avatar) },
+            "subscriberText": "",
+            "verified": false,
+            "followedAt": 0,
+            "followed": false,
+        }));
+    }
+    Ok(creators)
 }
 
 pub async fn resolve_odysee_creator(
@@ -989,14 +1113,23 @@ pub async fn resolve_odysee_creator(
     })
 }
 
-pub async fn fetch_odysee_channel_items(
+#[derive(Debug, Clone)]
+pub struct ChannelItemsPage {
+    pub items: Vec<Value>,
+    pub next_cursor: Option<String>,
+    pub total_items: Option<u64>,
+}
+
+pub async fn fetch_odysee_channel_page(
     channel_id: &str,
+    page: usize,
     limit: usize,
     api_base: &str,
     site_origin: &str,
     allow_private: bool,
     register_thumb: &(dyn Fn(&str) -> String + Sync),
-) -> Result<Vec<Value>, HttpError> {
+) -> Result<ChannelItemsPage, HttpError> {
+    let page_num = page.max(1);
     let res = odysee_rpc(
         "claim_search",
         json!({
@@ -1005,7 +1138,7 @@ pub async fn fetch_odysee_channel_items(
             "stream_types": ["video"],
             "order_by": ["release_time"],
             "page_size": limit.clamp(1, 25),
-            "page": 1
+            "page": page_num
         }),
         api_base,
         allow_private,
@@ -1016,10 +1149,43 @@ pub async fn fetch_odysee_channel_items(
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or(&[]);
-    Ok(list
+    let total_pages = value_as_u64(res.get("total_pages")).unwrap_or(0) as usize;
+    let total_items = value_as_u64(res.get("total_items")).filter(|&n| n > 0);
+    let items: Vec<Value> = list
         .iter()
         .filter_map(|c| odysee_claim_to_item(Some(c), register_thumb, site_origin))
-        .collect())
+        .collect();
+    let next_cursor = if page_num < total_pages && !items.is_empty() {
+        Some((page_num + 1).to_string())
+    } else {
+        None
+    };
+    Ok(ChannelItemsPage {
+        items,
+        next_cursor,
+        total_items,
+    })
+}
+
+pub async fn fetch_odysee_channel_items(
+    channel_id: &str,
+    limit: usize,
+    api_base: &str,
+    site_origin: &str,
+    allow_private: bool,
+    register_thumb: &(dyn Fn(&str) -> String + Sync),
+) -> Result<Vec<Value>, HttpError> {
+    Ok(fetch_odysee_channel_page(
+        channel_id,
+        1,
+        limit,
+        api_base,
+        site_origin,
+        allow_private,
+        register_thumb,
+    )
+    .await?
+    .items)
 }
 
 pub async fn resolve_odysee_video(
@@ -1206,7 +1372,7 @@ fn url_host_with_port(u: &Url) -> String {
     }
 }
 
-fn parse_iso_ms(raw: &str) -> u64 {
+pub(crate) fn parse_iso_ms(raw: &str) -> u64 {
     let s = raw.trim();
     if s.len() < 19 {
         return 0;
@@ -1322,12 +1488,23 @@ fn peertube_video_to_item(
     } else {
         ch_host.to_owned()
     };
+    let view_count = value_as_u64(v.get("views"));
+    let like_count = value_as_u64(v.get("likes"));
+    let is_live = v.get("isLive").and_then(Value::as_bool).unwrap_or(false);
+    let description = truncate_chars(
+        v.get("description")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim(),
+        280,
+    );
     Some(json!({
         "id": format!("peertube:{host_tag}:{uuid}"),
         "source": "peertube",
         "kind": "video",
         "itemId": uuid,
         "title": truncate_chars(v.get("name").and_then(Value::as_str).unwrap_or(uuid).trim(), 300),
+        "description": description,
         "creatorId": if !ch_host.is_empty() && !ch_raw_name.is_empty() { format!("peertube:{ch_host}/{ch_raw_name}") } else { String::new() },
         "creatorName": ch_name,
         "creatorUrl": ch_url,
@@ -1335,6 +1512,9 @@ fn peertube_video_to_item(
         "thumbnail": if thumb_raw.is_empty() { String::new() } else { register_thumb(&thumb_raw) },
         "duration": dur,
         "publishedAt": pub_ms,
+        "viewCount": view_count,
+        "likeCount": like_count,
+        "isLive": is_live,
         "acquireId": acquire_id_for("peertube", raw_url),
         "audioOnly": false,
         "music": Value::Null,
@@ -1384,6 +1564,100 @@ pub async fn search_peertube(
         .iter()
         .filter_map(|v| peertube_video_to_item(v, register_thumb, ""))
         .collect())
+}
+
+pub async fn search_peertube_creators(
+    query: &str,
+    limit: usize,
+    search_base: &str,
+    allow_private: bool,
+    register_thumb: &(dyn Fn(&str) -> String + Sync),
+) -> Result<Vec<Value>, HttpError> {
+    let url = format!(
+        "{search_base}?search={}&count={}&sort=-match",
+        percent_encode(query),
+        limit.clamp(1, 10)
+    );
+    let res = http_fetch_bytes(
+        &url,
+        HttpFetchOptions {
+            method: Method::GET,
+            headers: vec![("accept".to_owned(), "application/json".to_owned())],
+            body: RequestBody::None,
+            timeout_ms: TIMEOUT_MS,
+            max_bytes: 1024 * 1024,
+            allow_private,
+        },
+    )
+    .await
+    .map_err(|e| HttpError::new(if e.status > 0 { e.status } else { 502 }, e.message))?;
+
+    if !(200..300).contains(&res.status) {
+        return Err(HttpError::new(
+            502,
+            format!("PeerTube channel search answered {}", res.status),
+        ));
+    }
+    let data: Value = serde_json::from_slice(&res.body).unwrap_or(Value::Null);
+    let rows = data
+        .get("data")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let mut creators = Vec::new();
+    let mut seen = HashSet::new();
+    for ch in rows {
+        let name_slug = ch.get("name").and_then(Value::as_str).unwrap_or("").trim();
+        let host = ch
+            .get("host")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let ch_url = ch.get("url").and_then(Value::as_str).unwrap_or("").trim();
+        if name_slug.is_empty() || host.is_empty() || ch_url.is_empty() {
+            continue;
+        }
+        let cid = format!("{host}/{name_slug}");
+        if !seen.insert(cid.to_ascii_lowercase()) {
+            continue;
+        }
+        let display = ch
+            .get("displayName")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(name_slug);
+        let raw_avatar = ch
+            .pointer("/avatar/url")
+            .or_else(|| ch.pointer("/avatars/0/url"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let followers = ch
+            .get("followersCount")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let subscriber_text = if followers > 0 {
+            format!("{followers} followers")
+        } else {
+            String::new()
+        };
+        creators.push(json!({
+            "id": format!("peertube:{cid}"),
+            "source": "peertube",
+            "handle": format!("@{name_slug}@{host}"),
+            "name": truncate_chars(display, 120),
+            "url": ch_url,
+            "channelId": cid,
+            "avatar": if raw_avatar.is_empty() { String::new() } else { register_thumb(raw_avatar) },
+            "subscriberText": subscriber_text,
+            "verified": false,
+            "followedAt": 0,
+            "followed": false,
+        }));
+    }
+    Ok(creators)
 }
 
 pub fn parse_peertube_channel_path(path: &str) -> Option<(&'static str, String)> {
@@ -1520,14 +1794,15 @@ pub async fn resolve_peertube_creator(
     })
 }
 
-pub async fn fetch_peertube_channel_items(
+pub async fn fetch_peertube_channel_page(
     creator_url: &str,
     channel_id: &str,
     handle: &str,
+    start: usize,
     limit: usize,
     allow_private: bool,
     register_thumb: &(dyn Fn(&str) -> String + Sync),
-) -> Result<Vec<Value>, HttpError> {
+) -> Result<ChannelItemsPage, HttpError> {
     let u =
         Url::parse(creator_url).map_err(|_| HttpError::new(400, "Invalid PeerTube channel URL"))?;
     let origin = url_origin(&u);
@@ -1548,10 +1823,10 @@ pub async fn fetch_peertube_channel_items(
             .unwrap_or("")
             .to_owned()
     };
+    let page_count = limit.clamp(1, 25);
     let api_url = format!(
-        "{origin}/api/v1/{kind}/{}/videos?count={}&sort=-publishedAt",
+        "{origin}/api/v1/{kind}/{}/videos?start={start}&count={page_count}&sort=-publishedAt",
         percent_encode(&slug),
-        limit.clamp(1, 25)
     );
     let res = http_fetch_bytes(
         &api_url,
@@ -1574,15 +1849,48 @@ pub async fn fetch_peertube_channel_items(
         ));
     }
     let data: Value = serde_json::from_slice(&res.body).unwrap_or(Value::Null);
+    let total_items = value_as_u64(data.get("total")).filter(|&n| n > 0);
     let rows = data
         .get("data")
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or(&[]);
-    Ok(rows
+    let items: Vec<Value> = rows
         .iter()
         .filter_map(|v| peertube_video_to_item(v, register_thumb, &origin))
-        .collect())
+        .collect();
+    let next_start = start.saturating_add(items.len());
+    let next_cursor = if !items.is_empty() && total_items.is_some_and(|t| (next_start as u64) < t) {
+        Some(next_start.to_string())
+    } else {
+        None
+    };
+    Ok(ChannelItemsPage {
+        items,
+        next_cursor,
+        total_items,
+    })
+}
+
+pub async fn fetch_peertube_channel_items(
+    creator_url: &str,
+    channel_id: &str,
+    handle: &str,
+    limit: usize,
+    allow_private: bool,
+    register_thumb: &(dyn Fn(&str) -> String + Sync),
+) -> Result<Vec<Value>, HttpError> {
+    Ok(fetch_peertube_channel_page(
+        creator_url,
+        channel_id,
+        handle,
+        0,
+        limit,
+        allow_private,
+        register_thumb,
+    )
+    .await?
+    .items)
 }
 
 pub async fn resolve_peertube_video(

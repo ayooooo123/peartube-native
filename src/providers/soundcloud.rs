@@ -1329,15 +1329,18 @@ impl Provider {
                         }
                     };
                     if reply.status != 200 || reply.body.is_empty() {
+                        provider.evict_thumb(&id_owned, mark);
                         return None;
                     }
-                    let ct = reply.content_type.as_deref().unwrap_or("");
-                    let media = ct.split(';').next().unwrap_or("").trim();
-                    let ok = ["image/jpeg", "image/webp", "image/png", "image/gif"]
-                        .iter()
-                        .any(|t| media.eq_ignore_ascii_case(t));
-                    ok.then(|| Picture {
-                        content_type: media.to_owned(),
+                    let Some(mime) = crate::discover::resolve_image_mime(
+                        reply.content_type.as_deref(),
+                        &reply.body,
+                    ) else {
+                        provider.evict_thumb(&id_owned, mark);
+                        return None;
+                    };
+                    Some(Picture {
+                        content_type: mime,
                         bytes: Bytes::from(reply.body),
                     })
                 }

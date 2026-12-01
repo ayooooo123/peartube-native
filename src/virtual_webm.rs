@@ -60,8 +60,12 @@ const ID_BLOCK_GROUP: u32 = 0xa0;
 const ID_BLOCK: u32 = 0xa1;
 const ID_SIMPLE_BLOCK: u32 = 0xa3;
 
-pub const MAX_VIDEO_SPAN: u64 = 1024 * 1024;
-pub const AUDIO_CLUSTER_CACHE_MAX: usize = 16;
+pub const MAX_VIDEO_SPAN: u64 = 4 * 1024 * 1024;
+pub const AUDIO_CLUSTER_CACHE_MAX: usize = 32;
+const VIDEO_CLUSTER_CACHE_MAX: usize = 6;
+const VIDEO_CLUSTER_CACHE_MAX_BYTES: usize = 24 * 1024 * 1024;
+const VIDEO_CLUSTER_SEG_CAP: u64 = 6 * 1024 * 1024;
+const PREFETCH_AHEAD_CLUSTERS: usize = 2;
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(20);
 const DEFAULT_RETRY_DELAYS_MS: &[u64] = &[200, 600, 1400];
 
@@ -815,8 +819,16 @@ struct SharedUrls {
     audio: String,
 }
 
+#[derive(Default)]
+struct VideoClusterCache {
+    entries: VecDeque<(u64, Bytes)>,
+    total_bytes: usize,
+    inflight: std::collections::HashSet<u64>,
+}
+
 /// Live virtual WebM/Matroska muxing session supporting concurrent Range requests,
-/// audio cluster caching, mid-slice resume, and single-flight upstream URL refresh.
+/// audio and video cluster caching with lookahead prefetch, mid-slice resume,
+/// and single-flight upstream URL refresh.
 pub struct VirtualWebmSession {
     pub layout: VirtualWebmLayout,
     urls: Mutex<SharedUrls>,
@@ -826,6 +838,7 @@ pub struct VirtualWebmSession {
     refresh_lock: tokio::sync::Mutex<()>,
     refresh_gen: AtomicU64,
     audio_cache: Mutex<VecDeque<(u64, Bytes)>>,
+    video_cache: Mutex<VideoClusterCache>,
     retry_delays_ms: Vec<u64>,
 }
 
@@ -877,6 +890,7 @@ impl VirtualWebmSession {
             refresh_lock: tokio::sync::Mutex::new(()),
             refresh_gen: AtomicU64::new(state.refresh_gen.load(Ordering::Acquire)),
             audio_cache: Mutex::new(VecDeque::with_capacity(AUDIO_CLUSTER_CACHE_MAX)),
+            video_cache: Mutex::new(VideoClusterCache::default()),
             retry_delays_ms,
         }))
     }
@@ -1037,6 +1051,92 @@ impl VirtualWebmSession {
         }
 
         Ok(out)
+    }
+
+    fn prefetch_upcoming(self: &Arc<Self>, from_idx: usize) {
+        let segs = &self.layout.segments;
+        let mut audio_n = 0usize;
+        let mut video_n = 0usize;
+        for seg in segs.iter().skip(from_idx + 1) {
+            if audio_n >= PREFETCH_AHEAD_CLUSTERS && video_n >= PREFETCH_AHEAD_CLUSTERS {
+                break;
+            }
+            match seg.kind {
+                SegmentKind::Audio if audio_n < PREFETCH_AHEAD_CLUSTERS => {
+                    audio_n += 1;
+                    let key = seg.upstream_start;
+                    let size = seg.size;
+                    let already = self
+                        .audio_cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .iter()
+                        .any(|(k, _)| *k == key);
+                    if !already {
+                        let sess = Arc::clone(self);
+                        tokio::spawn(async move {
+                            let _ = sess.read_patched_audio_cluster(key, size).await;
+                        });
+                    }
+                }
+                SegmentKind::Video
+                    if video_n < PREFETCH_AHEAD_CLUSTERS && seg.size <= VIDEO_CLUSTER_SEG_CAP =>
+                {
+                    video_n += 1;
+                    let key = seg.upstream_start;
+                    let size = seg.size;
+                    let should_fetch = {
+                        let mut guard = self.video_cache.lock().unwrap_or_else(|e| e.into_inner());
+                        if guard.entries.iter().any(|(k, _)| *k == key)
+                            || guard.inflight.contains(&key)
+                        {
+                            false
+                        } else {
+                            guard.inflight.insert(key);
+                            true
+                        }
+                    };
+                    if should_fetch {
+                        let sess = Arc::clone(self);
+                        tokio::spawn(async move {
+                            let res = sess
+                                .fetch_range_bytes(true, key, key + size.saturating_sub(1))
+                                .await;
+                            let mut guard =
+                                sess.video_cache.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.inflight.remove(&key);
+                            if let Ok(raw) = res {
+                                let bytes = Bytes::from(raw);
+                                let len = bytes.len();
+                                if !guard.entries.iter().any(|(k, _)| *k == key) {
+                                    guard.entries.push_back((key, bytes));
+                                    guard.total_bytes = guard.total_bytes.saturating_add(len);
+                                    while guard.entries.len() > VIDEO_CLUSTER_CACHE_MAX
+                                        || guard.total_bytes > VIDEO_CLUSTER_CACHE_MAX_BYTES
+                                    {
+                                        let Some((_, ev)) = guard.entries.pop_front() else {
+                                            break;
+                                        };
+                                        guard.total_bytes =
+                                            guard.total_bytes.saturating_sub(ev.len());
+                                    }
+                                }
+                            }
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn cached_video_cluster(&self, upstream_start: u64) -> Option<Bytes> {
+        let guard = self.video_cache.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .entries
+            .iter()
+            .find(|(k, _)| *k == upstream_start)
+            .map(|(_, b)| b.clone())
     }
 
     async fn read_patched_audio_cluster(
@@ -1249,6 +1349,7 @@ impl VirtualWebmSession {
                 let local_start = cursor - seg.virt_start;
                 let local_end = seg_end - seg.virt_start;
 
+                session.prefetch_upcoming(idx);
                 match seg.kind {
                     SegmentKind::Audio => {
                         match session
@@ -1269,7 +1370,14 @@ impl VirtualWebmSession {
                         }
                     }
                     SegmentKind::Video => {
-                        if let Err(err) = session
+                        if let Some(cluster) = session.cached_video_cluster(seg.upstream_start) {
+                            let s = (local_start as usize).min(cluster.len());
+                            let e = ((local_end as usize) + 1).min(cluster.len());
+                            if s < e && tx.send(Ok(Frame::data(cluster.slice(s..e)))).await.is_err()
+                            {
+                                return;
+                            }
+                        } else if let Err(err) = session
                             .pipe_video_slice(
                                 seg.upstream_start + local_start,
                                 seg.upstream_start + local_end,

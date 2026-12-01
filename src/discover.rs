@@ -25,9 +25,11 @@ use crate::discover_channels::{
 };
 use crate::discover_platforms::{
     DEFAULT_ODYSEE_API_BASE, DEFAULT_ODYSEE_SEARCH_BASE, DEFAULT_ODYSEE_SITE,
-    DEFAULT_SEPIA_SEARCH_BASE, DEFAULT_YT_API_BASE, PlatformCreator, fetch_odysee_channel_items,
-    fetch_peertube_channel_items, parse_peertube_channel_path, parse_peertube_video_path,
-    resolve_odysee_creator, resolve_peertube_creator, search_odysee, search_peertube,
+    DEFAULT_SEPIA_CHANNEL_SEARCH_BASE, DEFAULT_SEPIA_SEARCH_BASE, DEFAULT_YT_API_BASE,
+    PlatformCreator, fetch_odysee_channel_items, fetch_peertube_channel_items,
+    parse_peertube_channel_path, parse_peertube_video_path, resolve_odysee_creator,
+    resolve_peertube_creator, search_odysee, search_odysee_creators, search_peertube,
+    search_peertube_creators,
 };
 use crate::discover_video::{
     DiscoverCreatorOps, DiscoverVideo, DiscoverVideoConfig, FollowedCreatorInfo,
@@ -47,10 +49,44 @@ const MAX_CREATORS: usize = 200;
 const FEED_TTL_MS: u64 = 10 * 60 * 1000;
 const FETCH_TIMEOUT: Duration = Duration::from_secs(12);
 const THUMB_TIMEOUT: Duration = Duration::from_secs(8);
-const THUMB_MAX_BYTES: usize = 512 * 1024;
-const THUMB_URLS_MAX: usize = 512;
-const THUMB_CACHE_MAX: usize = 256;
+const THUMB_MAX_BYTES: usize = 4 * 1024 * 1024;
+const THUMB_URLS_MAX: usize = 2048;
+const THUMB_CACHE_MAX: usize = 512;
+const THUMB_ACCEPT: &str = "image/webp,image/png,image/jpeg,image/gif,*/*;q=0.8";
 const BROWSER_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
+
+pub(crate) fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() >= 8 && &bytes[..8] == b"\x89PNG\r\n\x1a\n" {
+        return Some("image/png");
+    }
+    if bytes.len() >= 3 && bytes[0] == 0xff && bytes[1] == 0xd8 && bytes[2] == 0xff {
+        return Some("image/jpeg");
+    }
+    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    if bytes.len() >= 6 && (&bytes[..6] == b"GIF87a" || &bytes[..6] == b"GIF89a") {
+        return Some("image/gif");
+    }
+    None
+}
+
+pub(crate) fn resolve_image_mime(header_ct: Option<&str>, bytes: &[u8]) -> Option<String> {
+    let raw = header_ct
+        .unwrap_or("")
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    match raw.as_str() {
+        "image/jpeg" | "image/jpg" => Some("image/jpeg".to_owned()),
+        "image/png" => Some("image/png".to_owned()),
+        "image/webp" => Some("image/webp".to_owned()),
+        "image/gif" => Some("image/gif".to_owned()),
+        _ => sniff_image_mime(bytes).map(str::to_owned),
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -559,7 +595,10 @@ impl DiscoverHost {
                     name = cleaned.to_owned();
                 }
             }
-            if let Some(img) = meta_content(&html, "og:image") {
+            if avatar_url.is_empty()
+                && let Some(img) = meta_content(&html, "og:image")
+                && !img.to_ascii_lowercase().contains("/i/logo")
+            {
                 avatar_url = img;
             }
         }
@@ -1589,18 +1628,153 @@ impl DiscoverBridge for DiscoverHost {
                 }
             };
 
+            let rumble_creators_fut = async {
+                if !want_rumble {
+                    return Vec::new();
+                }
+                let ch_url = format!(
+                    "https://rumble.com/search/channel?q={}",
+                    percent_encode(&query)
+                );
+                let Ok(info) = ubit_info(
+                    &self.ubit_bin,
+                    &ch_url,
+                    &self.ubit_config_dir,
+                    Duration::from_secs(12),
+                )
+                .await
+                else {
+                    return Vec::new();
+                };
+                let entries = info
+                    .get("entries")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let mut state = self.lock_state();
+                let mut out = Vec::new();
+                for entry in entries.into_iter().take(8) {
+                    let cid = entry
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_owned();
+                    let url = entry
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_owned();
+                    if cid.is_empty() || url.is_empty() {
+                        continue;
+                    }
+                    let slug = entry
+                        .get("author")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| cid.split('/').nth(1).unwrap_or(&cid));
+                    let handle = if slug.is_empty() {
+                        String::new()
+                    } else if slug.starts_with('@') {
+                        slug.to_owned()
+                    } else {
+                        format!("@{slug}")
+                    };
+                    let name = truncate_chars(
+                        entry
+                            .get("title")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(slug),
+                        120,
+                    );
+                    let avatar = entry
+                        .get("thumbnail")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(|u| state.register_thumb(u))
+                        .unwrap_or_default();
+                    let subscriber_text = entry
+                        .get("subscriberText")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_owned();
+                    let verified = entry
+                        .get("verified")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    out.push(json!({
+                        "id": format!("rumble:{cid}"),
+                        "source": "rumble",
+                        "handle": handle,
+                        "name": name,
+                        "url": url,
+                        "channelId": cid,
+                        "avatar": avatar,
+                        "subscriberText": subscriber_text,
+                        "verified": verified,
+                        "followedAt": 0,
+                        "followed": false,
+                    }));
+                }
+                out
+            };
+
+            let odysee_creators_fut = async {
+                if !want_odysee {
+                    return Vec::new();
+                }
+                let reg = |u: &str| self.lock_state().register_thumb(u);
+                search_odysee_creators(
+                    &query,
+                    6,
+                    DEFAULT_ODYSEE_SEARCH_BASE,
+                    DEFAULT_ODYSEE_API_BASE,
+                    self.allow_private_urls,
+                    &reg,
+                )
+                .await
+                .unwrap_or_default()
+            };
+
+            let peertube_creators_fut = async {
+                if !want_peertube {
+                    return Vec::new();
+                }
+                let reg = |u: &str| self.lock_state().register_thumb(u);
+                search_peertube_creators(
+                    &query,
+                    6,
+                    DEFAULT_SEPIA_CHANNEL_SEARCH_BASE,
+                    self.allow_private_urls,
+                    &reg,
+                )
+                .await
+                .unwrap_or_default()
+            };
+
             let (
                 (direct_creators, yt_rows, yt_errs),
                 (rmb_rows, rmb_errs),
                 (m_rows, m_errs),
                 (o_rows, o_errs),
                 (p_rows, p_errs),
+                rmb_creators,
+                odysee_creators,
+                peertube_creators,
             ) = tokio::join!(
                 yt_direct_fut,
                 rumble_direct_fut,
                 mirror_fut,
                 odysee_fut,
-                peertube_fut
+                peertube_fut,
+                rumble_creators_fut,
+                odysee_creators_fut,
+                peertube_creators_fut
             );
 
             let mut errors = Vec::new();
@@ -1630,15 +1804,28 @@ impl DiscoverBridge for DiscoverHost {
             let mut seen_items: HashSet<String> = HashSet::new();
             let mut creators_out: Vec<Value> = Vec::new();
             let mut seen_creators: HashSet<String> = HashSet::new();
+            let mut seen_creator_names: HashSet<String> = HashSet::new();
 
-            for mut ch in direct_creators {
+            for mut ch in rmb_creators
+                .into_iter()
+                .chain(direct_creators)
+                .chain(odysee_creators)
+                .chain(peertube_creators)
+            {
                 let source = ch.get("source").and_then(Value::as_str).unwrap_or("");
                 let name = ch.get("name").and_then(Value::as_str).unwrap_or("");
+                let cid = ch.get("channelId").and_then(Value::as_str).unwrap_or("");
                 let url = ch.get("url").and_then(Value::as_str).unwrap_or("");
-                let c_key = format!("{source}:{}", norm_text(name));
-                if creators_out.len() < 12 && seen_creators.insert(c_key.clone()) {
+                let name_key = format!("{source}:{}", norm_text(name));
+                let dedup_key = if !cid.is_empty() {
+                    format!("{source}:{}", cid.to_ascii_lowercase())
+                } else {
+                    name_key.clone()
+                };
+                if creators_out.len() < 24 && seen_creators.insert(dedup_key) {
+                    seen_creator_names.insert(name_key.clone());
                     let followed = followed_urls.contains(&url.to_ascii_lowercase())
-                        || followed_names.contains(&c_key);
+                        || followed_names.contains(&name_key);
                     ch["followed"] = Value::Bool(followed);
                     creators_out.push(ch);
                 }
@@ -1740,11 +1927,17 @@ impl DiscoverBridge for DiscoverHost {
                     let acq = acquire_id_for(&source, &url);
                     let in_lib = lib_ids.contains(&acq.to_ascii_lowercase())
                         || lib_titles.contains(&norm_text(&title));
-                    let thumb = row
+                    let raw_thumb = row
                         .get("thumbnail")
                         .and_then(Value::as_str)
                         .unwrap_or("")
-                        .to_owned();
+                        .trim();
+                    let thumb =
+                        if raw_thumb.starts_with("http://") || raw_thumb.starts_with("https://") {
+                            self.lock_state().register_thumb(raw_thumb)
+                        } else {
+                            raw_thumb.to_owned()
+                        };
                     let music = if is_audio {
                         json!({ "title": title, "artist": creator_name })
                     } else {
@@ -1790,8 +1983,8 @@ impl DiscoverBridge for DiscoverHost {
                 let c_key = format!("{source}:{}", norm_text(creator_name));
                 if !creator_url.is_empty()
                     && !matches!(creator_name, "YouTube" | "Rumble" | "Odysee" | "PeerTube")
-                    && creators_out.len() < 12
-                    && seen_creators.insert(c_key.clone())
+                    && creators_out.len() < 24
+                    && seen_creator_names.insert(c_key.clone())
                 {
                     let followed = followed_urls.contains(&creator_url.to_ascii_lowercase())
                         || followed_names.contains(&c_key);
@@ -1836,7 +2029,10 @@ impl DiscoverBridge for DiscoverHost {
                 &url,
                 SendOptions {
                     method: Method::GET,
-                    headers: Vec::new(),
+                    headers: vec![
+                        ("user-agent".to_owned(), BROWSER_UA.to_owned()),
+                        ("accept".to_owned(), THUMB_ACCEPT.to_owned()),
+                    ],
                     timeout: THUMB_TIMEOUT,
                     max_bytes: Some(THUMB_MAX_BYTES as u64),
                     redirects: 0,
@@ -1850,22 +2046,11 @@ impl DiscoverBridge for DiscoverHost {
             if reply.status != 200 || reply.body.is_empty() || reply.body.len() > THUMB_MAX_BYTES {
                 return Ok(None);
             }
-            let raw_ct = reply
-                .header("content-type")
-                .unwrap_or("")
-                .split(';')
-                .next()
-                .unwrap_or("")
-                .trim()
-                .to_ascii_lowercase();
-            if !matches!(
-                raw_ct.as_str(),
-                "image/jpeg" | "image/png" | "image/webp" | "image/gif"
-            ) {
+            let Some(mime) = resolve_image_mime(reply.header("content-type"), &reply.body) else {
                 return Ok(None);
-            }
+            };
             let pic = Picture {
-                content_type: raw_ct,
+                content_type: mime,
                 bytes: Bytes::from(reply.body),
             };
             self.lock_state()
@@ -2523,5 +2708,33 @@ mod tests {
         let pt_vid =
             detect_source_from_input("https://tilvids.com/w/abcd1234EFGH").expect("pt vid");
         assert_eq!(pt_vid.source, "peertube");
+    }
+
+    #[test]
+    fn resolve_image_mime_normalizes_and_sniffs_magic_bytes() {
+        let png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR";
+        let jpg = b"\xff\xd8\xff\xe0\x00\x10JFIF";
+        let webp = b"RIFF\x24\x00\x00\x00WEBPVP8 ";
+        let gif = b"GIF89a\x01\x00\x01\x00";
+        assert_eq!(
+            resolve_image_mime(Some("image/jpg; charset=binary"), jpg).as_deref(),
+            Some("image/jpeg")
+        );
+        assert_eq!(
+            resolve_image_mime(Some("application/octet-stream"), png).as_deref(),
+            Some("image/png")
+        );
+        assert_eq!(
+            resolve_image_mime(None, webp).as_deref(),
+            Some("image/webp")
+        );
+        assert_eq!(
+            resolve_image_mime(Some("binary/octet-stream"), gif).as_deref(),
+            Some("image/gif")
+        );
+        assert_eq!(
+            resolve_image_mime(Some("text/html"), b"<html>not an image</html>"),
+            None
+        );
     }
 }

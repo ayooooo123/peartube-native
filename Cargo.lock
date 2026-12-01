@@ -3520,7 +3520,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
@@ -3793,7 +3793,7 @@ checksum = "214ca0b2191785cbc06209b9ca1861e048e39b5ba33574b3cedd58363d5bb5f6"
 [[package]]
 name = "ubit"
 version = "0.3.3"
-source = "git+https://github.com/ayooooo123/ubit?rev=1b513003572f187a06ed24a15310a89311ec5e6b#1b513003572f187a06ed24a15310a89311ec5e6b"
+source = "git+https://github.com/ayooooo123/ubit?rev=e308fcfe96e5f1d9ddb759ec09692bcd56bbc793#e308fcfe96e5f1d9ddb759ec09692bcd56bbc793"
 dependencies = [
  "cc",
  "rustls",

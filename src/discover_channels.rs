@@ -15,6 +15,8 @@ use crate::http::HttpError;
 
 const YT_WEB_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const YT_VIDEOS_TAB_PARAMS: &str = "EgZ2aWRlb3PyBgQKAjoA";
+const YT_STREAMS_TAB_PARAMS: &str = "EgdzdHJlYW1z8gYECgJ6AA==";
+const YT_SHORTS_TAB_PARAMS: &str = "EgZzaG9ydHPyBgUKA5oBAA==";
 const TIMEOUT_MS: u64 = 12_000;
 
 pub const DEFAULT_RUMBLE_SITE: &str = "https://rumble.com";
@@ -30,6 +32,33 @@ pub struct YoutubeSearchResult {
 pub struct YoutubeChannelPage {
     pub creator: PlatformCreator,
     pub items: Vec<Value>,
+    pub next_cursor: Option<String>,
+    pub verified: bool,
+}
+
+fn parse_compact_count_text(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let token = s.split_whitespace().next().unwrap_or(s);
+    let clean = token.replace(',', "");
+    if clean.is_empty() {
+        return None;
+    }
+    let last = clean.as_bytes().last().copied()?;
+    let (num_str, mult) = match last.to_ascii_uppercase() {
+        b'K' => (&clean[..clean.len() - 1], 1_000.0_f64),
+        b'M' => (&clean[..clean.len() - 1], 1_000_000.0_f64),
+        b'B' => (&clean[..clean.len() - 1], 1_000_000_000.0_f64),
+        _ => (clean.as_str(), 1.0_f64),
+    };
+    let v = num_str.parse::<f64>().ok()?;
+    if v.is_finite() && v >= 0.0 {
+        Some((v * mult).round() as u64)
+    } else {
+        None
+    }
 }
 
 fn truncate_chars(s: &str, max: usize) -> String {
@@ -255,6 +284,16 @@ fn parse_yt_channel_renderer(
             .and_then(Value::as_str)
             .unwrap_or(""),
     );
+    let verified = c
+        .get("ownerBadges")
+        .and_then(Value::as_array)
+        .is_some_and(|badges| {
+            badges.iter().any(|b| {
+                b.pointer("/metadataBadgeRenderer/style")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s.contains("VERIFIED"))
+            })
+        });
     Some(json!({
         "id": format!("youtube:{cid}"),
         "source": "youtube",
@@ -264,6 +303,7 @@ fn parse_yt_channel_renderer(
         "channelId": cid,
         "avatar": if raw_avatar.is_empty() { String::new() } else { register_thumb(&raw_avatar) },
         "subscriberText": subscriber_text,
+        "verified": verified,
         "followedAt": 0,
         "followed": false,
     }))
@@ -338,6 +378,24 @@ fn parse_yt_video_renderer(
     } else {
         String::new()
     };
+    let views_text = text_runs(
+        v.get("shortViewCountText")
+            .or_else(|| v.get("viewCountText")),
+    )
+    .trim()
+    .to_owned();
+    let view_count = parse_compact_count_text(&views_text);
+    let published_text = text_runs(v.get("publishedTimeText")).trim().to_owned();
+    let is_live = views_text.to_ascii_lowercase().contains("watching")
+        || v.get("badges")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| {
+                arr.iter().any(|b| {
+                    b.pointer("/metadataBadgeRenderer/style")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| s.contains("LIVE"))
+                })
+            });
     Some(json!({
         "id": format!("youtube:{vid}"),
         "source": "youtube",
@@ -351,6 +409,10 @@ fn parse_yt_video_renderer(
         "thumbnail": register_thumb(&raw_thumb),
         "duration": parse_clock_to_sec(&text_runs(v.get("lengthText"))),
         "publishedAt": 0,
+        "publishedText": published_text,
+        "viewCount": view_count,
+        "viewsText": views_text,
+        "isLive": is_live,
         "acquireId": acquire_id_for("youtube", &url),
         "audioOnly": false,
         "music": Value::Null,
@@ -392,11 +454,12 @@ fn parse_yt_channel_lockup(
             .unwrap_or(&format!("https://i.ytimg.com/vi/{vid}/hqdefault.jpg")),
     );
     let mut dur_text = String::new();
+    let mut is_live = false;
     if let Some(overlays) = lm
         .pointer("/contentImage/thumbnailViewModel/overlays")
         .and_then(Value::as_array)
     {
-        'outer: for ov in overlays {
+        for ov in overlays {
             let badges = ov
                 .pointer("/thumbnailBottomOverlayViewModel/badges")
                 .or_else(|| ov.pointer("/thumbnailOverlayBadgeViewModel/thumbnailBadges"))
@@ -408,14 +471,50 @@ fn parse_yt_channel_lockup(
                         .and_then(Value::as_str)
                         .unwrap_or("")
                         .trim();
-                    if is_clock_text(t) {
+                    if dur_text.is_empty() && is_clock_text(t) {
                         dur_text = t.to_owned();
-                        break 'outer;
+                    }
+                    if t.eq_ignore_ascii_case("live") {
+                        is_live = true;
                     }
                 }
             }
         }
     }
+    let mut views_text = String::new();
+    let mut published_text = String::new();
+    if let Some(rows) = lm
+        .pointer("/metadata/lockupMetadataViewModel/metadata/contentMetadataViewModel/metadataRows")
+        .and_then(Value::as_array)
+    {
+        for row in rows {
+            if let Some(parts) = row.get("metadataParts").and_then(Value::as_array) {
+                for part in parts {
+                    let txt = part
+                        .pointer("/text/content")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim();
+                    let low = txt.to_ascii_lowercase();
+                    if views_text.is_empty() && (low.contains("view") || low.contains("watching")) {
+                        views_text = txt.to_owned();
+                        if low.contains("watching") {
+                            is_live = true;
+                        }
+                    } else if published_text.is_empty()
+                        && (low.contains("ago")
+                            || low.contains("streamed")
+                            || low.contains("premiered")
+                            || low.contains("scheduled"))
+                    {
+                        published_text = txt.to_owned();
+                    }
+                }
+            }
+        }
+    }
+    let view_count = parse_compact_count_text(&views_text);
+    let watching_now = if is_live { view_count } else { None };
     let url = format!("https://www.youtube.com/watch?v={vid}");
     Some(json!({
         "id": format!("youtube:{vid}"),
@@ -430,6 +529,73 @@ fn parse_yt_channel_lockup(
         "thumbnail": register_thumb(&raw_thumb),
         "duration": parse_clock_to_sec(&dur_text),
         "publishedAt": 0,
+        "publishedText": published_text,
+        "viewCount": if is_live { None } else { view_count },
+        "viewsText": views_text,
+        "isLive": is_live,
+        "watchingNow": watching_now,
+        "acquireId": acquire_id_for("youtube", &url),
+        "audioOnly": false,
+        "music": Value::Null,
+        "inLibrary": false,
+    }))
+}
+
+fn parse_yt_shorts_lockup(
+    sm: Option<&Value>,
+    register_thumb: &(dyn Fn(&str) -> String + Sync),
+    creator: &PlatformCreator,
+) -> Option<Value> {
+    let sm = sm?;
+    let vid = sm
+        .pointer("/onTap/innertubeCommand/reelWatchEndpoint/videoId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|v| is_youtube_video_id(v))?;
+    let title_raw = sm
+        .pointer("/overlayMetadata/primaryText/content")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let title = if title_raw.is_empty() {
+        vid.to_owned()
+    } else {
+        truncate_chars(title_raw, 300)
+    };
+    let views_text = sm
+        .pointer("/overlayMetadata/secondaryText/content")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    let view_count = parse_compact_count_text(&views_text);
+    let raw_thumb = fix_url(
+        sm.pointer("/thumbnailViewModel/thumbnailViewModel/image/sources")
+            .or_else(|| sm.pointer("/thumbnail/sources"))
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.last())
+            .and_then(|s| s.get("url"))
+            .and_then(Value::as_str)
+            .unwrap_or(&format!("https://i.ytimg.com/vi/{vid}/hqdefault.jpg")),
+    );
+    let url = format!("https://www.youtube.com/shorts/{vid}");
+    Some(json!({
+        "id": format!("youtube:{vid}"),
+        "source": "youtube",
+        "kind": "video",
+        "itemId": vid,
+        "title": title,
+        "creatorId": creator.id,
+        "creatorName": creator.name,
+        "creatorUrl": creator.url,
+        "url": url,
+        "thumbnail": register_thumb(&raw_thumb),
+        "duration": Value::Null,
+        "publishedAt": 0,
+        "publishedText": "",
+        "viewCount": view_count,
+        "viewsText": views_text,
+        "isLive": false,
         "acquireId": acquire_id_for("youtube", &url),
         "audioOnly": false,
         "music": Value::Null,
@@ -661,21 +827,24 @@ pub(crate) fn parse_youtube_channel_browse_json(
         subscriber_text,
     };
 
-    let tabs = data
-        .pointer("/contents/twoColumnBrowseResultsRenderer/tabs")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
     let mut items = Vec::new();
     let mut seen = HashSet::new();
+    let mut next_cursor: Option<String> = None;
 
-    for tab in tabs {
-        let grid = tab
-            .pointer("/tabRenderer/content/richGridRenderer/contents")
-            .and_then(Value::as_array)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
+    let collect_grid = |grid: &[Value],
+                        items: &mut Vec<Value>,
+                        seen: &mut HashSet<String>,
+                        next_cursor: &mut Option<String>| {
         for entry in grid {
+            if let Some(tok) = entry
+                .pointer("/continuationItemRenderer/continuationEndpoint/continuationCommand/token")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                *next_cursor = Some(tok.to_owned());
+                continue;
+            }
             let content = entry.pointer("/richItemRenderer/content");
             let item = parse_yt_channel_lockup(
                 content.and_then(|c| c.get("lockupViewModel")),
@@ -683,10 +852,18 @@ pub(crate) fn parse_youtube_channel_browse_json(
                 &creator,
             )
             .or_else(|| {
+                parse_yt_shorts_lockup(
+                    content.and_then(|c| c.get("shortsLockupViewModel")),
+                    register_thumb,
+                    &creator,
+                )
+            })
+            .or_else(|| {
                 parse_yt_video_renderer(
                     content.and_then(|c| {
                         c.get("videoRenderer")
                             .or_else(|| c.get("gridVideoRenderer"))
+                            .or_else(|| c.get("reelItemRenderer"))
                     }),
                     register_thumb,
                     Some(&creator),
@@ -703,22 +880,93 @@ pub(crate) fn parse_youtube_channel_browse_json(
             if item_id.is_empty() || !seen.insert(item_id) {
                 continue;
             }
-            items.push(item);
-            if items.len() >= limit {
-                break;
+            if items.len() < limit {
+                items.push(item);
             }
         }
-        if !items.is_empty() {
-            break;
+    };
+
+    if let Some(actions) = data
+        .get("onResponseReceivedActions")
+        .and_then(Value::as_array)
+    {
+        for action in actions {
+            if let Some(cont_items) = action
+                .pointer("/appendContinuationItemsAction/continuationItems")
+                .and_then(Value::as_array)
+            {
+                collect_grid(cont_items, &mut items, &mut seen, &mut next_cursor);
+            }
         }
     }
 
-    YoutubeChannelPage { creator, items }
+    if items.is_empty() {
+        let tabs = data
+            .pointer("/contents/twoColumnBrowseResultsRenderer/tabs")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+
+        for tab in tabs {
+            let grid = tab
+                .pointer("/tabRenderer/content/richGridRenderer/contents")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            collect_grid(grid, &mut items, &mut seen, &mut next_cursor);
+            if !items.is_empty() {
+                break;
+            }
+        }
+    }
+
+    let verified = data
+        .pointer("/header/pageHeaderRenderer/content/pageHeaderViewModel/title/dynamicTextViewModel/text/attachmentRuns")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| !arr.is_empty())
+        || data
+            .pointer("/header/c4TabbedHeaderRenderer/badges")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| {
+                arr.iter().any(|b| {
+                    b.pointer("/metadataBadgeRenderer/style")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| s.contains("VERIFIED"))
+                })
+            });
+
+    YoutubeChannelPage {
+        creator,
+        items,
+        next_cursor,
+        verified,
+    }
 }
 
-/// Fetches a YouTube channel's metadata (`banner`, `@handle`, `subscriberText`) and Videos tab grid via InnerTube `browse`.
+/// Fetches a YouTube channel's metadata (`banner`, `@handle`, `subscriberText`) and paginated Videos/Live/Shorts grid via InnerTube `browse`.
 pub async fn fetch_youtube_channel_page(
     raw_input: &str,
+    limit: usize,
+    api_base: &str,
+    allow_private: bool,
+    register_thumb: &(dyn Fn(&str) -> String + Sync),
+) -> Result<YoutubeChannelPage, HttpError> {
+    fetch_youtube_channel_page_with_opts(
+        raw_input,
+        None,
+        None,
+        limit,
+        api_base,
+        allow_private,
+        register_thumb,
+    )
+    .await
+}
+
+pub async fn fetch_youtube_channel_page_with_opts(
+    raw_input: &str,
+    tab: Option<&str>,
+    cursor: Option<&str>,
     limit: usize,
     api_base: &str,
     allow_private: bool,
@@ -727,11 +975,18 @@ pub async fn fetch_youtube_channel_page(
     let channel_id =
         resolve_youtube_channel_id_innertube(raw_input, api_base, allow_private).await?;
     let mut payload = Map::new();
-    payload.insert("browseId".to_owned(), Value::String(channel_id.clone()));
-    payload.insert(
-        "params".to_owned(),
-        Value::String(YT_VIDEOS_TAB_PARAMS.to_owned()),
-    );
+    let clean_cursor = cursor.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(tok) = clean_cursor {
+        payload.insert("continuation".to_owned(), Value::String(tok.to_owned()));
+    } else {
+        let params = match tab.map(|t| t.trim().to_ascii_lowercase()).as_deref() {
+            Some("streams" | "live" | "livestreams") => YT_STREAMS_TAB_PARAMS,
+            Some("shorts") => YT_SHORTS_TAB_PARAMS,
+            _ => YT_VIDEOS_TAB_PARAMS,
+        };
+        payload.insert("browseId".to_owned(), Value::String(channel_id.clone()));
+        payload.insert("params".to_owned(), Value::String(params.to_owned()));
+    }
     let data = yt_post("browse", payload, api_base, allow_private).await?;
     Ok(parse_youtube_channel_browse_json(
         &channel_id,
@@ -743,7 +998,7 @@ pub async fn fetch_youtube_channel_page(
 
 // --- Native Rumble Video Playback (oEmbed + embedJS) ---
 
-fn extract_rumble_embed_id(text: &str) -> Option<String> {
+pub(crate) fn extract_rumble_embed_id(text: &str) -> Option<String> {
     let low = text.to_ascii_lowercase();
     let mut cur = 0usize;
     while let Some(rel) = low.get(cur..).and_then(|s| s.find("/embed/")) {
