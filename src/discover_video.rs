@@ -1753,12 +1753,10 @@ impl DiscoverVideo {
             }
         }
 
+        let mut seen_mp4_muxed = HashSet::new();
         for f in direct_muxed {
             let h = value_as_u64(f.get("height")).unwrap_or(720) as u32;
             let h = if h == 0 { 720 } else { h };
-            if !seen.insert(h) {
-                continue;
-            }
             let ext = if f
                 .get("ext")
                 .and_then(Value::as_str)
@@ -1768,6 +1766,14 @@ impl DiscoverVideo {
             } else {
                 "mp4"
             };
+            let first_at_height = seen.insert(h);
+            // Always preserve one muxed MP4 rendition per height (e.g. YouTube itag 18 360p)
+            // even when a VirtualWebm entry already occupies that height, so 2nd-gen Chromecast
+            // can pick a directly playable H.264/AAC MP4 stream.
+            let is_new_mp4 = ext == "mp4" && seen_mp4_muxed.insert(h);
+            if !first_at_height && !is_new_mp4 {
+                continue;
+            }
             let ct = if ext == "webm" {
                 "video/webm"
             } else {
@@ -1780,8 +1786,16 @@ impl DiscoverVideo {
                 .unwrap_or("")
                 .to_owned();
             qualities.push(QualityItem {
-                id: format!("{h}p"),
-                label: quality_label_for(h, fps, ""),
+                id: if first_at_height {
+                    format!("{h}p")
+                } else {
+                    format!("{h}p-mp4")
+                },
+                label: if first_at_height {
+                    quality_label_for(h, fps, "")
+                } else {
+                    quality_label_for(h, fps, "MP4")
+                },
                 height: h,
                 codec: ext.to_owned(),
                 direct_url: (!url.is_empty()).then(|| url.clone()),
