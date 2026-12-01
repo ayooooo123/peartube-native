@@ -1175,15 +1175,15 @@ async fn serve_direct_http_stream(
 
     if *method == Method::HEAD {
         let mut head_status = code;
-        if synthetic_head && code == 206 {
-            if let Some(total) = upstream
+        if synthetic_head
+            && code == 206
+            && let Some(total) = upstream
                 .header("content-range")
                 .and_then(parse_content_range_total)
-            {
-                head_status = 200;
-                upsert_header(&mut out_headers, "content-length", total.to_string());
-                out_headers.retain(|(k, _)| !k.eq_ignore_ascii_case("content-range"));
-            }
+        {
+            head_status = 200;
+            upsert_header(&mut out_headers, "content-length", total.to_string());
+            out_headers.retain(|(k, _)| !k.eq_ignore_ascii_case("content-range"));
         }
         drop(upstream.body);
         return StreamProxyResponse {

@@ -1,0 +1,2042 @@
+//! Google Cast (Chromecast) discovery, device-aware playback manager, and embedded CAF v3 receiver.
+//!
+//! Combines:
+//! - Pure UDP mDNS (`_googlecast._tcp.local.`) + SSDP (`urn:dial-multiscreen-org:service:dial:1`)
+//!   LAN discovery without external daemon dependencies.
+//! - Device capability profiling ([`super::device_profile`]) and strict fail-closed stream
+//!   selection ([`super::source_resolver`]) BEFORE opening TLS or sending `LOAD`.
+//! - CastV2 session control ([`super::castv2`]) supporting DashCast (`84912283`) + embedded CAF v3
+//!   receiver page and Default Media Receiver (`CC1AD845`).
+
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use simple_dns::rdata::RData;
+use simple_dns::{CLASS, Name, Packet, PacketFlag, Question, TYPE};
+use socket2::{Domain, Protocol, Socket, Type};
+use tokio::net::UdpSocket;
+use url::Url;
+
+use super::castv2::{
+    APP_DASHCAST, APP_DEFAULT_MEDIA_RECEIVER, CastV2Client, DEFAULT_CAST_PORT, NS_MEDIA, NS_PROBE,
+};
+use super::device_profile::{DeviceProfile, profile_for_device};
+use super::source_resolver::{
+    FormatSummary, ResolvedRendition, candidate_from_direct_url, candidates_from_value,
+    resolve_for_profile,
+};
+
+pub const GOOGLECAST_SERVICE_DOMAIN: &str = "_googlecast._tcp.local.";
+const MDNS_GROUP: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 251);
+const MDNS_PORT: u16 = 5353;
+const SSDP_GROUP: Ipv4Addr = Ipv4Addr::new(239, 255, 255, 250);
+const SSDP_PORT: u16 = 1900;
+const DEFAULT_DISCOVER_TIMEOUT_MS: u64 = 2_500;
+const MAX_DISCOVER_TIMEOUT_MS: u64 = 10_000;
+
+/// Embedded CAF v3 Web Receiver HTML served at `GET /v1/chromecast/receiver`.
+pub const RECEIVER_HTML: &str = r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:,">
+<title>PearTube Cast Receiver</title>
+<style>
+  html, body {
+    margin: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #000;
+    color: #e6e8ec;
+    font: 16px/1.4 system-ui, -apple-system, sans-serif;
+  }
+  #player {
+    position: fixed;
+    inset: 0;
+    width: 100vw;
+    height: 100vh;
+    background: #000;
+    object-fit: contain;
+  }
+  #hud {
+    position: fixed;
+    left: 24px;
+    bottom: 24px;
+    max-width: calc(100vw - 48px);
+    padding: 12px 16px;
+    border-radius: 8px;
+    background: rgba(12, 16, 22, 0.78);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    font: 13px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace;
+    white-space: pre-wrap;
+    pointer-events: none;
+  }
+</style>
+<!-- Only external URL loaded by this page: Google Cast Application Framework (CAF) v3 Web Receiver SDK. -->
+<script src="https://www.gstatic.com/cast/sdk/libs/caf_receiver/v3/cast_receiver_framework.js"></script>
+</head>
+<body>
+<video id="player" class="castMediaElement" playsinline></video>
+<div id="hud">PearTube Cast Receiver: initializing</div>
+<script src="/v1/chromecast/receiver.js"></script>
+</body>
+</html>
+"#;
+
+/// Embedded Chrome-90-compatible CAF v3 Web Receiver script served at `GET /v1/chromecast/receiver.js`.
+pub const RECEIVER_JS: &str = r#"'use strict'
+// PearTube Cast Web Receiver (CAF v3).
+//
+// Self-contained receiver page using native HTML5 video through CAF PlayerManager.
+// External URLs loaded by this page:
+//   - https://www.gstatic.com/cast/sdk/libs/caf_receiver/v3/cast_receiver_framework.js
+//     (skipPlayersLoad=true disables automatic loading of Shaka Player and MPL.)
+//
+// Namespaces:
+//   - urn:x-cast:com.google.cast.media  (standard CAF v3 media session)
+//   - urn:x-cast:com.peartube.probe     (custom launch, capability report, playback stats)
+//
+// Kept Chrome-90-compatible (CrKey/1.56) so legacy Cast OS dongles parse and run it cleanly.
+;(function () {
+  var PROBE_NS = 'urn:x-cast:com.peartube.probe'
+  var CAF_SDK_URL = 'https://www.gstatic.com/cast/sdk/libs/caf_receiver/v3/cast_receiver_framework.js'
+  var DEFAULT_STATS_INTERVAL_MS = 1000
+
+  var video = document.getElementById('player')
+  var hud = document.getElementById('hud')
+  var bootAt = performance.now()
+  var elapsedMs = function () { return Math.round(performance.now() - bootAt) }
+
+  var state = {
+    ready: false,
+    appData: null,
+    mediaSessionId: null,
+    playerState: 'IDLE',
+    srcPath: null,
+    title: null,
+    waits: 0,
+    stalls: 0,
+    rateBase: null,
+    errors: [],
+    senders: [],
+    statsIntervalMs: DEFAULT_STATS_INTERVAL_MS,
+    statsTimer: null,
+    hudTimer: null,
+    notes: []
+  }
+
+  var capabilities = null
+  var capabilitiesReady = null
+  var ctx = null
+  var playerManager = null
+
+  function errText (err) {
+    if (!err) return 'unknown error'
+    if (typeof err === 'string') return err
+    return String(err.message || err.reason || err)
+  }
+
+  function recordError (msg) {
+    state.errors.push(String(msg))
+    if (state.errors.length > 8) state.errors.shift()
+  }
+
+  function note (line) {
+    state.notes.push((elapsedMs() / 1000).toFixed(1) + 's ' + line)
+    if (state.notes.length > 5) state.notes.shift()
+    renderHud()
+  }
+
+  function sanitizePath (rawUrl) {
+    try {
+      var u = new URL(rawUrl)
+      return u.pathname
+    } catch (_) {
+      return null
+    }
+  }
+
+  function validateMediaUrl (rawUrl) {
+    if (typeof rawUrl !== 'string' || !rawUrl.trim()) return null
+    try {
+      var u = new URL(rawUrl.trim())
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') return null
+      return u.href
+    } catch (_) {
+      return null
+    }
+  }
+
+  function inferContentType (rawUrl, explicit) {
+    if (typeof explicit === 'string' && explicit.trim()) return explicit.trim()
+    var path = (sanitizePath(rawUrl) || '').toLowerCase()
+    if (path.endsWith('.webm')) return 'video/webm'
+    if (path.endsWith('.ts') || path.endsWith('.m2ts')) return 'video/mp2t'
+    if (path.endsWith('.mkv')) return 'video/x-matroska'
+    if (path.endsWith('.mp3')) return 'audio/mpeg'
+    if (path.endsWith('.ogg')) return 'audio/ogg'
+    if (path.endsWith('.wav')) return 'audio/wav'
+    return 'video/mp4'
+  }
+
+  function renderHud () {
+    if (!hud) return
+    var cur = Number.isFinite(video.currentTime) ? video.currentTime.toFixed(1) : '0.0'
+    var dur = Number.isFinite(video.duration) ? video.duration.toFixed(1) : '?'
+    var q = video.getVideoPlaybackQuality ? video.getVideoPlaybackQuality() : null
+    var decoded = q ? q.totalVideoFrames : 0
+    var dropped = q ? q.droppedVideoFrames : 0
+    var head = 'PearTube Cast Receiver  ready=' + state.ready +
+      '  state=' + state.playerState +
+      '  session=' + (state.mediaSessionId !== null ? state.mediaSessionId : '-') + '\n' +
+      'media ' + cur + 's / ' + dur + 's  ' +
+      video.videoWidth + 'x' + video.videoHeight +
+      '  frames=' + decoded + ' dropped=' + dropped +
+      '  rs=' + video.readyState
+    hud.textContent = head + (state.notes.length ? '\n' + state.notes.join('\n') : '')
+  }
+
+  function probeCapabilities () {
+    if (capabilitiesReady) return capabilitiesReady
+    capabilitiesReady = (async function () {
+      var MS = window.MediaSource || window.ManagedMediaSource
+      var probeVideo = document.createElement('video')
+
+      var CODEC_TYPES = [
+        'video/mp4; codecs="avc1.42E01E"',
+        'video/mp4; codecs="avc1.4D401F"',
+        'video/mp4; codecs="avc1.640028"',
+        'video/mp4; codecs="avc1.640029"',
+        'video/mp4; codecs="avc1.64002a"',
+        'video/mp4; codecs="avc1.640033"; width=3840; height=2160; framerate=30',
+        'video/mp4; codecs="hvc1.1.6.L150.90"',
+        'video/mp4; codecs="av01.0.08M.08"',
+        'video/webm; codecs="vp8"',
+        'video/webm; codecs="vp9"',
+        'audio/mp4; codecs="mp4a.40.2"',
+        'audio/mp4; codecs="ac-3"',
+        'audio/mp4; codecs="ec-3"',
+        'audio/webm; codecs="opus"',
+        'audio/mp4; codecs="flac"',
+        'video/mp2t; codecs="avc1.640028,mp4a.40.2"',
+        'video/x-matroska; codecs="avc1.640028"'
+      ]
+
+      var mediaTable = {}
+      for (var i = 0; i < CODEC_TYPES.length; i++) {
+        var mime = CODEC_TYPES[i]
+        mediaTable[mime] = {
+          mse: MS ? Boolean(MS.isTypeSupported(mime)) : false,
+          canPlay: probeVideo.canPlayType(mime)
+        }
+      }
+
+      var emptyWasm = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0])
+      var simdWasm = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 96, 0, 1, 123, 3, 2, 1, 0, 10, 10, 1, 8, 0, 65, 0, 253, 15, 253, 98, 11])
+      var invalidWasm = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 96, 0, 0, 3, 2, 1, 0, 10, 6, 1, 4, 0, 65, 0, 11])
+      var refTypesWasm = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 4, 4, 1, 111, 0, 0])
+
+      var wasm = { webAssembly: typeof WebAssembly === 'object' }
+      if (wasm.webAssembly) {
+        wasm.baselineValidate = WebAssembly.validate(emptyWasm)
+        wasm.simdValidate = WebAssembly.validate(simdWasm)
+        wasm.negativeControlValidate = WebAssembly.validate(invalidWasm)
+        wasm.referenceTypesValidate = WebAssembly.validate(refTypesWasm)
+        wasm.simdCompileOk = false
+        try {
+          await WebAssembly.compile(simdWasm)
+          wasm.simdCompileOk = true
+        } catch (err) {
+          wasm.simdCompileError = errText(err)
+        }
+        wasm.wasmPlayerEligible = Boolean(wasm.simdCompileOk && wasm.referenceTypesValidate)
+      }
+
+      var castPlatform = { present: Boolean(window.cast && window.cast.__platform__) }
+      if (castPlatform.present && typeof window.cast.__platform__.canDisplayType === 'function') {
+        var displayTypes = [
+          'video/mp4; codecs="avc1.640028"; width=1920; height=1080; framerate=30',
+          'video/mp4; codecs="avc1.640029"; width=1920; height=1080; framerate=30',
+          'video/mp4; codecs="avc1.64002a"; width=1920; height=1080; framerate=60',
+          'video/mp4; codecs="hvc1.1.6.L150.90"',
+          'video/webm; codecs="vp8"',
+          'video/webm; codecs="vp9"'
+        ]
+        castPlatform.canDisplayType = {}
+        for (var j = 0; j < displayTypes.length; j++) {
+          var dt = displayTypes[j]
+          try {
+            castPlatform.canDisplayType[dt] = Boolean(window.cast.__platform__.canDisplayType(dt))
+          } catch (err) {
+            castPlatform.canDisplayType[dt] = errText(err)
+          }
+        }
+      }
+
+      var fw = window.cast && window.cast.framework
+      capabilities = {
+        ua: navigator.userAgent,
+        isSecureContext: Boolean(window.isSecureContext),
+        crossOriginIsolated: Boolean(window.crossOriginIsolated),
+        screen: {
+          width: screen.width,
+          height: screen.height,
+          dpr: window.devicePixelRatio || 1,
+          innerWidth: window.innerWidth,
+          innerHeight: window.innerHeight
+        },
+        hardwareConcurrency: navigator.hardwareConcurrency || null,
+        deviceMemory: navigator.deviceMemory || null,
+        wasm: wasm,
+        media: {
+          mediaSource: Boolean(window.MediaSource),
+          managedMediaSource: Boolean(window.ManagedMediaSource),
+          table: mediaTable
+        },
+        webCodecs: {
+          videoDecoder: typeof VideoDecoder === 'function',
+          audioDecoder: typeof AudioDecoder === 'function'
+        },
+        castPlatform: castPlatform,
+        playerEngine: 'native-caf-video',
+        sdkVersion: (fw && fw.VERSION) || null,
+        externalUrls: [CAF_SDK_URL]
+      }
+      return capabilities
+    })()
+    return capabilitiesReady
+  }
+
+  function resetSessionTelemetry (srcPath, title) {
+    state.mediaSessionId = null
+    state.srcPath = srcPath || null
+    state.title = title || null
+    state.waits = 0
+    state.stalls = 0
+    state.rateBase = null
+    state.errors = []
+  }
+
+  function collectStats () {
+    var quality = video.getVideoPlaybackQuality ? video.getVideoPlaybackQuality() : null
+    var b = video.buffered
+    var cur = Number.isFinite(video.currentTime) ? video.currentTime : 0
+    var dur = Number.isFinite(video.duration) ? video.duration : null
+    var bufferAhead = (b && b.length > 0) ? +(b.end(b.length - 1) - cur).toFixed(2) : 0
+
+    if (!state.rateBase && cur > 1.5 && !video.paused && video.readyState >= 3) {
+      state.rateBase = { wallMs: performance.now(), mediaSec: cur }
+    }
+    var measuredRate = null
+    if (state.rateBase && performance.now() - state.rateBase.wallMs >= 1500) {
+      measuredRate = +(((cur - state.rateBase.mediaSec) / ((performance.now() - state.rateBase.wallMs) / 1000)).toFixed(2))
+    }
+
+    var cafState = playerManager && typeof playerManager.getPlayerState === 'function'
+      ? playerManager.getPlayerState()
+      : state.playerState
+    var cafStats = null
+    if (playerManager && typeof playerManager.getStats === 'function') {
+      try { cafStats = playerManager.getStats() } catch (_) {}
+    }
+
+    return {
+      ms: elapsedMs(),
+      ready: state.ready,
+      appId: state.appData ? state.appData.id : null,
+      mediaSessionId: state.mediaSessionId,
+      playerState: cafState || state.playerState,
+      currentTime: +cur.toFixed(3),
+      duration: dur !== null ? +dur.toFixed(3) : null,
+      paused: Boolean(video.paused),
+      muted: Boolean(video.muted),
+      ended: Boolean(video.ended),
+      readyState: video.readyState,
+      width: video.videoWidth || 0,
+      height: video.videoHeight || 0,
+      decodedFrames: quality ? quality.totalVideoFrames : null,
+      droppedFrames: quality ? quality.droppedVideoFrames : null,
+      audioBytes: typeof video.webkitAudioDecodedByteCount === 'number' ? video.webkitAudioDecodedByteCount : null,
+      videoBytes: typeof video.webkitVideoDecodedByteCount === 'number' ? video.webkitVideoDecodedByteCount : null,
+      bufferAhead: bufferAhead,
+      waits: state.waits,
+      stalls: state.stalls,
+      playbackRate: video.playbackRate,
+      measuredRate: measuredRate,
+      cafStats: cafStats,
+      srcPath: state.srcPath,
+      title: state.title,
+      errors: state.errors.slice(-5)
+    }
+  }
+
+  function sendProbe (senderId, payload) {
+    if (!ctx || !state.ready) return
+    try {
+      ctx.sendCustomMessage(PROBE_NS, senderId || undefined, payload)
+    } catch (err) {
+      recordError('sendCustomMessage: ' + errText(err))
+    }
+  }
+
+  function broadcastProbe (payload) {
+    if (!ctx || !state.ready) return
+    if (state.senders.length > 0) {
+      for (var i = 0; i < state.senders.length; i++) {
+        sendProbe(state.senders[i], payload)
+      }
+      return
+    }
+    sendProbe(undefined, payload)
+  }
+
+  function startStatsTimer (intervalMs) {
+    var ms = Number(intervalMs)
+    if (Number.isFinite(ms) && ms >= 250 && ms <= 10000) {
+      state.statsIntervalMs = Math.round(ms)
+    }
+    if (state.statsTimer) clearInterval(state.statsTimer)
+    state.statsTimer = setInterval(function () {
+      renderHud()
+      if (!state.ready) return
+      if (state.mediaSessionId !== null || video.currentTime > 0 || !video.paused) {
+        broadcastProbe({ type: 'stats', trigger: 'interval', stats: collectStats() })
+      }
+    }, state.statsIntervalMs)
+  }
+
+  function stopStatsTimer () {
+    if (state.statsTimer) {
+      clearInterval(state.statsTimer)
+      state.statsTimer = null
+    }
+  }
+
+  function loadMediaViaCaf (opts) {
+    var fw = window.cast && window.cast.framework
+    var mediaUrl = validateMediaUrl(opts.url)
+    if (!mediaUrl) {
+      return { ok: false, error: 'invalid or missing media URL (http/https required)' }
+    }
+    var contentType = inferContentType(mediaUrl, opts.contentType)
+    var title = typeof opts.title === 'string' && opts.title.trim() ? opts.title.trim() : 'PearTube Stream'
+    var autoplay = opts.autoplay !== false
+    var currentTime = Number.isFinite(Number(opts.currentTime)) && Number(opts.currentTime) >= 0 ? Number(opts.currentTime) : 0
+
+    var mediaInfo = new fw.messages.MediaInformation()
+    mediaInfo.contentId = mediaUrl
+    mediaInfo.contentUrl = mediaUrl
+    mediaInfo.contentType = contentType
+    mediaInfo.streamType = fw.messages.StreamType.BUFFERED
+    var metadata = new fw.messages.GenericMediaMetadata()
+    metadata.title = title
+    mediaInfo.metadata = metadata
+
+    var loadRequest = new fw.messages.LoadRequestData()
+    loadRequest.media = mediaInfo
+    loadRequest.autoplay = autoplay
+    loadRequest.currentTime = currentTime
+
+    resetSessionTelemetry(sanitizePath(mediaUrl), title)
+    if (opts.statsIntervalMs) startStatsTimer(opts.statsIntervalMs)
+    else if (!state.statsTimer) startStatsTimer(DEFAULT_STATS_INTERVAL_MS)
+
+    note('CAF load ' + (state.srcPath || contentType))
+    try {
+      var res = playerManager.load(loadRequest)
+      Promise.resolve(res).catch(function (err) {
+        var msg = errText(err)
+        recordError('load: ' + msg)
+        note('load failed: ' + msg)
+        broadcastProbe({ type: 'error', stage: 'load', message: msg, stats: collectStats() })
+      })
+    } catch (err) {
+      var msg = errText(err)
+      recordError('load: ' + msg)
+      note('load failed: ' + msg)
+      return { ok: false, error: msg }
+    }
+    return { ok: true, srcPath: state.srcPath, contentType: contentType, title: title }
+  }
+
+  video.addEventListener('waiting', function () { state.waits++; note('waiting') })
+  video.addEventListener('stalled', function () { state.stalls++; note('stalled') })
+  video.addEventListener('loadedmetadata', function () {
+    note('meta ' + video.videoWidth + 'x' + video.videoHeight + ' ' +
+      (Number.isFinite(video.duration) ? video.duration.toFixed(1) + 's' : '?'))
+  })
+  video.addEventListener('playing', function () {
+    note('video playing')
+    renderHud()
+  })
+  video.addEventListener('error', function () {
+    var e = video.error
+    var msg = e ? ('media code ' + e.code + (e.message ? ' ' + e.message : '')) : 'unknown media error'
+    recordError(msg)
+    note('error: ' + msg)
+    broadcastProbe({ type: 'error', stage: 'video', message: msg, stats: collectStats() })
+  })
+
+  window.addEventListener('error', function (ev) {
+    recordError(ev.message || 'window error')
+    broadcastProbe({ type: 'error', stage: 'window', message: ev.message || 'window error' })
+  })
+  window.addEventListener('unhandledrejection', function (ev) {
+    var msg = errText(ev.reason)
+    recordError(msg)
+    broadcastProbe({ type: 'error', stage: 'rejection', message: msg })
+  })
+
+  async function initReceiver () {
+    await probeCapabilities()
+
+    var fw = window.cast && window.cast.framework
+    if (!fw || !fw.CastReceiverContext) {
+      var msg = 'CAF v3 SDK did not load from ' + CAF_SDK_URL
+      recordError(msg)
+      note(msg)
+      return
+    }
+
+    ctx = fw.CastReceiverContext.getInstance()
+    playerManager = ctx.getPlayerManager()
+    if (typeof playerManager.setMediaElement === 'function') {
+      playerManager.setMediaElement(video)
+    }
+
+    playerManager.setMessageInterceptor(fw.messages.MessageType.LOAD, function (loadRequestData) {
+      var media = loadRequestData && loadRequestData.media
+      var rawUrl = media && (media.contentUrl || media.contentId)
+      var validUrl = validateMediaUrl(rawUrl)
+      if (!validUrl) {
+        var err = new fw.messages.ErrorData(fw.messages.ErrorType.LOAD_FAILED)
+        err.reason = fw.messages.ErrorReason.INVALID_REQUEST
+        recordError('LOAD rejected: invalid media URL')
+        note('LOAD rejected: invalid URL')
+        return err
+      }
+      media.contentUrl = validUrl
+      media.contentId = media.contentId || validUrl
+      media.contentType = inferContentType(validUrl, media.contentType)
+      if (!media.streamType) media.streamType = fw.messages.StreamType.BUFFERED
+      if (loadRequestData.autoplay === undefined) loadRequestData.autoplay = true
+
+      var title = (media.metadata && media.metadata.title) || 'PearTube Stream'
+      resetSessionTelemetry(sanitizePath(validUrl), title)
+      var custom = loadRequestData.customData || media.customData
+      if (custom && custom.statsIntervalMs) startStatsTimer(custom.statsIntervalMs)
+      else if (!state.statsTimer) startStatsTimer(DEFAULT_STATS_INTERVAL_MS)
+
+      note('LOAD interceptor ' + (state.srcPath || media.contentType))
+      return loadRequestData
+    })
+
+    playerManager.setMessageInterceptor(fw.messages.MessageType.MEDIA_STATUS, function (mediaStatus) {
+      if (mediaStatus) {
+        if (typeof mediaStatus.mediaSessionId === 'number') {
+          state.mediaSessionId = mediaStatus.mediaSessionId
+        }
+        if (mediaStatus.playerState) {
+          state.playerState = mediaStatus.playerState
+        }
+      }
+      return mediaStatus
+    })
+
+    var evTypes = fw.events.EventType
+    playerManager.addEventListener(evTypes.MEDIA_STATUS, function (ev) {
+      if (ev && ev.mediaStatus) {
+        if (typeof ev.mediaStatus.mediaSessionId === 'number') {
+          state.mediaSessionId = ev.mediaStatus.mediaSessionId
+        }
+        if (ev.mediaStatus.playerState) {
+          state.playerState = ev.mediaStatus.playerState
+        }
+      }
+      renderHud()
+      broadcastProbe({ type: 'stats', trigger: 'MEDIA_STATUS', stats: collectStats() })
+    })
+
+    var lifecycleEvents = [
+      evTypes.PLAYER_LOAD_COMPLETE,
+      evTypes.PLAYING,
+      evTypes.PAUSE,
+      evTypes.BUFFERING,
+      evTypes.MEDIA_FINISHED
+    ]
+    for (var k = 0; k < lifecycleEvents.length; k++) {
+      (function (evName) {
+        if (!evName) return
+        playerManager.addEventListener(evName, function () {
+          state.playerState = playerManager.getPlayerState() || state.playerState
+          note('CAF ' + evName)
+          broadcastProbe({ type: 'stats', trigger: evName, stats: collectStats() })
+        })
+      })(lifecycleEvents[k])
+    }
+
+    playerManager.addEventListener(evTypes.ERROR, function (ev) {
+      var detail = ev && (ev.detailedErrorCode || ev.reason || ev.error)
+      var msg = 'CAF player error: ' + errText(detail)
+      recordError(msg)
+      note(msg)
+      broadcastProbe({
+        type: 'error',
+        stage: 'caf-player',
+        detailedErrorCode: ev && ev.detailedErrorCode ? ev.detailedErrorCode : null,
+        reason: ev && ev.reason ? ev.reason : null,
+        message: msg,
+        stats: collectStats()
+      })
+    })
+
+    var sysEv = fw.system.EventType
+    ctx.addEventListener(sysEv.READY, function (ev) {
+      state.ready = true
+      var d = (ev && ev.data) || {}
+      state.appData = {
+        id: d.id || null,
+        name: d.name || null,
+        sessionId: d.sessionId || null
+      }
+      note('CAF READY app=' + (state.appData.id || 'unknown'))
+      broadcastProbe({
+        type: 'ready',
+        appData: state.appData,
+        capabilities: capabilities,
+        stats: collectStats()
+      })
+    })
+
+    ctx.addEventListener(sysEv.SENDER_CONNECTED, function (ev) {
+      var sid = ev && ev.senderId
+      if (sid && state.senders.indexOf(sid) === -1) state.senders.push(sid)
+      note('sender connected ' + (sid || '?'))
+      sendProbe(sid, {
+        type: 'capabilities',
+        ready: state.ready,
+        appData: state.appData,
+        capabilities: capabilities,
+        stats: collectStats()
+      })
+    })
+
+    ctx.addEventListener(sysEv.SENDER_DISCONNECTED, function (ev) {
+      var sid = ev && ev.senderId
+      state.senders = state.senders.filter(function (s) { return s !== sid })
+      note('sender disconnected ' + (sid || '?'))
+    })
+
+    ctx.addEventListener(sysEv.SHUTDOWN, function () {
+      stopStatsTimer()
+      if (state.hudTimer) clearInterval(state.hudTimer)
+      note('CAF SHUTDOWN')
+    })
+
+    ctx.addCustomMessageListener(PROBE_NS, function (ev) {
+      var senderId = ev && ev.senderId
+      if (senderId && state.senders.indexOf(senderId) === -1) state.senders.push(senderId)
+
+      var msg = ev && ev.data
+      if (typeof msg === 'string') {
+        try { msg = JSON.parse(msg) } catch (_) { msg = { type: 'raw', value: msg } }
+      }
+      if (!msg || typeof msg !== 'object') {
+        sendProbe(senderId, { type: 'error', message: 'invalid custom message payload' })
+        return
+      }
+
+      var reqId = msg.requestId !== undefined ? msg.requestId : null
+      switch (msg.type) {
+        case 'ping':
+          sendProbe(senderId, { type: 'pong', requestId: reqId, ms: elapsedMs(), got: msg })
+          break
+
+        case 'capabilities':
+          probeCapabilities().then(function (caps) {
+            sendProbe(senderId, {
+              type: 'capabilities',
+              requestId: reqId,
+              ready: state.ready,
+              appData: state.appData,
+              capabilities: caps
+            })
+          })
+          break
+
+        case 'stats':
+          sendProbe(senderId, { type: 'stats', requestId: reqId, trigger: 'request', stats: collectStats() })
+          break
+
+        case 'launch':
+        case 'load': {
+          var mediaUrl = msg.url || msg.src || msg.mediaUrl || msg.contentUrl
+          var res = loadMediaViaCaf({
+            url: mediaUrl,
+            contentType: msg.contentType,
+            title: msg.title,
+            autoplay: msg.autoplay,
+            currentTime: msg.currentTime,
+            statsIntervalMs: msg.statsIntervalMs
+          })
+          if (res.ok) {
+            sendProbe(senderId, {
+              type: 'launch-ack',
+              ok: true,
+              requestId: reqId,
+              srcPath: res.srcPath,
+              contentType: res.contentType,
+              title: res.title
+            })
+          } else {
+            sendProbe(senderId, {
+              type: 'launch-ack',
+              ok: false,
+              requestId: reqId,
+              error: res.error
+            })
+          }
+          break
+        }
+
+        case 'pause':
+          playerManager.pause()
+          sendProbe(senderId, { type: 'ack', action: 'pause', requestId: reqId })
+          break
+
+        case 'play':
+          playerManager.play()
+          sendProbe(senderId, { type: 'ack', action: 'play', requestId: reqId })
+          break
+
+        case 'seek':
+          if (Number.isFinite(Number(msg.currentTime))) {
+            playerManager.seek(Number(msg.currentTime))
+            sendProbe(senderId, { type: 'ack', action: 'seek', currentTime: Number(msg.currentTime), requestId: reqId })
+          } else {
+            sendProbe(senderId, { type: 'error', requestId: reqId, message: 'seek requires numeric currentTime' })
+          }
+          break
+
+        case 'stop':
+          playerManager.stop()
+          stopStatsTimer()
+          sendProbe(senderId, { type: 'ack', action: 'stop', requestId: reqId })
+          break
+
+        default:
+          sendProbe(senderId, { type: 'error', requestId: reqId, message: 'unknown message type: ' + String(msg.type) })
+          break
+      }
+    })
+
+    var opts = new fw.CastReceiverOptions()
+    opts.disableIdleTimeout = true
+    opts.skipPlayersLoad = true
+    opts.customNamespaces = {}
+    opts.customNamespaces[PROBE_NS] = fw.system.MessageType.JSON
+
+    note('starting CAF v3')
+    ctx.start(opts)
+    state.hudTimer = setInterval(renderHud, 1000)
+  }
+
+  initReceiver()
+})()
+"#;
+
+/// A discovered or configured Google Cast (Chromecast) target device on the LAN.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChromecastDevice {
+    pub id: String,
+    pub name: String,
+    pub host: String,
+    pub port: u16,
+    pub model: String,
+    pub profile: DeviceProfile,
+    pub online: bool,
+}
+
+/// Failure from [`ChromecastManager::play`].
+#[derive(Debug, Clone)]
+pub enum ChromecastPlayError {
+    /// Fail-closed incompatibility error (HTTP 422); zero `LOAD` sent.
+    Incompatible {
+        error: String,
+        formats: Vec<FormatSummary>,
+        profile: Box<DeviceProfile>,
+    },
+    /// Transport, validation, or device lookup error.
+    Other { status: u16, message: String },
+}
+
+impl ChromecastPlayError {
+    pub fn other(status: u16, message: impl Into<String>) -> Self {
+        Self::Other {
+            status,
+            message: message.into(),
+        }
+    }
+
+    pub fn status(&self) -> u16 {
+        match self {
+            Self::Incompatible { .. } => 422,
+            Self::Other { status, .. } => *status,
+        }
+    }
+
+    pub fn to_json_body(&self) -> Value {
+        match self {
+            Self::Incompatible {
+                error,
+                formats,
+                profile,
+            } => json!({
+                "error": error,
+                "formats": formats,
+                "profile": profile,
+            }),
+            Self::Other { message, .. } => json!({ "error": message }),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pure UDP mDNS (_googlecast._tcp.local.) + SSDP Discovery
+// ---------------------------------------------------------------------------
+
+/// Build a standard mDNS PTR query packet for `_googlecast._tcp.local.`.
+pub fn build_mdns_googlecast_query() -> Vec<u8> {
+    let mut packet = Packet::new_query(0);
+    packet.questions.push(Question::new(
+        Name::new_unchecked(GOOGLECAST_SERVICE_DOMAIN),
+        TYPE::PTR.into(),
+        CLASS::IN.into(),
+        true,
+    ));
+    packet
+        .build_bytes_vec()
+        .expect("constant _googlecast._tcp.local. mDNS query")
+}
+
+/// Parse an mDNS response packet for `_googlecast._tcp.local.` service records.
+pub fn parse_mdns_googlecast_packet(
+    bytes: &[u8],
+    fallback_ip: Option<IpAddr>,
+) -> Vec<ChromecastDevice> {
+    if bytes.len() < 12 || (bytes[2] & 0x80) == 0 {
+        return Vec::new();
+    }
+    let Ok(packet) = Packet::parse(bytes) else {
+        return Vec::new();
+    };
+    if !packet.has_flags(PacketFlag::RESPONSE) {
+        return Vec::new();
+    }
+    let records = || packet.answers.iter().chain(&packet.additional_records);
+    let domain = Name::new_unchecked(GOOGLECAST_SERVICE_DOMAIN);
+    let mut out = Vec::new();
+
+    for ptr in records() {
+        let RData::PTR(target) = &ptr.rdata else {
+            continue;
+        };
+        if ptr.ttl == 0 || ptr.name != domain {
+            continue;
+        }
+        let srv = records().find_map(|r| {
+            if r.ttl > 0
+                && r.name == target.0
+                && let RData::SRV(s) = &r.rdata
+            {
+                return Some(s);
+            }
+            None
+        });
+        let txt_pairs: Vec<(String, String)> = records()
+            .filter(|r| r.ttl > 0 && r.name == target.0)
+            .filter_map(|r| match &r.rdata {
+                RData::TXT(t) => Some(t),
+                _ => None,
+            })
+            .flat_map(|t| t.iter_raw())
+            .map(|(k, v)| {
+                (
+                    String::from_utf8_lossy(k).into_owned(),
+                    String::from_utf8_lossy(v.unwrap_or_default()).into_owned(),
+                )
+            })
+            .collect();
+        let txt = |key: &str| -> String {
+            txt_pairs
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(key))
+                .map(|(_, v)| v.trim().to_owned())
+                .unwrap_or_default()
+        };
+
+        let host_ip = srv
+            .and_then(|s| {
+                records().find_map(|r| {
+                    if r.ttl > 0
+                        && r.name == s.target
+                        && let RData::A(a) = &r.rdata
+                    {
+                        return Some(IpAddr::V4(Ipv4Addr::from(a.address)));
+                    }
+                    None
+                })
+            })
+            .or(fallback_ip);
+
+        let Some(host_ip) = host_ip else {
+            continue;
+        };
+        let port = srv.map(|s| s.port).filter(|&p| p > 0).unwrap_or(DEFAULT_CAST_PORT);
+        let instance = target
+            .without(&domain)
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| target.to_string());
+        let id = {
+            let raw = txt("id");
+            if raw.is_empty() {
+                format!("cast-{}", host_ip.to_string().replace('.', "-"))
+            } else {
+                raw
+            }
+        };
+        let model = {
+            let raw = txt("md");
+            if raw.is_empty() {
+                "Chromecast".to_owned()
+            } else {
+                raw
+            }
+        };
+        let name = {
+            let raw = txt("fn");
+            if raw.is_empty() {
+                if instance.is_empty() {
+                    model.clone()
+                } else {
+                    instance
+                }
+            } else {
+                raw
+            }
+        };
+        let profile = profile_for_device(Some(&model), None, Some(&name));
+        out.push(ChromecastDevice {
+            id,
+            name,
+            host: host_ip.to_string(),
+            port,
+            model,
+            profile,
+            online: true,
+        });
+    }
+    out
+}
+
+/// Build an SSDP M-SEARCH payload for DIAL / Cast receivers.
+pub fn build_ssdp_search_packet() -> &'static [u8] {
+    b"M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 2\r\nST: urn:dial-multiscreen-org:service:dial:1\r\n\r\n"
+}
+
+/// Parse one SSDP `HTTP/1.1 200 OK` response from a Cast/DIAL device.
+pub fn parse_ssdp_response(raw: &str, peer_ip: Option<IpAddr>) -> Option<ChromecastDevice> {
+    let mut lines = raw.lines();
+    let status_line = lines.next()?.trim();
+    if !status_line.to_ascii_uppercase().contains("200 OK") {
+        return None;
+    }
+    let mut location = String::new();
+    let mut usn = String::new();
+    let mut server = String::new();
+    let mut st = String::new();
+    for line in lines {
+        let Some((k, v)) = line.split_once(':') else {
+            continue;
+        };
+        let key = k.trim().to_ascii_lowercase();
+        let val = v.trim();
+        match key.as_str() {
+            "location" => location = val.to_owned(),
+            "usn" => usn = val.to_owned(),
+            "server" => server = val.to_owned(),
+            "st" => st = val.to_owned(),
+            _ => {}
+        }
+    }
+    let is_dial = st.to_ascii_lowercase().contains("dial-multiscreen")
+        || usn.to_ascii_lowercase().contains("dial-multiscreen")
+        || server.to_ascii_lowercase().contains("chromecast")
+        || server.to_ascii_lowercase().contains("crkey");
+    if !is_dial {
+        return None;
+    }
+
+    let host = Url::parse(&location)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_owned))
+        .or_else(|| peer_ip.map(|ip| ip.to_string()))?;
+
+    let id = usn
+        .strip_prefix("uuid:")
+        .and_then(|rest| rest.split("::").next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.replace('-', ""))
+        .unwrap_or_else(|| format!("cast-{}", host.replace('.', "-")));
+
+    let model = if server.to_ascii_lowercase().contains("ultra") {
+        "Chromecast Ultra".to_owned()
+    } else if server.to_ascii_lowercase().contains("google tv") {
+        "Chromecast with Google TV".to_owned()
+    } else if server.to_ascii_lowercase().contains("shield") {
+        "SHIELD Android TV".to_owned()
+    } else {
+        "Chromecast".to_owned()
+    };
+    let name = format!("{model} ({host})");
+    let profile = profile_for_device(Some(&model), Some(&server), Some(&name));
+
+    Some(ChromecastDevice {
+        id,
+        name,
+        host,
+        port: DEFAULT_CAST_PORT,
+        model,
+        profile,
+        online: true,
+    })
+}
+
+async fn run_mdns_probe(timeout: Duration) -> Vec<ChromecastDevice> {
+    let Ok(raw) = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)) else {
+        return Vec::new();
+    };
+    let _ = raw.set_reuse_address(true);
+    if raw
+        .bind(&SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0).into())
+        .is_err()
+    {
+        return Vec::new();
+    }
+    let _ = raw.set_multicast_ttl_v4(255);
+    let _ = raw.set_nonblocking(true);
+    let std_sock: std::net::UdpSocket = raw.into();
+    let Ok(sock) = UdpSocket::from_std(std_sock) else {
+        return Vec::new();
+    };
+    let query = build_mdns_googlecast_query();
+    let dest = SocketAddr::V4(SocketAddrV4::new(MDNS_GROUP, MDNS_PORT));
+    let _ = sock.send_to(&query, dest).await;
+
+    let mut found = Vec::new();
+    let mut buf = [0u8; 8192];
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let rem = deadline.saturating_duration_since(now);
+        match tokio::time::timeout(rem, sock.recv_from(&mut buf)).await {
+            Ok(Ok((len, peer))) => {
+                found.extend(parse_mdns_googlecast_packet(&buf[..len], Some(peer.ip())));
+            }
+            _ => break,
+        }
+    }
+    found
+}
+
+async fn run_ssdp_probe(timeout: Duration) -> Vec<ChromecastDevice> {
+    let Ok(sock) = UdpSocket::bind("0.0.0.0:0").await else {
+        return Vec::new();
+    };
+    let dest = SocketAddr::V4(SocketAddrV4::new(SSDP_GROUP, SSDP_PORT));
+    let _ = sock.send_to(build_ssdp_search_packet(), dest).await;
+
+    let mut found = Vec::new();
+    let mut buf = [0u8; 4096];
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let rem = deadline.saturating_duration_since(now);
+        match tokio::time::timeout(rem, sock.recv_from(&mut buf)).await {
+            Ok(Ok((len, peer))) => {
+                let text = String::from_utf8_lossy(&buf[..len]);
+                if let Some(dev) = parse_ssdp_response(&text, Some(peer.ip())) {
+                    found.push(dev);
+                }
+            }
+            _ => break,
+        }
+    }
+    found
+}
+
+fn merge_discovered(
+    existing: &mut HashMap<String, ChromecastDevice>,
+    mdns_list: Vec<ChromecastDevice>,
+    ssdp_list: Vec<ChromecastDevice>,
+) {
+    // Prefer richer mDNS entries over SSDP fallbacks when matching the same host.
+    let mut by_host: HashMap<String, ChromecastDevice> = HashMap::new();
+    for dev in ssdp_list {
+        by_host.insert(dev.host.clone(), dev);
+    }
+    for dev in mdns_list {
+        by_host.insert(dev.host.clone(), dev);
+    }
+    for (_, dev) in by_host {
+        existing.insert(dev.id.clone(), dev);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ChromecastManager
+// ---------------------------------------------------------------------------
+
+struct ActiveSession {
+    device: ChromecastDevice,
+    client: Arc<CastV2Client>,
+    app_id: String,
+    session_id: String,
+    transport_id: String,
+    use_probe_ns: bool,
+    title: String,
+    rendition: ResolvedRendition,
+}
+
+/// Manages Chromecast LAN discovery and active CastV2 playback sessions.
+pub struct ChromecastManager {
+    devices: Mutex<HashMap<String, ChromecastDevice>>,
+    active: tokio::sync::Mutex<Option<ActiveSession>>,
+    loads_sent: AtomicU64,
+}
+
+impl Default for ChromecastManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ChromecastManager {
+    pub fn new() -> Self {
+        Self {
+            devices: Mutex::new(HashMap::new()),
+            active: tokio::sync::Mutex::new(None),
+            loads_sent: AtomicU64::new(0),
+        }
+    }
+
+    /// Number of media `LOAD` / probe `launch` commands sent by this manager.
+    pub fn loads_sent(&self) -> u64 {
+        self.loads_sent.load(Ordering::Acquire)
+    }
+
+    /// Manually register or update a Chromecast device (useful for known LAN hosts and tests).
+    pub fn register_device(&self, device: ChromecastDevice) {
+        self.devices
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(device.id.clone(), device);
+    }
+
+    /// Return the current list of known Chromecast devices, sorted stably by name then id.
+    pub fn devices(&self) -> Vec<ChromecastDevice> {
+        let mut list: Vec<ChromecastDevice> = self
+            .devices
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        list.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
+        list
+    }
+
+    /// Run an active mDNS (`_googlecast._tcp.local.`) + SSDP LAN discovery sweep.
+    pub async fn discover(&self, timeout_ms: Option<u64>) -> Vec<ChromecastDevice> {
+        let ms = timeout_ms
+            .unwrap_or(DEFAULT_DISCOVER_TIMEOUT_MS)
+            .clamp(200, MAX_DISCOVER_TIMEOUT_MS);
+        let timeout = Duration::from_millis(ms);
+        let (mdns_found, ssdp_found) =
+            tokio::join!(run_mdns_probe(timeout), run_ssdp_probe(timeout));
+        {
+            let mut guard = self.devices.lock().unwrap_or_else(|e| e.into_inner());
+            merge_discovered(&mut guard, mdns_found, ssdp_found);
+        }
+        self.devices()
+    }
+
+    /// Return the current Chromecast session and device listing status JSON.
+    pub async fn status(&self) -> Value {
+        let devices = self.devices();
+        let active = self.active.lock().await;
+        match active.as_ref() {
+            Some(sess) => {
+                let snap = sess.client.media_status();
+                json!({
+                    "connected": true,
+                    "device": sess.device,
+                    "profile": sess.device.profile,
+                    "appId": sess.app_id,
+                    "sessionId": sess.session_id,
+                    "transportId": sess.transport_id,
+                    "mediaSessionId": snap.media_session_id,
+                    "playerState": snap.player_state,
+                    "currentTime": snap.current_time,
+                    "duration": snap.duration,
+                    "idleReason": snap.idle_reason,
+                    "volume": snap.volume,
+                    "muted": snap.muted,
+                    "title": sess.title,
+                    "mediaUrl": sess.rendition.url,
+                    "rendition": sess.rendition,
+                    "devices": devices,
+                })
+            }
+            None => json!({
+                "connected": false,
+                "device": null,
+                "appId": null,
+                "sessionId": null,
+                "transportId": null,
+                "mediaSessionId": null,
+                "playerState": "IDLE",
+                "currentTime": 0.0,
+                "duration": null,
+                "volume": null,
+                "muted": null,
+                "title": null,
+                "mediaUrl": null,
+                "devices": devices,
+            }),
+        }
+    }
+
+    fn resolve_target_device(&self, params: &Value) -> Result<ChromecastDevice, ChromecastPlayError> {
+        let device_id = params
+            .get("deviceId")
+            .or_else(|| params.get("id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let host_param = params
+            .get("host")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let model_override = params
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let ua_override = params
+            .get("userAgent")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let name_override = params
+            .get("name")
+            .or_else(|| params.get("friendlyName"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let existing = {
+            let guard = self.devices.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(id) = device_id {
+                guard.get(id).cloned()
+            } else if let Some(h) = host_param {
+                guard.values().find(|d| d.host == h).cloned()
+            } else if guard.len() == 1 {
+                guard.values().next().cloned()
+            } else {
+                None
+            }
+        };
+
+        let mut device = if let Some(dev) = existing {
+            dev
+        } else if let Some(host) = host_param {
+            let port = params
+                .get("port")
+                .and_then(Value::as_u64)
+                .and_then(|p| u16::try_from(p).ok())
+                .filter(|&p| p > 0)
+                .unwrap_or(DEFAULT_CAST_PORT);
+            let model = model_override.unwrap_or("Chromecast").to_owned();
+            let name = name_override.unwrap_or(host).to_owned();
+            let profile = profile_for_device(Some(&model), ua_override, Some(&name));
+            ChromecastDevice {
+                id: device_id
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("cast-{}", host.replace('.', "-"))),
+                name,
+                host: host.to_owned(),
+                port,
+                model,
+                profile,
+                online: true,
+            }
+        } else if device_id.is_some() {
+            return Err(ChromecastPlayError::other(404, "Chromecast device not found"));
+        } else {
+            return Err(ChromecastPlayError::other(
+                400,
+                "deviceId or host is required",
+            ));
+        };
+
+        // Allow explicit profile or model/userAgent refinement on the play request.
+        if let Some(raw_profile) = params.get("profile")
+            && let Ok(parsed) = serde_json::from_value::<DeviceProfile>(raw_profile.clone())
+        {
+            device.profile = parsed;
+        } else if model_override.is_some() || ua_override.is_some() {
+            let model_hint = model_override.unwrap_or(&device.model);
+            let name_hint = name_override.unwrap_or(&device.name);
+            device.profile = profile_for_device(Some(model_hint), ua_override, Some(name_hint));
+        }
+
+        Ok(device)
+    }
+
+    /// Resolve a playable stream for the target Chromecast's capability profile and start playback.
+    ///
+    /// Fails closed with `ChromecastPlayError::Incompatible` (HTTP 422) BEFORE opening TLS or
+    /// sending any `LAUNCH`/`LOAD` message when no format matches the target device profile.
+    pub async fn play(
+        &self,
+        params: &Value,
+        request_origin: Option<&str>,
+    ) -> Result<Value, ChromecastPlayError> {
+        let device = self.resolve_target_device(params)?;
+
+        let candidates = if params.get("formats").is_some()
+            || params.get("streamingData").is_some()
+            || params.get("adaptiveFormats").is_some()
+        {
+            candidates_from_value(params)
+        } else if let Some(url) = params
+            .get("url")
+            .or_else(|| params.get("mediaUrl"))
+            .or_else(|| params.get("streamUrl"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let ct = params
+                .get("contentType")
+                .or_else(|| params.get("mimeType"))
+                .and_then(Value::as_str);
+            let vc = params.get("vcodec").and_then(Value::as_str);
+            let ac = params.get("acodec").and_then(Value::as_str);
+            let h = params
+                .get("height")
+                .and_then(Value::as_u64)
+                .map(|n| n as u32);
+            vec![candidate_from_direct_url(url, ct, vc, ac, h)]
+        } else {
+            return Err(ChromecastPlayError::other(400, "url or formats is required"));
+        };
+
+        // Fail closed BEFORE any TCP/TLS connection or CastV2 LAUNCH/LOAD!
+        let rendition = resolve_for_profile(&candidates, &device.profile).map_err(|err| {
+            ChromecastPlayError::Incompatible {
+                error: err.error,
+                formats: err.formats,
+                profile: Box::new(device.profile.clone()),
+            }
+        })?;
+
+        let title = params
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("PearTube Stream")
+            .to_owned();
+        let autoplay = params
+            .get("autoplay")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let current_time = params
+            .get("currentTime")
+            .or_else(|| params.get("position"))
+            .and_then(Value::as_f64)
+            .filter(|t| t.is_finite() && *t >= 0.0)
+            .unwrap_or(0.0);
+
+        let receiver_url = params
+            .get("receiverUrl")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                request_origin
+                    .filter(|origin| !origin.contains("127.0.0.1") && !origin.contains("localhost"))
+                    .map(|origin| format!("{origin}/v1/chromecast/receiver"))
+            });
+        let use_dashcast = params
+            .get("mode")
+            .and_then(Value::as_str)
+            .map(|m| !m.eq_ignore_ascii_case("dmr"))
+            .unwrap_or(true)
+            && receiver_url.is_some();
+
+        let client = Arc::new(
+            CastV2Client::connect(&device.host, device.port, None)
+                .await
+                .map_err(|e| ChromecastPlayError::other(502, e.to_string()))?,
+        );
+        client
+            .connect_receiver()
+            .map_err(|e| ChromecastPlayError::other(502, e.to_string()))?;
+
+        let (app_id, session_id, transport_id, use_probe_ns) = if use_dashcast {
+            let page_url = receiver_url.expect("checked Some");
+            let app = client
+                .launch_app(APP_DASHCAST)
+                .await
+                .map_err(|e| ChromecastPlayError::other(502, e.to_string()))?;
+            client
+                .connect_transport(&app.transport_id)
+                .map_err(|e| ChromecastPlayError::other(502, e.to_string()))?;
+            client
+                .dashcast_load(&app.transport_id, &page_url, true)
+                .map_err(|e| ChromecastPlayError::other(502, e.to_string()))?;
+            // Wait for our embedded CAF v3 receiver to announce READY on urn:x-cast:com.peartube.probe.
+            client
+                .wait_for(
+                    |msg| {
+                        msg.namespace == NS_PROBE
+                            && msg
+                                .payload_json()
+                                .and_then(|p| p.get("type").and_then(Value::as_str).map(str::to_owned))
+                                .as_deref()
+                                == Some("ready")
+                    },
+                    Duration::from_secs(20),
+                    "CAF v3 receiver ready",
+                )
+                .await
+                .map_err(|e| ChromecastPlayError::other(502, e.to_string()))?;
+
+            self.loads_sent.fetch_add(1, Ordering::AcqRel);
+            let req_id = self.loads_sent.load(Ordering::Acquire);
+            client
+                .probe_send(
+                    &app.transport_id,
+                    &json!({
+                        "type": "launch",
+                        "url": rendition.url,
+                        "contentType": rendition.content_type,
+                        "title": title,
+                        "autoplay": autoplay,
+                        "currentTime": current_time,
+                        "requestId": req_id,
+                    }),
+                )
+                .map_err(|e| ChromecastPlayError::other(502, e.to_string()))?;
+            let ack = client
+                .wait_for(
+                    |msg| {
+                        msg.namespace == NS_PROBE
+                            && msg.payload_json().is_some_and(|p| {
+                                p.get("type").and_then(Value::as_str) == Some("launch-ack")
+                                    && p.get("requestId").and_then(Value::as_u64) == Some(req_id)
+                            })
+                    },
+                    Duration::from_secs(15),
+                    "CAF v3 launch-ack",
+                )
+                .await
+                .map_err(|e| ChromecastPlayError::other(502, e.to_string()))?;
+            if let Some(payload) = ack.payload_json()
+                && payload.get("ok").and_then(Value::as_bool) == Some(false)
+            {
+                let reason = payload
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("receiver rejected launch");
+                return Err(ChromecastPlayError::other(502, reason));
+            }
+            (APP_DASHCAST.to_owned(), app.session_id, app.transport_id, true)
+        } else {
+            let app = client
+                .launch_app(APP_DEFAULT_MEDIA_RECEIVER)
+                .await
+                .map_err(|e| ChromecastPlayError::other(502, e.to_string()))?;
+            client
+                .connect_transport(&app.transport_id)
+                .map_err(|e| ChromecastPlayError::other(502, e.to_string()))?;
+            self.loads_sent.fetch_add(1, Ordering::AcqRel);
+            let reply = client
+                .media_load(
+                    &app.transport_id,
+                    &rendition.url,
+                    &rendition.content_type,
+                    &title,
+                    autoplay,
+                    current_time,
+                )
+                .await
+                .map_err(|e| ChromecastPlayError::other(502, e.to_string()))?;
+            if reply.get("type").and_then(Value::as_str) == Some("LOAD_FAILED") {
+                return Err(ChromecastPlayError::other(
+                    502,
+                    "Chromecast reported LOAD_FAILED",
+                ));
+            }
+            (
+                APP_DEFAULT_MEDIA_RECEIVER.to_owned(),
+                app.session_id,
+                app.transport_id,
+                false,
+            )
+        };
+
+        let snap = client.media_status();
+        let response = json!({
+            "ok": true,
+            "device": device,
+            "profile": device.profile,
+            "rendition": rendition,
+            "appId": app_id,
+            "sessionId": session_id,
+            "transportId": transport_id,
+            "mediaSessionId": snap.media_session_id,
+            "playerState": snap.player_state,
+            "title": title,
+        });
+
+        let mut active = self.active.lock().await;
+        if let Some(prev) = active.take() {
+            prev.client.close();
+        }
+        *active = Some(ActiveSession {
+            device,
+            client,
+            app_id,
+            session_id,
+            transport_id,
+            use_probe_ns,
+            title,
+            rendition,
+        });
+
+        Ok(response)
+    }
+
+    /// Control active playback (`play`, `pause`, `seek`, `volume`, `mute`, `unmute`, `status`).
+    pub async fn control(&self, params: &Value) -> Result<Value, (u16, String)> {
+        let action = params
+            .get("action")
+            .or_else(|| params.get("command"))
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| (400, "action is required".to_owned()))?;
+
+        let (client, transport_id, use_probe_ns, media_session_id) = {
+            let guard = self.active.lock().await;
+            let sess = guard
+                .as_ref()
+                .ok_or_else(|| (404, "No active Chromecast session".to_owned()))?;
+            (
+                Arc::clone(&sess.client),
+                sess.transport_id.clone(),
+                sess.use_probe_ns,
+                sess.client.media_status().media_session_id.unwrap_or(1),
+            )
+        };
+
+        match action.as_str() {
+            "play" => {
+                if use_probe_ns {
+                    client
+                        .probe_send(&transport_id, &json!({ "type": "play" }))
+                        .map_err(|e| (502, e.to_string()))?;
+                } else {
+                    client
+                        .media_play(&transport_id, media_session_id)
+                        .await
+                        .map_err(|e| (502, e.to_string()))?;
+                }
+            }
+            "pause" => {
+                if use_probe_ns {
+                    client
+                        .probe_send(&transport_id, &json!({ "type": "pause" }))
+                        .map_err(|e| (502, e.to_string()))?;
+                } else {
+                    client
+                        .media_pause(&transport_id, media_session_id)
+                        .await
+                        .map_err(|e| (502, e.to_string()))?;
+                }
+            }
+            "seek" => {
+                let pos = params
+                    .get("currentTime")
+                    .or_else(|| params.get("position"))
+                    .or_else(|| params.get("time"))
+                    .and_then(Value::as_f64)
+                    .filter(|v| v.is_finite() && *v >= 0.0)
+                    .ok_or_else(|| (400, "seek requires numeric currentTime".to_owned()))?;
+                if use_probe_ns {
+                    client
+                        .probe_send(
+                            &transport_id,
+                            &json!({ "type": "seek", "currentTime": pos }),
+                        )
+                        .map_err(|e| (502, e.to_string()))?;
+                } else {
+                    client
+                        .media_seek(&transport_id, media_session_id, pos)
+                        .await
+                        .map_err(|e| (502, e.to_string()))?;
+                }
+            }
+            "volume" => {
+                let level = params
+                    .get("level")
+                    .or_else(|| params.get("volume"))
+                    .and_then(Value::as_f64)
+                    .filter(|v| v.is_finite());
+                let muted = params.get("muted").and_then(Value::as_bool);
+                if level.is_none() && muted.is_none() {
+                    return Err((400, "volume requires level or muted".to_owned()));
+                }
+                client
+                    .set_volume(level, muted)
+                    .await
+                    .map_err(|e| (502, e.to_string()))?;
+            }
+            "mute" => {
+                client
+                    .set_volume(None, Some(true))
+                    .await
+                    .map_err(|e| (502, e.to_string()))?;
+            }
+            "unmute" => {
+                client
+                    .set_volume(None, Some(false))
+                    .await
+                    .map_err(|e| (502, e.to_string()))?;
+            }
+            "status" => {
+                let _ = client.media_get_status(&transport_id).await;
+            }
+            other => {
+                return Err((400, format!("Unsupported Chromecast action '{other}'")));
+            }
+        }
+
+        let snap = client.media_status();
+        Ok(json!({
+            "ok": true,
+            "action": action,
+            "mediaSessionId": snap.media_session_id,
+            "playerState": snap.player_state,
+            "currentTime": snap.current_time,
+            "duration": snap.duration,
+            "volume": snap.volume,
+            "muted": snap.muted,
+        }))
+    }
+
+    /// Stop active Chromecast playback and optionally stop the receiver app session.
+    pub async fn stop(&self, params: &Value) -> Result<Value, (u16, String)> {
+        let stop_app = params
+            .get("stopApp")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let prev = self.active.lock().await.take();
+        let Some(sess) = prev else {
+            return Ok(json!({ "ok": true, "stopped": false }));
+        };
+        if sess.use_probe_ns {
+            let _ = sess
+                .client
+                .probe_send(&sess.transport_id, &json!({ "type": "stop" }));
+        } else if let Some(msid) = sess.client.media_status().media_session_id {
+            let _ = sess.client.media_stop(&sess.transport_id, msid).await;
+        }
+        if stop_app && !sess.session_id.is_empty() {
+            let _ = sess.client.stop_app(&sess.session_id).await;
+        }
+        sess.client.close();
+        Ok(json!({
+            "ok": true,
+            "stopped": true,
+            "sessionId": sess.session_id,
+            "namespace": NS_MEDIA,
+        }))
+    }
+
+    /// Close any active CastV2 session cleanly.
+    pub async fn close(&self) {
+        if let Some(sess) = self.active.lock().await.take() {
+            if !sess.session_id.is_empty() {
+                let _ = sess.client.stop_app(&sess.session_id).await;
+            }
+            sess.client.close();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use simple_dns::rdata::{A, PTR, SRV, TXT};
+    use simple_dns::ResourceRecord;
+
+    use super::*;
+    use crate::cast::source_resolver::NOT_PLAYABLE_ERROR;
+
+    fn build_googlecast_mdns_reply(
+        instance: &str,
+        target_host: &str,
+        ip: Ipv4Addr,
+        port: u16,
+        id: &str,
+        friendly_name: &str,
+        model: &str,
+    ) -> Vec<u8> {
+        let mut packet = Packet::new_reply(0);
+        let svc = Name::new_unchecked(GOOGLECAST_SERVICE_DOMAIN);
+        let full = Name::new_unchecked(instance);
+        let host = Name::new_unchecked(target_host);
+
+        packet.answers.push(ResourceRecord::new(
+            svc,
+            CLASS::IN,
+            120,
+            RData::PTR(PTR(full.clone())),
+        ));
+        packet.additional_records.push(ResourceRecord::new(
+            full.clone(),
+            CLASS::IN,
+            120,
+            RData::SRV(SRV {
+                priority: 0,
+                weight: 0,
+                port,
+                target: host.clone(),
+            }),
+        ));
+        let id_kv = format!("id={id}");
+        let fn_kv = format!("fn={friendly_name}");
+        let md_kv = format!("md={model}");
+        let mut txt = TXT::new();
+        txt.add_string(&id_kv).unwrap();
+        txt.add_string(&fn_kv).unwrap();
+        txt.add_string(&md_kv).unwrap();
+        packet.additional_records.push(ResourceRecord::new(
+            full,
+            CLASS::IN,
+            120,
+            RData::TXT(txt),
+        ));
+        packet.additional_records.push(ResourceRecord::new(
+            host,
+            CLASS::IN,
+            120,
+            RData::A(A {
+                address: u32::from(ip),
+            }),
+        ));
+        packet.build_bytes_vec().unwrap()
+    }
+
+    #[test]
+    fn mdns_googlecast_query_and_reply_parsing() {
+        let q = build_mdns_googlecast_query();
+        let parsed_q = Packet::parse(&q).expect("valid query");
+        assert_eq!(parsed_q.questions.len(), 1);
+        assert_eq!(
+            parsed_q.questions[0].qname,
+            Name::new_unchecked(GOOGLECAST_SERVICE_DOMAIN)
+        );
+
+        let reply_gen2 = build_googlecast_mdns_reply(
+            "Chromecast-abc._googlecast._tcp.local.",
+            "cast-gen2.local.",
+            Ipv4Addr::new(192, 168, 8, 152),
+            8009,
+            "abc123",
+            "Living Room TV",
+            "Chromecast",
+        );
+        let devices = parse_mdns_googlecast_packet(&reply_gen2, None);
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].id, "abc123");
+        assert_eq!(devices[0].name, "Living Room TV");
+        assert_eq!(devices[0].host, "192.168.8.152");
+        assert_eq!(devices[0].port, 8009);
+        assert_eq!(devices[0].profile, DeviceProfile::legacy_cast());
+
+        let reply_ultra = build_googlecast_mdns_reply(
+            "Chromecast-Ultra._googlecast._tcp.local.",
+            "cast-ultra.local.",
+            Ipv4Addr::new(192, 168, 8, 153),
+            8009,
+            "ultra99",
+            "Den TV",
+            "Chromecast Ultra",
+        );
+        let ultra_devs = parse_mdns_googlecast_packet(&reply_ultra, None);
+        assert_eq!(ultra_devs.len(), 1);
+        assert_eq!(ultra_devs[0].profile, DeviceProfile::ultra_4k());
+    }
+
+    #[test]
+    fn ssdp_response_parsing() {
+        let raw = "HTTP/1.1 200 OK\r\n\
+            LOCATION: http://192.168.8.152:8008/ssdp/device-desc.xml\r\n\
+            SERVER: Linux/3.8.13+ UPnP/1.0 Portable SDK for UPnP devices/1.6.18\r\n\
+            ST: urn:dial-multiscreen-org:service:dial:1\r\n\
+            USN: uuid:11223344-5566-7788-99aa-bbccddeeff00::urn:dial-multiscreen-org:service:dial:1\r\n\r\n";
+        let dev = parse_ssdp_response(raw, None).expect("parse DIAL SSDP");
+        assert_eq!(dev.host, "192.168.8.152");
+        assert_eq!(dev.port, 8009);
+        assert_eq!(dev.id, "112233445566778899aabbccddeeff00");
+        assert_eq!(dev.profile, DeviceProfile::legacy_cast());
+    }
+
+    #[tokio::test]
+    async fn manager_play_fails_closed_before_load_on_webm_and_hls_for_gen2() {
+        let mgr = ChromecastManager::new();
+        mgr.register_device(ChromecastDevice {
+            id: "gen2-tv".to_owned(),
+            name: "Living Room TV".to_owned(),
+            host: "192.0.2.10".to_owned(), // TEST-NET unreachable: proves no network attempt happens!
+            port: 8009,
+            model: "Chromecast".to_owned(),
+            profile: DeviceProfile::legacy_cast(),
+            online: true,
+        });
+
+        let webm_err = mgr
+            .play(
+                &json!({
+                    "deviceId": "gen2-tv",
+                    "formats": [
+                        {
+                            "id": "248",
+                            "url": "https://cdn.example/video.webm",
+                            "ext": "webm",
+                            "vcodec": "vp09.00.40.08",
+                            "acodec": "opus",
+                            "height": 1080
+                        }
+                    ]
+                }),
+                None,
+            )
+            .await
+            .expect_err("WebM-only must fail closed");
+        match webm_err {
+            ChromecastPlayError::Incompatible {
+                error,
+                formats,
+                profile,
+            } => {
+                assert_eq!(error, NOT_PLAYABLE_ERROR);
+                assert_eq!(formats.len(), 1);
+                assert_eq!(*profile, DeviceProfile::legacy_cast());
+            }
+            other => panic!("expected Incompatible, got {other:?}"),
+        }
+        assert_eq!(mgr.loads_sent(), 0, "zero LOAD sent for WebM-only");
+
+        let hls_err = mgr
+            .play(
+                &json!({
+                    "deviceId": "gen2-tv",
+                    "url": "https://cdn.example/live/playlist.m3u8"
+                }),
+                None,
+            )
+            .await
+            .expect_err("HLS-only must fail closed");
+        assert_eq!(hls_err.status(), 422);
+        let body = hls_err.to_json_body();
+        assert_eq!(body["error"], NOT_PLAYABLE_ERROR);
+        assert!(body["formats"].as_array().is_some_and(|a| !a.is_empty()));
+        assert_eq!(mgr.loads_sent(), 0, "zero LOAD sent for HLS-only");
+    }
+
+    #[test]
+    fn embedded_receiver_assets_match_caf_v3_contract() {
+        assert!(RECEIVER_HTML.contains("caf_receiver/v3/cast_receiver_framework.js"));
+        assert!(RECEIVER_HTML.contains("/v1/chromecast/receiver.js"));
+        assert!(RECEIVER_JS.contains("urn:x-cast:com.peartube.probe"));
+        assert!(RECEIVER_JS.contains("opts.skipPlayersLoad = true"));
+    }
+
+    #[tokio::test]
+    async fn http_routes_serve_receiver_publicly_protect_mutations_and_fail_closed_422() {
+        use bytes::Bytes;
+        use http_body_util::{BodyExt, Full};
+        use hyper::{Method, Request};
+        use hyper_util::client::legacy::Client;
+        use hyper_util::rt::TokioExecutor;
+
+        use crate::backend::MissingNode;
+        use crate::http::{Api, Options};
+
+        let mgr = Arc::new(ChromecastManager::new());
+        mgr.register_device(ChromecastDevice {
+            id: "gen2-http".to_owned(),
+            name: "Living Room TV".to_owned(),
+            host: "192.0.2.20".to_owned(),
+            port: 8009,
+            model: "Chromecast".to_owned(),
+            profile: DeviceProfile::legacy_cast(),
+            online: true,
+        });
+
+        let api = Arc::new(Api::<MissingNode>::new(Options {
+            api_token: Some("secret-token".to_owned()),
+            chromecast: Some(Arc::clone(&mgr)),
+            ..Options::default()
+        }));
+        let server = api
+            .serve(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .expect("bind http server");
+        let base = server.url();
+        let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
+
+        let send = |method: Method, path: &str, token: Option<&str>, body: Option<Value>| {
+            let url = format!("{base}{path}");
+            let client = client.clone();
+            let token = token.map(str::to_owned);
+            async move {
+                let mut builder = Request::builder().method(method).uri(&url);
+                if let Some(t) = token {
+                    builder = builder.header("authorization", format!("Bearer {t}"));
+                }
+                let raw = match body {
+                    Some(v) => {
+                        builder = builder.header("content-type", "application/json");
+                        Bytes::from(v.to_string())
+                    }
+                    None => Bytes::new(),
+                };
+                let req = builder.body(Full::new(raw)).unwrap();
+                let res = client.request(req).await.unwrap();
+                let status = res.status().as_u16();
+                let headers = res.headers().clone();
+                let bytes = res.into_body().collect().await.unwrap().to_bytes();
+                (status, headers, String::from_utf8_lossy(&bytes).into_owned())
+            }
+        };
+
+        // 1. Receiver HTML & JS are public GET with CORS even when api_token is set.
+        let (st, headers, html) = send(Method::GET, "/v1/chromecast/receiver", None, None).await;
+        assert_eq!(st, 200);
+        assert_eq!(
+            headers
+                .get("access-control-allow-origin")
+                .and_then(|v| v.to_str().ok()),
+            Some("*")
+        );
+        assert!(html.contains("caf_receiver/v3/cast_receiver_framework.js"));
+
+        let (st, headers, js) = send(Method::GET, "/v1/chromecast/receiver.js", None, None).await;
+        assert_eq!(st, 200);
+        assert_eq!(
+            headers
+                .get("access-control-allow-origin")
+                .and_then(|v| v.to_str().ok()),
+            Some("*")
+        );
+        assert!(js.contains("urn:x-cast:com.peartube.probe"));
+
+        // 2. Devices & status endpoints return JSON.
+        let (st, _, body) = send(Method::GET, "/v1/chromecast/devices", None, None).await;
+        assert_eq!(st, 200);
+        let devs: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(devs["devices"].as_array().unwrap().len(), 1);
+        assert_eq!(devs["devices"][0]["id"], "gen2-http");
+
+        let (st, _, body) = send(Method::GET, "/v1/chromecast/status", None, None).await;
+        assert_eq!(st, 200);
+        let status_json: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(status_json["connected"], false);
+        assert_eq!(status_json["playerState"], "IDLE");
+
+        // 3. Mutations require owner auth when api_token is set.
+        let (st, _, _) = send(
+            Method::POST,
+            "/v1/chromecast/play",
+            None,
+            Some(json!({ "deviceId": "gen2-http", "url": "https://cdn.example/video.webm" })),
+        )
+        .await;
+        assert_eq!(st, 401);
+
+        // 4. Incompatible WebM-only play returns HTTP 422 with { error, formats, profile } and zero LOAD.
+        let (st, _, body) = send(
+            Method::POST,
+            "/v1/chromecast/play",
+            Some("secret-token"),
+            Some(json!({
+                "deviceId": "gen2-http",
+                "formats": [{
+                    "id": "248",
+                    "url": "https://cdn.example/video.webm",
+                    "ext": "webm",
+                    "vcodec": "vp09.00.40.08",
+                    "acodec": "opus",
+                    "height": 1080
+                }]
+            })),
+        )
+        .await;
+        assert_eq!(st, 422);
+        let err_json: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(err_json["error"], NOT_PLAYABLE_ERROR);
+        assert!(err_json["formats"].as_array().is_some_and(|a| a.len() == 1));
+        assert_eq!(err_json["profile"]["maxHeight"], 1080);
+        assert_eq!(err_json["profile"]["hls"], false);
+        assert_eq!(mgr.loads_sent(), 0);
+
+        // 5. Stop while idle succeeds cleanly.
+        let (st, _, body) = send(
+            Method::POST,
+            "/v1/chromecast/stop",
+            Some("secret-token"),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(st, 200);
+        let stop_json: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(stop_json["ok"], true);
+        assert_eq!(stop_json["stopped"], false);
+
+        server.close().await;
+    }
+}

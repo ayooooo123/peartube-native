@@ -21,8 +21,11 @@
 //! `docs/port-notes-cast.md` records the deliberate differences and what is deferred.
 
 pub mod adapters;
+pub mod castv2;
+pub mod chromecast;
 pub mod control;
 pub mod controller;
+pub mod device_profile;
 pub mod disk;
 pub mod http;
 pub mod mdns;
@@ -31,13 +34,20 @@ pub mod pairing;
 pub mod qr;
 pub mod receiver;
 pub mod records;
+pub mod source_resolver;
 pub mod state;
 pub mod stream_relay;
 pub mod traits;
 
 use std::fmt;
 
+pub use chromecast::{ChromecastDevice, ChromecastManager, ChromecastPlayError};
 pub use controller::{CastController, ControllerOptions};
+pub use device_profile::{DeviceProfile, profile_for_device};
+pub use source_resolver::{
+    FormatCandidate, FormatSummary, NOT_PLAYABLE_ERROR, ResolveError, ResolvedRendition,
+    resolve_for_profile,
+};
 pub use disk::{free_disk_bytes, reclaim_low_disk_receiver_storage, resolve_peer_storage};
 pub use pairing::{
     PairLimiter, ReceiverIdentity, code_from_bytes, generate_pair_code, normalize_pair_code,

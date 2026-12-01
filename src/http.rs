@@ -61,11 +61,13 @@ type HttpClient = Client<HttpConnector, Full<Bytes>>;
 static CLIENT: LazyLock<HttpClient> =
     LazyLock::new(|| Client::builder(TokioExecutor::new()).build_http());
 
-/// A failure that answers with `{"error": message}`; the status is the app's `err.status || 400`.
+/// A failure that answers with `{"error": message}` (or a structured JSON `body`); the status is
+/// the app's `err.status || 400`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HttpError {
     status: u16,
     message: String,
+    body: Option<Value>,
 }
 
 impl HttpError {
@@ -73,6 +75,15 @@ impl HttpError {
         Self {
             status,
             message: message.into(),
+            body: None,
+        }
+    }
+
+    pub fn with_body(status: u16, message: impl Into<String>, body: Value) -> Self {
+        Self {
+            status,
+            message: message.into(),
+            body: Some(body),
         }
     }
 
@@ -368,6 +379,7 @@ pub struct Options {
     pub acquirer: Option<Arc<dyn Acquirer>>,
     pub mirror: Option<Arc<dyn Mirror>>,
     pub cast: Option<Arc<dyn CastBridge>>,
+    pub chromecast: Option<Arc<crate::cast::chromecast::ChromecastManager>>,
     pub discover: Option<Arc<dyn DiscoverBridge>>,
     pub external: Option<Arc<crate::external::ExternalHost>>,
 }
@@ -426,6 +438,8 @@ pub struct Api<N: Node> {
     blob: Mutex<Option<BlobAddr>>,
     /// `state.cast`: the cast stack, set when the node opens and cleared when it closes.
     cast: Mutex<Option<Arc<dyn CastBridge>>>,
+    /// Google Cast (Chromecast) sender manager behind `/v1/chromecast/*`.
+    chromecast: Mutex<Option<Arc<crate::cast::chromecast::ChromecastManager>>>,
     web_cache: Mutex<HashMap<String, (Bytes, String)>>,
     sse: Arc<Mutex<Vec<mpsc::Sender<Bytes>>>>,
     /// Client address -> (query, when) of its newest global search.
@@ -438,12 +452,14 @@ impl<N: Node> Api<N> {
         let settings = options.settings.take();
         let blob = Mutex::new(options.blob.take());
         let cast = Mutex::new(options.cast.take());
+        let chromecast = Mutex::new(options.chromecast.take());
         Self {
             node: Mutex::new(None),
             options,
             settings,
             blob,
             cast,
+            chromecast,
             media_infos: Mutex::new(Vec::new()),
             downloads: Mutex::new(HashMap::new()),
             web_cache: Mutex::new(HashMap::new()),
@@ -481,6 +497,17 @@ impl<N: Node> Api<N> {
 
     fn cast(&self) -> Option<Arc<dyn CastBridge>> {
         self.cast.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub fn set_chromecast(&self, chromecast: Option<Arc<crate::cast::chromecast::ChromecastManager>>) {
+        *self.chromecast.lock().unwrap_or_else(|e| e.into_inner()) = chromecast;
+    }
+
+    fn chromecast(&self) -> Option<Arc<crate::cast::chromecast::ChromecastManager>> {
+        self.chromecast
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     fn blob(&self) -> Option<BlobAddr> {
@@ -647,6 +674,34 @@ impl<N: Node> Api<N> {
             return response;
         }
         if matches!(method, Method::GET | Method::HEAD)
+            && (path == "/v1/chromecast/receiver" || path == "/v1/chromecast/receiver.js")
+        {
+            let (content_type, raw) = if path == "/v1/chromecast/receiver" {
+                (
+                    "text/html; charset=utf-8",
+                    crate::cast::chromecast::RECEIVER_HTML.as_bytes(),
+                )
+            } else {
+                (
+                    "text/javascript; charset=utf-8",
+                    crate::cast::chromecast::RECEIVER_JS.as_bytes(),
+                )
+            };
+            let mut response = Response::new(if method == Method::HEAD {
+                empty_body()
+            } else {
+                Full::new(Bytes::from_static(raw))
+                    .map_err(|e| match e {})
+                    .boxed_unsync()
+            });
+            let headers = response.headers_mut();
+            cors(headers);
+            headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+            headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+            headers.insert(header::CONTENT_LENGTH, HeaderValue::from(raw.len()));
+            return response;
+        }
+        if matches!(method, Method::GET | Method::HEAD)
             && (path == "/web/peartube_web.wasm" || path == "/web/player-worker.js")
         {
             return self.web_route(
@@ -783,7 +838,13 @@ impl<N: Node> Api<N> {
                 (StatusCode::NOT_FOUND, json!({"error": "not found"}))
             }
             Ok(Some(payload)) => (StatusCode::OK, payload),
-            Err(error) => (status(error.status()), json!({"error": error.message})),
+            Err(error) => {
+                let code = status(error.status());
+                let body = error
+                    .body
+                    .unwrap_or_else(|| json!({"error": error.message}));
+                (code, body)
+            }
         };
         json_response(payload.0, &payload.1, restricted)
     }
@@ -1805,6 +1866,56 @@ impl<N: Node> Api<N> {
                     .cast_stop(&self.read_body(req.body).await?)
                     .await
                     .map(Some);
+            }
+        }
+        if let Some(chromecast) = self.chromecast()
+            && path.starts_with("/v1/chromecast/")
+        {
+            if *method == Method::GET && path == "/v1/chromecast/devices" {
+                return Ok(Some(json!({ "devices": chromecast.devices() })));
+            }
+            if *method == Method::POST && path == "/v1/chromecast/discover" {
+                let body = self.read_body(req.body).await?;
+                let timeout_ms = body.get("timeoutMs").and_then(Value::as_u64);
+                let devices = chromecast.discover(timeout_ms).await;
+                return Ok(Some(json!({ "devices": devices })));
+            }
+            if *method == Method::GET && path == "/v1/chromecast/status" {
+                return Ok(Some(chromecast.status().await));
+            }
+            if *method == Method::POST && path == "/v1/chromecast/play" {
+                let body = self.read_body(req.body).await?;
+                let origin = Self::request_origin(req.headers, req.remote);
+                return chromecast
+                    .play(&body, origin.as_deref())
+                    .await
+                    .map(Some)
+                    .map_err(|err| {
+                        let code = err.status();
+                        let json_body = err.to_json_body();
+                        let msg = json_body
+                            .get("error")
+                            .and_then(Value::as_str)
+                            .unwrap_or("Chromecast playback failed")
+                            .to_owned();
+                        HttpError::with_body(code, msg, json_body)
+                    });
+            }
+            if *method == Method::POST && path == "/v1/chromecast/control" {
+                let body = self.read_body(req.body).await?;
+                return chromecast
+                    .control(&body)
+                    .await
+                    .map(Some)
+                    .map_err(|(code, msg)| HttpError::new(code, msg));
+            }
+            if *method == Method::POST && path == "/v1/chromecast/stop" {
+                let body = self.read_body(req.body).await?;
+                return chromecast
+                    .stop(&body)
+                    .await
+                    .map(Some)
+                    .map_err(|(code, msg)| HttpError::new(code, msg));
             }
         }
         if *method == Method::GET && path == "/manifest.json" {

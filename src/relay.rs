@@ -337,6 +337,7 @@ impl Relay {
                 acquirer: Some(Arc::new(AcquirerBridge(weak.clone()))),
                 mirror: Some(Arc::new(MirrorBridge(weak.clone()))),
                 cast: None,
+                chromecast: Some(Arc::new(crate::cast::chromecast::ChromecastManager::new())),
                 discover: Some(crate::discover::DiscoverHost::open(
                     &storage,
                     allow_private_urls,

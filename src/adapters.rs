@@ -506,6 +506,7 @@ impl ApiServerTrait<CoreNode> for LoopbackApi {
             })),
             acquirer: Some(Arc::new(PeerAcquirer(acquirer.clone()))),
             mirror: Some(Arc::new(PeerMirror(mirror.clone()))),
+            chromecast: Some(Arc::new(crate::cast::chromecast::ChromecastManager::new())),
             discover: Some(discover),
             external: Some(external.clone()),
             ..Options::default()
