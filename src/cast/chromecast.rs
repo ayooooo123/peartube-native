@@ -1021,6 +1021,24 @@ pub fn parse_ssdp_response(raw: &str, peer_ip: Option<IpAddr>) -> Option<Chromec
     })
 }
 
+fn private_lan_ipv4_addrs() -> Vec<Ipv4Addr> {
+    let mut out = Vec::new();
+    if let Ok(ifaces) = if_addrs::get_if_addrs() {
+        for iface in ifaces {
+            if iface.is_loopback() {
+                continue;
+            }
+            if let if_addrs::IfAddr::V4(v4) = iface.addr {
+                let ip = v4.ip;
+                if ip.is_private() && !out.contains(&ip) {
+                    out.push(ip);
+                }
+            }
+        }
+    }
+    out
+}
+
 async fn run_mdns_probe(timeout: Duration) -> Vec<ChromecastDevice> {
     let Ok(raw) = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)) else {
         return Vec::new();
@@ -1040,7 +1058,15 @@ async fn run_mdns_probe(timeout: Duration) -> Vec<ChromecastDevice> {
     };
     let query = build_mdns_googlecast_query();
     let dest = SocketAddr::V4(SocketAddrV4::new(MDNS_GROUP, MDNS_PORT));
-    let _ = sock.send_to(&query, dest).await;
+    let lan_ips = private_lan_ipv4_addrs();
+    if lan_ips.is_empty() {
+        let _ = sock.send_to(&query, dest).await;
+    } else {
+        for ip in &lan_ips {
+            let _ = socket2::SockRef::from(&sock).set_multicast_if_v4(ip);
+            let _ = sock.send_to(&query, dest).await;
+        }
+    }
 
     let mut found = Vec::new();
     let mut buf = [0u8; 8192];
@@ -1066,7 +1092,15 @@ async fn run_ssdp_probe(timeout: Duration) -> Vec<ChromecastDevice> {
         return Vec::new();
     };
     let dest = SocketAddr::V4(SocketAddrV4::new(SSDP_GROUP, SSDP_PORT));
-    let _ = sock.send_to(build_ssdp_search_packet(), dest).await;
+    let lan_ips = private_lan_ipv4_addrs();
+    if lan_ips.is_empty() {
+        let _ = sock.send_to(build_ssdp_search_packet(), dest).await;
+    } else {
+        for ip in &lan_ips {
+            let _ = socket2::SockRef::from(&sock).set_multicast_if_v4(ip);
+            let _ = sock.send_to(build_ssdp_search_packet(), dest).await;
+        }
+    }
 
     let mut found = Vec::new();
     let mut buf = [0u8; 4096];
