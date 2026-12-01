@@ -910,10 +910,15 @@ impl Channel {
             .append(vec![Bytes::from(text.into_bytes())], !writable)
             .await
             .map_err(|error| ChannelError(error.to_string()))?;
-        self.auto
-            .updated()
-            .await
-            .map_err(|error| ChannelError(error.to_string()))?;
+        if writable {
+            self.auto
+                .updated()
+                .await
+                .map_err(|error| ChannelError(error.to_string()))?;
+        } else {
+            let _ = tokio::time::timeout(Duration::from_secs(5), self.auto.updated()).await;
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
             if self.auto.local.length() > before {
                 break;
@@ -923,8 +928,11 @@ impl Channel {
                     "Node closed before the write was durable".into(),
                 ));
             }
+            if !writable && tokio::time::Instant::now() >= deadline {
+                break;
+            }
             tokio::time::sleep(WRITE_POLL).await;
-            let _ = self.auto.update().await;
+            let _ = tokio::time::timeout(APPLIED_TIMEOUT, self.auto.update()).await;
         }
         self.sync_writer_cores().await;
         Ok(())

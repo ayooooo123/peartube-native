@@ -56,7 +56,13 @@ fn node_json_shapes() {
         json!({"channel":"key","writer":"key","role":null,"writable":false,"mnemonicSet":false,"writers":[writer],"epoch":1}),
     );
     roundtrip::<Identity>(
-        json!({"channel":"key","writer":"key","role":"owner","writable":true,"mnemonicSet":true,"mnemonic":"","writers":[],"epoch":1,"epochKey":"key","accessUri":"pear://access"}),
+        json!({"channel":"key","writer":"key","role":"owner","writable":true,"mnemonicSet":true,"vaultConfigured":true,"vaultLocked":false,"writers":[],"epoch":1,"epochKey":"key","accessUri":"pear://access"}),
+    );
+    roundtrip::<RecoveryPhrase>(
+        json!({"mnemonic":"abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about","channelKey":"key","accountKey":"acc"}),
+    );
+    roundtrip::<PairJoinResult>(
+        json!({"paired":true,"sasCode":"1234","masterSeed":"aa","channelKey":"key","accountKey":"acc","inviterName":"Relay","reopenNeeded":false}),
     );
     roundtrip::<Grant>(json!({"granted":true,"writer":"key","role":"writer","alias":""}));
     roundtrip::<Revoke>(json!({"revoked":true,"writer":"key","purgeEntries":false}));
@@ -89,8 +95,29 @@ fn node_json_shapes() {
         json!({"event":"sources","sources":[{"key":"key","kind":"channel","alias":""}]}),
         json!({"event":"cast","cast":{"receivers":[],"session":null,"receiverMode":null}}),
         json!({"event":"receiverCommand","command":{"seq":1,"action":"pause"}}),
+        json!({"event":"account"}),
         json!({"event":"fatal","error":"failure"}),
     ] {
         roundtrip::<WorkerEvent>(event);
     }
+    roundtrip::<AccountSyncStatus>(
+        json!({"open":true,"writable":true,"blindMirror":false,"accountKey":"key","authenticatedPeers":1,"recordCount":2,"lastSyncAt":123}),
+    );
+    roundtrip::<AccountPutResult>(json!({"key":"music:state","slotKey":"aa","rev":1,"ts":100}));
+    roundtrip::<AccountDeleteResult>(
+        json!({"key":"music:state","slotKey":"aa","rev":2,"ts":101,"deleted":true}),
+    );
+    roundtrip::<AccountState>(json!({
+        "sources": [],
+        "metaSources": [],
+        "watchHistory": {},
+        "musicState": null,
+        "discoverCreators": [],
+        "accessKeys": {},
+        "soulseek": null,
+        "visitedShelves": [],
+        "networkPrefs": null,
+        "albumArt": {},
+        "raw": {}
+    }));
 }

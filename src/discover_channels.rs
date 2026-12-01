@@ -1,0 +1,1394 @@
+//! InnerTube YouTube search + channel browsing, plus native Rumble video playback
+//! via Rumble's public oEmbed and embedJS endpoints (`src/discover-channels.js`).
+
+use std::collections::HashSet;
+
+use hyper::Method;
+use serde_json::{Map, Value, json};
+
+use crate::discover_platforms::{
+    DEFAULT_YT_API_BASE, DirectStream, DirectSubtitle, DirectVideoResolution, PlatformCreator,
+    acquire_id_for, extract_youtube_video_id, fetch_youtube_innertube_player, is_youtube_video_id,
+};
+use crate::external::http_client::{HttpFetchOptions, RequestBody, http_fetch_bytes};
+use crate::http::HttpError;
+
+const YT_WEB_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const YT_VIDEOS_TAB_PARAMS: &str = "EgZ2aWRlb3PyBgQKAjoA";
+const TIMEOUT_MS: u64 = 12_000;
+
+pub const DEFAULT_RUMBLE_SITE: &str = "https://rumble.com";
+pub const RUMBLE_CHALLENGE_ERROR: &str = "Rumble search and channel pages are gated by a Cloudflare challenge. Paste or share any Rumble video link to play it directly.";
+
+#[derive(Debug, Clone, Default)]
+pub struct YoutubeSearchResult {
+    pub creators: Vec<Value>,
+    pub items: Vec<Value>,
+}
+
+#[derive(Debug, Clone)]
+pub struct YoutubeChannelPage {
+    pub creator: PlatformCreator,
+    pub items: Vec<Value>,
+}
+
+fn truncate_chars(s: &str, max: usize) -> String {
+    s.chars().take(max).collect()
+}
+
+fn percent_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for b in input.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(&mut out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+fn text_runs(node: Option<&Value>) -> String {
+    let Some(node) = node else {
+        return String::new();
+    };
+    if let Some(s) = node.get("simpleText").and_then(Value::as_str) {
+        return s.to_owned();
+    }
+    if let Some(runs) = node.get("runs").and_then(Value::as_array) {
+        let mut out = String::new();
+        for r in runs {
+            if let Some(t) = r.get("text").and_then(Value::as_str) {
+                out.push_str(t);
+            }
+        }
+        return out;
+    }
+    String::new()
+}
+
+fn parse_clock_to_sec(raw: &str) -> Option<u64> {
+    let parts: Vec<u64> = raw
+        .trim()
+        .split(':')
+        .map(|p| p.parse::<u64>().ok())
+        .collect::<Option<Vec<_>>>()?;
+    if parts.len() < 2 || parts.len() > 3 {
+        return None;
+    }
+    Some(parts.into_iter().fold(0u64, |acc, n| acc * 60 + n))
+}
+
+fn is_clock_text(s: &str) -> bool {
+    let parts: Vec<&str> = s.split(':').collect();
+    match parts.as_slice() {
+        [m, sec] => {
+            (1..=2).contains(&m.len())
+                && m.bytes().all(|b| b.is_ascii_digit())
+                && sec.len() == 2
+                && sec.bytes().all(|b| b.is_ascii_digit())
+        }
+        [h, m, sec] => {
+            (1..=2).contains(&h.len())
+                && h.bytes().all(|b| b.is_ascii_digit())
+                && m.len() == 2
+                && m.bytes().all(|b| b.is_ascii_digit())
+                && sec.len() == 2
+                && sec.bytes().all(|b| b.is_ascii_digit())
+        }
+        _ => false,
+    }
+}
+
+fn fix_url(raw: &str) -> String {
+    let s = raw.trim();
+    if s.is_empty() {
+        String::new()
+    } else if s.starts_with("//") {
+        format!("https:{s}")
+    } else {
+        s.to_owned()
+    }
+}
+
+fn is_uc_channel_id(s: &str) -> bool {
+    let Some(rest) = s.strip_prefix("UC") else {
+        return false;
+    };
+    (20..=30).contains(&rest.len())
+        && rest
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn value_as_u64(v: Option<&Value>) -> Option<u64> {
+    match v? {
+        Value::Number(n) => n.as_u64().or_else(|| {
+            n.as_f64()
+                .filter(|f| f.is_finite() && *f >= 0.0)
+                .map(|f| f.round() as u64)
+        }),
+        Value::String(s) => s
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|f| f.is_finite() && *f >= 0.0)
+            .map(|f| f.round() as u64),
+        _ => None,
+    }
+}
+
+/// Detects Cloudflare 403 challenge responses (header `cf-mitigated: challenge` or interstitial body).
+pub fn is_cloudflare_challenge(status: u16, headers: &[(String, String)], body: &str) -> bool {
+    if status != 403 {
+        return false;
+    }
+    if headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("cf-mitigated") && v.to_ascii_lowercase().contains("challenge")
+    }) {
+        return true;
+    }
+    let prefix: String = body.chars().take(2048).collect();
+    let low = prefix.to_ascii_lowercase();
+    low.contains("just a moment")
+        || low.contains("challenges.cloudflare.com")
+        || low.contains("_cf_chl_opt")
+}
+
+async fn yt_post(
+    endpoint: &str,
+    mut payload: Map<String, Value>,
+    api_base: &str,
+    allow_private: bool,
+) -> Result<Value, HttpError> {
+    payload.insert(
+        "context".to_owned(),
+        json!({
+            "client": {
+                "clientName": "WEB",
+                "clientVersion": "2.20250101.00.00",
+                "hl": "en",
+                "gl": "US"
+            }
+        }),
+    );
+    let url = format!(
+        "{}/youtubei/v1/{endpoint}?prettyPrint=false",
+        api_base.trim_end_matches('/')
+    );
+    let res = http_fetch_bytes(
+        &url,
+        HttpFetchOptions {
+            method: Method::POST,
+            headers: vec![
+                ("content-type".to_owned(), "application/json".to_owned()),
+                ("user-agent".to_owned(), YT_WEB_UA.to_owned()),
+                ("origin".to_owned(), "https://www.youtube.com".to_owned()),
+            ],
+            body: RequestBody::Json(Value::Object(payload)),
+            timeout_ms: TIMEOUT_MS,
+            max_bytes: 4 * 1024 * 1024,
+            allow_private,
+        },
+    )
+    .await
+    .map_err(|e| HttpError::new(if e.status > 0 { e.status } else { 502 }, e.message))?;
+
+    if !(200..300).contains(&res.status) {
+        return Err(HttpError::new(
+            502,
+            format!("YouTube {endpoint} answered {}", res.status),
+        ));
+    }
+    serde_json::from_slice(&res.body)
+        .map_err(|_| HttpError::new(502, format!("YouTube {endpoint} returned invalid JSON")))
+}
+
+fn parse_yt_channel_renderer(
+    c: Option<&Value>,
+    register_thumb: &(dyn Fn(&str) -> String + Sync),
+) -> Option<Value> {
+    let c = c?;
+    let cid = c.get("channelId").and_then(Value::as_str)?.trim();
+    if !is_uc_channel_id(cid) {
+        return None;
+    }
+    let title_raw = text_runs(c.get("title"));
+    let name = truncate_chars(title_raw.trim(), 120);
+    let name = if name.is_empty() {
+        cid.to_owned()
+    } else {
+        name
+    };
+    let base = c
+        .pointer("/navigationEndpoint/browseEndpoint/canonicalBaseUrl")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let sub_count_text = text_runs(c.get("subscriberCountText")).trim().to_owned();
+    let handle = if let Some(rest) = base.strip_prefix("/@") {
+        format!("@{rest}")
+    } else if sub_count_text.starts_with('@') {
+        sub_count_text.clone()
+    } else {
+        String::new()
+    };
+    let vid_count_text = text_runs(c.get("videoCountText")).trim().to_owned();
+    let sub_raw = if !vid_count_text.is_empty() {
+        vid_count_text
+    } else {
+        sub_count_text.clone()
+    };
+    let subscriber_text = if sub_raw.to_ascii_lowercase().contains("subscriber") {
+        sub_raw
+    } else if sub_count_text.to_ascii_lowercase().contains("subscriber") {
+        sub_count_text
+    } else {
+        String::new()
+    };
+    let raw_avatar = fix_url(
+        c.pointer("/thumbnail/thumbnails")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.last())
+            .and_then(|t| t.get("url"))
+            .and_then(Value::as_str)
+            .unwrap_or(""),
+    );
+    Some(json!({
+        "id": format!("youtube:{cid}"),
+        "source": "youtube",
+        "handle": handle,
+        "name": name,
+        "url": format!("https://www.youtube.com/channel/{cid}"),
+        "channelId": cid,
+        "avatar": if raw_avatar.is_empty() { String::new() } else { register_thumb(&raw_avatar) },
+        "subscriberText": subscriber_text,
+        "followedAt": 0,
+        "followed": false,
+    }))
+}
+
+fn parse_yt_video_renderer(
+    v: Option<&Value>,
+    register_thumb: &(dyn Fn(&str) -> String + Sync),
+    fallback_creator: Option<&PlatformCreator>,
+) -> Option<Value> {
+    let v = v?;
+    let vid = v.get("videoId").and_then(Value::as_str)?.trim();
+    if !is_youtube_video_id(vid) {
+        return None;
+    }
+    let title_raw = text_runs(v.get("title"));
+    let title = truncate_chars(title_raw.trim(), 300);
+    let title = if title.is_empty() {
+        vid.to_owned()
+    } else {
+        title
+    };
+    let owner_run = v
+        .pointer("/ownerText/runs/0")
+        .or_else(|| v.pointer("/longBylineText/runs/0"))
+        .or_else(|| v.pointer("/shortBylineText/runs/0"));
+    let cid = owner_run
+        .and_then(|r| r.pointer("/navigationEndpoint/browseEndpoint/browseId"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            fallback_creator
+                .map(|c| c.channel_id.as_str())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or("");
+    let author = truncate_chars(
+        owner_run
+            .and_then(|r| r.get("text"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                fallback_creator
+                    .map(|c| c.name.as_str())
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or("YouTube"),
+        120,
+    );
+    let raw_thumb = fix_url(
+        v.pointer("/thumbnail/thumbnails")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.last())
+            .and_then(|t| t.get("url"))
+            .and_then(Value::as_str)
+            .unwrap_or(&format!("https://i.ytimg.com/vi/{vid}/hqdefault.jpg")),
+    );
+    let url = format!("https://www.youtube.com/watch?v={vid}");
+    let creator_url = if is_uc_channel_id(cid) {
+        format!("https://www.youtube.com/channel/{cid}")
+    } else if let Some(fc) = fallback_creator.filter(|c| !c.url.is_empty()) {
+        fc.url.clone()
+    } else {
+        url.clone()
+    };
+    let creator_id = if !cid.is_empty() {
+        format!("youtube:{cid}")
+    } else if let Some(fc) = fallback_creator {
+        fc.id.clone()
+    } else {
+        String::new()
+    };
+    Some(json!({
+        "id": format!("youtube:{vid}"),
+        "source": "youtube",
+        "kind": "video",
+        "itemId": vid,
+        "title": title,
+        "creatorId": creator_id,
+        "creatorName": author,
+        "creatorUrl": creator_url,
+        "url": url,
+        "thumbnail": register_thumb(&raw_thumb),
+        "duration": parse_clock_to_sec(&text_runs(v.get("lengthText"))),
+        "publishedAt": 0,
+        "acquireId": acquire_id_for("youtube", &url),
+        "audioOnly": false,
+        "music": Value::Null,
+        "inLibrary": false,
+    }))
+}
+
+fn parse_yt_channel_lockup(
+    lm: Option<&Value>,
+    register_thumb: &(dyn Fn(&str) -> String + Sync),
+    creator: &PlatformCreator,
+) -> Option<Value> {
+    let lm = lm?;
+    if let Some(ct) = lm.get("contentType").and_then(Value::as_str)
+        && ct != "LOCKUP_CONTENT_TYPE_VIDEO"
+    {
+        return None;
+    }
+    let vid = lm.get("contentId").and_then(Value::as_str)?.trim();
+    if !is_youtube_video_id(vid) {
+        return None;
+    }
+    let title_raw = lm
+        .pointer("/metadata/lockupMetadataViewModel/title/content")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let title = if title_raw.is_empty() {
+        vid.to_owned()
+    } else {
+        truncate_chars(title_raw, 300)
+    };
+    let raw_thumb = fix_url(
+        lm.pointer("/contentImage/thumbnailViewModel/image/sources")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.last())
+            .and_then(|s| s.get("url"))
+            .and_then(Value::as_str)
+            .unwrap_or(&format!("https://i.ytimg.com/vi/{vid}/hqdefault.jpg")),
+    );
+    let mut dur_text = String::new();
+    if let Some(overlays) = lm
+        .pointer("/contentImage/thumbnailViewModel/overlays")
+        .and_then(Value::as_array)
+    {
+        'outer: for ov in overlays {
+            let badges = ov
+                .pointer("/thumbnailBottomOverlayViewModel/badges")
+                .or_else(|| ov.pointer("/thumbnailOverlayBadgeViewModel/thumbnailBadges"))
+                .and_then(Value::as_array);
+            if let Some(badges) = badges {
+                for b in badges {
+                    let t = b
+                        .pointer("/thumbnailBadgeViewModel/text")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim();
+                    if is_clock_text(t) {
+                        dur_text = t.to_owned();
+                        break 'outer;
+                    }
+                }
+            }
+        }
+    }
+    let url = format!("https://www.youtube.com/watch?v={vid}");
+    Some(json!({
+        "id": format!("youtube:{vid}"),
+        "source": "youtube",
+        "kind": "video",
+        "itemId": vid,
+        "title": title,
+        "creatorId": creator.id,
+        "creatorName": creator.name,
+        "creatorUrl": creator.url,
+        "url": url,
+        "thumbnail": register_thumb(&raw_thumb),
+        "duration": parse_clock_to_sec(&dur_text),
+        "publishedAt": 0,
+        "acquireId": acquire_id_for("youtube", &url),
+        "audioOnly": false,
+        "music": Value::Null,
+        "inLibrary": false,
+    }))
+}
+
+pub(crate) fn parse_youtube_search_json(
+    data: &Value,
+    limit: usize,
+    register_thumb: &(dyn Fn(&str) -> String + Sync),
+) -> YoutubeSearchResult {
+    let sections = data
+        .pointer(
+            "/contents/twoColumnSearchResultsRenderer/primaryContents/sectionListRenderer/contents",
+        )
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let mut creators = Vec::new();
+    let mut items = Vec::new();
+    let mut seen_ch = HashSet::new();
+    let mut seen_vid = HashSet::new();
+
+    for sec in sections {
+        let entries = sec
+            .pointer("/itemSectionRenderer/contents")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        for entry in entries {
+            if let Some(ch_node) = entry.get("channelRenderer") {
+                if let Some(ch) = parse_yt_channel_renderer(Some(ch_node), register_thumb) {
+                    let cid = ch
+                        .get("channelId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    if !cid.is_empty() && seen_ch.insert(cid) {
+                        creators.push(ch);
+                    }
+                }
+            } else if let Some(vid_node) = entry.get("videoRenderer")
+                && items.len() < limit
+                && let Some(it) = parse_yt_video_renderer(Some(vid_node), register_thumb, None)
+            {
+                let item_id = it
+                    .get("itemId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                if !item_id.is_empty() && seen_vid.insert(item_id) {
+                    items.push(it);
+                }
+            }
+        }
+    }
+
+    creators.truncate(8);
+    YoutubeSearchResult { creators, items }
+}
+
+/// Searches YouTube via InnerTube `WEB` `search`, returning real `channelRenderer` creators and `videoRenderer` videos.
+pub async fn search_youtube_innertube(
+    query: &str,
+    limit: usize,
+    api_base: &str,
+    allow_private: bool,
+    register_thumb: &(dyn Fn(&str) -> String + Sync),
+) -> Result<YoutubeSearchResult, HttpError> {
+    let mut payload = Map::new();
+    payload.insert("query".to_owned(), Value::String(query.to_owned()));
+    let data = yt_post("search", payload, api_base, allow_private).await?;
+    Ok(parse_youtube_search_json(&data, limit, register_thumb))
+}
+
+fn extract_channel_id_from_path(raw: &str) -> Option<String> {
+    let low = raw.to_ascii_lowercase();
+    let pos = low.find("/channel/")?;
+    let start = pos + "/channel/".len();
+    let rest = raw.get(start..)?;
+    let end = rest
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+        .unwrap_or(rest.len());
+    let cand = &rest[..end];
+    is_uc_channel_id(cand).then(|| cand.to_owned())
+}
+
+/// Resolves any YouTube channel ID, `/channel/UC...`, `@handle`, vanity URL, or watch video link into a `UC...` channel ID.
+pub async fn resolve_youtube_channel_id_innertube(
+    raw_input: &str,
+    api_base: &str,
+    allow_private: bool,
+) -> Result<String, HttpError> {
+    let s = raw_input.trim();
+    if is_uc_channel_id(s) {
+        return Ok(s.to_owned());
+    }
+    if let Some(cid) = extract_channel_id_from_path(s) {
+        return Ok(cid);
+    }
+    if let Some(vid) = extract_youtube_video_id(s) {
+        let player = fetch_youtube_innertube_player(&vid, api_base, allow_private).await?;
+        if let Some(cid) = player
+            .pointer("/videoDetails/channelId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|c| is_uc_channel_id(c))
+        {
+            return Ok(cid.to_owned());
+        }
+    }
+    let target_url = if s.starts_with('@') {
+        format!("https://www.youtube.com/{s}")
+    } else {
+        s.to_owned()
+    };
+    let mut payload = Map::new();
+    payload.insert("url".to_owned(), Value::String(target_url));
+    let resolved = yt_post("navigation/resolve_url", payload, api_base, allow_private).await?;
+    if let Some(cid) = resolved
+        .pointer("/endpoint/browseEndpoint/browseId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|c| is_uc_channel_id(c))
+    {
+        return Ok(cid.to_owned());
+    }
+    Err(HttpError::new(400, "Could not resolve YouTube channel ID"))
+}
+
+fn extract_page_header_meta(data: &Value) -> (String, String, String) {
+    let ph = data.pointer("/header/pageHeaderRenderer/content/pageHeaderViewModel");
+    let banner_url = fix_url(
+        ph.and_then(|p| p.pointer("/banner/imageBannerViewModel/image/sources"))
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.last())
+            .and_then(|s| s.get("url"))
+            .and_then(Value::as_str)
+            .unwrap_or(""),
+    );
+    let mut handle = String::new();
+    let mut subscriber_text = String::new();
+    if let Some(rows) = ph
+        .and_then(|p| p.pointer("/metadata/contentMetadataViewModel/metadataRows"))
+        .and_then(Value::as_array)
+    {
+        for row in rows {
+            if let Some(parts) = row.get("metadataParts").and_then(Value::as_array) {
+                for part in parts {
+                    let txt = part
+                        .pointer("/text/content")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim();
+                    if handle.is_empty() && txt.starts_with('@') {
+                        handle = txt.to_owned();
+                    }
+                    if subscriber_text.is_empty() && txt.to_ascii_lowercase().contains("subscriber")
+                    {
+                        subscriber_text = txt.to_owned();
+                    }
+                }
+            }
+        }
+    }
+    (banner_url, handle, subscriber_text)
+}
+
+fn extract_vanity_handle(vanity: &str) -> String {
+    let Some(pos) = vanity.find('@') else {
+        return String::new();
+    };
+    let rest = vanity.get(pos..).unwrap_or("");
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    rest.get(..end).unwrap_or("").to_owned()
+}
+
+pub(crate) fn parse_youtube_channel_browse_json(
+    channel_id: &str,
+    data: &Value,
+    limit: usize,
+    register_thumb: &(dyn Fn(&str) -> String + Sync),
+) -> YoutubeChannelPage {
+    let meta = data.pointer("/metadata/channelMetadataRenderer");
+    let (banner_url, hdr_handle, subscriber_text) = extract_page_header_meta(data);
+    let vanity = meta
+        .and_then(|m| m.get("vanityChannelUrl"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let handle = if !hdr_handle.is_empty() {
+        hdr_handle
+    } else {
+        extract_vanity_handle(vanity)
+    };
+    let avatar_url = fix_url(
+        meta.and_then(|m| m.pointer("/avatar/thumbnails"))
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.last())
+            .and_then(|t| t.get("url"))
+            .and_then(Value::as_str)
+            .unwrap_or(""),
+    );
+    let name = truncate_chars(
+        meta.and_then(|m| m.get("title"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| (!handle.is_empty()).then_some(handle.as_str()))
+            .unwrap_or(channel_id),
+        120,
+    );
+    let creator = PlatformCreator {
+        id: format!("youtube:{channel_id}"),
+        source: "youtube".to_owned(),
+        handle,
+        name,
+        url: format!("https://www.youtube.com/channel/{channel_id}"),
+        channel_id: channel_id.to_owned(),
+        avatar_url,
+        banner_url,
+        description: truncate_chars(
+            meta.and_then(|m| m.get("description"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim(),
+            2000,
+        ),
+        subscriber_text,
+    };
+
+    let tabs = data
+        .pointer("/contents/twoColumnBrowseResultsRenderer/tabs")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let mut items = Vec::new();
+    let mut seen = HashSet::new();
+
+    for tab in tabs {
+        let grid = tab
+            .pointer("/tabRenderer/content/richGridRenderer/contents")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        for entry in grid {
+            let content = entry.pointer("/richItemRenderer/content");
+            let item = parse_yt_channel_lockup(
+                content.and_then(|c| c.get("lockupViewModel")),
+                register_thumb,
+                &creator,
+            )
+            .or_else(|| {
+                parse_yt_video_renderer(
+                    content.and_then(|c| {
+                        c.get("videoRenderer")
+                            .or_else(|| c.get("gridVideoRenderer"))
+                    }),
+                    register_thumb,
+                    Some(&creator),
+                )
+            });
+            let Some(item) = item else {
+                continue;
+            };
+            let item_id = item
+                .get("itemId")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            if item_id.is_empty() || !seen.insert(item_id) {
+                continue;
+            }
+            items.push(item);
+            if items.len() >= limit {
+                break;
+            }
+        }
+        if !items.is_empty() {
+            break;
+        }
+    }
+
+    YoutubeChannelPage { creator, items }
+}
+
+/// Fetches a YouTube channel's metadata (`banner`, `@handle`, `subscriberText`) and Videos tab grid via InnerTube `browse`.
+pub async fn fetch_youtube_channel_page(
+    raw_input: &str,
+    limit: usize,
+    api_base: &str,
+    allow_private: bool,
+    register_thumb: &(dyn Fn(&str) -> String + Sync),
+) -> Result<YoutubeChannelPage, HttpError> {
+    let channel_id =
+        resolve_youtube_channel_id_innertube(raw_input, api_base, allow_private).await?;
+    let mut payload = Map::new();
+    payload.insert("browseId".to_owned(), Value::String(channel_id.clone()));
+    payload.insert(
+        "params".to_owned(),
+        Value::String(YT_VIDEOS_TAB_PARAMS.to_owned()),
+    );
+    let data = yt_post("browse", payload, api_base, allow_private).await?;
+    Ok(parse_youtube_channel_browse_json(
+        &channel_id,
+        &data,
+        limit,
+        register_thumb,
+    ))
+}
+
+// --- Native Rumble Video Playback (oEmbed + embedJS) ---
+
+fn extract_rumble_embed_id(text: &str) -> Option<String> {
+    let low = text.to_ascii_lowercase();
+    let mut cur = 0usize;
+    while let Some(rel) = low.get(cur..).and_then(|s| s.find("/embed/")) {
+        let start = cur + rel + "/embed/".len();
+        cur = start;
+        let Some(rest) = text.get(start..) else {
+            break;
+        };
+        if !rest
+            .as_bytes()
+            .first()
+            .is_some_and(|b| b.eq_ignore_ascii_case(&b'v'))
+        {
+            continue;
+        }
+        let end = rest
+            .find(|c: char| !c.is_ascii_alphanumeric())
+            .unwrap_or(rest.len());
+        if end >= 2 {
+            return Some(rest[..end].to_owned());
+        }
+    }
+    None
+}
+
+pub async fn resolve_rumble_video(
+    raw_url: &str,
+    site_origin: &str,
+    allow_private: bool,
+) -> Result<DirectVideoResolution, HttpError> {
+    let origin = site_origin.trim_end_matches('/');
+    let mut embed_id = extract_rumble_embed_id(raw_url).unwrap_or_default();
+    let mut oembed: Option<Value> = None;
+
+    if embed_id.is_empty() {
+        let oe_url = format!(
+            "{origin}/api/Media/oembed.json?url={}",
+            percent_encode(raw_url)
+        );
+        let oe_res = http_fetch_bytes(
+            &oe_url,
+            HttpFetchOptions {
+                method: Method::GET,
+                headers: vec![("accept".to_owned(), "application/json".to_owned())],
+                body: RequestBody::None,
+                timeout_ms: TIMEOUT_MS,
+                max_bytes: 512 * 1024,
+                allow_private,
+            },
+        )
+        .await
+        .map_err(|e| HttpError::new(if e.status > 0 { e.status } else { 502 }, e.message))?;
+
+        let oe_text = String::from_utf8_lossy(&oe_res.body);
+        if is_cloudflare_challenge(oe_res.status, &oe_res.headers, &oe_text) {
+            return Err(HttpError::new(403, RUMBLE_CHALLENGE_ERROR));
+        }
+        if !(200..300).contains(&oe_res.status) {
+            return Err(HttpError::new(
+                if oe_res.status == 404 { 404 } else { 502 },
+                format!("Rumble oEmbed answered {}", oe_res.status),
+            ));
+        }
+        let parsed: Value = serde_json::from_slice(&oe_res.body).unwrap_or(Value::Null);
+        if let Some(html) = parsed.get("html").and_then(Value::as_str)
+            && let Some(found) = extract_rumble_embed_id(html)
+        {
+            embed_id = found;
+        }
+        oembed = Some(parsed);
+    }
+
+    if embed_id.is_empty() {
+        return Err(HttpError::new(
+            404,
+            "Could not find a Rumble embed ID for that link",
+        ));
+    }
+
+    let js_url = format!(
+        "{origin}/embedJS/u3/?request=video&ver=2&v={}",
+        percent_encode(&embed_id)
+    );
+    let res = http_fetch_bytes(
+        &js_url,
+        HttpFetchOptions {
+            method: Method::GET,
+            headers: vec![("accept".to_owned(), "application/json".to_owned())],
+            body: RequestBody::None,
+            timeout_ms: TIMEOUT_MS,
+            max_bytes: 2 * 1024 * 1024,
+            allow_private,
+        },
+    )
+    .await
+    .map_err(|e| HttpError::new(if e.status > 0 { e.status } else { 502 }, e.message))?;
+
+    let text = String::from_utf8_lossy(&res.body);
+    if is_cloudflare_challenge(res.status, &res.headers, &text) {
+        return Err(HttpError::new(403, RUMBLE_CHALLENGE_ERROR));
+    }
+    if !(200..300).contains(&res.status) {
+        return Err(HttpError::new(
+            502,
+            format!("Rumble video API answered {}", res.status),
+        ));
+    }
+    let data: Value = serde_json::from_slice(&res.body)
+        .ok()
+        .filter(Value::is_object)
+        .ok_or_else(|| HttpError::new(404, "Rumble video not found"))?;
+
+    let data_h = value_as_u64(data.get("h")).unwrap_or(0) as u32;
+    let mut streams: Vec<DirectStream> = Vec::new();
+    let mut seen_h: HashSet<u32> = HashSet::new();
+
+    let mut add_mp4 = |entry: &Value, label_height: u32| {
+        let url = entry
+            .get("url")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        if !(url.starts_with("http://") || url.starts_with("https://")) {
+            return;
+        }
+        let h = value_as_u64(entry.pointer("/meta/h"))
+            .map(|v| v as u32)
+            .filter(|&v| v > 0)
+            .or_else(|| (label_height > 0).then_some(label_height))
+            .or_else(|| (data_h > 0).then_some(data_h))
+            .unwrap_or(480);
+        if !seen_h.insert(h) {
+            return;
+        }
+        streams.push(DirectStream {
+            id: format!("{h}p"),
+            label: if h >= 2160 {
+                format!("{h}p (4K)")
+            } else {
+                format!("{h}p")
+            },
+            height: h,
+            codec: "mp4".to_owned(),
+            url: url.to_owned(),
+            filename: format!("{embed_id}_{h}p.mp4"),
+            size_bytes: value_as_u64(entry.pointer("/meta/size")).unwrap_or(0),
+        });
+    };
+
+    if let Some(ua_mp4) = data.pointer("/ua/mp4").and_then(Value::as_object) {
+        for (k, v) in ua_mp4 {
+            let label_h = k.trim().parse::<u32>().unwrap_or(0);
+            add_mp4(v, label_h);
+        }
+    }
+    if let Some(u_mp4) = data.pointer("/u/mp4") {
+        add_mp4(u_mp4, data_h);
+    }
+    streams.sort_by_key(|b| std::cmp::Reverse(b.height));
+    if streams.is_empty() {
+        return Err(HttpError::new(
+            502,
+            "No direct MP4 streams available for this Rumble video",
+        ));
+    }
+
+    let mut subtitles = Vec::new();
+    if let Some(cc) = data.get("cc").and_then(Value::as_object) {
+        for (lang, track) in cc {
+            let path = track
+                .get("path")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if path.starts_with("http://") || path.starts_with("https://") {
+                let name = track
+                    .get("language")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(lang)
+                    .to_owned();
+                subtitles.push(DirectSubtitle {
+                    lang: lang.clone(),
+                    name,
+                    auto: false,
+                    url: path.to_owned(),
+                });
+            }
+        }
+    }
+
+    let author_name = truncate_chars(
+        data.pointer("/author/name")
+            .and_then(Value::as_str)
+            .or_else(|| {
+                oembed
+                    .as_ref()
+                    .and_then(|o| o.get("author_name"))
+                    .and_then(Value::as_str)
+            })
+            .unwrap_or("Rumble")
+            .trim(),
+        120,
+    );
+    let author_url = data
+        .pointer("/author/url")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            oembed
+                .as_ref()
+                .and_then(|o| o.get("author_url"))
+                .and_then(Value::as_str)
+        })
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    let dur = value_as_u64(data.get("duration")).filter(|&d| d > 0);
+    let title = truncate_chars(
+        data.get("title")
+            .and_then(Value::as_str)
+            .or_else(|| {
+                oembed
+                    .as_ref()
+                    .and_then(|o| o.get("title"))
+                    .and_then(Value::as_str)
+            })
+            .unwrap_or(&embed_id)
+            .trim(),
+        300,
+    );
+    let thumb_url = data
+        .get("i")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            oembed
+                .as_ref()
+                .and_then(|o| o.get("thumbnail_url"))
+                .and_then(Value::as_str)
+        })
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    let webpage_url = data
+        .get("share_url")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(raw_url)
+        .to_owned();
+    let is_live = value_as_u64(data.get("live")).is_some_and(|v| v > 0);
+
+    Ok(DirectVideoResolution {
+        id: format!("rumble:{embed_id}"),
+        source: "rumble".to_owned(),
+        title,
+        description: String::new(),
+        duration: dur,
+        upload_date: data
+            .get("pubDate")
+            .and_then(Value::as_str)
+            .map(|s| s.chars().take(10).collect())
+            .unwrap_or_default(),
+        view_count: None,
+        is_live,
+        thumbnail_url: thumb_url,
+        webpage_url,
+        creator: PlatformCreator {
+            id: if author_url.is_empty() {
+                String::new()
+            } else {
+                format!("rumble:{}", author_name.to_ascii_lowercase())
+            },
+            source: "rumble".to_owned(),
+            name: author_name,
+            handle: String::new(),
+            url: author_url,
+            channel_id: String::new(),
+            avatar_url: String::new(),
+            banner_url: String::new(),
+            description: String::new(),
+            subscriber_text: String::new(),
+        },
+        streams,
+        chapters: Vec::new(),
+        subtitles,
+        related: Vec::new(),
+    })
+}
+
+/// Parses a Rumble channel/user URL (`https://rumble.com/c/<slug>` or `/user/<slug>`) into
+/// `(kind, slug, canonical_url)`.
+pub fn parse_rumble_channel_url(raw_url: &str) -> Option<(String, String, String)> {
+    let parsed = url::Url::parse(raw_url.trim()).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let host = host.strip_prefix("www.").unwrap_or(&host);
+    let host = host.strip_prefix("m.").unwrap_or(host);
+    if host != "rumble.com" {
+        return None;
+    }
+    let mut segs = parsed.path().split('/').filter(|s| !s.is_empty());
+    let kind = segs.next()?.to_ascii_lowercase();
+    let slug = segs.next()?.trim().to_owned();
+    if !matches!(kind.as_str(), "c" | "user") || slug.is_empty() {
+        return None;
+    }
+    let canonical = format!("https://rumble.com/{kind}/{slug}");
+    Some((kind, slug, canonical))
+}
+
+/// Fetches Rumble's lightweight public oEmbed JSON (`author_name`, `author_url`, `title`,
+/// `thumbnail_url`). Non-fatal on error so video playback never blocks if oEmbed is unreachable.
+pub async fn fetch_rumble_oembed(
+    raw_url: &str,
+    site_origin: &str,
+    allow_private: bool,
+) -> Option<Value> {
+    let origin = site_origin.trim_end_matches('/');
+    let oe_url = format!(
+        "{origin}/api/Media/oembed.json?url={}",
+        percent_encode(raw_url)
+    );
+    let oe_res = http_fetch_bytes(
+        &oe_url,
+        HttpFetchOptions {
+            method: Method::GET,
+            headers: vec![("accept".to_owned(), "application/json".to_owned())],
+            body: RequestBody::None,
+            timeout_ms: 4_000,
+            max_bytes: 256 * 1024,
+            allow_private,
+        },
+    )
+    .await
+    .ok()?;
+    if !(200..300).contains(&oe_res.status) {
+        return None;
+    }
+    serde_json::from_slice::<Value>(&oe_res.body)
+        .ok()
+        .filter(Value::is_object)
+}
+
+pub fn default_yt_api_base() -> &'static str {
+    DEFAULT_YT_API_BASE
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytes::Bytes;
+    use http_body_util::Full;
+    use hyper::body::Incoming;
+    use hyper::server::conn::http1;
+    use hyper::service::service_fn;
+    use hyper::{Request, Response, StatusCode};
+    use hyper_util::rt::TokioIo;
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn detects_cloudflare_403_challenge_header_and_body() {
+        assert!(is_cloudflare_challenge(
+            403,
+            &[("cf-mitigated".to_owned(), "challenge".to_owned())],
+            ""
+        ));
+        assert!(is_cloudflare_challenge(
+            403,
+            &[],
+            "<html><title>Just a moment...</title></html>"
+        ));
+        assert!(is_cloudflare_challenge(
+            403,
+            &[],
+            "<script src='https://challenges.cloudflare.com/turnstile'></script>"
+        ));
+        assert!(!is_cloudflare_challenge(
+            200,
+            &[("cf-mitigated".to_owned(), "challenge".to_owned())],
+            "Just a moment"
+        ));
+        assert!(!is_cloudflare_challenge(403, &[], "Access denied"));
+    }
+
+    #[test]
+    fn parses_youtube_innertube_search_channels_and_videos() {
+        let payload = json!({
+            "contents": {
+                "twoColumnSearchResultsRenderer": {
+                    "primaryContents": {
+                        "sectionListRenderer": {
+                            "contents": [{
+                                "itemSectionRenderer": {
+                                    "contents": [
+                                        {
+                                            "channelRenderer": {
+                                                "channelId": "UC1234567890123456789012",
+                                                "title": { "simpleText": "Veritasium" },
+                                                "navigationEndpoint": {
+                                                    "browseEndpoint": { "canonicalBaseUrl": "/@veritasium" }
+                                                },
+                                                "subscriberCountText": { "simpleText": "@veritasium" },
+                                                "videoCountText": { "simpleText": "16M subscribers" },
+                                                "thumbnail": { "thumbnails": [{ "url": "//yt3.ggpht.com/av.jpg" }] }
+                                            }
+                                        },
+                                        {
+                                            "videoRenderer": {
+                                                "videoId": "dQw4w9WgXcQ",
+                                                "title": { "runs": [{ "text": "Why Math Works" }] },
+                                                "ownerText": {
+                                                    "runs": [{
+                                                        "text": "Veritasium",
+                                                        "navigationEndpoint": {
+                                                            "browseEndpoint": { "browseId": "UC1234567890123456789012" }
+                                                        }
+                                                    }]
+                                                },
+                                                "lengthText": { "simpleText": "18:05" },
+                                                "thumbnail": { "thumbnails": [{ "url": "https://i.ytimg.com/vi/dQw4w9WgXcQ/hq.jpg" }] }
+                                            }
+                                        }
+                                    ]
+                                }
+                            }]
+                        }
+                    }
+                }
+            }
+        });
+
+        let res = parse_youtube_search_json(&payload, 12, &|u| format!("/thumb?u={u}"));
+        assert_eq!(res.creators.len(), 1);
+        assert_eq!(res.creators[0]["id"], "youtube:UC1234567890123456789012");
+        assert_eq!(res.creators[0]["handle"], "@veritasium");
+        assert_eq!(res.creators[0]["subscriberText"], "16M subscribers");
+        assert_eq!(
+            res.creators[0]["url"],
+            "https://www.youtube.com/channel/UC1234567890123456789012"
+        );
+        assert_eq!(
+            res.creators[0]["avatar"],
+            "/thumb?u=https://yt3.ggpht.com/av.jpg"
+        );
+
+        assert_eq!(res.items.len(), 1);
+        assert_eq!(res.items[0]["id"], "youtube:dQw4w9WgXcQ");
+        assert_eq!(
+            res.items[0]["creatorId"],
+            "youtube:UC1234567890123456789012"
+        );
+        assert_eq!(
+            res.items[0]["creatorUrl"],
+            "https://www.youtube.com/channel/UC1234567890123456789012"
+        );
+        assert_eq!(res.items[0]["duration"], 1085);
+    }
+
+    #[test]
+    fn parses_youtube_channel_page_header_and_lockup_grid() {
+        let payload = json!({
+            "metadata": {
+                "channelMetadataRenderer": {
+                    "title": "Fireship",
+                    "description": "High-intensity code tutorials",
+                    "vanityChannelUrl": "http://www.youtube.com/@Fireship",
+                    "avatar": { "thumbnails": [{ "url": "https://yt3.ggpht.com/fireship.jpg" }] }
+                }
+            },
+            "header": {
+                "pageHeaderRenderer": {
+                    "content": {
+                        "pageHeaderViewModel": {
+                            "banner": {
+                                "imageBannerViewModel": {
+                                    "image": { "sources": [{ "url": "//yt3.ggpht.com/banner.jpg" }] }
+                                }
+                            },
+                            "metadata": {
+                                "contentMetadataViewModel": {
+                                    "metadataRows": [
+                                        { "metadataParts": [{ "text": { "content": "@Fireship" } }] },
+                                        { "metadataParts": [{ "text": { "content": "3.5M subscribers" } }, { "text": { "content": "700 videos" } }] }
+                                    ]
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "contents": {
+                "twoColumnBrowseResultsRenderer": {
+                    "tabs": [{
+                        "tabRenderer": {
+                            "content": {
+                                "richGridRenderer": {
+                                    "contents": [
+                                        {
+                                            "richItemRenderer": {
+                                                "content": {
+                                                    "lockupViewModel": {
+                                                        "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+                                                        "contentId": "aaaaaaaaaaa",
+                                                        "metadata": {
+                                                            "lockupMetadataViewModel": {
+                                                                "title": { "content": "Rust in 100 Seconds" }
+                                                            }
+                                                        },
+                                                        "contentImage": {
+                                                            "thumbnailViewModel": {
+                                                                "image": { "sources": [{ "url": "https://i.ytimg.com/vi/aaaaaaaaaaa/hq.jpg" }] },
+                                                                "overlays": [{
+                                                                    "thumbnailOverlayBadgeViewModel": {
+                                                                        "thumbnailBadges": [{ "thumbnailBadgeViewModel": { "text": "2:15" } }]
+                                                                    }
+                                                                }]
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        },
+                                        {
+                                            "richItemRenderer": {
+                                                "content": {
+                                                    "videoRenderer": {
+                                                        "videoId": "bbbbbbbbbbb",
+                                                        "title": { "simpleText": "Zig in 100 Seconds" },
+                                                        "lengthText": { "simpleText": "2:30" }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    ]
+                                }
+                            }
+                        }
+                    }]
+                }
+            }
+        });
+
+        let page =
+            parse_youtube_channel_browse_json("UCsBjURrPoezykLs9EqgamOA", &payload, 30, &|u| {
+                format!("/t/{}", u.len())
+            });
+        assert_eq!(page.creator.id, "youtube:UCsBjURrPoezykLs9EqgamOA");
+        assert_eq!(page.creator.handle, "@Fireship");
+        assert_eq!(page.creator.subscriber_text, "3.5M subscribers");
+        assert_eq!(page.creator.banner_url, "https://yt3.ggpht.com/banner.jpg");
+        assert_eq!(page.creator.description, "High-intensity code tutorials");
+        assert_eq!(page.items.len(), 2);
+        assert_eq!(page.items[0]["id"], "youtube:aaaaaaaaaaa");
+        assert_eq!(page.items[0]["title"], "Rust in 100 Seconds");
+        assert_eq!(page.items[0]["duration"], 135);
+        assert_eq!(page.items[1]["id"], "youtube:bbbbbbbbbbb");
+        assert_eq!(page.items[1]["duration"], 150);
+    }
+
+    #[tokio::test]
+    async fn resolves_rumble_video_via_oembed_and_embedjs_multi_quality() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let origin = format!("http://127.0.0.1:{port}");
+        let origin_srv = origin.clone();
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let origin_srv = origin_srv.clone();
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let origin_srv = origin_srv.clone();
+                        async move {
+                            let path = req.uri().path();
+                            if path == "/api/Media/oembed.json" {
+                                let body = json!({
+                                    "title": "Oembed Title",
+                                    "author_name": "Rumble Creator",
+                                    "author_url": format!("{origin_srv}/c/RumbleCreator"),
+                                    "html": format!("<iframe src=\"{origin_srv}/embed/v6abc12/\"></iframe>")
+                                });
+                                return Ok::<_, std::convert::Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header("content-type", "application/json")
+                                        .body(Full::new(Bytes::from(body.to_string())))
+                                        .expect("resp"),
+                                );
+                            }
+                            if path == "/embedJS/u3/" {
+                                let body = json!({
+                                    "title": "Full Rumble Video",
+                                    "duration": 315,
+                                    "pubDate": "2026-11-20T12:00:00+00:00",
+                                    "i": "https://sp.rmbl.ws/thumb.jpg",
+                                    "share_url": "https://rumble.com/v6abc12-video.html",
+                                    "author": { "name": "Rumble Creator", "url": "https://rumble.com/c/RumbleCreator" },
+                                    "ua": {
+                                        "mp4": {
+                                            "480": { "url": "https://cdn.rmbl.ws/480.mp4", "meta": { "h": 480, "size": 1000 } },
+                                            "1080": { "url": "https://cdn.rmbl.ws/1080.mp4", "meta": { "h": 1080, "size": 5000 } }
+                                        }
+                                    },
+                                    "u": {
+                                        "mp4": { "url": "https://cdn.rmbl.ws/720.mp4", "meta": { "h": 720, "size": 2500 } }
+                                    },
+                                    "cc": {
+                                        "en": { "path": "https://cdn.rmbl.ws/en.vtt", "language": "English" }
+                                    }
+                                });
+                                return Ok(Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("content-type", "application/json")
+                                    .body(Full::new(Bytes::from(body.to_string())))
+                                    .expect("resp"));
+                            }
+                            Ok(Response::builder()
+                                .status(StatusCode::NOT_FOUND)
+                                .body(Full::new(Bytes::new()))
+                                .expect("resp"))
+                        }
+                    });
+                    let _ = http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        let resolved = resolve_rumble_video("https://rumble.com/v6abc12-video.html", &origin, true)
+            .await
+            .expect("resolve rumble");
+
+        assert_eq!(resolved.id, "rumble:v6abc12");
+        assert_eq!(resolved.title, "Full Rumble Video");
+        assert_eq!(resolved.duration, Some(315));
+        assert_eq!(resolved.upload_date, "2026-11-20");
+        assert_eq!(resolved.streams.len(), 3);
+        assert_eq!(resolved.streams[0].id, "1080p");
+        assert_eq!(resolved.streams[1].id, "720p");
+        assert_eq!(resolved.streams[2].id, "480p");
+        assert_eq!(resolved.subtitles.len(), 1);
+        assert_eq!(resolved.subtitles[0].lang, "en");
+
+        srv.abort();
+    }
+}

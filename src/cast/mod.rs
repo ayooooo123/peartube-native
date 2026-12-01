@@ -32,6 +32,7 @@ pub mod qr;
 pub mod receiver;
 pub mod records;
 pub mod state;
+pub mod stream_relay;
 pub mod traits;
 
 use std::fmt;

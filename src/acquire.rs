@@ -1933,6 +1933,8 @@ where
             .map(str::to_owned);
         self.with_job(id, |job| {
             job.status = JobStatus::Done;
+            job.extra.insert("announcedVerified".into(), json!(true));
+            job.extra.insert("retryAt".into(), json!(0));
             job.size = size;
             job.sha256 = sha256;
             job.hash_state = Some(Value::Null);

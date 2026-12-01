@@ -344,7 +344,26 @@ impl Inner {
     async fn prepare_media_load(self: &Arc<Self>, cmd: &Value) -> Result<Prepared, CastError> {
         *lock(&self.active) = None;
         let entry = load_entry(cmd);
-        let magnet = cmd.get("magnetUrl").and_then(Value::as_str).unwrap_or("");
+        let magnet = cmd
+            .get("magnetUrl")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        if super::stream_relay::is_http_stream_url(magnet) {
+            let parsed = url::Url::parse(magnet)
+                .map_err(|_| CastError::bad_request("Invalid HTTP stream URL for cast"))?;
+            let host = parsed.host_str().unwrap_or("");
+            if host.is_empty() || super::stream_relay::is_loopback_host(host) {
+                return Err(CastError::bad_request(
+                    "Cast HTTP stream URL must use a reachable network host",
+                ));
+            }
+            return Ok(Prepared {
+                entry,
+                mode: "http",
+                stream_url: magnet.to_owned(),
+            });
+        }
         let watch = if magnet.starts_with("peartube://watch/") {
             match parse_uri(magnet) {
                 Ok(ParsedUri::Watch { entry, .. }) => Some(entry),
@@ -355,7 +374,7 @@ impl Inner {
         };
         let Some(watch) = watch else {
             return Err(CastError::bad_request(
-                "A cast load needs a peartube://watch link",
+                "A cast load needs a peartube://watch link or HTTP stream URL",
             ));
         };
         let blobs = watch.blobs.clone();

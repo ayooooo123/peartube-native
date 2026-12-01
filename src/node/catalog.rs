@@ -607,6 +607,9 @@ impl Catalog {
                 Err("A TV receiver link pairs through casting, not the catalog".into())
             }
             ParsedUri::Meta { .. } => Err("Metadata channels are not enabled on this node".into()),
+            ParsedUri::Pair { .. } => {
+                Err("A device pairing link joins through device pairing, not the catalog".into())
+            }
             ParsedUri::Access { channel, epoch, .. } => {
                 let source = self
                     .sources

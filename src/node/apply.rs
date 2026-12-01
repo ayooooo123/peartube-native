@@ -285,10 +285,8 @@ impl<'a, 'b> Context<'a, 'b> {
                     && !self.is_revoked(&writer).await
                     && verify_claim(self.channel, &writer, &cur_owner, sig)
                 {
-                    // Note: stays `writer()` while `JS_REF` is pinned pre-#646;
-                    // promote to `indexer()` when `JS_REF` advances to >= 1ed63dde6.
                     self.host
-                        .add_writer(node.key, AddWriterOptions::writer())
+                        .add_writer(node.key, AddWriterOptions::indexer())
                         .await?;
                     role = Some("owner".to_string());
                     self.roles.insert(writer.clone(), "owner".to_string());
@@ -304,7 +302,7 @@ impl<'a, 'b> Context<'a, 'b> {
                 let alias = clean_text(Some(&js_text(op.get("alias"))), "");
                 self.put(
                     format!("writer/{writer}"),
-                    writer_record("owner", &alias, false),
+                    writer_record("owner", &alias, true),
                 );
                 if op_type == "claim" {
                     continue;

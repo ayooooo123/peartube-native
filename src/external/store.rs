@@ -1,0 +1,1317 @@
+//! Private `0600` configuration store for external streaming providers, indexers, Usenet,
+//! direct torrent fallback, ranking preferences, and home relay handoff (`src/external/store.js`).
+//!
+//! Secrets are never returned in API views (`RedactedExternalConfig`) and never written to
+//! Corestore; they sync across linked devices solely via the encrypted Account Autobee
+//! (`external:config`).
+
+use std::collections::HashMap;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::protocol::{is_js_space, js_number, js_trim, truncate_utf16, utf16_len};
+
+use super::release_parser::RankingConfig;
+use super::{ExternalError, lock, now_ms, random_uuid};
+
+pub const DEBRID_TYPES: [&str; 6] = [
+    "realdebrid",
+    "torbox",
+    "alldebrid",
+    "premiumize",
+    "debridlink",
+    "torrin",
+];
+pub const INDEXER_TYPES: [&str; 5] = ["stremio", "torznab", "newznab", "zilean", "nyaa"];
+const MAX_ITEMS: usize = 32;
+const VALID_RES: [&str; 4] = ["2160p", "1080p", "720p", "480p"];
+pub const KEEP_SECRET: &str = "__KEEP__";
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DebridProviderConfig {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub provider_type: String,
+    pub name: String,
+    pub enabled: bool,
+    pub priority: i64,
+    pub api_key: String,
+    pub base_url: String,
+    pub auto_clear_queue: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IndexerConfig {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub indexer_type: String,
+    pub preset: String,
+    pub name: String,
+    pub enabled: bool,
+    pub priority: i64,
+    pub url: String,
+    pub api_key: String,
+    pub categories: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsenetServerConfig {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub host: String,
+    pub port: u16,
+    pub tls: bool,
+    pub username: String,
+    pub password: String,
+    pub connections: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsenetBridgeConfig {
+    pub enabled: bool,
+    #[serde(rename = "type")]
+    pub bridge_type: String,
+    pub url: String,
+    pub api_key: String,
+}
+
+impl Default for UsenetBridgeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            bridge_type: "nzbdav".to_owned(),
+            url: String::new(),
+            api_key: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsenetConfig {
+    pub servers: Vec<UsenetServerConfig>,
+    pub bridge: UsenetBridgeConfig,
+}
+
+pub fn default_torrent_cache_max_mb() -> u32 {
+    if cfg!(any(target_os = "android", target_os = "ios")) {
+        512
+    } else {
+        2048
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct TorrentConfig {
+    pub enabled: bool,
+    pub engine_url: String,
+    pub cache_max_mb: u32,
+    pub max_connections: u16,
+    pub seeding_enabled: bool,
+    pub max_upload_kbps: u32,
+    #[serde(with = "super::js_float")]
+    pub seed_ratio_limit: f64,
+    pub dht_enabled: bool,
+}
+
+impl Default for TorrentConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            engine_url: String::new(),
+            cache_max_mb: default_torrent_cache_max_mb(),
+            max_connections: 64,
+            seeding_enabled: false,
+            max_upload_kbps: 0,
+            seed_ratio_limit: 1.0,
+            dht_enabled: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HomeRelayConfig {
+    pub enabled: bool,
+    pub url: String,
+    pub api_token: String,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalConfig {
+    pub version: u32,
+    pub allow_external_over_clearnet: bool,
+    #[serde(default = "default_true")]
+    pub share_magnet_index: bool,
+    pub tmdb_api_key: String,
+    pub debrid: Vec<DebridProviderConfig>,
+    pub indexers: Vec<IndexerConfig>,
+    pub usenet: UsenetConfig,
+    pub torrent: TorrentConfig,
+    pub home_relay: HomeRelayConfig,
+    pub ranking: RankingConfig,
+    pub updated_at: u64,
+}
+
+impl Default for ExternalConfig {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            allow_external_over_clearnet: false,
+            share_magnet_index: true,
+            tmdb_api_key: String::new(),
+            debrid: Vec::new(),
+            indexers: Vec::new(),
+            usenet: UsenetConfig::default(),
+            torrent: TorrentConfig::default(),
+            home_relay: HomeRelayConfig::default(),
+            ranking: RankingConfig::default(),
+            updated_at: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RedactedDebridConfig {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub provider_type: String,
+    pub name: String,
+    pub enabled: bool,
+    pub priority: i64,
+    pub base_url: String,
+    pub auto_clear_queue: bool,
+    pub has_api_key: bool,
+    pub api_key_preview: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RedactedIndexerConfig {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub indexer_type: String,
+    pub preset: String,
+    pub name: String,
+    pub enabled: bool,
+    pub priority: i64,
+    pub url: String,
+    pub categories: String,
+    pub has_api_key: bool,
+    pub api_key_preview: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RedactedUsenetServer {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub host: String,
+    pub port: u16,
+    pub tls: bool,
+    pub username: String,
+    pub connections: u8,
+    pub has_password: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RedactedUsenetBridge {
+    pub enabled: bool,
+    #[serde(rename = "type")]
+    pub bridge_type: String,
+    pub url: String,
+    pub has_api_key: bool,
+    pub api_key_preview: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RedactedUsenetConfig {
+    pub servers: Vec<RedactedUsenetServer>,
+    pub bridge: RedactedUsenetBridge,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RedactedHomeRelayConfig {
+    pub enabled: bool,
+    pub url: String,
+    pub has_api_token: bool,
+    pub api_token_preview: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RedactedExternalConfig {
+    pub version: u32,
+    pub allow_external_over_clearnet: bool,
+    pub share_magnet_index: bool,
+    pub has_tmdb_api_key: bool,
+    pub tmdb_api_key_preview: String,
+    pub debrid: Vec<RedactedDebridConfig>,
+    pub indexers: Vec<RedactedIndexerConfig>,
+    pub usenet: RedactedUsenetConfig,
+    pub torrent: TorrentConfig,
+    pub home_relay: RedactedHomeRelayConfig,
+    pub ranking: RankingConfig,
+    pub updated_at: u64,
+}
+
+pub fn mask_secret(secret: &str) -> String {
+    if secret.is_empty() {
+        return String::new();
+    }
+    let units: Vec<u16> = secret.encode_utf16().collect();
+    if units.len() <= 6 {
+        return "••••••".to_owned();
+    }
+    let head = String::from_utf16_lossy(&units[..3]);
+    let tail = String::from_utf16_lossy(&units[units.len() - 3..]);
+    format!("{head}••••{tail}")
+}
+
+pub fn redact_config(cfg: &ExternalConfig) -> RedactedExternalConfig {
+    RedactedExternalConfig {
+        version: cfg.version,
+        allow_external_over_clearnet: cfg.allow_external_over_clearnet,
+        share_magnet_index: cfg.share_magnet_index,
+        has_tmdb_api_key: !cfg.tmdb_api_key.is_empty(),
+        tmdb_api_key_preview: mask_secret(&cfg.tmdb_api_key),
+        debrid: cfg
+            .debrid
+            .iter()
+            .map(|d| RedactedDebridConfig {
+                id: d.id.clone(),
+                provider_type: d.provider_type.clone(),
+                name: d.name.clone(),
+                enabled: d.enabled,
+                priority: d.priority,
+                base_url: d.base_url.clone(),
+                auto_clear_queue: d.auto_clear_queue,
+                has_api_key: !d.api_key.is_empty(),
+                api_key_preview: mask_secret(&d.api_key),
+            })
+            .collect(),
+        indexers: cfg
+            .indexers
+            .iter()
+            .map(|ix| RedactedIndexerConfig {
+                id: ix.id.clone(),
+                indexer_type: ix.indexer_type.clone(),
+                preset: ix.preset.clone(),
+                name: ix.name.clone(),
+                enabled: ix.enabled,
+                priority: ix.priority,
+                url: ix.url.clone(),
+                categories: ix.categories.clone(),
+                has_api_key: !ix.api_key.is_empty(),
+                api_key_preview: mask_secret(&ix.api_key),
+            })
+            .collect(),
+        usenet: RedactedUsenetConfig {
+            servers: cfg
+                .usenet
+                .servers
+                .iter()
+                .map(|s| RedactedUsenetServer {
+                    id: s.id.clone(),
+                    name: s.name.clone(),
+                    enabled: s.enabled,
+                    host: s.host.clone(),
+                    port: s.port,
+                    tls: s.tls,
+                    username: s.username.clone(),
+                    connections: s.connections,
+                    has_password: !s.password.is_empty(),
+                })
+                .collect(),
+            bridge: RedactedUsenetBridge {
+                enabled: cfg.usenet.bridge.enabled,
+                bridge_type: cfg.usenet.bridge.bridge_type.clone(),
+                url: cfg.usenet.bridge.url.clone(),
+                has_api_key: !cfg.usenet.bridge.api_key.is_empty(),
+                api_key_preview: mask_secret(&cfg.usenet.bridge.api_key),
+            },
+        },
+        torrent: cfg.torrent.clone(),
+        home_relay: RedactedHomeRelayConfig {
+            enabled: cfg.home_relay.enabled,
+            url: cfg.home_relay.url.clone(),
+            has_api_token: !cfg.home_relay.api_token.is_empty(),
+            api_token_preview: mask_secret(&cfg.home_relay.api_token),
+        },
+        ranking: cfg.ranking.clone(),
+        updated_at: cfg.updated_at,
+    }
+}
+
+fn clean_str(v: Option<&Value>, max: usize) -> String {
+    match v {
+        Some(Value::String(s)) => truncate_utf16(js_trim(s), max),
+        _ => String::new(),
+    }
+}
+
+fn clean_url(v: Option<&Value>, field: &str) -> Result<String, ExternalError> {
+    let raw = clean_str(v, 1024);
+    let s = raw.trim_end_matches('/');
+    if s.is_empty() {
+        return Ok(String::new());
+    }
+    let has_http = s
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"http://"));
+    let has_https = s
+        .as_bytes()
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"https://"));
+    let scheme_len = if has_https {
+        8
+    } else if has_http {
+        7
+    } else {
+        return Err(ExternalError::bad_request(format!(
+            "{field} must be an http(s) URL"
+        )));
+    };
+    let rest = s.get(scheme_len..).unwrap_or("");
+    if rest.is_empty() || s.chars().any(is_js_space) {
+        return Err(ExternalError::bad_request(format!(
+            "{field} must be an http(s) URL"
+        )));
+    }
+    Ok(s.to_owned())
+}
+
+fn value_as_f64(v: Option<&Value>) -> Option<f64> {
+    match v? {
+        Value::Null => Some(0.0),
+        Value::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
+        Value::Number(n) => n.as_f64().filter(|f| f.is_finite()),
+        Value::String(s) => {
+            let n = js_number(s);
+            n.is_finite().then_some(n)
+        }
+        _ => None,
+    }
+}
+
+fn parse_non_neg_number(raw: &Value, field: &str) -> Result<f64, ExternalError> {
+    let n = match raw {
+        Value::Number(num) => num.as_f64().unwrap_or(f64::NAN),
+        Value::String(s) => {
+            let trimmed = js_trim(s);
+            if trimmed.is_empty() {
+                f64::NAN
+            } else {
+                js_number(trimmed)
+            }
+        }
+        _ => f64::NAN,
+    };
+    if n.is_finite() && n >= 0.0 {
+        Ok(if n == 0.0 { 0.0 } else { n })
+    } else {
+        Err(ExternalError::bad_request(format!(
+            "{field} must be a non-negative number"
+        )))
+    }
+}
+
+fn value_as_i64(v: Option<&Value>) -> Option<i64> {
+    let f = value_as_f64(v)?;
+    Some(f.trunc() as i64)
+}
+
+fn value_as_u64_positive(v: Option<&Value>) -> Option<u64> {
+    let f = value_as_f64(v)?;
+    if f > 0.0 && f.is_finite() {
+        Some(f as u64)
+    } else {
+        None
+    }
+}
+
+fn js_bool(v: Option<&Value>) -> bool {
+    match v {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => n.as_f64().is_some_and(|f| f != 0.0 && !f.is_nan()),
+        Some(Value::String(s)) => !s.is_empty(),
+        Some(Value::Array(_) | Value::Object(_)) => true,
+    }
+}
+
+fn normalize_debrid_list(
+    raw_list: &Value,
+    prev_list: &[DebridProviderConfig],
+) -> Result<Vec<DebridProviderConfig>, ExternalError> {
+    let Some(arr) = raw_list.as_array() else {
+        return Err(ExternalError::bad_request("debrid must be a list"));
+    };
+    if arr.len() > MAX_ITEMS {
+        return Err(ExternalError::bad_request("debrid must be a list"));
+    }
+    let prev_by_id: HashMap<&str, &DebridProviderConfig> =
+        prev_list.iter().map(|d| (d.id.as_str(), d)).collect();
+
+    let mut out = Vec::with_capacity(arr.len());
+    for (idx, raw) in arr.iter().enumerate() {
+        let ptype = clean_str(raw.get("type"), 32).to_lowercase();
+        if !DEBRID_TYPES.contains(&ptype.as_str()) {
+            let label = if ptype.is_empty() { "empty" } else { &ptype };
+            return Err(ExternalError::bad_request(format!(
+                "Unsupported debrid provider: {label}"
+            )));
+        }
+        let mut id = clean_str(raw.get("id"), 64);
+        if id.is_empty() {
+            id = random_uuid();
+        }
+        let prev = prev_by_id.get(id.as_str()).copied();
+        let raw_key = match raw.get("apiKey") {
+            Some(Value::String(s)) => js_trim(s).to_owned(),
+            _ => String::new(),
+        };
+        let keep_secret = raw.get("keepSecret") != Some(&Value::Bool(false));
+        let clear_key = raw.get("clearKey") == Some(&Value::Bool(true));
+        let mut api_key = raw_key.clone();
+        if raw_key == KEEP_SECRET
+            || (raw_key.is_empty()
+                && keep_secret
+                && !clear_key
+                && prev.is_some_and(|p| !p.api_key.is_empty()))
+        {
+            api_key = prev.map(|p| p.api_key.clone()).unwrap_or_default();
+        }
+        let name = {
+            let n = clean_str(raw.get("name"), 80);
+            if n.is_empty() { ptype.clone() } else { n }
+        };
+        let enabled = raw.get("enabled") != Some(&Value::Bool(false));
+        let priority = value_as_i64(raw.get("priority")).unwrap_or(idx as i64);
+        let base_url = clean_url(raw.get("baseUrl"), &format!("{ptype}.baseUrl"))?;
+        let auto_clear_queue = js_bool(raw.get("autoClearQueue"));
+
+        out.push(DebridProviderConfig {
+            id,
+            provider_type: ptype,
+            name,
+            enabled,
+            priority,
+            api_key: truncate_utf16(&api_key, 512),
+            base_url,
+            auto_clear_queue,
+        });
+    }
+    Ok(out)
+}
+
+fn normalize_indexer_list(
+    raw_list: &Value,
+    prev_list: &[IndexerConfig],
+) -> Result<Vec<IndexerConfig>, ExternalError> {
+    let Some(arr) = raw_list.as_array() else {
+        return Err(ExternalError::bad_request("indexers must be a list"));
+    };
+    if arr.len() > MAX_ITEMS {
+        return Err(ExternalError::bad_request("indexers must be a list"));
+    }
+    let prev_by_id: HashMap<&str, &IndexerConfig> =
+        prev_list.iter().map(|i| (i.id.as_str(), i)).collect();
+
+    let mut out = Vec::with_capacity(arr.len());
+    for (idx, raw) in arr.iter().enumerate() {
+        let itype = clean_str(raw.get("type"), 32).to_lowercase();
+        if !INDEXER_TYPES.contains(&itype.as_str()) {
+            let label = if itype.is_empty() { "empty" } else { &itype };
+            return Err(ExternalError::bad_request(format!(
+                "Unsupported indexer type: {label}"
+            )));
+        }
+        let mut id = clean_str(raw.get("id"), 64);
+        if id.is_empty() {
+            id = random_uuid();
+        }
+        let prev = prev_by_id.get(id.as_str()).copied();
+        let raw_key = match raw.get("apiKey") {
+            Some(Value::String(s)) => js_trim(s).to_owned(),
+            _ => String::new(),
+        };
+        let keep_secret = raw.get("keepSecret") != Some(&Value::Bool(false));
+        let clear_key = raw.get("clearKey") == Some(&Value::Bool(true));
+        let mut api_key = raw_key.clone();
+        if raw_key == KEEP_SECRET
+            || (raw_key.is_empty()
+                && keep_secret
+                && !clear_key
+                && prev.is_some_and(|p| !p.api_key.is_empty()))
+        {
+            api_key = prev.map(|p| p.api_key.clone()).unwrap_or_default();
+        }
+        let url = clean_url(raw.get("url"), &format!("{itype}.url"))?;
+        if url.is_empty() && itype != "nyaa" {
+            return Err(ExternalError::bad_request(format!(
+                "{itype} indexer requires a URL"
+            )));
+        }
+        let preset_raw = clean_str(raw.get("preset"), 32);
+        let preset = preset_raw.to_lowercase();
+        let name = {
+            let n = clean_str(raw.get("name"), 80);
+            if !n.is_empty() {
+                n
+            } else if !preset_raw.is_empty() {
+                preset_raw
+            } else {
+                itype.clone()
+            }
+        };
+        let enabled = raw.get("enabled") != Some(&Value::Bool(false));
+        let priority = value_as_i64(raw.get("priority")).unwrap_or(idx as i64);
+        let categories = clean_str(raw.get("categories"), 128);
+
+        out.push(IndexerConfig {
+            id,
+            indexer_type: itype,
+            preset,
+            name,
+            enabled,
+            priority,
+            url: if url.is_empty() {
+                "https://nyaa.si".to_owned()
+            } else {
+                url
+            },
+            api_key: truncate_utf16(&api_key, 512),
+            categories,
+        });
+    }
+    Ok(out)
+}
+
+fn normalize_usenet(raw: &Value, prev: &UsenetConfig) -> Result<UsenetConfig, ExternalError> {
+    let servers = if let Some(arr) = raw.get("servers").and_then(Value::as_array) {
+        if arr.len() > MAX_ITEMS {
+            return Err(ExternalError::bad_request("usenet.servers too large"));
+        }
+        let prev_by_id: HashMap<&str, &UsenetServerConfig> =
+            prev.servers.iter().map(|s| (s.id.as_str(), s)).collect();
+        let mut list = Vec::with_capacity(arr.len());
+        for s in arr {
+            let mut id = clean_str(s.get("id"), 64);
+            if id.is_empty() {
+                id = random_uuid();
+            }
+            let old = prev_by_id.get(id.as_str()).copied();
+            let host = clean_str(s.get("host"), 253);
+            if host.is_empty() {
+                return Err(ExternalError::bad_request("usenet server requires host"));
+            }
+            let tls = s.get("tls") != Some(&Value::Bool(false));
+            let default_port = if tls { 563.0 } else { 119.0 };
+            let raw_port = value_as_f64(s.get("port")).unwrap_or(f64::NAN);
+            let port_num = if s.get("port").is_none()
+                || s.get("port") == Some(&Value::Null)
+                || raw_port == 0.0
+            {
+                default_port
+            } else {
+                raw_port
+            };
+            if !port_num.is_finite()
+                || port_num.fract() != 0.0
+                || !(1.0..=65535.0).contains(&port_num)
+            {
+                return Err(ExternalError::bad_request("usenet port must be 1-65535"));
+            }
+            let port = port_num as u16;
+
+            let raw_pass = match s.get("password") {
+                Some(Value::String(p)) => p.clone(),
+                _ => String::new(),
+            };
+            let clear_pw = s.get("clearPassword") == Some(&Value::Bool(true));
+            let mut password = raw_pass.clone();
+            if raw_pass == KEEP_SECRET
+                || (raw_pass.is_empty() && !clear_pw && old.is_some_and(|o| !o.password.is_empty()))
+            {
+                password = old.map(|o| o.password.clone()).unwrap_or_default();
+            }
+
+            let raw_conn = value_as_f64(s.get("connections")).unwrap_or(0.0);
+            let conn_val = if raw_conn == 0.0 || !raw_conn.is_finite() {
+                4.0
+            } else {
+                raw_conn
+            };
+            let connections = conn_val.clamp(1.0, 32.0) as u8;
+
+            let name = {
+                let n = clean_str(s.get("name"), 80);
+                if n.is_empty() { host.clone() } else { n }
+            };
+
+            list.push(UsenetServerConfig {
+                id,
+                name,
+                enabled: s.get("enabled") != Some(&Value::Bool(false)),
+                host,
+                port,
+                tls,
+                username: clean_str(s.get("username"), 128),
+                password: truncate_utf16(&password, 512),
+                connections,
+            });
+        }
+        list
+    } else {
+        prev.servers.clone()
+    };
+
+    let bridge = if let Some(b_in) = raw.get("bridge").and_then(Value::as_object) {
+        let raw_b_key = match b_in.get("apiKey") {
+            Some(Value::String(s)) => js_trim(s).to_owned(),
+            _ => String::new(),
+        };
+        let clear_key = b_in.get("clearKey") == Some(&Value::Bool(true));
+        let mut b_key = raw_b_key.clone();
+        if raw_b_key == KEEP_SECRET
+            || (raw_b_key.is_empty() && !clear_key && !prev.bridge.api_key.is_empty())
+        {
+            b_key = prev.bridge.api_key.clone();
+        }
+        let btype = {
+            let t = clean_str(b_in.get("type"), 32).to_lowercase();
+            if t.is_empty() { "nzbdav".to_owned() } else { t }
+        };
+        UsenetBridgeConfig {
+            enabled: js_bool(b_in.get("enabled")),
+            bridge_type: btype,
+            url: clean_url(b_in.get("url"), "usenet.bridge.url")?,
+            api_key: truncate_utf16(&b_key, 512),
+        }
+    } else {
+        prev.bridge.clone()
+    };
+
+    Ok(UsenetConfig { servers, bridge })
+}
+
+fn normalize_ranking(raw: &Value, prev: &RankingConfig) -> RankingConfig {
+    let max_res = match raw.get("maxResolution") {
+        Some(Value::String(s)) if VALID_RES.contains(&s.as_str()) => s.clone(),
+        Some(_) => "2160p".to_owned(),
+        None => {
+            if VALID_RES.contains(&prev.max_resolution.as_str()) {
+                prev.max_resolution.clone()
+            } else {
+                "2160p".to_owned()
+            }
+        }
+    };
+    let prefer_cached = match raw.get("preferCached") {
+        Some(v) => v != &Value::Bool(false),
+        None => prev.prefer_cached,
+    };
+    let prefer_hdr = match raw.get("preferHdr") {
+        Some(v) => v != &Value::Bool(false),
+        None => prev.prefer_hdr,
+    };
+    let prefer_remux = match raw.get("preferRemux") {
+        Some(v) => js_bool(Some(v)),
+        None => prev.prefer_remux,
+    };
+    let max_size_gb = match raw.get("maxSizeGb") {
+        Some(v) => value_as_f64(Some(v)).unwrap_or(0.0).clamp(0.0, 500.0),
+        None => prev.max_size_gb.clamp(0.0, 500.0),
+    };
+    let min_size_mb = match raw.get("minSizeMb") {
+        Some(v) => value_as_f64(Some(v)).unwrap_or(0.0).clamp(0.0, 50_000.0),
+        None => prev.min_size_mb.clamp(0.0, 50_000.0),
+    };
+    let exclude_cam = match raw.get("excludeCam") {
+        Some(v) => v != &Value::Bool(false),
+        None => prev.exclude_cam,
+    };
+    let exclude_3d = match raw.get("exclude3d") {
+        Some(v) => v != &Value::Bool(false),
+        None => prev.exclude_3d,
+    };
+    let to_terms = |val: Option<&Value>, fallback: &[String]| -> Vec<String> {
+        match val {
+            Some(Value::Array(list)) => list
+                .iter()
+                .map(|x| clean_str(Some(x), 64))
+                .filter(|s| !s.is_empty())
+                .take(MAX_ITEMS)
+                .collect(),
+            Some(_) => Vec::new(),
+            None => fallback
+                .iter()
+                .map(|s| truncate_utf16(js_trim(s), 64))
+                .filter(|s| !s.is_empty())
+                .take(MAX_ITEMS)
+                .collect(),
+        }
+    };
+
+    RankingConfig {
+        max_resolution: max_res,
+        prefer_cached,
+        prefer_hdr,
+        prefer_remux,
+        max_size_gb,
+        min_size_mb,
+        exclude_cam,
+        exclude_3d,
+        preferred_terms: to_terms(raw.get("preferredTerms"), &prev.preferred_terms),
+        excluded_terms: to_terms(raw.get("excludedTerms"), &prev.excluded_terms),
+    }
+}
+
+fn normalize_torrent(v: &Value, prev: &TorrentConfig) -> Result<TorrentConfig, ExternalError> {
+    if !v.is_object() {
+        return Err(ExternalError::bad_request("torrent must be an object"));
+    }
+    let enabled = v
+        .get("enabled")
+        .map(|val| js_bool(Some(val)))
+        .unwrap_or(prev.enabled);
+    let engine_url = if v.get("engineUrl").is_some() {
+        clean_url(v.get("engineUrl"), "torrent.engineUrl")?
+    } else {
+        prev.engine_url.clone()
+    };
+    let cache_max_mb = match v.get("cacheMaxMb") {
+        Some(raw) => {
+            (parse_non_neg_number(raw, "torrent.cacheMaxMb")?
+                .round()
+                .clamp(64.0, 32_768.0)) as u32
+        }
+        None => prev.cache_max_mb.clamp(64, 32_768),
+    };
+    let max_connections = match v.get("maxConnections") {
+        Some(raw) => {
+            (parse_non_neg_number(raw, "torrent.maxConnections")?
+                .round()
+                .clamp(8.0, 256.0)) as u16
+        }
+        None => prev.max_connections.clamp(8, 256),
+    };
+    let seeding_enabled = v
+        .get("seedingEnabled")
+        .map(|val| js_bool(Some(val)))
+        .unwrap_or(prev.seeding_enabled);
+    let max_upload_kbps = match v.get("maxUploadKbps") {
+        Some(raw) => {
+            (parse_non_neg_number(raw, "torrent.maxUploadKbps")?
+                .round()
+                .clamp(0.0, 1_000_000.0)) as u32
+        }
+        None => prev.max_upload_kbps.min(1_000_000),
+    };
+    let seed_ratio_limit = match v.get("seedRatioLimit") {
+        Some(raw) => parse_non_neg_number(raw, "torrent.seedRatioLimit")?.clamp(0.0, 100.0),
+        None => {
+            if prev.seed_ratio_limit.is_finite() && prev.seed_ratio_limit >= 0.0 {
+                prev.seed_ratio_limit.clamp(0.0, 100.0)
+            } else {
+                1.0
+            }
+        }
+    };
+    let dht_enabled = v
+        .get("dhtEnabled")
+        .map(|val| js_bool(Some(val)))
+        .unwrap_or(prev.dht_enabled);
+
+    Ok(TorrentConfig {
+        enabled,
+        engine_url,
+        cache_max_mb,
+        max_connections,
+        seeding_enabled,
+        max_upload_kbps,
+        seed_ratio_limit,
+        dht_enabled,
+    })
+}
+
+fn merge_update(cur: &ExternalConfig, patch: &Value) -> Result<ExternalConfig, ExternalError> {
+    let Some(obj) = patch.as_object() else {
+        return Err(ExternalError::bad_request("Config patch must be an object"));
+    };
+    let mut next = cur.clone();
+    if let Some(v) = obj.get("allowExternalOverClearnet") {
+        next.allow_external_over_clearnet = js_bool(Some(v));
+    }
+    if let Some(v) = obj.get("shareMagnetIndex") {
+        next.share_magnet_index = js_bool(Some(v));
+    }
+    if let Some(v) = obj.get("tmdbApiKey") {
+        let k = match v {
+            Value::String(s) => js_trim(s),
+            _ => "",
+        };
+        if k != KEEP_SECRET {
+            next.tmdb_api_key = truncate_utf16(k, 256);
+        }
+    }
+    if let Some(v) = obj.get("debrid") {
+        next.debrid = normalize_debrid_list(v, &cur.debrid)?;
+    }
+    if let Some(v) = obj.get("indexers") {
+        next.indexers = normalize_indexer_list(v, &cur.indexers)?;
+    }
+    if let Some(v) = obj.get("usenet") {
+        next.usenet = normalize_usenet(v, &cur.usenet)?;
+    }
+    if let Some(v) = obj.get("torrent") {
+        next.torrent = normalize_torrent(v, &cur.torrent)?;
+    }
+    if let Some(v) = obj.get("homeRelay") {
+        let raw_tok = match v.get("apiToken") {
+            Some(Value::String(s)) => js_trim(s).to_owned(),
+            _ => String::new(),
+        };
+        let clear_token = v.get("clearToken") == Some(&Value::Bool(true));
+        let mut api_token = raw_tok.clone();
+        if raw_tok == KEEP_SECRET
+            || (raw_tok.is_empty() && !clear_token && !cur.home_relay.api_token.is_empty())
+        {
+            api_token = cur.home_relay.api_token.clone();
+        }
+        next.home_relay = HomeRelayConfig {
+            enabled: js_bool(v.get("enabled")),
+            url: clean_url(v.get("url"), "homeRelay.url")?,
+            api_token: truncate_utf16(&api_token, 512),
+        };
+    }
+    if let Some(v) = obj.get("ranking") {
+        next.ranking = normalize_ranking(v, &cur.ranking);
+    }
+    next.updated_at = value_as_u64_positive(obj.get("updatedAt")).unwrap_or_else(now_ms);
+    let _ = utf16_len;
+    Ok(next)
+}
+
+fn write_atomic_0600(path: &Path, text: &str) -> Result<(), ExternalError> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| ExternalError::new(500, format!("Failed to create config dir: {e}")))?;
+    }
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut tmp_os = path.as_os_str().to_os_string();
+    tmp_os.push(format!(".tmp.{}.{seq}", std::process::id()));
+    let tmp = PathBuf::from(tmp_os);
+
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut handle = options.open(&tmp)?;
+        handle.write_all(text.as_bytes())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            handle.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+        drop(handle);
+        fs::rename(&tmp, path)
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(ExternalError::new(
+            500,
+            format!("Failed to persist external config: {err}"),
+        ));
+    }
+    Ok(())
+}
+
+pub struct ExternalStore {
+    file: PathBuf,
+    state: Mutex<ExternalConfig>,
+}
+
+impl ExternalStore {
+    pub fn open(storage: impl AsRef<Path>) -> Self {
+        let file = storage.as_ref().join("external-providers.json");
+        let mut state = ExternalConfig::default();
+        if file.exists()
+            && let Ok(raw_text) = fs::read_to_string(&file)
+            && let Ok(raw_val) = serde_json::from_str::<Value>(&raw_text)
+            && raw_val.is_object()
+            && let Ok(merged) = merge_update(&ExternalConfig::default(), &raw_val)
+        {
+            state = merged;
+        }
+        Self {
+            file,
+            state: Mutex::new(state),
+        }
+    }
+
+    pub fn file_path(&self) -> &Path {
+        &self.file
+    }
+
+    pub fn get(&self) -> ExternalConfig {
+        lock(&self.state).clone()
+    }
+
+    pub fn view(&self) -> RedactedExternalConfig {
+        let guard = lock(&self.state);
+        redact_config(&guard)
+    }
+
+    pub fn update(&self, patch: &Value) -> Result<RedactedExternalConfig, ExternalError> {
+        if !patch.is_object() {
+            return Err(ExternalError::bad_request("Config patch must be an object"));
+        }
+        let mut guard = lock(&self.state);
+        let next = merge_update(&guard, patch)?;
+        let mut json = serde_json::to_string_pretty(&next)
+            .map_err(|e| ExternalError::new(500, format!("Serialize error: {e}")))?;
+        json.push('\n');
+        write_atomic_0600(&self.file, &json)?;
+        *guard = next;
+        Ok(redact_config(&guard))
+    }
+
+    pub fn export_for_sync(&self) -> ExternalConfig {
+        self.get()
+    }
+
+    pub fn import_from_sync(&self, remote: &Value) -> bool {
+        if !remote.is_object() {
+            return false;
+        }
+        let remote_at = value_as_u64_positive(remote.get("updatedAt")).unwrap_or(0);
+        let mut guard = lock(&self.state);
+        if remote_at > 0 && guard.updated_at > 0 && remote_at <= guard.updated_at {
+            return false;
+        }
+        let Ok(next) = merge_update(&ExternalConfig::default(), remote) else {
+            return false;
+        };
+        let Ok(mut json) = serde_json::to_string_pretty(&next) else {
+            return false;
+        };
+        json.push('\n');
+        if write_atomic_0600(&self.file, &json).is_err() {
+            return false;
+        }
+        *guard = next;
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn defaults_and_atomic_0600_write() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = ExternalStore::open(dir.path());
+        let init = store.view();
+        assert_eq!(init.version, 1);
+        assert!(!init.allow_external_over_clearnet);
+        assert!(!init.has_tmdb_api_key);
+        assert!(init.debrid.is_empty());
+        assert!(init.indexers.is_empty());
+
+        let updated = store
+            .update(&json!({
+                "tmdbApiKey": "tmdb-secret-1234",
+                "debrid": [{ "id": "rd1", "type": "realdebrid", "apiKey": "rd-secret-9999" }]
+            }))
+            .expect("update config");
+        assert!(updated.has_tmdb_api_key);
+        assert_eq!(updated.debrid[0].api_key_preview, "rd-••••999");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(store.file_path())
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let reopened = ExternalStore::open(dir.path());
+        assert_eq!(reopened.get().debrid[0].api_key, "rd-secret-9999");
+        assert_eq!(reopened.get().tmdb_api_key, "tmdb-secret-1234");
+    }
+
+    #[test]
+    fn secret_redaction_keep_and_clear_semantics() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = ExternalStore::open(dir.path());
+        assert_eq!(mask_secret(""), "");
+        assert_eq!(mask_secret("abc"), "••••••");
+        assert_eq!(mask_secret("abcdef"), "••••••");
+        assert_eq!(mask_secret("1234567890"), "123••••890");
+
+        let v1 = store
+            .update(&json!({
+                "tmdbApiKey": "tmdb-123456",
+                "debrid": [{ "id": "d1", "type": "torbox", "apiKey": "tb-abcdef123" }],
+                "indexers": [{ "id": "i1", "type": "torznab", "url": "https://ix.test", "apiKey": "ix-secret" }],
+                "usenet": {
+                    "servers": [{ "id": "u1", "host": "news.test", "password": "pw secret" }],
+                    "bridge": { "enabled": true, "url": "https://br.test", "apiKey": "br-key123" }
+                },
+                "homeRelay": { "enabled": true, "url": "https://hr.test", "apiToken": "hr-tok123" }
+            }))
+            .expect("seed secrets");
+        assert!(v1.has_tmdb_api_key);
+        assert!(v1.debrid[0].has_api_key);
+        assert!(v1.indexers[0].has_api_key);
+        assert!(v1.usenet.servers[0].has_password);
+        assert!(v1.usenet.bridge.has_api_key);
+        assert!(v1.home_relay.has_api_token);
+
+        // Preserve via __KEEP__ and empty omitted secrets
+        store
+            .update(&json!({
+                "tmdbApiKey": "__KEEP__",
+                "debrid": [{ "id": "d1", "type": "torbox", "apiKey": "__KEEP__" }],
+                "indexers": [{ "id": "i1", "type": "torznab", "url": "https://ix.test", "apiKey": "" }],
+                "usenet": {
+                    "servers": [{ "id": "u1", "host": "news.test", "password": "__KEEP__" }],
+                    "bridge": { "enabled": true, "url": "https://br.test", "apiKey": "__KEEP__" }
+                },
+                "homeRelay": { "enabled": true, "url": "https://hr.test" }
+            }))
+            .expect("keep secrets");
+        let kept = store.get();
+        assert_eq!(kept.tmdb_api_key, "tmdb-123456");
+        assert_eq!(kept.debrid[0].api_key, "tb-abcdef123");
+        assert_eq!(kept.indexers[0].api_key, "ix-secret");
+        assert_eq!(kept.usenet.servers[0].password, "pw secret");
+        assert_eq!(kept.usenet.bridge.api_key, "br-key123");
+        assert_eq!(kept.home_relay.api_token, "hr-tok123");
+
+        // Clear explicitly
+        store
+            .update(&json!({
+                "tmdbApiKey": "",
+                "debrid": [{ "id": "d1", "type": "torbox", "apiKey": "", "keepSecret": false }],
+                "indexers": [{ "id": "i1", "type": "torznab", "url": "https://ix.test", "clearKey": true }],
+                "usenet": {
+                    "servers": [{ "id": "u1", "host": "news.test", "clearPassword": true }],
+                    "bridge": { "enabled": true, "url": "https://br.test", "clearKey": true }
+                },
+                "homeRelay": { "enabled": true, "url": "https://hr.test", "clearToken": true }
+            }))
+            .expect("clear secrets");
+        let cleared = store.get();
+        assert_eq!(cleared.tmdb_api_key, "");
+        assert_eq!(cleared.debrid[0].api_key, "");
+        assert_eq!(cleared.indexers[0].api_key, "");
+        assert_eq!(cleared.usenet.servers[0].password, "");
+        assert_eq!(cleared.usenet.bridge.api_key, "");
+        assert_eq!(cleared.home_relay.api_token, "");
+    }
+
+    #[test]
+    fn validation_rejects_bad_inputs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = ExternalStore::open(dir.path());
+
+        assert_eq!(
+            store
+                .update(&json!(["not-an-object"]))
+                .expect_err("non-object")
+                .status,
+            400
+        );
+        assert_eq!(
+            store
+                .update(&json!({ "debrid": [{ "type": "bogus" }] }))
+                .expect_err("bad debrid")
+                .status,
+            400
+        );
+        assert_eq!(
+            store
+                .update(&json!({ "indexers": [{ "type": "torznab" }] }))
+                .expect_err("missing url")
+                .status,
+            400
+        );
+        assert_eq!(
+            store
+                .update(&json!({ "indexers": [{ "type": "stremio", "url": "ftp://bad.test" }] }))
+                .expect_err("bad scheme")
+                .status,
+            400
+        );
+        assert_eq!(
+            store
+                .update(&json!({ "usenet": { "servers": [{ "host": "" }] } }))
+                .expect_err("missing host")
+                .status,
+            400
+        );
+        assert_eq!(
+            store
+                .update(&json!({ "usenet": { "servers": [{ "host": "n.test", "port": 70000 }] } }))
+                .expect_err("bad port")
+                .status,
+            400
+        );
+        assert_eq!(
+            store
+                .update(&json!({ "usenet": { "servers": [{ "host": "n.test", "port": -1 }] } }))
+                .expect_err("negative port")
+                .status,
+            400
+        );
+
+        let many: Vec<Value> = (0..33)
+            .map(|i| json!({ "type": "nyaa", "name": format!("n{i}") }))
+            .collect();
+        assert_eq!(
+            store
+                .update(&json!({ "indexers": many }))
+                .expect_err(">32 indexers")
+                .status,
+            400
+        );
+
+        let nyaa = store
+            .update(&json!({ "indexers": [{ "type": "nyaa" }] }))
+            .expect("nyaa defaults url");
+        assert_eq!(nyaa.indexers[0].url, "https://nyaa.si");
+    }
+
+    #[test]
+    fn sync_export_and_import_lww() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = ExternalStore::open(dir.path());
+        store
+            .update(&json!({ "tmdbApiKey": "local", "updatedAt": 1000 }))
+            .expect("local update");
+
+        assert!(!store.import_from_sync(&json!("not-object")));
+        assert!(!store.import_from_sync(&json!({ "tmdbApiKey": "old", "updatedAt": 900 })));
+        assert!(!store.import_from_sync(&json!({ "tmdbApiKey": "same", "updatedAt": 1000 })));
+        assert_eq!(store.get().tmdb_api_key, "local");
+
+        assert!(store.import_from_sync(&json!({ "tmdbApiKey": "newer", "updatedAt": 1001 })));
+        assert_eq!(store.get().tmdb_api_key, "newer");
+
+        let reopened = ExternalStore::open(dir.path());
+        assert_eq!(reopened.get().tmdb_api_key, "newer");
+        assert_eq!(reopened.export_for_sync().updated_at, 1001);
+    }
+
+    #[test]
+    fn torrent_numeric_coercion_and_object_validation() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = ExternalStore::open(dir.path());
+
+        for bad_torrent in [json!(null), json!([]), json!("bad"), json!(123)] {
+            assert_eq!(
+                store
+                    .update(&json!({ "torrent": bad_torrent }))
+                    .expect_err("non-object torrent")
+                    .status,
+                400
+            );
+        }
+
+        for bad_num in [
+            json!(null),
+            json!(false),
+            json!(true),
+            json!(""),
+            json!("   "),
+            json!([]),
+            json!([100]),
+            json!({}),
+            json!(-1),
+            json!("Infinity"),
+        ] {
+            for field in [
+                "cacheMaxMb",
+                "maxConnections",
+                "maxUploadKbps",
+                "seedRatioLimit",
+            ] {
+                assert_eq!(
+                    store
+                        .update(&json!({ "torrent": { field: bad_num } }))
+                        .expect_err("invalid torrent number")
+                        .status,
+                    400,
+                    "expected 400 for {field}={bad_num}"
+                );
+            }
+        }
+
+        let valid = store
+            .update(&json!({
+                "torrent": {
+                    "cacheMaxMb": "512",
+                    "maxConnections": "32",
+                    "maxUploadKbps": -0.0,
+                    "seedRatioLimit": " 1.5 "
+                }
+            }))
+            .expect("valid numeric strings");
+        assert_eq!(valid.torrent.cache_max_mb, 512);
+        assert_eq!(valid.torrent.max_connections, 32);
+        assert_eq!(valid.torrent.max_upload_kbps, 0);
+        assert!((valid.torrent.seed_ratio_limit - 1.5).abs() < f64::EPSILON);
+
+        // Non-torrent fields preserve JS Number(...) coercions.
+        let non_torrent = store
+            .update(&json!({
+                "debrid": [{ "type": "realdebrid", "priority": null }],
+                "usenet": { "servers": [{ "host": "news.test", "port": null }] },
+                "ranking": { "maxSizeGb": "" },
+                "updatedAt": null
+            }))
+            .expect("non-torrent coercions stay valid");
+        assert_eq!(non_torrent.debrid[0].priority, 0);
+        assert_eq!(non_torrent.usenet.servers[0].port, 563);
+        assert!(non_torrent.ranking.max_size_gb.abs() < f64::EPSILON);
+    }
+}

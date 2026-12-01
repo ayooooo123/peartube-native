@@ -616,3 +616,175 @@ async fn meta_sources_owner_guard_crud_and_peer_mesh_stats() {
 
     close_all(server, node).await;
 }
+
+#[tokio::test]
+async fn legacy_art_decodes_base64_data_urls_without_redirect() {
+    let dir = TempDir::new().expect("tempdir");
+    let node = open_test_node(&dir, false).await;
+    let png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
+    let data_url = format!(
+        "data:image/png;base64,{}",
+        peartube_native::node::hash_state::base64_encode(png_bytes)
+    );
+    let poster_lookup: ArtLookup = Arc::new(move |_| {
+        let url = data_url.clone();
+        Box::pin(async move { Some(url) })
+    });
+    let server = bind_api(
+        Options {
+            poster: Some(poster_lookup),
+            ..Options::default()
+        },
+        node.clone(),
+    )
+    .await;
+
+    let res = send_req(
+        server.addr(),
+        Method::GET,
+        "/v1/poster/tt0133093",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(res.status, StatusCode::OK);
+    assert_eq!(res.header("content-type"), Some("image/png"));
+    assert_eq!(res.header("x-content-type-options"), Some("nosniff"));
+    assert_eq!(res.header("location"), None);
+    assert_eq!(res.body.as_ref(), png_bytes);
+
+    close_all(server, node).await;
+}
+
+#[tokio::test]
+async fn legacy_art_rejects_utf8_active_mime_and_empty_base64() {
+    let dir = TempDir::new().expect("tempdir");
+    let node = open_test_node(&dir, false).await;
+    let webp_bytes = b"RIFF\x00\x00\x00\x00WEBPVP8 ".to_vec();
+    let valid_webp = format!(
+        "DATA:Image/WEBP;charset=utf-8;Base64,{}",
+        peartube_native::node::hash_state::base64_encode(&webp_bytes)
+    );
+    let webp_expected = webp_bytes.clone();
+    let poster_lookup: ArtLookup = Arc::new(move |tt| {
+        let valid_webp = valid_webp.clone();
+        Box::pin(async move {
+            match tt.as_str() {
+                "tt0000001" => Some("ééé".to_owned()),
+                "tt0000002" => Some("ab🦀def".to_owned()),
+                "tt0000003" => Some("data:é/png;base64,QQ==".to_owned()),
+                "tt0000004" => {
+                    Some("data:text/html;base64,PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==".to_owned())
+                }
+                "tt0000005" => {
+                    Some("data:image/svg+xml;base64,PHN2ZyBvbmxvYWQ9ImFsZXJ0KDEpIi8+".to_owned())
+                }
+                "tt0000006" => Some("data:application/octet-stream;base64,AAAA".to_owned()),
+                "tt0000007" => Some("data:image/png;base64,====".to_owned()),
+                "tt0000008" => Some("data:image/png;base64,A".to_owned()),
+                "tt0000009" => Some("data:image/png;base64,\n".to_owned()),
+                "tt0000010" => Some("data:image/png;base64,QQ===".to_owned()),
+                "tt0000011" => Some(valid_webp),
+                "tt0000012" => {
+                    Some("https://images.metahub.space/poster/small/tt0000012/img".to_owned())
+                }
+                "tt0000013" => Some("javascript:alert(1)".to_owned()),
+                "tt0000014" => Some("https://example.com/é.jpg".to_owned()),
+                "tt0000015" => Some("https://example.com/a\tb.jpg".to_owned()),
+                "tt0000016" => Some("https://example.com/a🦀b.jpg".to_owned()),
+                "tt0000017" => Some("https://example.com/a b.jpg".to_owned()),
+                _ => None,
+            }
+        })
+    });
+    let server = bind_api(
+        Options {
+            poster: Some(poster_lookup),
+            ..Options::default()
+        },
+        node.clone(),
+    )
+    .await;
+
+    for tt in [
+        "tt0000001",
+        "tt0000002",
+        "tt0000003",
+        "tt0000004",
+        "tt0000005",
+        "tt0000006",
+        "tt0000007",
+        "tt0000008",
+        "tt0000009",
+        "tt0000010",
+        "tt0000013",
+    ] {
+        let res = send_req(
+            server.addr(),
+            Method::GET,
+            &format!("/v1/poster/{tt}"),
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(res.status, StatusCode::NOT_FOUND, "{tt} must return 404");
+        assert_eq!(res.header("location"), None, "{tt} must not redirect");
+    }
+
+    let ok_res = send_req(
+        server.addr(),
+        Method::GET,
+        "/v1/poster/tt0000011",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(ok_res.status, StatusCode::OK);
+    assert_eq!(ok_res.header("content-type"), Some("image/webp"));
+    assert_eq!(ok_res.header("x-content-type-options"), Some("nosniff"));
+    assert_eq!(ok_res.header("location"), None);
+    assert_eq!(ok_res.body.as_ref(), webp_expected.as_slice());
+
+    let redir_res = send_req(
+        server.addr(),
+        Method::GET,
+        "/v1/poster/tt0000012",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(redir_res.status, StatusCode::FOUND);
+    assert_eq!(
+        redir_res.header("location"),
+        Some("https://images.metahub.space/poster/small/tt0000012/img")
+    );
+
+    for tt in ["tt0000014", "tt0000015", "tt0000016"] {
+        let res = send_req(
+            server.addr(),
+            Method::GET,
+            &format!("/v1/poster/{tt}"),
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(res.status, StatusCode::NOT_FOUND, "{tt} must return 404");
+        assert_eq!(res.header("location"), None, "{tt} must not redirect");
+    }
+
+    let space_redir_res = send_req(
+        server.addr(),
+        Method::GET,
+        "/v1/poster/tt0000017",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(space_redir_res.status, StatusCode::FOUND);
+    assert_eq!(
+        space_redir_res.header("location"),
+        Some("https://example.com/a b.jpg")
+    );
+
+    close_all(server, node).await;
+}

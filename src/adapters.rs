@@ -12,6 +12,12 @@ use crate::acquire::{
     AcquireOptions, Acquirer, AddJob, HyperHttp, LocalJobFiles, OsRandom, SourceSpec, UbitPages,
 };
 use crate::app_settings::{js_string, js_truthy};
+use crate::external::bridge::{
+    CoreExternalAcquirer, CoreExternalNode, ExternalHttpOpen, LiveExternalSettings,
+};
+use crate::external::store::ExternalStore;
+use crate::external::torrent::open_embedded_torrent_resolver;
+use crate::external::{ExternalAcquirer, ExternalHost, ExternalNode, ExternalOptions};
 use crate::http::{self, Api, ApiServer, ArtLookup, BlobAddr, HttpError, Options};
 use crate::identify::{self, IdentifyOptions};
 use crate::mirror::{
@@ -199,6 +205,8 @@ struct RunningApi {
     server: Arc<Mutex<Option<ApiServer>>>,
     acquirer: Acquirer<CoreNode>,
     mirror: Arc<MirrorHost<CoreNode>>,
+    external: Arc<ExternalHost>,
+    account_sync: tokio::task::JoinHandle<()>,
 }
 
 /// `createApi` + `listenLoopback`: the loopback HTTP service over the node the worker opened.
@@ -292,13 +300,48 @@ impl ApiServerTrait<CoreNode> for LoopbackApi {
             })
         };
 
+        let p2p_only_flag = Arc::new(std::sync::atomic::AtomicBool::new(
+            p2p_only_meta || node.meta().p2p_only(),
+        ));
+        let initial_torrent_cfg = ExternalStore::open(&storage).get().torrent;
+        let torrent_resolver =
+            open_embedded_torrent_resolver(&storage, &initial_torrent_cfg, node.private_routing())
+                .await
+                .map_err(std::io::Error::other)?;
+        let acquirer_slot: Arc<Mutex<Option<Acquirer<CoreNode>>>> = Arc::new(Mutex::new(None));
+        let external = ExternalHost::open(ExternalOptions {
+            storage: storage.clone(),
+            node: {
+                let node = node.clone();
+                Arc::new(move || {
+                    Some(Arc::new(CoreExternalNode(node.clone())) as Arc<dyn ExternalNode>)
+                })
+            },
+            acquirer: {
+                let slot = acquirer_slot.clone();
+                Arc::new(move || {
+                    slot.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone()
+                        .map(|a| Arc::new(CoreExternalAcquirer(a)) as Arc<dyn ExternalAcquirer>)
+                })
+            },
+            settings: LiveExternalSettings::new(p2p_only_flag.clone(), CINEMETA_URL.to_owned()),
+            native_torrent_resolver: Some(torrent_resolver),
+            allow_private_urls: false,
+            onchange: Some(notify.clone()),
+        });
+
         let acquirer = Acquirer::new(
             node.clone(),
             Arc::new(LocalJobFiles::new(storage.join("jobs.json"))),
             Arc::new(UbitPages {
                 ubit: String::new(),
             }),
-            Arc::new(HyperHttp::default()),
+            Arc::new(ExternalHttpOpen::new(
+                Arc::downgrade(&external),
+                HyperHttp::default(),
+            )),
             Arc::new(NodeStreams),
             Arc::new(OsRandom),
             AcquireOptions {
@@ -312,6 +355,7 @@ impl ApiServerTrait<CoreNode> for LoopbackApi {
                 ..AcquireOptions::default()
             },
         );
+        *acquirer_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(acquirer.clone());
 
         let mirror = Arc::new(MirrorHost::open(
             node.clone(),
@@ -379,9 +423,6 @@ impl ApiServerTrait<CoreNode> for LoopbackApi {
                 Arc::new(move || Some(mirror.clone()))
             },
         );
-        let p2p_only_flag = Arc::new(std::sync::atomic::AtomicBool::new(
-            p2p_only_meta || node.meta().p2p_only(),
-        ));
         let options = Options {
             blob: Some(BlobAddr::new(blob.ip().to_string(), blob.port())),
             poster: Some(metahub("poster", "small")),
@@ -466,8 +507,19 @@ impl ApiServerTrait<CoreNode> for LoopbackApi {
             acquirer: Some(Arc::new(PeerAcquirer(acquirer.clone()))),
             mirror: Some(Arc::new(PeerMirror(mirror.clone()))),
             discover: Some(discover),
+            external: Some(external.clone()),
             ..Options::default()
         };
+
+        external.sync_from_account().await;
+        external.apply_torrent_config().await;
+        let mut acc_rx = node.on_account_change();
+        let ext_sync = external.clone();
+        let account_sync = tokio::spawn(async move {
+            while acc_rx.changed().await.is_ok() {
+                ext_sync.sync_from_account().await;
+            }
+        });
 
         let api = Arc::new(Api::with_node(options, node));
         let ephemeral = SocketAddr::from(([127, 0, 0, 1], 0));
@@ -492,6 +544,8 @@ impl ApiServerTrait<CoreNode> for LoopbackApi {
             server: server_slot,
             acquirer,
             mirror,
+            external,
+            account_sync,
         });
         Ok(Some(url))
     }
@@ -530,6 +584,7 @@ impl ApiServerTrait<CoreNode> for LoopbackApi {
             .unwrap_or_else(|error| error.into_inner())
             .take();
         if let Some(running) = running {
+            running.account_sync.abort();
             let server = running
                 .server
                 .lock()
@@ -540,6 +595,7 @@ impl ApiServerTrait<CoreNode> for LoopbackApi {
             }
             running.mirror.close().await;
             running.acquirer.close();
+            running.external.shutdown().await;
         }
     }
 }

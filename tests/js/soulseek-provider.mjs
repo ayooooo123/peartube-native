@@ -58,7 +58,11 @@ async function runSession (session) {
     const state = { done: null }
     promise.then(
       value => { state.done = { result: value } },
-      err => { state.done = { error: { message: err?.message ?? String(err), status: err?.status ?? null } } }
+      err => {
+        const raw = err?.message ?? String(err)
+        const message = raw.replace(/^Soulseek addon is unavailable on this platform \(.*\)$/, 'Soulseek addon is unavailable on this platform')
+        state.done = { error: { message, status: err?.status ?? null } }
+      }
     )
     return state
   }

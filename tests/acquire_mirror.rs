@@ -955,6 +955,14 @@ impl Node for FakeNode {
         unimplemented!("the mirror host does not manage writers")
     }
 
+    async fn claim_with_seed(
+        &self,
+        _master_seed: &str,
+        _alias: &str,
+    ) -> Result<peartube_native::node::api::Claim, Self::Error> {
+        unimplemented!("the mirror host does not claim")
+    }
+
     async fn rename_writer(
         &self,
         _writer: &str,

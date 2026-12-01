@@ -637,7 +637,7 @@
             "content-type": "application/json",
             "cross-origin-resource-policy": "cross-origin"
           },
-          "body": "{\"channel\":\"chan\",\"writer\":\"wr\",\"role\":\"owner\",\"writable\":true,\"mnemonicSet\":true,\"writers\":[{\"key\":\"wr\",\"role\":\"owner\",\"alias\":\"main\",\"self\":true}],\"epoch\":1,\"mnemonic\":\"a b c\"}"
+          "body": "{\"channel\":\"chan\",\"writer\":\"wr\",\"role\":\"owner\",\"writable\":true,\"mnemonicSet\":true,\"writers\":[{\"key\":\"wr\",\"role\":\"owner\",\"alias\":\"main\",\"self\":true}],\"epoch\":1}"
         },
         {
           "method": "POST",

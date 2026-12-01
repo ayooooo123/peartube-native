@@ -926,11 +926,14 @@ async fn a_wrong_link_is_not_a_cast() {
     let error = cmd(
         &control,
         PAIR_TOKEN,
-        json!({ "action": "load", "magnetUrl": "https://example.test/film.mp4" }),
+        json!({ "action": "load", "magnetUrl": "ftp://example.test/film.mp4" }),
     )
     .await
     .expect_err("not a watch link");
-    assert_eq!(error, "A cast load needs a peartube://watch link");
+    assert_eq!(
+        error,
+        "A cast load needs a peartube://watch link or HTTP stream URL"
+    );
     control.close();
     receiver.close().await;
     let _ = std::fs::remove_dir_all(&dir);
