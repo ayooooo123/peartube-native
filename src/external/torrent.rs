@@ -171,10 +171,6 @@ const FALLBACK_PUBLIC_TRACKERS: &[&str] = &[
 fn ensure_magnet_trackers(magnet: &str) -> String {
     let mut out = magnet.to_owned();
     let lower = magnet.to_ascii_lowercase();
-    let existing_count = lower.matches("&tr=").count() + usize::from(lower.contains("?tr="));
-    if existing_count >= 3 {
-        return out;
-    }
     for tr in FALLBACK_PUBLIC_TRACKERS {
         let enc = encode_uri_component(tr);
         if !lower.contains(&enc.to_ascii_lowercase()) && !lower.contains(&tr.to_ascii_lowercase()) {

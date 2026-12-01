@@ -29,7 +29,8 @@ use crate::config::{
     MIN_UPLOAD_BPS, ResolveOpts, ResolvedTorrentSession, TorrentEngineConfig, TorrentEngineStatus,
 };
 use crate::select::{
-    TorrentFileCandidate, guess_mime, merge_peers, parse_magnet_peer_hints, pick_file,
+    TorrentFileCandidate, guess_mime, merge_peers, merge_trackers, parse_magnet_peer_hints,
+    parse_magnet_trackers, pick_file,
 };
 use crate::stream::{
     BoxedAsyncRead, PrewarmActiveGuard, ReopenStreamFn, TorrentRangeReader, run_prewarm,
@@ -43,6 +44,7 @@ struct SharedTorrent {
     info_hash: Id20,
     torrent_bytes: Bytes,
     peers: RwLock<Vec<SocketAddr>>,
+    trackers: RwLock<Vec<String>>,
     handle: RwLock<ManagedTorrentHandle>,
     active_readers: Arc<AtomicUsize>,
     prewarm_active: Arc<AtomicUsize>,
@@ -449,6 +451,7 @@ impl TorrentEngine {
 
         let hint_peers = parse_magnet_peer_hints(magnet);
         let initial_peers = merge_peers(&opts.initial_peers, &hint_peers);
+        let magnet_trackers = parse_magnet_trackers(magnet);
         let timeout = Duration::from_millis(opts.timeout_ms.max(1000));
         let cached_shared = librqbit_core::magnet::Magnet::parse(magnet)
             .ok()
@@ -533,6 +536,9 @@ impl TorrentEngine {
                     let _reload = existing_shared.reload_lock.lock().await;
                     let next_peers = merge_peers(&existing_shared.peers.read(), &merged_peers);
                     *existing_shared.peers.write() = next_peers;
+                    let next_trackers =
+                        merge_trackers(&existing_shared.trackers.read(), &magnet_trackers);
+                    *existing_shared.trackers.write() = next_trackers;
                     let existing = Arc::clone(&existing_shared.handle.read());
                     let mut set: HashSet<usize> = existing
                         .only_files()
@@ -609,6 +615,8 @@ impl TorrentEngine {
                                 overwrite: true,
                                 initial_peers: (!merged_peers.is_empty())
                                     .then_some(merged_peers.clone()),
+                                trackers: (!magnet_trackers.is_empty())
+                                    .then_some(magnet_trackers.clone()),
                                 disable_trackers: !cfg.trackers_enabled,
                                 ..Default::default()
                             }),
@@ -625,6 +633,7 @@ impl TorrentEngine {
                     info_hash,
                     torrent_bytes,
                     peers: RwLock::new(merged_peers),
+                    trackers: RwLock::new(magnet_trackers.clone()),
                     handle: RwLock::new(handle),
                     active_readers,
                     prewarm_active,
@@ -951,6 +960,7 @@ impl TorrentEngine {
         }
         let only_files: Vec<usize> = only_set.into_iter().collect();
         let peers = shared.peers.read().clone();
+        let trackers = shared.trackers.read().clone();
 
         let _ = sess
             .delete(TorrentIdOrHash::Hash(shared.info_hash), false)
@@ -965,6 +975,7 @@ impl TorrentEngine {
                     only_files: Some(only_files),
                     overwrite: true,
                     initial_peers: (!peers.is_empty()).then_some(peers),
+                    trackers: (!trackers.is_empty()).then_some(trackers),
                     disable_trackers: !cfg.trackers_enabled,
                     ..Default::default()
                 }),

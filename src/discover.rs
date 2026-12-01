@@ -257,6 +257,83 @@ impl DiscoverHost {
         save_creators(&self.file, creators);
     }
 
+    fn backfill_creator_avatar(&self, payload: &Value) {
+        let creator_obj = payload
+            .get("creator")
+            .filter(|v| v.is_object())
+            .or_else(|| payload.get("author").filter(|v| v.is_object()));
+        let Some(obj) = creator_obj else {
+            return;
+        };
+        let avatar_field = obj
+            .get("avatar")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if avatar_field.is_empty() {
+            return;
+        }
+        let cid = obj
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let curl = obj
+            .get("url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let cname = obj
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let csource = obj
+            .get("source")
+            .and_then(Value::as_str)
+            .or_else(|| payload.get("source").and_then(Value::as_str))
+            .map(str::trim)
+            .unwrap_or("");
+
+        let mut state = self.lock_state();
+        let raw_avatar = if let Some(tok) = avatar_field.strip_prefix("/v1/discover/thumb/") {
+            state.thumb_url(tok).unwrap_or_default()
+        } else if avatar_field.starts_with("http://") || avatar_field.starts_with("https://") {
+            avatar_field.to_owned()
+        } else {
+            String::new()
+        };
+        if raw_avatar.is_empty() {
+            return;
+        }
+        let mut updated = false;
+        for saved in &mut state.creators {
+            if !saved.avatar_url.is_empty() {
+                continue;
+            }
+            let id_match = !cid.is_empty() && saved.id.eq_ignore_ascii_case(cid);
+            let url_match = !curl.is_empty()
+                && saved
+                    .url
+                    .trim_end_matches('/')
+                    .eq_ignore_ascii_case(curl.trim_end_matches('/'));
+            let name_match = !cname.is_empty()
+                && !csource.is_empty()
+                && saved.source.eq_ignore_ascii_case(csource)
+                && saved.name.eq_ignore_ascii_case(cname);
+            if id_match || url_match || name_match {
+                saved.avatar_url = raw_avatar.clone();
+                updated = true;
+            }
+        }
+        if updated {
+            let _ = state.register_thumb(&raw_avatar);
+            let snapshot = state.creators.clone();
+            drop(state);
+            self.persist_creators(&snapshot);
+        }
+    }
+
     async fn fetch_text_with_headers(
         &self,
         url: &str,
@@ -1990,11 +2067,19 @@ impl DiscoverBridge for DiscoverHost {
     }
 
     fn watch<'a>(&'a self, payload: Value) -> BoxFuture<'a, Result<Value, HttpError>> {
-        Box::pin(async move { self.video.watch(payload, self).await })
+        Box::pin(async move {
+            let res = self.video.watch(payload, self).await?;
+            self.backfill_creator_avatar(&res);
+            Ok(res)
+        })
     }
 
     fn channel<'a>(&'a self, payload: Value) -> BoxFuture<'a, Result<Value, HttpError>> {
-        Box::pin(async move { self.video.channel(payload, self).await })
+        Box::pin(async move {
+            let res = self.video.channel(payload, self).await?;
+            self.backfill_creator_avatar(&res);
+            Ok(res)
+        })
     }
 
     fn stream<'a>(

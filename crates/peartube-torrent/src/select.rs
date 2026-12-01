@@ -38,6 +38,32 @@ pub fn parse_magnet_peer_hints(magnet: &str) -> Vec<SocketAddr> {
     out
 }
 
+pub fn parse_magnet_trackers(magnet: &str) -> Vec<String> {
+    let Ok(parsed) = Url::parse(magnet) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (k, v) in parsed.query_pairs() {
+        if k == "tr" {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() && !out.iter().any(|t| t == trimmed) {
+                out.push(trimmed.to_owned());
+            }
+        }
+    }
+    out
+}
+
+pub fn merge_trackers(a: &[String], b: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(a.len() + b.len());
+    for tr in a.iter().chain(b.iter()) {
+        if !tr.is_empty() && !out.iter().any(|existing| existing == tr) {
+            out.push(tr.clone());
+        }
+    }
+    out
+}
+
 pub fn merge_peers(a: &[SocketAddr], b: &[SocketAddr]) -> Vec<SocketAddr> {
     let mut out = Vec::with_capacity(a.len() + b.len());
     for addr in a.iter().chain(b.iter()) {
@@ -147,6 +173,27 @@ mod tests {
         assert_eq!(peers.len(), 2);
         assert_eq!(peers[0], "127.0.0.1:6881".parse().unwrap());
         assert_eq!(peers[1], "[::1]:6882".parse().unwrap());
+    }
+
+    #[test]
+    fn magnet_trackers_parsed_and_merged() {
+        let mag = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&tr=udp%3A%2F%2Ftracker.opentrackr.org%3A1337%2Fannounce&tr=udp%3A%2F%2Fopen.stealth.si%3A80%2Fannounce&tr=udp%3A%2F%2Ftracker.opentrackr.org%3A1337%2Fannounce";
+        let trs = parse_magnet_trackers(mag);
+        assert_eq!(
+            trs,
+            vec![
+                "udp://tracker.opentrackr.org:1337/announce".to_owned(),
+                "udp://open.stealth.si:80/announce".to_owned(),
+            ]
+        );
+        let merged = merge_trackers(
+            &trs,
+            &[
+                "udp://open.stealth.si:80/announce".to_owned(),
+                "udp://tracker.torrent.eu.org:451/announce".to_owned(),
+            ],
+        );
+        assert_eq!(merged.len(), 3);
     }
 
     #[test]
