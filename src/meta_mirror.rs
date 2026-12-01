@@ -693,8 +693,15 @@ impl MetaMirror {
 
     /// Fetches artwork from `url` via the SSRF-guarded client and stores it in the metadata channel.
     pub async fn mirror_art(&self, url: &str, tier: &str) -> Result<StoredArtWithMeta, String> {
+        let headers = vec![
+            ("user-agent".to_owned(), MB_USER_AGENT.to_owned()),
+            (
+                "accept".to_owned(),
+                "image/webp,image/png,image/jpeg,image/gif,*/*;q=0.8".to_owned(),
+            ),
+        ];
         let bytes = self
-            .request_bytes(url, MAX_ART_BYTES as u64, Vec::new())
+            .request_bytes(url, MAX_ART_BYTES as u64, headers)
             .await?;
         self.store_art_bytes(&bytes, tier).await
     }
@@ -816,9 +823,25 @@ impl MetaMirror {
 
         let mut counts = ArtCounts::default();
         let cover_url = format!("{}/release/{uuid}/front-500", self.caa_base);
-        let (poster_hash, thumb_hash) = self
+        let (mut poster_hash, mut thumb_hash) = self
             .try_mirror_art(Some(&cover_url), &mut counts, "cover")
             .await?;
+        if poster_hash.is_empty()
+            && let Some(rg_id) = rel
+                .pointer("/release-group/id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| s.len() == 36)
+        {
+            let rg_cover = format!("{}/release-group/{rg_id}/front-500", self.caa_base);
+            let (rg_hash, rg_thumb) = self
+                .try_mirror_art(Some(&rg_cover), &mut counts, "cover")
+                .await?;
+            if !rg_hash.is_empty() {
+                poster_hash = rg_hash;
+                thumb_hash = rg_thumb;
+            }
+        }
         let (card, detail) = build_music_records(&id, &uuid, &rel, poster_hash, thumb_hash);
         let saved_card = self.meta.put_card(&self.meta_key, card).await?;
         let saved_detail = self.meta.put_detail(&self.meta_key, detail).await?;

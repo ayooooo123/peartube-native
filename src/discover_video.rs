@@ -21,16 +21,16 @@ use tokio::sync::mpsc;
 use url::Url;
 
 use crate::discover_channels::{
-    DEFAULT_RUMBLE_SITE, fetch_rumble_oembed, fetch_youtube_channel_page, parse_rumble_channel_url,
-    resolve_rumble_video,
+    DEFAULT_RUMBLE_SITE, extract_rumble_embed_id, fetch_rumble_oembed,
+    fetch_youtube_channel_page_with_opts, parse_rumble_channel_url, resolve_rumble_video,
 };
 use crate::discover_platforms::{
     DEFAULT_ODYSEE_API_BASE, DEFAULT_ODYSEE_SITE, DEFAULT_YT_API_BASE, DirectVideoResolution,
     PlatformCreator, YT_ANDROID_UA, acquire_id_for, extract_chapters_from_description,
-    extract_youtube_video_id, fetch_odysee_channel_items, fetch_peertube_channel_items,
-    fetch_youtube_innertube_player, fetch_youtube_next_meta, parse_peertube_channel_path,
-    parse_peertube_video_path, resolve_odysee_creator, resolve_odysee_video,
-    resolve_peertube_creator, resolve_peertube_video,
+    extract_youtube_video_id, fetch_odysee_channel_page, fetch_peertube_channel_page,
+    fetch_youtube_innertube_player, fetch_youtube_next_meta, parse_iso_ms,
+    parse_peertube_channel_path, parse_peertube_video_path, resolve_odysee_creator,
+    resolve_odysee_video, resolve_peertube_creator, resolve_peertube_video,
 };
 use crate::external::http_client::{
     HttpFetchOptions, RequestBody, http_fetch_bytes, open_upstream_stream,
@@ -142,10 +142,11 @@ enum StreamKind {
     },
 }
 
-const HLS_MAX_PARTIAL_BYTES: u64 = 1024 * 1024;
-const HLS_CACHE_MAX_SEGMENTS: usize = 4;
-const HLS_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
-const HLS_CACHE_SEG_CAP: u64 = 8 * 1024 * 1024;
+const HLS_MAX_PARTIAL_BYTES: u64 = 4 * 1024 * 1024;
+const HLS_CACHE_MAX_SEGMENTS: usize = 8;
+const HLS_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
+const HLS_CACHE_SEG_CAP: u64 = 24 * 1024 * 1024;
+const HLS_PREFETCH_AHEAD: usize = 3;
 
 #[derive(Debug, Clone)]
 struct HlsTsSegment {
@@ -356,7 +357,11 @@ impl HlsTsSession {
             cache: Mutex::new(HlsSegCache::default()),
         });
         if session.total_size > 0 && !session.segments.is_empty() {
-            session.prefetch_segment(0);
+            for ahead in 0..=HLS_PREFETCH_AHEAD {
+                if ahead < session.segments.len() {
+                    session.prefetch_segment(ahead);
+                }
+            }
             if session.segments.len() > 1 {
                 session.prefetch_segment(session.segments.len() - 1);
             }
@@ -639,8 +644,10 @@ impl HlsTsSession {
                 let seg_local_start = start.saturating_sub(seg.offset);
                 let seg_local_end = end.min(seg.offset + seg.size - 1) - seg.offset;
                 if seg.size <= HLS_CACHE_SEG_CAP {
-                    if seg_idx + 1 < sess.segments.len() {
-                        sess.prefetch_segment(seg_idx + 1);
+                    for ahead in 1..=HLS_PREFETCH_AHEAD {
+                        if seg_idx + ahead < sess.segments.len() {
+                            sess.prefetch_segment(seg_idx + ahead);
+                        }
                     }
                     match sess.fetch_segment_cached(seg_idx).await {
                         Ok(full) => {
@@ -1706,26 +1713,57 @@ impl DiscoverVideo {
     ) -> Result<Value, HttpError> {
         let want_rumble_oembed = source_hint.eq_ignore_ascii_case("rumble")
             || raw_url.to_ascii_lowercase().contains("rumble.com");
-        let ubit_fut = ubit_info(
-            &self.config.ubit_bin,
-            raw_url,
-            &self.config.ubit_config_dir,
-            Duration::from_secs(25),
-        );
-        let oembed_fut = async {
-            if want_rumble_oembed {
-                fetch_rumble_oembed(
+        let rumble_oembed = if want_rumble_oembed {
+            fetch_rumble_oembed(
+                raw_url,
+                &self.config.rumble_site_origin,
+                self.config.allow_private_urls,
+            )
+            .await
+        } else {
+            None
+        };
+        let canonical_rumble_embed = if want_rumble_oembed {
+            extract_rumble_embed_id(raw_url).or_else(|| {
+                rumble_oembed
+                    .as_ref()
+                    .and_then(|o| o.get("html"))
+                    .and_then(Value::as_str)
+                    .and_then(extract_rumble_embed_id)
+            })
+        } else {
+            None
+        };
+        let info = if let Some(ref eid) = canonical_rumble_embed {
+            let embed_url = format!("https://rumble.com/embed/{eid}");
+            match ubit_info(
+                &self.config.ubit_bin,
+                &embed_url,
+                &self.config.ubit_config_dir,
+                Duration::from_secs(25),
+            )
+            .await
+            {
+                Ok(v) => v,
+                Err(_) => ubit_info(
+                    &self.config.ubit_bin,
                     raw_url,
-                    &self.config.rumble_site_origin,
-                    self.config.allow_private_urls,
+                    &self.config.ubit_config_dir,
+                    Duration::from_secs(25),
                 )
                 .await
-            } else {
-                None
+                .map_err(|e| HttpError::new(e.status().unwrap_or(502), e.message()))?,
             }
+        } else {
+            ubit_info(
+                &self.config.ubit_bin,
+                raw_url,
+                &self.config.ubit_config_dir,
+                Duration::from_secs(25),
+            )
+            .await
+            .map_err(|e| HttpError::new(e.status().unwrap_or(502), e.message()))?
         };
-        let (info_res, rumble_oembed) = tokio::join!(ubit_fut, oembed_fut);
-        let info = info_res.map_err(|e| HttpError::new(e.status().unwrap_or(502), e.message()))?;
 
         let raw_formats = info
             .get("formats")
@@ -1918,7 +1956,7 @@ impl DiscoverVideo {
         let webpage_url = info
             .get("webpageURL")
             .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
+            .filter(|s| !(s.is_empty() || (want_rumble_oembed && s.contains("/embed/"))))
             .unwrap_or(raw_url)
             .to_owned();
         let acquire_id = acquire_id_for(&src, &webpage_url);
@@ -1990,11 +2028,20 @@ impl DiscoverVideo {
                 .unwrap_or(&webpage_url),
             300,
         );
-        let thumb = info
+        let raw_thumb = info
             .get("thumbnail")
             .and_then(Value::as_str)
-            .map(|u| ops.register_thumb(u))
-            .unwrap_or_default();
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                rumble_oembed
+                    .as_ref()
+                    .and_then(|oe| oe.get("thumbnail_url"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            });
+        let thumb = raw_thumb.map(|u| ops.register_thumb(u)).unwrap_or_default();
         let mut author = truncate_chars(
             info.get("author")
                 .and_then(Value::as_str)
@@ -2007,6 +2054,9 @@ impl DiscoverVideo {
         let mut creator_handle = String::new();
         let mut creator_url = String::new();
         let mut creator_channel_id = String::new();
+        let mut creator_avatar = String::new();
+        let mut creator_subscriber_text = String::new();
+        let mut creator_verified = false;
         let mut related: Vec<Value> = Vec::new();
         if src == "rumble" {
             if let Some(oe) = rumble_oembed.as_ref() {
@@ -2036,93 +2086,114 @@ impl DiscoverVideo {
                     Duration::from_secs(6),
                 )
                 .await
-                && let Some(entries) = ch_info.get("entries").and_then(Value::as_array)
             {
-                let cur_id_low = item_id.to_ascii_lowercase();
-                let raw_path_low = raw_url
-                    .split(['?', '#'])
-                    .next()
-                    .unwrap_or(raw_url)
-                    .to_ascii_lowercase();
-                let web_path_low = webpage_url
-                    .split(['?', '#'])
-                    .next()
-                    .unwrap_or(&webpage_url)
-                    .to_ascii_lowercase();
-                let cur_title_norm = norm_text(&title);
-                for entry in entries {
-                    if related.len() >= 12 {
-                        break;
-                    }
-                    let rid = entry
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .trim()
-                        .to_ascii_lowercase();
-                    let rel_url = entry
-                        .get("url")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .trim()
-                        .to_owned();
-                    let rel_path_low = rel_url
+                if let Some(ch_av) = ch_info
+                    .get("thumbnail")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    creator_avatar = ops.register_thumb(ch_av);
+                }
+                if let Some(subs) = ch_info
+                    .get("subscriberText")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    creator_subscriber_text = subs.to_owned();
+                }
+                creator_verified = ch_info
+                    .get("verified")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if let Some(entries) = ch_info.get("entries").and_then(Value::as_array) {
+                    let cur_id_low = item_id.to_ascii_lowercase();
+                    let raw_path_low = raw_url
                         .split(['?', '#'])
                         .next()
-                        .unwrap_or(&rel_url)
+                        .unwrap_or(raw_url)
                         .to_ascii_lowercase();
-                    if rid.is_empty()
-                        || rid == cur_id_low
-                        || rel_url.is_empty()
-                        || rel_path_low == raw_path_low
-                        || rel_path_low == web_path_low
-                        || raw_path_low.contains(&format!("/{rid}-"))
-                        || raw_path_low.ends_with(&format!("/{rid}.html"))
-                    {
-                        continue;
-                    }
-                    let rel_title = truncate_chars(
-                        entry
-                            .get("title")
+                    let web_path_low = webpage_url
+                        .split(['?', '#'])
+                        .next()
+                        .unwrap_or(&webpage_url)
+                        .to_ascii_lowercase();
+                    let cur_title_norm = norm_text(&title);
+                    for entry in entries {
+                        if related.len() >= 12 {
+                            break;
+                        }
+                        let rid = entry
+                            .get("id")
                             .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or(&rid),
-                        300,
-                    );
-                    if !cur_title_norm.is_empty() && norm_text(&rel_title) == cur_title_norm {
-                        continue;
-                    }
-                    let rel_thumb = entry
-                        .get("thumbnail")
-                        .and_then(Value::as_str)
-                        .map(|u| ops.register_thumb(u))
-                        .unwrap_or_default();
-                    let rel_dur = value_as_u64(entry.get("duration")).filter(|&d| d > 0);
-                    let rel_acq = acquire_id_for("rumble", &rel_url);
-                    related.push(json!({
-                        "id": format!("rumble:{rid}"),
-                        "source": "rumble",
-                        "kind": "video",
-                        "itemId": rid,
-                        "title": rel_title,
-                        "creatorId": creator_id,
-                        "creatorName": entry
-                            .get("author")
+                            .unwrap_or("")
+                            .trim()
+                            .to_ascii_lowercase();
+                        let rel_url = entry
+                            .get("url")
                             .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or(&author),
-                        "creatorUrl": creator_url,
-                        "url": rel_url,
-                        "thumbnail": rel_thumb,
-                        "duration": rel_dur,
-                        "publishedAt": 0,
-                        "acquireId": rel_acq,
-                        "audioOnly": false,
-                        "music": Value::Null,
-                        "inLibrary": false,
-                    }));
+                            .unwrap_or("")
+                            .trim()
+                            .to_owned();
+                        let rel_path_low = rel_url
+                            .split(['?', '#'])
+                            .next()
+                            .unwrap_or(&rel_url)
+                            .to_ascii_lowercase();
+                        if rid.is_empty()
+                            || rid == cur_id_low
+                            || rel_url.is_empty()
+                            || rel_path_low == raw_path_low
+                            || rel_path_low == web_path_low
+                            || raw_path_low.contains(&format!("/{rid}-"))
+                            || raw_path_low.ends_with(&format!("/{rid}.html"))
+                        {
+                            continue;
+                        }
+                        let rel_title = truncate_chars(
+                            entry
+                                .get("title")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or(&rid),
+                            300,
+                        );
+                        if !cur_title_norm.is_empty() && norm_text(&rel_title) == cur_title_norm {
+                            continue;
+                        }
+                        let rel_thumb = entry
+                            .get("thumbnail")
+                            .and_then(Value::as_str)
+                            .map(|u| ops.register_thumb(u))
+                            .unwrap_or_default();
+                        let rel_dur = value_as_u64(entry.get("duration")).filter(|&d| d > 0);
+                        let rel_acq = acquire_id_for("rumble", &rel_url);
+                        related.push(json!({
+                            "id": format!("rumble:{rid}"),
+                            "source": "rumble",
+                            "kind": "video",
+                            "itemId": rid,
+                            "title": rel_title,
+                            "creatorId": creator_id,
+                            "creatorName": entry
+                                .get("author")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or(&author),
+                            "creatorUrl": creator_url,
+                            "url": rel_url,
+                            "thumbnail": rel_thumb,
+                            "duration": rel_dur,
+                            "publishedAt": 0,
+                            "acquireId": rel_acq,
+                            "audioOnly": false,
+                            "music": Value::Null,
+                            "inLibrary": false,
+                        }));
+                    }
                 }
             }
         }
@@ -2141,7 +2212,7 @@ impl DiscoverVideo {
             "description": description,
             "duration": duration,
             "uploadDate": info.get("uploadDate").and_then(Value::as_str).unwrap_or(""),
-            "viewCount": Value::Null,
+            "viewCount": value_as_u64(info.get("viewCount")).filter(|&v| v > 0),
             "isLive": info.get("isLive").and_then(Value::as_bool).unwrap_or(false),
             "thumbnail": thumb,
             "webpageUrl": webpage_url,
@@ -2152,8 +2223,9 @@ impl DiscoverVideo {
                 "handle": creator_handle,
                 "url": creator_url,
                 "channelId": creator_channel_id,
-                "avatar": "",
-                "subscriberText": "",
+                "avatar": creator_avatar,
+                "subscriberText": creator_subscriber_text,
+                "verified": creator_verified,
                 "followed": creator_followed,
             },
             "selectedQuality": picked.id,
@@ -2377,6 +2449,19 @@ impl DiscoverVideo {
             .unwrap_or("")
             .trim()
             .to_owned();
+        let cursor = payload
+            .get("cursor")
+            .and_then(|v| match v {
+                Value::String(s) => Some(s.trim().to_owned()),
+                Value::Number(n) => Some(n.to_string()),
+                _ => None,
+            })
+            .filter(|s| !s.is_empty());
+        let tab = payload
+            .get("tab")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
 
         let followed = ops.followed_creators();
         let existing = if cid.is_empty() {
@@ -2423,20 +2508,23 @@ impl DiscoverVideo {
                 .filter(|s| !s.is_empty())
                 .unwrap_or(target_url.as_str());
             let reg = |u: &str| ops.register_thumb(u);
-            if let Ok(mut yt) = fetch_youtube_channel_page(
+            if let Ok(mut yt) = fetch_youtube_channel_page_with_opts(
                 input_ref,
+                tab.as_deref(),
+                cursor.as_deref(),
                 30,
                 &self.config.youtube_api_base,
                 self.config.allow_private_urls,
                 &reg,
             )
             .await
-                && !yt.items.is_empty()
+                && (!yt.items.is_empty() || cursor.is_some() || tab.is_some())
             {
                 let (lib_ids, lib_titles) = ops.library_matcher().await;
                 mark_items_in_library(&mut yt.items, &lib_ids, &lib_titles);
                 let creator_followed =
                     is_followed(&followed, "youtube", &yt.creator.url, &yt.creator.id);
+                let has_more = yt.next_cursor.is_some();
                 return Ok(json!({
                     "creator": {
                         "id": yt.creator.id,
@@ -2449,9 +2537,208 @@ impl DiscoverVideo {
                         "banner": if yt.creator.banner_url.is_empty() { String::new() } else { ops.register_thumb(&yt.creator.banner_url) },
                         "description": yt.creator.description,
                         "subscriberText": yt.creator.subscriber_text,
+                        "verified": yt.verified,
                         "followed": creator_followed,
                     },
                     "items": yt.items,
+                    "nextCursor": yt.next_cursor,
+                    "hasMore": has_more,
+                    "totalItems": Value::Null,
+                    "tabs": ["videos", "streams", "shorts"],
+                    "errors": [],
+                }));
+            }
+        }
+
+        if src == "rumble"
+            && let Some((kind, slug, canonical)) = parse_rumble_channel_url(&target_url)
+        {
+            let page_num = cursor
+                .as_deref()
+                .and_then(|s| s.parse::<usize>().ok())
+                .filter(|&n| n >= 1)
+                .unwrap_or(1);
+            let tab_seg = match tab.as_deref() {
+                Some("streams" | "live" | "livestreams") => "livestreams",
+                Some("shorts") => "shorts",
+                _ => "videos",
+            };
+            let fetch_url = if page_num > 1 {
+                format!("{canonical}/{tab_seg}?page={page_num}")
+            } else {
+                format!("{canonical}/{tab_seg}")
+            };
+            if let Ok(info) = ubit_info(
+                &self.config.ubit_bin,
+                &fetch_url,
+                &self.config.ubit_config_dir,
+                Duration::from_secs(20),
+            )
+            .await
+            {
+                let creator_id = format!("rumble:{kind}/{}", slug.to_ascii_lowercase());
+                let ch_name = truncate_chars(
+                    info.get("author")
+                        .or_else(|| info.get("title"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("rumble channel"))
+                        .or_else(|| {
+                            existing
+                                .as_ref()
+                                .map(|e| e.name.as_str())
+                                .filter(|s| !s.is_empty())
+                        })
+                        .or_else(|| (!fallback_name.is_empty()).then_some(fallback_name.as_str()))
+                        .unwrap_or(&slug),
+                    120,
+                );
+                let raw_avatar = info
+                    .get("thumbnail")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        existing
+                            .as_ref()
+                            .map(|e| e.avatar_url.as_str())
+                            .filter(|s| !s.is_empty())
+                    })
+                    .unwrap_or("");
+                let avatar = if raw_avatar.is_empty() {
+                    String::new()
+                } else {
+                    ops.register_thumb(raw_avatar)
+                };
+                let verified = info
+                    .get("verified")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let subscriber_text = info
+                    .get("subscriberText")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_owned();
+                let next_page = value_as_u64(info.get("nextPage")).filter(|&n| n > page_num as u64);
+                let total_pages = value_as_u64(info.get("totalPages")).filter(|&n| n > 0);
+                let mut items = Vec::new();
+                if let Some(entries) = info.get("entries").and_then(Value::as_array) {
+                    for entry in entries.iter().take(48) {
+                        let rmb_id = entry
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .trim()
+                            .to_ascii_lowercase();
+                        let url = entry
+                            .get("url")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .trim()
+                            .to_owned();
+                        if rmb_id.is_empty() || url.is_empty() {
+                            continue;
+                        }
+                        let title = truncate_chars(
+                            entry
+                                .get("title")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or(&rmb_id),
+                            300,
+                        );
+                        let author = truncate_chars(
+                            entry
+                                .get("author")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or(&ch_name),
+                            120,
+                        );
+                        let thumb = entry
+                            .get("thumbnail")
+                            .and_then(Value::as_str)
+                            .map(|u| ops.register_thumb(u))
+                            .unwrap_or_default();
+                        let duration = value_as_u64(entry.get("duration")).filter(|&d| d > 0);
+                        let upload_date = entry
+                            .get("uploadDate")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .trim();
+                        let published_at = if upload_date.is_empty() {
+                            0
+                        } else {
+                            parse_iso_ms(upload_date)
+                        };
+                        let view_count = value_as_u64(entry.get("viewCount")).filter(|&v| v > 0);
+                        let like_count = value_as_u64(entry.get("likeCount")).filter(|&v| v > 0);
+                        let comment_count =
+                            value_as_u64(entry.get("commentCount")).filter(|&v| v > 0);
+                        let height = value_as_u64(entry.get("height")).filter(|&h| h > 0);
+                        let is_live = entry
+                            .get("isLive")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let watching_now =
+                            value_as_u64(entry.get("watchingNow")).filter(|&w| w > 0);
+                        let acq = acquire_id_for("rumble", &url);
+                        items.push(json!({
+                            "id": format!("rumble:{rmb_id}"),
+                            "source": "rumble",
+                            "kind": "video",
+                            "itemId": rmb_id,
+                            "title": title,
+                            "creatorId": creator_id,
+                            "creatorName": author,
+                            "creatorUrl": canonical,
+                            "url": url,
+                            "thumbnail": thumb,
+                            "duration": duration,
+                            "publishedAt": published_at,
+                            "viewCount": view_count,
+                            "likeCount": like_count,
+                            "commentCount": comment_count,
+                            "height": height,
+                            "isLive": is_live,
+                            "watchingNow": watching_now,
+                            "acquireId": acq,
+                            "audioOnly": false,
+                            "music": Value::Null,
+                            "inLibrary": false,
+                        }));
+                    }
+                }
+                let per_page = items.len().max(24) as u64;
+                let total_items = total_pages.map(|tp| tp.saturating_mul(per_page));
+                let (lib_ids, lib_titles) = ops.library_matcher().await;
+                mark_items_in_library(&mut items, &lib_ids, &lib_titles);
+                let creator_followed = is_followed(&followed, "rumble", &canonical, &creator_id);
+                let next_cursor = next_page.map(|n| n.to_string());
+                let has_more = next_cursor.is_some();
+                return Ok(json!({
+                    "creator": {
+                        "id": creator_id,
+                        "source": "rumble",
+                        "handle": format!("@{slug}"),
+                        "name": ch_name,
+                        "url": canonical,
+                        "channelId": format!("{kind}/{slug}"),
+                        "avatar": avatar,
+                        "banner": "",
+                        "description": "",
+                        "subscriberText": subscriber_text,
+                        "verified": verified,
+                        "followed": creator_followed,
+                    },
+                    "items": items,
+                    "nextCursor": next_cursor,
+                    "hasMore": has_more,
+                    "totalItems": total_items,
+                    "tabs": ["videos", "streams", "shorts"],
                     "errors": [],
                 }));
             }
@@ -2489,28 +2776,55 @@ impl DiscoverVideo {
 
         let mut errors = Vec::new();
         let reg = |u: &str| ops.register_thumb(u);
+        let mut next_cursor: Option<String> = None;
+        let mut total_items: Option<u64> = None;
         let items_res = if record.source == "odysee" {
-            fetch_odysee_channel_items(
+            let page_num = cursor
+                .as_deref()
+                .and_then(|s| s.parse::<usize>().ok())
+                .filter(|&n| n >= 1)
+                .unwrap_or(1);
+            match fetch_odysee_channel_page(
                 &record.channel_id,
-                15,
+                page_num,
+                25,
                 &self.config.odysee_api_base,
                 &self.config.odysee_site,
                 self.config.allow_private_urls,
                 &reg,
             )
             .await
-            .map_err(|e| e.message().to_owned())
+            {
+                Ok(page) => {
+                    next_cursor = page.next_cursor;
+                    total_items = page.total_items;
+                    Ok(page.items)
+                }
+                Err(e) => Err(e.message().to_owned()),
+            }
         } else if record.source == "peertube" {
-            fetch_peertube_channel_items(
+            let start = cursor
+                .as_deref()
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(0);
+            match fetch_peertube_channel_page(
                 &record.url,
                 &record.channel_id,
                 &record.handle,
-                15,
+                start,
+                25,
                 self.config.allow_private_urls,
                 &reg,
             )
             .await
-            .map_err(|e| e.message().to_owned())
+            {
+                Ok(page) => {
+                    next_cursor = page.next_cursor;
+                    total_items = page.total_items;
+                    Ok(page.items)
+                }
+                Err(e) => Err(e.message().to_owned()),
+            }
         } else {
             ops.fetch_creator_items(&record).await
         };
@@ -2538,6 +2852,7 @@ impl DiscoverVideo {
         } else {
             record.id.clone()
         };
+        let has_more = next_cursor.is_some();
 
         Ok(json!({
             "creator": {
@@ -2551,9 +2866,14 @@ impl DiscoverVideo {
                 "banner": if record.banner_url.is_empty() { String::new() } else { ops.register_thumb(&record.banner_url) },
                 "description": record.description,
                 "subscriberText": record.subscriber_text,
+                "verified": false,
                 "followed": creator_followed,
             },
             "items": items,
+            "nextCursor": next_cursor,
+            "hasMore": has_more,
+            "totalItems": total_items,
+            "tabs": ["videos"],
             "errors": errors,
         }))
     }
