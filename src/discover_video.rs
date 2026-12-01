@@ -1041,6 +1041,11 @@ fn parse_content_range_bounds(header: &str) -> Option<(u64, u64)> {
     (end >= start).then_some((start, end))
 }
 
+fn parse_content_range_total(header: &str) -> Option<u64> {
+    let total_s = header.trim().rsplit_once('/')?.1.trim();
+    total_s.parse::<u64>().ok()
+}
+
 fn upsert_header(headers: &mut Vec<(String, String)>, name: &str, value: String) {
     if let Some((_, v)) = headers
         .iter_mut()
@@ -1100,6 +1105,36 @@ async fn serve_direct_http_stream(
         }
     };
 
+    let mut upstream = upstream;
+    let mut synthetic_head = false;
+    if *method == Method::HEAD && matches!(upstream.status, 403 | 405 | 501) {
+        // CDNs like googlevideo.com reject HTTP HEAD with 403 while accepting a 1-byte Range GET.
+        drop(upstream.body);
+        let mut probe_headers = base_headers.clone();
+        upsert_header(
+            &mut probe_headers,
+            "range",
+            range_header.unwrap_or("bytes=0-0").to_owned(),
+        );
+        if let Ok(probed) = open_upstream_stream(
+            &url,
+            Method::GET,
+            probe_headers,
+            Duration::from_secs(20),
+            allow_private,
+        )
+        .await
+        {
+            upstream = probed;
+            synthetic_head = range_header.is_none();
+        } else {
+            return StreamProxyResponse::json_error(
+                403,
+                "Upstream rejected HTTP HEAD and 1-byte probe failed",
+            );
+        }
+    }
+
     let code = if upstream.status > 0 {
         upstream.status
     } else {
@@ -1139,9 +1174,20 @@ async fn serve_direct_http_stream(
     }
 
     if *method == Method::HEAD {
+        let mut head_status = code;
+        if synthetic_head && code == 206 {
+            if let Some(total) = upstream
+                .header("content-range")
+                .and_then(parse_content_range_total)
+            {
+                head_status = 200;
+                upsert_header(&mut out_headers, "content-length", total.to_string());
+                out_headers.retain(|(k, _)| !k.eq_ignore_ascii_case("content-range"));
+            }
+        }
         drop(upstream.body);
         return StreamProxyResponse {
-            status: code,
+            status: head_status,
             headers: out_headers,
             body: ProxyBody::Empty,
         };
