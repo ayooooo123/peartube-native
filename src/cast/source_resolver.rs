@@ -112,7 +112,11 @@ fn is_timeline_strip(id: &str) -> bool {
 
 /// Detect whether a URL or protocol hint identifies an HLS `.m3u8` stream.
 pub fn is_hls_stream(url: &str, proto: Option<&str>, content_type: Option<&str>) -> bool {
-    if proto.is_some_and(|p| p.eq_ignore_ascii_case("hls") || p.eq_ignore_ascii_case("m3u8")) {
+    if proto.is_some_and(|p| {
+        p.eq_ignore_ascii_case("hls")
+            || p.eq_ignore_ascii_case("m3u8")
+            || p.eq_ignore_ascii_case("m3u8_native")
+    }) {
         return true;
     }
     if content_type.is_some_and(|ct| {
@@ -322,15 +326,62 @@ fn content_type_for(container: &str, is_hls: bool, audio_only: bool) -> String {
     }
 }
 
-fn candidate_from_format_obj(f: &Value, default_muxed_video: bool) -> Option<FormatCandidate> {
-    let url = f
-        .get("url")
-        .or_else(|| f.get("mediaUrl"))
-        .or_else(|| f.get("streamUrl"))
-        .and_then(Value::as_str)
+struct ShorthandCodec {
+    container: String,
+    vcodec: Option<String>,
+    acodec: Option<String>,
+    is_hls: bool,
+}
+
+fn infer_from_shorthand_codec(codec_str: Option<&str>, url: &str) -> Option<ShorthandCodec> {
+    let s = codec_str?.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return None;
+    }
+    let make = |c: &str, v: Option<&str>, a: Option<&str>, is_hls: bool| ShorthandCodec {
+        container: c.to_owned(),
+        vcodec: v.map(str::to_owned),
+        acodec: a.map(str::to_owned),
+        is_hls,
+    };
+    match s.as_str() {
+        "h264+aac" | "mp4" => Some(make("mp4", Some("h264"), Some("aac"), false)),
+        "vp9+opus" | "webm" => Some(make("webm", Some("vp9"), Some("opus"), false)),
+        "av1+opus" => Some(make("webm", Some("av1"), Some("opus"), false)),
+        "mpegts" | "hls-ts" | "hls" => Some(make("ts", Some("h264"), Some("aac"), true)),
+        "aac" | "m4a" => Some(make("mp4", None, Some("aac"), false)),
+        "opus" => Some(make("webm", None, Some("opus"), false)),
+        _ => {
+            let (v_part, a_part) = s.split_once('+')?;
+            let cont = normalize_container(None, None, url, false);
+            Some(ShorthandCodec {
+                container: if cont.is_empty() {
+                    "mp4".to_owned()
+                } else {
+                    cont
+                },
+                vcodec: normalize_vcodec(Some(v_part)),
+                acodec: normalize_acodec(Some(a_part)),
+                is_hls: false,
+            })
+        }
+    }
+}
+
+fn non_empty_str(v: Option<&Value>) -> Option<&str> {
+    v.and_then(Value::as_str)
         .map(str::trim)
-        .filter(|u| !u.is_empty())?
-        .to_owned();
+        .filter(|s| !s.is_empty())
+}
+
+fn candidate_from_format_obj(f: &Value, default_muxed_video: bool) -> Option<FormatCandidate> {
+    let url = non_empty_str(
+        f.get("url")
+            .or_else(|| f.get("directUrl"))
+            .or_else(|| f.get("mediaUrl"))
+            .or_else(|| f.get("streamUrl")),
+    )?
+    .to_owned();
     let id = {
         let raw = value_as_id(f.get("id").or_else(|| f.get("itag")));
         if raw.is_empty() {
@@ -343,53 +394,69 @@ fn candidate_from_format_obj(f: &Value, default_muxed_video: bool) -> Option<For
         return None;
     }
 
-    let proto = f
-        .get("proto")
-        .or_else(|| f.get("protocol"))
-        .and_then(Value::as_str);
-    let mime = f
-        .get("mimeType")
-        .or_else(|| f.get("mime_type"))
-        .or_else(|| f.get("contentType"))
-        .and_then(Value::as_str);
-    let ext = f
-        .get("ext")
-        .or_else(|| f.get("container"))
-        .and_then(Value::as_str);
+    let proto = non_empty_str(f.get("proto").or_else(|| f.get("protocol")));
+    let mime = non_empty_str(
+        f.get("mimeType")
+            .or_else(|| f.get("mime_type"))
+            .or_else(|| f.get("contentType")),
+    );
+    let ext = non_empty_str(f.get("ext").or_else(|| f.get("container")));
+    let shorthand = infer_from_shorthand_codec(non_empty_str(f.get("codec")), &url);
 
     let is_hls = f
-        .get("isHls")
+        .get("hls")
+        .or_else(|| f.get("isHls"))
         .or_else(|| f.get("is_hls"))
         .and_then(Value::as_bool)
         .unwrap_or(false)
+        || shorthand.as_ref().is_some_and(|sh| sh.is_hls)
+        || non_empty_str(f.get("kind")).is_some_and(|k| k.eq_ignore_ascii_case("hls-ts"))
+        || ext.is_some_and(|e| e.eq_ignore_ascii_case("hls") || e.eq_ignore_ascii_case("m3u8"))
         || is_hls_stream(&url, proto, mime);
 
-    let container = normalize_container(ext, mime, &url, is_hls);
+    let mut container = normalize_container(ext, mime, &url, is_hls);
+    if container.is_empty()
+        && let Some(ref sh) = shorthand
+    {
+        container = sh.container.clone();
+    }
     let (mime_v, mime_a) = mime.map(parse_codecs_from_mime).unwrap_or((None, None));
 
-    let raw_v = f.get("vcodec").and_then(Value::as_str);
-    let raw_a = f.get("acodec").and_then(Value::as_str);
+    let raw_v = non_empty_str(f.get("vcodec")).or_else(|| non_empty_str(f.get("video")));
+    let raw_a = non_empty_str(f.get("acodec"))
+        .or_else(|| non_empty_str(f.get("audio")))
+        .or_else(|| non_empty_str(f.get("audioCodec")));
 
     let mut vcodec = match raw_v {
         Some(v) => normalize_vcodec(Some(v)),
-        None => mime_v,
+        None => mime_v.or_else(|| shorthand.as_ref().and_then(|sh| sh.vcodec.clone())),
     };
     let mut acodec = match raw_a {
         Some(a) => normalize_acodec(Some(a)),
-        None => mime_a,
+        None => mime_a.or_else(|| shorthand.as_ref().and_then(|sh| sh.acodec.clone())),
     };
 
     // Infer missing codec tags for muxed/container-only entries (e.g., direct MP4/WebM/HLS links).
     let explicit_v_none = raw_v.is_some_and(|v| v.eq_ignore_ascii_case("none"));
     let explicit_a_none = raw_a.is_some_and(|a| a.eq_ignore_ascii_case("none"));
+    let no_explicit_codecs = raw_v.is_none() && raw_a.is_none() && shorthand.is_none();
     let height = value_as_u64(f.get("height")).unwrap_or(0) as u32;
     let width = value_as_u64(f.get("width")).unwrap_or(0) as u32;
     let fps = value_as_u64(f.get("fps")).unwrap_or(0) as u32;
-    let bitrate = value_as_u64(f.get("bitrate").or_else(|| f.get("tbr"))).unwrap_or(0);
+    let bitrate = value_as_u64(
+        f.get("bitrate")
+            .or_else(|| f.get("tbr"))
+            .or_else(|| f.get("averageBitrate")),
+    )
+    .unwrap_or(0);
     let filesize = value_as_u64(f.get("filesize").or_else(|| f.get("contentLength"))).unwrap_or(0);
 
-    let mime_is_audio = mime.is_some_and(|m| m.trim().to_ascii_lowercase().starts_with("audio/"));
-    if vcodec.is_none() && !explicit_v_none && !mime_is_audio && (default_muxed_video || height > 0)
+    let mime_is_audio = mime.is_some_and(|m| m.to_ascii_lowercase().starts_with("audio/"))
+        || url.to_ascii_lowercase().ends_with(".m4a");
+    if vcodec.is_none()
+        && !explicit_v_none
+        && !mime_is_audio
+        && (default_muxed_video || no_explicit_codecs || height > 0)
     {
         vcodec = match container.as_str() {
             "mp4" | "ts" => Some("h264".to_owned()),
@@ -397,7 +464,10 @@ fn candidate_from_format_obj(f: &Value, default_muxed_video: bool) -> Option<For
             _ => None,
         };
     }
-    if acodec.is_none() && !explicit_a_none && (default_muxed_video || mime_is_audio) {
+    if acodec.is_none()
+        && !explicit_a_none
+        && (default_muxed_video || no_explicit_codecs || mime_is_audio)
+    {
         acodec = match container.as_str() {
             "mp4" | "ts" => Some("aac".to_owned()),
             "webm" => Some("opus".to_owned()),
@@ -406,8 +476,6 @@ fn candidate_from_format_obj(f: &Value, default_muxed_video: bool) -> Option<For
     }
 
     let mime_type = mime
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
         .map(|m| m.split(';').next().unwrap_or(m).trim().to_owned())
         .unwrap_or_else(|| content_type_for(&container, is_hls, vcodec.is_none()));
 
@@ -524,6 +592,8 @@ pub fn candidate_from_direct_url(
         .unwrap_or((None, None));
     let mime_is_audio =
         content_type.is_some_and(|m| m.trim().to_ascii_lowercase().starts_with("audio/"));
+    let vcodec = vcodec.map(str::trim).filter(|s| !s.is_empty());
+    let acodec = acodec.map(str::trim).filter(|s| !s.is_empty());
     let explicit_v_none = vcodec.is_some_and(|v| v.eq_ignore_ascii_case("none"));
     let explicit_a_none = acodec.is_some_and(|a| a.eq_ignore_ascii_case("none"));
 
@@ -1079,5 +1149,41 @@ mod tests {
         let picked = resolve_for_profile(&formats, &DeviceProfile::legacy_cast()).unwrap();
         assert_eq!(picked.video_id, "mp4-1080");
         assert_eq!(picked.height, 1080);
+    }
+
+    #[test]
+    fn accepts_hls_container_with_empty_codecs_on_4k_and_shorthand_mp4_on_gen2() {
+        let hls_formats = candidates_from_value(&json!({
+            "formats": [{
+                "url": "https://cdn.example/chunklist.m3u8",
+                "container": "hls",
+                "vcodec": "",
+                "acodec": "",
+                "hls": true,
+                "height": 1080
+            }]
+        }));
+        let hls_picked = resolve_for_profile(&hls_formats, &DeviceProfile::ultra_4k())
+            .expect("HLS with empty vcodec/acodec must resolve on 4K");
+        assert!(hls_picked.is_hls);
+        assert_eq!(hls_picked.container, "ts");
+        assert_eq!(hls_picked.vcodec.as_deref(), Some("h264"));
+        assert_eq!(hls_picked.acodec.as_deref(), Some("aac"));
+        assert_eq!(hls_picked.content_type, "application/vnd.apple.mpegurl");
+
+        let mp4_formats = candidates_from_value(&json!({
+            "formats": [{
+                "id": "360p-mp4",
+                "directUrl": "https://cdn.example/video.mp4",
+                "codec": "h264+aac",
+                "height": 360
+            }]
+        }));
+        let mp4_picked = resolve_for_profile(&mp4_formats, &DeviceProfile::legacy_cast())
+            .expect("shorthand h264+aac MP4 must resolve on gen-2");
+        assert!(!mp4_picked.is_hls);
+        assert_eq!(mp4_picked.container, "mp4");
+        assert_eq!(mp4_picked.vcodec.as_deref(), Some("h264"));
+        assert_eq!(mp4_picked.acodec.as_deref(), Some("aac"));
     }
 }
