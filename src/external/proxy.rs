@@ -484,7 +484,8 @@ pub async fn serve_proxied_stream_with_torrent(
                 200
             };
             if status >= 400 {
-                let mut err_headers = vec![("content-type".to_owned(), "application/json".to_owned())];
+                let mut err_headers =
+                    vec![("content-type".to_owned(), "application/json".to_owned())];
                 if status == 416
                     && let Some(cr) = upstream.header("content-range")
                 {

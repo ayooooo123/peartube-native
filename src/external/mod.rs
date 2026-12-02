@@ -2370,16 +2370,15 @@ impl ExternalHost {
 
         let cur_direct = active.resolved.http_url().unwrap_or("").to_owned();
         let cur_provider = active.resolved.provider().to_owned();
-        let make_resp = |refreshed: bool, direct_url: String, provider: String| {
-            RefreshStreamResponse {
+        let make_resp =
+            |refreshed: bool, direct_url: String, provider: String| RefreshStreamResponse {
                 ok: true,
                 refreshed,
                 token: token.to_owned(),
                 stream_url: format!("/v1/external/stream/{token}"),
                 direct_url,
                 provider,
-            }
-        };
+            };
 
         if !matches!(active.resolved, ResolvedStream::Http { .. }) {
             return Ok(make_resp(false, cur_direct, cur_provider));
@@ -2418,7 +2417,8 @@ impl ExternalHost {
             season: active.meta.season,
             episode: active.meta.episode,
         };
-        match resolve_with_debrid(&ordered, candidate, &sel, 15_000, self.allow_private_urls).await {
+        match resolve_with_debrid(&ordered, candidate, &sel, 15_000, self.allow_private_urls).await
+        {
             Ok(fresh) if !fresh.url.is_empty() => {
                 let prev_size = active.resolved.size_bytes();
                 let next_size = fresh.size_bytes;
@@ -3429,13 +3429,11 @@ mod tests {
         assert_eq!(&bytes[..], b"0123456789");
 
         // Explicit forced refresh returns refreshed=true and fresh directUrl.
-        let refreshed = tokio::time::timeout(
-            TEST_TIMEOUT,
-            host.refresh_stream(&resolved.token, true),
-        )
-        .await
-        .expect("refresh timeout")
-        .expect("refresh ok");
+        let refreshed =
+            tokio::time::timeout(TEST_TIMEOUT, host.refresh_stream(&resolved.token, true))
+                .await
+                .expect("refresh timeout")
+                .expect("refresh ok");
         assert!(refreshed.ok);
         assert!(refreshed.refreshed);
         assert!(refreshed.direct_url.ends_with("/cdn/fresh.mkv"));
