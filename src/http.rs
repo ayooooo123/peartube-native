@@ -596,6 +596,7 @@ impl<N: Node> Api<N> {
                     _ = &mut stop => break,
                     accepted = listener.accept() => {
                         let Ok((stream, remote)) = accepted else { continue };
+                        let _ = stream.set_nodelay(true);
                         let api = Arc::clone(&api);
                         let handshake = Arc::clone(&handshake);
                         connections.spawn(async move {
