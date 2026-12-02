@@ -1400,16 +1400,15 @@ fn has_ascii_word(hay: &str, word: &str) -> bool {
     if wb.is_empty() || wb.len() > hb.len() {
         return false;
     }
-    let mut start = 0;
-    while let Some(rel) = hay[start..].find(word) {
-        let idx = start + rel;
-        let end = idx + wb.len();
-        let left_ok = idx == 0 || !hb[idx - 1].is_ascii_alphanumeric();
-        let right_ok = end == hb.len() || !hb[end].is_ascii_alphanumeric();
-        if left_ok && right_ok {
-            return true;
+    for (idx, win) in hb.windows(wb.len()).enumerate() {
+        if win == wb {
+            let end = idx + wb.len();
+            let left_ok = idx == 0 || !hb[idx - 1].is_ascii_alphanumeric();
+            let right_ok = end == hb.len() || !hb[end].is_ascii_alphanumeric();
+            if left_ok && right_ok {
+                return true;
+            }
         }
-        start = idx + 1;
     }
     false
 }
@@ -5640,16 +5639,15 @@ mod tests {
             .iter()
             .find(|e| e.token == tok)
             .expect("stream entry");
-        match &entry.kind {
-            StreamKind::VirtualWebm {
-                audio_url,
-                video_itag,
-                ..
-            } => {
-                assert_eq!(*video_itag, 303);
-                assert_eq!(audio_url, "https://example.com/a-en.webm");
-            }
-            _ => panic!("expected VirtualWebm"),
+        assert!(matches!(&entry.kind, StreamKind::VirtualWebm { .. }));
+        if let StreamKind::VirtualWebm {
+            audio_url,
+            video_itag,
+            ..
+        } = &entry.kind
+        {
+            assert_eq!(*video_itag, 303);
+            assert_eq!(audio_url, "https://example.com/a-en.webm");
         }
         drop(store);
 
@@ -5700,11 +5698,9 @@ mod tests {
             .iter()
             .find(|e| e.token == utok)
             .expect("ubit entry");
-        match &uentry.kind {
-            StreamKind::VirtualWebm { audio_url, .. } => {
-                assert_eq!(audio_url, "https://example.com/a-en-ubit.webm");
-            }
-            _ => panic!("expected VirtualWebm"),
+        assert!(matches!(&uentry.kind, StreamKind::VirtualWebm { .. }));
+        if let StreamKind::VirtualWebm { audio_url, .. } = &uentry.kind {
+            assert_eq!(audio_url, "https://example.com/a-en-ubit.webm");
         }
     }
 
@@ -5797,60 +5793,56 @@ mod tests {
                 .clone()
         };
 
-        match find_kind("1080p") {
-            StreamKind::VirtualWebm { headers, .. } => {
-                assert!(
-                    headers
-                        .iter()
-                        .any(|(k, v)| k == "user-agent" && v == "com.google.ios.youtube/19.29.1")
-                );
-                assert!(
-                    headers
-                        .iter()
-                        .any(|(k, v)| k == "origin" && v == "https://www.youtube.com")
-                );
-                assert!(
-                    headers
-                        .iter()
-                        .any(|(k, v)| k == "x-test" && v == "video-hdr")
-                );
-            }
-            _ => panic!("expected VirtualWebm"),
+        let k1080 = find_kind("1080p");
+        assert!(matches!(k1080, StreamKind::VirtualWebm { .. }));
+        if let StreamKind::VirtualWebm { headers, .. } = k1080 {
+            assert!(
+                headers
+                    .iter()
+                    .any(|(k, v)| k == "user-agent" && v == "com.google.ios.youtube/19.29.1")
+            );
+            assert!(
+                headers
+                    .iter()
+                    .any(|(k, v)| k == "origin" && v == "https://www.youtube.com")
+            );
+            assert!(
+                headers
+                    .iter()
+                    .any(|(k, v)| k == "x-test" && v == "video-hdr")
+            );
         }
-        match find_kind("720p") {
-            StreamKind::HlsTs { headers, .. } => {
-                assert!(
-                    headers
-                        .iter()
-                        .any(|(k, v)| k == "referer" && v == "https://rumble.com/embed/v123")
-                );
-            }
-            _ => panic!("expected HlsTs"),
+        let k720 = find_kind("720p");
+        assert!(matches!(k720, StreamKind::HlsTs { .. }));
+        if let StreamKind::HlsTs { headers, .. } = k720 {
+            assert!(
+                headers
+                    .iter()
+                    .any(|(k, v)| k == "referer" && v == "https://rumble.com/embed/v123")
+            );
         }
-        match find_kind("360p") {
-            StreamKind::Http { headers, .. } => {
-                assert!(
-                    headers
-                        .iter()
-                        .any(|(k, v)| k == "referer" && v == "https://rumble.com/v123.html")
-                );
-                assert!(
-                    headers
-                        .iter()
-                        .any(|(k, v)| k == "user-agent" && v == "RumbleDirect/1.0")
-                );
-            }
-            _ => panic!("expected Http"),
+        let k360 = find_kind("360p");
+        assert!(matches!(k360, StreamKind::Http { .. }));
+        if let StreamKind::Http { headers, .. } = k360 {
+            assert!(
+                headers
+                    .iter()
+                    .any(|(k, v)| k == "referer" && v == "https://rumble.com/v123.html")
+            );
+            assert!(
+                headers
+                    .iter()
+                    .any(|(k, v)| k == "user-agent" && v == "RumbleDirect/1.0")
+            );
         }
-        match find_kind("audio") {
-            StreamKind::Http { headers, .. } => {
-                assert!(
-                    headers
-                        .iter()
-                        .any(|(k, v)| k == "user-agent" && v == "AudioAgent/2.0")
-                );
-            }
-            _ => panic!("expected Http audio"),
+        let kaudio = find_kind("audio");
+        assert!(matches!(kaudio, StreamKind::Http { .. }));
+        if let StreamKind::Http { headers, .. } = kaudio {
+            assert!(
+                headers
+                    .iter()
+                    .any(|(k, v)| k == "user-agent" && v == "AudioAgent/2.0")
+            );
         }
     }
 
