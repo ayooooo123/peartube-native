@@ -63,9 +63,11 @@ use self::usenet::{resolve_usenet_candidate, test_nntp_server};
 const CANDIDATE_TTL: Duration = Duration::from_secs(30 * 60);
 const STREAM_TOKEN_TTL: Duration = Duration::from_secs(6 * 60 * 60);
 const PREWARM_TTL: Duration = Duration::from_secs(10 * 60);
+const REFRESH_COOLDOWN: Duration = Duration::from_secs(5);
 const MAX_CACHED_CANDIDATES: usize = 512;
 const MAX_ACTIVE_TOKENS: usize = 128;
 const MAX_PREWARM_ENTRIES: usize = 32;
+const MAX_RESOLVE_PLAY_ATTEMPTS: usize = 8;
 const INTERNAL_STREAM_PREFIX: &str = "http://peartube.internal/external/stream/";
 
 pub(crate) fn lock<T>(cell: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -378,6 +380,8 @@ pub struct ResolveResponse {
     pub token: String,
     pub stream_token: String,
     pub stream_url: String,
+    #[serde(default)]
+    pub direct_url: String,
     pub filename: String,
     pub size_bytes: u64,
     pub provider: String,
@@ -387,6 +391,17 @@ pub struct ResolveResponse {
     pub can_save_to_peartube: bool,
     pub can_save: bool,
     pub home_relay_configured: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RefreshStreamResponse {
+    pub ok: bool,
+    pub refreshed: bool,
+    pub token: String,
+    pub stream_url: String,
+    pub direct_url: String,
+    pub provider: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -416,6 +431,8 @@ pub enum PlayResponse {
         stream_token: String,
         #[serde(rename = "streamUrl")]
         stream_url: String,
+        #[serde(rename = "directUrl", default)]
+        direct_url: String,
         filename: String,
         #[serde(rename = "sizeBytes")]
         size_bytes: u64,
@@ -480,6 +497,9 @@ struct CachedCandidateEntry {
 struct ActiveTokenEntry {
     resolved: ResolvedStream,
     meta: CachedMeta,
+    candidate: Option<Candidate>,
+    provider_id: String,
+    last_refreshed_at: Option<Instant>,
     at: Instant,
 }
 
@@ -791,7 +811,18 @@ impl ExternalHost {
         }
     }
 
+    #[cfg(test)]
     fn register_stream_token(&self, resolved: ResolvedStream, meta: CachedMeta) -> String {
+        self.register_stream_token_with_candidate(resolved, meta, None, String::new())
+    }
+
+    fn register_stream_token_with_candidate(
+        &self,
+        resolved: ResolvedStream,
+        meta: CachedMeta,
+        candidate: Option<Candidate>,
+        provider_id: String,
+    ) -> String {
         let mut evicted = Vec::new();
         let token = {
             let mut guard = lock(&self.stream_tokens);
@@ -829,6 +860,9 @@ impl ExternalHost {
                 ActiveTokenEntry {
                     resolved,
                     meta,
+                    candidate,
+                    provider_id,
+                    last_refreshed_at: None,
                     at: Instant::now(),
                 },
             );
@@ -1527,28 +1561,31 @@ impl ExternalHost {
         self.assert_external_allowed()?;
         let cfg = self.store.get();
 
-        let resolved: ResolvedStream = if candidate.kind == "direct"
+        let (resolved, provider_id): (ResolvedStream, String) = if candidate.kind == "direct"
             && !candidate.direct_url.is_empty()
         {
-            ResolvedStream::Http {
-                url: candidate.direct_url.clone(),
-                filename: if !candidate.filename.is_empty() {
-                    candidate.filename.clone()
-                } else {
-                    let base = if candidate.title.is_empty() {
-                        "stream"
+            (
+                ResolvedStream::Http {
+                    url: candidate.direct_url.clone(),
+                    filename: if !candidate.filename.is_empty() {
+                        candidate.filename.clone()
                     } else {
-                        &candidate.title
-                    };
-                    format!("{base}.mkv")
+                        let base = if candidate.title.is_empty() {
+                            "stream"
+                        } else {
+                            &candidate.title
+                        };
+                        format!("{base}.mkv")
+                    },
+                    size_bytes: candidate.size_bytes,
+                    provider: candidate
+                        .indexers
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| "direct".to_owned()),
                 },
-                size_bytes: candidate.size_bytes,
-                provider: candidate
-                    .indexers
-                    .first()
-                    .cloned()
-                    .unwrap_or_else(|| "direct".to_owned()),
-            }
+                String::new(),
+            )
         } else if candidate.kind == "nzb" {
             let u = resolve_usenet_candidate(
                 &cfg.usenet,
@@ -1557,7 +1594,7 @@ impl ExternalHost {
                 Duration::from_secs(15),
             )
             .await?;
-            ResolvedStream::from_usenet(u)
+            (ResolvedStream::from_usenet(u), String::new())
         } else if cfg
             .debrid
             .iter()
@@ -1576,26 +1613,35 @@ impl ExternalHost {
             )
             .await
             {
-                Ok(d) => ResolvedStream::Http {
-                    url: d.url,
-                    filename: d.filename,
-                    size_bytes: d.size_bytes,
-                    provider: d.provider,
-                },
+                Ok(d) => (
+                    ResolvedStream::Http {
+                        url: d.url,
+                        filename: d.filename,
+                        size_bytes: d.size_bytes,
+                        provider: d.provider,
+                    },
+                    d.provider_id,
+                ),
                 Err(debrid_err) => {
                     if cfg.torrent.enabled
                         && matches!(candidate.kind.as_str(), "magnet" | "torrent")
                     {
-                        self.resolve_via_torrent(&cfg.torrent, candidate, meta)
-                            .await?
+                        (
+                            self.resolve_via_torrent(&cfg.torrent, candidate, meta)
+                                .await?,
+                            String::new(),
+                        )
                     } else {
                         return Err(debrid_err);
                     }
                 }
             }
         } else if cfg.torrent.enabled {
-            self.resolve_via_torrent(&cfg.torrent, candidate, meta)
-                .await?
+            (
+                self.resolve_via_torrent(&cfg.torrent, candidate, meta)
+                    .await?,
+                String::new(),
+            )
         } else {
             return Err(ExternalError::bad_request(
                 "Configure a debrid provider, Usenet server, or direct BitTorrent engine to stream this release",
@@ -1603,16 +1649,23 @@ impl ExternalHost {
         };
 
         let can_save = resolved.http_url().is_some() || resolved.torrent_session_id().is_some();
+        let direct_url = resolved.http_url().unwrap_or("").to_owned();
         let filename = resolved.filename().to_owned();
         let size_bytes = resolved.size_bytes();
         let provider = resolved.provider().to_owned();
-        let token = self.register_stream_token(resolved, meta.clone());
+        let token = self.register_stream_token_with_candidate(
+            resolved,
+            meta.clone(),
+            Some(candidate.clone()),
+            provider_id,
+        );
 
         Ok(ResolveResponse {
             mode: "external".to_owned(),
             kind: "stream".to_owned(),
             stream_token: token.clone(),
             stream_url: format!("/v1/external/stream/{token}"),
+            direct_url,
             token,
             filename,
             size_bytes,
@@ -1787,6 +1840,7 @@ impl ExternalHost {
                 token: r.token,
                 stream_token: r.stream_token,
                 stream_url: r.stream_url,
+                direct_url: r.direct_url,
                 filename: r.filename,
                 size_bytes: r.size_bytes,
                 provider: r.provider,
@@ -1880,7 +1934,7 @@ impl ExternalHost {
         };
 
         let mut attempts = Vec::new();
-        for item in playable.into_iter().take(4) {
+        for item in playable.into_iter().take(MAX_RESOLVE_PLAY_ATTEMPTS) {
             let cand = ranked_to_candidate(item.clone());
             match self
                 .resolve_candidate_object(&cand, item.badges.clone(), &meta)
@@ -1894,6 +1948,7 @@ impl ExternalHost {
                         token: r.token,
                         stream_token: r.stream_token,
                         stream_url: r.stream_url,
+                        direct_url: r.direct_url,
                         filename: r.filename,
                         size_bytes: r.size_bytes,
                         provider: r.provider,
@@ -2289,6 +2344,134 @@ impl ExternalHost {
         })
     }
 
+    fn invalidate_prewarm_for_token(&self, token: &str) {
+        if token.is_empty() {
+            return;
+        }
+        let mut guard = lock(&self.prewarm_cache);
+        guard.retain(|_, entry| {
+            !matches!(
+                &entry.result,
+                PlayResponse::External { token: t, .. } if t == token
+            )
+        });
+    }
+
+    pub async fn refresh_stream(
+        &self,
+        token: &str,
+        force: bool,
+    ) -> Result<RefreshStreamResponse, ExternalError> {
+        self.assert_external_allowed()?;
+        let active = self
+            .get_active_token(token)
+            .ok_or_else(|| ExternalError::not_found("Stream session expired"))?;
+        self.invalidate_prewarm_for_token(token);
+
+        let cur_direct = active.resolved.http_url().unwrap_or("").to_owned();
+        let cur_provider = active.resolved.provider().to_owned();
+        let make_resp = |refreshed: bool, direct_url: String, provider: String| {
+            RefreshStreamResponse {
+                ok: true,
+                refreshed,
+                token: token.to_owned(),
+                stream_url: format!("/v1/external/stream/{token}"),
+                direct_url,
+                provider,
+            }
+        };
+
+        if !matches!(active.resolved, ResolvedStream::Http { .. }) {
+            return Ok(make_resp(false, cur_direct, cur_provider));
+        }
+        let Some(candidate) = active
+            .candidate
+            .as_ref()
+            .filter(|c| c.kind != "direct" && c.kind != "nzb")
+        else {
+            return Ok(make_resp(false, cur_direct, cur_provider));
+        };
+        if !force
+            && active
+                .last_refreshed_at
+                .is_some_and(|at| at.elapsed() < REFRESH_COOLDOWN)
+        {
+            return Ok(make_resp(false, cur_direct, cur_provider));
+        }
+
+        let cfg = self.store.get();
+        let mut ordered: Vec<DebridProviderConfig> = cfg
+            .debrid
+            .iter()
+            .filter(|d| d.enabled && !d.api_key.is_empty())
+            .cloned()
+            .collect();
+        if ordered.is_empty() {
+            return Ok(make_resp(false, cur_direct, cur_provider));
+        }
+        if !active.provider_id.is_empty() {
+            ordered.sort_by_key(|d| if d.id == active.provider_id { 0 } else { 1 });
+        }
+
+        let sel = DebridSelection {
+            file_idx: candidate.file_idx,
+            season: active.meta.season,
+            episode: active.meta.episode,
+        };
+        match resolve_with_debrid(&ordered, candidate, &sel, 15_000, self.allow_private_urls).await {
+            Ok(fresh) if !fresh.url.is_empty() => {
+                let prev_size = active.resolved.size_bytes();
+                let next_size = fresh.size_bytes;
+                if prev_size > 0 && next_size > 0 && prev_size != next_size {
+                    let mut guard = lock(&self.stream_tokens);
+                    if let Some(entry) = guard.get_mut(token) {
+                        entry.last_refreshed_at = Some(Instant::now());
+                    }
+                    return Ok(make_resp(false, cur_direct, cur_provider));
+                }
+                let next_url = fresh.url.clone();
+                let next_provider = if fresh.provider.is_empty() {
+                    cur_provider
+                } else {
+                    fresh.provider.clone()
+                };
+                {
+                    let mut guard = lock(&self.stream_tokens);
+                    if let Some(entry) = guard.get_mut(token) {
+                        if let ResolvedStream::Http {
+                            ref mut url,
+                            ref mut provider,
+                            ref mut size_bytes,
+                            ..
+                        } = entry.resolved
+                        {
+                            *url = fresh.url;
+                            if !fresh.provider.is_empty() {
+                                *provider = fresh.provider;
+                            }
+                            if *size_bytes == 0 && next_size > 0 {
+                                *size_bytes = next_size;
+                            }
+                        }
+                        if !fresh.provider_id.is_empty() {
+                            entry.provider_id = fresh.provider_id;
+                        }
+                        entry.last_refreshed_at = Some(Instant::now());
+                        entry.at = Instant::now();
+                    }
+                }
+                Ok(make_resp(true, next_url, next_provider))
+            }
+            Ok(_) | Err(_) => {
+                let mut guard = lock(&self.stream_tokens);
+                if let Some(entry) = guard.get_mut(token) {
+                    entry.last_refreshed_at = Some(Instant::now());
+                }
+                Ok(make_resp(false, cur_direct, cur_provider))
+            }
+        }
+    }
+
     pub async fn proxy_stream(
         &self,
         token: &str,
@@ -2298,14 +2481,35 @@ impl ExternalHost {
         let Some(active) = self.get_active_token(token) else {
             return StreamProxyResponse::json_error(404, "Stream session expired");
         };
-        serve_proxied_stream_with_torrent(
+        let is_http = matches!(active.resolved, ResolvedStream::Http { .. });
+        let first = serve_proxied_stream_with_torrent(
             &active.resolved,
             method,
             range_header,
             self.allow_private_urls,
             self.torrent.resolver(),
         )
-        .await
+        .await;
+        let retryable_upstream = matches!(
+            first.status,
+            401 | 403 | 404 | 410 | 429 | 500 | 502 | 503 | 504
+        );
+        if is_http
+            && retryable_upstream
+            && let Ok(refreshed) = self.refresh_stream(token, false).await
+            && refreshed.refreshed
+            && let Some(updated) = self.get_active_token(token)
+        {
+            return serve_proxied_stream_with_torrent(
+                &updated.resolved,
+                method,
+                range_header,
+                self.allow_private_urls,
+                self.torrent.resolver(),
+            )
+            .await;
+        }
+        first
     }
 
     pub async fn browse_catalog(&self, query: CatalogBrowseQuery) -> CatalogBrowseResponse {
@@ -3093,6 +3297,148 @@ mod tests {
         .expect("search ok");
         assert_eq!(s.peartube.global.len(), 1);
         assert_eq!(node.global_search_calls.load(Ordering::Acquire), 2);
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn refresh_stream_and_proxy_transparently_recover_expired_torbox_url() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ih = "1122334455667788990011223344556677889900";
+        let dl_calls = Arc::new(AtomicUsize::new(0));
+        let dl_calls_srv = Arc::clone(&dl_calls);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let dl_calls_srv = Arc::clone(&dl_calls_srv);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let dl_calls_srv = Arc::clone(&dl_calls_srv);
+                        async move {
+                            let path = req.uri().path().to_owned();
+                            let resp = match path.as_str() {
+                                "/tb/torrents/createtorrent" => Response::new(Full::new(
+                                    Bytes::from(json!({"success": true, "data": {"torrent_id": 51}}).to_string()),
+                                )),
+                                "/tb/torrents/mylist" => Response::new(Full::new(Bytes::from(
+                                    json!({
+                                        "success": true,
+                                        "data": {"id": 51, "download_present": true, "files": [{"id": 1, "name": "ep1.mkv", "size": 10}]}
+                                    })
+                                    .to_string(),
+                                ))),
+                                "/tb/torrents/requestdl" => {
+                                    let n = dl_calls_srv.fetch_add(1, Ordering::AcqRel);
+                                    let url = if n == 0 {
+                                        format!("http://127.0.0.1:{port}/cdn/expired.mkv")
+                                    } else {
+                                        format!("http://127.0.0.1:{port}/cdn/fresh.mkv")
+                                    };
+                                    Response::new(Full::new(Bytes::from(
+                                        json!({"success": true, "data": url}).to_string(),
+                                    )))
+                                }
+                                "/cdn/expired.mkv" => Response::builder()
+                                    .status(StatusCode::FORBIDDEN)
+                                    .body(Full::new(Bytes::from("expired")))
+                                    .expect("resp"),
+                                "/cdn/fresh.mkv" => Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("content-length", "10")
+                                    .body(Full::new(Bytes::from_static(b"0123456789")))
+                                    .expect("resp"),
+                                _ => Response::builder()
+                                    .status(StatusCode::NOT_FOUND)
+                                    .body(Full::new(Bytes::new()))
+                                    .expect("resp"),
+                            };
+                            Ok::<_, std::convert::Infallible>(resp)
+                        }
+                    });
+                    let _ = http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        let mut opts = ExternalOptions::with_defaults(dir.path());
+        opts.allow_private_urls = true;
+        let host = ExternalHost::open(opts);
+        host.update_config(json!({
+            "debrid": [{
+                "id": "tb1",
+                "type": "torbox",
+                "name": "TorBox",
+                "enabled": true,
+                "priority": 0,
+                "apiKey": "secret-tb",
+                "baseUrl": format!("http://127.0.0.1:{port}/tb")
+            }]
+        }))
+        .await
+        .expect("config");
+
+        let cand = Candidate {
+            id: "cand-tb-refresh".to_owned(),
+            kind: "magnet".to_owned(),
+            title: "Show S01E01".to_owned(),
+            info_hash: ih.to_owned(),
+            magnet: format!("magnet:?xt=urn:btih:{ih}"),
+            size_bytes: 10,
+            cached: true,
+            ..Candidate::default()
+        };
+        let meta = CachedMeta {
+            id: "imdb:tt0133093:s01e01".to_owned(),
+            imdb_id: "tt0133093".to_owned(),
+            media_type: "series".to_owned(),
+            season: Some(1),
+            episode: Some(1),
+            title: "Show".to_owned(),
+            year: Some(2024),
+        };
+        host.remember_candidate(cand.clone(), Vec::new(), meta);
+
+        let resolved = tokio::time::timeout(TEST_TIMEOUT, host.resolve_candidate(&cand.id))
+            .await
+            .expect("resolve timeout")
+            .expect("resolve ok");
+        assert!(resolved.direct_url.ends_with("/cdn/expired.mkv"));
+
+        // Proxy hits 403 on expired URL, transparently refreshes via TorBox, and serves 200 from fresh URL.
+        let proxied = tokio::time::timeout(
+            TEST_TIMEOUT,
+            host.proxy_stream(&resolved.token, &Method::GET, None),
+        )
+        .await
+        .expect("proxy timeout");
+        assert_eq!(proxied.status, 200);
+        let bytes = proxied
+            .body
+            .into_http_body()
+            .collect()
+            .await
+            .expect("collect")
+            .to_bytes();
+        assert_eq!(&bytes[..], b"0123456789");
+
+        // Explicit forced refresh returns refreshed=true and fresh directUrl.
+        let refreshed = tokio::time::timeout(
+            TEST_TIMEOUT,
+            host.refresh_stream(&resolved.token, true),
+        )
+        .await
+        .expect("refresh timeout")
+        .expect("refresh ok");
+        assert!(refreshed.ok);
+        assert!(refreshed.refreshed);
+        assert!(refreshed.direct_url.ends_with("/cdn/fresh.mkv"));
 
         handle.abort();
     }

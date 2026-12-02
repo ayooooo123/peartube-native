@@ -914,11 +914,18 @@ async fn resolve_with_provider(
                     ("magnet".to_owned(), magnet.to_owned()),
                     ("seed".to_owned(), "1".to_owned()),
                     ("allow_zip".to_owned(), "false".to_owned()),
+                    ("add_only_if_cached".to_owned(), "true".to_owned()),
                 ]),
                 tmo,
                 allow_private,
             )
             .await?;
+            let add_error_code = add
+                .data
+                .as_ref()
+                .and_then(|d| d.get("error"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
             let tid = add
                 .data
                 .as_ref()
@@ -937,12 +944,21 @@ async fn resolve_with_provider(
                     .and_then(Value::as_str)
                     .map(str::to_owned)
                     .unwrap_or_else(|| format!("TorBox add failed ({})", add.status));
+                if add.status == 404
+                    || add_error_code.eq_ignore_ascii_case("DOWNLOAD_NOT_CACHED")
+                {
+                    return Err(ExternalError::with_code(502, "NOT_CACHED", msg));
+                }
                 return Err(ExternalError::bad_gateway(msg));
             };
 
-            let list = debrid_req(
+            let list_path = format!(
+                "/torrents/mylist?id={}&bypass_cache=true",
+                encode_uri_component(&tid)
+            );
+            let mut list = debrid_req(
                 &base,
-                &format!("/torrents/mylist?id={}", encode_uri_component(&tid)),
+                &list_path,
                 &cfg.api_key,
                 Method::GET,
                 RequestBody::None,
@@ -950,23 +966,39 @@ async fn resolve_with_provider(
                 allow_private,
             )
             .await?;
-            let item = list
-                .data
-                .as_ref()
-                .and_then(|d| d.get("data"))
-                .and_then(|d| {
+            fn is_torbox_ready(it: &Value) -> bool {
+                it.get("download_present").and_then(Value::as_bool) == Some(true)
+                    || it.get("download_finished").and_then(Value::as_bool) == Some(true)
+                    || it.get("cached").and_then(Value::as_bool) == Some(true)
+                    || it.get("download_state").and_then(Value::as_str) == Some("cached")
+            }
+            fn extract_torbox_item(v: Option<&Value>) -> Option<&Value> {
+                v.and_then(|d| d.get("data")).and_then(|d| {
                     if let Some(arr) = d.as_array() {
                         arr.first()
                     } else {
                         Some(d)
                     }
-                });
-            let ready = item.is_some_and(|it| {
-                it.get("download_present").and_then(Value::as_bool) == Some(true)
-                    || it.get("download_finished").and_then(Value::as_bool) == Some(true)
-                    || it.get("download_state").and_then(Value::as_str) == Some("cached")
-            });
-            if !ready {
+                })
+            }
+            if !extract_torbox_item(list.data.as_ref()).is_some_and(is_torbox_ready) {
+                tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+                if let Ok(retried) = debrid_req(
+                    &base,
+                    &list_path,
+                    &cfg.api_key,
+                    Method::GET,
+                    RequestBody::None,
+                    tmo,
+                    allow_private,
+                )
+                .await
+                {
+                    list = retried;
+                }
+            }
+            let item = extract_torbox_item(list.data.as_ref());
+            if !item.is_some_and(is_torbox_ready) {
                 let st = item
                     .and_then(|it| it.get("download_state"))
                     .and_then(Value::as_str)
@@ -1705,6 +1737,119 @@ mod tests {
         .expect("fallback2 timeout")
         .expect("fallback2 ok");
         assert_eq!(fallback_no_hint.provider, "torbox");
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn torbox_sends_cached_only_and_bypass_cache_and_falls_back_on_404() {
+        let ih = "fedcba0987654321fedcba0987654321fedcba09";
+        let queries = Arc::new(Mutex::new(Vec::<String>::new()));
+        let create_bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+        let queries_srv = Arc::clone(&queries);
+        let bodies_srv = Arc::clone(&create_bodies);
+
+        let (port, handle) = spawn_mock_server(move |req| {
+            let queries_srv = Arc::clone(&queries_srv);
+            let bodies_srv = Arc::clone(&bodies_srv);
+            async move {
+                let path = req.uri().path().to_owned();
+                let query = req.uri().query().unwrap_or("").to_owned();
+                queries_srv.lock().expect("lock").push(format!("{path}?{query}"));
+                let body_bytes = req
+                    .into_body()
+                    .collect()
+                    .await
+                    .expect("collect")
+                    .to_bytes();
+                let body_str = String::from_utf8_lossy(&body_bytes).into_owned();
+                if path.ends_with("/torrents/createtorrent") {
+                    bodies_srv.lock().expect("lock").push(body_str);
+                }
+                match path.as_str() {
+                    "/tb_miss/torrents/createtorrent" => Response::builder()
+                        .status(StatusCode::NOT_FOUND)
+                        .body(Full::new(Bytes::from(
+                            json!({
+                                "success": false,
+                                "error": "DOWNLOAD_NOT_CACHED",
+                                "detail": "This torrent is not cached on TorBox."
+                            })
+                            .to_string(),
+                        )))
+                        .expect("resp"),
+                    "/tb_ok/torrents/createtorrent" => Response::new(Full::new(Bytes::from(
+                        json!({"success": true, "data": {"torrent_id": 88}}).to_string(),
+                    ))),
+                    "/tb_ok/torrents/mylist" => Response::new(Full::new(Bytes::from(
+                        json!({
+                            "success": true,
+                            "data": {"id": 88, "cached": true, "files": [{"id": 2, "name": "show.mkv", "size": 900}]}
+                        })
+                        .to_string(),
+                    ))),
+                    "/tb_ok/torrents/requestdl" => Response::new(Full::new(Bytes::from(
+                        json!({"success": true, "data": "https://cdn.tb.test/show.mkv"}).to_string(),
+                    ))),
+                    _ => Response::builder()
+                        .status(StatusCode::NOT_FOUND)
+                        .body(Full::new(Bytes::new()))
+                        .expect("resp"),
+                }
+            }
+        })
+        .await;
+
+        let providers = vec![
+            DebridProviderConfig {
+                id: "tb-miss".to_owned(),
+                provider_type: "torbox".to_owned(),
+                name: "TorBox Primary".to_owned(),
+                enabled: true,
+                priority: 0,
+                api_key: "key-1".to_owned(),
+                base_url: format!("http://127.0.0.1:{port}/tb_miss"),
+                auto_clear_queue: false,
+            },
+            DebridProviderConfig {
+                id: "tb-ok".to_owned(),
+                provider_type: "torbox".to_owned(),
+                name: "TorBox Backup".to_owned(),
+                enabled: true,
+                priority: 1,
+                api_key: "key-2".to_owned(),
+                base_url: format!("http://127.0.0.1:{port}/tb_ok"),
+                auto_clear_queue: false,
+            },
+        ];
+        let cand = Candidate {
+            id: "c-tb".to_owned(),
+            kind: "magnet".to_owned(),
+            title: "Show.S01E01".to_owned(),
+            info_hash: ih.to_owned(),
+            magnet: build_magnet(ih, "Show.S01E01", &[]),
+            ..Candidate::default()
+        };
+
+        let resolved = tokio::time::timeout(
+            TEST_TIMEOUT,
+            resolve_with_debrid(&providers, &cand, &DebridSelection::default(), 5_000, true),
+        )
+        .await
+        .expect("timeout")
+        .expect("fallback ok");
+        assert_eq!(resolved.url, "https://cdn.tb.test/show.mkv");
+        assert_eq!(resolved.provider_id, "tb-ok");
+
+        let bodies = create_bodies.lock().expect("lock");
+        assert_eq!(bodies.len(), 2);
+        assert!(bodies.iter().all(|b| b.contains("add_only_if_cached=true")));
+        let seen_queries = queries.lock().expect("lock");
+        assert!(
+            seen_queries
+                .iter()
+                .any(|q| q.contains("/tb_ok/torrents/mylist") && q.contains("bypass_cache=true"))
+        );
 
         handle.abort();
     }
