@@ -21,9 +21,12 @@ repo=$(cd "$(dirname "$0")/.." && pwd)
 us=$(printf '\037')
 cargo_home=${CARGO_HOME:-$HOME/.cargo}
 # No build-machine paths in panic messages or debug info: the libraries are published.
+workspace=$(dirname "$repo")
 remap="--remap-path-prefix=$HOME=~"
+remap="$remap${us}--remap-path-prefix=$workspace=~/src"
 remap="$remap${us}--remap-path-prefix=$cargo_home/registry=~/.cargo/registry"
 remap="$remap${us}--remap-path-prefix=$cargo_home/git=~/.cargo/git"
+c_remap="-ffile-prefix-map=$HOME=~ -ffile-prefix-map=$workspace=~/src -ffile-prefix-map=$cargo_home=~/.cargo"
 
 # Builds for one hyphenated triple need that triple's dashes as underscores in
 # CC_/CXX_/AR_ and upper-cased in CARGO_TARGET_<triple>_LINKER.
@@ -89,8 +92,10 @@ esac
 export CARGO_ENCODED_RUSTFLAGS="$rustflags${us}--cfg${us}chacha20_force_neon${us}$remap"
 # RocksDB's own release builds pass -fno-rtti (its CMake default) and its code asks for no
 # type information without ROCKSDB_USE_RTTI; librocksdb-sys leaves the compiler's default on,
-# which is 0.2 MB of type records nothing reads.
-export "CXXFLAGS_$(env_name "$triple")=-fno-rtti"
+# which is 0.2 MB of type records nothing reads. Remap C/C++ file/debug prefixes too so
+# unstripped dev assets (e.g. android-arm64-dev) never embed build-machine paths.
+export "CFLAGS_$(env_name "$triple")=$c_remap"
+export "CXXFLAGS_$(env_name "$triple")=-fno-rtti $c_remap"
 # Only the shared library is asked for. Cargo skips LTO for a target that also emits an rlib
 # (ffi/Cargo.toml keeps `rlib` for tests/abi.rs), so `cargo build` would link the release
 # asset without the profile's LTO. --target-dir: with CARGO_TARGET_DIR set, cargo built
@@ -133,6 +138,7 @@ esac
 # Home paths must not reach a published artifact.
 if strings "$out/$asset" | grep -Eq '/(Users|home)/'; then
   echo "$asset: contains a build-machine path" >&2
+  strings "$out/$asset" | grep -E '/(Users|home)/' | head -n 5 >&2
   exit 1
 fi
 
