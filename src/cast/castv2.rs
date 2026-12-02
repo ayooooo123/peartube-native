@@ -29,7 +29,9 @@ use tokio_rustls::rustls::client::danger::{
 };
 use tokio_rustls::rustls::crypto::{ring, verify_tls12_signature, verify_tls13_signature};
 use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use tokio_rustls::rustls::{ClientConfig, DigitallySignedStruct, Error as TlsError, SignatureScheme};
+use tokio_rustls::rustls::{
+    ClientConfig, DigitallySignedStruct, Error as TlsError, SignatureScheme,
+};
 
 pub const NS_CONNECTION: &str = "urn:x-cast:com.google.cast.tp.connection";
 pub const NS_HEARTBEAT: &str = "urn:x-cast:com.google.cast.tp.heartbeat";
@@ -436,7 +438,8 @@ fn update_status_from_message(state: &Mutex<MediaStatusSnapshot>, msg: &CastMess
     let Some(payload) = msg.payload_json() else {
         return;
     };
-    if msg.namespace == NS_MEDIA && payload.get("type").and_then(Value::as_str) == Some("MEDIA_STATUS")
+    if msg.namespace == NS_MEDIA
+        && payload.get("type").and_then(Value::as_str) == Some("MEDIA_STATUS")
     {
         if let Some(first) = payload
             .get("status")
@@ -675,7 +678,12 @@ impl CastV2Client {
             .clone()
     }
 
-    pub fn send(&self, destination: &str, namespace: &str, payload: &Value) -> Result<(), CastV2Error> {
+    pub fn send(
+        &self,
+        destination: &str,
+        namespace: &str,
+        payload: &Value,
+    ) -> Result<(), CastV2Error> {
         let msg = CastMessage::json(&self.source_id, destination, namespace, payload);
         let frame = encode_frame(&msg)?;
         self.write_tx
@@ -767,7 +775,11 @@ impl CastV2Client {
     }
 
     pub fn connect_receiver(&self) -> Result<(), CastV2Error> {
-        self.send(RECEIVER_DESTINATION, NS_CONNECTION, &json!({ "type": "CONNECT" }))
+        self.send(
+            RECEIVER_DESTINATION,
+            NS_CONNECTION,
+            &json!({ "type": "CONNECT" }),
+        )
     }
 
     pub fn connect_transport(&self, transport_id: &str) -> Result<(), CastV2Error> {

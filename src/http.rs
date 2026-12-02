@@ -506,7 +506,10 @@ impl<N: Node> Api<N> {
         self.cast.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    pub fn set_chromecast(&self, chromecast: Option<Arc<crate::cast::chromecast::ChromecastManager>>) {
+    pub fn set_chromecast(
+        &self,
+        chromecast: Option<Arc<crate::cast::chromecast::ChromecastManager>>,
+    ) {
         *self.chromecast.lock().unwrap_or_else(|e| e.into_inner()) = chromecast;
     }
 

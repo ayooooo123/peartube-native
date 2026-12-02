@@ -1880,9 +1880,7 @@ where
                 }
             });
         }
-        if writable
-            && let Some(dir) = startup.watch_dir.as_deref().filter(|_| !self.is_closed())
-        {
+        if writable && let Some(dir) = startup.watch_dir.as_deref().filter(|_| !self.is_closed()) {
             startup.files.mkdirs(dir);
             let _ = self.run("watch-dir", Value::Null).await;
         }

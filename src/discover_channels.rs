@@ -1396,11 +1396,7 @@ fn parse_rumble_channel_search_entries(
         return;
     };
     for entry in entries.iter().take(limit) {
-        let cid = entry
-            .get("id")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim();
+        let cid = entry.get("id").and_then(Value::as_str).unwrap_or("").trim();
         let url = entry
             .get("url")
             .and_then(Value::as_str)
@@ -2263,7 +2259,7 @@ mod tests {
 
     #[tokio::test]
     async fn rumble_creator_search_skips_direct_probe_for_invalid_slug_and_supplements_partial_results()
-    {
+     {
         let (origin, srv) = spawn_rumble_oembed_server(vec![
             (
                 "va1",

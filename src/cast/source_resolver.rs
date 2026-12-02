@@ -206,7 +206,12 @@ pub fn normalize_vcodec(raw: Option<&str>) -> Option<String> {
         return None;
     }
     let low = raw.to_ascii_lowercase();
-    if low.contains("avc1") || low.contains("avc3") || low.contains("h264") || low.contains("h.264") || low.contains("x264") {
+    if low.contains("avc1")
+        || low.contains("avc3")
+        || low.contains("h264")
+        || low.contains("h.264")
+        || low.contains("x264")
+    {
         return Some("h264".to_owned());
     }
     if low.contains("vp09") || low.contains("vp9") {
@@ -274,7 +279,11 @@ fn parse_codecs_from_mime(mime: &str) -> (Option<String>, Option<String>) {
     };
     let mut vcodec = None;
     let mut acodec = None;
-    for part in codecs_str.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+    for part in codecs_str
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         let low = part.to_ascii_lowercase();
         let looks_audio = low.starts_with("mp4a")
             || low.contains("aac")
@@ -384,11 +393,7 @@ fn candidate_from_format_obj(f: &Value, default_muxed_video: bool) -> Option<For
     .to_owned();
     let id = {
         let raw = value_as_id(f.get("id").or_else(|| f.get("itag")));
-        if raw.is_empty() {
-            "0".to_owned()
-        } else {
-            raw
-        }
+        if raw.is_empty() { "0".to_owned() } else { raw }
     };
     if is_timeline_strip(&id) {
         return None;
@@ -796,10 +801,7 @@ pub fn resolve_for_profile(
     }
 
     // 1. Prefer compatible muxed A/V (single URL directly playable by Cast <video> with no remux).
-    if let Some(best) = muxed_av
-        .into_iter()
-        .max_by_key(|c| video_score(c, profile))
-    {
+    if let Some(best) = muxed_av.into_iter().max_by_key(|c| video_score(c, profile)) {
         return Ok(ResolvedRendition {
             url: best.url.clone(),
             content_type: content_type_for(&best.container, best.is_hls, false),
@@ -840,9 +842,7 @@ pub fn resolve_for_profile(
     }
 
     // 3. Audio-only sources (when the source itself has no video tracks at all).
-    if !has_any_video
-        && let Some(best_a) = audio_only.into_iter().max_by_key(|c| audio_score(c))
-    {
+    if !has_any_video && let Some(best_a) = audio_only.into_iter().max_by_key(|c| audio_score(c)) {
         return Ok(ResolvedRendition {
             url: best_a.url.clone(),
             content_type: content_type_for(&best_a.container, best_a.is_hls, true),

@@ -740,8 +740,7 @@ impl HlsTsSession {
                     return;
                 }
                 let slice_start = (cursor - blk_start) as usize;
-                let slice_end = (end - blk_start)
-                    .min(blk.len().saturating_sub(1) as u64) as usize;
+                let slice_end = (end - blk_start).min(blk.len().saturating_sub(1) as u64) as usize;
                 if slice_start >= blk.len() || slice_end < slice_start {
                     let _ = tx
                         .send(Err(io::Error::new(
@@ -1632,9 +1631,11 @@ impl DiscoverVideo {
                 playlist_url,
                 headers,
                 ..
-            } if !playlist_url.is_empty() && headers_allow_direct_passthrough(headers) => {
-                Some((playlist_url.clone(), "application/x-mpegURL".to_owned(), true))
-            }
+            } if !playlist_url.is_empty() && headers_allow_direct_passthrough(headers) => Some((
+                playlist_url.clone(),
+                "application/x-mpegURL".to_owned(),
+                true,
+            )),
             _ => None,
         }
     }
@@ -2186,12 +2187,9 @@ impl DiscoverVideo {
                 .iter()
                 .copied()
                 .filter(|f| {
-                    f.get("ext")
-                        .and_then(Value::as_str)
-                        .is_some_and(|e| {
-                            e.eq_ignore_ascii_case("m4a") || e.eq_ignore_ascii_case("mp4")
-                        })
-                        && value_as_u64(f.get("bitrate")).unwrap_or(0) >= 96_000
+                    f.get("ext").and_then(Value::as_str).is_some_and(|e| {
+                        e.eq_ignore_ascii_case("m4a") || e.eq_ignore_ascii_case("mp4")
+                    }) && value_as_u64(f.get("bitrate")).unwrap_or(0) >= 96_000
                 })
                 .collect();
             let af = pick_preferred_audio(&m4a_hi_list).unwrap_or(first_audio);
@@ -4649,7 +4647,11 @@ mod tests {
                                 .and_then(|s| s.strip_suffix(".ts"))
                                 .and_then(|s| s.parse::<usize>().ok())
                                 .unwrap_or(0);
-                            *hits.lock().unwrap_or_else(|e| e.into_inner()).entry(idx).or_insert(0) += 1;
+                            *hits
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .entry(idx)
+                                .or_insert(0) += 1;
                             let fill = ((idx % 251) as u8).wrapping_add(1);
                             let data = vec![fill; seg_size];
                             if let Some(r) =
@@ -4694,14 +4696,11 @@ mod tests {
             let hdr = format!("bytes={start}-{end}");
             let resp = s.serve(&Method::GET, Some(&hdr));
             assert_eq!(resp.status, 206);
-            tokio::time::timeout(
-                Duration::from_secs(5),
-                resp.body.into_http_body().collect(),
-            )
-            .await
-            .expect("range timeout")
-            .expect("range collect")
-            .to_bytes()
+            tokio::time::timeout(Duration::from_secs(5), resp.body.into_http_body().collect())
+                .await
+                .expect("range timeout")
+                .expect("range collect")
+                .to_bytes()
         };
 
         // 1. Small seek probe inside block 0 fetches block 0 once and does not prefetch block 1.
@@ -4709,11 +4708,17 @@ mod tests {
         assert_eq!(p1.len(), 3072);
         assert!(p1.iter().all(|&b| b == 1));
         assert_eq!(
-            hits.lock().unwrap_or_else(|e| e.into_inner()).get(&0).copied(),
+            hits.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&0)
+                .copied(),
             Some(1)
         );
         assert_eq!(
-            hits.lock().unwrap_or_else(|e| e.into_inner()).get(&1).copied(),
+            hits.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&1)
+                .copied(),
             None
         );
 
@@ -4722,7 +4727,10 @@ mod tests {
         assert_eq!(p2.len(), 4096);
         assert!(p2.iter().all(|&b| b == 1));
         assert_eq!(
-            hits.lock().unwrap_or_else(|e| e.into_inner()).get(&0).copied(),
+            hits.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&0)
+                .copied(),
             Some(1)
         );
 
@@ -4753,14 +4761,25 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert_eq!(
-            hits.lock().unwrap_or_else(|e| e.into_inner()).get(&3).copied(),
+            hits.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&3)
+                .copied(),
             Some(1)
         );
         // Reading block 3 now hits cache without a second upstream fetch.
-        let b3 = read_range(Arc::clone(&sess), 3 * HLS_BLOCK_SIZE, 3 * HLS_BLOCK_SIZE + 511).await;
+        let b3 = read_range(
+            Arc::clone(&sess),
+            3 * HLS_BLOCK_SIZE,
+            3 * HLS_BLOCK_SIZE + 511,
+        )
+        .await;
         assert!(b3.iter().all(|&b| b == 4));
         assert_eq!(
-            hits.lock().unwrap_or_else(|e| e.into_inner()).get(&3).copied(),
+            hits.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&3)
+                .copied(),
             Some(1)
         );
 
@@ -4770,13 +4789,20 @@ mod tests {
             let _ = read_range(Arc::clone(&sess), off, off + 63).await;
         }
         assert_eq!(
-            sess.cache.lock().unwrap_or_else(|e| e.into_inner()).entries.len(),
+            sess.cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entries
+                .len(),
             HLS_MAX_CACHE_BLOCKS
         );
         // Reading block 0 again must miss and refetch from upstream (hits == 2).
         let _ = read_range(Arc::clone(&sess), 0, 63).await;
         assert_eq!(
-            hits.lock().unwrap_or_else(|e| e.into_inner()).get(&0).copied(),
+            hits.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&0)
+                .copied(),
             Some(2)
         );
 

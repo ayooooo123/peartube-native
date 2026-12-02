@@ -140,7 +140,9 @@ mod tests {
     fn gen2_chromecast_uses_legacy_profile() {
         let profile = profile_for_device(
             Some("Chromecast"),
-            Some("Mozilla/5.0 (X11; Linux armv7l) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/90.0.4430.225 Safari/537.36 CrKey/1.56.500000"),
+            Some(
+                "Mozilla/5.0 (X11; Linux armv7l) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/90.0.4430.225 Safari/537.36 CrKey/1.56.500000",
+            ),
             Some("Living Room TV"),
         );
         assert_eq!(profile.containers, vec!["mp4"]);
