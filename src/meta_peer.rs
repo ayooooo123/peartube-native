@@ -52,6 +52,9 @@ const CARD_TIMEOUT: Duration = Duration::from_secs(3);
 const ART_TIMEOUT: Duration = Duration::from_secs(8);
 const LRU_MAX: usize = 512;
 const LRU_TTL: Duration = Duration::from_secs(5 * 60);
+const NEG_CACHE_MAX: usize = 512;
+const NEG_CACHE_TTL: Duration = Duration::from_secs(60);
+const UNSUPPORTED_CONN_TTL: Duration = Duration::from_secs(60);
 
 const MSG_KIND_REQ: u64 = 0;
 const MSG_KIND_RES: u64 = 1;
@@ -311,6 +314,58 @@ impl TtlLru {
     }
 }
 
+struct NegCache {
+    entries: VecDeque<(String, Instant)>,
+    max: usize,
+    ttl: Duration,
+}
+
+impl NegCache {
+    fn new(max: usize, ttl: Duration) -> Self {
+        Self {
+            entries: VecDeque::new(),
+            max,
+            ttl,
+        }
+    }
+
+    fn is_negative(&mut self, key: &str) -> bool {
+        let Some(pos) = self.entries.iter().position(|(k, _)| k == key) else {
+            return false;
+        };
+        let Some((k, exp)) = self.entries.remove(pos) else {
+            return false;
+        };
+        if Instant::now() > exp {
+            return false;
+        }
+        self.entries.push_back((k, exp));
+        true
+    }
+
+    fn insert(&mut self, key: String) {
+        if let Some(pos) = self.entries.iter().position(|(k, _)| k == &key) {
+            let _ = self.entries.remove(pos);
+        }
+        while self.entries.len() >= self.max {
+            let _ = self.entries.pop_front();
+        }
+        if let Some(exp) = Instant::now().checked_add(self.ttl) {
+            self.entries.push_back((key, exp));
+        }
+    }
+
+    fn remove(&mut self, key: &str) {
+        if let Some(pos) = self.entries.iter().position(|(k, _)| k == key) {
+            let _ = self.entries.remove(pos);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
 // --- Sliding-window rate limiter ---
 
 #[derive(Default)]
@@ -446,6 +501,8 @@ struct MeshState {
     rate_limiter: RateLimiter,
     inflight_art: HashMap<String, usize>,
     lru: TtlLru,
+    neg_cache: NegCache,
+    unsupported_conns: HashMap<u64, Instant>,
 }
 
 impl MeshState {
@@ -457,6 +514,8 @@ impl MeshState {
             rate_limiter: RateLimiter::default(),
             inflight_art: HashMap::new(),
             lru: TtlLru::new(LRU_MAX, LRU_TTL),
+            neg_cache: NegCache::new(NEG_CACHE_MAX, NEG_CACHE_TTL),
+            unsupported_conns: HashMap::new(),
         }
     }
 }
@@ -565,6 +624,8 @@ impl MetaPeerMesh {
             close_task.abort();
             return;
         }
+        st.unsupported_conns.remove(&cid);
+        st.neg_cache.clear();
         st.paired.insert(
             cid,
             PairedConn {
@@ -578,6 +639,7 @@ impl MetaPeerMesh {
     fn on_conn_closed(&self, cid: u64) {
         let (paired, chan) = {
             let mut st = lock(&self.state);
+            st.unsupported_conns.remove(&cid);
             (st.paired.remove(&cid), st.channels.remove(&cid))
         };
         if let Some(p) = paired {
@@ -644,6 +706,7 @@ impl MetaPeerMesh {
                 Event::Opened { .. } => {
                     state.opened.store(true, Ordering::Release);
                     state.open_notify.notify_waiters();
+                    lock(&mesh.state).unsupported_conns.remove(&state.conn_id);
                 }
                 Event::Message(msg) => match msg.kind {
                     MSG_KIND_REQ => {
@@ -661,6 +724,7 @@ impl MetaPeerMesh {
                 Event::Closed { .. } => break,
             }
         }
+        let was_opened = state.opened.load(Ordering::Acquire);
         state.finish();
         if let Some(mesh) = weak.upgrade() {
             let mut st = lock(&mesh.state);
@@ -670,6 +734,13 @@ impl MetaPeerMesh {
                 .is_some_and(|cur| Arc::ptr_eq(cur, &state))
             {
                 st.channels.remove(&state.conn_id);
+            }
+            if !was_opened
+                && !mesh.closed.load(Ordering::Acquire)
+                && !state.mux.is_destroyed()
+                && let Some(exp) = Instant::now().checked_add(UNSUPPORTED_CONN_TTL)
+            {
+                st.unsupported_conns.insert(state.conn_id, exp);
             }
         }
     }
@@ -841,7 +912,16 @@ impl MetaPeerMesh {
                 notified.await;
             }
         };
-        tokio::time::timeout(limit, wait).await.ok().flatten()
+        let res = tokio::time::timeout(limit, wait).await.ok().flatten();
+        if res.is_none()
+            && !self.closed.load(Ordering::Acquire)
+            && !conn.destroyed()
+            && !state.opened.load(Ordering::Acquire)
+            && let Some(exp) = Instant::now().checked_add(UNSUPPORTED_CONN_TTL)
+        {
+            lock(&self.state).unsupported_conns.insert(cid, exp);
+        }
+        res
     }
 
     async fn request_peer(
@@ -877,10 +957,19 @@ impl MetaPeerMesh {
     }
 
     fn candidate_peers(&self) -> Vec<ConnectionHandle> {
+        let now = Instant::now();
+        let unsupported: HashSet<u64> = {
+            let mut st = lock(&self.state);
+            st.unsupported_conns.retain(|_, exp| *exp > now);
+            st.unsupported_conns.keys().copied().collect()
+        };
         let mut candidates = Vec::new();
         let mut seen = HashSet::new();
         for conn in self.host.peer_connections() {
             if conn.destroyed() || !self.host.allow_conn(conn.mux()) {
+                continue;
+            }
+            if unsupported.contains(&mux_id(conn.mux())) {
                 continue;
             }
             let hex = conn.remote_public_key();
@@ -902,16 +991,16 @@ impl MetaPeerMesh {
         limit: Duration,
         wave_size: usize,
         validate: F,
-    ) -> Option<T>
+    ) -> (Option<T>, bool)
     where
         F: Fn(MetaRes, &str) -> Option<T>,
     {
         if self.closed.load(Ordering::Acquire) {
-            return None;
+            return (None, false);
         }
         let candidates = self.candidate_peers();
         if candidates.is_empty() {
-            return None;
+            return (None, false);
         }
         let step = wave_size.max(1);
         for batch in candidates.chunks(step) {
@@ -925,137 +1014,176 @@ impl MetaPeerMesh {
             }
             while let Some((res, peer_hex)) = futs.next().await {
                 if self.closed.load(Ordering::Acquire) {
-                    return None;
+                    return (None, true);
                 }
                 if let Some(res) = res
                     && res.status == STATUS_OK
                     && let Some(valid) = validate(res, &peer_hex)
                 {
-                    return Some(valid);
+                    return (Some(valid), true);
                 }
             }
         }
-        None
+        (None, true)
     }
 
-    /// Queries connected peers for a compact `MetaCard` (with 5-minute 512-entry LRU).
+    /// Queries connected peers for a compact `MetaCard` (with 5-minute 512-entry LRU and
+    /// 60-second negative TTL cache).
     pub async fn query_card(&self, id: &str) -> Option<PeerCardResult> {
         let cid = canonical_meta_id(id)?;
         let cache_key = format!("card/{cid}");
-        if let Some(CachedRecord::Card(hit)) = lock(&self.state).lru.get(&cache_key) {
-            self.cache_hits.fetch_add(1, Ordering::Relaxed);
-            return Some(hit);
+        {
+            let mut st = lock(&self.state);
+            if let Some(CachedRecord::Card(hit)) = st.lru.get(&cache_key) {
+                self.cache_hits.fetch_add(1, Ordering::Relaxed);
+                return Some(hit);
+            }
+            if st.neg_cache.is_negative(&cache_key) {
+                return None;
+            }
         }
-        self.query_peers(
-            KIND_CARD,
-            &cid,
-            CARD_TIMEOUT,
-            MAX_QUERY_PEERS,
-            |res, peer_hex| {
-                let Ok(dec) = decode_card(&res.payload) else {
-                    self.rejected_corrupt.fetch_add(1, Ordering::Relaxed);
-                    return None;
-                };
-                if dec.id != cid {
-                    self.rejected_corrupt.fetch_add(1, Ordering::Relaxed);
-                    return None;
-                }
-                let out = PeerCardResult {
-                    card: dec,
-                    source: peer_tag(peer_hex),
-                };
-                lock(&self.state)
-                    .lru
-                    .set(cache_key.clone(), CachedRecord::Card(out.clone()));
-                self.peer_hits.fetch_add(1, Ordering::Relaxed);
-                Some(out)
-            },
-        )
-        .await
+        let (found, queried_any) = self
+            .query_peers(
+                KIND_CARD,
+                &cid,
+                CARD_TIMEOUT,
+                MAX_QUERY_PEERS,
+                |res, peer_hex| {
+                    let Ok(dec) = decode_card(&res.payload) else {
+                        self.rejected_corrupt.fetch_add(1, Ordering::Relaxed);
+                        return None;
+                    };
+                    if dec.id != cid {
+                        self.rejected_corrupt.fetch_add(1, Ordering::Relaxed);
+                        return None;
+                    }
+                    let out = PeerCardResult {
+                        card: dec,
+                        source: peer_tag(peer_hex),
+                    };
+                    let mut st = lock(&self.state);
+                    st.neg_cache.remove(&cache_key);
+                    st.lru
+                        .set(cache_key.clone(), CachedRecord::Card(out.clone()));
+                    drop(st);
+                    self.peer_hits.fetch_add(1, Ordering::Relaxed);
+                    Some(out)
+                },
+            )
+            .await;
+        if found.is_none() && queried_any {
+            lock(&self.state).neg_cache.insert(cache_key);
+        }
+        found
     }
 
-    /// Queries connected peers for a `MetaDetail` (with 5-minute 512-entry LRU).
+    /// Queries connected peers for a `MetaDetail` (with 5-minute 512-entry LRU and
+    /// 60-second negative TTL cache).
     pub async fn query_detail(&self, id: &str) -> Option<PeerDetailResult> {
         let cid = canonical_meta_id(id)?;
         let cache_key = format!("detail/{cid}");
-        if let Some(CachedRecord::Detail(hit)) = lock(&self.state).lru.get(&cache_key) {
-            self.cache_hits.fetch_add(1, Ordering::Relaxed);
-            return Some(hit);
+        {
+            let mut st = lock(&self.state);
+            if let Some(CachedRecord::Detail(hit)) = st.lru.get(&cache_key) {
+                self.cache_hits.fetch_add(1, Ordering::Relaxed);
+                return Some(hit);
+            }
+            if st.neg_cache.is_negative(&cache_key) {
+                return None;
+            }
         }
-        self.query_peers(
-            KIND_DETAIL,
-            &cid,
-            CARD_TIMEOUT,
-            MAX_QUERY_PEERS,
-            |res, peer_hex| {
-                let Ok(dec) = decode_detail(&res.payload) else {
-                    self.rejected_corrupt.fetch_add(1, Ordering::Relaxed);
-                    return None;
-                };
-                if dec.id != cid {
-                    self.rejected_corrupt.fetch_add(1, Ordering::Relaxed);
-                    return None;
-                }
-                let out = PeerDetailResult {
-                    detail: dec,
-                    source: peer_tag(peer_hex),
-                };
-                lock(&self.state)
-                    .lru
-                    .set(cache_key.clone(), CachedRecord::Detail(out.clone()));
-                self.peer_hits.fetch_add(1, Ordering::Relaxed);
-                Some(out)
-            },
-        )
-        .await
+        let (found, queried_any) = self
+            .query_peers(
+                KIND_DETAIL,
+                &cid,
+                CARD_TIMEOUT,
+                MAX_QUERY_PEERS,
+                |res, peer_hex| {
+                    let Ok(dec) = decode_detail(&res.payload) else {
+                        self.rejected_corrupt.fetch_add(1, Ordering::Relaxed);
+                        return None;
+                    };
+                    if dec.id != cid {
+                        self.rejected_corrupt.fetch_add(1, Ordering::Relaxed);
+                        return None;
+                    }
+                    let out = PeerDetailResult {
+                        detail: dec,
+                        source: peer_tag(peer_hex),
+                    };
+                    let mut st = lock(&self.state);
+                    st.neg_cache.remove(&cache_key);
+                    st.lru
+                        .set(cache_key.clone(), CachedRecord::Detail(out.clone()));
+                    drop(st);
+                    self.peer_hits.fetch_add(1, Ordering::Relaxed);
+                    Some(out)
+                },
+            )
+            .await;
+        if found.is_none() && queried_any {
+            lock(&self.state).neg_cache.insert(cache_key);
+        }
+        found
     }
 
-    /// Queries connected peers in waves of 3 for artwork matching `hash_hex` (BLAKE2b verified).
+    /// Queries connected peers in waves of 3 for artwork matching `hash_hex` (BLAKE2b verified),
+    /// with a 60-second negative TTL cache.
     pub async fn query_art(&self, hash_hex: &str) -> Option<PeerArtResult> {
         let hash = hash_hex.trim().to_ascii_lowercase();
         if !is_hex64(&hash) {
             return None;
         }
-        self.query_peers(
-            KIND_ART,
-            &hash,
-            ART_TIMEOUT,
-            ART_WAVE_SIZE,
-            |res, peer_hex| {
-                if res.payload.is_empty() || res.payload.len() > MAX_ART_BYTES {
-                    self.rejected_corrupt.fetch_add(1, Ordering::Relaxed);
-                    return None;
-                }
-                if art_hash_hex(&res.payload).ok().as_deref() != Some(hash.as_str()) {
-                    self.rejected_corrupt.fetch_add(1, Ordering::Relaxed);
-                    return None;
-                }
-                let sniffed = sniff_art_header(&res.payload);
-                let (mime, mime_code, width, height) = match sniffed {
-                    Some(hdr) => (hdr.mime, hdr.mime_code, hdr.width, hdr.height),
-                    None => {
-                        let Some(m) = art_mime_from_code(res.mime) else {
-                            self.rejected_corrupt.fetch_add(1, Ordering::Relaxed);
-                            return None;
-                        };
-                        (m.to_owned(), res.mime, res.width, res.height)
+        let cache_key = format!("art/{hash}");
+        if lock(&self.state).neg_cache.is_negative(&cache_key) {
+            return None;
+        }
+        let (found, queried_any) = self
+            .query_peers(
+                KIND_ART,
+                &hash,
+                ART_TIMEOUT,
+                ART_WAVE_SIZE,
+                |res, peer_hex| {
+                    if res.payload.is_empty() || res.payload.len() > MAX_ART_BYTES {
+                        self.rejected_corrupt.fetch_add(1, Ordering::Relaxed);
+                        return None;
                     }
-                };
-                self.host
-                    .cache_art(&hash, &res.payload, mime_code, width, height);
-                self.peer_hits.fetch_add(1, Ordering::Relaxed);
-                Some(PeerArtResult {
-                    bytes: res.payload,
-                    mime,
-                    width,
-                    height,
-                    hash: hash.clone(),
-                    cached: false,
-                    source: peer_tag(peer_hex),
-                })
-            },
-        )
-        .await
+                    if art_hash_hex(&res.payload).ok().as_deref() != Some(hash.as_str()) {
+                        self.rejected_corrupt.fetch_add(1, Ordering::Relaxed);
+                        return None;
+                    }
+                    let sniffed = sniff_art_header(&res.payload);
+                    let (mime, mime_code, width, height) = match sniffed {
+                        Some(hdr) => (hdr.mime, hdr.mime_code, hdr.width, hdr.height),
+                        None => {
+                            let Some(m) = art_mime_from_code(res.mime) else {
+                                self.rejected_corrupt.fetch_add(1, Ordering::Relaxed);
+                                return None;
+                            };
+                            (m.to_owned(), res.mime, res.width, res.height)
+                        }
+                    };
+                    self.host
+                        .cache_art(&hash, &res.payload, mime_code, width, height);
+                    lock(&self.state).neg_cache.remove(&cache_key);
+                    self.peer_hits.fetch_add(1, Ordering::Relaxed);
+                    Some(PeerArtResult {
+                        bytes: res.payload,
+                        mime,
+                        width,
+                        height,
+                        hash: hash.clone(),
+                        cached: false,
+                        source: peer_tag(peer_hex),
+                    })
+                },
+            )
+            .await;
+        if found.is_none() && queried_any {
+            lock(&self.state).neg_cache.insert(cache_key);
+        }
+        found
     }
 
     pub fn stats(&self) -> MetaPeerStats {
@@ -1084,6 +1212,8 @@ impl MetaPeerMesh {
             st.rate_limiter.clear();
             st.inflight_art.clear();
             st.lru.clear();
+            st.neg_cache.clear();
+            st.unsupported_conns.clear();
             (
                 std::mem::take(&mut st.paired),
                 std::mem::take(&mut st.channels),
@@ -1101,5 +1231,160 @@ impl MetaPeerMesh {
         for t in tasks {
             t.abort();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    fn memory_mux_pair(peer_a: [u8; 32], peer_b: [u8; 32]) -> (Mux, Mux) {
+        struct ChanRead(tokio::sync::mpsc::UnboundedReceiver<Bytes>);
+        struct ChanWrite(tokio::sync::mpsc::UnboundedSender<Bytes>);
+
+        impl protomux::FrameRead for ChanRead {
+            async fn read(&mut self) -> std::io::Result<Option<Bytes>> {
+                Ok(self.0.recv().await)
+            }
+        }
+        impl protomux::FrameWrite for ChanWrite {
+            async fn write(&mut self, frame: Bytes) -> std::io::Result<()> {
+                self.0
+                    .send(frame)
+                    .map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "closed"))
+            }
+            async fn close(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let (tx_a, rx_b) = tokio::sync::mpsc::unbounded_channel();
+        let (tx_b, rx_a) = tokio::sync::mpsc::unbounded_channel();
+        let a = Mux::new(
+            ChanRead(rx_a),
+            ChanWrite(tx_a),
+            StreamInfo {
+                is_initiator: true,
+                handshake_hash: Some([7u8; 64]),
+                remote_public_key: Some(peer_b),
+            },
+        );
+        let b = Mux::new(
+            ChanRead(rx_b),
+            ChanWrite(tx_b),
+            StreamInfo {
+                is_initiator: false,
+                handshake_hash: Some([7u8; 64]),
+                remote_public_key: Some(peer_a),
+            },
+        );
+        (a, b)
+    }
+
+    struct TestHost {
+        conns: Vec<ConnectionHandle>,
+    }
+
+    impl MetaPeerHost for TestHost {
+        fn peer_connections(&self) -> Vec<ConnectionHandle> {
+            self.conns.clone()
+        }
+        fn allow_conn(&self, _mux: &Mux) -> bool {
+            true
+        }
+        fn local_get_card(&self, _id: String) -> BoxFuture<'static, Option<MetaCard>> {
+            Box::pin(async { None })
+        }
+        fn local_get_detail(&self, _id: String) -> BoxFuture<'static, Option<MetaDetail>> {
+            Box::pin(async { None })
+        }
+        fn local_get_art(&self, _hash: String) -> BoxFuture<'static, Option<LocalArt>> {
+            Box::pin(async { None })
+        }
+        fn cache_art(&self, _hash: &str, _bytes: &[u8], _mime_code: u8, _width: u16, _height: u16) {
+        }
+    }
+
+    #[tokio::test]
+    async fn negative_cache_suppresses_repeat_peer_queries_on_not_found() {
+        let (cli_mux, srv_mux) = memory_mux_pair([1u8; 32], [2u8; 32]);
+        let req_count = Arc::new(AtomicUsize::new(0));
+        let req_count_srv = Arc::clone(&req_count);
+
+        let srv_task = tokio::spawn(async move {
+            let mut pairs = srv_mux.pair(META_QUERY_PROTOCOL, None);
+            srv_mux.ready();
+            if let Some(req) = pairs.recv().await {
+                let mut ch = srv_mux
+                    .open_channel(ChannelOptions::new(META_QUERY_PROTOCOL))
+                    .expect("open srv");
+                drop(req);
+                while let Some(ev) = ch.recv().await {
+                    if let Event::Message(msg) = ev
+                        && msg.kind == MSG_KIND_REQ
+                        && let Some(inner) = unwrap_ce_buffer(msg.data, MAX_REQ_WIRE_BYTES)
+                        && let Some(decoded) = decode_meta_req(&inner)
+                    {
+                        req_count_srv.fetch_add(1, Ordering::SeqCst);
+                        let res =
+                            encode_meta_res(&MetaRes::empty(decoded.req_id, STATUS_NOT_FOUND));
+                        ch.send_raw(MSG_KIND_RES, &wrap_ce_buffer(&res));
+                    }
+                }
+            }
+        });
+
+        cli_mux.ready();
+        let conn = ConnectionHandle::for_integration_test([2u8; 32], cli_mux.clone());
+        let mesh = MetaPeerMesh::new(Arc::new(TestHost { conns: vec![conn] }));
+
+        // First query reaches peer and caches the 60s negative miss.
+        assert!(mesh.query_card("imdb:tt1234567").await.is_none());
+        assert_eq!(req_count.load(Ordering::SeqCst), 1);
+
+        // Second query hits negative cache immediately without sending another peer request.
+        assert!(mesh.query_card("imdb:tt1234567").await.is_none());
+        assert_eq!(req_count.load(Ordering::SeqCst), 1);
+
+        // Same for artwork queries.
+        let art_hash = "ab".repeat(32);
+        assert!(mesh.query_art(&art_hash).await.is_none());
+        assert_eq!(req_count.load(Ordering::SeqCst), 2);
+        assert!(mesh.query_art(&art_hash).await.is_none());
+        assert_eq!(req_count.load(Ordering::SeqCst), 2);
+
+        mesh.close();
+        srv_task.abort();
+        cli_mux.destroy();
+    }
+
+    #[tokio::test]
+    async fn fast_skips_when_zero_peers_support_meta_query_protocol() {
+        let (cli_mux, unsupported_mux) = memory_mux_pair([3u8; 32], [4u8; 32]);
+        // Remote peer does NOT pair `peartube/meta-query/v1`, so Protomux refuses channel open.
+        cli_mux.ready();
+        unsupported_mux.ready();
+
+        let conn = ConnectionHandle::for_integration_test([4u8; 32], cli_mux.clone());
+        let mesh = MetaPeerMesh::new(Arc::new(TestHost { conns: vec![conn] }));
+
+        // First probe discovers the peer does not support meta-query and records it unsupported.
+        assert!(mesh.query_card("imdb:tt0000001").await.is_none());
+
+        // Subsequent queries for DIFFERENT IDs skip immediately (0 supporting peers).
+        let t0 = Instant::now();
+        assert!(mesh.query_card("imdb:tt0000002").await.is_none());
+        assert!(mesh.query_detail("imdb:tt0000003").await.is_none());
+        assert!(mesh.query_art(&"cd".repeat(32)).await.is_none());
+        assert!(
+            t0.elapsed() < Duration::from_millis(100),
+            "expected instant fast-skip when 0 peers support meta-query, took {:?}",
+            t0.elapsed()
+        );
+
+        mesh.close();
+        cli_mux.destroy();
+        unsupported_mux.destroy();
     }
 }

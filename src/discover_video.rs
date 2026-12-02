@@ -33,21 +33,20 @@ use crate::discover_platforms::{
     parse_peertube_channel_path, parse_peertube_video_path, resolve_odysee_creator,
     resolve_odysee_video, resolve_peertube_creator, resolve_peertube_video,
 };
-use crate::external::http_client::{
-    HttpFetchOptions, RequestBody, http_fetch_bytes, open_upstream_stream,
-};
+use crate::external::http_client::{HttpFetchOptions, RequestBody, http_fetch_bytes};
 use crate::external::proxy::{ProxyBody, StreamProxyResponse};
 use crate::http::HttpError;
 use crate::identify::ubit_info;
 use crate::virtual_webm::{
-    Chapter, RefreshUrlsFn, RefreshedUrls, VirtualWebmError, VirtualWebmOptions, VirtualWebmSession,
+    Chapter, GuardedHttpPool, PooledUpstream, RefreshUrlsFn, RefreshedUrls, VirtualWebmError,
+    VirtualWebmOptions, VirtualWebmSession, build_range_request_target,
 };
 
 const TOKEN_TTL_MS: u64 = 4 * 60 * 60 * 1000;
 const YT_DIRECT_BYPASS_MS: u64 = 30 * 60 * 1000;
 const MAX_STREAM_TOKENS: usize = 128;
 const MAX_SUB_TOKENS: usize = 128;
-const WEBM_VIDEO_ITAGS: &[u32] = &[313, 271, 248, 247, 244, 243, 242, 278];
+const WEBM_VIDEO_ITAGS: &[u32] = &[315, 313, 308, 271, 303, 248, 302, 247, 244, 243, 242, 278];
 const WEBM_AUDIO_ITAGS: &[u32] = &[251, 250, 249];
 const HTTP_RETRY_DELAYS_MS: &[u64] = &[200, 600, 1400];
 
@@ -140,6 +139,7 @@ enum StreamKind {
         url: String,
         content_type: String,
         headers: Vec<(String, String)>,
+        size_bytes: u64,
     },
     HlsTs {
         playlist_url: String,
@@ -151,6 +151,12 @@ enum StreamKind {
 const HLS_MAX_PARTIAL_BYTES: u64 = 4 * 1024 * 1024;
 const HLS_BLOCK_SIZE: u64 = 256 * 1024;
 const HLS_MAX_CACHE_BLOCKS: usize = 32;
+const DIRECT_HTTP_MAX_PARTIAL_BYTES: u64 = 4 * 1024 * 1024;
+const STREAM_FRAME_TIMEOUT: Duration = Duration::from_secs(15);
+const HLS_CACHE_MAX_SEGMENTS: usize = 6;
+const HLS_CACHE_MAX_BYTES: usize = 48 * 1024 * 1024;
+const HLS_CACHE_SEG_CAP: u64 = 24 * 1024 * 1024;
+const HLS_PREFETCH_AHEAD: usize = 3;
 
 #[derive(Debug, Clone)]
 struct HlsTsSegment {
@@ -181,12 +187,35 @@ impl Drop for HlsBlockInflightGuard<'_> {
     }
 }
 
+#[derive(Default)]
+struct HlsSegCache {
+    entries: VecDeque<(usize, Bytes)>,
+    total_bytes: usize,
+    inflight: HashMap<usize, tokio::sync::broadcast::Sender<Result<Bytes, String>>>,
+}
+
+struct HlsInflightGuard<'a> {
+    cache: &'a Mutex<HlsSegCache>,
+    idx: usize,
+    armed: bool,
+}
+
+impl Drop for HlsInflightGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            guard.inflight.remove(&self.idx);
+        }
+    }
+}
+
 struct HlsTsSession {
     segments: Vec<HlsTsSegment>,
     total_size: u64,
     headers: Vec<(String, String)>,
-    allow_private: bool,
+    pool: Arc<GuardedHttpPool>,
     cache: Mutex<HlsBlockCache>,
+    seg_cache: Mutex<HlsSegCache>,
 }
 
 fn parse_r_range_size(seg_url: &str) -> Option<u64> {
@@ -334,29 +363,50 @@ impl HlsTsSession {
         headers: Vec<(String, String)>,
         allow_private: bool,
     ) -> Result<Arc<Self>, HttpError> {
+        let pool = GuardedHttpPool::new(allow_private);
         let mut active_url = playlist_url;
         let mut body = String::new();
         for hop in 0..2 {
-            let reply = http_fetch_bytes(
-                &active_url,
-                HttpFetchOptions {
-                    method: Method::GET,
-                    headers: headers.clone(),
-                    body: RequestBody::None,
-                    timeout_ms: 15_000,
-                    max_bytes: 4 * 1024 * 1024,
-                    allow_private,
-                },
-            )
-            .await
-            .map_err(|e| HttpError::new(if e.status > 0 { e.status } else { 502 }, e.message))?;
-            if !(200..300).contains(&reply.status) {
+            let up = pool
+                .open_stream(&active_url, headers.clone(), Duration::from_secs(15))
+                .await
+                .map_err(|e| {
+                    HttpError::new(if e.status > 0 { e.status } else { 502 }, e.message)
+                })?;
+            if !(200..300).contains(&up.status) {
                 return Err(HttpError::new(
                     502,
-                    format!("HLS playlist returned HTTP {}", reply.status),
+                    format!("HLS playlist returned HTTP {}", up.status),
                 ));
             }
-            body = String::from_utf8_lossy(&reply.body).into_owned();
+            let PooledUpstream {
+                body: mut up_body,
+                recycle,
+                ..
+            } = up;
+            let mut raw = Vec::new();
+            let max_bytes = 4 * 1024 * 1024usize;
+            loop {
+                match tokio::time::timeout(STREAM_FRAME_TIMEOUT, up_body.frame()).await {
+                    Ok(Some(Ok(frame))) => {
+                        if let Some(chunk) = frame.data_ref() {
+                            if raw.len().saturating_add(chunk.len()) > max_bytes {
+                                return Err(HttpError::new(502, "HLS playlist too large"));
+                            }
+                            raw.extend_from_slice(chunk);
+                        }
+                    }
+                    Ok(Some(Err(e))) => {
+                        return Err(HttpError::new(502, e.to_string()));
+                    }
+                    Ok(None) => break,
+                    Err(_) => {
+                        return Err(HttpError::new(504, "HLS playlist read timed out"));
+                    }
+                }
+            }
+            recycle.finish_if_clean(up_body).await;
+            body = String::from_utf8_lossy(&raw).into_owned();
             if hop == 0
                 && body.contains("#EXT-X-STREAM-INF:")
                 && let Some(variant) = parse_hls_master_best_variant(&active_url, &body)
@@ -371,8 +421,9 @@ impl HlsTsSession {
             segments,
             total_size,
             headers,
-            allow_private,
+            pool,
             cache: Mutex::new(HlsBlockCache::default()),
+            seg_cache: Mutex::new(HlsSegCache::default()),
         });
         Ok(session)
     }
@@ -539,20 +590,20 @@ impl HlsTsSession {
                 format!("bytes={up_start}-{up_end}"),
             );
             let mut failed_err: Option<io::Error> = None;
-            match open_upstream_stream(
-                &seg.url,
-                Method::GET,
-                up_headers,
-                Duration::from_secs(20),
-                self.allow_private,
-            )
-            .await
+            let mut got = 0u64;
+            match self
+                .pool
+                .open_stream(&seg.url, up_headers, Duration::from_secs(20))
+                .await
             {
                 Ok(up) if up.status == 206 || up.status == 200 => {
-                    let mut skip = if up.status == 200 { up_start } else { 0 };
-                    let mut body = up.body;
+                    let up_status = up.status;
+                    let PooledUpstream {
+                        mut body, recycle, ..
+                    } = up;
+                    let mut skip = if up_status == 200 { up_start } else { 0 };
                     while cursor <= seg_end {
-                        match tokio::time::timeout(Duration::from_secs(20), body.frame()).await {
+                        match tokio::time::timeout(STREAM_FRAME_TIMEOUT, body.frame()).await {
                             Ok(Some(Ok(frame))) => {
                                 let Some(mut chunk) = frame.data_ref().map(Bytes::as_ref) else {
                                     continue;
@@ -573,7 +624,9 @@ impl HlsTsSession {
                                     chunk = &chunk[..want];
                                 }
                                 out.extend_from_slice(chunk);
-                                cursor += chunk.len() as u64;
+                                let n = chunk.len() as u64;
+                                cursor += n;
+                                got += n;
                             }
                             Ok(Some(Err(e))) => {
                                 failed_err = Some(io::Error::other(e.to_string()));
@@ -589,6 +642,12 @@ impl HlsTsSession {
                             }
                         }
                     }
+                    if failed_err.is_none() && cursor > seg_end {
+                        recycle.finish_if_clean(body).await;
+                    } else {
+                        drop(body);
+                        drop(recycle);
+                    }
                 }
                 Ok(up) => {
                     failed_err = Some(io::Error::other(format!(
@@ -603,6 +662,10 @@ impl HlsTsSession {
             if cursor > seg_end {
                 return Ok(());
             }
+            if got > 0 {
+                retry_idx = 0;
+                continue;
+            }
             if retry_idx >= HTTP_RETRY_DELAYS_MS.len() {
                 return Err(failed_err.unwrap_or_else(|| {
                     io::Error::new(io::ErrorKind::UnexpectedEof, "HLS segment truncated")
@@ -614,6 +677,201 @@ impl HlsTsSession {
         Ok(())
     }
 
+    fn prefetch_segment(self: &Arc<Self>, idx: usize) {
+        let Some(seg) = self.segments.get(idx) else {
+            return;
+        };
+        if seg.size > HLS_CACHE_SEG_CAP {
+            return;
+        }
+        {
+            let guard = self.seg_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.entries.iter().any(|(i, _)| *i == idx) || guard.inflight.contains_key(&idx) {
+                return;
+            }
+        }
+        let sess = Arc::clone(self);
+        tokio::spawn(async move {
+            let _ = sess.fetch_segment_cached(idx).await;
+        });
+    }
+
+    async fn fetch_segment_cached(self: &Arc<Self>, idx: usize) -> Result<Bytes, io::Error> {
+        let seg = self
+            .segments
+            .get(idx)
+            .ok_or_else(|| io::Error::other("HLS segment out of range"))?;
+        enum WaitMode {
+            Hit(Bytes),
+            Wait(tokio::sync::broadcast::Receiver<Result<Bytes, String>>),
+            Fetch(tokio::sync::broadcast::Sender<Result<Bytes, String>>),
+        }
+        loop {
+            let mode = {
+                let mut guard = self.seg_cache.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(pos) = guard.entries.iter().position(|(i, _)| *i == idx) {
+                    if let Some((k, data)) = guard.entries.remove(pos) {
+                        let out = data.clone();
+                        guard.entries.push_back((k, data));
+                        WaitMode::Hit(out)
+                    } else {
+                        let (tx, _) = tokio::sync::broadcast::channel(1);
+                        guard.inflight.insert(idx, tx.clone());
+                        WaitMode::Fetch(tx)
+                    }
+                } else if let Some(tx) = guard.inflight.get(&idx) {
+                    WaitMode::Wait(tx.subscribe())
+                } else {
+                    let (tx, _) = tokio::sync::broadcast::channel(1);
+                    guard.inflight.insert(idx, tx.clone());
+                    WaitMode::Fetch(tx)
+                }
+            };
+            match mode {
+                WaitMode::Hit(bytes) => return Ok(bytes),
+                WaitMode::Wait(mut rx) => match rx.recv().await {
+                    Ok(Ok(bytes)) => return Ok(bytes),
+                    Ok(Err(msg)) => return Err(io::Error::other(msg)),
+                    Err(
+                        tokio::sync::broadcast::error::RecvError::Closed
+                        | tokio::sync::broadcast::error::RecvError::Lagged(_),
+                    ) => continue,
+                },
+                WaitMode::Fetch(tx) => {
+                    // Declared after `tx` so dropping on cancel removes `idx` from `inflight`
+                    // before `tx` drops and wakes waiters to retry cleanly.
+                    let mut inflight_guard = HlsInflightGuard {
+                        cache: &self.seg_cache,
+                        idx,
+                        armed: true,
+                    };
+                    let res = self.download_full_segment(seg).await;
+                    let mut guard = self.seg_cache.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.inflight.remove(&idx);
+                    inflight_guard.armed = false;
+                    match res {
+                        Ok(bytes) => {
+                            let len = bytes.len();
+                            if !guard.entries.iter().any(|(i, _)| *i == idx) {
+                                guard.entries.push_back((idx, bytes.clone()));
+                                guard.total_bytes = guard.total_bytes.saturating_add(len);
+                                while guard.entries.len() > HLS_CACHE_MAX_SEGMENTS
+                                    || guard.total_bytes > HLS_CACHE_MAX_BYTES
+                                {
+                                    let Some((_, evicted)) = guard.entries.pop_front() else {
+                                        break;
+                                    };
+                                    guard.total_bytes =
+                                        guard.total_bytes.saturating_sub(evicted.len());
+                                }
+                            }
+                            drop(guard);
+                            let _ = tx.send(Ok(bytes.clone()));
+                            return Ok(bytes);
+                        }
+                        Err(err) => {
+                            let msg = err.to_string();
+                            drop(guard);
+                            let _ = tx.send(Err(msg));
+                            return Err(err);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    async fn download_full_segment(&self, seg: &HlsTsSegment) -> Result<Bytes, io::Error> {
+        let max_bytes = (HLS_CACHE_SEG_CAP as usize).saturating_add(64 * 1024);
+        let mut last_err = io::Error::other("HLS segment fetch failed");
+
+        let mut out = Vec::new();
+        let mut retry_idx = 0usize;
+        loop {
+            let mut up_headers = self.headers.clone();
+            let resume_at = out.len() as u64;
+            if resume_at > 0 {
+                upsert_header(&mut up_headers, "range", format!("bytes={resume_at}-"));
+            }
+            match self
+                .pool
+                .open_stream(&seg.url, up_headers, Duration::from_secs(20))
+                .await
+            {
+                Ok(up) if up.status == 206 || up.status == 200 => {
+                    let up_status = up.status;
+                    let PooledUpstream {
+                        mut body, recycle, ..
+                    } = up;
+                    let mut skip = if up_status == 200 { resume_at } else { 0 };
+                    let mut got = 0usize;
+                    let mut failed = false;
+                    loop {
+                        match tokio::time::timeout(STREAM_FRAME_TIMEOUT, body.frame()).await {
+                            Ok(Some(Ok(frame))) => {
+                                let Some(mut chunk) = frame.data_ref().map(|b| b.as_ref()) else {
+                                    continue;
+                                };
+                                if chunk.is_empty() {
+                                    continue;
+                                }
+                                if skip > 0 {
+                                    if (chunk.len() as u64) <= skip {
+                                        skip -= chunk.len() as u64;
+                                        continue;
+                                    }
+                                    chunk = &chunk[skip as usize..];
+                                    skip = 0;
+                                }
+                                if out.len().saturating_add(chunk.len()) > max_bytes {
+                                    return Err(io::Error::other("HLS segment exceeds cap"));
+                                }
+                                out.extend_from_slice(chunk);
+                                got += chunk.len();
+                            }
+                            Ok(Some(Err(e))) => {
+                                last_err = io::Error::other(e.to_string());
+                                failed = true;
+                                break;
+                            }
+                            Ok(None) => break,
+                            Err(_) => {
+                                last_err = io::Error::new(
+                                    io::ErrorKind::TimedOut,
+                                    "HLS segment read timed out",
+                                );
+                                failed = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !failed {
+                        recycle.finish_if_clean(body).await;
+                        return Ok(Bytes::from(out));
+                    }
+                    drop(body);
+                    drop(recycle);
+                    if got > 0 {
+                        retry_idx = 0;
+                        continue;
+                    }
+                }
+                Ok(up) => {
+                    last_err = io::Error::other(format!("HLS segment returned HTTP {}", up.status));
+                }
+                Err(e) => {
+                    last_err = io::Error::other(e.message);
+                }
+            }
+            if let Some(&delay_ms) = HTTP_RETRY_DELAYS_MS.get(retry_idx) {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                retry_idx += 1;
+                continue;
+            }
+            return Err(last_err);
+        }
+    }
+
     fn serve(self: Arc<Self>, method: &Method, range_header: Option<&str>) -> StreamProxyResponse {
         if self.total_size == 0 {
             if *method == Method::HEAD {
@@ -623,53 +881,142 @@ impl HlsTsSession {
                     body: ProxyBody::Empty,
                 };
             }
-            let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, io::Error>>(8);
+            let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, io::Error>>(64);
             let sess = Arc::clone(&self);
             tokio::spawn(async move {
-                for seg in &sess.segments {
-                    if tx.is_closed() {
-                        return;
-                    }
-                    let Ok(up) = open_upstream_stream(
-                        &seg.url,
-                        Method::GET,
-                        sess.headers.clone(),
-                        Duration::from_secs(20),
-                        sess.allow_private,
-                    )
-                    .await
-                    else {
-                        let _ = tx
-                            .send(Err(io::Error::other("HLS segment fetch failed")))
-                            .await;
-                        return;
-                    };
-                    if !(200..300).contains(&up.status) {
-                        let _ = tx
-                            .send(Err(io::Error::other(format!(
-                                "HLS segment HTTP {}",
-                                up.status
-                            ))))
-                            .await;
-                        return;
-                    }
-                    let mut body = up.body;
-                    while let Some(frame) = body.frame().await {
-                        match frame {
-                            Ok(f) => {
-                                if let Ok(data) = f.into_data()
-                                    && !data.is_empty()
-                                    && tx.send(Ok(Frame::data(data))).await.is_err()
-                                {
-                                    return;
-                                }
-                            }
-                            Err(e) => {
-                                let _ = tx.send(Err(io::Error::other(e.to_string()))).await;
-                                return;
+                let work = async {
+                    for (seg_idx, seg) in sess.segments.iter().enumerate() {
+                        if tx.is_closed() {
+                            return;
+                        }
+                        for ahead in 1..=HLS_PREFETCH_AHEAD {
+                            if seg_idx + ahead < sess.segments.len() {
+                                sess.prefetch_segment(seg_idx + ahead);
                             }
                         }
+                        let cached_or_inflight = {
+                            let guard = sess.seg_cache.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.entries.iter().any(|(i, _)| *i == seg_idx)
+                                || guard.inflight.contains_key(&seg_idx)
+                        };
+                        if cached_or_inflight
+                            && let Ok(bytes) = sess.fetch_segment_cached(seg_idx).await
+                        {
+                            if !bytes.is_empty() && tx.send(Ok(Frame::data(bytes))).await.is_err() {
+                                return;
+                            }
+                            continue;
+                        }
+                        let mut sent = 0u64;
+                        let mut retry_idx = 0usize;
+                        loop {
+                            if tx.is_closed() {
+                                return;
+                            }
+                            let mut up_headers = sess.headers.clone();
+                            if sent > 0 {
+                                upsert_header(&mut up_headers, "range", format!("bytes={sent}-"));
+                            }
+                            let mut failed_err: Option<io::Error> = None;
+                            let mut got = 0u64;
+                            match sess
+                                .pool
+                                .open_stream(&seg.url, up_headers, Duration::from_secs(20))
+                                .await
+                            {
+                                Ok(up) if (200..300).contains(&up.status) => {
+                                    let up_status = up.status;
+                                    let PooledUpstream {
+                                        mut body, recycle, ..
+                                    } = up;
+                                    let mut skip = if up_status == 200 { sent } else { 0 };
+                                    while !tx.is_closed() {
+                                        match tokio::time::timeout(
+                                            STREAM_FRAME_TIMEOUT,
+                                            body.frame(),
+                                        )
+                                        .await
+                                        {
+                                            Ok(Some(Ok(f))) => {
+                                                let Ok(mut data) = f.into_data() else {
+                                                    continue;
+                                                };
+                                                if data.is_empty() {
+                                                    continue;
+                                                }
+                                                if skip > 0 {
+                                                    if (data.len() as u64) <= skip {
+                                                        skip -= data.len() as u64;
+                                                        continue;
+                                                    }
+                                                    data = data.slice(skip as usize..);
+                                                    skip = 0;
+                                                }
+                                                let n = data.len() as u64;
+                                                if tx.send(Ok(Frame::data(data))).await.is_err() {
+                                                    return;
+                                                }
+                                                sent += n;
+                                                got += n;
+                                            }
+                                            Ok(Some(Err(e))) => {
+                                                failed_err = Some(io::Error::other(e.to_string()));
+                                                break;
+                                            }
+                                            Ok(None) => break,
+                                            Err(_) => {
+                                                failed_err = Some(io::Error::new(
+                                                    io::ErrorKind::TimedOut,
+                                                    "HLS segment read timed out",
+                                                ));
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if failed_err.is_none() && !tx.is_closed() {
+                                        recycle.finish_if_clean(body).await;
+                                        break;
+                                    }
+                                    drop(body);
+                                    drop(recycle);
+                                }
+                                Ok(up) => {
+                                    failed_err = Some(io::Error::other(format!(
+                                        "HLS segment HTTP {}",
+                                        up.status
+                                    )));
+                                }
+                                Err(e) => {
+                                    failed_err = Some(io::Error::other(e.message));
+                                }
+                            }
+                            if tx.is_closed() {
+                                return;
+                            }
+                            if got > 0 {
+                                retry_idx = 0;
+                                continue;
+                            }
+                            if retry_idx >= HTTP_RETRY_DELAYS_MS.len() {
+                                let _ = tx
+                                    .send(Err(failed_err.unwrap_or_else(|| {
+                                        io::Error::other("HLS segment fetch failed")
+                                    })))
+                                    .await;
+                                return;
+                            }
+                            tokio::time::sleep(Duration::from_millis(
+                                HTTP_RETRY_DELAYS_MS[retry_idx],
+                            ))
+                            .await;
+                            retry_idx += 1;
+                        }
                     }
+                };
+                tokio::select! {
+                    biased;
+                    _ = tx.closed() => {}
+                    _ = work => {}
                 }
             });
             let stream = futures_util::stream::unfold(rx, |mut rx| async move {
@@ -717,48 +1064,56 @@ impl HlsTsSession {
             };
         }
 
-        let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, io::Error>>(8);
+        let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, io::Error>>(64);
         let sess = Arc::clone(&self);
         tokio::spawn(async move {
-            let req_len = end - start + 1;
-            let mut cursor = start;
-            while cursor <= end && !tx.is_closed() {
-                let blk_idx = cursor / HLS_BLOCK_SIZE;
-                let blk_start = blk_idx * HLS_BLOCK_SIZE;
-                let next_start = (blk_idx + 1).saturating_mul(HLS_BLOCK_SIZE);
-                if next_start < total && req_len >= HLS_BLOCK_SIZE {
-                    sess.prefetch_block(blk_idx + 1);
-                }
-                let blk = match sess.get_block(blk_idx).await {
-                    Ok(b) => b,
-                    Err(err) => {
-                        let _ = tx.send(Err(err)).await;
+            let work = async {
+                let req_len = end - start + 1;
+                let mut cursor = start;
+                while cursor <= end && !tx.is_closed() {
+                    let blk_idx = cursor / HLS_BLOCK_SIZE;
+                    let blk_start = blk_idx * HLS_BLOCK_SIZE;
+                    let next_start = (blk_idx + 1).saturating_mul(HLS_BLOCK_SIZE);
+                    if next_start < total && req_len >= HLS_BLOCK_SIZE {
+                        sess.prefetch_block(blk_idx + 1);
+                    }
+                    let blk = match sess.get_block(blk_idx).await {
+                        Ok(b) => b,
+                        Err(err) => {
+                            let _ = tx.send(Err(err)).await;
+                            return;
+                        }
+                    };
+                    if tx.is_closed() {
                         return;
                     }
-                };
-                if tx.is_closed() {
-                    return;
+                    let slice_start = (cursor - blk_start) as usize;
+                    let slice_end =
+                        (end - blk_start).min(blk.len().saturating_sub(1) as u64) as usize;
+                    if slice_start >= blk.len() || slice_end < slice_start {
+                        let _ = tx
+                            .send(Err(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                "HLS block truncated",
+                            )))
+                            .await;
+                        return;
+                    }
+                    let chunk = if slice_start == 0 && slice_end + 1 == blk.len() {
+                        blk
+                    } else {
+                        blk.slice(slice_start..=slice_end)
+                    };
+                    cursor += chunk.len() as u64;
+                    if tx.send(Ok(Frame::data(chunk))).await.is_err() {
+                        return;
+                    }
                 }
-                let slice_start = (cursor - blk_start) as usize;
-                let slice_end = (end - blk_start).min(blk.len().saturating_sub(1) as u64) as usize;
-                if slice_start >= blk.len() || slice_end < slice_start {
-                    let _ = tx
-                        .send(Err(io::Error::new(
-                            io::ErrorKind::UnexpectedEof,
-                            "HLS block truncated",
-                        )))
-                        .await;
-                    return;
-                }
-                let chunk = if slice_start == 0 && slice_end + 1 == blk.len() {
-                    blk
-                } else {
-                    blk.slice(slice_start..=slice_end)
-                };
-                cursor += chunk.len() as u64;
-                if tx.send(Ok(Frame::data(chunk))).await.is_err() {
-                    return;
-                }
+            };
+            tokio::select! {
+                biased;
+                _ = tx.closed() => {}
+                _ = work => {}
             }
         });
         let stream = futures_util::stream::unfold(rx, |mut rx| async move {
@@ -806,104 +1161,6 @@ struct StreamTokenEntry {
     meta: StreamMeta,
 }
 
-fn contains_ascii_word(haystack: &str, needle: &str) -> bool {
-    haystack
-        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-        .any(|tok| tok == needle)
-}
-
-fn starts_with_ascii_word(haystack: &str, prefix: &str) -> bool {
-    match haystack.strip_prefix(prefix) {
-        Some(rest) => rest
-            .chars()
-            .next()
-            .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_'),
-        None => false,
-    }
-}
-
-pub(crate) fn audio_track_score(f: &Value) -> i32 {
-    let mut score = 0i32;
-    let track = f.get("audioTrack").filter(|v| v.is_object());
-    let track_id = track
-        .and_then(|t| t.get("id"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let display = track
-        .and_then(|t| t.get("displayName"))
-        .or_else(|| f.get("formatNote"))
-        .or_else(|| f.get("note"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let lang = f
-        .get("lang")
-        .or_else(|| f.get("language"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let audio_is_default = track
-        .and_then(|t| t.get("audioIsDefault"))
-        .and_then(Value::as_bool);
-    let is_default = f.get("isDefault").and_then(Value::as_bool);
-
-    if audio_is_default == Some(true) || is_default == Some(true) {
-        score += 1000;
-    }
-    if contains_ascii_word(&display, "original")
-        || contains_ascii_word(&display, "orig")
-        || lang.contains("orig")
-        || track_id.ends_with(".4")
-    {
-        score += 500;
-    }
-    if contains_ascii_word(&display, "dubbed") || contains_ascii_word(&display, "descriptive") {
-        score -= 400;
-    } else if audio_is_default == Some(false)
-        && !track_id.ends_with(".4")
-        && !contains_ascii_word(&display, "original")
-    {
-        score -= 250;
-    }
-    if track.is_none() && lang.is_empty() {
-        score += 200;
-    }
-    if starts_with_ascii_word(&lang, "en")
-        || starts_with_ascii_word(&track_id, "en")
-        || contains_ascii_word(&display, "english")
-    {
-        score += 100;
-    }
-    score
-}
-
-fn audio_format_bitrate(f: &Value) -> u64 {
-    value_as_u64(
-        f.get("averageBitrate")
-            .or_else(|| f.get("bitrate"))
-            .or_else(|| f.get("tbr")),
-    )
-    .unwrap_or(0)
-}
-
-pub(crate) fn pick_preferred_audio<'a>(list: &[&'a Value]) -> Option<&'a Value> {
-    let mut iter = list.iter().copied();
-    let mut best = iter.next()?;
-    let mut best_score = audio_track_score(best);
-    let mut best_br = audio_format_bitrate(best);
-    for cur in iter {
-        let sc = audio_track_score(cur);
-        let br = audio_format_bitrate(cur);
-        if sc > best_score || (sc == best_score && br > best_br) {
-            best = cur;
-            best_score = sc;
-            best_br = br;
-        }
-    }
-    Some(best)
-}
-
 fn describe_stream_entry(entry: &StreamTokenEntry) -> StreamTokenMetadata {
     let stream_url = format!("/v1/discover/stream/{}", entry.token);
     let title = entry.meta.title.clone();
@@ -945,6 +1202,7 @@ fn describe_stream_entry(entry: &StreamTokenEntry) -> StreamTokenMetadata {
             url,
             content_type,
             headers,
+            ..
         } => {
             let ct_raw = if content_type.is_empty() {
                 "video/mp4"
@@ -996,6 +1254,7 @@ pub struct DiscoverVideo {
     config: DiscoverVideoConfig,
     tokens: Mutex<TokenStore>,
     yt_direct_failed_at: Arc<AtomicU64>,
+    http_pool: Arc<GuardedHttpPool>,
 }
 
 fn now_ms() -> u64 {
@@ -1135,6 +1394,122 @@ fn detect_watch_source(raw_url: &str) -> Option<&'static str> {
     }
 }
 
+fn has_ascii_word(hay: &str, word: &str) -> bool {
+    let hb = hay.as_bytes();
+    let wb = word.as_bytes();
+    if wb.is_empty() || wb.len() > hb.len() {
+        return false;
+    }
+    let mut start = 0;
+    while let Some(rel) = hay[start..].find(word) {
+        let idx = start + rel;
+        let end = idx + wb.len();
+        let left_ok = idx == 0 || !hb[idx - 1].is_ascii_alphanumeric();
+        let right_ok = end == hb.len() || !hb[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
+fn starts_with_en_lang(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 2 && b[0] == b'e' && b[1] == b'n' && (b.len() == 2 || !b[2].is_ascii_alphanumeric())
+}
+
+pub(crate) fn audio_track_score(f: &Value) -> i32 {
+    let mut score: i32 = 0;
+    let track = f.get("audioTrack").filter(|v| v.is_object());
+    let track_id = track
+        .and_then(|t| t.get("id"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let display = track
+        .and_then(|t| t.get("displayName"))
+        .and_then(Value::as_str)
+        .or_else(|| f.get("formatNote").and_then(Value::as_str))
+        .or_else(|| f.get("note").and_then(Value::as_str))
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let lang = f
+        .get("lang")
+        .or_else(|| f.get("language"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let is_default = track
+        .and_then(|t| t.get("audioIsDefault"))
+        .and_then(Value::as_bool)
+        .or_else(|| f.get("isDefault").and_then(Value::as_bool));
+    let is_auto_dubbed = track
+        .and_then(|t| t.get("isAutoDubbed"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let is_original = has_ascii_word(&display, "original")
+        || has_ascii_word(&display, "orig")
+        || lang.contains("orig")
+        || track_id.ends_with(".4");
+    let is_dubbed = is_auto_dubbed
+        || track_id.ends_with(".10")
+        || has_ascii_word(&display, "dubbed")
+        || has_ascii_word(&display, "descriptive");
+
+    if is_default == Some(true) {
+        score += 1000;
+    }
+    if is_original {
+        score += 500;
+    }
+    if is_dubbed {
+        score -= 400;
+    } else if is_default == Some(false) && !is_original {
+        score -= 250;
+    }
+    if track.is_none() && lang.is_empty() && is_default.is_none() {
+        score += 200;
+    }
+    if starts_with_en_lang(&lang)
+        || starts_with_en_lang(&track_id)
+        || has_ascii_word(&display, "english")
+    {
+        score += 100;
+    }
+    let xtags_low = f
+        .get("xtags")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let url_str = f.get("url").and_then(Value::as_str).unwrap_or("");
+    let is_drc = f.get("isDrc").and_then(Value::as_bool).unwrap_or(false)
+        || xtags_low.contains("drc")
+        || url_str.contains("drc=1")
+        || url_str.contains("drc%3D1");
+    if is_drc {
+        score -= 20;
+    }
+    score
+}
+
+fn audio_format_bitrate(f: &Value) -> u64 {
+    value_as_u64(f.get("averageBitrate"))
+        .or_else(|| value_as_u64(f.get("bitrate")))
+        .or_else(|| value_as_u64(f.get("tbr")))
+        .or_else(|| value_as_u64(f.get("filesize")))
+        .or_else(|| value_as_u64(f.get("contentLength")))
+        .unwrap_or(0)
+}
+
+pub(crate) fn pick_preferred_audio<'a>(formats: &[&'a Value]) -> Option<&'a Value> {
+    formats.iter().copied().max_by(|a, b| {
+        audio_track_score(a)
+            .cmp(&audio_track_score(b))
+            .then_with(|| audio_format_bitrate(a).cmp(&audio_format_bitrate(b)))
+    })
+}
+
 fn pick_preferred_quality<'a>(
     qualities: &'a [QualityItem],
     requested_quality: &str,
@@ -1254,6 +1629,79 @@ fn upsert_header(headers: &mut Vec<(String, String)>, name: &str, value: String)
     }
 }
 
+fn remove_header(headers: &mut Vec<(String, String)>, name: &str) {
+    headers.retain(|(k, _)| !k.eq_ignore_ascii_case(name));
+}
+
+fn parse_format_headers(f: &Value) -> Vec<(String, String)> {
+    let Some(obj) = f.get("headers").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(obj.len());
+    for (k, v) in obj {
+        if let Some(val) = v.as_str() {
+            let key = k.trim();
+            let val = val.trim();
+            if !key.is_empty() && !val.is_empty() {
+                upsert_header(&mut out, key, val.to_owned());
+            }
+        }
+    }
+    out
+}
+
+fn extract_clen_from_url(raw_url: &str) -> Option<u64> {
+    let parsed = Url::parse(raw_url).ok()?;
+    for (k, v) in parsed.query_pairs() {
+        if k == "clen"
+            && let Ok(n) = v.trim().parse::<u64>()
+            && n > 0
+        {
+            return Some(n);
+        }
+    }
+    None
+}
+
+enum ParsedClientRange {
+    OpenEnded(u64),
+    Bounded(u64, u64),
+    Raw(String),
+}
+
+fn parse_raw_client_range(header: &str) -> ParsedClientRange {
+    let trimmed = header.trim();
+    let Some(rest) = trimmed
+        .get(..6)
+        .filter(|p| p.eq_ignore_ascii_case("bytes="))
+        .and_then(|_| trimmed.get(6..))
+    else {
+        return ParsedClientRange::Raw(trimmed.to_owned());
+    };
+    let first = rest.split(',').next().unwrap_or("").trim();
+    let Some((s_str, e_str)) = first.split_once('-') else {
+        return ParsedClientRange::Raw(trimmed.to_owned());
+    };
+    let s_trim = s_str.trim();
+    let e_trim = e_str.trim();
+    if s_trim.is_empty() {
+        return ParsedClientRange::Raw(trimmed.to_owned());
+    }
+    let Ok(start) = s_trim.parse::<u64>() else {
+        return ParsedClientRange::Raw(trimmed.to_owned());
+    };
+    if e_trim.is_empty() {
+        return ParsedClientRange::OpenEnded(start);
+    }
+    let Ok(end) = e_trim.parse::<u64>() else {
+        return ParsedClientRange::Raw(trimmed.to_owned());
+    };
+    if end < start {
+        return ParsedClientRange::Raw(trimmed.to_owned());
+    }
+    ParsedClientRange::Bounded(start, end)
+}
+
 fn is_retryable_http_status(status: u16) -> bool {
     matches!(status, 408 | 425 | 429 | 500 | 502 | 503 | 504)
 }
@@ -1262,28 +1710,96 @@ async fn serve_direct_http_stream(
     url: String,
     content_type: String,
     base_headers: Vec<(String, String)>,
+    size_hint: u64,
     method: &Method,
     range_header: Option<&str>,
-    allow_private: bool,
+    pool: Arc<GuardedHttpPool>,
 ) -> StreamProxyResponse {
+    let known_total = (size_hint > 0)
+        .then_some(size_hint)
+        .or_else(|| extract_clen_from_url(&url));
+
+    // Cap open-ended `Range: bytes=N-` to 4 MiB (prevents YouTube's >9.4 MiB throttle and
+    // avoids long zero-window stalls when the player's ring buffer is full) and rewrite
+    // `.googlevideo.com/videoplayback` ranges to `&range=start-end` when total length is known.
+    let mut initial_url = url.clone();
+    let mut initial_range_hdr: Option<String> = range_header.map(str::to_owned);
+    let mut synthesized_query_range: Option<(u64, u64, u64)> = None;
+
+    if *method == Method::GET
+        && let Some(raw_r) = range_header
+    {
+        match parse_raw_client_range(raw_r) {
+            ParsedClientRange::OpenEnded(start) => {
+                if let Some(tot) = known_total
+                    && start >= tot
+                {
+                    let mut err = StreamProxyResponse::json_error(416, "Range Not Satisfiable");
+                    err.headers
+                        .push(("content-range".to_owned(), format!("bytes */{tot}")));
+                    return err;
+                }
+                let mut req_end = start.saturating_add(DIRECT_HTTP_MAX_PARTIAL_BYTES - 1);
+                if let Some(tot) = known_total {
+                    req_end = req_end.min(tot - 1);
+                }
+                let (target, use_query_range) = build_range_request_target(&url, start, req_end);
+                if use_query_range && let Some(tot) = known_total {
+                    initial_url = target;
+                    initial_range_hdr = None;
+                    synthesized_query_range = Some((start, req_end, tot));
+                } else {
+                    initial_range_hdr = Some(format!("bytes={start}-{req_end}"));
+                }
+            }
+            ParsedClientRange::Bounded(start, end) => {
+                if let Some(tot) = known_total
+                    && start >= tot
+                {
+                    let mut err = StreamProxyResponse::json_error(416, "Range Not Satisfiable");
+                    err.headers
+                        .push(("content-range".to_owned(), format!("bytes */{tot}")));
+                    return err;
+                }
+                let req_end = match known_total {
+                    Some(tot) => end.min(tot - 1),
+                    None => end,
+                };
+                let (target, use_query_range) = build_range_request_target(&url, start, req_end);
+                if use_query_range && let Some(tot) = known_total {
+                    initial_url = target;
+                    initial_range_hdr = None;
+                    synthesized_query_range = Some((start, req_end, tot));
+                } else {
+                    initial_range_hdr = Some(format!("bytes={start}-{req_end}"));
+                }
+            }
+            ParsedClientRange::Raw(raw) => {
+                initial_range_hdr = Some(raw);
+            }
+        }
+    }
+
     let mut attempt = 0usize;
     let upstream = loop {
         let mut up_headers = base_headers.clone();
-        if let Some(r) = range_header {
-            upsert_header(&mut up_headers, "range", r.to_owned());
+        if let Some(ref r) = initial_range_hdr {
+            upsert_header(&mut up_headers, "range", r.clone());
+        } else {
+            remove_header(&mut up_headers, "range");
         }
-        match open_upstream_stream(
-            &url,
-            method.clone(),
-            up_headers,
-            Duration::from_secs(20),
-            allow_private,
-        )
-        .await
+        match pool
+            .open_request(
+                method.clone(),
+                &initial_url,
+                up_headers,
+                Duration::from_secs(20),
+            )
+            .await
         {
             Ok(u) => {
                 if is_retryable_http_status(u.status) && attempt < HTTP_RETRY_DELAYS_MS.len() {
-                    drop(u.body);
+                    drop(u);
                     tokio::time::sleep(Duration::from_millis(HTTP_RETRY_DELAYS_MS[attempt])).await;
                     attempt += 1;
                     continue;
@@ -1291,7 +1807,7 @@ async fn serve_direct_http_stream(
                 break u;
             }
             Err(err) => {
-                if attempt < HTTP_RETRY_DELAYS_MS.len() {
+                if err.status != 400 && err.status != 403 && attempt < HTTP_RETRY_DELAYS_MS.len() {
                     tokio::time::sleep(Duration::from_millis(HTTP_RETRY_DELAYS_MS[attempt])).await;
                     attempt += 1;
                     continue;
@@ -1306,21 +1822,16 @@ async fn serve_direct_http_stream(
     let mut synthetic_head = false;
     if *method == Method::HEAD && matches!(upstream.status, 403 | 405 | 501) {
         // CDNs like googlevideo.com reject HTTP HEAD with 403 while accepting a 1-byte Range GET.
-        drop(upstream.body);
+        drop(upstream);
         let mut probe_headers = base_headers.clone();
         upsert_header(
             &mut probe_headers,
             "range",
             range_header.unwrap_or("bytes=0-0").to_owned(),
         );
-        if let Ok(probed) = open_upstream_stream(
-            &url,
-            Method::GET,
-            probe_headers,
-            Duration::from_secs(20),
-            allow_private,
-        )
-        .await
+        if let Ok(probed) = pool
+            .open_request(Method::GET, &url, probe_headers, Duration::from_secs(20))
+            .await
         {
             upstream = probed;
             synthetic_head = range_header.is_none();
@@ -1332,14 +1843,14 @@ async fn serve_direct_http_stream(
         }
     }
 
-    let code = if upstream.status > 0 {
+    let mut code = if upstream.status > 0 {
         upstream.status
     } else {
         200
     };
     if code >= 400 {
         let content_range = upstream.header("content-range").map(str::to_owned);
-        drop(upstream.body);
+        drop(upstream);
         let mut err =
             StreamProxyResponse::json_error(code, &format!("Upstream answered HTTP {code}"));
         if code == 416
@@ -1370,6 +1881,32 @@ async fn serve_direct_http_stream(
         upsert_header(&mut out_headers, "content-type", content_type);
     }
 
+    // When we used `&range=start-req_end` on `.googlevideo.com`, YouTube answers HTTP 200
+    // with only the requested slice and no Content-Range header; synthesize exact 206 headers.
+    let mut synthesized_bounds: Option<(u64, u64)> = None;
+    if code == 200
+        && let Some((start, req_end, total)) = synthesized_query_range
+    {
+        let upstream_len = upstream
+            .header("content-length")
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|&n| n > 0);
+        let slice_len = upstream_len.unwrap_or(req_end - start + 1);
+        let actual_end = start
+            .saturating_add(slice_len)
+            .saturating_sub(1)
+            .min(total - 1);
+        let actual_len = actual_end - start + 1;
+        code = 206;
+        upsert_header(&mut out_headers, "content-length", actual_len.to_string());
+        upsert_header(
+            &mut out_headers,
+            "content-range",
+            format!("bytes {start}-{actual_end}/{total}"),
+        );
+        synthesized_bounds = Some((start, actual_end));
+    }
+
     if *method == Method::HEAD {
         let mut head_status = code;
         if synthetic_head
@@ -1382,7 +1919,7 @@ async fn serve_direct_http_stream(
             upsert_header(&mut out_headers, "content-length", total.to_string());
             out_headers.retain(|(k, _)| !k.eq_ignore_ascii_case("content-range"));
         }
-        drop(upstream.body);
+        drop(upstream);
         return StreamProxyResponse {
             status: head_status,
             headers: out_headers,
@@ -1391,9 +1928,12 @@ async fn serve_direct_http_stream(
     }
 
     // Determine exact byte bounds if available so mid-stream upstream drops can resume seamlessly.
-    let resume_bounds: Option<(u64, u64)> = upstream
-        .header("content-range")
-        .and_then(parse_content_range_bounds)
+    let resume_bounds: Option<(u64, u64)> = synthesized_bounds
+        .or_else(|| {
+            upstream
+                .header("content-range")
+                .and_then(parse_content_range_bounds)
+        })
         .or_else(|| {
             if code == 200
                 && upstream
@@ -1407,128 +1947,206 @@ async fn serve_direct_http_stream(
             }
         });
 
-    let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, io::Error>>(8);
+    let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, io::Error>>(64);
     tokio::spawn(async move {
-        let mut body = upstream.body;
-        let mut written = 0u64;
-        let expected_len = resume_bounds.map(|(s, e)| e - s + 1);
-        let mut last_err: Option<io::Error> = None;
+        let work = async {
+            let PooledUpstream {
+                mut body, recycle, ..
+            } = upstream;
+            let mut written = 0u64;
+            let expected_len = resume_bounds.map(|(s, e)| e - s + 1);
+            let mut last_err: Option<io::Error> = None;
 
-        // First drain the already-opened upstream response.
-        while !tx.is_closed() {
-            match body.frame().await {
-                Some(Ok(frame)) => {
-                    if let Ok(chunk) = frame.into_data() {
-                        if chunk.is_empty() {
-                            continue;
-                        }
-                        let send_chunk = if let Some(exp) = expected_len {
-                            let rem = exp.saturating_sub(written) as usize;
-                            if rem == 0 {
-                                break;
+            // First drain the already-opened upstream response.
+            while !tx.is_closed() {
+                match tokio::time::timeout(STREAM_FRAME_TIMEOUT, body.frame()).await {
+                    Ok(Some(Ok(frame))) => {
+                        if let Ok(chunk) = frame.into_data() {
+                            if chunk.is_empty() {
+                                continue;
                             }
-                            if chunk.len() > rem {
-                                chunk.slice(..rem)
-                            } else {
-                                chunk
-                            }
-                        } else {
-                            chunk
-                        };
-                        written += send_chunk.len() as u64;
-                        if tx.send(Ok(Frame::data(send_chunk))).await.is_err() {
-                            return;
-                        }
-                    }
-                }
-                Some(Err(e)) => {
-                    last_err = Some(io::Error::other(e.to_string()));
-                    break;
-                }
-                None => break,
-            }
-        }
-        drop(body);
-
-        // If we know the byte range and upstream closed early, resume from exact offset.
-        if let Some((start, end)) = resume_bounds {
-            let mut cursor = start.saturating_add(written);
-            let mut retry_idx = 0usize;
-            while cursor <= end && !tx.is_closed() {
-                if retry_idx >= HTTP_RETRY_DELAYS_MS.len() {
-                    let _ = tx
-                        .send(Err(last_err.unwrap_or_else(|| {
-                            io::Error::new(
-                                io::ErrorKind::UnexpectedEof,
-                                format!("Upstream truncated at {cursor}/{end}"),
-                            )
-                        })))
-                        .await;
-                    return;
-                }
-                tokio::time::sleep(Duration::from_millis(HTTP_RETRY_DELAYS_MS[retry_idx])).await;
-                retry_idx += 1;
-
-                let mut req_headers = base_headers.clone();
-                upsert_header(&mut req_headers, "range", format!("bytes={cursor}-{end}"));
-                let up = match open_upstream_stream(
-                    &url,
-                    Method::GET,
-                    req_headers,
-                    Duration::from_secs(20),
-                    allow_private,
-                )
-                .await
-                {
-                    Ok(u) if (200..300).contains(&u.status) => u,
-                    Ok(u) => {
-                        last_err = Some(io::Error::other(format!(
-                            "Upstream resume answered HTTP {}",
-                            u.status
-                        )));
-                        continue;
-                    }
-                    Err(e) => {
-                        last_err = Some(io::Error::other(e.message));
-                        continue;
-                    }
-                };
-
-                let need = end - cursor + 1;
-                let mut got = 0u64;
-                let mut resumed_body = up.body;
-                while got < need && !tx.is_closed() {
-                    match resumed_body.frame().await {
-                        Some(Ok(frame)) => {
-                            if let Ok(chunk) = frame.into_data() {
-                                if chunk.is_empty() {
-                                    continue;
+                            let send_chunk = if let Some(exp) = expected_len {
+                                let rem = exp.saturating_sub(written) as usize;
+                                if rem == 0 {
+                                    break;
                                 }
-                                let rem = (need - got) as usize;
-                                let send_chunk = if chunk.len() > rem {
+                                if chunk.len() > rem {
                                     chunk.slice(..rem)
                                 } else {
                                     chunk
-                                };
-                                got += send_chunk.len() as u64;
-                                if tx.send(Ok(Frame::data(send_chunk))).await.is_err() {
-                                    return;
                                 }
+                            } else {
+                                chunk
+                            };
+                            written += send_chunk.len() as u64;
+                            if tx.send(Ok(Frame::data(send_chunk))).await.is_err() {
+                                return;
+                            }
+                            if expected_len.is_some_and(|exp| written >= exp) {
+                                break;
                             }
                         }
-                        Some(Err(e)) => {
-                            last_err = Some(io::Error::other(e.to_string()));
-                            break;
-                        }
-                        None => break,
+                    }
+                    Ok(Some(Err(e))) => {
+                        last_err = Some(io::Error::other(e.to_string()));
+                        break;
+                    }
+                    Ok(None) => break,
+                    Err(_) => {
+                        last_err = Some(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "Upstream stream timed out",
+                        ));
+                        break;
                     }
                 }
-                cursor = cursor.saturating_add(got);
             }
-        } else if let Some(err) = last_err
-            && !tx.is_closed()
-        {
-            let _ = tx.send(Err(err)).await;
+            if last_err.is_none()
+                && expected_len.is_none_or(|exp| written >= exp)
+                && !tx.is_closed()
+            {
+                recycle.finish_if_clean(body).await;
+            } else {
+                drop(body);
+                drop(recycle);
+            }
+
+            // If we know the byte range and upstream closed early, resume from exact offset.
+            if let Some((start, end)) = resume_bounds {
+                let mut cursor = start.saturating_add(written);
+                let mut retry_idx = 0usize;
+                let mut made_progress = written > 0;
+                while cursor <= end && !tx.is_closed() {
+                    if !made_progress {
+                        if retry_idx >= HTTP_RETRY_DELAYS_MS.len() {
+                            let _ = tx
+                                .send(Err(last_err.unwrap_or_else(|| {
+                                    io::Error::new(
+                                        io::ErrorKind::UnexpectedEof,
+                                        format!("Upstream truncated at {cursor}/{end}"),
+                                    )
+                                })))
+                                .await;
+                            return;
+                        }
+                        tokio::time::sleep(Duration::from_millis(HTTP_RETRY_DELAYS_MS[retry_idx]))
+                            .await;
+                        retry_idx += 1;
+                    }
+                    made_progress = false;
+
+                    let (resume_url, use_query_range) =
+                        build_range_request_target(&url, cursor, end);
+                    let mut req_headers = base_headers.clone();
+                    if use_query_range {
+                        remove_header(&mut req_headers, "range");
+                    } else {
+                        upsert_header(&mut req_headers, "range", format!("bytes={cursor}-{end}"));
+                    }
+                    let up = match pool
+                        .open_request(
+                            Method::GET,
+                            &resume_url,
+                            req_headers,
+                            Duration::from_secs(20),
+                        )
+                        .await
+                    {
+                        Ok(u) if (200..300).contains(&u.status) => u,
+                        Ok(u) => {
+                            last_err = Some(io::Error::other(format!(
+                                "Upstream resume answered HTTP {}",
+                                u.status
+                            )));
+                            continue;
+                        }
+                        Err(e) => {
+                            last_err = Some(io::Error::other(e.message));
+                            continue;
+                        }
+                    };
+
+                    let up_status = up.status;
+                    let PooledUpstream {
+                        body: mut resumed_body,
+                        recycle: resumed_recycle,
+                        ..
+                    } = up;
+                    let mut skip = if up_status == 200 && !use_query_range && cursor > 0 {
+                        cursor
+                    } else {
+                        0
+                    };
+                    let need = end - cursor + 1;
+                    let mut got = 0u64;
+                    let mut resume_err: Option<io::Error> = None;
+                    while got < need && !tx.is_closed() {
+                        match tokio::time::timeout(STREAM_FRAME_TIMEOUT, resumed_body.frame()).await
+                        {
+                            Ok(Some(Ok(frame))) => {
+                                if let Ok(mut chunk) = frame.into_data() {
+                                    if chunk.is_empty() {
+                                        continue;
+                                    }
+                                    if skip > 0 {
+                                        if (chunk.len() as u64) <= skip {
+                                            skip -= chunk.len() as u64;
+                                            continue;
+                                        }
+                                        chunk = chunk.slice(skip as usize..);
+                                        skip = 0;
+                                    }
+                                    let rem = (need - got) as usize;
+                                    let send_chunk = if chunk.len() > rem {
+                                        chunk.slice(..rem)
+                                    } else {
+                                        chunk
+                                    };
+                                    got += send_chunk.len() as u64;
+                                    if tx.send(Ok(Frame::data(send_chunk))).await.is_err() {
+                                        return;
+                                    }
+                                }
+                            }
+                            Ok(Some(Err(e))) => {
+                                resume_err = Some(io::Error::other(e.to_string()));
+                                break;
+                            }
+                            Ok(None) => break,
+                            Err(_) => {
+                                resume_err = Some(io::Error::new(
+                                    io::ErrorKind::TimedOut,
+                                    "Upstream resume timed out",
+                                ));
+                                break;
+                            }
+                        }
+                    }
+                    if resume_err.is_none() && got == need && !tx.is_closed() {
+                        resumed_recycle.finish_if_clean(resumed_body).await;
+                    } else {
+                        drop(resumed_body);
+                        drop(resumed_recycle);
+                    }
+                    if let Some(err) = resume_err {
+                        last_err = Some(err);
+                    }
+                    cursor = cursor.saturating_add(got);
+                    if got > 0 {
+                        retry_idx = 0;
+                        made_progress = true;
+                    }
+                }
+            } else if let Some(err) = last_err
+                && !tx.is_closed()
+            {
+                let _ = tx.send(Err(err)).await;
+            }
+        };
+        tokio::select! {
+            biased;
+            _ = tx.closed() => {}
+            _ = work => {}
         }
     });
 
@@ -1557,10 +2175,12 @@ fn headers_allow_direct_passthrough(headers: &[(String, String)]) -> bool {
 
 impl DiscoverVideo {
     pub fn new(config: DiscoverVideoConfig) -> Self {
+        let http_pool = GuardedHttpPool::new(config.allow_private_urls);
         Self {
             config,
             tokens: Mutex::new(TokenStore::default()),
             yt_direct_failed_at: Arc::new(AtomicU64::new(0)),
+            http_pool,
         }
     }
 
@@ -1624,6 +2244,7 @@ impl DiscoverVideo {
                 url,
                 content_type,
                 headers,
+                ..
             } if !url.is_empty() && headers_allow_direct_passthrough(headers) => {
                 Some((url.clone(), content_type.clone(), false))
             }
@@ -1690,7 +2311,7 @@ impl DiscoverVideo {
         let headers = vec![("user-agent".to_owned(), YT_ANDROID_UA.to_owned())];
 
         let best_audio_webm = WEBM_AUDIO_ITAGS.iter().find_map(|&itag| {
-            let matches: Vec<&Value> = adaptive
+            let cands: Vec<&Value> = adaptive
                 .iter()
                 .filter(|f| {
                     value_as_u64(f.get("itag")) == Some(u64::from(itag))
@@ -1701,7 +2322,7 @@ impl DiscoverVideo {
                         && value_as_u64(f.get("contentLength")).unwrap_or(0) > 0
                 })
                 .collect();
-            pick_preferred_audio(&matches)
+            pick_preferred_audio(&cands)
         });
 
         let m4a_140: Vec<&Value> = adaptive
@@ -1714,7 +2335,7 @@ impl DiscoverVideo {
             })
             .collect();
         let best_audio_m4a = pick_preferred_audio(&m4a_140).or_else(|| {
-            let any_mp4: Vec<&Value> = adaptive
+            let m4a_any: Vec<&Value> = adaptive
                 .iter()
                 .filter(|f| {
                     f.get("mimeType")
@@ -1725,7 +2346,7 @@ impl DiscoverVideo {
                             .is_some_and(|u| !u.is_empty())
                 })
                 .collect();
-            pick_preferred_audio(&any_mp4)
+            pick_preferred_audio(&m4a_any)
         });
 
         let mut qualities = Vec::new();
@@ -1825,6 +2446,7 @@ impl DiscoverVideo {
             }
             let first_at_height = seen_heights.insert(h);
             let fps = value_as_u64(mf.get("fps")).unwrap_or(0) as u32;
+            let size_bytes = value_as_u64(mf.get("contentLength")).unwrap_or(0);
             qualities.push(QualityItem {
                 id: if first_at_height {
                     format!("{h}p")
@@ -1840,6 +2462,7 @@ impl DiscoverVideo {
                         url: url.to_owned(),
                         content_type: "video/mp4".to_owned(),
                         headers: headers.clone(),
+                        size_bytes,
                     },
                     StreamMeta {
                         height: h,
@@ -1860,6 +2483,7 @@ impl DiscoverVideo {
                 .get("mimeType")
                 .and_then(Value::as_str)
                 .is_some_and(|m| m.to_ascii_lowercase().contains("webm"));
+            let size_bytes = value_as_u64(audio_pick.get("contentLength")).unwrap_or(0);
             qualities.push(QualityItem {
                 id: "audio".to_owned(),
                 label: "Audio only".to_owned(),
@@ -1871,6 +2495,7 @@ impl DiscoverVideo {
                         url: url.to_owned(),
                         content_type: if is_webm { "audio/webm" } else { "audio/mp4" }.to_owned(),
                         headers,
+                        size_bytes,
                     },
                     StreamMeta {
                         height: 0,
@@ -2034,6 +2659,8 @@ impl DiscoverVideo {
                 .unwrap_or("")
                 .to_owned();
             let audio_size = value_as_u64(wa.get("filesize")).unwrap_or(0);
+            let audio_index_end = value_as_u64(wa.pointer("/indexRange/end")).unwrap_or(0);
+            let audio_headers = parse_format_headers(wa);
             for f in webm_videos {
                 let h = value_as_u64(f.get("height")).unwrap_or(0) as u32;
                 if h == 0 || !seen.insert(h) {
@@ -2047,6 +2674,11 @@ impl DiscoverVideo {
                     .unwrap_or("")
                     .to_owned();
                 let video_size = value_as_u64(f.get("filesize")).unwrap_or(0);
+                let video_index_end = value_as_u64(f.pointer("/indexRange/end")).unwrap_or(0);
+                let mut headers = audio_headers.clone();
+                for (k, v) in parse_format_headers(f) {
+                    upsert_header(&mut headers, &k, v);
+                }
                 qualities.push(QualityItem {
                     id: format!("{h}p"),
                     label: quality_label_for(h, fps, ""),
@@ -2060,12 +2692,12 @@ impl DiscoverVideo {
                             audio_itag,
                             video_url,
                             video_size,
-                            video_index_end: 0,
+                            video_index_end,
                             audio_url: audio_url.clone(),
                             audio_size,
-                            audio_index_end: 0,
+                            audio_index_end,
                             chapters: Vec::new(),
-                            headers: Vec::new(),
+                            headers,
                             refresh_url: webpage_url.to_owned(),
                             from_ubit: true,
                             session: Arc::new(tokio::sync::Mutex::new(None)),
@@ -2112,6 +2744,8 @@ impl DiscoverVideo {
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_owned();
+            let size_bytes = value_as_u64(f.get("filesize")).unwrap_or(0);
+            let headers = parse_format_headers(f);
             qualities.push(QualityItem {
                 id: if first_at_height {
                     format!("{h}p")
@@ -2130,7 +2764,8 @@ impl DiscoverVideo {
                     StreamKind::Http {
                         url,
                         content_type: ct.to_owned(),
-                        headers: Vec::new(),
+                        headers,
+                        size_bytes,
                     },
                     StreamMeta {
                         height: h,
@@ -2155,6 +2790,7 @@ impl DiscoverVideo {
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_owned();
+            let headers = parse_format_headers(f);
             qualities.push(QualityItem {
                 id: if first_at_height {
                     format!("{h}p")
@@ -2168,7 +2804,7 @@ impl DiscoverVideo {
                 stream_url: self.register_stream(
                     StreamKind::HlsTs {
                         playlist_url: url,
-                        headers: Vec::new(),
+                        headers,
                         session: Arc::new(tokio::sync::Mutex::new(None)),
                     },
                     StreamMeta {
@@ -2209,6 +2845,8 @@ impl DiscoverVideo {
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_owned();
+            let size_bytes = value_as_u64(af.get("filesize")).unwrap_or(0);
+            let headers = parse_format_headers(af);
             qualities.push(QualityItem {
                 id: "audio".to_owned(),
                 label: "Audio only".to_owned(),
@@ -2219,7 +2857,8 @@ impl DiscoverVideo {
                     StreamKind::Http {
                         url,
                         content_type: ct.to_owned(),
-                        headers: Vec::new(),
+                        headers,
+                        size_bytes,
                     },
                     StreamMeta {
                         height: 0,
@@ -2377,6 +3016,8 @@ impl DiscoverVideo {
         } else {
             ops.register_thumb(&next_meta.avatar_url)
         };
+
+        self.prewarm_stream_token(&picked.stream_url);
 
         let mut resp = json!({
             "id": format!("youtube:{video_id}"),
@@ -2600,147 +3241,29 @@ impl DiscoverVideo {
         let mut creator_handle = String::new();
         let mut creator_url = String::new();
         let mut creator_channel_id = String::new();
-        let mut creator_avatar = String::new();
-        let mut creator_subscriber_text = String::new();
-        let mut creator_verified = false;
+        let creator_avatar = String::new();
+        let creator_subscriber_text = String::new();
+        let creator_verified = false;
         let mut related: Vec<Value> = Vec::new();
-        if src == "rumble" {
-            if let Some(oe) = rumble_oembed.as_ref() {
-                if let Some(oe_name) = oe
-                    .get("author_name")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    && (author.eq_ignore_ascii_case("rumble") || author.is_empty())
-                {
-                    author = truncate_chars(oe_name, 120);
-                }
-                if let Some(oe_url) = oe.get("author_url").and_then(Value::as_str)
-                    && let Some((kind, slug, canonical)) = parse_rumble_channel_url(oe_url)
-                {
-                    creator_id = format!("rumble:{kind}/{}", slug.to_ascii_lowercase());
-                    creator_handle = slug.clone();
-                    creator_url = canonical;
-                    creator_channel_id = format!("{kind}/{slug}");
-                }
-            }
-            if !creator_url.is_empty()
-                && let Ok(ch_info) = ubit_info(
-                    &self.config.ubit_bin,
-                    &creator_url,
-                    &self.config.ubit_config_dir,
-                    Duration::from_secs(6),
-                )
-                .await
+        if src == "rumble"
+            && let Some(oe) = rumble_oembed.as_ref()
+        {
+            if let Some(oe_name) = oe
+                .get("author_name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && (author.eq_ignore_ascii_case("rumble") || author.is_empty())
             {
-                if let Some(ch_av) = ch_info
-                    .get("thumbnail")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    creator_avatar = ops.register_thumb(ch_av);
-                }
-                if let Some(subs) = ch_info
-                    .get("subscriberText")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    creator_subscriber_text = subs.to_owned();
-                }
-                creator_verified = ch_info
-                    .get("verified")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                if let Some(entries) = ch_info.get("entries").and_then(Value::as_array) {
-                    let cur_id_low = item_id.to_ascii_lowercase();
-                    let raw_path_low = raw_url
-                        .split(['?', '#'])
-                        .next()
-                        .unwrap_or(raw_url)
-                        .to_ascii_lowercase();
-                    let web_path_low = webpage_url
-                        .split(['?', '#'])
-                        .next()
-                        .unwrap_or(&webpage_url)
-                        .to_ascii_lowercase();
-                    let cur_title_norm = norm_text(&title);
-                    for entry in entries {
-                        if related.len() >= 12 {
-                            break;
-                        }
-                        let rid = entry
-                            .get("id")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .trim()
-                            .to_ascii_lowercase();
-                        let rel_url = entry
-                            .get("url")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .trim()
-                            .to_owned();
-                        let rel_path_low = rel_url
-                            .split(['?', '#'])
-                            .next()
-                            .unwrap_or(&rel_url)
-                            .to_ascii_lowercase();
-                        if rid.is_empty()
-                            || rid == cur_id_low
-                            || rel_url.is_empty()
-                            || rel_path_low == raw_path_low
-                            || rel_path_low == web_path_low
-                            || raw_path_low.contains(&format!("/{rid}-"))
-                            || raw_path_low.ends_with(&format!("/{rid}.html"))
-                        {
-                            continue;
-                        }
-                        let rel_title = truncate_chars(
-                            entry
-                                .get("title")
-                                .and_then(Value::as_str)
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .unwrap_or(&rid),
-                            300,
-                        );
-                        if !cur_title_norm.is_empty() && norm_text(&rel_title) == cur_title_norm {
-                            continue;
-                        }
-                        let rel_thumb = entry
-                            .get("thumbnail")
-                            .and_then(Value::as_str)
-                            .map(|u| ops.register_thumb(u))
-                            .unwrap_or_default();
-                        let rel_dur = value_as_u64(entry.get("duration")).filter(|&d| d > 0);
-                        let rel_acq = acquire_id_for("rumble", &rel_url);
-                        related.push(json!({
-                            "id": format!("rumble:{rid}"),
-                            "source": "rumble",
-                            "kind": "video",
-                            "itemId": rid,
-                            "title": rel_title,
-                            "creatorId": creator_id,
-                            "creatorName": entry
-                                .get("author")
-                                .and_then(Value::as_str)
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .unwrap_or(&author),
-                            "creatorUrl": creator_url,
-                            "url": rel_url,
-                            "thumbnail": rel_thumb,
-                            "duration": rel_dur,
-                            "publishedAt": 0,
-                            "acquireId": rel_acq,
-                            "audioOnly": false,
-                            "music": Value::Null,
-                            "inLibrary": false,
-                        }));
-                    }
-                }
+                author = truncate_chars(oe_name, 120);
+            }
+            if let Some(oe_url) = oe.get("author_url").and_then(Value::as_str)
+                && let Some((kind, slug, canonical)) = parse_rumble_channel_url(oe_url)
+            {
+                creator_id = format!("rumble:{kind}/{}", slug.to_ascii_lowercase());
+                creator_handle = slug.clone();
+                creator_url = canonical;
+                creator_channel_id = format!("{kind}/{slug}");
             }
         }
 
@@ -2750,6 +3273,8 @@ impl DiscoverVideo {
         let followed = ops.followed_creators();
         let creator_followed =
             !creator_url.is_empty() && is_followed(&followed, &src, &creator_url, &creator_id);
+
+        self.prewarm_stream_token(&picked.stream_url);
 
         let mut resp = json!({
             "id": format!("{src}:{item_id}"),
@@ -2813,6 +3338,7 @@ impl DiscoverVideo {
                             url: s.url,
                             content_type: "video/mp4".to_owned(),
                             headers: Vec::new(),
+                            size_bytes: 0,
                         },
                         StreamMeta {
                             height,
@@ -3100,51 +3626,61 @@ impl DiscoverVideo {
         };
 
         if src == "youtube" {
-            let input_ref = existing
-                .as_ref()
-                .map(|ex| ex.channel_id.as_str())
-                .filter(|s| !s.is_empty())
-                .unwrap_or(target_url.as_str());
+            let mut refs: Vec<&str> = Vec::new();
+            if let Some(ex) = existing.as_ref() {
+                for cand in [ex.channel_id.as_str(), ex.url.as_str(), ex.handle.as_str()] {
+                    let clean = cand.trim();
+                    if !clean.is_empty() && !refs.contains(&clean) {
+                        refs.push(clean);
+                    }
+                }
+            }
+            let clean_target = target_url.trim();
+            if !clean_target.is_empty() && !refs.contains(&clean_target) {
+                refs.push(clean_target);
+            }
             let reg = |u: &str| ops.register_thumb(u);
-            if let Ok(mut yt) = fetch_youtube_channel_page_with_opts(
-                input_ref,
-                tab.as_deref(),
-                cursor.as_deref(),
-                30,
-                &self.config.youtube_api_base,
-                self.config.allow_private_urls,
-                &reg,
-            )
-            .await
-                && (!yt.items.is_empty() || cursor.is_some() || tab.is_some())
-            {
-                let (lib_ids, lib_titles) = ops.library_matcher().await;
-                mark_items_in_library(&mut yt.items, &lib_ids, &lib_titles);
-                let creator_followed =
-                    is_followed(&followed, "youtube", &yt.creator.url, &yt.creator.id);
-                let has_more = yt.next_cursor.is_some();
-                return Ok(json!({
-                    "creator": {
-                        "id": yt.creator.id,
-                        "source": yt.creator.source,
-                        "handle": yt.creator.handle,
-                        "name": yt.creator.name,
-                        "url": yt.creator.url,
-                        "channelId": yt.creator.channel_id,
-                        "avatar": if yt.creator.avatar_url.is_empty() { String::new() } else { ops.register_thumb(&yt.creator.avatar_url) },
-                        "banner": if yt.creator.banner_url.is_empty() { String::new() } else { ops.register_thumb(&yt.creator.banner_url) },
-                        "description": yt.creator.description,
-                        "subscriberText": yt.creator.subscriber_text,
-                        "verified": yt.verified,
-                        "followed": creator_followed,
-                    },
-                    "items": yt.items,
-                    "nextCursor": yt.next_cursor,
-                    "hasMore": has_more,
-                    "totalItems": Value::Null,
-                    "tabs": ["videos", "streams", "shorts"],
-                    "errors": [],
-                }));
+            for input_ref in refs {
+                if let Ok(mut yt) = fetch_youtube_channel_page_with_opts(
+                    input_ref,
+                    tab.as_deref(),
+                    cursor.as_deref(),
+                    30,
+                    &self.config.youtube_api_base,
+                    self.config.allow_private_urls,
+                    &reg,
+                )
+                .await
+                    && (!yt.items.is_empty() || cursor.is_some() || tab.is_some())
+                {
+                    let (lib_ids, lib_titles) = ops.library_matcher().await;
+                    mark_items_in_library(&mut yt.items, &lib_ids, &lib_titles);
+                    let creator_followed =
+                        is_followed(&followed, "youtube", &yt.creator.url, &yt.creator.id);
+                    let has_more = yt.next_cursor.is_some();
+                    return Ok(json!({
+                        "creator": {
+                            "id": yt.creator.id,
+                            "source": yt.creator.source,
+                            "handle": yt.creator.handle,
+                            "name": yt.creator.name,
+                            "url": yt.creator.url,
+                            "channelId": yt.creator.channel_id,
+                            "avatar": if yt.creator.avatar_url.is_empty() { String::new() } else { ops.register_thumb(&yt.creator.avatar_url) },
+                            "banner": if yt.creator.banner_url.is_empty() { String::new() } else { ops.register_thumb(&yt.creator.banner_url) },
+                            "description": yt.creator.description,
+                            "subscriberText": yt.creator.subscriber_text,
+                            "verified": yt.verified,
+                            "followed": creator_followed,
+                        },
+                        "items": yt.items,
+                        "nextCursor": yt.next_cursor,
+                        "hasMore": has_more,
+                        "totalItems": Value::Null,
+                        "tabs": ["videos", "streams", "shorts"],
+                        "errors": [],
+                    }));
+                }
             }
         }
 
@@ -3476,6 +4012,184 @@ impl DiscoverVideo {
         }))
     }
 
+    fn build_virtual_webm_refresh_fn(
+        &self,
+        video_id: &str,
+        video_itag: u32,
+        audio_itag: u32,
+        refresh_url: &str,
+        from_ubit: bool,
+    ) -> Option<RefreshUrlsFn> {
+        if video_id.is_empty() {
+            return None;
+        }
+        let vid = video_id.to_owned();
+        let api_base = self.config.youtube_api_base.clone();
+        let allow_priv = self.config.allow_private_urls;
+        let ubit_bin = self.config.ubit_bin.clone();
+        let ubit_cfg = self.config.ubit_config_dir.clone();
+        let can_ubit_fallback = self.youtube_ubit_fallback_enabled();
+        let yt_failed_at = Arc::clone(&self.yt_direct_failed_at);
+        let ubit_target = if !refresh_url.is_empty() {
+            refresh_url.to_owned()
+        } else {
+            format!("https://www.youtube.com/watch?v={vid}")
+        };
+        Some(Arc::new(move || {
+            let vid = vid.clone();
+            let api_base = api_base.clone();
+            let ubit_bin = ubit_bin.clone();
+            let ubit_cfg = ubit_cfg.clone();
+            let yt_failed_at = Arc::clone(&yt_failed_at);
+            let ubit_target = ubit_target.clone();
+            Box::pin(async move {
+                let use_ubit =
+                    from_ubit || (can_ubit_fallback && yt_failed_at.load(Ordering::Acquire) > 0);
+                let fmts_owned: Vec<Value> = if use_ubit {
+                    let info =
+                        ubit_info(&ubit_bin, &ubit_target, &ubit_cfg, Duration::from_secs(25))
+                            .await
+                            .map_err(|e| {
+                                VirtualWebmError::new(e.status().unwrap_or(502), e.message())
+                            })?;
+                    info.get("formats")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default()
+                } else {
+                    let data = fetch_youtube_innertube_player(&vid, &api_base, allow_priv)
+                        .await
+                        .map_err(|e| VirtualWebmError::new(e.status(), e.message()))?;
+                    data.pointer("/streamingData/adaptiveFormats")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default()
+                };
+                let find_video_url = |itag: u32| -> Option<String> {
+                    fmts_owned
+                        .iter()
+                        .find(|f| {
+                            value_as_u64(f.get("itag").or_else(|| f.get("id")))
+                                == Some(u64::from(itag))
+                                && f.get("url")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|u| !u.is_empty())
+                        })
+                        .and_then(|f| f.get("url"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                };
+                let find_audio_url = |itag: u32| -> Option<String> {
+                    let cands: Vec<&Value> = fmts_owned
+                        .iter()
+                        .filter(|f| {
+                            value_as_u64(f.get("itag").or_else(|| f.get("id")))
+                                == Some(u64::from(itag))
+                                && f.get("url")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|u| !u.is_empty())
+                        })
+                        .collect();
+                    pick_preferred_audio(&cands)
+                        .and_then(|f| f.get("url"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                };
+                Ok(RefreshedUrls {
+                    video_url: find_video_url(video_itag),
+                    audio_url: find_audio_url(audio_itag),
+                })
+            })
+        }))
+    }
+
+    fn prewarm_stream_token(&self, stream_url: &str) {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let Some(token) = stream_url.strip_prefix("/v1/discover/stream/") else {
+            return;
+        };
+        let kind = {
+            let store = self.lock_tokens();
+            store
+                .streams
+                .iter()
+                .find(|e| e.token == token)
+                .map(|e| e.kind.clone())
+        };
+        let Some(kind) = kind else {
+            return;
+        };
+        let allow_private = self.config.allow_private_urls;
+        match kind {
+            StreamKind::VirtualWebm {
+                video_id,
+                video_itag,
+                audio_itag,
+                video_url,
+                video_size,
+                video_index_end,
+                audio_url,
+                audio_size,
+                audio_index_end,
+                chapters,
+                headers,
+                refresh_url,
+                from_ubit,
+                session: session_cell,
+            } => {
+                let on_refresh = self.build_virtual_webm_refresh_fn(
+                    &video_id,
+                    video_itag,
+                    audio_itag,
+                    &refresh_url,
+                    from_ubit,
+                );
+                handle.spawn(async move {
+                    let mut guard = session_cell.lock().await;
+                    if guard.is_some() {
+                        return;
+                    }
+                    if let Ok(created) = VirtualWebmSession::create(VirtualWebmOptions {
+                        video_url,
+                        video_size,
+                        video_index_end,
+                        audio_url,
+                        audio_size,
+                        audio_index_end,
+                        chapters,
+                        headers,
+                        allow_private,
+                        on_refresh,
+                    })
+                    .await
+                    {
+                        *guard = Some(created);
+                    }
+                });
+            }
+            StreamKind::HlsTs {
+                playlist_url,
+                headers,
+                session: session_cell,
+            } => {
+                handle.spawn(async move {
+                    let mut guard = session_cell.lock().await;
+                    if guard.is_some() {
+                        return;
+                    }
+                    if let Ok(created) =
+                        HlsTsSession::create(playlist_url, headers, allow_private).await
+                    {
+                        *guard = Some(created);
+                    }
+                });
+            }
+            StreamKind::Http { .. } => {}
+        }
+    }
+
     pub async fn serve_stream(
         &self,
         method: &Method,
@@ -3522,99 +4236,13 @@ impl DiscoverVideo {
                     if let Some(existing) = guard.as_ref() {
                         Arc::clone(existing)
                     } else {
-                        let on_refresh: Option<RefreshUrlsFn> = if !video_id.is_empty() {
-                            let vid = video_id.clone();
-                            let api_base = self.config.youtube_api_base.clone();
-                            let allow_priv = self.config.allow_private_urls;
-                            let ubit_bin = self.config.ubit_bin.clone();
-                            let ubit_cfg = self.config.ubit_config_dir.clone();
-                            let can_ubit_fallback = self.youtube_ubit_fallback_enabled();
-                            let yt_failed_at = Arc::clone(&self.yt_direct_failed_at);
-                            let ubit_target = if !refresh_url.is_empty() {
-                                refresh_url.clone()
-                            } else {
-                                format!("https://www.youtube.com/watch?v={vid}")
-                            };
-                            Some(Arc::new(move || {
-                                let vid = vid.clone();
-                                let api_base = api_base.clone();
-                                let ubit_bin = ubit_bin.clone();
-                                let ubit_cfg = ubit_cfg.clone();
-                                let yt_failed_at = Arc::clone(&yt_failed_at);
-                                let ubit_target = ubit_target.clone();
-                                Box::pin(async move {
-                                    let use_ubit = from_ubit
-                                        || (can_ubit_fallback
-                                            && yt_failed_at.load(Ordering::Acquire) > 0);
-                                    let fmts_owned: Vec<Value> = if use_ubit {
-                                        let info = ubit_info(
-                                            &ubit_bin,
-                                            &ubit_target,
-                                            &ubit_cfg,
-                                            Duration::from_secs(25),
-                                        )
-                                        .await
-                                        .map_err(|e| {
-                                            VirtualWebmError::new(
-                                                e.status().unwrap_or(502),
-                                                e.message(),
-                                            )
-                                        })?;
-                                        info.get("formats")
-                                            .and_then(Value::as_array)
-                                            .cloned()
-                                            .unwrap_or_default()
-                                    } else {
-                                        let data = fetch_youtube_innertube_player(
-                                            &vid, &api_base, allow_priv,
-                                        )
-                                        .await
-                                        .map_err(|e| {
-                                            VirtualWebmError::new(e.status(), e.message())
-                                        })?;
-                                        data.pointer("/streamingData/adaptiveFormats")
-                                            .and_then(Value::as_array)
-                                            .cloned()
-                                            .unwrap_or_default()
-                                    };
-                                    let find_video_url = |itag: u32| -> Option<String> {
-                                        fmts_owned
-                                            .iter()
-                                            .find(|f| {
-                                                value_as_u64(f.get("itag").or_else(|| f.get("id")))
-                                                    == Some(u64::from(itag))
-                                                    && f.get("url")
-                                                        .and_then(Value::as_str)
-                                                        .is_some_and(|u| !u.is_empty())
-                                            })
-                                            .and_then(|f| f.get("url"))
-                                            .and_then(Value::as_str)
-                                            .map(str::to_owned)
-                                    };
-                                    let audio_matches: Vec<&Value> = fmts_owned
-                                        .iter()
-                                        .filter(|f| {
-                                            value_as_u64(f.get("itag").or_else(|| f.get("id")))
-                                                == Some(u64::from(audio_itag))
-                                                && f.get("url")
-                                                    .and_then(Value::as_str)
-                                                    .is_some_and(|u| !u.is_empty())
-                                        })
-                                        .collect();
-                                    let refreshed_audio = pick_preferred_audio(&audio_matches)
-                                        .and_then(|f| f.get("url"))
-                                        .and_then(Value::as_str)
-                                        .map(str::to_owned);
-                                    Ok(RefreshedUrls {
-                                        video_url: find_video_url(video_itag),
-                                        audio_url: refreshed_audio,
-                                    })
-                                })
-                            }))
-                        } else {
-                            None
-                        };
-
+                        let on_refresh = self.build_virtual_webm_refresh_fn(
+                            &video_id,
+                            video_itag,
+                            audio_itag,
+                            &refresh_url,
+                            from_ubit,
+                        );
                         match VirtualWebmSession::create(VirtualWebmOptions {
                             video_url,
                             video_size,
@@ -3646,14 +4274,16 @@ impl DiscoverVideo {
                 url,
                 content_type,
                 headers,
+                size_bytes,
             } => {
                 serve_direct_http_stream(
                     url,
                     content_type,
                     headers,
+                    size_bytes,
                     method,
                     range_header,
-                    self.config.allow_private_urls,
+                    Arc::clone(&self.http_pool),
                 )
                 .await
             }
@@ -4938,5 +5568,367 @@ mod tests {
             mp4_meta.url.as_deref(),
             Some("https://cdn.example/muxed-360p.mp4")
         );
+    }
+
+    #[test]
+    fn picks_original_default_audio_over_auto_dubs_and_supports_60fps_vp9() {
+        let dv = DiscoverVideo::new(DiscoverVideoConfig::new(true));
+        let player_data = json!({
+            "streamingData": {
+                "adaptiveFormats": [
+                    {
+                        "itag": 303,
+                        "width": 1920,
+                        "height": 1080,
+                        "fps": 60,
+                        "mimeType": "video/webm; codecs=\"vp9\"",
+                        "contentLength": "20000000",
+                        "indexRange": { "start": "100", "end": "900" },
+                        "url": "https://example.com/v303.webm"
+                    },
+                    {
+                        "itag": 244,
+                        "width": 854,
+                        "height": 480,
+                        "fps": 30,
+                        "mimeType": "video/webm; codecs=\"vp9\"",
+                        "contentLength": "8000000",
+                        "indexRange": { "start": "100", "end": "900" },
+                        "url": "https://example.com/v244.webm"
+                    },
+                    {
+                        "itag": 251,
+                        "bitrate": 160000,
+                        "mimeType": "audio/webm; codecs=\"opus\"",
+                        "contentLength": "5000000",
+                        "indexRange": { "start": "100", "end": "900" },
+                        "audioTrack": { "id": "ar.10", "displayName": "Arabic", "audioIsDefault": false, "isAutoDubbed": true },
+                        "url": "https://example.com/a-ar.webm"
+                    },
+                    {
+                        "itag": 251,
+                        "bitrate": 146362,
+                        "mimeType": "audio/webm; codecs=\"opus\"",
+                        "contentLength": "5000000",
+                        "indexRange": { "start": "100", "end": "900" },
+                        "audioTrack": { "id": "en-US.4", "displayName": "English (US) original", "audioIsDefault": true },
+                        "isDrc": true,
+                        "url": "https://example.com/a-en-drc.webm"
+                    },
+                    {
+                        "itag": 251,
+                        "bitrate": 146357,
+                        "mimeType": "audio/webm; codecs=\"opus\"",
+                        "contentLength": "5000000",
+                        "indexRange": { "start": "100", "end": "900" },
+                        "audioTrack": { "id": "en-US.4", "displayName": "English (US) original", "audioIsDefault": true },
+                        "url": "https://example.com/a-en.webm"
+                    }
+                ]
+            }
+        });
+        let qualities = dv.build_youtube_qualities(&player_data, &[], "zZpzJ1TN5z8");
+        assert_eq!(qualities[0].id, "1080p");
+        assert_eq!(qualities[0].label, "1080p60");
+        let tok = qualities[0]
+            .stream_url
+            .strip_prefix("/v1/discover/stream/")
+            .expect("stream token");
+        let store = dv.lock_tokens();
+        let entry = store
+            .streams
+            .iter()
+            .find(|e| e.token == tok)
+            .expect("stream entry");
+        match &entry.kind {
+            StreamKind::VirtualWebm {
+                audio_url,
+                video_itag,
+                ..
+            } => {
+                assert_eq!(*video_itag, 303);
+                assert_eq!(audio_url, "https://example.com/a-en.webm");
+            }
+            _ => panic!("expected VirtualWebm"),
+        }
+        drop(store);
+
+        let ubit_info = json!({
+            "id": "JeGbHLHXx6g",
+            "formats": [
+                {
+                    "id": "248",
+                    "ext": "webm",
+                    "height": 1080,
+                    "fps": 30,
+                    "vcodec": "vp9",
+                    "acodec": "none",
+                    "filesize": 12000000,
+                    "url": "https://example.com/v248.webm"
+                },
+                {
+                    "id": "251",
+                    "ext": "webm",
+                    "vcodec": "none",
+                    "acodec": "opus",
+                    "bitrate": 165000,
+                    "filesize": 5000000,
+                    "audioTrack": { "id": "de-DE.10", "displayName": "German (DE)", "audioIsDefault": false, "isAutoDubbed": true },
+                    "url": "https://example.com/a-de.webm"
+                },
+                {
+                    "id": "251",
+                    "ext": "webm",
+                    "vcodec": "none",
+                    "acodec": "opus",
+                    "bitrate": 135000,
+                    "filesize": 5000000,
+                    "audioTrack": { "id": "en-US.4", "displayName": "English (US) original", "audioIsDefault": true },
+                    "url": "https://example.com/a-en-ubit.webm"
+                }
+            ]
+        });
+        let ubit_q =
+            dv.build_ubit_qualities(&ubit_info, "https://www.youtube.com/watch?v=JeGbHLHXx6g");
+        let utok = ubit_q[0]
+            .stream_url
+            .strip_prefix("/v1/discover/stream/")
+            .expect("ubit token");
+        let store = dv.lock_tokens();
+        let uentry = store
+            .streams
+            .iter()
+            .find(|e| e.token == utok)
+            .expect("ubit entry");
+        match &uentry.kind {
+            StreamKind::VirtualWebm { audio_url, .. } => {
+                assert_eq!(audio_url, "https://example.com/a-en-ubit.webm");
+            }
+            _ => panic!("expected VirtualWebm"),
+        }
+    }
+
+    #[test]
+    fn build_ubit_qualities_forwards_format_headers_to_all_stream_kinds() {
+        let dv = DiscoverVideo::new(DiscoverVideoConfig::new(true));
+        let info = json!({
+            "id": "hdrTest12345",
+            "formats": [
+                {
+                    "id": "248",
+                    "ext": "webm",
+                    "vcodec": "vp9",
+                    "acodec": "none",
+                    "height": 1080,
+                    "filesize": 12000,
+                    "headers": {
+                        "User-Agent": "com.google.ios.youtube/19.29.1",
+                        "X-Test": "video-hdr"
+                    },
+                    "url": "https://rr1.googlevideo.com/videoplayback?itag=248"
+                },
+                {
+                    "id": "251",
+                    "ext": "webm",
+                    "vcodec": "none",
+                    "acodec": "opus",
+                    "bitrate": 140000,
+                    "filesize": 4000,
+                    "headers": {
+                        "User-Agent": "com.google.ios.youtube/19.29.1",
+                        "Origin": "https://www.youtube.com"
+                    },
+                    "url": "https://rr1.googlevideo.com/videoplayback?itag=251"
+                },
+                {
+                    "id": "mp4-360",
+                    "ext": "mp4",
+                    "vcodec": "avc1",
+                    "acodec": "mp4a",
+                    "height": 360,
+                    "filesize": 6000,
+                    "headers": {
+                        "Referer": "https://rumble.com/v123.html",
+                        "User-Agent": "RumbleDirect/1.0"
+                    },
+                    "url": "https://cdn.rumble.com/360.mp4"
+                },
+                {
+                    "id": "hls-720",
+                    "ext": "mp4",
+                    "proto": "hls",
+                    "vcodec": "avc1",
+                    "acodec": "mp4a",
+                    "height": 720,
+                    "headers": {
+                        "Referer": "https://rumble.com/embed/v123"
+                    },
+                    "url": "https://cdn.rumble.com/720.m3u8"
+                },
+                {
+                    "id": "140",
+                    "ext": "m4a",
+                    "vcodec": "none",
+                    "acodec": "mp4a",
+                    "bitrate": 128000,
+                    "filesize": 3000,
+                    "headers": {
+                        "User-Agent": "AudioAgent/2.0"
+                    },
+                    "url": "https://rr1.googlevideo.com/videoplayback?itag=140"
+                }
+            ]
+        });
+
+        let qs = dv.build_ubit_qualities(&info, "https://www.youtube.com/watch?v=hdrTest12345");
+        let store = dv.lock_tokens();
+        let find_kind = |id: &str| -> StreamKind {
+            let q = qs.iter().find(|q| q.id == id).expect("quality id");
+            let tok = q
+                .stream_url
+                .strip_prefix("/v1/discover/stream/")
+                .expect("stream prefix");
+            store
+                .streams
+                .iter()
+                .find(|e| e.token == tok)
+                .expect("token entry")
+                .kind
+                .clone()
+        };
+
+        match find_kind("1080p") {
+            StreamKind::VirtualWebm { headers, .. } => {
+                assert!(
+                    headers
+                        .iter()
+                        .any(|(k, v)| k == "user-agent" && v == "com.google.ios.youtube/19.29.1")
+                );
+                assert!(
+                    headers
+                        .iter()
+                        .any(|(k, v)| k == "origin" && v == "https://www.youtube.com")
+                );
+                assert!(
+                    headers
+                        .iter()
+                        .any(|(k, v)| k == "x-test" && v == "video-hdr")
+                );
+            }
+            _ => panic!("expected VirtualWebm"),
+        }
+        match find_kind("720p") {
+            StreamKind::HlsTs { headers, .. } => {
+                assert!(
+                    headers
+                        .iter()
+                        .any(|(k, v)| k == "referer" && v == "https://rumble.com/embed/v123")
+                );
+            }
+            _ => panic!("expected HlsTs"),
+        }
+        match find_kind("360p") {
+            StreamKind::Http { headers, .. } => {
+                assert!(
+                    headers
+                        .iter()
+                        .any(|(k, v)| k == "referer" && v == "https://rumble.com/v123.html")
+                );
+                assert!(
+                    headers
+                        .iter()
+                        .any(|(k, v)| k == "user-agent" && v == "RumbleDirect/1.0")
+                );
+            }
+            _ => panic!("expected Http"),
+        }
+        match find_kind("audio") {
+            StreamKind::Http { headers, .. } => {
+                assert!(
+                    headers
+                        .iter()
+                        .any(|(k, v)| k == "user-agent" && v == "AudioAgent/2.0")
+                );
+            }
+            _ => panic!("expected Http audio"),
+        }
+    }
+
+    #[tokio::test]
+    async fn serve_direct_http_stream_caps_open_ended_range_to_4mib() {
+        let total = 5 * 1024 * 1024usize;
+        let payload = Arc::new(vec![0xab_u8; total]);
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let data_srv = Arc::clone(&payload);
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let data = Arc::clone(&data_srv);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let data = Arc::clone(&data);
+                        async move {
+                            let r_hdr = req
+                                .headers()
+                                .get("range")
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("");
+                            let (s, e) = parse_client_byte_range(r_hdr, data.len() as u64)
+                                .expect("valid range");
+                            let slice = data[s as usize..=e as usize].to_vec();
+                            Ok::<_, std::convert::Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::PARTIAL_CONTENT)
+                                    .header(
+                                        "content-range",
+                                        format!("bytes {s}-{e}/{}", data.len()),
+                                    )
+                                    .header("content-length", slice.len().to_string())
+                                    .body(Full::new(Bytes::from(slice)))
+                                    .expect("resp"),
+                            )
+                        }
+                    });
+                    let _ = http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        let pool = GuardedHttpPool::new(true);
+        let resp = serve_direct_http_stream(
+            format!("http://127.0.0.1:{port}/clip.mp4"),
+            "video/mp4".to_owned(),
+            Vec::new(),
+            0,
+            &Method::GET,
+            Some("bytes=0-"),
+            pool,
+        )
+        .await;
+
+        assert_eq!(resp.status, 206);
+        assert_eq!(
+            resp.header("content-length"),
+            Some((4 * 1024 * 1024).to_string().as_str())
+        );
+        assert_eq!(
+            resp.header("content-range"),
+            Some(format!("bytes 0-{}/{total}", 4 * 1024 * 1024 - 1).as_str())
+        );
+        let body = resp
+            .body
+            .into_http_body()
+            .collect()
+            .await
+            .expect("collect")
+            .to_bytes();
+        assert_eq!(body.len(), 4 * 1024 * 1024);
+
+        srv.abort();
     }
 }

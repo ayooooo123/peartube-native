@@ -4,11 +4,12 @@
 //! `p2pOnlyMetadata` and `privateRouting`.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tokio::sync::broadcast;
 
 use crate::art::{CINEMETA_URL, is_imdb_id};
 use crate::node::api::{Entry, SearchOptions};
@@ -19,6 +20,7 @@ use super::{ExternalError, ExternalNode, ExternalSettings, lock};
 
 const CATALOG_TTL: Duration = Duration::from_secs(10 * 60);
 const DETAIL_TTL: Duration = Duration::from_secs(15 * 60);
+const LIBRARY_INDEX_TTL: Duration = Duration::from_secs(5);
 const MAX_CATALOG_CACHE: usize = 128;
 const MAX_DETAIL_CACHE: usize = 256;
 const MAX_BROWSE_ITEMS: usize = 60;
@@ -144,7 +146,7 @@ struct RawEpisode {
     thumbnail: String,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct LibraryBucket {
     count: usize,
     saved: bool,
@@ -376,10 +378,35 @@ fn library_index(entries: &[Entry]) -> HashMap<String, LibraryBucket> {
     by_imdb
 }
 
+struct CachedLibraryIndex {
+    node_id: usize,
+    at: Instant,
+    index: Arc<HashMap<String, LibraryBucket>>,
+}
+
+type BrowseInflightResult = Result<(Vec<CatalogItem>, String), String>;
+
+struct BrowseInflightGuard<'a> {
+    inflight: &'a Mutex<HashMap<String, broadcast::Sender<BrowseInflightResult>>>,
+    key: String,
+    armed: bool,
+}
+
+impl Drop for BrowseInflightGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            lock(self.inflight).remove(&self.key);
+        }
+    }
+}
+
 pub struct CatalogService {
     allow_private: bool,
     catalog_cache: Mutex<HashMap<String, CachedBrowse>>,
+    browse_inflight: Mutex<HashMap<String, broadcast::Sender<BrowseInflightResult>>>,
     detail_cache: Mutex<HashMap<String, CachedDetail>>,
+    library_index_cache: Mutex<Option<CachedLibraryIndex>>,
+    library_index_lock: tokio::sync::Mutex<()>,
 }
 
 impl CatalogService {
@@ -387,7 +414,10 @@ impl CatalogService {
         Self {
             allow_private,
             catalog_cache: Mutex::new(HashMap::new()),
+            browse_inflight: Mutex::new(HashMap::new()),
             detail_cache: Mutex::new(HashMap::new()),
+            library_index_cache: Mutex::new(None),
+            library_index_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -413,18 +443,48 @@ impl CatalogService {
         }
     }
 
+    async fn get_library_index(
+        &self,
+        node: Option<&dyn ExternalNode>,
+    ) -> Arc<HashMap<String, LibraryBucket>> {
+        let Some(n) = node else {
+            return Arc::new(HashMap::new());
+        };
+        let node_id = std::ptr::from_ref::<dyn ExternalNode>(n).cast::<()>() as usize;
+        if let Some(hit) = lock(&self.library_index_cache)
+            .as_ref()
+            .filter(|c| c.node_id == node_id && c.at.elapsed() < LIBRARY_INDEX_TTL)
+            .map(|c| Arc::clone(&c.index))
+        {
+            return hit;
+        }
+        let _refresh_guard = self.library_index_lock.lock().await;
+        if let Some(hit) = lock(&self.library_index_cache)
+            .as_ref()
+            .filter(|c| c.node_id == node_id && c.at.elapsed() < LIBRARY_INDEX_TTL)
+            .map(|c| Arc::clone(&c.index))
+        {
+            return hit;
+        }
+        let entries = n
+            .search(None, SearchOptions::default())
+            .await
+            .unwrap_or_default();
+        let idx = Arc::new(library_index(&entries));
+        *lock(&self.library_index_cache) = Some(CachedLibraryIndex {
+            node_id,
+            at: Instant::now(),
+            index: Arc::clone(&idx),
+        });
+        idx
+    }
+
     async fn annotate(
+        &self,
         items: Vec<CatalogItem>,
         node: Option<&dyn ExternalNode>,
     ) -> Vec<CatalogItem> {
-        let entries = if let Some(n) = node {
-            n.search(None, SearchOptions::default())
-                .await
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        let idx = library_index(&entries);
+        let idx = self.get_library_index(node).await;
         items
             .into_iter()
             .map(|mut item| {
@@ -459,112 +519,183 @@ impl CatalogService {
             query.genre, query.query, query.skip
         );
 
-        let cached = {
-            let guard = lock(&self.catalog_cache);
-            guard.get(&key).and_then(|c| {
-                (c.at.elapsed() < CATALOG_TTL).then(|| (c.items.clone(), c.source.clone()))
-            })
-        };
-        if let Some((items, source)) = cached {
-            return CatalogBrowseResponse {
-                items: Self::annotate(items, node).await,
-                source,
-                note: None,
-                error: None,
+        enum BrowseMode {
+            Hit(Vec<CatalogItem>, String),
+            Wait(broadcast::Receiver<BrowseInflightResult>),
+            Fetch(broadcast::Sender<BrowseInflightResult>),
+        }
+
+        loop {
+            let cached = {
+                let guard = lock(&self.catalog_cache);
+                guard.get(&key).and_then(|c| {
+                    (c.at.elapsed() < CATALOG_TTL).then(|| (c.items.clone(), c.source.clone()))
+                })
             };
-        }
-
-        let Some(base) = Self::clearnet_base(node, settings) else {
-            return CatalogBrowseResponse {
-                items: Vec::new(),
-                source: "p2p-only".to_owned(),
-                note: Some("Clearnet metadata disabled".to_owned()),
-                error: None,
-            };
-        };
-
-        let mut extra = Vec::new();
-        let trimmed_q = js_trim(&query.query);
-        let trimmed_g = js_trim(&query.genre);
-        if !trimmed_q.is_empty() {
-            extra.push(format!("search={}", encode_uri_component(trimmed_q)));
-        } else if !trimmed_g.is_empty() {
-            extra.push(format!("genre={}", encode_uri_component(trimmed_g)));
-        }
-        if query.skip > 0 {
-            extra.push(format!("skip={}", query.skip));
-        }
-        let suffix = if extra.is_empty() {
-            ".json".to_owned()
-        } else {
-            format!("/{}.json", extra.join("&"))
-        };
-        let url = format!(
-            "{base}/catalog/{media_type}/{}{suffix}",
-            encode_uri_component(catalog_id)
-        );
-
-        let res = match http_json(
-            &url,
-            HttpFetchOptions {
-                timeout_ms: 10_000,
-                allow_private: self.allow_private,
-                ..Default::default()
-            },
-        )
-        .await
-        {
-            Ok(r) => r,
-            Err(err) => {
+            if let Some((items, source)) = cached {
                 return CatalogBrowseResponse {
-                    items: Vec::new(),
-                    source: "cinemeta".to_owned(),
+                    items: self.annotate(items, node).await,
+                    source,
                     note: None,
-                    error: Some(err.message),
+                    error: None,
                 };
             }
-        };
 
-        let metas = res
-            .data
-            .as_ref()
-            .and_then(|d| d.get("metas"))
-            .and_then(Value::as_array);
-        let Some(metas) = metas.filter(|_| res.status == 200) else {
-            return CatalogBrowseResponse {
-                items: Vec::new(),
-                source: "cinemeta".to_owned(),
-                note: None,
-                error: Some(format!("Catalog answered {}", res.status)),
+            let Some(base) = Self::clearnet_base(node, settings) else {
+                return CatalogBrowseResponse {
+                    items: Vec::new(),
+                    source: "p2p-only".to_owned(),
+                    note: Some("Clearnet metadata disabled".to_owned()),
+                    error: None,
+                };
             };
-        };
 
-        let items: Vec<CatalogItem> = metas
-            .iter()
-            .filter_map(|m| normalize_catalog_item(m, media_type))
-            .take(MAX_BROWSE_ITEMS)
-            .collect();
+            let mode = {
+                let mut inflight = lock(&self.browse_inflight);
+                let cache_hit = {
+                    let guard = lock(&self.catalog_cache);
+                    guard.get(&key).and_then(|c| {
+                        (c.at.elapsed() < CATALOG_TTL).then(|| (c.items.clone(), c.source.clone()))
+                    })
+                };
+                if let Some((items, source)) = cache_hit {
+                    BrowseMode::Hit(items, source)
+                } else if let Some(tx) = inflight.get(&key) {
+                    BrowseMode::Wait(tx.subscribe())
+                } else {
+                    let (tx, _) = broadcast::channel(1);
+                    inflight.insert(key.clone(), tx.clone());
+                    BrowseMode::Fetch(tx)
+                }
+            };
 
-        {
-            let mut guard = lock(&self.catalog_cache);
-            if guard.len() > MAX_CATALOG_CACHE {
-                guard.clear();
-            }
-            guard.insert(
-                key,
-                CachedBrowse {
-                    items: items.clone(),
-                    source: "cinemeta".to_owned(),
-                    at: Instant::now(),
+            match mode {
+                BrowseMode::Hit(items, source) => {
+                    return CatalogBrowseResponse {
+                        items: self.annotate(items, node).await,
+                        source,
+                        note: None,
+                        error: None,
+                    };
+                }
+                BrowseMode::Wait(mut rx) => match rx.recv().await {
+                    Ok(Ok((items, source))) => {
+                        return CatalogBrowseResponse {
+                            items: self.annotate(items, node).await,
+                            source,
+                            note: None,
+                            error: None,
+                        };
+                    }
+                    Ok(Err(err)) => {
+                        return CatalogBrowseResponse {
+                            items: Vec::new(),
+                            source: "cinemeta".to_owned(),
+                            note: None,
+                            error: Some(err),
+                        };
+                    }
+                    Err(
+                        broadcast::error::RecvError::Closed
+                        | broadcast::error::RecvError::Lagged(_),
+                    ) => continue,
                 },
-            );
-        }
+                BrowseMode::Fetch(tx) => {
+                    // Declared after `tx` so on cancel `guard` removes `key` before `tx` drops.
+                    let mut guard = BrowseInflightGuard {
+                        inflight: &self.browse_inflight,
+                        key: key.clone(),
+                        armed: true,
+                    };
 
-        CatalogBrowseResponse {
-            items: Self::annotate(items, node).await,
-            source: "cinemeta".to_owned(),
-            note: None,
-            error: None,
+                    let mut extra = Vec::new();
+                    let trimmed_q = js_trim(&query.query);
+                    let trimmed_g = js_trim(&query.genre);
+                    if !trimmed_q.is_empty() {
+                        extra.push(format!("search={}", encode_uri_component(trimmed_q)));
+                    } else if !trimmed_g.is_empty() {
+                        extra.push(format!("genre={}", encode_uri_component(trimmed_g)));
+                    }
+                    if query.skip > 0 {
+                        extra.push(format!("skip={}", query.skip));
+                    }
+                    let suffix = if extra.is_empty() {
+                        ".json".to_owned()
+                    } else {
+                        format!("/{}.json", extra.join("&"))
+                    };
+                    let url = format!(
+                        "{base}/catalog/{media_type}/{}{suffix}",
+                        encode_uri_component(catalog_id)
+                    );
+
+                    let fetched: BrowseInflightResult = match http_json(
+                        &url,
+                        HttpFetchOptions {
+                            timeout_ms: 10_000,
+                            allow_private: self.allow_private,
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    {
+                        Ok(res) => {
+                            let metas = res
+                                .data
+                                .as_ref()
+                                .and_then(|d| d.get("metas"))
+                                .and_then(Value::as_array);
+                            if let Some(metas) = metas.filter(|_| res.status == 200) {
+                                let items: Vec<CatalogItem> = metas
+                                    .iter()
+                                    .filter_map(|m| normalize_catalog_item(m, media_type))
+                                    .take(MAX_BROWSE_ITEMS)
+                                    .collect();
+                                Ok((items, "cinemeta".to_owned()))
+                            } else {
+                                Err(format!("Catalog answered {}", res.status))
+                            }
+                        }
+                        Err(err) => Err(err.message),
+                    };
+
+                    {
+                        let mut inflight = lock(&self.browse_inflight);
+                        if let Ok((ref items, ref source)) = fetched {
+                            let mut cache = lock(&self.catalog_cache);
+                            if cache.len() > MAX_CATALOG_CACHE {
+                                cache.clear();
+                            }
+                            cache.insert(
+                                key.clone(),
+                                CachedBrowse {
+                                    items: items.clone(),
+                                    source: source.clone(),
+                                    at: Instant::now(),
+                                },
+                            );
+                        }
+                        inflight.remove(&key);
+                        guard.armed = false;
+                    }
+                    let _ = tx.send(fetched.clone());
+
+                    return match fetched {
+                        Ok((items, source)) => CatalogBrowseResponse {
+                            items: self.annotate(items, node).await,
+                            source,
+                            note: None,
+                            error: None,
+                        },
+                        Err(err) => CatalogBrowseResponse {
+                            items: Vec::new(),
+                            source: "cinemeta".to_owned(),
+                            note: None,
+                            error: Some(err),
+                        },
+                    };
+                }
+            }
         }
     }
 
@@ -590,14 +721,7 @@ impl CatalogService {
             return Err(ExternalError::bad_request("Invalid IMDb id"));
         }
 
-        let entries = if let Some(n) = node {
-            n.search(None, SearchOptions::default())
-                .await
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        let idx = library_index(&entries);
+        let idx = self.get_library_index(node).await;
         let lib_hit = idx.get(&imdb_id.to_ascii_lowercase());
 
         let mut meta: Option<RawTitleMeta> = None;
@@ -1226,6 +1350,124 @@ mod tests {
             .await;
         assert_eq!(blocked2.source, "p2p-only");
         assert_eq!(hits.load(Ordering::Relaxed), 0);
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn browse_coalesces_concurrent_requests_and_caches_library_index() {
+        struct CountingNode {
+            entries: Vec<Entry>,
+            search_calls: AtomicUsize,
+        }
+
+        impl ExternalNode for CountingNode {
+            fn search<'a>(
+                &'a self,
+                _id: Option<&'a str>,
+                _opts: SearchOptions,
+            ) -> BoxFuture<'a, Result<Vec<Entry>, String>> {
+                self.search_calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Ok(self.entries.clone()) })
+            }
+            fn search_global<'a>(
+                &'a self,
+                _query: &'a str,
+                _id: Option<&'a str>,
+                _limit: usize,
+            ) -> BoxFuture<'a, Result<Vec<Value>, String>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn open_uri<'a>(
+                &'a self,
+                _uri: &'a str,
+                _join_source: bool,
+            ) -> BoxFuture<'a, Result<OpenUri, String>> {
+                Box::pin(async { Err("unused".to_owned()) })
+            }
+            fn private_routing(&self) -> bool {
+                false
+            }
+            fn meta(&self) -> Option<Arc<dyn super::super::ExternalMeta>> {
+                None
+            }
+            fn vault_locked(&self) -> BoxFuture<'static, bool> {
+                Box::pin(async { false })
+            }
+            fn account_state(&self) -> BoxFuture<'static, Result<AccountState, String>> {
+                Box::pin(async { Ok(AccountState::default()) })
+            }
+            fn account_put(
+                &self,
+                _key: String,
+                _value: Value,
+            ) -> BoxFuture<'static, Result<(), String>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        let http_hits = Arc::new(AtomicUsize::new(0));
+        let http_hits_srv = Arc::clone(&http_hits);
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let hits = Arc::clone(&http_hits_srv);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |_req: Request<Incoming>| {
+                        let hits = Arc::clone(&hits);
+                        async move {
+                            hits.fetch_add(1, Ordering::SeqCst);
+                            tokio::time::sleep(Duration::from_millis(60)).await;
+                            Ok::<_, std::convert::Infallible>(Response::new(Full::new(Bytes::from(
+                                json!({
+                                    "metas": [
+                                        { "id": "tt0133093", "type": "movie", "name": "The Matrix", "releaseInfo": "1999" }
+                                    ]
+                                })
+                                .to_string(),
+                            ))))
+                        }
+                    });
+                    let _ = http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        let svc = CatalogService::new(true);
+        let node = CountingNode {
+            entries: vec![mk_entry("imdb:tt0133093", true)],
+            search_calls: AtomicUsize::new(0),
+        };
+        let settings = StaticSettings {
+            cinemeta: format!("http://127.0.0.1:{port}"),
+            p2p_only: false,
+        };
+
+        let futs =
+            (0..8).map(|_| svc.browse(CatalogBrowseQuery::default(), Some(&node), &settings));
+        let results = tokio::time::timeout(TEST_TIMEOUT, futures_util::future::join_all(futs))
+            .await
+            .expect("coalesced browse timeout");
+        for r in &results {
+            assert_eq!(r.items.len(), 1);
+            assert!(r.items[0].in_library);
+        }
+        assert_eq!(
+            http_hits.load(Ordering::SeqCst),
+            1,
+            "concurrent identical browse calls must coalesce to 1 Cinemeta HTTP request"
+        );
+        assert_eq!(
+            node.search_calls.load(Ordering::SeqCst),
+            1,
+            "concurrent browse calls within 5s TTL must share 1 library_index scan"
+        );
 
         handle.abort();
     }

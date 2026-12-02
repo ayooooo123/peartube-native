@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
+use futures_util::StreamExt as _;
 use futures_util::future::BoxFuture;
 use hyper::Method;
 use serde::{Deserialize, Serialize};
@@ -22,7 +23,8 @@ use url::Url;
 use crate::art::{SendOptions, send_bytes};
 use crate::discover_channels::{
     DEFAULT_RUMBLE_SITE, RUMBLE_CHALLENGE_ERROR, RumbleCreatorSearchOptions,
-    is_cloudflare_challenge, search_rumble_creators_via_ubit, search_youtube_innertube,
+    fetch_youtube_channel_page, is_cloudflare_challenge, search_rumble_creators_via_ubit,
+    search_youtube_innertube,
 };
 use crate::discover_platforms::{
     DEFAULT_ODYSEE_API_BASE, DEFAULT_ODYSEE_SEARCH_BASE, DEFAULT_ODYSEE_SITE,
@@ -707,27 +709,82 @@ impl DiscoverHost {
 
     async fn fetch_creator_items(&self, creator: &SavedCreator) -> Result<Vec<Value>, String> {
         if creator.source == "youtube" {
-            let feed_url = format!(
-                "https://www.youtube.com/feeds/videos.xml?channel_id={}",
-                percent_encode(&creator.channel_id)
-            );
-            let (status, xml) = self
-                .fetch_text(&feed_url, 1024 * 1024, false)
-                .await
-                .map_err(|e| e.message().to_owned())?;
-            if !(200..300).contains(&status) {
-                return Err(format!("YouTube feed answered {status}"));
-            }
-            let mut thumb_pairs = Vec::new();
-            let (_, mut items) =
-                parse_youtube_feed_xml(&xml, Some(creator), Some(&mut thumb_pairs));
-            let mut state = self.lock_state();
-            for (idx, raw_url) in thumb_pairs {
-                if let Some(item) = items.get_mut(idx) {
-                    item["thumbnail"] = Value::String(state.register_thumb(&raw_url));
+            let mut rss_err: Option<String> = None;
+            if is_yt_channel_id(&creator.channel_id) {
+                let feed_url = format!(
+                    "https://www.youtube.com/feeds/videos.xml?channel_id={}",
+                    percent_encode(&creator.channel_id)
+                );
+                for attempt in 0..2 {
+                    match self.fetch_text(&feed_url, 1024 * 1024, false).await {
+                        Ok((status, xml)) if (200..300).contains(&status) => {
+                            let mut thumb_pairs = Vec::new();
+                            let (_, mut items) =
+                                parse_youtube_feed_xml(&xml, Some(creator), Some(&mut thumb_pairs));
+                            if !items.is_empty() {
+                                let mut state = self.lock_state();
+                                for (idx, raw_url) in thumb_pairs {
+                                    if let Some(item) = items.get_mut(idx) {
+                                        item["thumbnail"] =
+                                            Value::String(state.register_thumb(&raw_url));
+                                    }
+                                }
+                                return Ok(items);
+                            }
+                            rss_err = Some("YouTube feed returned no videos".to_owned());
+                            break;
+                        }
+                        Ok((status, _)) => {
+                            rss_err = Some(format!("YouTube feed answered {status}"));
+                            if attempt == 0 && (status == 404 || status == 429 || status >= 500) {
+                                tokio::time::sleep(Duration::from_millis(180)).await;
+                                continue;
+                            }
+                            break;
+                        }
+                        Err(e) => {
+                            rss_err = Some(e.message().to_owned());
+                            if attempt == 0 {
+                                tokio::time::sleep(Duration::from_millis(180)).await;
+                                continue;
+                            }
+                            break;
+                        }
+                    }
                 }
             }
-            return Ok(items);
+
+            // Fallback to InnerTube channel browse whenever YouTube's legacy Atom RSS
+            // returns spurious 404s or when channel_id is a handle/legacy slug.
+            let mut refs: Vec<&str> = Vec::new();
+            for cand in [
+                creator.channel_id.as_str(),
+                creator.url.as_str(),
+                creator.handle.as_str(),
+            ] {
+                let clean = cand.trim();
+                if !clean.is_empty() && !refs.contains(&clean) {
+                    refs.push(clean);
+                }
+            }
+            let reg = |u: &str| self.register_thumb(u);
+            for cand in refs {
+                if let Ok(yt) = fetch_youtube_channel_page(
+                    cand,
+                    30,
+                    DEFAULT_YT_API_BASE,
+                    self.allow_private_urls,
+                    &reg,
+                )
+                .await
+                    && !yt.items.is_empty()
+                {
+                    return Ok(yt.items);
+                }
+            }
+            return Err(
+                rss_err.unwrap_or_else(|| "Could not load YouTube channel videos".to_owned())
+            );
         }
 
         if creator.source == "soundcloud" {
@@ -1320,14 +1377,15 @@ impl DiscoverBridge for DiscoverHost {
             let mut merged: Vec<Value> = Vec::new();
             let mut seen: HashSet<String> = HashSet::new();
 
-            for creator in selected {
-                let cached = self.lock_state().feed_cache.get(&creator.id).cloned();
-                let batch = if !refresh
-                    && let Some(c) = cached.as_ref()
-                    && t_now.saturating_sub(c.at) < FEED_TTL_MS
-                {
-                    c.items.clone()
-                } else {
+            let fetched: Vec<(Vec<Value>, Option<Value>)> = futures_util::stream::iter(selected)
+                .map(|creator| async move {
+                    let cached = self.lock_state().feed_cache.get(&creator.id).cloned();
+                    if !refresh
+                        && let Some(c) = cached.as_ref()
+                        && t_now.saturating_sub(c.at) < FEED_TTL_MS
+                    {
+                        return (c.items.clone(), None);
+                    }
                     match self.fetch_creator_items(&creator).await {
                         Ok(items) => {
                             self.lock_state().feed_cache.insert(
@@ -1337,19 +1395,27 @@ impl DiscoverBridge for DiscoverHost {
                                     items: items.clone(),
                                 },
                             );
-                            items
+                            (items, None)
                         }
                         Err(msg) => {
-                            errors.push(json!({
+                            let err = json!({
                                 "creatorId": creator.id,
                                 "source": creator.source,
                                 "name": creator.name,
                                 "message": truncate_chars(&msg, 200),
-                            }));
-                            cached.map(|c| c.items).unwrap_or_default()
+                            });
+                            (cached.map(|c| c.items).unwrap_or_default(), Some(err))
                         }
                     }
-                };
+                })
+                .buffer_unordered(4)
+                .collect()
+                .await;
+
+            for (batch, err) in fetched {
+                if let Some(e) = err {
+                    errors.push(e);
+                }
                 for item in batch {
                     let id = item
                         .get("id")

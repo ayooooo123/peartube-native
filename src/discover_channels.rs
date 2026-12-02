@@ -200,7 +200,7 @@ async fn yt_post(
         json!({
             "client": {
                 "clientName": "WEB",
-                "clientVersion": "2.20250101.00.00",
+                "clientVersion": "2.20260101.00.00",
                 "hl": "en",
                 "gl": "US"
             }
@@ -210,32 +210,57 @@ async fn yt_post(
         "{}/youtubei/v1/{endpoint}?prettyPrint=false",
         api_base.trim_end_matches('/')
     );
-    let res = http_fetch_bytes(
-        &url,
-        HttpFetchOptions {
-            method: Method::POST,
-            headers: vec![
-                ("content-type".to_owned(), "application/json".to_owned()),
-                ("user-agent".to_owned(), YT_WEB_UA.to_owned()),
-                ("origin".to_owned(), "https://www.youtube.com".to_owned()),
-            ],
-            body: RequestBody::Json(Value::Object(payload)),
-            timeout_ms: TIMEOUT_MS,
-            max_bytes: 4 * 1024 * 1024,
-            allow_private,
-        },
-    )
-    .await
-    .map_err(|e| HttpError::new(if e.status > 0 { e.status } else { 502 }, e.message))?;
+    let body_val = Value::Object(payload);
+    let mut last_err: Option<HttpError> = None;
+    for attempt in 0..2 {
+        let res = match http_fetch_bytes(
+            &url,
+            HttpFetchOptions {
+                method: Method::POST,
+                headers: vec![
+                    ("content-type".to_owned(), "application/json".to_owned()),
+                    ("user-agent".to_owned(), YT_WEB_UA.to_owned()),
+                    ("origin".to_owned(), "https://www.youtube.com".to_owned()),
+                ],
+                body: RequestBody::Json(body_val.clone()),
+                timeout_ms: TIMEOUT_MS,
+                max_bytes: 4 * 1024 * 1024,
+                allow_private,
+            },
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                last_err = Some(HttpError::new(
+                    if e.status > 0 { e.status } else { 502 },
+                    e.message,
+                ));
+                if attempt == 0 {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    continue;
+                }
+                break;
+            }
+        };
 
-    if !(200..300).contains(&res.status) {
-        return Err(HttpError::new(
+        if (200..300).contains(&res.status) {
+            return serde_json::from_slice(&res.body).map_err(|_| {
+                HttpError::new(502, format!("YouTube {endpoint} returned invalid JSON"))
+            });
+        }
+        let transient = res.status == 429 || res.status >= 500;
+        last_err = Some(HttpError::new(
             502,
             format!("YouTube {endpoint} answered {}", res.status),
         ));
+        if transient && attempt == 0 {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            continue;
+        }
+        break;
     }
-    serde_json::from_slice(&res.body)
-        .map_err(|_| HttpError::new(502, format!("YouTube {endpoint} returned invalid JSON")))
+    Err(last_err.unwrap_or_else(|| HttpError::new(502, format!("YouTube {endpoint} failed"))))
 }
 
 fn parse_yt_channel_renderer(
@@ -713,20 +738,54 @@ pub async fn resolve_youtube_channel_id_innertube(
         }
     }
     let target_url = if s.starts_with('@') {
-        format!("https://www.youtube.com/{s}")
+        format!("{}/{s}", api_base.trim_end_matches('/'))
+    } else if !s.contains("://") && !s.contains('/') {
+        format!("{}/@{s}", api_base.trim_end_matches('/'))
     } else {
         s.to_owned()
     };
     let mut payload = Map::new();
-    payload.insert("url".to_owned(), Value::String(target_url));
-    let resolved = yt_post("navigation/resolve_url", payload, api_base, allow_private).await?;
-    if let Some(cid) = resolved
-        .pointer("/endpoint/browseEndpoint/browseId")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|c| is_uc_channel_id(c))
+    payload.insert("url".to_owned(), Value::String(target_url.clone()));
+    if let Ok(resolved) = yt_post("navigation/resolve_url", payload, api_base, allow_private).await
+        && let Some(cid) = resolved
+            .pointer("/endpoint/browseEndpoint/browseId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|c| is_uc_channel_id(c))
     {
         return Ok(cid.to_owned());
+    }
+    if (target_url.starts_with("http://") || target_url.starts_with("https://"))
+        && let Ok(res) = http_fetch_bytes(
+            &target_url,
+            HttpFetchOptions {
+                method: Method::GET,
+                headers: vec![
+                    ("user-agent".to_owned(), YT_WEB_UA.to_owned()),
+                    ("accept-language".to_owned(), "en-US,en;q=0.9".to_owned()),
+                ],
+                body: RequestBody::None,
+                timeout_ms: TIMEOUT_MS,
+                max_bytes: 2 * 1024 * 1024,
+                allow_private,
+            },
+        )
+        .await
+        && (200..300).contains(&res.status)
+    {
+        let html = String::from_utf8_lossy(&res.body);
+        for marker in ["\"channelId\":\"", "\"browseId\":\"", "/channel/"] {
+            if let Some(pos) = html.find(marker) {
+                let rest = &html[pos + marker.len()..];
+                let end = rest
+                    .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+                    .unwrap_or(rest.len());
+                let cand = &rest[..end];
+                if is_uc_channel_id(cand) {
+                    return Ok(cand.to_owned());
+                }
+            }
+        }
     }
     Err(HttpError::new(400, "Could not resolve YouTube channel ID"))
 }
