@@ -2759,6 +2759,11 @@ impl<N: Node> Api<N> {
                 let cid = text(&body, "candidateId");
                 Ok(Some(value(external.resolve_candidate(&cid).await?)?))
             }
+            "/v1/external/refresh" => {
+                let tok = text(&body, "token");
+                let force = body.get("force").and_then(Value::as_bool).unwrap_or(true);
+                Ok(Some(value(external.refresh_stream(&tok, force).await?)?))
+            }
             "/v1/external/play" => {
                 let mut play = external.resolve_play(body).await?;
                 if let crate::external::PlayResponse::PearTube {

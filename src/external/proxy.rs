@@ -435,10 +435,10 @@ pub async fn serve_proxied_stream_with_torrent(
             if let Some(r) = range_header {
                 up_headers.push(("range".to_owned(), r.to_owned()));
             }
-            let upstream = match open_upstream_stream(
+            let mut upstream = match open_upstream_stream(
                 url,
                 method.clone(),
-                up_headers,
+                up_headers.clone(),
                 Duration::from_secs(20),
                 allow_private_urls,
             )
@@ -450,6 +450,55 @@ pub async fn serve_proxied_stream_with_torrent(
                     return StreamProxyResponse::json_error(st, &err.message);
                 }
             };
+
+            let mut synthetic_head = false;
+            if *method == Method::HEAD && matches!(upstream.status, 403 | 405 | 501) {
+                drop(upstream.body);
+                let mut probe_headers = up_headers;
+                if range_header.is_none() {
+                    probe_headers.push(("range".to_owned(), "bytes=0-0".to_owned()));
+                }
+                match open_upstream_stream(
+                    url,
+                    Method::GET,
+                    probe_headers,
+                    Duration::from_secs(20),
+                    allow_private_urls,
+                )
+                .await
+                {
+                    Ok(u) => {
+                        upstream = u;
+                        synthetic_head = range_header.is_none();
+                    }
+                    Err(err) => {
+                        let st = if err.status > 0 { err.status } else { 502 };
+                        return StreamProxyResponse::json_error(st, &err.message);
+                    }
+                }
+            }
+
+            let mut status = if upstream.status > 0 {
+                upstream.status
+            } else {
+                200
+            };
+            if status >= 400 {
+                let mut err_headers = vec![("content-type".to_owned(), "application/json".to_owned())];
+                if status == 416
+                    && let Some(cr) = upstream.header("content-range")
+                {
+                    err_headers.push(("content-range".to_owned(), cr.to_owned()));
+                }
+                drop(upstream.body);
+                return StreamProxyResponse {
+                    status,
+                    headers: err_headers,
+                    body: ProxyBody::Bytes(Bytes::from(
+                        json!({ "error": format!("Upstream answered HTTP {status}") }).to_string(),
+                    )),
+                };
+            }
 
             let mut out_headers = vec![("accept-ranges".to_owned(), "bytes".to_owned())];
             for name in [
@@ -473,11 +522,21 @@ pub async fn serve_proxied_stream_with_torrent(
                 upsert_header(&mut out_headers, "content-type", content_type.to_owned());
             }
 
-            let status = if upstream.status > 0 {
-                upstream.status
-            } else {
-                200
-            };
+            if *method == Method::HEAD
+                && synthetic_head
+                && status == 206
+                && let Some(total_len) = out_headers
+                    .iter()
+                    .find(|(k, _)| k == "content-range")
+                    .and_then(|(_, v)| v.rsplit_once('/'))
+                    .map(|(_, total)| total.trim().to_owned())
+                    .filter(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()))
+            {
+                status = 200;
+                upsert_header(&mut out_headers, "content-length", total_len);
+                out_headers.retain(|(k, _)| k != "content-range");
+            }
+
             if *method == Method::HEAD {
                 drop(upstream.body);
                 return StreamProxyResponse {
@@ -820,5 +879,100 @@ mod tests {
         .expect("range timeout");
         assert_eq!(range.status, 416);
         assert_eq!(range.header("content-range"), Some("bytes */0"));
+    }
+
+    #[tokio::test]
+    async fn http_proxy_falls_back_from_head_403_and_wraps_upstream_502_as_json() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock cdn");
+        let port = listener.local_addr().expect("addr").port();
+
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let svc = service_fn(|req: Request<Incoming>| async move {
+                        let resp = match (req.method(), req.uri().path()) {
+                            (&Method::HEAD, "/no-head.mkv") => Response::builder()
+                                .status(StatusCode::FORBIDDEN)
+                                .body(Full::new(Bytes::from("<html>forbidden</html>")))
+                                .expect("resp"),
+                            (&Method::GET, "/no-head.mkv") => Response::builder()
+                                .status(StatusCode::PARTIAL_CONTENT)
+                                .header("content-range", "bytes 0-0/4096")
+                                .header("content-length", "1")
+                                .body(Full::new(Bytes::from_static(b"x")))
+                                .expect("resp"),
+                            (_, "/broken.mkv") => Response::builder()
+                                .status(StatusCode::BAD_GATEWAY)
+                                .header("content-type", "text/html")
+                                .body(Full::new(Bytes::from("<html>502 bad gateway</html>")))
+                                .expect("resp"),
+                            _ => Response::builder()
+                                .status(StatusCode::NOT_FOUND)
+                                .body(Full::new(Bytes::new()))
+                                .expect("resp"),
+                        };
+                        Ok::<_, std::convert::Infallible>(resp)
+                    });
+                    let _ = http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        let head_res = tokio::time::timeout(
+            TEST_TIMEOUT,
+            serve_proxied_stream(
+                &ResolvedStream::Http {
+                    url: format!("http://127.0.0.1:{port}/no-head.mkv"),
+                    filename: "no-head.mkv".to_owned(),
+                    size_bytes: 4096,
+                    provider: "torbox".to_owned(),
+                },
+                &Method::HEAD,
+                None,
+                true,
+            ),
+        )
+        .await
+        .expect("head timeout");
+        assert_eq!(head_res.status, 200);
+        assert_eq!(head_res.header("content-length"), Some("4096"));
+        assert_eq!(head_res.header("content-range"), None);
+
+        let err_res = tokio::time::timeout(
+            TEST_TIMEOUT,
+            serve_proxied_stream(
+                &ResolvedStream::Http {
+                    url: format!("http://127.0.0.1:{port}/broken.mkv"),
+                    filename: "broken.mkv".to_owned(),
+                    size_bytes: 4096,
+                    provider: "torbox".to_owned(),
+                },
+                &Method::GET,
+                Some("bytes=0-10"),
+                true,
+            ),
+        )
+        .await
+        .expect("err timeout");
+        assert_eq!(err_res.status, 502);
+        assert_eq!(err_res.header("content-type"), Some("application/json"));
+        let err_body = err_res
+            .body
+            .into_http_body()
+            .collect()
+            .await
+            .expect("collect")
+            .to_bytes();
+        let err_text = String::from_utf8_lossy(&err_body);
+        assert!(err_text.contains("Upstream answered HTTP 502"));
+
+        handle.abort();
     }
 }
