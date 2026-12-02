@@ -1660,17 +1660,13 @@ pub fn is_public_passthrough_url(raw: &str) -> bool {
         }
         Some(url::Host::Domain(host)) => {
             let low = host.trim_end_matches('.').to_ascii_lowercase();
-            if low.is_empty()
+            !(low.is_empty()
                 || low == "localhost"
                 || low.ends_with(".localhost")
                 || low.ends_with(".local")
                 || low.ends_with(".lan")
                 || low.ends_with(".home.arpa")
-                || !low.contains('.')
-            {
-                return false;
-            }
-            true
+                || !low.contains('.'))
         }
         None => false,
     }
