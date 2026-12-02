@@ -899,10 +899,13 @@ struct PooledConn {
 /// through `crate::ssrf::resolve_guarded` (re-validating cached IPs via `refused_ip` before
 /// use). Because each pool has a fixed `allow_private` flag, it can never share sockets with
 /// unguarded requests or cross `allow_private` boundaries.
+type DnsCacheKey = (String, u16);
+type DnsCacheEntry = (Vec<SocketAddr>, Instant);
+
 pub(crate) struct GuardedHttpPool {
     allow_private: bool,
     idle: Mutex<HashMap<PoolKey, VecDeque<PooledConn>>>,
-    dns_cache: Mutex<HashMap<(String, u16), (Vec<SocketAddr>, Instant)>>,
+    dns_cache: Mutex<HashMap<DnsCacheKey, DnsCacheEntry>>,
 }
 
 pub(crate) struct PoolRecycle {
@@ -1912,12 +1915,14 @@ impl VirtualWebmSession {
                 let out = hit.clone();
                 cache.entries.push_back((k, hit));
                 Mode::Hit(out)
-            } else if cache.inflight.contains_key(&upstream_start) {
-                Mode::Inflight
-            } else {
+            } else if let std::collections::hash_map::Entry::Vacant(e) =
+                cache.inflight.entry(upstream_start)
+            {
                 let (bcast_tx, _) = broadcast::channel(1);
-                cache.inflight.insert(upstream_start, bcast_tx.clone());
+                e.insert(bcast_tx.clone());
                 Mode::ColdFetch(bcast_tx)
+            } else {
+                Mode::Inflight
             }
         };
 
