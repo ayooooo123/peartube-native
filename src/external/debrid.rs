@@ -944,9 +944,7 @@ async fn resolve_with_provider(
                     .and_then(Value::as_str)
                     .map(str::to_owned)
                     .unwrap_or_else(|| format!("TorBox add failed ({})", add.status));
-                if add.status == 404
-                    || add_error_code.eq_ignore_ascii_case("DOWNLOAD_NOT_CACHED")
-                {
+                if add.status == 404 || add_error_code.eq_ignore_ascii_case("DOWNLOAD_NOT_CACHED") {
                     return Err(ExternalError::with_code(502, "NOT_CACHED", msg));
                 }
                 return Err(ExternalError::bad_gateway(msg));
