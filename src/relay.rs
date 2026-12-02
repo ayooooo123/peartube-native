@@ -225,8 +225,12 @@ impl Relay {
                 let ext = external.clone();
                 let disc = discover.clone();
                 Arc::new(move |raw_url: &str| {
-                    let parsed = url::Url::parse(raw_url).ok()?;
-                    let path = parsed.path();
+                    let path_owned = url::Url::parse(raw_url)
+                        .map(|u| u.path().to_owned())
+                        .unwrap_or_else(|_| {
+                            raw_url.split('?').next().unwrap_or(raw_url).to_owned()
+                        });
+                    let path = path_owned.as_str();
                     if let Some(tok) = path.strip_prefix("/v1/external/stream/") {
                         let (url, filename, _size) = ext.direct_stream_info(tok)?;
                         let ct = crate::external::proxy::guess_content_type(&filename).to_owned();
@@ -235,15 +239,24 @@ impl Relay {
                             content_type: Some(ct),
                             filename: Some(filename),
                             is_hls: false,
+                            ..Default::default()
                         });
                     }
                     if let Some(tok) = path.strip_prefix("/v1/discover/stream/") {
-                        let (url, ct, is_hls) = disc.direct_stream_info(tok)?;
+                        let meta = disc.describe_stream_token(tok)?;
                         return Some(crate::cast::chromecast::DirectStreamInfo {
-                            url,
-                            content_type: (!ct.is_empty()).then_some(ct),
+                            url: meta.url.unwrap_or_default(),
+                            content_type: (!meta.content_type.is_empty())
+                                .then_some(meta.content_type),
                             filename: None,
-                            is_hls,
+                            is_hls: meta.hls,
+                            container: (!meta.container.is_empty()).then_some(meta.container),
+                            vcodec: meta.video,
+                            acodec: meta.audio,
+                            height: (meta.height > 0).then_some(meta.height),
+                            title: (!meta.title.is_empty()).then_some(meta.title),
+                            source: (!meta.source.is_empty()).then_some(meta.source),
+                            kind: (!meta.kind.is_empty()).then_some(meta.kind),
                         });
                     }
                     None

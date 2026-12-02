@@ -34,6 +34,7 @@ use crate::discover_platforms::{
 };
 use crate::discover_video::{
     DiscoverCreatorOps, DiscoverVideo, DiscoverVideoConfig, FollowedCreatorInfo,
+    StreamTokenMetadata,
 };
 use crate::external::proxy::StreamProxyResponse;
 use crate::http::{DiscoverBridge, HttpError};
@@ -245,6 +246,12 @@ impl DiscoverHost {
     /// require proxy-only muxing or custom request headers.
     pub fn direct_stream_info(&self, token: &str) -> Option<(String, String, bool)> {
         self.video.direct_stream_info(token)
+    }
+
+    /// Return rich metadata (container, codecs, HLS flag, contentType, title, source, kind, and
+    /// optional passthrough URL) for an active `/v1/discover/stream/<token>`.
+    pub fn describe_stream_token(&self, token: &str) -> Option<StreamTokenMetadata> {
+        self.video.describe_stream_token(token)
     }
 
     fn lock_state(&self) -> std::sync::MutexGuard<'_, State> {
@@ -2097,6 +2104,10 @@ impl DiscoverBridge for DiscoverHost {
         token: &'a str,
     ) -> BoxFuture<'a, StreamProxyResponse> {
         Box::pin(async move { self.video.serve_subtitle(method, token).await })
+    }
+
+    fn describe_stream_token(&self, token: &str) -> Option<StreamTokenMetadata> {
+        self.video.describe_stream_token(token)
     }
 }
 

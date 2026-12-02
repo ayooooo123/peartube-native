@@ -44,10 +44,6 @@ use std::fmt;
 pub use chromecast::{ChromecastDevice, ChromecastManager, ChromecastPlayError};
 pub use controller::{CastController, ControllerOptions};
 pub use device_profile::{DeviceProfile, profile_for_device};
-pub use source_resolver::{
-    FormatCandidate, FormatSummary, NOT_PLAYABLE_ERROR, ResolveError, ResolvedRendition,
-    resolve_for_profile,
-};
 pub use disk::{free_disk_bytes, reclaim_low_disk_receiver_storage, resolve_peer_storage};
 pub use pairing::{
     PairLimiter, ReceiverIdentity, code_from_bytes, generate_pair_code, normalize_pair_code,
@@ -57,6 +53,10 @@ pub use receiver::{Receiver, ReceiverOptions, cast_lan_topic};
 pub use records::{
     DiscoveredReceiver, ListedReceiver, SavedReceiver, SavedReceivers, list_receivers,
     receiver_target,
+};
+pub use source_resolver::{
+    FormatCandidate, FormatSummary, NOT_PLAYABLE_ERROR, ResolveError, ResolvedRendition,
+    resolve_for_profile,
 };
 pub use state::{CastState, Plan};
 

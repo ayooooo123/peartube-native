@@ -694,10 +694,13 @@ pub fn build_virtual_webm_layout(
         let mut video_cues = Vec::with_capacity(video_parsed.clusters.len());
         let mut next_segments = Vec::with_capacity(chunks.len());
         let seg_data_offset = ebml_el.len() as u64 + seg_id_buf.len() as u64 + 8;
+        let mut last_audio_rel_pos: Option<u64> = None;
 
         for c in &chunks {
-            if c.kind == SegmentKind::Video {
-                video_cues.push((c.time, rel_cursor));
+            if c.kind == SegmentKind::Audio {
+                last_audio_rel_pos = Some(rel_cursor);
+            } else {
+                video_cues.push((c.time, last_audio_rel_pos.unwrap_or(rel_cursor)));
             }
             let virt_start = seg_data_offset + rel_cursor;
             next_segments.push(VirtualSegment {
@@ -1272,6 +1275,32 @@ struct UpstreamState {
     pool: Arc<GuardedHttpPool>,
 }
 
+/// Build the upstream URL and whether to slice via GoogleVideo `&range=start-end` query parameter
+/// instead of an HTTP `Range:` header (which GoogleVideo throttles or drops on mid-file seeks).
+pub fn build_range_request_target(raw_url: &str, start: u64, end: u64) -> (String, bool) {
+    if let Ok(mut parsed) = Url::parse(raw_url)
+        && let Some(host) = parsed.host_str()
+        && host.to_ascii_lowercase().ends_with(".googlevideo.com")
+        && parsed.path().contains("/videoplayback")
+    {
+        let existing: Vec<(String, String)> = parsed
+            .query_pairs()
+            .filter(|(k, _)| k != "range")
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        {
+            let mut qp = parsed.query_pairs_mut();
+            qp.clear();
+            for (k, v) in existing {
+                qp.append_pair(&k, &v);
+            }
+            qp.append_pair("range", &format!("{start}-{end}"));
+        }
+        return (parsed.to_string(), true);
+    }
+    (raw_url.to_owned(), false)
+}
+
 impl UpstreamState {
     fn current_url(&self, is_video: bool) -> String {
         let guard = self.urls.lock().unwrap_or_else(|e| e.into_inner());
@@ -1318,9 +1347,12 @@ impl UpstreamState {
         let mut refreshed = false;
 
         while cursor <= end {
-            let url = self.current_url(is_video);
+            let raw_url = self.current_url(is_video);
+            let (url, use_query_range) = build_range_request_target(&raw_url, cursor, end);
             let mut req_headers = self.headers.clone();
-            upsert_header(&mut req_headers, "range", format!("bytes={cursor}-{end}"));
+            if !use_query_range {
+                upsert_header(&mut req_headers, "range", format!("bytes={cursor}-{end}"));
+            }
 
             let up = match self
                 .pool
@@ -1354,9 +1386,15 @@ impl UpstreamState {
                 attempt += 1;
                 continue;
             }
-            if !(200..300).contains(&up.status) {
+            let unexpected_full_200 = cursor > 0 && !use_query_range && up.status == 200;
+            if !(200..300).contains(&up.status) || unexpected_full_200 {
                 let st = up.status;
                 drop(up);
+                if unexpected_full_200 && attempt < self.retry_delays_ms.len() {
+                    tokio::time::sleep(Duration::from_millis(self.retry_delays_ms[attempt])).await;
+                    attempt += 1;
+                    continue;
+                }
                 return Err(VirtualWebmError::new(
                     st,
                     format!("Upstream answered HTTP {st}"),
@@ -1710,13 +1748,16 @@ impl VirtualWebmSession {
         let mut refreshed = false;
 
         while cursor <= slice_end && !tx.is_closed() {
-            let url = self.upstream.current_url(true);
+            let raw_url = self.upstream.current_url(true);
+            let (url, use_query_range) = build_range_request_target(&raw_url, cursor, slice_end);
             let mut req_headers = self.upstream.headers.clone();
-            upsert_header(
-                &mut req_headers,
-                "range",
-                format!("bytes={cursor}-{slice_end}"),
-            );
+            if !use_query_range {
+                upsert_header(
+                    &mut req_headers,
+                    "range",
+                    format!("bytes={cursor}-{slice_end}"),
+                );
+            }
 
             let up = match self
                 .upstream
@@ -1760,7 +1801,8 @@ impl VirtualWebmSession {
                 attempt += 1;
                 continue;
             }
-            if !(200..300).contains(&up.status) {
+            let unexpected_full_200 = cursor > 0 && !use_query_range && up.status == 200;
+            if !(200..300).contains(&up.status) || unexpected_full_200 {
                 let st = up.status;
                 drop(up);
                 return Err(io::Error::other(format!(
@@ -1839,6 +1881,34 @@ impl VirtualWebmSession {
         Ok(())
     }
 
+    fn prefetch_range_audio(self: &Arc<Self>, start_cursor: u64, range_end: u64) {
+        let mut pref_cursor = start_cursor;
+        let mut pref_count = 0usize;
+        while pref_cursor <= range_end && pref_count < 3 {
+            let Some(p_idx) = self.find_segment_index(pref_cursor) else {
+                break;
+            };
+            let p_seg = &self.layout.segments[p_idx];
+            if p_seg.kind == SegmentKind::Audio {
+                let key = p_seg.upstream_start;
+                let size = p_seg.size;
+                let already = {
+                    let guard = self.audio_cache.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.entries.iter().any(|(k, _)| *k == key)
+                        || guard.inflight.contains_key(&key)
+                };
+                if !already {
+                    let sess = Arc::clone(self);
+                    tokio::spawn(async move {
+                        let _ = sess.read_patched_audio_cluster(key, size).await;
+                    });
+                }
+                pref_count += 1;
+            }
+            pref_cursor = p_seg.virt_end + 1;
+        }
+    }
+
     async fn stream_range(
         self: &Arc<Self>,
         range: ParsedRange,
@@ -1857,6 +1927,9 @@ impl VirtualWebmSession {
             }
             cursor = hdr_end;
         }
+
+        // Prefetch up to 3 audio clusters touched by this range so video streaming overlaps with audio fetches.
+        self.prefetch_range_audio(cursor, range.end);
 
         while cursor <= range.end && !tx.is_closed() {
             let Some(idx) = self.find_segment_index(cursor) else {
@@ -1886,6 +1959,9 @@ impl VirtualWebmSession {
                     }
                 }
                 SegmentKind::Video => {
+                    if !tx.is_closed() {
+                        self.prefetch_upcoming(idx);
+                    }
                     if let Some(cluster) = self.cached_video_cluster(seg.upstream_start) {
                         let s = (local_start as usize).min(cluster.len());
                         let e = ((local_end as usize) + 1).min(cluster.len());
@@ -2824,5 +2900,65 @@ mod tests {
         .err()
         .expect("link-local must always be refused");
         assert_eq!(err_link_local.status, 403);
+    }
+
+    #[test]
+    fn build_layout_aligns_cues_to_covering_audio_and_builds_googlevideo_range_target() {
+        let v_c0 = make_cluster(0, 0x11, 24, false);
+        let v_c5 = make_cluster(5_000, 0x22, 24, false);
+        let v_c10 = make_cluster(10_000, 0x33, 24, false);
+        let v_c15 = make_cluster(15_000, 0x44, 24, false);
+        let a_c0 = make_cluster(0, 0xaa, 16, false);
+        let a_c10 = make_cluster(10_000, 0xbb, 16, false);
+
+        let (v_file, v_idx_end) = make_synthetic_webm(
+            3001,
+            &[(0, v_c0), (5_000, v_c5), (10_000, v_c10), (15_000, v_c15)],
+        );
+        let (a_file, a_idx_end) = make_synthetic_webm(3002, &[(0, a_c0), (10_000, a_c10)]);
+
+        let v_parsed =
+            parse_webm_init_and_cues(&v_file[..=v_idx_end as usize], v_file.len() as u64)
+                .expect("parse video");
+        let a_parsed =
+            parse_webm_init_and_cues(&a_file[..=a_idx_end as usize], a_file.len() as u64)
+                .expect("parse audio");
+        let layout = build_virtual_webm_layout(&v_parsed, &a_parsed, &[]).expect("build layout");
+
+        let parsed_out =
+            parse_webm_init_and_cues(&layout.header_buf, layout.total_bytes).expect("parse output");
+        let audio0 = layout
+            .segments
+            .iter()
+            .find(|s| s.kind == SegmentKind::Audio && s.time == 0)
+            .expect("audio@0");
+        let audio10 = layout
+            .segments
+            .iter()
+            .find(|s| s.kind == SegmentKind::Audio && s.time == 10_000)
+            .expect("audio@10000");
+
+        // Cues at 0 and 5000 both land on audio@0; cues at 10000 and 15000 land on audio@10000.
+        assert_eq!(parsed_out.clusters.len(), 2);
+        assert_eq!(parsed_out.clusters[0].start, audio0.virt_start);
+        assert_eq!(parsed_out.clusters[1].start, audio10.virt_start);
+
+        let (gv_url, gv_query) = build_range_request_target(
+            "https://rr3---sn-ab5l6nzy.googlevideo.com/videoplayback?expire=999&itag=248&range=0-100",
+            1024,
+            4095,
+        );
+        assert!(gv_query);
+        assert!(gv_url.contains("range=1024-4095"));
+        assert_eq!(
+            gv_url.matches("range=").count(),
+            1,
+            "existing range query param must be replaced cleanly"
+        );
+
+        let (local_url, local_query) =
+            build_range_request_target("http://127.0.0.1:8174/video.webm", 1024, 4095);
+        assert!(!local_query);
+        assert_eq!(local_url, "http://127.0.0.1:8174/video.webm");
     }
 }

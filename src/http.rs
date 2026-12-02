@@ -334,6 +334,13 @@ pub trait DiscoverBridge: Send + Sync {
             }
         })
     }
+    fn describe_stream_token(
+        &self,
+        token: &str,
+    ) -> Option<crate::discover_video::StreamTokenMetadata> {
+        let _ = token;
+        None
+    }
 }
 
 /// Everything the app reads off `state` besides the node.
@@ -499,7 +506,10 @@ impl<N: Node> Api<N> {
         self.cast.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    pub fn set_chromecast(&self, chromecast: Option<Arc<crate::cast::chromecast::ChromecastManager>>) {
+    pub fn set_chromecast(
+        &self,
+        chromecast: Option<Arc<crate::cast::chromecast::ChromecastManager>>,
+    ) {
         *self.chromecast.lock().unwrap_or_else(|e| e.into_inner()) = chromecast;
     }
 
@@ -1884,7 +1894,8 @@ impl<N: Node> Api<N> {
                 return Ok(Some(chromecast.status().await));
             }
             if *method == Method::POST && path == "/v1/chromecast/play" {
-                let body = self.read_body(req.body).await?;
+                let mut body = self.read_body(req.body).await?;
+                self.enrich_chromecast_play_body(&mut body);
                 let origin = Self::request_origin(req.headers, req.remote);
                 return chromecast
                     .play(&body, origin.as_deref())
@@ -2809,6 +2820,74 @@ impl<N: Node> Api<N> {
             return Ok(Some(value(external.title_detail(&id, &type_hint).await?)?));
         }
         Ok(None)
+    }
+    fn enrich_chromecast_play_body(&self, body: &mut Value) {
+        let Some(disc) = self.options.discover.as_ref() else {
+            return;
+        };
+        let Some(obj) = body.as_object_mut() else {
+            return;
+        };
+        if obj.contains_key("formats")
+            || obj.contains_key("streamingData")
+            || obj.contains_key("adaptiveFormats")
+        {
+            return;
+        }
+        let has_str = |k: &str| {
+            obj.get(k)
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty())
+        };
+        if has_str("contentType")
+            || has_str("mimeType")
+            || has_str("container")
+            || has_str("vcodec")
+            || has_str("video")
+            || has_str("acodec")
+            || has_str("audio")
+            || obj.get("hls").and_then(Value::as_bool) == Some(true)
+        {
+            return;
+        }
+        let has_title = has_str("title");
+        let raw_url = obj
+            .get("url")
+            .or_else(|| obj.get("mediaUrl"))
+            .or_else(|| obj.get("streamUrl"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let path_owned = Url::parse(raw_url)
+            .map(|u| u.path().to_owned())
+            .unwrap_or_else(|_| raw_url.split('?').next().unwrap_or(raw_url).to_owned());
+        let Some(tok) = discover_stream_token(&path_owned) else {
+            return;
+        };
+        let Some(meta) = disc.describe_stream_token(tok) else {
+            return;
+        };
+        obj.insert("contentType".to_owned(), Value::String(meta.content_type));
+        obj.insert("container".to_owned(), Value::String(meta.container));
+        obj.insert("hls".to_owned(), Value::Bool(meta.hls));
+        obj.insert("kind".to_owned(), Value::String(meta.kind));
+        if !meta.source.is_empty() {
+            obj.insert("source".to_owned(), Value::String(meta.source));
+        }
+        if let Some(v) = meta.video {
+            obj.insert("vcodec".to_owned(), Value::String(v));
+        } else {
+            obj.insert("vcodec".to_owned(), Value::String("none".to_owned()));
+        }
+        if let Some(a) = meta.audio {
+            obj.insert("acodec".to_owned(), Value::String(a));
+        }
+        if meta.height > 0 && !obj.contains_key("height") {
+            obj.insert("height".to_owned(), Value::from(meta.height));
+        }
+        if !has_title && !meta.title.is_empty() {
+            obj.insert("title".to_owned(), Value::String(meta.title));
+        }
     }
 }
 

@@ -914,7 +914,10 @@ pub fn parse_mdns_googlecast_packet(
         let Some(host_ip) = host_ip else {
             continue;
         };
-        let port = srv.map(|s| s.port).filter(|&p| p > 0).unwrap_or(DEFAULT_CAST_PORT);
+        let port = srv
+            .map(|s| s.port)
+            .filter(|&p| p > 0)
+            .unwrap_or(DEFAULT_CAST_PORT);
         let instance = target
             .without(&domain)
             .map(|n| n.to_string())
@@ -1314,7 +1317,12 @@ fn lan_ip_for_peer(host: &str, port: u16) -> Option<String> {
     Some(ip.to_string())
 }
 
-fn bridge_full(status: StatusCode, ct: &str, body: &'static str, head_only: bool) -> Response<BridgeBody> {
+fn bridge_full(
+    status: StatusCode,
+    ct: &str,
+    body: &'static str,
+    head_only: bool,
+) -> Response<BridgeBody> {
     let len = body.len().to_string();
     let payload = if head_only {
         Full::new(Bytes::new())
@@ -1328,7 +1336,10 @@ fn bridge_full(status: StatusCode, ct: &str, body: &'static str, head_only: bool
         .header("access-control-allow-origin", "*")
         .header("access-control-allow-methods", "GET, HEAD, OPTIONS")
         .header("access-control-allow-headers", "range, content-type")
-        .header("access-control-expose-headers", "content-length, content-range, accept-ranges")
+        .header(
+            "access-control-expose-headers",
+            "content-length, content-range, accept-ranges",
+        )
         .body(payload.map_err(|never| match never {}).boxed_unsync())
         .expect("static bridge response")
 }
@@ -1342,12 +1353,22 @@ async fn handle_bridge_req(
         return bridge_full(StatusCode::NO_CONTENT, "text/plain", "", true);
     }
     if !matches!(method, Method::GET | Method::HEAD) {
-        return bridge_full(StatusCode::METHOD_NOT_ALLOWED, "text/plain", "Method Not Allowed", false);
+        return bridge_full(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "text/plain",
+            "Method Not Allowed",
+            false,
+        );
     }
     let head_only = method == Method::HEAD;
     let path = req.uri().path();
     if path == "/v1/chromecast/receiver" || path == "/v1/chromecast/receiver.html" {
-        return bridge_full(StatusCode::OK, "text/html; charset=utf-8", RECEIVER_HTML, head_only);
+        return bridge_full(
+            StatusCode::OK,
+            "text/html; charset=utf-8",
+            RECEIVER_HTML,
+            head_only,
+        );
     }
     if path == "/v1/chromecast/receiver.js" {
         return bridge_full(
@@ -1388,7 +1409,11 @@ async fn handle_bridge_req(
             );
         if head_only {
             return builder
-                .body(Full::new(Bytes::new()).map_err(|never| match never {}).boxed_unsync())
+                .body(
+                    Full::new(Bytes::new())
+                        .map_err(|never| match never {})
+                        .boxed_unsync(),
+                )
                 .expect("transcode head response");
         }
         let mut cmd = tokio::process::Command::new(&ffmpeg_bin);
@@ -1483,12 +1508,28 @@ async fn handle_bridge_req(
     }
     let target_url = active_route.target_url;
     let mut up_headers = Vec::new();
-    if let Some(range) = req.headers().get(hyper::header::RANGE).and_then(|v| v.to_str().ok()) {
+    if let Some(range) = req
+        .headers()
+        .get(hyper::header::RANGE)
+        .and_then(|v| v.to_str().ok())
+    {
         up_headers.push(("range".to_owned(), range.to_owned()));
     }
-    let Ok(up) = open_upstream_stream(&target_url, method, up_headers, Duration::from_secs(20), true).await
+    let Ok(up) = open_upstream_stream(
+        &target_url,
+        method,
+        up_headers,
+        Duration::from_secs(20),
+        true,
+    )
+    .await
     else {
-        return bridge_full(StatusCode::BAD_GATEWAY, "text/plain", "Upstream unavailable", head_only);
+        return bridge_full(
+            StatusCode::BAD_GATEWAY,
+            "text/plain",
+            "Upstream unavailable",
+            head_only,
+        );
     };
     let status = StatusCode::from_u16(up.status).unwrap_or(StatusCode::BAD_GATEWAY);
     let mut builder = Response::builder()
@@ -1496,7 +1537,10 @@ async fn handle_bridge_req(
         .header("access-control-allow-origin", "*")
         .header("access-control-allow-methods", "GET, HEAD, OPTIONS")
         .header("access-control-allow-headers", "range, content-type")
-        .header("access-control-expose-headers", "content-length, content-range, accept-ranges")
+        .header(
+            "access-control-expose-headers",
+            "content-length, content-range, accept-ranges",
+        )
         .header("accept-ranges", "bytes");
     for name in ["content-type", "content-length", "content-range"] {
         if let Some(val) = up.header(name) {
@@ -1506,7 +1550,11 @@ async fn handle_bridge_req(
     if head_only {
         drop(up.body);
         return builder
-            .body(Full::new(Bytes::new()).map_err(|never| match never {}).boxed_unsync())
+            .body(
+                Full::new(Bytes::new())
+                    .map_err(|never| match never {})
+                    .boxed_unsync(),
+            )
             .expect("bridge head response");
     }
     let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, io::Error>>(8);
@@ -1553,14 +1601,21 @@ async fn probe_loopback_content_type(url: &str) -> Option<String> {
 // Direct URL Passthrough Helpers
 // ---------------------------------------------------------------------------
 
-/// Direct upstream stream metadata unwrapped from an internal loopback proxy token
+/// Direct upstream stream metadata unwrapped from an internal stream proxy token
 /// (`/v1/external/stream/<token>` or `/v1/discover/stream/<token>`).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct DirectStreamInfo {
     pub url: String,
     pub content_type: Option<String>,
     pub filename: Option<String>,
     pub is_hls: bool,
+    pub container: Option<String>,
+    pub vcodec: Option<String>,
+    pub acodec: Option<String>,
+    pub height: Option<u32>,
+    pub title: Option<String>,
+    pub source: Option<String>,
+    pub kind: Option<String>,
 }
 
 /// Callback that unwraps an internal loopback stream proxy URL to its direct public upstream URL
@@ -1605,17 +1660,13 @@ pub fn is_public_passthrough_url(raw: &str) -> bool {
         }
         Some(url::Host::Domain(host)) => {
             let low = host.trim_end_matches('.').to_ascii_lowercase();
-            if low.is_empty()
+            !(low.is_empty()
                 || low == "localhost"
                 || low.ends_with(".localhost")
                 || low.ends_with(".local")
                 || low.ends_with(".lan")
                 || low.ends_with(".home.arpa")
-                || !low.contains('.')
-            {
-                return false;
-            }
-            true
+                || !low.contains('.'))
         }
         None => false,
     }
@@ -1703,20 +1754,58 @@ fn infer_hints_from_filename(name: &str) -> FilenameHints {
     hints
 }
 
-fn apply_direct_info(candidate: &mut FormatCandidate, info: &DirectStreamInfo) {
-    candidate.url = info.url.clone();
+fn apply_direct_info(
+    candidate: &mut FormatCandidate,
+    info: &DirectStreamInfo,
+    rewrite_url: bool,
+    authoritative: bool,
+) {
+    if rewrite_url && !info.url.is_empty() {
+        candidate.url = info.url.clone();
+    }
     if info.is_hls {
         candidate.is_hls = true;
         candidate.container = "ts".to_owned();
         candidate.mime_type = "application/x-mpegURL".to_owned();
     }
+    if let Some(cont) = info.container.as_deref().filter(|s| !s.is_empty())
+        && (authoritative || candidate.container.is_empty())
+    {
+        candidate.container =
+            normalize_container(Some(cont), None, &candidate.url, candidate.is_hls);
+    }
     if let Some(ct) = info.content_type.as_deref().filter(|s| !s.is_empty()) {
-        if candidate.mime_type.is_empty() {
+        if authoritative || candidate.mime_type.is_empty() {
             candidate.mime_type = ct.to_owned();
         }
-        if candidate.container.is_empty() {
-            candidate.container = normalize_container(None, Some(ct), &candidate.url, candidate.is_hls);
+        if (authoritative && info.container.is_none()) || candidate.container.is_empty() {
+            candidate.container =
+                normalize_container(None, Some(ct), &candidate.url, candidate.is_hls);
         }
+    }
+    let is_audio_ct = info
+        .content_type
+        .as_deref()
+        .is_some_and(|ct| ct.trim().to_ascii_lowercase().starts_with("audio/"));
+    if authoritative {
+        if info.vcodec.is_some() || is_audio_ct {
+            candidate.vcodec = info.vcodec.clone();
+        }
+        if info.acodec.is_some() {
+            candidate.acodec = info.acodec.clone();
+        }
+    } else {
+        if candidate.vcodec.is_none() {
+            candidate.vcodec = info.vcodec.clone();
+        }
+        if candidate.acodec.is_none() {
+            candidate.acodec = info.acodec.clone();
+        }
+    }
+    if let Some(h) = info.height.filter(|&h| h > 0)
+        && (authoritative || candidate.height == 0)
+    {
+        candidate.height = h;
     }
     if let Some(fname) = info.filename.as_deref().filter(|s| !s.is_empty()) {
         let hints = infer_hints_from_filename(fname);
@@ -1726,10 +1815,10 @@ fn apply_direct_info(candidate: &mut FormatCandidate, info: &DirectStreamInfo) {
         if let Some(mime) = hints.mime_type {
             candidate.mime_type = mime;
         }
-        if candidate.vcodec.is_none() {
+        if (authoritative || candidate.vcodec.is_none()) && hints.vcodec.is_some() {
             candidate.vcodec = hints.vcodec;
         }
-        if candidate.acodec.is_none() {
+        if (authoritative || candidate.acodec.is_none()) && hints.acodec.is_some() {
             candidate.acodec = hints.acodec;
         }
         if candidate.height == 0
@@ -1908,7 +1997,10 @@ impl ChromecastManager {
         }
     }
 
-    fn resolve_target_device(&self, params: &Value) -> Result<ChromecastDevice, ChromecastPlayError> {
+    fn resolve_target_device(
+        &self,
+        params: &Value,
+    ) -> Result<ChromecastDevice, ChromecastPlayError> {
         let device_id = params
             .get("deviceId")
             .or_else(|| params.get("id"))
@@ -1974,7 +2066,10 @@ impl ChromecastManager {
                 online: true,
             }
         } else if device_id.is_some() {
-            return Err(ChromecastPlayError::other(404, "Chromecast device not found"));
+            return Err(ChromecastPlayError::other(
+                404,
+                "Chromecast device not found",
+            ));
         } else {
             return Err(ChromecastPlayError::other(
                 400,
@@ -1996,6 +2091,89 @@ impl ChromecastManager {
         Ok(device)
     }
 
+    async fn resolve_single_url_candidate(
+        &self,
+        params: &Value,
+        raw_url: &str,
+        request_origin: Option<&str>,
+        fallback_urls: &mut HashMap<String, String>,
+    ) -> (FormatCandidate, Option<String>) {
+        let non_empty = |key: &str| -> Option<&str> {
+            params
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        };
+        let explicit_ct = non_empty("contentType").or_else(|| non_empty("mimeType"));
+        let explicit_vc = non_empty("vcodec").or_else(|| non_empty("video"));
+        let explicit_ac = non_empty("acodec")
+            .or_else(|| non_empty("audio"))
+            .or_else(|| non_empty("audioCodec"));
+        let explicit_container = non_empty("container");
+        let explicit_hls = params
+            .get("hls")
+            .or_else(|| params.get("isHls"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let explicit_meta = explicit_ct.is_some()
+            || explicit_vc.is_some()
+            || explicit_ac.is_some()
+            || explicit_container.is_some()
+            || explicit_hls;
+
+        let token_info = self
+            .direct_resolver
+            .as_ref()
+            .and_then(|resolve| resolve(raw_url));
+
+        let effective_url = if raw_url.starts_with('/')
+            && let Some(origin) = request_origin
+        {
+            format!("{}{raw_url}", origin.trim_end_matches('/'))
+        } else {
+            raw_url.to_owned()
+        };
+
+        let probed_ct = if token_info.is_none() && !explicit_meta {
+            probe_loopback_content_type(&effective_url).await
+        } else {
+            None
+        };
+        let ct = explicit_ct.or(probed_ct.as_deref());
+        let h = params
+            .get("height")
+            .and_then(Value::as_u64)
+            .map(|n| n as u32);
+        let mut cand = candidate_from_direct_url(&effective_url, ct, explicit_vc, explicit_ac, h);
+        if explicit_hls {
+            cand.is_hls = true;
+            cand.container = "ts".to_owned();
+            if explicit_ct.is_none() {
+                cand.mime_type = "application/x-mpegURL".to_owned();
+            }
+        }
+        if let Some(cont) = explicit_container {
+            cand.container = normalize_container(Some(cont), ct, &cand.url, cand.is_hls);
+            if cand.container == "ts"
+                && (cont.eq_ignore_ascii_case("hls") || cont.eq_ignore_ascii_case("m3u8"))
+            {
+                cand.is_hls = true;
+            }
+        }
+
+        let mut token_title = None;
+        if let Some(info) = token_info {
+            let passthrough = !info.url.is_empty() && is_public_passthrough_url(&info.url);
+            if passthrough {
+                fallback_urls.insert(info.url.clone(), effective_url);
+            }
+            token_title = info.title.clone().filter(|t| !t.trim().is_empty());
+            apply_direct_info(&mut cand, &info, passthrough, !explicit_meta);
+        }
+        (cand, token_title)
+    }
+
     /// Resolve a playable stream for the target Chromecast's capability profile and start playback.
     ///
     /// Fails closed with `ChromecastPlayError::Incompatible` (HTTP 422) BEFORE opening TLS or
@@ -2008,6 +2186,7 @@ impl ChromecastManager {
         let device = self.resolve_target_device(params)?;
 
         let mut fallback_urls: HashMap<String, String> = HashMap::new();
+        let mut token_title: Option<String> = None;
         let mut candidates = if params.get("formats").is_some()
             || params.get("streamingData").is_some()
             || params.get("adaptiveFormats").is_some()
@@ -2021,57 +2200,32 @@ impl ChromecastManager {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            let direct_hint = if url_is_loopback(url) {
-                self.direct_resolver
-                    .as_ref()
-                    .and_then(|resolve| resolve(url))
-                    .filter(|info| is_public_passthrough_url(&info.url))
-            } else {
-                None
-            };
-            let probed_ct = if direct_hint.is_none()
-                && params
-                    .get("contentType")
-                    .or_else(|| params.get("mimeType"))
-                    .and_then(Value::as_str)
-                    .is_none()
-            {
-                probe_loopback_content_type(url).await
-            } else {
-                None
-            };
-            let ct = params
-                .get("contentType")
-                .or_else(|| params.get("mimeType"))
-                .and_then(Value::as_str)
-                .or(probed_ct.as_deref());
-            let vc = params.get("vcodec").and_then(Value::as_str);
-            let ac = params.get("acodec").and_then(Value::as_str);
-            let h = params
-                .get("height")
-                .and_then(Value::as_u64)
-                .map(|n| n as u32);
-            let mut cand = candidate_from_direct_url(url, ct, vc, ac, h);
-            if let Some(info) = direct_hint {
-                fallback_urls.insert(info.url.clone(), url.to_owned());
-                apply_direct_info(&mut cand, &info);
-            }
+            let (cand, title_hint) = self
+                .resolve_single_url_candidate(params, url, request_origin, &mut fallback_urls)
+                .await;
+            token_title = title_hint;
             vec![cand]
         } else {
-            return Err(ChromecastPlayError::other(400, "url or formats is required"));
+            return Err(ChromecastPlayError::other(
+                400,
+                "url or formats is required",
+            ));
         };
 
-        // Unwrap loopback proxy tokens inside multi-format ladders too (e.g. Discover Video
+        // Unwrap proxy tokens inside multi-format ladders too (e.g. Discover Video
         // Rumble/MP4/HLS qualities) so compatible public streams pass directly to the TV.
         if let Some(resolve) = &self.direct_resolver {
             for cand in &mut candidates {
-                if url_is_loopback(&cand.url)
-                    && let Some(info) = resolve(&cand.url)
-                    && is_public_passthrough_url(&info.url)
-                {
-                    let orig = cand.url.clone();
-                    fallback_urls.insert(info.url.clone(), orig);
-                    apply_direct_info(cand, &info);
+                if let Some(info) = resolve(&cand.url) {
+                    let passthrough = !info.url.is_empty() && is_public_passthrough_url(&info.url);
+                    if passthrough {
+                        let orig = cand.url.clone();
+                        fallback_urls.insert(info.url.clone(), orig);
+                    }
+                    if token_title.is_none() {
+                        token_title = info.title.clone().filter(|t| !t.trim().is_empty());
+                    }
+                    apply_direct_info(cand, &info, passthrough, false);
                 }
             }
         }
@@ -2090,7 +2244,9 @@ impl ChromecastManager {
             Err(err) => {
                 let best_src = candidates
                     .iter()
-                    .filter(|c| !c.url.is_empty() && c.height > 0 && c.height <= device.profile.max_height)
+                    .filter(|c| {
+                        !c.url.is_empty() && c.height > 0 && c.height <= device.profile.max_height
+                    })
                     .max_by_key(|c| c.height)
                     .or_else(|| candidates.iter().find(|c| !c.url.is_empty()));
                 if auto_transcode
@@ -2138,8 +2294,9 @@ impl ChromecastManager {
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or("PearTube Stream")
-            .to_owned();
+            .map(str::to_owned)
+            .or(token_title)
+            .unwrap_or_else(|| "PearTube Stream".to_owned());
         let autoplay = params
             .get("autoplay")
             .and_then(Value::as_bool)
@@ -2229,7 +2386,9 @@ impl ChromecastManager {
                         msg.namespace == NS_PROBE
                             && msg
                                 .payload_json()
-                                .and_then(|p| p.get("type").and_then(Value::as_str).map(str::to_owned))
+                                .and_then(|p| {
+                                    p.get("type").and_then(Value::as_str).map(str::to_owned)
+                                })
                                 .as_deref()
                                 == Some("ready")
                     },
@@ -2278,7 +2437,12 @@ impl ChromecastManager {
                     .unwrap_or("receiver rejected launch");
                 return Err(ChromecastPlayError::other(502, reason));
             }
-            (APP_DASHCAST.to_owned(), app.session_id, app.transport_id, true)
+            (
+                APP_DASHCAST.to_owned(),
+                app.session_id,
+                app.transport_id,
+                true,
+            )
         } else {
             let app = client
                 .launch_app(APP_DEFAULT_MEDIA_RECEIVER)
@@ -2511,8 +2675,8 @@ impl ChromecastManager {
 
 #[cfg(test)]
 mod tests {
-    use simple_dns::rdata::{A, PTR, SRV, TXT};
     use simple_dns::ResourceRecord;
+    use simple_dns::rdata::{A, PTR, SRV, TXT};
 
     use super::*;
     use crate::cast::source_resolver::NOT_PLAYABLE_ERROR;
@@ -2555,12 +2719,9 @@ mod tests {
         txt.add_string(&id_kv).unwrap();
         txt.add_string(&fn_kv).unwrap();
         txt.add_string(&md_kv).unwrap();
-        packet.additional_records.push(ResourceRecord::new(
-            full,
-            CLASS::IN,
-            120,
-            RData::TXT(txt),
-        ));
+        packet
+            .additional_records
+            .push(ResourceRecord::new(full, CLASS::IN, 120, RData::TXT(txt)));
         packet.additional_records.push(ResourceRecord::new(
             host,
             CLASS::IN,
@@ -2753,7 +2914,11 @@ mod tests {
                 let status = res.status().as_u16();
                 let headers = res.headers().clone();
                 let bytes = res.into_body().collect().await.unwrap().to_bytes();
-                (status, headers, String::from_utf8_lossy(&bytes).into_owned())
+                (
+                    status,
+                    headers,
+                    String::from_utf8_lossy(&bytes).into_owned(),
+                )
             }
         };
 
@@ -2860,7 +3025,9 @@ mod tests {
         assert!(!is_public_passthrough_url("http://172.16.0.9/file.mp4"));
         assert!(!is_public_passthrough_url("http://169.254.1.1/file.mp4"));
         assert!(!is_public_passthrough_url("http://100.64.0.1/file.mp4"));
-        assert!(!is_public_passthrough_url("http://livingroom.local/video.mp4"));
+        assert!(!is_public_passthrough_url(
+            "http://livingroom.local/video.mp4"
+        ));
         assert!(!is_public_passthrough_url("http://nas/video.mp4"));
         assert!(!is_public_passthrough_url("file:///tmp/movie.mp4"));
     }
@@ -2889,6 +3056,7 @@ mod tests {
                     content_type: Some("video/x-matroska".to_owned()),
                     filename: Some("Movie.2024.2160p.HEVC.mkv".to_owned()),
                     is_hls: false,
+                    ..Default::default()
                 })
             } else {
                 None
@@ -2917,5 +3085,130 @@ mod tests {
             .expect_err("unwrapped 2160p HEVC MKV must fail closed on gen-2");
         assert_eq!(err.status(), 422);
         assert_eq!(mgr.loads_sent(), 0);
+    }
+
+    #[tokio::test]
+    async fn discover_stream_token_metadata_resolves_mp4_hls_and_webm_without_false_422() {
+        let tok_mp4 = "a".repeat(48);
+        let tok_hls = "b".repeat(48);
+        let tok_webm = "c".repeat(48);
+        let t_mp4 = tok_mp4.clone();
+        let t_hls = tok_hls.clone();
+        let t_webm = tok_webm.clone();
+
+        let mgr = ChromecastManager::with_direct_resolver(Arc::new(move |url| {
+            if url.contains(&t_mp4) {
+                Some(DirectStreamInfo {
+                    url: "https://cdn.example.com/video.mp4".to_owned(),
+                    content_type: Some("video/mp4".to_owned()),
+                    filename: None,
+                    is_hls: false,
+                    container: Some("mp4".to_owned()),
+                    vcodec: Some("h264".to_owned()),
+                    acodec: Some("aac".to_owned()),
+                    height: Some(720),
+                    title: Some("Direct MP4 Title".to_owned()),
+                    source: Some("youtube".to_owned()),
+                    kind: Some("http".to_owned()),
+                })
+            } else if url.contains(&t_hls) {
+                Some(DirectStreamInfo {
+                    url: "https://cdn.example.com/chunklist.m3u8".to_owned(),
+                    content_type: Some("application/x-mpegURL".to_owned()),
+                    filename: None,
+                    is_hls: true,
+                    container: Some("ts".to_owned()),
+                    vcodec: Some("h264".to_owned()),
+                    acodec: Some("aac".to_owned()),
+                    height: Some(1080),
+                    title: Some("Rumble HLS Title".to_owned()),
+                    source: Some("rumble".to_owned()),
+                    kind: Some("hls-ts".to_owned()),
+                })
+            } else if url.contains(&t_webm) {
+                Some(DirectStreamInfo {
+                    url: String::new(),
+                    content_type: Some("video/webm".to_owned()),
+                    filename: None,
+                    is_hls: false,
+                    container: Some("webm".to_owned()),
+                    vcodec: Some("vp9".to_owned()),
+                    acodec: Some("opus".to_owned()),
+                    height: Some(1080),
+                    title: Some("YouTube WebM Title".to_owned()),
+                    source: Some("youtube".to_owned()),
+                    kind: Some("virtual-webm".to_owned()),
+                })
+            } else {
+                None
+            }
+        }));
+
+        let mut fallbacks = HashMap::new();
+        let (mp4_cand, mp4_title) = mgr
+            .resolve_single_url_candidate(
+                &json!({ "url": format!("http://192.168.8.10:8174/v1/discover/stream/{tok_mp4}") }),
+                &format!("http://192.168.8.10:8174/v1/discover/stream/{tok_mp4}"),
+                None,
+                &mut fallbacks,
+            )
+            .await;
+        assert_eq!(mp4_title.as_deref(), Some("Direct MP4 Title"));
+        assert_eq!(mp4_cand.url, "https://cdn.example.com/video.mp4");
+        let mp4_gen2 = resolve_for_profile(&[mp4_cand], &DeviceProfile::legacy_cast())
+            .expect("MP4 token must resolve on gen-2 without 422");
+        assert_eq!(mp4_gen2.container, "mp4");
+        assert_eq!(mp4_gen2.content_type, "video/mp4");
+
+        let (hls_cand, hls_title) = mgr
+            .resolve_single_url_candidate(
+                &json!({ "url": format!("/v1/discover/stream/{tok_hls}") }),
+                &format!("/v1/discover/stream/{tok_hls}"),
+                Some("http://192.168.8.10:8174"),
+                &mut fallbacks,
+            )
+            .await;
+        assert_eq!(hls_title.as_deref(), Some("Rumble HLS Title"));
+        assert_eq!(hls_cand.url, "https://cdn.example.com/chunklist.m3u8");
+        assert!(hls_cand.is_hls);
+        let hls_4k =
+            resolve_for_profile(std::slice::from_ref(&hls_cand), &DeviceProfile::ultra_4k())
+                .expect("HLS token must resolve on 4K without 422");
+        assert!(hls_4k.is_hls);
+        assert_eq!(hls_4k.content_type, "application/vnd.apple.mpegurl");
+        assert!(
+            resolve_for_profile(&[hls_cand], &DeviceProfile::legacy_cast()).is_err(),
+            "HLS token must still fail closed on gen-2"
+        );
+
+        let (webm_cand, webm_title) = mgr
+            .resolve_single_url_candidate(
+                &json!({ "url": format!("http://127.0.0.1:8174/v1/discover/stream/{tok_webm}") }),
+                &format!("http://127.0.0.1:8174/v1/discover/stream/{tok_webm}"),
+                None,
+                &mut fallbacks,
+            )
+            .await;
+        assert_eq!(webm_title.as_deref(), Some("YouTube WebM Title"));
+        assert_eq!(
+            webm_cand.url,
+            format!("http://127.0.0.1:8174/v1/discover/stream/{tok_webm}")
+        );
+        assert_eq!(webm_cand.container, "webm");
+        assert_eq!(webm_cand.vcodec.as_deref(), Some("vp9"));
+        assert_eq!(webm_cand.acodec.as_deref(), Some("opus"));
+        assert!(
+            resolve_for_profile(
+                std::slice::from_ref(&webm_cand),
+                &DeviceProfile::legacy_cast()
+            )
+            .is_err(),
+            "VirtualWebm token must not be misclassified as mp4 on gen-2"
+        );
+        let mut webm_profile = DeviceProfile::ultra_4k();
+        webm_profile.containers.push("webm".to_owned());
+        let webm_ok = resolve_for_profile(&[webm_cand], &webm_profile)
+            .expect("VirtualWebm token must resolve on a WebM-capable profile");
+        assert_eq!(webm_ok.container, "webm");
     }
 }
