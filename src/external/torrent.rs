@@ -133,6 +133,188 @@ impl EmbeddedTorrentResolver {
     }
 }
 
+/// Lazy wrapper around `TorrentEngine` that keeps BitTorrent Mainline DHT, UDP `:6771`
+/// Local Service Discovery, and listen sockets completely stopped until the first magnet
+/// is actually resolved, and tears them back down once all sessions end (unless seeding).
+pub struct LazyEmbeddedTorrentResolver {
+    engine: Mutex<Option<Arc<TorrentEngine>>>,
+    lifecycle_gate: tokio::sync::Mutex<()>,
+    base_cfg: Mutex<TorrentEngineConfig>,
+    desired_lsd_enabled: bool,
+}
+
+impl LazyEmbeddedTorrentResolver {
+    pub fn with_lsd_preference(base_cfg: TorrentEngineConfig, desired_lsd_enabled: bool) -> Self {
+        Self {
+            engine: Mutex::new(None),
+            lifecycle_gate: tokio::sync::Mutex::new(()),
+            base_cfg: Mutex::new(base_cfg),
+            desired_lsd_enabled,
+        }
+    }
+
+    pub fn is_started(&self) -> bool {
+        lock(&self.engine).is_some()
+    }
+
+    async fn ensure_engine(&self) -> Result<Arc<TorrentEngine>, ExternalError> {
+        if let Some(eng) = lock(&self.engine).clone() {
+            return Ok(eng);
+        }
+        let _guard = self.lifecycle_gate.lock().await;
+        if let Some(eng) = lock(&self.engine).clone() {
+            return Ok(eng);
+        }
+        let cfg = lock(&self.base_cfg).clone();
+        let eng = TorrentEngine::new(cfg).await.map_err(|e| {
+            ExternalError::bad_gateway(format!("open embedded torrent engine: {e}"))
+        })?;
+        *lock(&self.engine) = Some(Arc::clone(&eng));
+        Ok(eng)
+    }
+
+    async fn stop_if_idle(&self) {
+        let _guard = self.lifecycle_gate.lock().await;
+        let maybe_stop = {
+            let mut slot = lock(&self.engine);
+            let should_stop = slot.as_ref().is_some_and(|eng| {
+                let st = eng.status();
+                st.active_torrents == 0 && !st.seeding_enabled
+            });
+            if should_stop { slot.take() } else { None }
+        };
+        if let Some(eng) = maybe_stop {
+            eng.shutdown().await;
+        }
+    }
+}
+
+impl NativeTorrentResolver for LazyEmbeddedTorrentResolver {
+    fn resolve_magnet<'a>(
+        &'a self,
+        magnet: &'a str,
+        opts: TorrentResolveOptions,
+    ) -> BoxFuture<'a, Result<ResolvedTorrent, ExternalError>> {
+        Box::pin(async move {
+            let eng = self.ensure_engine().await?;
+            let enriched = ensure_magnet_trackers(magnet);
+            let resolved = eng
+                .resolve_magnet(
+                    &enriched,
+                    ResolveOpts {
+                        file_idx: opts.file_idx,
+                        title: opts.title,
+                        season: opts.season,
+                        episode: opts.episode,
+                        timeout_ms: 30_000,
+                        ..ResolveOpts::default()
+                    },
+                )
+                .await
+                .map_err(|e| {
+                    ExternalError::bad_gateway(format!("BitTorrent resolve failed: {e}"))
+                })?;
+            Ok(ResolvedTorrent {
+                url: resolved.http_url.unwrap_or_default(),
+                session_id: Some(resolved.session_id),
+                filename: resolved.filename,
+                size_bytes: resolved.size_bytes,
+                provider: "bittorrent".to_owned(),
+            })
+        })
+    }
+
+    fn open_range_stream<'a>(
+        &'a self,
+        session_id: &'a str,
+        start: u64,
+        end_inclusive: u64,
+    ) -> BoxFuture<'a, Result<Box<dyn AsyncRead + Send + Unpin>, ExternalError>> {
+        Box::pin(async move {
+            let eng = lock(&self.engine).clone().ok_or_else(|| {
+                ExternalError::bad_gateway("BitTorrent session is no longer active")
+            })?;
+            let reader = eng
+                .open_range_stream(session_id, start, end_inclusive)
+                .await
+                .map_err(|e| {
+                    ExternalError::bad_gateway(format!("BitTorrent stream failed: {e}"))
+                })?;
+            Ok(Box::new(reader) as Box<dyn AsyncRead + Send + Unpin>)
+        })
+    }
+
+    fn stats(&self) -> TorrentEngineStats {
+        if let Some(eng) = lock(&self.engine).clone() {
+            let st = eng.status();
+            return TorrentEngineStats {
+                active_torrents: st.active_torrents,
+                cache_bytes: st.cache_bytes,
+                cache_max_bytes: st.cache_max_bytes,
+                seeding_enabled: st.seeding_enabled,
+            };
+        }
+        let cfg = lock(&self.base_cfg);
+        TorrentEngineStats {
+            active_torrents: 0,
+            cache_bytes: 0,
+            cache_max_bytes: u64::from(cfg.cache_max_mb).saturating_mul(1024 * 1024),
+            seeding_enabled: cfg.seeding_enabled,
+        }
+    }
+
+    fn update_config<'a>(
+        &'a self,
+        cfg: &'a TorrentConfig,
+        private_routing: bool,
+    ) -> BoxFuture<'a, Result<(), ExternalError>> {
+        let next = {
+            let mut base = lock(&self.base_cfg);
+            base.enabled = cfg.enabled;
+            base.cache_max_mb = cfg.cache_max_mb;
+            base.max_connections = cfg.max_connections;
+            base.seeding_enabled = cfg.seeding_enabled;
+            base.max_upload_kbps = cfg.max_upload_kbps;
+            base.seed_ratio_limit = cfg.seed_ratio_limit;
+            base.dht_enabled = cfg.dht_enabled && !private_routing;
+            base.lsd_enabled = self.desired_lsd_enabled && !private_routing;
+            base.clone()
+        };
+        Box::pin(async move {
+            let eng = lock(&self.engine).clone();
+            if let Some(eng) = eng {
+                eng.update_config(next).await.map_err(|e| {
+                    ExternalError::new(500, format!("BitTorrent config error: {e}"))
+                })?;
+                if !cfg.enabled || !cfg.seeding_enabled {
+                    self.stop_if_idle().await;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn release_session<'a>(&'a self, session_id: &'a str) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            let eng = lock(&self.engine).clone();
+            if let Some(eng) = eng {
+                let _ = eng.release_session(session_id).await;
+                self.stop_if_idle().await;
+            }
+        })
+    }
+
+    fn shutdown(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            let _guard = self.lifecycle_gate.lock().await;
+            let eng = lock(&self.engine).take();
+            if let Some(eng) = eng {
+                eng.shutdown().await;
+            }
+        })
+    }
+}
+
 pub async fn open_embedded_torrent_resolver(
     storage: &std::path::Path,
     cfg: &TorrentConfig,
@@ -151,11 +333,8 @@ pub async fn open_embedded_torrent_resolver(
         trackers_enabled: true,
         ..TorrentEngineConfig::default()
     };
-    let engine = TorrentEngine::new(engine_cfg.clone())
-        .await
-        .map_err(|e| format!("open embedded torrent engine: {e}"))?;
-    Ok(Arc::new(EmbeddedTorrentResolver::with_lsd_preference(
-        engine, engine_cfg, true,
+    Ok(Arc::new(LazyEmbeddedTorrentResolver::with_lsd_preference(
+        engine_cfg, true,
     )))
 }
 
@@ -804,5 +983,41 @@ mod tests {
             .expect("explicit false stays false");
         assert!(!lock(&resolver2.base_cfg).lsd_enabled);
         resolver2.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn lazy_embedded_torrent_resolver_stays_stopped_until_first_use() {
+        let dir = tempfile::tempdir().expect("dir");
+        let cfg = TorrentEngineConfig {
+            storage_dir: dir.path().to_path_buf(),
+            enabled: true,
+            cache_max_mb: 256,
+            dht_enabled: false,
+            lsd_enabled: false,
+            trackers_enabled: false,
+            listen_port: None,
+            ..TorrentEngineConfig::default()
+        };
+        let resolver = LazyEmbeddedTorrentResolver::with_lsd_preference(cfg, true);
+        assert!(!resolver.is_started());
+        let st = resolver.stats();
+        assert_eq!(st.active_torrents, 0);
+        assert_eq!(st.cache_max_bytes, 256 * 1024 * 1024);
+
+        let next_cfg = TorrentConfig {
+            enabled: true,
+            cache_max_mb: 512,
+            ..TorrentConfig::default()
+        };
+        resolver
+            .update_config(&next_cfg, true)
+            .await
+            .expect("update_config before start");
+        assert!(!resolver.is_started());
+        assert!(!lock(&resolver.base_cfg).lsd_enabled);
+        assert_eq!(resolver.stats().cache_max_bytes, 512 * 1024 * 1024);
+
+        resolver.shutdown().await;
+        assert!(!resolver.is_started());
     }
 }
