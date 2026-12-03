@@ -788,3 +788,133 @@ async fn legacy_art_rejects_utf8_active_mime_and_empty_base64() {
 
     close_all(server, node).await;
 }
+
+#[tokio::test]
+async fn post_meta_cache_persists_art_merges_card_and_serves_http() {
+    let dir = TempDir::new().expect("tempdir");
+    let node = open_test_node(&dir, false).await;
+    let options = Options {
+        api_token: Some("cache-secret".to_owned()),
+        ..Options::default()
+    };
+    let server = bind_api(options, node.clone()).await;
+    let addr = server.addr();
+
+    let poster_bytes = make_webp(320, 480, 7);
+    let backdrop_bytes = make_webp(960, 540, 19);
+    let poster_b64 = peartube_native::node::hash_state::base64_encode(&poster_bytes);
+    let backdrop_b64 = peartube_native::node::hash_state::base64_encode(&backdrop_bytes);
+
+    // Owner guard rejects unauthenticated POST /v1/meta/cache.
+    let unauth = send_req(
+        addr,
+        Method::POST,
+        "/v1/meta/cache",
+        &[],
+        Some(json!({ "id": "tt0133093", "posterBase64": poster_b64 })),
+    )
+    .await;
+    assert_eq!(unauth.status, StatusCode::UNAUTHORIZED);
+
+    let auth = [("authorization", "Bearer cache-secret")];
+
+    // 1. Write poster + card metadata.
+    let put_poster = send_req(
+        addr,
+        Method::POST,
+        "/v1/meta/cache",
+        &auth,
+        Some(json!({
+            "id": "tt0133093",
+            "kind": "movie",
+            "title": "The Matrix",
+            "year": 1999,
+            "ratingX10": 87,
+            "genres": ["Action", "Sci-Fi"],
+            "posterBase64": poster_b64,
+        })),
+    )
+    .await;
+    assert_eq!(put_poster.status, StatusCode::OK);
+    let poster_json = put_poster.json();
+    assert_eq!(poster_json["cached"], true);
+    assert_eq!(poster_json["id"], "imdb:tt0133093");
+    let poster_hash = poster_json["posterHash"]
+        .as_str()
+        .expect("posterHash")
+        .to_owned();
+    assert_eq!(poster_hash.len(), 64);
+    assert_eq!(poster_json["posterUrl"], format!("/v1/art/{poster_hash}"));
+
+    // 2. Second write adding backdropBase64 merges without losing posterHash or title.
+    let put_backdrop = send_req(
+        addr,
+        Method::POST,
+        "/v1/meta/cache",
+        &auth,
+        Some(json!({
+            "id": "imdb:tt0133093",
+            "backdropBase64": backdrop_b64,
+        })),
+    )
+    .await;
+    assert_eq!(put_backdrop.status, StatusCode::OK);
+    let backdrop_json = put_backdrop.json();
+    let backdrop_hash = backdrop_json["backdropHash"]
+        .as_str()
+        .expect("backdropHash")
+        .to_owned();
+    assert_eq!(backdrop_hash.len(), 64);
+    assert_eq!(backdrop_json["posterHash"], poster_hash);
+    assert_eq!(backdrop_json["card"]["title"], "The Matrix");
+    assert_eq!(backdrop_json["card"]["year"], 1999);
+
+    // 3. Local GET /v1/meta/card and GET /v1/art serve cached card & verified bytes.
+    let card_res = send_req(addr, Method::GET, "/v1/meta/card/imdb:tt0133093", &[], None).await;
+    assert_eq!(card_res.status, StatusCode::OK);
+    let card_json = card_res.json();
+    assert_eq!(card_json["source"], "local-cache");
+    assert_eq!(card_json["posterUrl"], format!("/v1/art/{poster_hash}"));
+    assert_eq!(card_json["backdropUrl"], format!("/v1/art/{backdrop_hash}"));
+
+    let art_res = send_req(
+        addr,
+        Method::GET,
+        &format!("/v1/art/{poster_hash}"),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(art_res.status, StatusCode::OK);
+    assert_eq!(art_res.header("content-type"), Some("image/webp"));
+    assert_eq!(art_res.body.as_ref(), poster_bytes.as_slice());
+
+    // 4. Rejects non-image payloads with 400.
+    let bad_b64 = peartube_native::node::hash_state::base64_encode(b"not-an-image");
+    let bad = send_req(
+        addr,
+        Method::POST,
+        "/v1/meta/cache",
+        &auth,
+        Some(json!({ "id": "imdb:tt0133093", "posterBase64": bad_b64 })),
+    )
+    .await;
+    assert_eq!(bad.status, StatusCode::BAD_REQUEST);
+
+    close_all(server, node).await;
+
+    // 5. Persists across node restart on disk!
+    let reopened = open_test_node(&dir, false).await;
+    let meta = reopened.meta();
+    let persisted = meta
+        .get_card("imdb:tt0133093")
+        .await
+        .expect("persisted card");
+    assert_eq!(persisted.source, "local-cache");
+    assert_eq!(persisted.card.title, "The Matrix");
+    assert_eq!(persisted.card.poster_hash, poster_hash);
+    assert_eq!(persisted.card.backdrop_hash, backdrop_hash);
+    let persisted_art = meta.get_art(&poster_hash).await.expect("persisted art");
+    assert_eq!(persisted_art.bytes, poster_bytes);
+    let _ = reopened.close().await;
+}

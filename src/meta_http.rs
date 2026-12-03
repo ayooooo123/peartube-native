@@ -21,11 +21,16 @@ use url::Url;
 
 use crate::http::{Body, HttpError};
 use crate::meta_wire::{MetaCard, MetaDetail, canonical_meta_id};
+use crate::node::hash_state::base64_decode;
 use crate::node::meta::MetaStore;
-use crate::node::meta_helpers::{MetaListWithCards, MetaSearchHit, MetaSourceInfo};
+use crate::node::meta_helpers::{
+    CacheLocalMetaInput, MetaListWithCards, MetaSearchHit, MetaSourceInfo,
+};
 use crate::settings::Settings;
 
 const ART_CACHE_CONTROL: &str = "public, max-age=31536000, immutable";
+pub const MAX_META_CACHE_BODY: usize = 512 * 1024;
+const MAX_BASE64_ART_CHARS: usize = 400_000;
 
 /// `state.onMetaSourcesChanged(sources)`: persists subscribed metadata channels.
 pub type OnMetaSourcesChanged =
@@ -603,10 +608,122 @@ async fn handle_meta_read(ctx: &MetaRouteCtx<'_>, path: &str) -> Result<Option<V
     Ok(None)
 }
 
+fn decode_opt_art_base64(raw: Option<&Value>, label: &str) -> Result<Option<Vec<u8>>, HttpError> {
+    let Some(val) = raw else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    let Some(text) = val.as_str() else {
+        return Err(HttpError::new(
+            400,
+            format!("{label} must be a base64 string"),
+        ));
+    };
+    let clean: String = text.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    if clean.is_empty() {
+        return Ok(None);
+    }
+    if clean.len() > MAX_BASE64_ART_CHARS {
+        return Err(HttpError::new(413, format!("{label} exceeds size limit")));
+    }
+    let bytes = base64_decode(&clean)
+        .ok_or_else(|| HttpError::new(400, format!("Invalid base64 in {label}")))?;
+    if bytes.is_empty() {
+        return Err(HttpError::new(400, format!("Empty {label}")));
+    }
+    Ok(Some(bytes))
+}
+
+fn post_meta_cache(ctx: &MetaRouteCtx<'_>, payload: Value) -> Result<Value, HttpError> {
+    if !ctx.has_node {
+        return Err(HttpError::new(503, "Node still starting"));
+    }
+    let meta = ctx
+        .meta
+        .as_ref()
+        .ok_or_else(|| HttpError::new(503, "Metadata subsystem unavailable"))?;
+    let id = payload
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if id.is_empty() {
+        return Err(HttpError::new(400, "id is required"));
+    }
+    let poster_bytes = decode_opt_art_base64(payload.get("posterBase64"), "posterBase64")?;
+    let backdrop_bytes = decode_opt_art_base64(payload.get("backdropBase64"), "backdropBase64")?;
+    let title = payload
+        .get("title")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    let has_title = title.as_deref().is_some_and(|t| !t.trim().is_empty());
+    if poster_bytes.is_none() && backdrop_bytes.is_none() && !has_title {
+        return Err(HttpError::new(
+            400,
+            "posterBase64, backdropBase64, or title is required",
+        ));
+    }
+    let year = payload
+        .get("year")
+        .and_then(Value::as_u64)
+        .and_then(|n| u16::try_from(n).ok());
+    let rating_x10 = payload
+        .get("ratingX10")
+        .and_then(Value::as_u64)
+        .and_then(|n| u16::try_from(n).ok());
+    let genres = payload.get("genres").and_then(Value::as_array).map(|arr| {
+        arr.iter()
+            .filter_map(Value::as_str)
+            .map(ToOwned::to_owned)
+            .collect::<Vec<_>>()
+    });
+    let res = meta
+        .cache_local(CacheLocalMetaInput {
+            id: id.to_owned(),
+            kind: payload
+                .get("kind")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
+            title,
+            subtitle: payload
+                .get("subtitle")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
+            year,
+            rating_x10,
+            genres,
+            poster_bytes,
+            backdrop_bytes,
+        })
+        .map_err(|(status, msg)| HttpError::new(status, msg))?;
+
+    let poster_url = if res.poster_hash.is_empty() {
+        Value::Null
+    } else {
+        Value::String(format!("/v1/art/{}", res.poster_hash))
+    };
+    let backdrop_url = if res.backdrop_hash.is_empty() {
+        Value::Null
+    } else {
+        Value::String(format!("/v1/art/{}", res.backdrop_hash))
+    };
+    Ok(json!({
+        "cached": res.cached,
+        "id": res.id,
+        "posterHash": res.poster_hash,
+        "posterUrl": poster_url,
+        "backdropHash": res.backdrop_hash,
+        "backdropUrl": backdrop_url,
+        "card": serialize_card(&res.card, Some("local-cache")),
+    }))
+}
+
 /// Dispatches `/v1/meta/*` JSON API routes.
 ///
-/// Owner authorization for `/v1/meta/sources*` is enforced by [`crate::http::Api`] before calling
-/// this function.
+/// Owner authorization for `/v1/meta/sources*` and `POST /v1/meta/cache` is enforced by
+/// [`crate::http::Api`] before calling this function.
 pub async fn handle_meta_api_route(
     ctx: &MetaRouteCtx<'_>,
     body: Option<Value>,
@@ -626,6 +743,10 @@ pub async fn handle_meta_api_route(
     if *ctx.method == Method::POST && path == "/v1/meta/sources" {
         let payload = body.unwrap_or_else(|| Value::Object(Map::new()));
         return post_meta_sources(ctx, payload).await.map(Some);
+    }
+    if *ctx.method == Method::POST && path == "/v1/meta/cache" {
+        let payload = body.unwrap_or_else(|| Value::Object(Map::new()));
+        return post_meta_cache(ctx, payload).map(Some);
     }
     if *ctx.method == Method::DELETE
         && let Some(raw_key) = path.strip_prefix("/v1/meta/sources/")
