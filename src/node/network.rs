@@ -929,7 +929,7 @@ impl Network {
             config.key_pair = Some(key_pair);
         }
         let mut rpc = DhtConfig::default();
-        if !announce_cache && !is_loopback(&bootstrap) {
+        if !announce_cache && !bootstrap.is_empty() && !is_loopback(&bootstrap) {
             rpc.ephemeral = Some(true);
         }
         rpc.bootstrap = bootstrap;
