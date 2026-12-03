@@ -25,6 +25,8 @@ pub struct DebridSelection {
     pub file_idx: Option<i64>,
     pub season: Option<u32>,
     pub episode: Option<u32>,
+    pub filename: Option<String>,
+    pub expected_size: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,14 +58,21 @@ fn is_word_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
+fn file_basename(name: &str) -> &str {
+    name.rsplit(['/', '\\']).next().unwrap_or(name).trim()
+}
+
 fn is_sample_name(name: &str) -> bool {
     let bytes = name.as_bytes();
     for pat in [
         b"sample".as_slice(),
+        b"samples".as_slice(),
         b"trailer".as_slice(),
+        b"trailers".as_slice(),
         b"extras".as_slice(),
         b"extra".as_slice(),
         b"featurette".as_slice(),
+        b"featurettes".as_slice(),
     ] {
         if bytes.len() >= pat.len() {
             for idx in 0..=bytes.len() - pat.len() {
@@ -118,28 +127,82 @@ pub fn pick_best_video_file(files: &[DebridFile], sel: &DebridSelection) -> Opti
     if files.is_empty() {
         return None;
     }
-    if let Some(idx) = sel.file_idx
-        && idx >= 0
-        && let Some(f) = files.get(idx as usize)
-        && is_video_ext(&f.name)
-    {
-        return Some(f.clone());
-    }
 
     let non_sample_videos: Vec<&DebridFile> = files
         .iter()
         .filter(|f| is_video_ext(&f.name) && !is_sample_name(&f.name))
         .collect();
+    let all_videos: Vec<&DebridFile> = files.iter().filter(|f| is_video_ext(&f.name)).collect();
     let pool: Vec<&DebridFile> = if !non_sample_videos.is_empty() {
-        non_sample_videos
+        non_sample_videos.clone()
+    } else if !all_videos.is_empty() {
+        all_videos.clone()
     } else {
-        let all_videos: Vec<&DebridFile> = files.iter().filter(|f| is_video_ext(&f.name)).collect();
-        if !all_videos.is_empty() {
-            all_videos
-        } else {
-            files.iter().collect()
-        }
+        files.iter().collect()
     };
+    let max_pool_size = pool.iter().map(|f| f.size).max().unwrap_or(0);
+
+    // 1. Prefer exact filename match (by normalized basename) when the indexer provided one.
+    // Debrid providers (e.g. TorBox, AllDebrid, Premiumize) do not guarantee their `files`
+    // array matches BitTorrent `.torrent` `fileIdx` ordering, so matching the target filename
+    // directly avoids selecting `Sample.mkv` or the wrong episode from a reordered file list.
+    if let Some(target_raw) = sel.filename.as_deref() {
+        let target = file_basename(target_raw);
+        if !target.is_empty() && is_video_ext(target) {
+            let mut matched: Vec<&DebridFile> = all_videos
+                .iter()
+                .copied()
+                .filter(|f| file_basename(&f.name).eq_ignore_ascii_case(target))
+                .filter(|f| {
+                    !is_sample_name(&f.name)
+                        || non_sample_videos.is_empty()
+                        || (max_pool_size > 0 && f.size.saturating_mul(5) >= max_pool_size)
+                })
+                .collect();
+            if !matched.is_empty() {
+                matched.sort_by_key(|b| std::cmp::Reverse(b.size));
+                return matched.first().map(|f| (*f).clone());
+            }
+        }
+    }
+
+    // 2. Trust `file_idx` only when it still points to a plausible target video file:
+    //    - never pick a sample/trailer/extra when a real video exists;
+    //    - for episodes, never pick a mismatched episode when another file matches SxxEyy;
+    //    - for movies (no season/episode), reject tiny bonus/clip files (< 20% of expected
+    //      size or < 20% of the largest non-sample video in the torrent).
+    if let Some(idx) = sel.file_idx
+        && idx >= 0
+        && let Some(f) = files.get(idx as usize)
+        && is_video_ext(&f.name)
+    {
+        let sample_ok = !is_sample_name(&f.name) || non_sample_videos.is_empty();
+        let episode_ok = match (sel.season, sel.episode) {
+            (Some(season), Some(episode)) => {
+                matches_episode(&f.name, season, episode)
+                    || !pool
+                        .iter()
+                        .any(|c| matches_episode(&c.name, season, episode))
+            }
+            _ => true,
+        };
+        let movie_size_ok = if sel.season.is_none() && sel.episode.is_none() && f.size > 0 {
+            let fits_largest = max_pool_size == 0 || f.size.saturating_mul(5) >= max_pool_size;
+            let fits_expected = match sel.expected_size.filter(|&e| e > 0) {
+                Some(exp) => {
+                    f.size.saturating_mul(5) >= exp
+                        || !pool.iter().any(|c| c.size.saturating_mul(2) >= exp)
+                }
+                None => true,
+            };
+            fits_largest && fits_expected
+        } else {
+            true
+        };
+        if sample_ok && episode_ok && movie_size_ok {
+            return Some(f.clone());
+        }
+    }
 
     if let (Some(season), Some(episode)) = (sel.season, sel.episode) {
         let mut matched: Vec<&DebridFile> = pool
@@ -1439,6 +1502,16 @@ pub async fn resolve_with_debrid(
         file_idx: candidate.file_idx,
         season: sel.season,
         episode: sel.episode,
+        filename: if !candidate.filename.is_empty() {
+            Some(candidate.filename.clone())
+        } else {
+            sel.filename.clone()
+        },
+        expected_size: if candidate.size_bytes > 0 {
+            Some(candidate.size_bytes)
+        } else {
+            sel.expected_size
+        },
     };
 
     let mut errors = Vec::new();
@@ -1567,6 +1640,103 @@ mod tests {
         // largest non-sample video when no episode
         let largest = pick_best_video_file(&files, &DebridSelection::default()).expect("largest");
         assert_eq!(largest.id, "3");
+    }
+
+    #[test]
+    fn pick_best_video_file_rejects_misaligned_file_idx_sample_and_wrong_episode() {
+        // Exact Superman (2025) TorBox failure mode: Torrentio reports file_idx=1 and
+        // filename="Superman.2025...mkv" (24.5 GB), but TorBox's `files` array puts
+        // `Sample.mkv` (373 MB) at index 1 and the main movie at index 0.
+        let movie_files = vec![
+            DebridFile {
+                id: "10".to_owned(),
+                index: 0,
+                name: "Superman.2025.Hybrid.2160p.WEB-DL.DV.HDR.DDP5.1.Atmos.H265-AOC/Superman.2025.Hybrid.2160p.WEB-DL.DV.HDR.DDP5.1.Atmos.H265-AOC.mkv".to_owned(),
+                size: 24_492_051_005,
+                link: "main".to_owned(),
+            },
+            DebridFile {
+                id: "11".to_owned(),
+                index: 1,
+                name: "Superman.2025.Hybrid.2160p.WEB-DL.DV.HDR.DDP5.1.Atmos.H265-AOC/Sample.mkv".to_owned(),
+                size: 373_794_299,
+                link: "sample".to_owned(),
+            },
+            DebridFile {
+                id: "12".to_owned(),
+                index: 2,
+                name: "Superman.2025.Hybrid.2160p.WEB-DL.DV.HDR.DDP5.1.Atmos.H265-AOC/Bonus/MakingOf.mkv".to_owned(),
+                size: 350_000_000,
+                link: "bonus".to_owned(),
+            },
+        ];
+
+        // With filename + misaligned file_idx pointing to Sample.mkv -> picks main movie
+        let with_name = pick_best_video_file(
+            &movie_files,
+            &DebridSelection {
+                file_idx: Some(1),
+                filename: Some(
+                    "Superman.2025.Hybrid.2160p.WEB-DL.DV.HDR.DDP5.1.Atmos.H265-AOC.mkv".to_owned(),
+                ),
+                expected_size: Some(24_492_051_005),
+                ..Default::default()
+            },
+        )
+        .expect("picked main");
+        assert_eq!(with_name.id, "10");
+
+        // Even without filename, file_idx pointing to Sample.mkv is rejected -> picks main movie
+        let no_name_sample = pick_best_video_file(
+            &movie_files,
+            &DebridSelection {
+                file_idx: Some(1),
+                ..Default::default()
+            },
+        )
+        .expect("picked main over sample");
+        assert_eq!(no_name_sample.id, "10");
+
+        // Even without filename or "sample" keyword, file_idx pointing to tiny 350 MB bonus clip
+        // in a 24.5 GB movie torrent is rejected -> picks main movie
+        let no_name_bonus = pick_best_video_file(
+            &movie_files,
+            &DebridSelection {
+                file_idx: Some(2),
+                ..Default::default()
+            },
+        )
+        .expect("picked main over bonus");
+        assert_eq!(no_name_bonus.id, "10");
+
+        // Reordered season pack: file_idx points to S02E06 while S02E05 was requested -> picks S02E05
+        let pack_files = vec![
+            DebridFile {
+                id: "20".to_owned(),
+                index: 0,
+                name: "Show.S02E06.1080p.mkv".to_owned(),
+                size: 2_000_000_000,
+                link: "e6".to_owned(),
+            },
+            DebridFile {
+                id: "21".to_owned(),
+                index: 1,
+                name: "Show.S02E05.1080p.mkv".to_owned(),
+                size: 1_800_000_000,
+                link: "e5".to_owned(),
+            },
+        ];
+        let ep_pick = pick_best_video_file(
+            &pack_files,
+            &DebridSelection {
+                file_idx: Some(0),
+                season: Some(2),
+                episode: Some(5),
+                ..Default::default()
+            },
+        )
+        .expect("picked right episode");
+        assert_eq!(ep_pick.id, "21");
     }
 
     #[tokio::test]

@@ -113,6 +113,7 @@ pub fn instance_name(name: &str, device_id: &str, nonce: &str) -> String {
 /// `refreshMdns`: publish the receiver, replacing any previous advertisement.
 pub fn advertise(info: AdvertiseInfo) -> Result<AdvertiseHandle, String> {
     let daemon = ServiceDaemon::new().map_err(|err| err.to_string())?;
+    let _ = daemon.set_ip_check_interval(60);
     let txt: Vec<(&str, &str)> = info
         .txt
         .iter()
@@ -261,6 +262,7 @@ impl Drop for BrowseHandle {
 /// `refreshBrowse`: browse the cast service and report every resolution.
 pub fn browse(on_up: ServiceSink, on_down: Option<NameSink>) -> Result<BrowseHandle, String> {
     let daemon = ServiceDaemon::new().map_err(|err| err.to_string())?;
+    let _ = daemon.set_ip_check_interval(60);
     let ty = service_type();
     let receiver = daemon.browse(&ty).map_err(|err| err.to_string())?;
     std::thread::spawn(move || {
