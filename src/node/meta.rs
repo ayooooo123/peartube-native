@@ -37,11 +37,13 @@ use crate::meta_wire::{
     shard_index_for_hash_hex,
 };
 use crate::node::meta_helpers::{
-    ArtDiskCache, DEFAULT_RELAY_ART_CACHE_BYTES, DEFAULT_WORKLET_ART_CACHE_BYTES, MAX_BUCKET_CAP,
-    MetaApply, MetaCardWithSource, MetaDetailWithSource, MetaGrantResult, MetaListWithCards,
-    MetaRevokeResult, MetaSearchHit, MetaSourceInfo, MetaSourceSpec, ResolvedArt, StoredArt,
-    as_mime_code, build_lists_and_buckets, is_removable_key, manifest_key_for_key_pair,
-    match_bucket_hit, now_unix_ms, pad5, parse_hex32, parse_meta_spec,
+    ArtDiskCache, CacheLocalMetaInput, CacheLocalMetaResult, CardDiskCache,
+    DEFAULT_RELAY_ART_CACHE_BYTES, DEFAULT_RELAY_CARD_CACHE_MAX, DEFAULT_WORKLET_ART_CACHE_BYTES,
+    DEFAULT_WORKLET_CARD_CACHE_MAX, MAX_BUCKET_CAP, MetaApply, MetaCardWithSource,
+    MetaDetailWithSource, MetaGrantResult, MetaListWithCards, MetaRevokeResult, MetaSearchHit,
+    MetaSourceInfo, MetaSourceSpec, ResolvedArt, StoredArt, as_mime_code, build_lists_and_buckets,
+    cache_local_meta, is_removable_key, manifest_key_for_key_pair, match_bucket_hit, now_unix_ms,
+    pad5, parse_hex32, parse_meta_spec,
 };
 use crate::node::network::{ConnectionHandle, Network};
 use crate::node::replication::ScopedReplication;
@@ -251,6 +253,7 @@ pub struct MetaStore {
     deps: MetaDeps,
     max_open_shards: usize,
     art_cache: Arc<ArtDiskCache>,
+    card_cache: Arc<CardDiskCache>,
     p2p_only: AtomicBool,
     global_seed_full: AtomicBool,
     closed: AtomicBool,
@@ -275,6 +278,13 @@ impl MetaStore {
         };
         let cache_max = deps.art_cache_max_bytes.unwrap_or(default_cache).max(1024);
         let art_cache = ArtDiskCache::open(deps.storage_dir.join("meta-art-cache"), cache_max);
+        let card_cache_max = if deps.worklet {
+            DEFAULT_WORKLET_CARD_CACHE_MAX
+        } else {
+            DEFAULT_RELAY_CARD_CACHE_MAX
+        };
+        let card_cache =
+            CardDiskCache::open(deps.storage_dir.join("meta-card-cache"), card_cache_max);
         let max_open_shards = if deps.worklet { 4 } else { 16 };
         let p2p_only = deps.p2p_only_metadata;
         let seed_full = deps.seed_full_metadata;
@@ -284,6 +294,7 @@ impl MetaStore {
             deps,
             max_open_shards,
             art_cache,
+            card_cache,
             p2p_only: AtomicBool::new(p2p_only),
             global_seed_full: AtomicBool::new(seed_full),
             closed: AtomicBool::new(false),
@@ -1262,6 +1273,15 @@ impl MetaStore {
         Ok(None)
     }
 
+    /// Persists locally fetched downscaled artwork & metadata into disk-backed LRU caches
+    /// so both local HTTP and connected P2P peers (`peartube/meta-query/v1`) can serve them.
+    pub fn cache_local(
+        &self,
+        input: CacheLocalMetaInput,
+    ) -> Result<CacheLocalMetaResult, (u16, String)> {
+        cache_local_meta(&self.art_cache, &self.card_cache, input)
+    }
+
     async fn local_get_card(&self, id: &str) -> Option<MetaCardWithSource> {
         let cid = canonical_meta_id(id)?;
         for src in self.ordered_sources() {
@@ -1280,7 +1300,11 @@ impl MetaStore {
                 });
             }
         }
-        None
+        let cached = self.card_cache.get(&cid)?;
+        Some(MetaCardWithSource {
+            card: cached,
+            source: "local-cache".to_owned(),
+        })
     }
 
     async fn local_get_detail(&self, id: &str) -> Option<MetaDetailWithSource> {

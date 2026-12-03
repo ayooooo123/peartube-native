@@ -2166,6 +2166,14 @@ impl<N: Node> Api<N> {
 
     /// The bytes of one request body, as the app parses it.
     async fn read_body(&self, body: &mut Option<Incoming>) -> Result<Value, HttpError> {
+        self.read_body_limited(body, MAX_BODY).await
+    }
+
+    async fn read_body_limited(
+        &self,
+        body: &mut Option<Incoming>,
+        max_bytes: usize,
+    ) -> Result<Value, HttpError> {
         let Some(mut incoming) = body.take() else {
             return Ok(Value::Object(Map::new()));
         };
@@ -2175,7 +2183,7 @@ impl<N: Node> Api<N> {
             let Some(chunk) = frame.data_ref() else {
                 continue;
             };
-            if data.len() + chunk.len() > MAX_BODY {
+            if data.len() + chunk.len() > max_bytes {
                 return Err(HttpError::new(413, "Body too large"));
             }
             data.extend_from_slice(chunk);
@@ -2296,6 +2304,11 @@ impl<N: Node> Api<N> {
     ) -> Result<Option<Value>, HttpError> {
         let body = if *req.method == Method::POST && req.url.path() == "/v1/meta/sources" {
             Some(self.read_body(req.body).await?)
+        } else if *req.method == Method::POST && req.url.path() == "/v1/meta/cache" {
+            Some(
+                self.read_body_limited(req.body, crate::meta_http::MAX_META_CACHE_BODY)
+                    .await?,
+            )
         } else {
             None
         };

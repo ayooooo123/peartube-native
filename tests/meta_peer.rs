@@ -651,3 +651,84 @@ async fn search_topic_exclusion_and_rate_limit_busy_bad_resilience() {
     srv_mux.destroy();
     cli_mux.destroy();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn local_cache_cards_and_art_served_to_connected_peers_without_meta_channel() {
+    let testnet = LocalTestnet::start().await;
+    let dir_a = tempfile::tempdir().expect("dir_a");
+    let dir_b = tempfile::tempdir().expect("dir_b");
+
+    let node_a = create_node(json!({
+        "storage": dir_a.path(), "bootstrap": testnet.bootstrap,
+    }))
+    .await
+    .expect("node_a");
+    let node_b = create_node(json!({
+        "storage": dir_b.path(), "bootstrap": testnet.bootstrap, "worklet": true,
+    }))
+    .await
+    .expect("node_b");
+
+    // Node A publishes a video channel (no metadata channels at all) and writes a poster/card
+    // to its local write-through cache.
+    node_a
+        .publish(
+            serde_json::from_value::<PutMeta>(json!({
+                "id": "imdb:tt0468569",
+                "title": "The Dark Knight"
+            }))
+            .expect("PutMeta"),
+            NodeSource::bytes(vec![0x55u8; 8 * 1024]),
+        )
+        .await
+        .expect("node_a publish");
+    let chan_a = node_a.status_value().await.channel;
+
+    let png = make_png(240, 360, 1024, 0x77);
+    let cached = node_a
+        .meta()
+        .cache_local(peartube_native::node::meta_helpers::CacheLocalMetaInput {
+            id: "tt0468569".to_owned(),
+            kind: Some("movie".to_owned()),
+            title: Some("The Dark Knight".to_owned()),
+            year: Some(2008),
+            rating_x10: Some(90),
+            poster_bytes: Some(png.clone()),
+            ..Default::default()
+        })
+        .expect("cache_local");
+    assert_eq!(cached.id, "imdb:tt0468569");
+    assert!(node_a.meta().list_sources().is_empty());
+
+    // Node B follows ONLY Node A's video channel (zero metaSources on both peers).
+    node_b
+        .add_source(SourceSpec::Uri(chan_a), true)
+        .await
+        .expect("node_b follow");
+    until(
+        Duration::from_secs(30),
+        "node_b connects to node_a",
+        || async { (!node_b.peer_connections().is_empty()).then_some(()) },
+    )
+    .await;
+
+    let peer_card = until(
+        Duration::from_secs(15),
+        "node_b resolves local-cache card over peartube/meta-query/v1",
+        || async { node_b.meta().get_card("imdb:tt0468569").await },
+    )
+    .await;
+    assert_eq!(peer_card.card.title, "The Dark Knight");
+    assert_eq!(peer_card.card.poster_hash, cached.poster_hash);
+
+    let peer_art = node_b
+        .meta()
+        .get_art(&cached.poster_hash)
+        .await
+        .expect("node_b resolves BLAKE2b-verified poster art over P2P");
+    assert_eq!(peer_art.bytes, png);
+
+    let _ = node_b.close().await;
+    let _ = node_a.close().await;
+    drop(testnet);
+}
