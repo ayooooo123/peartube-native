@@ -180,7 +180,9 @@ pub fn pick_best_video_file(files: &[DebridFile], sel: &DebridSelection) -> Opti
         let episode_ok = match (sel.season, sel.episode) {
             (Some(season), Some(episode)) => {
                 matches_episode(&f.name, season, episode)
-                    || !pool.iter().any(|c| matches_episode(&c.name, season, episode))
+                    || !pool
+                        .iter()
+                        .any(|c| matches_episode(&c.name, season, episode))
             }
             _ => true,
         };
