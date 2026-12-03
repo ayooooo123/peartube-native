@@ -1264,14 +1264,20 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
         })
         .unwrap_or_default();
 
-    let tracker_store = shared.storage.store().namespace("tracker");
-    let has_pre_mnemonic_local = {
+    let legacy_ns = shared.storage.store().namespace("tracker");
+    let (has_pre_mnemonic_local, ref_hex, legacy_local_hex) = {
         let mut opts = corestore::GetOptions::name("local".as_bytes());
         opts.inactive = true;
-        let probe = tracker_store.get(opts).await?;
+        let probe = legacy_ns.get(opts).await?;
         let length = probe.length();
+        let ref_hex = probe
+            .user_data("referrer")
+            .map_err(|e| NodeError(e.to_string()))?
+            .map(|bytes| hex_encode(&bytes))
+            .unwrap_or_default();
+        let local_hex = hex_encode(probe.key());
         probe.close();
-        length > 0
+        (length > 0, ref_hex, local_hex)
     };
 
     let mut founder = None;
@@ -1335,7 +1341,7 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
                     .map(|vault| vault.channel_key.clone())
                     .unwrap_or_default();
                 if !founded.is_empty() && founded != vault_key {
-                    target_key = parse_hex32(&founded);
+                    target_key = parse_hex32(&vault_key);
                 } else {
                     founder = identity
                         .id_vault()
@@ -1347,6 +1353,57 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
             }
         } else if identity.id_vault().is_none() && !join_opt && !identity.is_vault_locked() {
             identity.ensure_vault();
+        }
+    }
+
+    let founded_key = {
+        let guard = shared.identity.lock().await;
+        guard
+            .as_ref()
+            .map(|identity| identity.founded_key().to_owned())
+            .unwrap_or_default()
+    };
+    let mut tracker_store = legacy_ns;
+    if let Some(tk) = target_key {
+        let target_hex = hex_encode(&tk);
+        let legacy_has_other_founder = !founded_key.is_empty() && founded_key != target_hex;
+        let mut matches_legacy = (!has_pre_mnemonic_local
+            && ref_hex.is_empty()
+            && !legacy_has_other_founder)
+            || ref_hex == target_hex
+            || legacy_local_hex == target_hex;
+        if !matches_legacy && has_pre_mnemonic_local && ref_hex.is_empty() {
+            let mut opts = corestore::GetOptions::key(tk);
+            opts.inactive = true;
+            let tb = tracker_store.get(opts).await?;
+            matches_legacy = tb
+                .user_data("autobee/local")
+                .map_err(|e| NodeError(e.to_string()))?
+                .is_some()
+                || tb
+                    .user_data("autobase/local")
+                    .map_err(|e| NodeError(e.to_string()))?
+                    .is_some();
+            tb.close();
+        }
+        if !matches_legacy {
+            tracker_store = shared
+                .storage
+                .store()
+                .namespace(format!("channel:{target_hex}"));
+        }
+    } else if let Some(founder_kp) = &founder {
+        let founder_hex = hex_encode(&founder_kp.public_key);
+        let founder_ch_hex = founder_channel.map(|k| hex_encode(&k));
+        let ref_matches_founder = ref_hex == founder_hex
+            || founder_ch_hex.as_deref() == Some(ref_hex.as_str());
+        if (!ref_hex.is_empty() && !ref_matches_founder)
+            || (has_pre_mnemonic_local && ref_hex.is_empty() && legacy_local_hex != founder_hex)
+        {
+            tracker_store = shared
+                .storage
+                .store()
+                .namespace(format!("channel:{founder_hex}"));
         }
     }
 

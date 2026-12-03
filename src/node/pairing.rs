@@ -548,17 +548,7 @@ impl DevicePairing {
         let Some(mut vault) = self.host.vault() else {
             return Err("Unlock your vault before adding a device".to_owned());
         };
-        let primary_key = self.host.primary_key();
-        let read_only_foreign = !primary_key.is_empty()
-            && !self.host.channel_writable()
-            && vault.channel_key != primary_key;
         vault.zeroize();
-        if read_only_foreign {
-            return Err(
-                "This device is read-only for this channel — link it from an owner device first"
-                    .to_owned(),
-            );
-        }
 
         self.end_active("Replaced by a new pairing session");
         let bounded_ttl = opts
@@ -673,7 +663,13 @@ impl DevicePairing {
         invite_enc_key.zeroize();
 
         let primary_key = self.host.primary_key();
+        let account_channel_key = if id_vault.channel_key.is_empty() {
+            primary_key.clone()
+        } else {
+            id_vault.channel_key.clone()
+        };
         if self.host.channel_writable()
+            && primary_key == account_channel_key
             && !channel_writer_key_hex.is_empty()
             && !channel_writer_key_hex.bytes().all(|b| b == b'0')
             && channel_writer_key_hex != primary_key
@@ -690,7 +686,7 @@ impl DevicePairing {
         let mut master_seed_hex = id_vault.master_seed_hex();
         let payload = json!({
             "masterSeed": master_seed_hex,
-            "channelKey": primary_key,
+            "channelKey": account_channel_key,
             "accountKey": id_vault.account_key,
             "inviterName": inviter_name,
         });
@@ -1116,7 +1112,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pair_start_rejects_read_only_foreign_channel_and_allows_owner() {
+    async fn pair_start_allows_unlocked_vault_on_foreign_channel_and_rejects_locked() {
         let dir_owner = tempfile::tempdir().unwrap();
         let owner = create_node(json!({
             "storage": dir_owner.path(),
@@ -1138,8 +1134,8 @@ mod tests {
         assert!(started.active);
         owner.pair_cancel().await;
 
-        // Read-only follower relay on a foreign channel (has its own local vault whose
-        // derived channelKey != primary channel) cannot start pairing.
+        // Device following a read-only foreign channel with an unlocked vault can still
+        // start pairing to link another device onto its own account vault (Keet model).
         let dir_ro = tempfile::tempdir().unwrap();
         let follower = create_node(json!({
             "storage": dir_ro.path(),
@@ -1150,14 +1146,29 @@ mod tests {
         .await
         .unwrap();
         assert!(!follower.status().await.writable);
-        let err = follower
-            .pair_start(PairStartOptions::default())
+        let follower_started = follower
+            .pair_start(PairStartOptions {
+                device_name: Some("Follower Device".to_owned()),
+                ..Default::default()
+            })
             .await
-            .expect_err("read-only foreign follower must not start pairing");
-        assert_eq!(
-            err,
-            "This device is read-only for this channel — link it from an owner device first"
-        );
+            .expect("unlocked device following a foreign channel can pairStart");
+        assert!(follower_started.active);
+        follower.pair_cancel().await;
+
+        // Missing or locked vault must still be refused.
+        let host_locked = Arc::new(FakeHost {
+            network: owner.net().clone(),
+            primary_key: owner_channel.clone(),
+            vault: None,
+            writable: false,
+        });
+        let pairing_locked = DevicePairing::create(host_locked);
+        let err = pairing_locked
+            .start(PairStartOptions::default())
+            .expect_err("missing/locked vault must not start pairing");
+        assert_eq!(err, "Unlock your vault before adding a device");
+        pairing_locked.close();
 
         // Owner whose vault matches primary_key can still pairStart even when !channel_writable.
         let vault = derive_identity_from_seed_hex(&"42".repeat(32)).unwrap();
