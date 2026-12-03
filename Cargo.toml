@@ -61,7 +61,7 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 unicode-normalization = "0.1"
 url = "2"
 tempfile = "3"
-ubit = { git = "https://github.com/ayooooo123/ubit", rev = "bbd1508fd2a970486fcf0cbffd32a970bb7b0b01" }
+ubit = { git = "https://github.com/ayooooo123/ubit", rev = "3d1a526877453eb611e9e463735ea71f83b742f0" }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs", "process"] }

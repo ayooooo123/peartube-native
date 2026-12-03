@@ -3793,7 +3793,7 @@ checksum = "214ca0b2191785cbc06209b9ca1861e048e39b5ba33574b3cedd58363d5bb5f6"
 [[package]]
 name = "ubit"
 version = "0.3.3"
-source = "git+https://github.com/ayooooo123/ubit?rev=bbd1508fd2a970486fcf0cbffd32a970bb7b0b01#bbd1508fd2a970486fcf0cbffd32a970bb7b0b01"
+source = "git+https://github.com/ayooooo123/ubit?rev=3d1a526877453eb611e9e463735ea71f83b742f0#3d1a526877453eb611e9e463735ea71f83b742f0"
 dependencies = [
  "cc",
  "rustls",
