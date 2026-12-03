@@ -791,6 +791,18 @@ impl ExternalHost {
         Some((entry.candidate.clone(), entry.meta.clone()))
     }
 
+    fn get_cached_candidates_for_id(&self, media_id: &str) -> Vec<Candidate> {
+        if media_id.is_empty() {
+            return Vec::new();
+        }
+        let guard = lock(&self.candidate_cache);
+        guard
+            .values()
+            .filter(|e| e.at.elapsed() <= CANDIDATE_TTL && e.meta.id == media_id)
+            .map(|e| e.candidate.clone())
+            .collect()
+    }
+
     fn release_evicted_torrent_sessions(&self, evicted: Vec<ActiveTokenEntry>) {
         let Some(resolver) = self.torrent.resolver().cloned() else {
             return;
@@ -1419,7 +1431,15 @@ impl ExternalHost {
 
         let pt_fut = async {
             if include_peartube {
-                self.search_peartube(&parsed, &req_meta.query).await
+                tokio::time::timeout(
+                    Duration::from_secs(4),
+                    self.search_peartube(&parsed, &req_meta.query),
+                )
+                .await
+                .unwrap_or(PearTubeSearchHits {
+                    library: Vec::new(),
+                    global: Vec::new(),
+                })
             } else {
                 PearTubeSearchHits {
                     library: Vec::new(),
@@ -1430,10 +1450,12 @@ impl ExternalHost {
         let p2p_fut = async {
             match prefetched_p2p {
                 Some(hits) => hits,
-                None => {
-                    self.query_p2p_magnets(&parsed, &req_meta, can_use_p2p)
-                        .await
-                }
+                None => tokio::time::timeout(
+                    Duration::from_secs(4),
+                    self.query_p2p_magnets(&parsed, &req_meta, can_use_p2p),
+                )
+                .await
+                .unwrap_or_default(),
             }
         };
         let ix_fut = async {
@@ -1447,7 +1469,7 @@ impl ExternalHost {
                     season: parsed.season,
                     episode: parsed.episode,
                 };
-                search_indexers(&cfg.indexers, &ix_req, 8_000, self.allow_private_urls).await
+                search_indexers(&cfg.indexers, &ix_req, 12_000, self.allow_private_urls).await
             } else {
                 self::indexers::IndexerSearchResult {
                     candidates: Vec::new(),
@@ -1456,7 +1478,13 @@ impl ExternalHost {
             }
         };
 
-        let (peartube, p2p_hits, ix_res) = tokio::join!(pt_fut, p2p_fut, ix_fut);
+        let (peartube, p2p_hits, mut ix_res) = tokio::join!(pt_fut, p2p_fut, ix_fut);
+        if ix_res.candidates.is_empty() && !ix_res.errors.is_empty() && !parsed.id.is_empty() {
+            let fallback = self.get_cached_candidates_for_id(&parsed.id);
+            if !fallback.is_empty() {
+                ix_res.candidates = fallback;
+            }
+        }
         let p2p_count = p2p_hits.len();
         let ext_count = ix_res.candidates.len();
         let errors = ix_res.errors;
@@ -1477,8 +1505,11 @@ impl ExternalHost {
         self.cache_ranked_candidates(&ranked_list, &parsed, &meta_title, req_meta.year);
 
         if !private_routing && cfg.share_magnet_index && (self.node)().is_some() {
-            self.publish_unified_magnets(&ranked_list, &extras_by_id, &parsed, &req_meta.title)
-                .await;
+            let _ = tokio::time::timeout(
+                Duration::from_secs(2),
+                self.publish_unified_magnets(&ranked_list, &extras_by_id, &parsed, &req_meta.title),
+            )
+            .await;
         }
 
         let public_candidates: Vec<UnifiedPublicCandidate> = ranked_list
@@ -1607,6 +1638,7 @@ impl ExternalHost {
                     file_idx: candidate.file_idx,
                     season: meta.season,
                     episode: meta.episode,
+                    ..Default::default()
                 },
                 15_000,
                 self.allow_private_urls,
@@ -2416,6 +2448,7 @@ impl ExternalHost {
             file_idx: candidate.file_idx,
             season: active.meta.season,
             episode: active.meta.episode,
+            ..Default::default()
         };
         match resolve_with_debrid(&ordered, candidate, &sel, 15_000, self.allow_private_urls).await
         {
