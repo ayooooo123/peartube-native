@@ -6213,7 +6213,7 @@ mod tests {
                                     .as_bytes()
                                     .to_vec()
                             } else if let Some(rest) = path.strip_prefix("/v/") {
-                                req_vids.lock().unwrap().push(rest.to_owned());
+                                req_vids.lock().expect("lock").push(rest.to_owned());
                                 let seq: u64 = rest.trim_end_matches(".ts").parse().unwrap_or(100);
                                 make_vid_seg(seq * 90_000)
                             } else if let Some(rest) = path.strip_prefix("/a/") {
@@ -6259,7 +6259,7 @@ mod tests {
                 .to_bytes();
 
         // Started at live edge (103, 104, 105) — skipped old DVR (100, 101, 102) — then polled 106!
-        let fetched = requested_vids.lock().unwrap().clone();
+        let fetched = requested_vids.lock().expect("lock").clone();
         assert_eq!(fetched, vec!["103.ts", "104.ts", "105.ts", "106.ts"]);
 
         // Output is valid 188-byte MPEG-TS carrying BOTH video PID 0x0100 and merged audio PID 0x0101.
