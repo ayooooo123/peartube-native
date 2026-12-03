@@ -143,6 +143,7 @@ enum StreamKind {
     },
     HlsTs {
         playlist_url: String,
+        audio_playlist_url: Option<String>,
         headers: Vec<(String, String)>,
         session: Arc<tokio::sync::Mutex<Option<Arc<HlsTsSession>>>>,
     },
@@ -157,6 +158,10 @@ const HLS_CACHE_MAX_SEGMENTS: usize = 6;
 const HLS_CACHE_MAX_BYTES: usize = 48 * 1024 * 1024;
 const HLS_CACHE_SEG_CAP: u64 = 24 * 1024 * 1024;
 const HLS_PREFETCH_AHEAD: usize = 3;
+
+const HLS_LIVE_EDGE_SEGMENTS: usize = 3;
+const HLS_LIVE_CHUNK_BYTES: usize = 256 * 1024;
+const HLS_LIVE_MAX_POLL_ERRORS: usize = 6;
 
 #[derive(Debug, Clone)]
 struct HlsTsSegment {
@@ -210,120 +215,86 @@ impl Drop for HlsInflightGuard<'_> {
 }
 
 struct HlsTsSession {
+    active_playlist_url: String,
+    audio_playlist_url: Option<String>,
     segments: Vec<HlsTsSegment>,
     total_size: u64,
+    is_live: bool,
+    initial_playlist: ubit::stream::HlsTsPlaylist,
     headers: Vec<(String, String)>,
     pool: Arc<GuardedHttpPool>,
     cache: Mutex<HlsBlockCache>,
     seg_cache: Mutex<HlsSegCache>,
 }
 
-fn parse_r_range_size(seg_url: &str) -> Option<u64> {
-    let parsed = url::Url::parse(seg_url).ok()?;
-    for (k, v) in parsed.query_pairs() {
-        if k == "r_range" {
-            let (s, e) = v.split_once('-')?;
-            let start = s.trim().parse::<u64>().ok()?;
-            let end = e.trim().parse::<u64>().ok()?;
-            if end >= start {
-                return Some(end - start + 1);
-            }
-        }
-    }
-    None
+fn hls_segments_from_ubit(pl: &ubit::stream::HlsTsPlaylist) -> Vec<HlsTsSegment> {
+    pl.segments
+        .iter()
+        .map(|s| HlsTsSegment {
+            url: s.url.clone(),
+            offset: s.offset,
+            size: s.size,
+            upstream_offset: s.upstream_offset,
+        })
+        .collect()
 }
 
-fn parse_hls_master_best_variant(playlist_url: &str, body: &str) -> Option<String> {
-    let base = url::Url::parse(playlist_url).ok()?;
-    let mut best: Option<(u64, String)> = None;
-    let mut pending_bw: Option<u64> = None;
-    for raw_line in body.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("#EXT-X-STREAM-INF:") {
-            let bw = rest
-                .split(',')
-                .find_map(|part| {
-                    part.trim()
-                        .strip_prefix("BANDWIDTH=")
-                        .and_then(|v| v.trim().parse::<u64>().ok())
-                })
-                .unwrap_or(0);
-            pending_bw = Some(bw);
-            continue;
-        }
-        if line.starts_with('#') {
-            continue;
-        }
-        if let Some(bw) = pending_bw.take()
-            && let Ok(resolved) = base.join(line)
-            && best.as_ref().is_none_or(|(b, _)| bw >= *b)
-        {
-            best = Some((bw, resolved.to_string()));
-        }
-    }
-    best.map(|(_, u)| u)
-}
-
-fn parse_hls_ts_segments(
+fn parse_hls_master_best_variant_and_audio(
     playlist_url: &str,
     body: &str,
-) -> Result<(Vec<HlsTsSegment>, u64), HttpError> {
-    let base = url::Url::parse(playlist_url)
-        .map_err(|_| HttpError::new(502, "Invalid HLS playlist URL"))?;
-    let mut segments = Vec::new();
-    let mut offset = 0u64;
-    let mut all_sized = true;
-    let mut pending_byterange: Option<(u64, Option<u64>)> = None;
-    let mut next_br_offset = 0u64;
-    for raw_line in body.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() {
-            continue;
+) -> Option<(String, Option<String>)> {
+    let mut best: Option<(u64, String, Option<String>)> = None;
+    for v in ubit::stream::parse_master_variants(playlist_url, body) {
+        if best.as_ref().is_none_or(|(b, _, _)| v.bandwidth >= *b) {
+            best = Some((v.bandwidth, v.url, v.audio_url));
         }
-        if let Some(rest) = line.strip_prefix("#EXT-X-BYTERANGE:") {
-            let mut parts = rest.trim().split('@');
-            if let Some(len) = parts.next().and_then(|s| s.parse::<u64>().ok()) {
-                let explicit_off = parts.next().and_then(|s| s.parse::<u64>().ok());
-                pending_byterange = Some((len, explicit_off));
-            }
-            continue;
-        }
-        if line.starts_with('#') {
-            continue;
-        }
-        let resolved = base
-            .join(line)
-            .map_err(|_| HttpError::new(502, "Invalid HLS segment URL"))?
-            .to_string();
-        let (size, upstream_offset) = if let Some((len, explicit_off)) = pending_byterange.take() {
-            let up_off = explicit_off.unwrap_or(next_br_offset);
-            next_br_offset = up_off.saturating_add(len);
-            (len, up_off)
-        } else if let Some(len) = parse_r_range_size(&resolved) {
-            (len, 0)
-        } else {
-            all_sized = false;
-            (0, 0)
-        };
-        segments.push(HlsTsSegment {
-            url: resolved,
-            offset,
-            size,
-            upstream_offset,
-        });
-        offset = offset.saturating_add(size);
     }
-    if segments.is_empty() {
+    best.map(|(_, u, a)| (u, a))
+}
+
+async fn fetch_hls_playlist_text(
+    pool: &Arc<GuardedHttpPool>,
+    url: &str,
+    headers: &[(String, String)],
+) -> Result<String, HttpError> {
+    let up = pool
+        .open_stream(url, headers.to_vec(), Duration::from_secs(15))
+        .await
+        .map_err(|e| HttpError::new(if e.status > 0 { e.status } else { 502 }, e.message))?;
+    if !(200..300).contains(&up.status) {
         return Err(HttpError::new(
             502,
-            "HLS playlist contains no media segments",
+            format!("HLS playlist returned HTTP {}", up.status),
         ));
     }
-    let total_size = if all_sized { offset } else { 0 };
-    Ok((segments, total_size))
+    let PooledUpstream {
+        body: mut up_body,
+        recycle,
+        ..
+    } = up;
+    let mut raw = Vec::new();
+    let max_bytes = 4 * 1024 * 1024usize;
+    loop {
+        match tokio::time::timeout(STREAM_FRAME_TIMEOUT, up_body.frame()).await {
+            Ok(Some(Ok(frame))) => {
+                if let Some(chunk) = frame.data_ref() {
+                    if raw.len().saturating_add(chunk.len()) > max_bytes {
+                        return Err(HttpError::new(502, "HLS playlist too large"));
+                    }
+                    raw.extend_from_slice(chunk);
+                }
+            }
+            Ok(Some(Err(e))) => {
+                return Err(HttpError::new(502, e.to_string()));
+            }
+            Ok(None) => break,
+            Err(_) => {
+                return Err(HttpError::new(504, "HLS playlist read timed out"));
+            }
+        }
+    }
+    recycle.finish_if_clean(up_body).await;
+    Ok(String::from_utf8_lossy(&raw).into_owned())
 }
 
 fn parse_client_byte_range(header: &str, total: u64) -> Option<(u64, u64)> {
@@ -360,6 +331,7 @@ fn parse_client_byte_range(header: &str, total: u64) -> Option<(u64, u64)> {
 impl HlsTsSession {
     async fn create(
         playlist_url: String,
+        mut audio_playlist_url: Option<String>,
         headers: Vec<(String, String)>,
         allow_private: bool,
     ) -> Result<Arc<Self>, HttpError> {
@@ -367,59 +339,32 @@ impl HlsTsSession {
         let mut active_url = playlist_url;
         let mut body = String::new();
         for hop in 0..2 {
-            let up = pool
-                .open_stream(&active_url, headers.clone(), Duration::from_secs(15))
-                .await
-                .map_err(|e| {
-                    HttpError::new(if e.status > 0 { e.status } else { 502 }, e.message)
-                })?;
-            if !(200..300).contains(&up.status) {
-                return Err(HttpError::new(
-                    502,
-                    format!("HLS playlist returned HTTP {}", up.status),
-                ));
-            }
-            let PooledUpstream {
-                body: mut up_body,
-                recycle,
-                ..
-            } = up;
-            let mut raw = Vec::new();
-            let max_bytes = 4 * 1024 * 1024usize;
-            loop {
-                match tokio::time::timeout(STREAM_FRAME_TIMEOUT, up_body.frame()).await {
-                    Ok(Some(Ok(frame))) => {
-                        if let Some(chunk) = frame.data_ref() {
-                            if raw.len().saturating_add(chunk.len()) > max_bytes {
-                                return Err(HttpError::new(502, "HLS playlist too large"));
-                            }
-                            raw.extend_from_slice(chunk);
-                        }
-                    }
-                    Ok(Some(Err(e))) => {
-                        return Err(HttpError::new(502, e.to_string()));
-                    }
-                    Ok(None) => break,
-                    Err(_) => {
-                        return Err(HttpError::new(504, "HLS playlist read timed out"));
-                    }
-                }
-            }
-            recycle.finish_if_clean(up_body).await;
-            body = String::from_utf8_lossy(&raw).into_owned();
+            body = fetch_hls_playlist_text(&pool, &active_url, &headers).await?;
             if hop == 0
                 && body.contains("#EXT-X-STREAM-INF:")
-                && let Some(variant) = parse_hls_master_best_variant(&active_url, &body)
+                && let Some((variant, maybe_audio)) =
+                    parse_hls_master_best_variant_and_audio(&active_url, &body)
             {
                 active_url = variant;
+                if audio_playlist_url.is_none() {
+                    audio_playlist_url = maybe_audio;
+                }
                 continue;
             }
             break;
         }
-        let (segments, total_size) = parse_hls_ts_segments(&active_url, &body)?;
+        let parsed = ubit::stream::parse_hls_ts_segments(&active_url, &body)
+            .map_err(|e| HttpError::new(e.status, e.message))?;
+        let segments = hls_segments_from_ubit(&parsed);
+        let total_size = parsed.total_size;
+        let is_live = parsed.is_live;
         let session = Arc::new(Self {
+            active_playlist_url: active_url,
+            audio_playlist_url,
             segments,
             total_size,
+            is_live,
+            initial_playlist: parsed,
             headers,
             pool,
             cache: Mutex::new(HlsBlockCache::default()),
@@ -872,7 +817,273 @@ impl HlsTsSession {
         }
     }
 
+    async fn download_url_bytes(&self, url: &str) -> Result<Bytes, io::Error> {
+        let seg = HlsTsSegment {
+            url: url.to_owned(),
+            offset: 0,
+            size: 0,
+            upstream_offset: 0,
+        };
+        self.download_full_segment(&seg).await
+    }
+
+    async fn stream_url_to_tx(
+        &self,
+        url: &str,
+        tx: &mpsc::Sender<Result<Frame<Bytes>, io::Error>>,
+    ) -> bool {
+        let mut sent = 0u64;
+        let mut retry_idx = 0usize;
+        loop {
+            if tx.is_closed() {
+                return false;
+            }
+            let mut up_headers = self.headers.clone();
+            if sent > 0 {
+                upsert_header(&mut up_headers, "range", format!("bytes={sent}-"));
+            }
+            let mut failed_err: Option<io::Error> = None;
+            let mut got = 0u64;
+            match self
+                .pool
+                .open_stream(url, up_headers, Duration::from_secs(20))
+                .await
+            {
+                Ok(up) if (200..300).contains(&up.status) => {
+                    let up_status = up.status;
+                    let PooledUpstream {
+                        mut body, recycle, ..
+                    } = up;
+                    let mut skip = if up_status == 200 { sent } else { 0 };
+                    while !tx.is_closed() {
+                        match tokio::time::timeout(STREAM_FRAME_TIMEOUT, body.frame()).await {
+                            Ok(Some(Ok(f))) => {
+                                let Ok(mut data) = f.into_data() else {
+                                    continue;
+                                };
+                                if data.is_empty() {
+                                    continue;
+                                }
+                                if skip > 0 {
+                                    if (data.len() as u64) <= skip {
+                                        skip -= data.len() as u64;
+                                        continue;
+                                    }
+                                    data = data.slice(skip as usize..);
+                                    skip = 0;
+                                }
+                                let n = data.len() as u64;
+                                if tx.send(Ok(Frame::data(data))).await.is_err() {
+                                    return false;
+                                }
+                                sent += n;
+                                got += n;
+                            }
+                            Ok(Some(Err(e))) => {
+                                failed_err = Some(io::Error::other(e.to_string()));
+                                break;
+                            }
+                            Ok(None) => break,
+                            Err(_) => {
+                                failed_err = Some(io::Error::new(
+                                    io::ErrorKind::TimedOut,
+                                    "HLS segment read timed out",
+                                ));
+                                break;
+                            }
+                        }
+                    }
+                    if failed_err.is_none() && !tx.is_closed() {
+                        recycle.finish_if_clean(body).await;
+                        return true;
+                    }
+                    drop(body);
+                    drop(recycle);
+                }
+                Ok(up) => {
+                    failed_err = Some(io::Error::other(format!("HLS segment HTTP {}", up.status)));
+                }
+                Err(e) => {
+                    failed_err = Some(io::Error::other(e.message));
+                }
+            }
+            if tx.is_closed() {
+                return false;
+            }
+            if got > 0 {
+                retry_idx = 0;
+                continue;
+            }
+            if retry_idx >= HTTP_RETRY_DELAYS_MS.len() {
+                let _ = tx
+                    .send(Err(failed_err.unwrap_or_else(|| {
+                        io::Error::other("HLS segment fetch failed")
+                    })))
+                    .await;
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(HTTP_RETRY_DELAYS_MS[retry_idx])).await;
+            retry_idx += 1;
+        }
+    }
+
+    async fn serve_live_loop(self: Arc<Self>, tx: mpsc::Sender<Result<Frame<Bytes>, io::Error>>) {
+        let mut current_pl = self.initial_playlist.clone();
+        let mut cached_audio_pl: Option<ubit::stream::HlsTsPlaylist> = None;
+        let mut last_emitted_seq: Option<u64> = None;
+        let mut mux_state = ubit::stream::LiveTsMuxState::new();
+        let mut first_iter = true;
+        let mut poll_errors = 0usize;
+
+        loop {
+            if tx.is_closed() {
+                return;
+            }
+            if !first_iter {
+                let wait = Duration::from_millis(current_pl.live_poll_interval_ms());
+                tokio::select! {
+                    biased;
+                    _ = tx.closed() => return,
+                    _ = tokio::time::sleep(wait) => {}
+                }
+                match fetch_hls_playlist_text(&self.pool, &self.active_playlist_url, &self.headers)
+                    .await
+                    .and_then(|body| {
+                        ubit::stream::parse_hls_ts_segments(&self.active_playlist_url, &body)
+                            .map_err(|e| HttpError::new(e.status, e.message))
+                    }) {
+                    Ok(pl) => {
+                        poll_errors = 0;
+                        current_pl = pl;
+                    }
+                    Err(err) => {
+                        poll_errors += 1;
+                        if poll_errors >= HLS_LIVE_MAX_POLL_ERRORS {
+                            let _ = tx.send(Err(io::Error::other(err.message()))).await;
+                            return;
+                        }
+                        continue;
+                    }
+                }
+            }
+            first_iter = false;
+
+            let next_segs: Vec<ubit::stream::HlsTsSegment> = current_pl
+                .next_live_segments(last_emitted_seq, HLS_LIVE_EDGE_SEGMENTS)
+                .to_vec();
+
+            if !next_segs.is_empty()
+                && let Some(ref aud_pl_url) = self.audio_playlist_url
+            {
+                let max_needed_seq = next_segs.last().map(|s| s.media_sequence).unwrap_or(0);
+                let audio_needs_refresh = cached_audio_pl
+                    .as_ref()
+                    .and_then(|ap| ap.segments.last())
+                    .is_none_or(|last| last.media_sequence < max_needed_seq);
+                if audio_needs_refresh
+                    && let Ok(body) =
+                        fetch_hls_playlist_text(&self.pool, aud_pl_url, &self.headers).await
+                    && let Ok(parsed_aud) = ubit::stream::parse_hls_ts_segments(aud_pl_url, &body)
+                {
+                    cached_audio_pl = Some(parsed_aud);
+                }
+            }
+
+            for seg in next_segs {
+                if tx.is_closed() {
+                    return;
+                }
+                if self.audio_playlist_url.is_some() {
+                    let aud_url = cached_audio_pl.as_ref().and_then(|ap| {
+                        ap.segments
+                            .iter()
+                            .find(|a| a.media_sequence == seg.media_sequence)
+                            .or_else(|| {
+                                ap.segments
+                                    .iter()
+                                    .min_by_key(|a| a.media_sequence.abs_diff(seg.media_sequence))
+                            })
+                            .map(|a| a.url.clone())
+                    });
+                    let (vid_res, aud_bytes) = if let Some(aurl) = aud_url {
+                        let (vr, ar) = tokio::join!(
+                            self.download_url_bytes(&seg.url),
+                            self.download_url_bytes(&aurl)
+                        );
+                        (vr, ar.unwrap_or_default())
+                    } else {
+                        (self.download_url_bytes(&seg.url).await, Bytes::new())
+                    };
+                    let vid_bytes = match vid_res {
+                        Ok(b) => b,
+                        Err(_) => {
+                            // Skip a transient vanished edge segment instead of killing the broadcast.
+                            last_emitted_seq = Some(seg.media_sequence);
+                            continue;
+                        }
+                    };
+                    let merged = if aud_bytes.is_empty() {
+                        vid_bytes.to_vec()
+                    } else {
+                        ubit::stream::merge_ts_video_and_audio(
+                            &vid_bytes,
+                            &aud_bytes,
+                            &mut mux_state,
+                        )
+                    };
+                    let merged_bytes = Bytes::from(merged);
+                    let mut off = 0usize;
+                    while off < merged_bytes.len() {
+                        let end = (off + HLS_LIVE_CHUNK_BYTES).min(merged_bytes.len());
+                        if tx
+                            .send(Ok(Frame::data(merged_bytes.slice(off..end))))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                        off = end;
+                    }
+                } else if !self.stream_url_to_tx(&seg.url, &tx).await {
+                    return;
+                }
+                last_emitted_seq = Some(seg.media_sequence);
+            }
+
+            if !current_pl.is_live {
+                return;
+            }
+        }
+    }
+
     fn serve(self: Arc<Self>, method: &Method, range_header: Option<&str>) -> StreamProxyResponse {
+        if self.is_live {
+            if *method == Method::HEAD {
+                return StreamProxyResponse {
+                    status: 200,
+                    headers: vec![("content-type".to_owned(), "video/mp2t".to_owned())],
+                    body: ProxyBody::Empty,
+                };
+            }
+            let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, io::Error>>(64);
+            let sess = Arc::clone(&self);
+            tokio::spawn(async move {
+                let closed = tx.clone();
+                tokio::select! {
+                    biased;
+                    _ = closed.closed() => {}
+                    _ = sess.serve_live_loop(tx) => {}
+                }
+            });
+            let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+                rx.recv().await.map(|item| (item, rx))
+            });
+            return StreamProxyResponse {
+                status: 200,
+                headers: vec![("content-type".to_owned(), "video/mp2t".to_owned())],
+                body: ProxyBody::Stream(StreamBody::new(stream).boxed_unsync()),
+            };
+        }
         if self.total_size == 0 {
             if *method == Method::HEAD {
                 return StreamProxyResponse {
@@ -907,109 +1118,8 @@ impl HlsTsSession {
                             }
                             continue;
                         }
-                        let mut sent = 0u64;
-                        let mut retry_idx = 0usize;
-                        loop {
-                            if tx.is_closed() {
-                                return;
-                            }
-                            let mut up_headers = sess.headers.clone();
-                            if sent > 0 {
-                                upsert_header(&mut up_headers, "range", format!("bytes={sent}-"));
-                            }
-                            let mut failed_err: Option<io::Error> = None;
-                            let mut got = 0u64;
-                            match sess
-                                .pool
-                                .open_stream(&seg.url, up_headers, Duration::from_secs(20))
-                                .await
-                            {
-                                Ok(up) if (200..300).contains(&up.status) => {
-                                    let up_status = up.status;
-                                    let PooledUpstream {
-                                        mut body, recycle, ..
-                                    } = up;
-                                    let mut skip = if up_status == 200 { sent } else { 0 };
-                                    while !tx.is_closed() {
-                                        match tokio::time::timeout(
-                                            STREAM_FRAME_TIMEOUT,
-                                            body.frame(),
-                                        )
-                                        .await
-                                        {
-                                            Ok(Some(Ok(f))) => {
-                                                let Ok(mut data) = f.into_data() else {
-                                                    continue;
-                                                };
-                                                if data.is_empty() {
-                                                    continue;
-                                                }
-                                                if skip > 0 {
-                                                    if (data.len() as u64) <= skip {
-                                                        skip -= data.len() as u64;
-                                                        continue;
-                                                    }
-                                                    data = data.slice(skip as usize..);
-                                                    skip = 0;
-                                                }
-                                                let n = data.len() as u64;
-                                                if tx.send(Ok(Frame::data(data))).await.is_err() {
-                                                    return;
-                                                }
-                                                sent += n;
-                                                got += n;
-                                            }
-                                            Ok(Some(Err(e))) => {
-                                                failed_err = Some(io::Error::other(e.to_string()));
-                                                break;
-                                            }
-                                            Ok(None) => break,
-                                            Err(_) => {
-                                                failed_err = Some(io::Error::new(
-                                                    io::ErrorKind::TimedOut,
-                                                    "HLS segment read timed out",
-                                                ));
-                                                break;
-                                            }
-                                        }
-                                    }
-                                    if failed_err.is_none() && !tx.is_closed() {
-                                        recycle.finish_if_clean(body).await;
-                                        break;
-                                    }
-                                    drop(body);
-                                    drop(recycle);
-                                }
-                                Ok(up) => {
-                                    failed_err = Some(io::Error::other(format!(
-                                        "HLS segment HTTP {}",
-                                        up.status
-                                    )));
-                                }
-                                Err(e) => {
-                                    failed_err = Some(io::Error::other(e.message));
-                                }
-                            }
-                            if tx.is_closed() {
-                                return;
-                            }
-                            if got > 0 {
-                                retry_idx = 0;
-                                continue;
-                            }
-                            if retry_idx >= HTTP_RETRY_DELAYS_MS.len() {
-                                let _ = tx
-                                    .send(Err(failed_err.unwrap_or_else(|| {
-                                        io::Error::other("HLS segment fetch failed")
-                                    })))
-                                    .await;
-                                return;
-                            }
-                            tokio::time::sleep(Duration::from_millis(
-                                HTTP_RETRY_DELAYS_MS[retry_idx],
-                            ))
-                            .await;
-                            retry_idx += 1;
+                        if !sess.stream_url_to_tx(&seg.url, &tx).await {
+                            return;
                         }
                     }
                 };
@@ -2775,8 +2885,18 @@ impl DiscoverVideo {
             });
         }
 
+        let mut hls_sorted = hls_muxed;
+        hls_sorted.sort_by(|a, b| {
+            let hb = value_as_u64(b.get("height")).unwrap_or(0);
+            let ha = value_as_u64(a.get("height")).unwrap_or(0);
+            hb.cmp(&ha).then_with(|| {
+                let bb = value_as_u64(b.get("bitrate")).unwrap_or(0);
+                let ba = value_as_u64(a.get("bitrate")).unwrap_or(0);
+                bb.cmp(&ba)
+            })
+        });
         let mut seen_hls = HashSet::new();
-        for f in hls_muxed {
+        for f in hls_sorted {
             let h = value_as_u64(f.get("height")).unwrap_or(720) as u32;
             let h = if h == 0 { 720 } else { h };
             if !seen_hls.insert(h) {
@@ -2789,6 +2909,13 @@ impl DiscoverVideo {
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_owned();
+            let audio_playlist_url = f
+                .get("audioTrackURL")
+                .or_else(|| f.get("audio_track_url"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
             let headers = parse_format_headers(f);
             qualities.push(QualityItem {
                 id: if first_at_height {
@@ -2803,6 +2930,7 @@ impl DiscoverVideo {
                 stream_url: self.register_stream(
                     StreamKind::HlsTs {
                         playlist_url: url,
+                        audio_playlist_url,
                         headers,
                         session: Arc::new(tokio::sync::Mutex::new(None)),
                     },
@@ -4170,6 +4298,7 @@ impl DiscoverVideo {
             }
             StreamKind::HlsTs {
                 playlist_url,
+                audio_playlist_url,
                 headers,
                 session: session_cell,
             } => {
@@ -4178,8 +4307,13 @@ impl DiscoverVideo {
                     if guard.is_some() {
                         return;
                     }
-                    if let Ok(created) =
-                        HlsTsSession::create(playlist_url, headers, allow_private).await
+                    if let Ok(created) = HlsTsSession::create(
+                        playlist_url,
+                        audio_playlist_url,
+                        headers,
+                        allow_private,
+                    )
+                    .await
                     {
                         *guard = Some(created);
                     }
@@ -4288,6 +4422,7 @@ impl DiscoverVideo {
             }
             StreamKind::HlsTs {
                 playlist_url,
+                audio_playlist_url,
                 headers,
                 session: session_cell,
             } => {
@@ -4298,6 +4433,7 @@ impl DiscoverVideo {
                     } else {
                         match HlsTsSession::create(
                             playlist_url,
+                            audio_playlist_url,
                             headers,
                             self.config.allow_private_urls,
                         )
@@ -4798,6 +4934,7 @@ mod tests {
 
         let sess = HlsTsSession::create(
             format!("{base}/video.tar?r_file=chunklist.m3u8"),
+            None,
             Vec::new(),
             true,
         )
@@ -5314,7 +5451,7 @@ mod tests {
 
         let sess = tokio::time::timeout(
             Duration::from_secs(5),
-            HlsTsSession::create(format!("{base}/playlist.m3u8"), Vec::new(), true),
+            HlsTsSession::create(format!("{base}/playlist.m3u8"), None, Vec::new(), true),
         )
         .await
         .expect("create timeout")
@@ -5920,6 +6057,224 @@ mod tests {
             .expect("collect")
             .to_bytes();
         assert_eq!(body.len(), 4 * 1024 * 1024);
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn hls_live_session_tails_sliding_window_and_merges_packed_audio() {
+        use http_body_util::Full;
+        use hyper::server::conn::http1;
+        use hyper::service::service_fn;
+        use hyper_util::rt::TokioIo;
+        use std::sync::atomic::AtomicUsize;
+
+        // Build a minimal valid 3-packet H.264-only MPEG-TS segment (PAT + PMT + 1 video PES).
+        let make_vid_seg = |pts: u64| -> Vec<u8> {
+            let mut pat_sec = vec![
+                0x00, 0xB0, 0x0D, 0x00, 0x01, 0xC1, 0x00, 0x00, 0x00, 0x01, 0xF0, 0x00,
+            ];
+            let pat_crc = ubit::stream::mpeg2_crc32(&pat_sec);
+            pat_sec.extend_from_slice(&pat_crc.to_be_bytes());
+            let mut pat = [0xFFu8; 188];
+            pat[0] = 0x47;
+            pat[1] = 0x40;
+            pat[2] = 0x00;
+            pat[3] = 0x10;
+            pat[4] = 0x00;
+            pat[5..5 + pat_sec.len()].copy_from_slice(&pat_sec);
+
+            let mut pmt_sec = vec![
+                0x02, 0xB0, 0x12, 0x00, 0x01, 0xC1, 0x00, 0x00, 0xE1, 0x00, 0xF0, 0x00, 0x1B, 0xE1,
+                0x00, 0xF0, 0x00,
+            ];
+            let pmt_crc = ubit::stream::mpeg2_crc32(&pmt_sec);
+            pmt_sec.extend_from_slice(&pmt_crc.to_be_bytes());
+            let mut pmt = [0xFFu8; 188];
+            pmt[0] = 0x47;
+            pmt[1] = 0x50;
+            pmt[2] = 0x00;
+            pmt[3] = 0x10;
+            pmt[4] = 0x00;
+            pmt[5..5 + pmt_sec.len()].copy_from_slice(&pmt_sec);
+
+            let mut vpkt = [0xFFu8; 188];
+            vpkt[0] = 0x47;
+            vpkt[1] = 0x41;
+            vpkt[2] = 0x00;
+            vpkt[3] = 0x10;
+            let p = pts & 0x1_FFFF_FFFF;
+            let pes = [
+                0x00,
+                0x00,
+                0x01,
+                0xE0,
+                0x00,
+                0x00,
+                0x80,
+                0x80,
+                0x05,
+                0x20 | ((((p >> 30) & 0x07) as u8) << 1) | 0x01,
+                ((p >> 22) & 0xFF) as u8,
+                ((((p >> 15) & 0x7F) as u8) << 1) | 0x01,
+                ((p >> 7) & 0xFF) as u8,
+                (((p & 0x7F) as u8) << 1) | 0x01,
+                0x00,
+                0x00,
+                0x00,
+                0x01,
+                0x65,
+            ];
+            vpkt[4..4 + pes.len()].copy_from_slice(&pes);
+
+            let mut out = Vec::with_capacity(188 * 3);
+            out.extend_from_slice(&pat);
+            out.extend_from_slice(&pmt);
+            out.extend_from_slice(&vpkt);
+            out
+        };
+
+        // Build RFC 8216 §3.4 Packed Audio (ID3 transportStreamTimestamp + ADTS AAC frame).
+        let make_aud_seg = |pts: u64| -> Vec<u8> {
+            const OWNER: &[u8] = b"com.apple.streaming.transportStreamTimestamp\0";
+            let fbody = OWNER.len() + 8;
+            let tlen = 10 + fbody;
+            let mut out = Vec::new();
+            out.extend_from_slice(b"ID3");
+            out.extend_from_slice(&[3, 0, 0]);
+            out.push(((tlen >> 21) & 0x7F) as u8);
+            out.push(((tlen >> 14) & 0x7F) as u8);
+            out.push(((tlen >> 7) & 0x7F) as u8);
+            out.push((tlen & 0x7F) as u8);
+            out.extend_from_slice(b"PRIV");
+            out.extend_from_slice(&(fbody as u32).to_be_bytes());
+            out.extend_from_slice(&[0, 0]);
+            out.extend_from_slice(OWNER);
+            out.extend_from_slice(&pts.to_be_bytes());
+            let total = 23usize;
+            let mut adts = vec![0xAAu8; total];
+            adts[0] = 0xFF;
+            adts[1] = 0xF1;
+            adts[2] = 0x50;
+            adts[3] = 0x80 | (((total >> 11) & 0x03) as u8);
+            adts[4] = ((total >> 3) & 0xFF) as u8;
+            adts[5] = (((total & 0x07) as u8) << 5) | 0x1F;
+            adts[6] = 0xFC;
+            out.extend_from_slice(&adts);
+            out
+        };
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let base = format!("http://127.0.0.1:{port}");
+        let vid_polls = Arc::new(AtomicUsize::new(0));
+        let requested_vids = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        let vid_polls_srv = Arc::clone(&vid_polls);
+        let req_vids_srv = Arc::clone(&requested_vids);
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let vid_polls = Arc::clone(&vid_polls_srv);
+                let req_vids = Arc::clone(&req_vids_srv);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                        let vid_polls = Arc::clone(&vid_polls);
+                        let req_vids = Arc::clone(&req_vids);
+                        let path = req.uri().path().to_owned();
+                        async move {
+                            let body: Vec<u8> = if path == "/video.m3u8" {
+                                let n = vid_polls.fetch_add(1, Ordering::SeqCst);
+                                if n == 0 {
+                                    // 6-segment DVR live window (100..=105), no ENDLIST.
+                                    "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:100\n\
+                                     #EXTINF:1.0,\n/v/100.ts\n#EXTINF:1.0,\n/v/101.ts\n#EXTINF:1.0,\n/v/102.ts\n\
+                                     #EXTINF:1.0,\n/v/103.ts\n#EXTINF:1.0,\n/v/104.ts\n#EXTINF:1.0,\n/v/105.ts\n"
+                                        .as_bytes()
+                                        .to_vec()
+                                } else {
+                                    // Second poll adds seq 106 and closes broadcast with ENDLIST.
+                                    "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:100\n\
+                                     #EXTINF:1.0,\n/v/100.ts\n#EXTINF:1.0,\n/v/101.ts\n#EXTINF:1.0,\n/v/102.ts\n\
+                                     #EXTINF:1.0,\n/v/103.ts\n#EXTINF:1.0,\n/v/104.ts\n#EXTINF:1.0,\n/v/105.ts\n\
+                                     #EXTINF:1.0,\n/v/106.ts\n#EXT-X-ENDLIST\n"
+                                        .as_bytes()
+                                        .to_vec()
+                                }
+                            } else if path == "/audio.m3u8" {
+                                "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:100\n\
+                                 #EXTINF:1.0,\n/a/100.aac\n#EXTINF:1.0,\n/a/101.aac\n#EXTINF:1.0,\n/a/102.aac\n\
+                                 #EXTINF:1.0,\n/a/103.aac\n#EXTINF:1.0,\n/a/104.aac\n#EXTINF:1.0,\n/a/105.aac\n\
+                                 #EXTINF:1.0,\n/a/106.aac\n"
+                                    .as_bytes()
+                                    .to_vec()
+                            } else if let Some(rest) = path.strip_prefix("/v/") {
+                                req_vids.lock().unwrap().push(rest.to_owned());
+                                let seq: u64 = rest.trim_end_matches(".ts").parse().unwrap_or(100);
+                                make_vid_seg(seq * 90_000)
+                            } else if let Some(rest) = path.strip_prefix("/a/") {
+                                let seq: u64 = rest.trim_end_matches(".aac").parse().unwrap_or(100);
+                                make_aud_seg(seq * 90_000)
+                            } else {
+                                Vec::new()
+                            };
+                            Ok::<_, std::convert::Infallible>(
+                                hyper::Response::builder()
+                                    .status(200)
+                                    .header("content-length", body.len().to_string())
+                                    .body(Full::new(Bytes::from(body)))
+                                    .expect("resp"),
+                            )
+                        }
+                    });
+                    let _ = http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        let sess = HlsTsSession::create(
+            format!("{base}/video.m3u8"),
+            Some(format!("{base}/audio.m3u8")),
+            Vec::new(),
+            true,
+        )
+        .await
+        .expect("live hls session");
+        assert!(sess.is_live);
+        assert_eq!(sess.total_size, 0);
+
+        let resp = Arc::clone(&sess).serve(&Method::GET, None);
+        assert_eq!(resp.status, 200);
+        let bytes =
+            tokio::time::timeout(Duration::from_secs(6), resp.body.into_http_body().collect())
+                .await
+                .expect("live stream endlist timeout")
+                .expect("collect")
+                .to_bytes();
+
+        // Started at live edge (103, 104, 105) — skipped old DVR (100, 101, 102) — then polled 106!
+        let fetched = requested_vids.lock().unwrap().clone();
+        assert_eq!(fetched, vec!["103.ts", "104.ts", "105.ts", "106.ts"]);
+
+        // Output is valid 188-byte MPEG-TS carrying BOTH video PID 0x0100 and merged audio PID 0x0101.
+        assert!(!bytes.is_empty());
+        assert_eq!(bytes.len() % 188, 0);
+        let vid_pkts = bytes
+            .chunks_exact(188)
+            .filter(|p| ((((p[1] & 0x1F) as u16) << 8) | p[2] as u16) == 0x0100)
+            .count();
+        let aud_pkts = bytes
+            .chunks_exact(188)
+            .filter(|p| ((((p[1] & 0x1F) as u16) << 8) | p[2] as u16) == 0x0101)
+            .count();
+        assert_eq!(vid_pkts, 4);
+        assert_eq!(aud_pkts, 4);
 
         srv.abort();
     }
