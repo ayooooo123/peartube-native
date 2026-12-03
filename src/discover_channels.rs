@@ -221,6 +221,12 @@ async fn yt_post(
                     ("content-type".to_owned(), "application/json".to_owned()),
                     ("user-agent".to_owned(), YT_WEB_UA.to_owned()),
                     ("origin".to_owned(), "https://www.youtube.com".to_owned()),
+                    ("referer".to_owned(), "https://www.youtube.com/".to_owned()),
+                    ("x-youtube-client-name".to_owned(), "1".to_owned()),
+                    (
+                        "x-youtube-client-version".to_owned(),
+                        "2.20260101.00.00".to_owned(),
+                    ),
                 ],
                 body: RequestBody::Json(body_val.clone()),
                 timeout_ms: TIMEOUT_MS,
