@@ -929,6 +929,9 @@ impl Network {
             config.key_pair = Some(key_pair);
         }
         let mut rpc = DhtConfig::default();
+        if !announce_cache && !is_loopback(&bootstrap) {
+            rpc.ephemeral = Some(true);
+        }
         rpc.bootstrap = bootstrap;
         rpc.port = port;
         rpc.host = host;

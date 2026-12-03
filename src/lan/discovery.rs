@@ -110,6 +110,7 @@ struct Inner {
     pending: Mutex<HashSet<String>>,
     direct: Mutex<HashSet<String>>,
     timers: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
+    retry_attempts: Mutex<HashMap<String, u32>>,
     listeners: Mutex<Vec<(u64, Listener)>>,
     topic_listeners: Mutex<Vec<(u64, TopicListener)>>,
     next_listener: AtomicU64,
@@ -175,6 +176,7 @@ impl LanDiscovery {
             pending: Mutex::new(HashSet::new()),
             direct: Mutex::new(HashSet::new()),
             timers: Mutex::new(HashMap::new()),
+            retry_attempts: Mutex::new(HashMap::new()),
             listeners: Mutex::new(Vec::new()),
             topic_listeners: Mutex::new(Vec::new()),
             next_listener: AtomicU64::new(1),
@@ -349,7 +351,17 @@ impl Inner {
             port: record.port,
             tokens,
         };
-        lock(&self.peers).insert(id, peer.clone());
+        let endpoint_changed = {
+            let mut peers = lock(&self.peers);
+            let changed = peers
+                .get(&id)
+                .is_none_or(|prev| prev.host != peer.host || prev.port != peer.port);
+            peers.insert(id.clone(), peer.clone());
+            changed
+        };
+        if endpoint_changed {
+            lock(&self.retry_attempts).remove(&id);
+        }
         self.consider(peer);
     }
 
@@ -404,6 +416,7 @@ impl Inner {
             }
             None => {
                 lock(&self.peers).remove(&id);
+                lock(&self.retry_attempts).remove(&id);
                 self.cancel(&id);
             }
         }
@@ -528,9 +541,19 @@ impl Inner {
             let Ok(connection) = connected else {
                 lock(&inner.pending).remove(&id);
                 // A refused or racing handshake is not the peer going away: the other side may
-                // still be binding its socket, so re-arm the dial instead of dropping the peer.
+                // still be binding its socket, so re-arm with capped exponential backoff
+                // (3s -> 6s -> 12s -> 24s -> 48s -> 60s) instead of hammering every 3s forever.
                 if !inner.destroyed.load(Ordering::Acquire) {
-                    Inner::retry(&inner, peer, DIAL_AFTER);
+                    let delay = {
+                        let mut attempts = lock(&inner.retry_attempts);
+                        let n = attempts.entry(id.clone()).or_insert(0);
+                        let shift = (*n).min(4);
+                        *n = n.saturating_add(1);
+                        DIAL_AFTER
+                            .saturating_mul(1u32 << shift)
+                            .min(Duration::from_secs(60))
+                    };
+                    Inner::retry(&inner, peer, delay);
                 }
                 return;
             };
@@ -563,6 +586,7 @@ impl Inner {
     ) {
         self.cancel(&id);
         lock(&self.pending).remove(&id);
+        lock(&self.retry_attempts).remove(&id);
         let serial = self.next_serial.fetch_add(1, Ordering::AcqRel) + 1;
         // Both ends may dial at once (`dialDirect` on the receiver and on the sender). Two muxes
         // between one pair never pair their protocols, so exactly one is kept, and both ends pick

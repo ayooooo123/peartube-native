@@ -14,7 +14,9 @@ use super::{BrowseState, DiscoveredService, Inner, SERVICE_DOMAIN, Sub, subscrib
 
 const GROUP: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 251);
 const PORT: u16 = 5353;
-const MEMBERSHIP_POLL: Duration = Duration::from_secs(5);
+const MEMBERSHIP_POLL: Duration = Duration::from_secs(60);
+const STEADY_REBROWSE: Duration = Duration::from_secs(60);
+const FAST_REBROWSE_ROUNDS: u32 = 3;
 
 struct KnownService {
     service: DiscoveredService,
@@ -86,6 +88,7 @@ impl Listener {
         let mut known = HashMap::new();
         let mut next_query = Some(Instant::now());
         let mut next_membership = Instant::now();
+        let mut query_rounds: u32 = 0;
         while !state.stop.load(Ordering::Acquire) {
             let now = Instant::now();
             if now >= next_membership {
@@ -101,7 +104,16 @@ impl Listener {
                 {
                     inner.report(&error.to_string());
                 }
-                next_query = rebrowse.map(|delay| now + delay.max(Duration::from_millis(1)));
+                query_rounds = query_rounds.saturating_add(1);
+                next_query = rebrowse.map(|delay| {
+                    let effective =
+                        if delay >= Duration::from_secs(5) && query_rounds > FAST_REBROWSE_ROUNDS {
+                            delay.max(STEADY_REBROWSE)
+                        } else {
+                            delay
+                        };
+                    now + effective.max(Duration::from_millis(1))
+                });
             }
             let deadline = next_query.map_or(next_membership, |query| query.min(next_membership));
             match self.poll.poll(

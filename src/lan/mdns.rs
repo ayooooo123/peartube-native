@@ -654,6 +654,8 @@ impl BonjourAdapter {
         let daemon = match ServiceDaemon::new().and_then(|daemon| {
             // bonjour-service's multicast-dns uses udp4; IPv6 adds no LAN peers.
             daemon.disable_interface(IfKind::IPv6)?;
+            // Avoid polling getifaddrs()/__sysctl every 5s while idle.
+            daemon.set_ip_check_interval(60)?;
             // Packet-local JS browsers cannot join TXT-only continuation datagrams.
             // Use mdns-sd's RFC packet limit instead of splitting replies at Ethernet MTU.
             daemon.set_max_packet_size(IfKind::IPv4, 8952)?;
