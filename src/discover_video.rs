@@ -6266,11 +6266,15 @@ mod tests {
         assert!(!bytes.is_empty());
         assert_eq!(bytes.len() % 188, 0);
         let vid_pkts = bytes
-            .chunks_exact(188)
+            .as_chunks::<188>()
+            .0
+            .iter()
             .filter(|p| ((((p[1] & 0x1F) as u16) << 8) | p[2] as u16) == 0x0100)
             .count();
         let aud_pkts = bytes
-            .chunks_exact(188)
+            .as_chunks::<188>()
+            .0
+            .iter()
             .filter(|p| ((((p[1] & 0x1F) as u16) << 8) | p[2] as u16) == 0x0101)
             .count();
         assert_eq!(vid_pkts, 4);
