@@ -1367,11 +1367,10 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
     if let Some(tk) = target_key {
         let target_hex = hex_encode(&tk);
         let legacy_has_other_founder = !founded_key.is_empty() && founded_key != target_hex;
-        let mut matches_legacy = (!has_pre_mnemonic_local
-            && ref_hex.is_empty()
-            && !legacy_has_other_founder)
-            || ref_hex == target_hex
-            || legacy_local_hex == target_hex;
+        let mut matches_legacy =
+            (!has_pre_mnemonic_local && ref_hex.is_empty() && !legacy_has_other_founder)
+                || ref_hex == target_hex
+                || legacy_local_hex == target_hex;
         if !matches_legacy && has_pre_mnemonic_local && ref_hex.is_empty() {
             let mut opts = corestore::GetOptions::key(tk);
             opts.inactive = true;
@@ -1395,8 +1394,8 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
     } else if let Some(founder_kp) = &founder {
         let founder_hex = hex_encode(&founder_kp.public_key);
         let founder_ch_hex = founder_channel.map(|k| hex_encode(&k));
-        let ref_matches_founder = ref_hex == founder_hex
-            || founder_ch_hex.as_deref() == Some(ref_hex.as_str());
+        let ref_matches_founder =
+            ref_hex == founder_hex || founder_ch_hex.as_deref() == Some(ref_hex.as_str());
         if (!ref_hex.is_empty() && !ref_matches_founder)
             || (has_pre_mnemonic_local && ref_hex.is_empty() && legacy_local_hex != founder_hex)
         {
