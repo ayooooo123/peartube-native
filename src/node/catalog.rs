@@ -564,18 +564,20 @@ impl Catalog {
                 return op;
             }
             let record = self.sources.get(&channel)?;
-            if !record.active()
-                && record.hydrated()
-                && let Some(entry) = record.entries().into_iter().find(|item| item.sub == sub)
+            if record.hydrated()
+                && let Some(entry) = record.entry_by_sub(&sub)
             {
-                if let Some(announce) = announce_from(&entry.entry) {
+                if let Some(announce) = announce_from(&entry) {
                     let _ = self.blobs.resolve_video_key(&announce);
                 }
-                return Some(entry.entry);
+                return Some(entry);
             }
             let bee = self.sources.wake(&channel, true).await?;
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(1), bee.update()).await;
-            let node = bee.view.view().get(sub.as_bytes()).await.ok().flatten();
+            let mut node = bee.view.view().get(sub.as_bytes()).await.ok().flatten();
+            if node.is_none() {
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(1), bee.update()).await;
+                node = bee.view.view().get(sub.as_bytes()).await.ok().flatten();
+            }
             let mut op = node.and_then(|entry| decode_op(entry.value));
             if op.is_none()
                 && bee.view.view().head().is_none_or(|head| head.length == 0)

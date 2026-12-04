@@ -413,6 +413,8 @@ where
     suspend_generation: u64,
     last_update_at: u64,
     was_transferring: bool,
+    /// Whether nodes opened by this app should bind a loopback Range blob server at startup.
+    stream_server: bool,
     /// Parks the node's store on the suspension thread, in order with the host's resume.
     parker: Parker,
 }
@@ -470,11 +472,16 @@ where
             suspend_generation: 0,
             last_update_at: 0,
             was_transferring: false,
+            stream_server: true,
             parker,
         };
         app.schedule(LAN_POLL_MS, Timer::LanPoll);
         app.schedule(TRAFFIC_POLL_MS, Timer::TrafficPoll);
         app
+    }
+
+    pub(crate) fn set_stream_server(&mut self, enabled: bool) {
+        self.stream_server = enabled;
     }
 
     fn now(&self) -> u64 {
@@ -950,6 +957,7 @@ where
         // memory budget.
         let mut options = json!({
             "storage": peer_dir, "worklet": true, "storageWal": false,
+            "streamServer": self.stream_server,
             "memoryCacheBytes": live_bytes,
             "masterSeed": master_seed,
             "vaultKey": vault_key,
@@ -1139,6 +1147,7 @@ where
             "p2pOnlyMetadata": options.p2p_only_metadata,
             "seedFullMetadata": options.seed_full_metadata,
             "worklet": true,
+            "streamServer": self.stream_server,
         });
         if let (Some(key_pair), Some(obj)) = (key_pair, node_cfg.as_object_mut()) {
             obj.insert("keyPair".to_owned(), key_pair);

@@ -27,7 +27,7 @@ mod test_support;
 
 /// Bumped whenever a signature, a status code or a callback contract changes;
 /// mirrored by `PT_ABI_VERSION` in `include/peartube_native.h`.
-pub const ABI_VERSION: u32 = 1;
+pub const ABI_VERSION: u32 = 2;
 
 pub const PT_OK: i32 = 0;
 /// A required pointer was null, or a length was non-zero with a null pointer.
@@ -81,34 +81,35 @@ unsafe fn input<'a>(ptr: *const u8, len: usize, max: usize) -> Result<&'a [u8], 
     Ok(unsafe { std::slice::from_raw_parts(ptr, len) })
 }
 
-/// Lines queued by the backend, plus the closed flag that ends the thread.
+/// Chunks queued by the backend, plus the closed flag that ends the thread.
 #[derive(Default)]
 struct Queue {
-    lines: VecDeque<String>,
+    chunks: VecDeque<Vec<u8>>,
     closed: bool,
 }
 
-/// The dedicated output thread and everything it needs. Lines are queued
+/// The dedicated output thread and everything it needs. Chunks are queued
 /// without bound: a slow host must never drop a reply or block a backend.
 struct Bridge {
     queue: Mutex<Queue>,
     wake: Condvar,
-    on_line: LineCallback,
+    on_chunk: LineCallback,
     user_data: usize,
+    strip_newlines: bool,
 }
 
 impl Bridge {
-    fn push(&self, line: String) {
+    fn push(&self, bytes: Vec<u8>) {
         let mut queue = lock(&self.queue);
         if queue.closed {
             return;
         }
-        queue.lines.push_back(line);
+        queue.chunks.push_back(bytes);
         drop(queue);
         self.wake.notify_one();
     }
 
-    /// Stops the thread after the lines already queued have been delivered.
+    /// Stops the thread after the chunks already queued have been delivered.
     fn close(&self) {
         lock(&self.queue).closed = true;
         self.wake.notify_all();
@@ -116,11 +117,11 @@ impl Bridge {
 
     fn run(&self) {
         loop {
-            let line = {
+            let chunk = {
                 let mut queue = lock(&self.queue);
                 loop {
-                    if let Some(line) = queue.lines.pop_front() {
-                        break line;
+                    if let Some(chunk) = queue.chunks.pop_front() {
+                        break chunk;
                     }
                     if queue.closed {
                         return;
@@ -131,12 +132,25 @@ impl Bridge {
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
                 }
             };
-            // Framing is the transport's; the host sees payload only.
-            let line = line.trim_end_matches(['\n', '\r']);
+            let payload = if self.strip_newlines {
+                let mut end = chunk.len();
+                while end > 0 && matches!(chunk[end - 1], b'\n' | b'\r') {
+                    end -= 1;
+                }
+                &chunk[..end]
+            } else {
+                &chunk[..]
+            };
             // SAFETY: the host owns the callback and its `user_data` and keeps
-            // them valid until `pt_shutdown` returns. `line` is alive across the
-            // call and is the borrowed memory the header promises.
-            unsafe { (self.on_line)(self.user_data as *mut c_void, line.as_ptr(), line.len()) };
+            // them valid until `pt_shutdown` returns. `payload` is alive across
+            // the call and is the borrowed memory the header promises.
+            unsafe {
+                (self.on_chunk)(
+                    self.user_data as *mut c_void,
+                    payload.as_ptr(),
+                    payload.len(),
+                )
+            };
         }
     }
 }
@@ -210,11 +224,12 @@ pub unsafe extern "C" fn pt_init(
         let bridge = Arc::new(Bridge {
             queue: Mutex::new(Queue::default()),
             wake: Condvar::new(),
-            on_line,
+            on_chunk: on_line,
             user_data: user_data as usize,
+            strip_newlines: true,
         });
         let sink_bridge = Arc::clone(&bridge);
-        let sink = Box::new(move |line: String| sink_bridge.push(line));
+        let sink = Box::new(move |line: String| sink_bridge.push(line.into_bytes()));
         let engine = match engine::spawn(config, sink) {
             Ok(engine) => engine,
             Err(_) => return PT_ERR_BACKEND,
@@ -245,6 +260,104 @@ pub unsafe extern "C" fn pt_init(
         // guarantee it is writable for one pointer.
         unsafe { out_handle.write(to_token(id)) };
         PT_OK
+    })
+}
+
+/// # Safety
+///
+/// `config_ptr` must be null or readable for `config_len` bytes, `out_handle`
+/// must be null or writable for one pointer, and `on_bytes`/`user_data` must
+/// stay valid until [`pt_shutdown`] returns.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pt_init_bytes(
+    config_ptr: *const u8,
+    config_len: usize,
+    on_bytes: Option<LineCallback>,
+    user_data: *mut c_void,
+    out_handle: *mut *mut c_void,
+) -> i32 {
+    guard(|| {
+        let Some(on_bytes) = on_bytes else {
+            return PT_ERR_NULL_ARG;
+        };
+        if out_handle.is_null() {
+            return PT_ERR_NULL_ARG;
+        }
+        // SAFETY: the header makes the caller guarantee the range is readable
+        // for the duration of this call.
+        let bytes = match unsafe { input(config_ptr, config_len, MAX_CONFIG_BYTES) } {
+            Ok(bytes) => bytes,
+            Err(status) => return status,
+        };
+        let Ok(config) = std::str::from_utf8(bytes) else {
+            return PT_ERR_INVALID_UTF8;
+        };
+        let Ok(config) = serde_json::from_str(config) else {
+            return PT_ERR_BACKEND;
+        };
+
+        let bridge = Arc::new(Bridge {
+            queue: Mutex::new(Queue::default()),
+            wake: Condvar::new(),
+            on_chunk: on_bytes,
+            user_data: user_data as usize,
+            strip_newlines: false,
+        });
+        let sink_bridge = Arc::clone(&bridge);
+        let sink = Box::new(move |chunk: Vec<u8>| sink_bridge.push(chunk));
+        let engine = match engine::spawn_bytes(config, sink) {
+            Ok(engine) => engine,
+            Err(_) => return PT_ERR_BACKEND,
+        };
+
+        let thread_bridge = Arc::clone(&bridge);
+        let output = match thread::Builder::new()
+            .name("peartube-ffi-output".into())
+            .spawn(move || thread_bridge.run())
+        {
+            Ok(output) => output,
+            Err(_) => {
+                let _ = catch_unwind(AssertUnwindSafe(|| engine.shutdown()));
+                return PT_ERR_BACKEND;
+            }
+        };
+
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        lock(&HANDLES).insert(
+            id,
+            Arc::new(Handle {
+                engine,
+                bridge,
+                output: Mutex::new(Some(output)),
+            }),
+        );
+        // SAFETY: `out_handle` was checked non-null; the header makes the caller
+        // guarantee it is writable for one pointer.
+        unsafe { out_handle.write(to_token(id)) };
+        PT_OK
+    })
+}
+
+/// # Safety
+///
+/// `handle` must come from [`pt_init`] or [`pt_init_bytes`]; `ptr` must be null
+/// or readable for `len` bytes for the duration of the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pt_send_bytes(handle: *mut c_void, ptr: *const u8, len: usize) -> i32 {
+    guard(|| {
+        let Some(handle) = resolve(handle) else {
+            return PT_ERR_UNKNOWN_HANDLE;
+        };
+        // SAFETY: the header makes the caller guarantee the range is readable
+        // for the duration of this call.
+        let bytes = match unsafe { input(ptr, len, MAX_LINE_BYTES) } {
+            Ok(bytes) => bytes,
+            Err(status) => return status,
+        };
+        match handle.engine.send_bytes(bytes.to_vec()) {
+            Ok(()) => PT_OK,
+            Err(_) => PT_ERR_BACKEND,
+        }
     })
 }
 

@@ -549,6 +549,9 @@ pub struct Shared {
     pub swarm_cell: OnceLock<NetworkSwarm>,
     pub dht: OnceLock<peeroxide_dht::hyperdht::HyperDhtHandle>,
     pub blob_server: OnceLock<std::net::SocketAddr>,
+    pub blob_server_init: tokio::sync::Mutex<()>,
+    pub stream_addr: std::net::SocketAddr,
+    pub stream_window: u64,
 }
 
 impl Shared {
@@ -641,6 +644,30 @@ impl CoreNode {
             .and_then(Value::as_u64)
     }
 
+    /// Returns the bound Range blob server address, or `None` when started with
+    /// `streamServer: false` (embedded HRPC mode) and no HTTP bridge has bound it yet.
+    pub fn blob_server_opt(&self) -> Option<std::net::SocketAddr> {
+        self.inner.blob_server.get().copied()
+    }
+
+    /// Lazily binds the Range blob server on demand (for example, when Chromecast casts a P2P
+    /// blob over the LAN HTTP bridge).
+    pub async fn ensure_blob_server(&self) -> Result<std::net::SocketAddr, NodeError> {
+        if let Some(addr) = self.inner.blob_server.get().copied() {
+            return Ok(addr);
+        }
+        let _guard = self.inner.blob_server_init.lock().await;
+        if let Some(addr) = self.inner.blob_server.get().copied() {
+            return Ok(addr);
+        }
+        let bound = self
+            .blobs()
+            .start_server(self.inner.stream_addr, self.inner.stream_window)
+            .await?;
+        let _ = self.inner.blob_server.set(bound);
+        Ok(bound)
+    }
+
     fn channel(&self) -> Arc<Channel> {
         self.inner.channel.get().cloned().expect("channel open")
     }
@@ -696,6 +723,28 @@ impl CoreNode {
     /// The HTTP blob server served a viewer within the last 3 s.
     fn viewing_now(&self) -> bool {
         now_ms().saturating_sub(self.blobs().last_http_view_at()) < 3_000
+    }
+
+    /// Resolves a P2P blob core for direct HRPC `MediaSession` playback.
+    pub async fn resolve_media_session(&self, key: [u8; 32]) -> Option<hypercore::Session> {
+        self.blobs().resolve_media(key).await
+    }
+
+    /// Read-ahead window matching the node's blob server (96 MiB mobile worklet, 256 MiB desktop).
+    pub fn media_window_bytes(&self) -> u64 {
+        if self.inner.storage.is_mobile_worklet() {
+            96 * 1024 * 1024
+        } else {
+            256 * 1024 * 1024
+        }
+    }
+
+    /// Registers direct HRPC `MediaSessionManager` streams for cache GC protection and aborting.
+    pub fn register_media_streams(
+        &self,
+        streams: Option<Arc<dyn crate::node::blobs::BlobStreams>>,
+    ) {
+        self.blobs().register_media_streams(streams);
     }
 
     fn blobs(&self) -> &Blobs<Arc<Channel>, Arc<Network>, Host> {
@@ -1171,6 +1220,26 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
     let handle = ChannelHandle::default();
     let replication = ScopedReplication::new(storage.store().clone(), closing.clone());
 
+    let stream_host = options
+        .get("streamHost")
+        .and_then(Value::as_str)
+        .unwrap_or("127.0.0.1");
+    let stream_port = options
+        .get("streamPort")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as u16;
+    let stream_server = options
+        .get("streamServer")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let stream_window = if storage.is_mobile_worklet() {
+        96 * 1024 * 1024
+    } else {
+        256 * 1024 * 1024
+    };
+    let stream_addr: std::net::SocketAddr = format!("{stream_host}:{stream_port}")
+        .parse()
+        .map_err(|_| NodeError("invalid stream host".into()))?;
     let shared: Arc<Shared> = Arc::new_cyclic(|_weak| Shared {
         storage,
         opts: options.clone(),
@@ -1206,6 +1275,9 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
         swarm_cell: OnceLock::new(),
         dht: OnceLock::new(),
         blob_server: OnceLock::new(),
+        blob_server_init: tokio::sync::Mutex::new(()),
+        stream_addr,
+        stream_window,
     });
     let node = Arc::new(CoreNode {
         inner: shared.clone(),
@@ -1602,24 +1674,12 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
         worklet,
     )
     .await?;
-    let stream_host = options
-        .get("streamHost")
-        .and_then(Value::as_str)
-        .unwrap_or("127.0.0.1");
-    let stream_port = options
-        .get("streamPort")
-        .and_then(Value::as_u64)
-        .unwrap_or(0) as u16;
-    let window = if shared.storage.is_mobile_worklet() {
-        96 * 1024 * 1024
-    } else {
-        256 * 1024 * 1024
-    };
-    let addr: std::net::SocketAddr = format!("{stream_host}:{stream_port}")
-        .parse()
-        .map_err(|_| NodeError("invalid stream host".into()))?;
-    let bound = blobs.start_server(addr, window).await?;
-    let _ = shared.blob_server.set(bound);
+    if stream_server {
+        let bound = blobs
+            .start_server(shared.stream_addr, shared.stream_window)
+            .await?;
+        let _ = shared.blob_server.set(bound);
+    }
     let _ = shared.blobs.set(blobs.clone());
     // `createNetwork` reads `ctx.blobs`: what this node published is announced at open, and a
     // relay's complete cached copies rotate past the cap.
@@ -2530,6 +2590,10 @@ impl CatalogBlobs for BlobOps {
     }
 }
 
+static UNBOUND_BLOB_ADDR: std::net::SocketAddr = std::net::SocketAddr::V4(
+    std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 0),
+);
+
 impl Node for CoreNode {
     type Error = NodeError;
     type Store = Corestore;
@@ -2569,10 +2633,7 @@ impl Node for CoreNode {
     }
 
     fn blob_server(&self) -> &Self::BlobServer {
-        self.inner
-            .blob_server
-            .get()
-            .expect("the blob server starts with the node")
+        self.inner.blob_server.get().unwrap_or(&UNBOUND_BLOB_ADDR)
     }
 
     fn private_routing(&self) -> bool {

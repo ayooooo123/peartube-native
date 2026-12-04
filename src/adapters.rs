@@ -201,13 +201,24 @@ impl http::Mirror for PeerMirror {
     }
 }
 
+/// Virtual non-TCP origin reported as `apiUrl` when the embedded app runs purely over
+/// binary HRPC with no loopback HTTP socket bound.
+pub const VIRTUAL_IPC_API_URL: &str = "http://peartube.ipc";
+
 struct RunningApi {
+    api: Arc<Api<CoreNode>>,
+    node: Arc<CoreNode>,
+    api_url: Arc<Mutex<Option<String>>>,
     server: Arc<Mutex<Option<ApiServer>>>,
+    server_bind_all: Arc<std::sync::atomic::AtomicBool>,
+    server_init: Arc<tokio::sync::Mutex<()>>,
     acquirer: Acquirer<CoreNode>,
     mirror: Arc<MirrorHost<CoreNode>>,
     external: Arc<ExternalHost>,
     account_sync: tokio::task::JoinHandle<()>,
 }
+
+type LiveApiHook = Arc<dyn Fn(Option<Arc<Api<CoreNode>>>, Option<Arc<CoreNode>>) + Send + Sync>;
 
 /// `createApi` + `listenLoopback`: the loopback HTTP service over the node the worker opened.
 ///
@@ -220,6 +231,11 @@ struct RunningApi {
 pub struct LoopbackApi {
     /// The first port `start` tries; `0` skips straight to an ephemeral one.
     preferred: u16,
+    /// When `true`, skips binding any TCP socket at startup and reports [`VIRTUAL_IPC_API_URL`],
+    /// binding an ephemeral HTTP bridge only on demand (external/discover proxy or Chromecast).
+    lazy_http: bool,
+    /// Optional hook notified when the peer API / CoreNode opens or closes (used by HRPC IPC).
+    on_live: Option<LiveApiHook>,
     /// The server, acquirer, and mirror host this adapter started; `start` replaces them.
     running: Mutex<Option<RunningApi>>,
 }
@@ -234,8 +250,96 @@ impl LoopbackApi {
     pub fn new(preferred: u16) -> Self {
         Self {
             preferred,
+            lazy_http: false,
+            on_live: None,
             running: Mutex::new(None),
         }
+    }
+
+    pub(crate) fn with_live_hook(preferred: u16, hook: LiveApiHook) -> Self {
+        Self {
+            preferred,
+            lazy_http: false,
+            on_live: Some(hook),
+            running: Mutex::new(None),
+        }
+    }
+
+    pub(crate) fn with_live_hook_lazy(hook: LiveApiHook) -> Self {
+        Self {
+            preferred: 0,
+            lazy_http: true,
+            on_live: Some(hook),
+            running: Mutex::new(None),
+        }
+    }
+
+    /// Ensures a live HTTP bridge listener is bound for callers that require an HTTP URL
+    /// (such as Chromecast LAN receiver/media serving or local external/discover proxy streams).
+    pub(crate) async fn ensure_http_bridge(
+        &self,
+        bind_all: bool,
+        need_blob_server: bool,
+    ) -> Result<String, String> {
+        let (api, node, api_url, server_slot, server_bind_all, init_lock) = {
+            let guard = self
+                .running
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let Some(running) = guard.as_ref() else {
+                return Err("Peer API not started".to_owned());
+            };
+            (
+                Arc::clone(&running.api),
+                Arc::clone(&running.node),
+                Arc::clone(&running.api_url),
+                Arc::clone(&running.server),
+                Arc::clone(&running.server_bind_all),
+                Arc::clone(&running.server_init),
+            )
+        };
+        let _init = init_lock.lock().await;
+        if need_blob_server {
+            let bound = node.ensure_blob_server().await.map_err(|e| e.to_string())?;
+            api.set_blob(Some(BlobAddr::new(bound.ip().to_string(), bound.port())));
+        }
+        {
+            let guard = server_slot
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if let Some(existing) = guard.as_ref()
+                && (!bind_all || server_bind_all.load(std::sync::atomic::Ordering::Acquire))
+            {
+                return Ok(existing.url());
+            }
+        }
+        let addr = if bind_all {
+            SocketAddr::from(([0, 0, 0, 0], 0))
+        } else {
+            SocketAddr::from(([127, 0, 0, 1], 0))
+        };
+        let server = api.serve(addr).await.map_err(|e| e.to_string())?;
+        let url = server.url();
+        let prev = {
+            let mut guard = server_slot
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            guard.replace(server)
+        };
+        server_bind_all.store(bind_all, std::sync::atomic::Ordering::Release);
+        *api_url.lock().unwrap_or_else(|error| error.into_inner()) = Some(url.clone());
+        if let Some(old) = prev {
+            old.close().await;
+        }
+        Ok(url)
+    }
+
+    pub fn current_api(&self) -> Option<Arc<Api<CoreNode>>> {
+        self.running
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+            .map(|r| Arc::clone(&r.api))
     }
 }
 
@@ -403,7 +507,9 @@ impl ApiServerTrait<CoreNode> for LoopbackApi {
         });
 
         let api_url = Arc::new(Mutex::new(None));
-        let blob = node.blob_server();
+        let blob = node
+            .blob_server_opt()
+            .map(|b| BlobAddr::new(b.ip().to_string(), b.port()));
         let network = node.net();
         let identify_opts = IdentifyOptions {
             cinemeta_url: CINEMETA_URL.to_owned(),
@@ -424,7 +530,7 @@ impl ApiServerTrait<CoreNode> for LoopbackApi {
             },
         );
         let options = Options {
-            blob: Some(BlobAddr::new(blob.ip().to_string(), blob.port())),
+            blob,
             poster: Some(metahub("poster", "small")),
             backdrop: Some(metahub("background", "medium")),
             extra_status: Some(extra_status(api_url.clone(), network)),
@@ -565,27 +671,41 @@ impl ApiServerTrait<CoreNode> for LoopbackApi {
             }
         });
 
+        let api_node = Arc::clone(&node);
         let api = Arc::new(Api::with_node(options, node));
-        let ephemeral = SocketAddr::from(([127, 0, 0, 1], 0));
-        let server = if self.preferred == 0 {
-            api.serve(ephemeral).await?
+        let url = if self.lazy_http {
+            VIRTUAL_IPC_API_URL.to_owned()
         } else {
-            let preferred = SocketAddr::from(([127, 0, 0, 1], self.preferred));
-            match api.clone().serve(preferred).await {
-                Ok(server) => server,
-                Err(_) => api.serve(ephemeral).await?,
-            }
+            let ephemeral = SocketAddr::from(([127, 0, 0, 1], 0));
+            let server = if self.preferred == 0 {
+                api.clone().serve(ephemeral).await?
+            } else {
+                let preferred = SocketAddr::from(([127, 0, 0, 1], self.preferred));
+                match api.clone().serve(preferred).await {
+                    Ok(server) => server,
+                    Err(_) => api.clone().serve(ephemeral).await?,
+                }
+            };
+            let bound_url = server.url();
+            *server_slot
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()) = Some(server);
+            bound_url
         };
-        let url = server.url();
         *api_url.lock().unwrap_or_else(|error| error.into_inner()) = Some(url.clone());
-        *server_slot
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()) = Some(server);
+        if let Some(hook) = &self.on_live {
+            hook(Some(Arc::clone(&api)), Some(Arc::clone(&api_node)));
+        }
         *self
             .running
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = Some(RunningApi {
+            api,
+            node: api_node,
+            api_url,
             server: server_slot,
+            server_bind_all: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            server_init: Arc::new(tokio::sync::Mutex::new(())),
             acquirer,
             mirror,
             external,
@@ -622,6 +742,9 @@ impl ApiServerTrait<CoreNode> for LoopbackApi {
     }
 
     async fn close(&self) {
+        if let Some(hook) = &self.on_live {
+            hook(None, None);
+        }
         let running = self
             .running
             .lock()

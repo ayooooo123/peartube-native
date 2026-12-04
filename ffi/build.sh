@@ -97,8 +97,14 @@ export CARGO_ENCODED_RUSTFLAGS="$rustflags${us}--cfg${us}chacha20_force_neon${us
 # type information without ROCKSDB_USE_RTTI; librocksdb-sys leaves the compiler's default on,
 # which is 0.2 MB of type records nothing reads. Remap C/C++ file/debug prefixes too so
 # unstripped dev assets (e.g. android-arm64-dev) never embed build-machine paths.
-export "CFLAGS_$(env_name "$triple")=$c_remap"
-export "CXXFLAGS_$(env_name "$triple")=-fno-rtti $c_remap"
+# Explicitly pin --target=aarch64-linux-android29 on Android so compiler-cache shims
+# (whose basename is not *android29-clang*) cannot let cc-rs downgrade __ANDROID_API__ to 21.
+target_flag=""
+case "$target" in
+  android-arm64|android-arm64-dev) target_flag="--target=aarch64-linux-android29 " ;;
+esac
+export "CFLAGS_$(env_name "$triple")=${target_flag}$c_remap"
+export "CXXFLAGS_$(env_name "$triple")=${target_flag}-fno-rtti $c_remap"
 # Only the shared library is asked for. Cargo skips LTO for a target that also emits an rlib
 # (ffi/Cargo.toml keeps `rlib` for tests/abi.rs), so `cargo build` would link the release
 # asset without the profile's LTO. --target-dir: with CARGO_TARGET_DIR set, cargo built
@@ -106,15 +112,15 @@ export "CXXFLAGS_$(env_name "$triple")=-fno-rtti $c_remap"
 cargo rustc --manifest-path "$repo/Cargo.toml" --target-dir "$repo/target" -p peartube-native-ffi \
   --lib --crate-type cdylib --profile "$profile" --target "$triple"
 
-# The asset's whole ABI is six pt_ functions. Reads nm's defined, exported symbols and fails on
-# any other count or name: a dependency that exports C symbols of its own (the Soulseek client
-# does, for its addon) would have them exported from this library too.
+# The asset's whole ABI is eight pt_ functions (v1 + v2 bytes API). Reads nm's defined, exported
+# symbols and fails on any other count or name: a dependency that exports C symbols of its own
+# (the Soulseek client does, for its addon) would have them exported from this library too.
 only_pt_exports() {
   awk -v asset="$asset" '
     { count++; if ($NF !~ /^_?pt_/) other = other " " $NF }
     END {
-      if (count == 6 && other == "") exit 0
-      print asset ": exports are not the six pt_ symbols alone (" count " symbols;" other ")" > "/dev/stderr"
+      if (count == 8 && other == "") exit 0
+      print asset ": exports are not the eight pt_ symbols alone (" count " symbols;" other ")" > "/dev/stderr"
       exit 1
     }'
 }

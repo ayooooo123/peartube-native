@@ -226,6 +226,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "bare-rpc-rs"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "compact-encoding-rs",
+ "tokio",
+]
+
+[[package]]
 name = "base64"
 version = "0.23.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1061,6 +1070,14 @@ name = "hex"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
+
+[[package]]
+name = "hrpc-rs"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "http"
@@ -2202,6 +2219,7 @@ name = "peartube-native"
 version = "0.1.0"
 dependencies = [
  "autobee-rs",
+ "bare-rpc-rs",
  "blake2b_simd",
  "byte-stream-rs",
  "bytes",
@@ -2210,6 +2228,7 @@ dependencies = [
  "curve25519-dalek",
  "futures-channel",
  "futures-util",
+ "hrpc-rs",
  "http-body-util",
  "hyper",
  "hyper-rustls",

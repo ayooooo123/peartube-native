@@ -518,6 +518,7 @@ struct Inner<C: ChannelView, S: ContentSwarm, H: BlobHost> {
     bulk_peers: Mutex<HashSet<String>>,
     player_active: AtomicBool,
     streams: Mutex<Option<Arc<dyn BlobStreams>>>,
+    media_streams: Mutex<Option<Arc<dyn BlobStreams>>>,
     gc_queue: tokio::sync::Mutex<()>,
     ceiling_pass: tokio::sync::Mutex<()>,
     lru_pending: AtomicBool,
@@ -604,6 +605,7 @@ where
             bulk_peers: Mutex::new(HashSet::new()),
             player_active: AtomicBool::new(false),
             streams: Mutex::new(None),
+            media_streams: Mutex::new(None),
             gc_queue: tokio::sync::Mutex::new(()),
             ceiling_pass: tokio::sync::Mutex::new(()),
             lru_pending: AtomicBool::new(false),
@@ -2051,10 +2053,7 @@ where
             };
         }
         let target = limit / 10 * 9;
-        let (progress, streaming) = match lock(&self.inner.streams).clone() {
-            Some(streams) => (streams.stream_progress(), streams.streaming_keys()),
-            None => (HashMap::new(), HashSet::new()),
-        };
+        let (progress, streaming) = self.combined_stream_state();
         let freshest = {
             let ledger = lock(&self.inner.ledger);
             ledger
@@ -2234,9 +2233,7 @@ where
                     reclaimed_bytes: 0,
                 });
             }
-            if let Some(streams) = lock(&self.inner.streams).clone() {
-                streams.abort_streams(Some(blobs), None);
-            }
+            self.abort_all_streams(Some(blobs), None);
             self.forget_warm(&blobs);
             let is_slot = self.inner.slot_set.contains(&blobs);
             if !is_slot {
@@ -2291,9 +2288,7 @@ where
                 reclaimed_bytes: reclaimed,
             });
         }
-        if let Some(streams) = lock(&self.inner.streams).clone() {
-            streams.abort_streams(None, keep_blobs_hex);
-        }
+        self.abort_all_streams(None, keep_blobs_hex);
         {
             let mut warm = lock(&self.inner.warm);
             let prefix = keep_blobs_hex.map(|k| format!("{}:", hex(&k)));
@@ -3109,6 +3104,50 @@ where
         *lock(&self.inner.streams) = Some(streams);
     }
 
+    /// Registers direct HRPC media sessions so the cache ceiling protects open sessions and
+    /// `clear_cache` / `stop_server` aborts them alongside HTTP streams.
+    pub fn register_media_streams(&self, streams: Option<Arc<dyn BlobStreams>>) {
+        *lock(&self.inner.media_streams) = streams;
+    }
+
+    /// Resolves a P2P blob key for direct HRPC `MediaSession` playback (encryption key lookup,
+    /// swarm want, `pick_copy` failover, owned linger session).
+    pub async fn resolve_media(&self, key: [u8; 32]) -> Option<Session> {
+        self.resolve_http(key).await.map(|r| r.session)
+    }
+
+    fn combined_stream_state(&self) -> (HashMap<[u8; 32], u64>, HashSet<[u8; 32]>) {
+        let mut progress = HashMap::new();
+        let mut streaming = HashSet::new();
+        for streams in [
+            lock(&self.inner.streams).clone(),
+            lock(&self.inner.media_streams).clone(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            for key in streams.streaming_keys() {
+                streaming.insert(key);
+            }
+            for (key, pos) in streams.stream_progress() {
+                progress
+                    .entry(key)
+                    .and_modify(|cur: &mut u64| *cur = (*cur).max(pos))
+                    .or_insert(pos);
+            }
+        }
+        (progress, streaming)
+    }
+
+    fn abort_all_streams(&self, only: Option<[u8; 32]>, except: Option<[u8; 32]>) {
+        if let Some(streams) = lock(&self.inner.streams).clone() {
+            streams.abort_streams(only, except);
+        }
+        if let Some(streams) = lock(&self.inner.media_streams).clone() {
+            streams.abort_streams(only, except);
+        }
+    }
+
     /// `startServer`: the Range server whose stream progress drives the ceiling.
     pub async fn start_server(
         &self,
@@ -3145,6 +3184,9 @@ where
     /// Stops the Range server, if this store started one.
     pub async fn stop_server(&self) {
         lock(&self.inner.streams).take();
+        if let Some(media) = lock(&self.inner.media_streams).take() {
+            media.abort_streams(None, None);
+        }
         let server = self.inner.server_stop.lock().await.take();
         if let Some(server) = server {
             match Arc::try_unwrap(server) {

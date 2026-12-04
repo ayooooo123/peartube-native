@@ -49,7 +49,7 @@ pub(crate) fn event_line(event: &AppEvent) -> Option<String> {
     serde_json::to_string(event).ok().map(|line| line + "\n")
 }
 
-async fn call<N, F, C, L, A, K>(
+pub(crate) async fn call<N, F, C, L, A, K>(
     app: &mut App<N, F, C, L, A, K>,
     method: &str,
     params: Value,

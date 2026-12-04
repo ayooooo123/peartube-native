@@ -49,6 +49,11 @@ jobs:
           path: compact-encoding-rs
       - uses: actions/checkout@v4
         with:
+          repository: ${{ github.repository_owner }}/bare-rpc-rs
+          ref: ${{ steps.stack.outputs['bare-rpc-rs'] }}
+          path: bare-rpc-rs
+      - uses: actions/checkout@v4
+        with:
           repository: ${{ github.repository_owner }}/protomux-rs
           ref: ${{ steps.stack.outputs['protomux-rs'] }}
           path: protomux-rs
@@ -62,6 +67,11 @@ jobs:
           repository: ${{ github.repository_owner }}/hyperschema-rs
           ref: ${{ steps.stack.outputs['hyperschema-rs'] }}
           path: hyperschema-rs
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/hrpc-rs
+          ref: ${{ steps.stack.outputs['hrpc-rs'] }}
+          path: hrpc-rs
       - uses: actions/checkout@v4
         with:
           repository: ${{ github.repository_owner }}/hypercore-id-encoding-rs

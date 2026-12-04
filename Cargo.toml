@@ -13,6 +13,7 @@ name = "peartube_native"
 
 [dependencies]
 compact-encoding-rs = { path = "../compact-encoding-rs" }
+bare-rpc-rs = { path = "../bare-rpc-rs" }
 hypercore-rs = { path = "../hypercore-rs" }
 hyperblobs-rs = { path = "../hyperblobs-rs" }
 corestore-rs = { path = "../corestore-rs" }
@@ -74,6 +75,7 @@ sha2 = { version = "0.10", features = ["asm"] }
 
 [build-dependencies]
 hyperschema-rs = { path = "../hyperschema-rs" }
+hrpc-rs = { path = "../hrpc-rs" }
 
 [dev-dependencies]
 # A reference holds the app's numbers with every digit: read them exactly (the default parser may be
@@ -142,3 +144,6 @@ librqbit-sha1-wrapper = { path = "crates/shims/librqbit-sha1-wrapper" }
 librqbit-upnp = { path = "crates/shims/librqbit-upnp" }
 reqwest = { path = "crates/shims/reqwest" }
 regex = { path = "crates/shims/regex" }
+
+[patch."https://github.com/ayooooo123/compact-encoding-rs"]
+compact-encoding-rs = { path = "../compact-encoding-rs" }
