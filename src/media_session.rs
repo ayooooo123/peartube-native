@@ -322,21 +322,16 @@ impl MediaSessionManager {
             .map_err(|_| "Invalid P2P media key length".to_owned())?;
 
         let session = node
-            .resolve_media_session(key)
+            .resolve_media_session_blob(key, Some(blob))
             .await
             .ok_or_else(|| "Media blob unavailable or locked".to_owned())?;
-        let core = session.core();
         let active_key = *session.key();
         let probe = req.purpose == "probe";
-        let head = if probe {
-            Vec::new()
-        } else if req.purpose == "download" {
+        let head = if req.purpose == "download" {
             sniff_head_bytes(&session, blob, true).await
-        } else if core.has(blob.block_offset) {
-            sniff_head_bytes(&session, blob, false).await
         } else {
-            // Avoid a 1.5 s cold-core sniff stall during playback: native players demux directly
-            // from the live mediaRead stream without using mediaOpen's mime/ext metadata.
+            // Native players probe directly from the live mediaRead stream without using
+            // mediaOpen's mime/ext metadata, so skip redundant block reads during playback/probe.
             Vec::new()
         };
         let meta = sniff_media_format(&head, &title);
@@ -396,11 +391,25 @@ impl MediaSessionManager {
         let bag = RequestBag::new();
         let _bag_guard = rec.register_bag(bag.clone());
         let core = rec.session.core().clone();
+        let local_blob = rec.session.writable()
+            || (rec.blob.block_length > 0
+                && rec
+                    .blob
+                    .block_offset
+                    .checked_add(rec.blob.block_length)
+                    .is_some_and(|end| {
+                        end <= core.length()
+                            && core.count_local(rec.blob.block_offset, end) >= rec.blob.block_length
+                    }));
         let opts = StreamOptions {
             start: req.offset,
             length: Some(length),
-            window_bytes: if rec.probe { 0 } else { rec.window_bytes },
-            active: !rec.session.writable(),
+            window_bytes: if rec.probe || local_blob {
+                0
+            } else {
+                rec.window_bytes
+            },
+            active: !local_blob,
         };
 
         let open_res = tokio::select! {

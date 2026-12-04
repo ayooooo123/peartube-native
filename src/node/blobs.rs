@@ -3118,7 +3118,13 @@ where
     /// Resolves a P2P blob key for direct HRPC `MediaSession` playback (encryption key lookup,
     /// swarm want, `pick_copy` failover, owned linger session).
     pub async fn resolve_media(&self, key: [u8; 32]) -> Option<Session> {
-        self.resolve_http(key).await.map(|r| r.session)
+        self.resolve_media_blob(key, None).await
+    }
+
+    /// Resolves a media session for `key`, skipping alternate-copy peer waits and overlay
+    /// refreshes whenever the requested `blob` range (or whole core) is already stored locally.
+    pub async fn resolve_media_blob(&self, key: [u8; 32], blob: Option<BlobId>) -> Option<Session> {
+        self.resolve_http_blob(key, blob).await.map(|r| r.session)
     }
 
     fn combined_stream_state(&self) -> (HashMap<[u8; 32], u64>, HashSet<[u8; 32]>) {
@@ -3202,6 +3208,10 @@ where
     }
 
     async fn resolve_http(&self, key: [u8; 32]) -> Option<Resolved> {
+        self.resolve_http_blob(key, None).await
+    }
+
+    async fn resolve_http_blob(&self, key: [u8; 32], blob: Option<BlobId>) -> Option<Resolved> {
         let encrypted = lock(&self.inner.ledger).encrypted.contains_key(&key);
         let encryption_key = self.resolve_blob_encryption_key(&key);
         if encrypted && encryption_key.is_none() {
@@ -3218,10 +3228,21 @@ where
             // `blob_core` keeps the counter, ledger and ceiling side effects; the response gets
             // its own session so the request can close it independently.
             let core = self.blob_core(&key).await.ok()?;
-            if !holds_all && core.core().peer_count() == 0 {
+            let blob_local = holds_all
+                || self.whole_here(&core)
+                || blob.is_some_and(|b| {
+                    b.block_length > 0
+                        && b.block_offset
+                            .checked_add(b.block_length)
+                            .is_some_and(|end| {
+                                end <= core.length()
+                                    && core.count_local(b.block_offset, end) >= b.block_length
+                            })
+                });
+            if !blob_local && core.core().peer_count() == 0 {
                 self.inner.swarm.refresh_overlay(None);
             }
-            let serve_key = if encryption_key.is_none() {
+            let serve_key = if !blob_local && encryption_key.is_none() {
                 self.pick_copy(key).await.unwrap_or(key)
             } else {
                 key
