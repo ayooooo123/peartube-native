@@ -103,15 +103,15 @@ export "CXXFLAGS_$(env_name "$triple")=-fno-rtti $c_remap"
 cargo rustc --manifest-path "$repo/Cargo.toml" --target-dir "$repo/target" -p peartube-native-ffi \
   --lib --crate-type cdylib --profile "$profile" --target "$triple"
 
-# The asset's whole ABI is six pt_ functions. Reads nm's defined, exported symbols and fails on
-# any other count or name: a dependency that exports C symbols of its own (the Soulseek client
-# does, for its addon) would have them exported from this library too.
+# The asset's whole ABI is eight pt_ functions (v1 + v2 bytes API). Reads nm's defined, exported
+# symbols and fails on any other count or name: a dependency that exports C symbols of its own
+# (the Soulseek client does, for its addon) would have them exported from this library too.
 only_pt_exports() {
   awk -v asset="$asset" '
     { count++; if ($NF !~ /^_?pt_/) other = other " " $NF }
     END {
-      if (count == 6 && other == "") exit 0
-      print asset ": exports are not the six pt_ symbols alone (" count " symbols;" other ")" > "/dev/stderr"
+      if (count == 8 && other == "") exit 0
+      print asset ": exports are not the eight pt_ symbols alone (" count " symbols;" other ")" > "/dev/stderr"
       exit 1
     }'
 }
