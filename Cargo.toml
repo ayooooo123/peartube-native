@@ -132,3 +132,6 @@ hypercore-rs.opt-level = 3
 peeroxide = { path = "../peeroxide/peeroxide" }
 peeroxide-dht = { path = "../peeroxide/peeroxide-dht" }
 libudx = { path = "../peeroxide/libudx" }
+
+[patch."https://github.com/ayooooo123/compact-encoding-rs"]
+compact-encoding-rs = { path = "../compact-encoding-rs" }
