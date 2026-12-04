@@ -709,12 +709,16 @@ async fn dispatch_external(
             );
             serialize_val(res)
         }
-        "external.resolve" => serialize_val(
-            external
-                .resolve_candidate(str_field(&params, "candidateId"))
-                .await
-                .map_err(|e| e.message)?,
-        ),
+        "external.resolve" => {
+            let cid = str_field(&params, "candidateId");
+            let avoid = str_field(&params, "avoidProvider");
+            serialize_val(
+                external
+                    .resolve_candidate_with_options(cid, (!avoid.is_empty()).then_some(avoid))
+                    .await
+                    .map_err(|e| e.message)?,
+            )
+        }
         "external.refresh" => {
             let tok = str_field(&params, "token");
             let force = params.get("force").and_then(Value::as_bool).unwrap_or(true);

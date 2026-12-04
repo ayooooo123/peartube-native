@@ -27,6 +27,7 @@ pub struct DebridSelection {
     pub episode: Option<u32>,
     pub filename: Option<String>,
     pub expected_size: Option<u64>,
+    pub avoid_provider: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1498,6 +1499,21 @@ pub async fn resolve_with_debrid(
         });
     }
 
+    if let Some(avoid) = sel
+        .avoid_provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        active.sort_by_key(|p| {
+            if p.provider_type.eq_ignore_ascii_case(avoid) || p.id.eq_ignore_ascii_case(avoid) {
+                1
+            } else {
+                0
+            }
+        });
+    }
+
     let merged_sel = DebridSelection {
         file_idx: candidate.file_idx,
         season: sel.season,
@@ -1512,6 +1528,7 @@ pub async fn resolve_with_debrid(
         } else {
             sel.expected_size
         },
+        avoid_provider: sel.avoid_provider.clone(),
     };
 
     let mut errors = Vec::new();
@@ -1905,6 +1922,45 @@ mod tests {
         .expect("fallback2 timeout")
         .expect("fallback2 ok");
         assert_eq!(fallback_no_hint.provider, "torbox");
+
+        // avoid_provider demotes torbox behind another working provider even when torbox has
+        // higher priority or provider_hint, while still falling back to torbox if others fail.
+        let dual_providers = vec![mk("torbox", "tb", 0), mk("premiumize", "pm", 1)];
+        let avoided = tokio::time::timeout(
+            TEST_TIMEOUT,
+            resolve_with_debrid(
+                &dual_providers,
+                &hinted_cand,
+                &DebridSelection {
+                    avoid_provider: Some("torbox".to_owned()),
+                    ..Default::default()
+                },
+                5_000,
+                true,
+            ),
+        )
+        .await
+        .expect("avoid timeout")
+        .expect("avoid ok");
+        assert_eq!(avoided.provider, "premiumize");
+
+        let avoid_fallback = tokio::time::timeout(
+            TEST_TIMEOUT,
+            resolve_with_debrid(
+                &fallback_providers,
+                &hinted_cand,
+                &DebridSelection {
+                    avoid_provider: Some("torbox".to_owned()),
+                    ..Default::default()
+                },
+                5_000,
+                true,
+            ),
+        )
+        .await
+        .expect("avoid fallback timeout")
+        .expect("avoid fallback ok");
+        assert_eq!(avoid_fallback.provider, "torbox");
 
         handle.abort();
     }
