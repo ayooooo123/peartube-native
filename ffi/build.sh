@@ -78,6 +78,9 @@ case "$target" in
   darwin-arm64)
     triple=aarch64-apple-darwin
     asset=peartube_native_ffi-darwin-arm64.dylib
+    # Match desktop/bundle.sh's LSMinimumSystemVersion (13.0) so ld emits chained fixups
+    # and properly 8-byte-aligns LC_SYMTAB.stroff even when nindirectsyms is odd.
+    export MACOSX_DEPLOYMENT_TARGET=13.0
     # The host loads it from the app bundle as lib<name>.dylib, under @rpath.
     rustflags="-Clink-arg=-Wl,-install_name,@rpath/libpeartube_native_ffi.dylib,-dead_strip"
     built=$repo/target/$triple/$dir/libpeartube_native_ffi.dylib
@@ -132,6 +135,9 @@ case "$target" in
     [ "$(otool -D "$out/$asset" | sed -n 2p)" = "@rpath/libpeartube_native_ffi.dylib" ] ||
       { echo "$asset: install name is not @rpath/libpeartube_native_ffi.dylib" >&2; exit 1; }
     nm -gU "$out/$asset" | only_pt_exports
+    stroff=$(otool -l "$out/$asset" | awk '/stroff/ { print $2; exit }')
+    [ -n "$stroff" ] && [ $((stroff % 8)) -eq 0 ] ||
+      { echo "$asset: LC_SYMTAB stroff ($stroff) is not 8-byte aligned" >&2; exit 1; }
     ;;
 esac
 

@@ -1,6 +1,5 @@
 use std::net::SocketAddr;
 
-use regex::Regex;
 use url::Url;
 
 use crate::config::ResolveOpts;
@@ -109,11 +108,84 @@ fn is_sample_name(name: &str) -> bool {
     low.contains("sample") || low.contains("trailer") || low.contains("rarbg")
 }
 
+fn parse_uint_prefix(bytes: &[u8], start: usize) -> Option<(u32, usize)> {
+    let mut i = start;
+    if i >= bytes.len() || !bytes[i].is_ascii_digit() {
+        return None;
+    }
+    let mut val: u32 = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        val = val
+            .checked_mul(10)?
+            .checked_add(u32::from(bytes[i] - b'0'))?;
+        i += 1;
+    }
+    Some((val, i))
+}
+
+fn skip_seps(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'.' | b'_' | b'-') {
+        i += 1;
+    }
+    i
+}
+
 fn matches_season_episode(name: &str, season: u32, episode: u32) -> bool {
-    let pat = format!(
-        r"(?i)(?:^|[^a-z0-9])(?:s0*{season}[ ._-]*e0*{episode}|0*{season}x0*{episode}|season[ ._-]*0*{season}[ ._-]*episode[ ._-]*0*{episode})(?:[^0-9]|$)"
-    );
-    Regex::new(&pat).is_ok_and(|re| re.is_match(name))
+    let b = name.as_bytes();
+    for i in 0..b.len() {
+        if i > 0 && b[i - 1].is_ascii_alphanumeric() {
+            continue;
+        }
+        // Pattern 1: s0*{season}[ ._-]*e0*{episode}
+        if matches!(b[i], b's' | b'S')
+            && let Some((s, after_s)) = parse_uint_prefix(b, i + 1)
+            && s == season
+        {
+            let j = skip_seps(b, after_s);
+            if j < b.len()
+                && matches!(b[j], b'e' | b'E')
+                && let Some((e, end)) = parse_uint_prefix(b, j + 1)
+                && e == episode
+                && (end == b.len() || !b[end].is_ascii_digit())
+            {
+                return true;
+            }
+        }
+        // Pattern 2: 0*{season}x0*{episode}
+        if let Some((s, after_s)) = parse_uint_prefix(b, i)
+            && s == season
+            && after_s < b.len()
+            && matches!(b[after_s], b'x' | b'X')
+            && let Some((e, end)) = parse_uint_prefix(b, after_s + 1)
+            && e == episode
+            && (end == b.len() || !b[end].is_ascii_digit())
+        {
+            return true;
+        }
+        // Pattern 3: season[ ._-]*0*{season}[ ._-]*episode[ ._-]*0*{episode}
+        if b.get(i..i + 6)
+            .is_some_and(|w| w.eq_ignore_ascii_case(b"season"))
+        {
+            let after_kw = skip_seps(b, i + 6);
+            if let Some((s, after_s)) = parse_uint_prefix(b, after_kw)
+                && s == season
+            {
+                let before_ep = skip_seps(b, after_s);
+                if b.get(before_ep..before_ep + 7)
+                    .is_some_and(|w| w.eq_ignore_ascii_case(b"episode"))
+                {
+                    let after_ep_kw = skip_seps(b, before_ep + 7);
+                    if let Some((e, end)) = parse_uint_prefix(b, after_ep_kw)
+                        && e == episode
+                        && (end == b.len() || !b[end].is_ascii_digit())
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 pub fn pick_file<'a>(
