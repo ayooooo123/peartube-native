@@ -1588,6 +1588,7 @@ impl ExternalHost {
         candidate: &Candidate,
         badges: Vec<String>,
         meta: &CachedMeta,
+        avoid_provider: Option<&str>,
     ) -> Result<ResolveResponse, ExternalError> {
         self.assert_external_allowed()?;
         let cfg = self.store.get();
@@ -1638,6 +1639,10 @@ impl ExternalHost {
                     file_idx: candidate.file_idx,
                     season: meta.season,
                     episode: meta.episode,
+                    avoid_provider: avoid_provider
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned),
                     ..Default::default()
                 },
                 15_000,
@@ -1726,11 +1731,20 @@ impl ExternalHost {
         &self,
         candidate_id: &str,
     ) -> Result<ResolveResponse, ExternalError> {
+        self.resolve_candidate_with_options(candidate_id, None)
+            .await
+    }
+
+    pub async fn resolve_candidate_with_options(
+        &self,
+        candidate_id: &str,
+        avoid_provider: Option<&str>,
+    ) -> Result<ResolveResponse, ExternalError> {
         let (candidate, meta) = self
             .get_cached_candidate(candidate_id)
             .ok_or_else(|| ExternalError::not_found("Release expired; search again"))?;
         let parsed = release_parser::parse_release(&candidate.title, &candidate.filename);
-        self.resolve_candidate_object(&candidate, parsed.badges, &meta)
+        self.resolve_candidate_object(&candidate, parsed.badges, &meta, avoid_provider)
             .await
     }
 
@@ -1865,7 +1879,12 @@ impl ExternalHost {
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
         {
-            let r = self.resolve_candidate(cid).await?;
+            let avoid = req
+                .get("avoidProvider")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let r = self.resolve_candidate_with_options(cid, avoid).await?;
             return Ok(PlayResponse::External {
                 mode: r.mode,
                 kind: r.kind,
@@ -1969,7 +1988,7 @@ impl ExternalHost {
         for item in playable.into_iter().take(MAX_RESOLVE_PLAY_ATTEMPTS) {
             let cand = ranked_to_candidate(item.clone());
             match self
-                .resolve_candidate_object(&cand, item.badges.clone(), &meta)
+                .resolve_candidate_object(&cand, item.badges.clone(), &meta, None)
                 .await
             {
                 Ok(r) => {

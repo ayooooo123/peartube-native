@@ -2796,7 +2796,15 @@ impl<N: Node> Api<N> {
             }
             "/v1/external/resolve" => {
                 let cid = text(&body, "candidateId");
-                Ok(Some(value(external.resolve_candidate(&cid).await?)?))
+                let avoid = text(&body, "avoidProvider");
+                Ok(Some(value(
+                    external
+                        .resolve_candidate_with_options(
+                            &cid,
+                            (!avoid.is_empty()).then_some(avoid.as_str()),
+                        )
+                        .await?,
+                )?))
             }
             "/v1/external/refresh" => {
                 let tok = text(&body, "token");
