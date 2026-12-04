@@ -106,6 +106,7 @@ pub struct Adapters<F, C, L, A, K> {
 
 pub struct Backend {
     commands: tokio_mpsc::UnboundedSender<Command>,
+    bytes_ingress: Option<Arc<Mutex<BytesIngress>>>,
     suspension: Suspension,
     thread: Mutex<Option<JoinHandle<()>>>,
 }
@@ -232,15 +233,13 @@ impl Backend {
         .map_err(|e| BackendError(e.to_string()))?;
         let parker = suspension.parker();
         let loop_commands = commands.clone();
-        let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+        let (ready_tx, ready_rx) =
+            mpsc::sync_channel::<Result<Arc<Mutex<BytesIngress>>, String>>(1);
         let thread = thread::Builder::new()
             .name("peartube-backend".into())
             .spawn(move || {
                 let runtime = match runtime() {
-                    Ok(runtime) => {
-                        let _ = ready_tx.send(Ok(()));
-                        runtime
-                    }
+                    Ok(runtime) => runtime,
                     Err(err) => {
                         let _ = ready_tx.send(Err(err.to_string()));
                         return;
@@ -257,57 +256,94 @@ impl Backend {
                     let (changes, mut change_rx) = tokio_mpsc::unbounded_channel();
                     let (events, mut event_rx) = tokio_mpsc::unbounded_channel();
                     let sink: BytesSink = Arc::new(Mutex::new(Box::new(on_bytes)));
+                    let emit = Arc::new(Mutex::new(BytesEmitMode::Undecided {
+                        buffered: Vec::new(),
+                    }));
+                    let (hrpc_in_tx, hrpc_in_rx) = tokio_mpsc::unbounded_channel::<Bytes>();
+                    let (out_tx, mut out_rx) = tokio_mpsc::unbounded_channel::<Bytes>();
+                    let writer_sink = Arc::clone(&sink);
+                    let writer_task = tokio::spawn(async move {
+                        while let Some(bytes) = out_rx.recv().await {
+                            write_bytes_sink(&writer_sink, bytes.to_vec());
+                        }
+                    });
+                    let call_tx = loop_commands.clone();
+                    let app_call = Arc::new(move |method: String, params: Value| {
+                        let tx = call_tx.clone();
+                        Box::pin(async move {
+                            let (reply_tx, reply_rx) = oneshot::channel();
+                            tx.send(Command::AppCall {
+                                method,
+                                params,
+                                reply: reply_tx,
+                            })
+                            .map_err(|_| "backend is shut down".to_owned())?;
+                            reply_rx
+                                .await
+                                .map_err(|_| "backend closed before answering".to_owned())?
+                        }) as bare_rpc::BoxFuture<'static, Result<Value, String>>
+                    });
+                    let host_tx = loop_commands.clone();
+                    let on_host_event = Arc::new(move |value: Value| {
+                        let _ = host_tx.send(Command::HostEvent(value));
+                    });
+                    let handler = Arc::new(WorkerHrpcHandler::new(
+                        Arc::clone(&media),
+                        Arc::clone(&peer),
+                        app_call,
+                        on_host_event,
+                    ));
+                    let hrpc_client = attach_hrpc(out_tx, hrpc_in_rx, handler);
+                    let ingress = Arc::new(Mutex::new(BytesIngress::Undecided {
+                        pending: Vec::new(),
+                        hrpc_in_tx,
+                        hrpc_client,
+                        emit: Arc::clone(&emit),
+                        sink: Arc::clone(&sink),
+                        commands: loop_commands.clone(),
+                    }));
+                    let _ = ready_tx.send(Ok(Arc::clone(&ingress)));
+
                     let mut app =
                         App::new(factory, clock.clone(), lan, api, cast, events, changes, parker);
                     app.set_stream_server(stream_server);
-                    let mut mode = BytesProtocol::Undecided {
-                        pending: Vec::new(),
-                        buffered: Vec::new(),
-                    };
+                    let mut framing = Framer::new();
                     let mut lines: Vec<String> = Vec::new();
-                    let mut writer_task: Option<tokio::task::JoinHandle<()>> = None;
 
                     loop {
                         while let Some(timer) = app.take_due() {
                             app.timer(timer).await;
                         }
-                        drain_bytes_events(&mut event_rx, &mut mode, &sink);
+                        drain_bytes_events(&mut event_rx, &emit, &sink);
                         let deadline = app.next_deadline();
                         tokio::select! {
                             command = incoming.recv() => match command {
                                 None => break,
                                 Some(Command::Input(text)) => {
-                                    let bytes = text.into_bytes();
-                                    handle_bytes_chunk(
-                                        bytes,
-                                        &mut mode,
+                                    handle_ndjson_bytes(
+                                        text.as_bytes(),
+                                        &mut framing,
                                         &mut app,
                                         &mut event_rx,
                                         &mut lines,
+                                        &emit,
                                         &sink,
-                                        &media,
-                                        &peer,
-                                        &loop_commands,
-                                        &mut writer_task,
                                     ).await;
                                 }
                                 Some(Command::Bytes(bytes)) => {
-                                    handle_bytes_chunk(
-                                        bytes,
-                                        &mut mode,
+                                    handle_ndjson_bytes(
+                                        &bytes,
+                                        &mut framing,
                                         &mut app,
                                         &mut event_rx,
                                         &mut lines,
+                                        &emit,
                                         &sink,
-                                        &media,
-                                        &peer,
-                                        &loop_commands,
-                                        &mut writer_task,
                                     ).await;
                                 }
                                 Some(Command::AppCall { method, params, reply }) => {
                                     let res = lifecycle::call(&mut app, &method, params).await;
-                                    drain_bytes_events(&mut event_rx, &mut mode, &sink);
+                                    drain_bytes_events(&mut event_rx, &emit, &sink);
                                     let _ = reply.send(res);
                                 }
                                 Some(Command::HostEvent(value)) => {
@@ -323,6 +359,10 @@ impl Backend {
                                 Some(Command::Shutdown) => {
                                     media.abort_all(None, None);
                                     peer.set_api(None);
+                                    *ingress.lock().unwrap_or_else(|e| e.into_inner()) =
+                                        BytesIngress::Closed;
+                                    *emit.lock().unwrap_or_else(|e| e.into_inner()) =
+                                        BytesEmitMode::Closed;
                                     app.shutdown().await;
                                     break;
                                 }
@@ -331,27 +371,27 @@ impl Backend {
                             Some(()) = change_rx.recv() => app.changed(),
                             Some(event) = event_rx.recv() => {
                                 if let Ok(val) = serde_json::to_value(&event) {
-                                    emit_bytes_event(&mut mode, &sink, val);
+                                    emit_bytes_event(&emit, &sink, val);
                                 }
                             }
                             Some(bonjour_val) = bonjour_rx.recv() => {
-                                emit_bytes_event(&mut mode, &sink, bonjour_val);
+                                emit_bytes_event(&emit, &sink, bonjour_val);
                             }
                         }
                     }
-                    drop(mode);
-                    if let Some(task) = writer_task {
-                        task.abort();
-                    }
+                    *ingress.lock().unwrap_or_else(|e| e.into_inner()) = BytesIngress::Closed;
+                    *emit.lock().unwrap_or_else(|e| e.into_inner()) = BytesEmitMode::Closed;
+                    writer_task.abort();
                 });
             })
             .map_err(|e| BackendError(e.to_string()))?;
-        ready_rx
+        let ingress = ready_rx
             .recv()
             .map_err(|e| BackendError(e.to_string()))?
             .map_err(BackendError)?;
         Ok(Self {
             commands,
+            bytes_ingress: Some(ingress),
             suspension,
             thread: Mutex::new(Some(thread)),
         })
@@ -483,6 +523,7 @@ impl Backend {
             .map_err(BackendError)?;
         Ok(Self {
             commands,
+            bytes_ingress: None,
             suspension,
             thread: Mutex::new(Some(thread)),
         })
@@ -493,11 +534,17 @@ impl Backend {
         if !line.ends_with('\n') {
             line.push('\n');
         }
+        if let Some(ingress) = &self.bytes_ingress {
+            return push_bytes_ingress(ingress, line.into_bytes());
+        }
         self.commands
             .send(Command::Input(line))
             .map_err(|_| BackendError("backend is shut down".into()))
     }
     pub fn send_bytes(&self, bytes: Vec<u8>) -> Result<(), BackendError> {
+        if let Some(ingress) = &self.bytes_ingress {
+            return push_bytes_ingress(ingress, bytes);
+        }
         self.commands
             .send(Command::Bytes(bytes))
             .map_err(|_| BackendError("backend is shut down".into()))
@@ -587,18 +634,29 @@ fn write_events(
     }
 }
 
-enum BytesProtocol {
+enum BytesEmitMode {
+    Undecided { buffered: Vec<Value> },
+    Hrpc { client: HrpcClient },
+    Ndjson,
+    Closed,
+}
+
+enum BytesIngress {
     Undecided {
         pending: Vec<u8>,
-        buffered: Vec<Value>,
+        hrpc_in_tx: tokio_mpsc::UnboundedSender<Bytes>,
+        hrpc_client: HrpcClient,
+        emit: Arc<Mutex<BytesEmitMode>>,
+        sink: BytesSink,
+        commands: tokio_mpsc::UnboundedSender<Command>,
     },
     Hrpc {
         in_tx: tokio_mpsc::UnboundedSender<Bytes>,
-        client: HrpcClient,
     },
     Ndjson {
-        framing: Framer,
+        commands: tokio_mpsc::UnboundedSender<Command>,
     },
+    Closed,
 }
 
 type BytesSink = Arc<Mutex<Box<dyn Fn(Vec<u8>) + Send>>>;
@@ -608,48 +666,130 @@ fn write_bytes_sink(sink: &BytesSink, bytes: Vec<u8>) {
     f(bytes);
 }
 
-fn emit_bytes_event(mode: &mut BytesProtocol, sink: &BytesSink, value: Value) {
-    match mode {
-        BytesProtocol::Undecided { buffered, .. } => {
-            if buffered.len() < 64 {
-                buffered.push(value);
+fn push_bytes_ingress(ingress: &Mutex<BytesIngress>, chunk: Vec<u8>) -> Result<(), BackendError> {
+    let mut guard = ingress.lock().unwrap_or_else(|e| e.into_inner());
+    match &mut *guard {
+        BytesIngress::Hrpc { in_tx } => in_tx
+            .send(Bytes::from(chunk))
+            .map_err(|_| BackendError("backend is shut down".into())),
+        BytesIngress::Ndjson { commands } => commands
+            .send(Command::Bytes(chunk))
+            .map_err(|_| BackendError("backend is shut down".into())),
+        BytesIngress::Closed => Err(BackendError("backend is shut down".into())),
+        BytesIngress::Undecided { pending, .. } => {
+            pending.extend_from_slice(&chunk);
+            if pending.len() < 4 {
+                return Ok(());
+            }
+            let prev = std::mem::replace(&mut *guard, BytesIngress::Closed);
+            let BytesIngress::Undecided {
+                pending: initial,
+                hrpc_in_tx,
+                hrpc_client,
+                emit,
+                sink,
+                commands,
+            } = prev
+            else {
+                unreachable!();
+            };
+            if is_binary_rpc_header(&initial) {
+                let queued = {
+                    let mut mode = emit.lock().unwrap_or_else(|e| e.into_inner());
+                    let buffered = match &mut *mode {
+                        BytesEmitMode::Undecided { buffered } => std::mem::take(buffered),
+                        BytesEmitMode::Closed => {
+                            return Err(BackendError("backend is shut down".into()));
+                        }
+                        _ => Vec::new(),
+                    };
+                    *mode = BytesEmitMode::Hrpc {
+                        client: hrpc_client.clone(),
+                    };
+                    buffered
+                };
+                for ev in queued {
+                    emit_worker_event_value(&hrpc_client, ev);
+                }
+                let res = hrpc_in_tx
+                    .send(Bytes::from(initial))
+                    .map_err(|_| BackendError("backend is shut down".into()));
+                *guard = BytesIngress::Hrpc { in_tx: hrpc_in_tx };
+                res
+            } else {
+                let queued = {
+                    let mut mode = emit.lock().unwrap_or_else(|e| e.into_inner());
+                    let buffered = match &mut *mode {
+                        BytesEmitMode::Undecided { buffered } => std::mem::take(buffered),
+                        BytesEmitMode::Closed => {
+                            return Err(BackendError("backend is shut down".into()));
+                        }
+                        _ => Vec::new(),
+                    };
+                    *mode = BytesEmitMode::Ndjson;
+                    buffered
+                };
+                for ev in queued {
+                    let mut line = ev.to_string();
+                    line.push('\n');
+                    write_bytes_sink(&sink, line.into_bytes());
+                }
+                drop(hrpc_in_tx);
+                drop(hrpc_client);
+                let res = commands
+                    .send(Command::Bytes(initial))
+                    .map_err(|_| BackendError("backend is shut down".into()));
+                *guard = BytesIngress::Ndjson { commands };
+                res
             }
         }
-        BytesProtocol::Hrpc { client, .. } => {
-            emit_worker_event_value(client, value);
+    }
+}
+
+fn emit_bytes_event(emit: &Mutex<BytesEmitMode>, sink: &BytesSink, value: Value) {
+    let client = {
+        let mut mode = emit.lock().unwrap_or_else(|e| e.into_inner());
+        match &mut *mode {
+            BytesEmitMode::Undecided { buffered } => {
+                if buffered.len() < 64 {
+                    buffered.push(value);
+                }
+                return;
+            }
+            BytesEmitMode::Hrpc { client } => Some(client.clone()),
+            BytesEmitMode::Ndjson => None,
+            BytesEmitMode::Closed => return,
         }
-        BytesProtocol::Ndjson { .. } => {
-            let mut line = value.to_string();
-            line.push('\n');
-            write_bytes_sink(sink, line.into_bytes());
-        }
+    };
+    if let Some(client) = client {
+        emit_worker_event_value(&client, value);
+    } else {
+        let mut line = value.to_string();
+        line.push('\n');
+        write_bytes_sink(sink, line.into_bytes());
     }
 }
 
 fn drain_bytes_events(
     events: &mut tokio_mpsc::UnboundedReceiver<crate::app::AppEvent>,
-    mode: &mut BytesProtocol,
+    emit: &Mutex<BytesEmitMode>,
     sink: &BytesSink,
 ) {
     while let Ok(event) = events.try_recv() {
         if let Ok(val) = serde_json::to_value(&event) {
-            emit_bytes_event(mode, sink, val);
+            emit_bytes_event(emit, sink, val);
         }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn handle_bytes_chunk<N, F, C, L, A, K>(
-    chunk: Vec<u8>,
-    mode: &mut BytesProtocol,
+async fn handle_ndjson_bytes<N, F, C, L, A, K>(
+    chunk: &[u8],
+    framing: &mut Framer,
     app: &mut App<N, F, C, L, A, K>,
     event_rx: &mut tokio_mpsc::UnboundedReceiver<crate::app::AppEvent>,
     lines: &mut Vec<String>,
+    emit: &Mutex<BytesEmitMode>,
     sink: &BytesSink,
-    media: &Arc<MediaSessionManager>,
-    peer: &Arc<PeerCommands>,
-    loop_commands: &tokio_mpsc::UnboundedSender<Command>,
-    writer_task: &mut Option<tokio::task::JoinHandle<()>>,
 ) where
     N: crate::node::Node + 'static,
     F: crate::node::api::NodeFactory<Node = N> + 'static,
@@ -658,80 +798,11 @@ async fn handle_bytes_chunk<N, F, C, L, A, K>(
     A: crate::node::api::ApiServer<N> + 'static,
     K: crate::node::api::CastFactory<N> + 'static,
 {
-    match mode {
-        BytesProtocol::Hrpc { in_tx, .. } => {
-            let _ = in_tx.send(Bytes::from(chunk));
-            return;
-        }
-        BytesProtocol::Ndjson { framing } => {
-            lines.clear();
-            framing.push(&chunk, |line| lines.push(line.to_owned()));
-        }
-        BytesProtocol::Undecided { pending, buffered } => {
-            pending.extend_from_slice(&chunk);
-            if pending.len() < 4 {
-                return;
-            }
-            let initial = std::mem::take(pending);
-            let queued = std::mem::take(buffered);
-            if is_binary_rpc_header(&initial) {
-                let (in_tx, in_rx) = tokio_mpsc::unbounded_channel::<Bytes>();
-                let (out_tx, mut out_rx) = tokio_mpsc::unbounded_channel::<Bytes>();
-                let writer_sink = Arc::clone(sink);
-                *writer_task = Some(tokio::spawn(async move {
-                    while let Some(bytes) = out_rx.recv().await {
-                        write_bytes_sink(&writer_sink, bytes.to_vec());
-                    }
-                }));
-                let call_tx = loop_commands.clone();
-                let app_call = Arc::new(move |method: String, params: Value| {
-                    let tx = call_tx.clone();
-                    Box::pin(async move {
-                        let (reply_tx, reply_rx) = oneshot::channel();
-                        tx.send(Command::AppCall {
-                            method,
-                            params,
-                            reply: reply_tx,
-                        })
-                        .map_err(|_| "backend is shut down".to_owned())?;
-                        reply_rx
-                            .await
-                            .map_err(|_| "backend closed before answering".to_owned())?
-                    }) as bare_rpc::BoxFuture<'static, Result<Value, String>>
-                });
-                let host_tx = loop_commands.clone();
-                let on_host_event = Arc::new(move |value: Value| {
-                    let _ = host_tx.send(Command::HostEvent(value));
-                });
-                let handler = Arc::new(WorkerHrpcHandler::new(
-                    Arc::clone(media),
-                    Arc::clone(peer),
-                    app_call,
-                    on_host_event,
-                ));
-                let client = attach_hrpc(out_tx, in_rx, handler);
-                for ev in queued {
-                    emit_worker_event_value(&client, ev);
-                }
-                let _ = in_tx.send(Bytes::from(initial));
-                *mode = BytesProtocol::Hrpc { in_tx, client };
-                return;
-            }
-            let mut framing = Framer::new();
-            for ev in queued {
-                let mut line = ev.to_string();
-                line.push('\n');
-                write_bytes_sink(sink, line.into_bytes());
-            }
-            lines.clear();
-            framing.push(&initial, |line| lines.push(line.to_owned()));
-            *mode = BytesProtocol::Ndjson { framing };
-        }
-    }
-
+    lines.clear();
+    framing.push(chunk, |line| lines.push(line.to_owned()));
     for line in lines.drain(..) {
         let response = lifecycle::input(app, &line).await;
-        drain_bytes_events(event_rx, mode, sink);
+        drain_bytes_events(event_rx, emit, sink);
         if let Some(response) = response {
             write_bytes_sink(sink, response.into_bytes());
         }
@@ -1123,7 +1194,36 @@ impl<N: crate::node::Node> crate::node::api::CastFactory<N> for Unconfigured {
 
 #[cfg(all(test, unix))]
 mod tests {
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use bare_rpc::{CommandRouter, Options, Rpc};
+    use bytes::Bytes;
     use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+    use serde_json::{Value, json};
+    use tokio::sync::{Notify, mpsc as tokio_mpsc};
+
+    use super::{Adapters, Backend, BackendError, MissingNode, Unconfigured};
+    use crate::app::SystemClock;
+    use crate::ipc_hrpc::HrpcClient;
+    use crate::ipc_schema::peartube_ipc::{ArtGetReq, ControlReq, MediaCloseReq};
+    use crate::media_session::MediaSessionManager;
+    use crate::peer_commands::PeerCommands;
+
+    struct BlockingFactory {
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+
+    impl crate::node::api::NodeFactory for BlockingFactory {
+        type Node = MissingNode;
+        type Error = BackendError;
+        async fn create(&self, _options: Value) -> Result<Arc<Self::Node>, Self::Error> {
+            self.entered.notify_one();
+            self.release.notified().await;
+            Err(BackendError("released".into()))
+        }
+    }
 
     #[test]
     fn engine_runtime_lifts_a_256_descriptor_limit() {
@@ -1141,5 +1241,100 @@ mod tests {
         let raised = getrlimit(Resource::Nofile).current.unwrap_or(u64::MAX);
         setrlimit(Resource::Nofile, original).unwrap();
         assert!(raised > 256, "soft limit stayed at {raised}");
+    }
+
+    #[tokio::test]
+    async fn hrpc_media_and_art_bypass_blocked_app_loop() {
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let adapters = Adapters {
+            factory: Arc::new(BlockingFactory {
+                entered: Arc::clone(&entered),
+                release: Arc::clone(&release),
+            }),
+            clock: Arc::new(SystemClock),
+            lan: Arc::new(Unconfigured),
+            api: None::<Arc<Unconfigured>>,
+            cast: None::<Arc<Unconfigured>>,
+        };
+        let (_bonjour_tx, bonjour_rx) = tokio_mpsc::unbounded_channel();
+        let (from_backend_tx, from_backend_rx) = tokio_mpsc::unbounded_channel::<Bytes>();
+        let backend = Arc::new(
+            Backend::spawn_with_bytes(
+                json!({}),
+                adapters,
+                Arc::new(MediaSessionManager::new()),
+                Arc::new(PeerCommands::new()),
+                bonjour_rx,
+                move |chunk| {
+                    let _ = from_backend_tx.send(Bytes::from(chunk));
+                },
+            )
+            .expect("spawn bytes backend"),
+        );
+
+        let (to_backend_tx, mut to_backend_rx) = tokio_mpsc::unbounded_channel::<Bytes>();
+        let sender_backend = Arc::clone(&backend);
+        let forward = tokio::spawn(async move {
+            while let Some(bytes) = to_backend_rx.recv().await {
+                let _ = sender_backend.send_bytes(bytes.to_vec());
+            }
+        });
+
+        let rpc = Rpc::from_channels(
+            to_backend_tx,
+            from_backend_rx,
+            Arc::new(CommandRouter::new()),
+            Options::default(),
+        );
+        let client = HrpcClient::new(rpc);
+
+        // Hold the serial App loop inside `start` until we explicitly release it.
+        let blocked_client = client.clone();
+        let blocked_start = tokio::spawn(async move {
+            let _ = blocked_client
+                .control_call(&ControlReq {
+                    method: "start".into(),
+                    params_json: "{}".into(),
+                })
+                .await;
+        });
+        tokio::time::timeout(Duration::from_secs(2), entered.notified())
+            .await
+            .expect("App loop entered blocking start");
+
+        // Binary HRPC frames (`mediaClose`, `artGet`) must bypass the blocked App loop immediately.
+        let t0 = Instant::now();
+        let close_res = tokio::time::timeout(
+            Duration::from_millis(500),
+            client.media_close(&MediaCloseReq { handle: 42 }),
+        )
+        .await
+        .expect("media_close must not stall behind blocked App loop")
+        .expect("media_close ok");
+        assert!(!close_res.ok);
+
+        let art_res = tokio::time::timeout(
+            Duration::from_millis(500),
+            client.art_get(&ArtGetReq {
+                kind: "p2p".into(),
+                id: "b".repeat(64),
+                provider: String::new(),
+            }),
+        )
+        .await
+        .expect("art_get must not stall behind blocked App loop")
+        .expect("art_get ok");
+        assert!(!art_res.found);
+        assert!(
+            t0.elapsed() < Duration::from_millis(500),
+            "HRPC calls took {:?}",
+            t0.elapsed()
+        );
+
+        release.notify_one();
+        let _ = tokio::time::timeout(Duration::from_secs(2), blocked_start).await;
+        forward.abort();
+        backend.shutdown();
     }
 }

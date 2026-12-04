@@ -549,6 +549,15 @@ impl Catalog {
             .collect()
     }
 
+    fn primary_cached_entry(&self, sub: &str) -> Option<Value> {
+        let primary = lock(&self.primary);
+        primary
+            .entries
+            .iter()
+            .find(|item| item.sub == sub)
+            .map(|item| item.entry.clone())
+    }
+
     /// `findEntry(key)`: one record, with the shared `channel:<hex>/<sub>` form.
     pub async fn find_entry(&self, key: &str) -> Option<Value> {
         if let Some((entry, _, _)) = lock(&self.ephemeral).get(key) {
@@ -556,6 +565,12 @@ impl Catalog {
         }
         if let Some((channel, sub)) = split_key(key) {
             if channel == self.channel.primary_key() {
+                if let Some(entry) = self.primary_cached_entry(&sub) {
+                    if let Some(announce) = announce_from(&entry) {
+                        let _ = self.blobs.resolve_video_key(&announce);
+                    }
+                    return Some(entry);
+                }
                 self.channel.applied().await;
                 let op = self.channel.view_get_timeout(sub.as_bytes()).await;
                 if let Some(announce) = op.as_ref().and_then(announce_from) {
@@ -589,6 +604,12 @@ impl Catalog {
                 let _ = self.blobs.resolve_video_key(&announce);
             }
             return op;
+        }
+        if let Some(entry) = self.primary_cached_entry(key) {
+            if let Some(announce) = announce_from(&entry) {
+                let _ = self.blobs.resolve_video_key(&announce);
+            }
+            return Some(entry);
         }
         self.channel.applied().await;
         let op = self.channel.view_get_timeout(key.as_bytes()).await;

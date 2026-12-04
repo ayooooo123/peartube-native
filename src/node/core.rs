@@ -730,6 +730,15 @@ impl CoreNode {
         self.blobs().resolve_media(key).await
     }
 
+    /// Resolves a P2P blob core for direct HRPC `MediaSession` playback with exact blob range info.
+    pub async fn resolve_media_session_blob(
+        &self,
+        key: [u8; 32],
+        blob: Option<hyperblobs::BlobId>,
+    ) -> Option<hypercore::Session> {
+        self.blobs().resolve_media_blob(key, blob).await
+    }
+
     /// Read-ahead window matching the node's blob server (96 MiB mobile worklet, 256 MiB desktop).
     pub fn media_window_bytes(&self) -> u64 {
         if self.inner.storage.is_mobile_worklet() {
