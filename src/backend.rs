@@ -154,6 +154,10 @@ impl Backend {
             .and_then(Value::as_u64)
             .and_then(|port| u16::try_from(port).ok())
             .unwrap_or(crate::protocol::API_PORT);
+        let eager_loopback = config
+            .get("loopbackHttp")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let media = Arc::new(MediaSessionManager::new());
         let peer = Arc::new(PeerCommands::new());
         let (bonjour_tx, bonjour_rx) = tokio_mpsc::unbounded_channel::<Value>();
@@ -167,13 +171,24 @@ impl Backend {
         };
         let hook_media = Arc::clone(&media);
         let hook_peer = Arc::clone(&peer);
-        let api = Arc::new(crate::adapters::LoopbackApi::with_live_hook(
-            api_port,
-            Arc::new(move |live_api, live_node| {
-                hook_peer.set_api(live_api);
-                hook_media.set_node(live_node);
-            }),
-        ));
+        let hook = Arc::new(move |live_api, live_node| {
+            hook_peer.set_api(live_api);
+            hook_media.set_node(live_node);
+        });
+        let api = Arc::new(if eager_loopback {
+            crate::adapters::LoopbackApi::with_live_hook(api_port, hook)
+        } else {
+            crate::adapters::LoopbackApi::with_live_hook_lazy(hook)
+        });
+        let bridge_api = Arc::clone(&api);
+        peer.set_http_bridge(Some(Arc::new(move |bind_all, need_blob_server| {
+            let bridge_api = Arc::clone(&bridge_api);
+            Box::pin(async move {
+                bridge_api
+                    .ensure_http_bridge(bind_all, need_blob_server)
+                    .await
+            })
+        })));
         let adapters = Adapters {
             factory: Arc::new(crate::node::factory::Factory),
             clock: Arc::new(SystemClock),
@@ -200,7 +215,10 @@ impl Backend {
         K: crate::node::api::CastFactory<F::Node> + Send + Sync + 'static,
         F::Node: 'static,
     {
-        let _ = config;
+        let stream_server = config
+            .get("streamServer")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let (commands, mut incoming) = tokio_mpsc::unbounded_channel();
         let suspension = Suspension::spawn({
             let commands = commands.clone();
@@ -242,6 +260,7 @@ impl Backend {
                         Arc::new(Mutex::new(Box::new(on_bytes)));
                     let mut app =
                         App::new(factory, clock.clone(), lan, api, cast, events, changes, parker);
+                    app.set_stream_server(stream_server);
                     let mut mode = BytesProtocol::Undecided {
                         pending: Vec::new(),
                         buffered: Vec::new(),
@@ -352,7 +371,10 @@ impl Backend {
         K: crate::node::api::CastFactory<F::Node> + Send + Sync + 'static,
         F::Node: 'static,
     {
-        let _ = config;
+        let stream_server = config
+            .get("streamServer")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let (commands, mut incoming) = tokio_mpsc::unbounded_channel();
         let suspension = Suspension::spawn({
             let commands = commands.clone();
@@ -390,6 +412,7 @@ impl Backend {
                     };
                     let mut app =
                         App::new(factory, clock.clone(), lan, api, cast, events, changes, parker);
+                    app.set_stream_server(stream_server);
                     let mut framing = Framer::new();
                     let mut lines: Vec<String> = Vec::new();
                     loop {

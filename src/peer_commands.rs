@@ -4,6 +4,7 @@
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use bytes::Bytes;
+use futures_util::future::BoxFuture;
 use hyper::Method;
 use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
@@ -37,9 +38,68 @@ fn serialize_val<T: serde::Serialize>(v: T) -> Result<Value, String> {
     serde_json::to_value(v).map_err(|e| e.to_string())
 }
 
+pub(crate) type HttpBridgeFn =
+    Arc<dyn Fn(bool, bool) -> BoxFuture<'static, Result<String, String>> + Send + Sync>;
+
+fn has_proxy_stream_path(value: &Value) -> bool {
+    match value {
+        Value::String(s) => {
+            s.starts_with("/v1/external/stream/") || s.starts_with("/v1/discover/stream/")
+        }
+        Value::Array(items) => items.iter().any(has_proxy_stream_path),
+        Value::Object(map) => map.values().any(has_proxy_stream_path),
+        _ => false,
+    }
+}
+
+fn qualify_proxy_stream_urls(value: &mut Value, base: &str) {
+    let base = base.trim_end_matches('/');
+    match value {
+        Value::String(s) => {
+            if s.starts_with("/v1/external/stream/") || s.starts_with("/v1/discover/stream/") {
+                *s = format!("{base}{s}");
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                qualify_proxy_stream_urls(item, base);
+            }
+        }
+        Value::Object(map) => {
+            for val in map.values_mut() {
+                qualify_proxy_stream_urls(val, base);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn rewrite_virtual_ipc_urls(value: &mut Value, base: &str) {
+    let base = base.trim_end_matches('/');
+    match value {
+        Value::String(s) => {
+            if let Some(rest) = s.strip_prefix("http://peartube.ipc") {
+                *s = format!("{base}{rest}");
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                rewrite_virtual_ipc_urls(item, base);
+            }
+        }
+        Value::Object(map) => {
+            for val in map.values_mut() {
+                rewrite_virtual_ipc_urls(val, base);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Thread-safe peer command dispatcher backed by the live `Api<CoreNode>`.
 pub struct PeerCommands {
     api: Mutex<Option<Arc<Api<CoreNode>>>>,
+    http_bridge: Mutex<Option<HttpBridgeFn>>,
 }
 
 impl Default for PeerCommands {
@@ -52,11 +112,24 @@ impl PeerCommands {
     pub fn new() -> Self {
         Self {
             api: Mutex::new(None),
+            http_bridge: Mutex::new(None),
         }
     }
 
     pub fn set_api(&self, api: Option<Arc<Api<CoreNode>>>) {
         *lock(&self.api) = api;
+    }
+
+    pub(crate) fn set_http_bridge(&self, bridge: Option<HttpBridgeFn>) {
+        *lock(&self.http_bridge) = bridge;
+    }
+
+    async fn ensure_http_bridge(&self, bind_all: bool, need_blob_server: bool) -> Result<Option<String>, String> {
+        let bridge = lock(&self.http_bridge).clone();
+        match bridge {
+            Some(f) => f(bind_all, need_blob_server).await.map(Some),
+            None => Ok(None),
+        }
     }
 
     pub fn current_api(&self) -> Option<Arc<Api<CoreNode>>> {
@@ -346,7 +419,13 @@ impl PeerCommands {
                     .discover
                     .as_ref()
                     .ok_or_else(|| "Discover unavailable on this peer".to_owned())?;
-                disc.watch(params).await.map_err(|e| e.message().to_owned())
+                let mut res = disc.watch(params).await.map_err(|e| e.message().to_owned())?;
+                if has_proxy_stream_path(&res)
+                    && let Some(base) = self.ensure_http_bridge(false, false).await?
+                {
+                    qualify_proxy_stream_urls(&mut res, &base);
+                }
+                Ok(res)
             }
             "discover.channel" => {
                 let disc = opts
@@ -368,7 +447,16 @@ impl PeerCommands {
             | "external.prewarm"
             | "external.save"
             | "catalog.browse"
-            | "catalog.title" => dispatch_external(&api, method, params).await,
+            | "catalog.title" => {
+                let mut res = dispatch_external(&api, method, params).await?;
+                if matches!(method, "external.resolve" | "external.play")
+                    && has_proxy_stream_path(&res)
+                    && let Some(base) = self.ensure_http_bridge(false, false).await?
+                {
+                    qualify_proxy_stream_urls(&mut res, &base);
+                }
+                Ok(res)
+            }
 
             "meta.sources.list"
             | "meta.sources.add"
@@ -384,7 +472,27 @@ impl PeerCommands {
             | "chromecast.status"
             | "chromecast.play"
             | "chromecast.control"
-            | "chromecast.stop" => dispatch_chromecast(&api, method, params).await,
+            | "chromecast.stop" => {
+                let mut params = params;
+                if method == "chromecast.play" {
+                    let url_str = params
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let need_blob = !str_field(&params, "key").is_empty()
+                        || url_str.contains("/v1/blob");
+                    if let Some(base) = self.ensure_http_bridge(true, need_blob).await? {
+                        rewrite_virtual_ipc_urls(&mut params, &base);
+                        if let Ok(parsed) = Url::parse(&base)
+                            && let Some(port) = parsed.port()
+                            && let Some(obj) = params.as_object_mut()
+                        {
+                            obj.entry("apiPort".to_owned()).or_insert_with(|| json!(port));
+                        }
+                    }
+                }
+                dispatch_chromecast(&api, method, params).await
+            }
 
             other => Err(format!("Unknown control method {other}")),
         }

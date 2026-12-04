@@ -219,3 +219,29 @@ async fn backend_spawn_bytes_preserves_legacy_ndjson() {
     assert_eq!(parsed["result"]["ok"], json!(true));
     backend.shutdown();
 }
+
+#[tokio::test]
+async fn core_node_stream_server_false_skips_tcp_bind_until_ensure() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let node = peartube_native::node::core::create_node(json!({
+        "storage": dir.path(),
+        "bootstrap": ["127.0.0.1:9"],
+        "worklet": true,
+        "streamServer": false,
+    }))
+    .await
+    .expect("create_node with streamServer: false");
+
+    assert!(
+        node.blob_server_opt().is_none(),
+        "blob server must not bind at startup when streamServer is false"
+    );
+
+    let bound = node
+        .ensure_blob_server()
+        .await
+        .expect("lazy ensure_blob_server");
+    assert_ne!(bound.port(), 0);
+    assert_eq!(node.blob_server_opt(), Some(bound));
+    node.close().await.expect("close node");
+}
