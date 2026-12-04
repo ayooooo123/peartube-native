@@ -300,10 +300,7 @@ impl LoopbackApi {
         };
         let _init = init_lock.lock().await;
         if need_blob_server {
-            let bound = node
-                .ensure_blob_server()
-                .await
-                .map_err(|e| e.to_string())?;
+            let bound = node.ensure_blob_server().await.map_err(|e| e.to_string())?;
             api.set_blob(Some(BlobAddr::new(bound.ip().to_string(), bound.port())));
         }
         {

@@ -124,7 +124,11 @@ impl PeerCommands {
         *lock(&self.http_bridge) = bridge;
     }
 
-    async fn ensure_http_bridge(&self, bind_all: bool, need_blob_server: bool) -> Result<Option<String>, String> {
+    async fn ensure_http_bridge(
+        &self,
+        bind_all: bool,
+        need_blob_server: bool,
+    ) -> Result<Option<String>, String> {
         let bridge = lock(&self.http_bridge).clone();
         match bridge {
             Some(f) => f(bind_all, need_blob_server).await.map(Some),
@@ -419,7 +423,10 @@ impl PeerCommands {
                     .discover
                     .as_ref()
                     .ok_or_else(|| "Discover unavailable on this peer".to_owned())?;
-                let mut res = disc.watch(params).await.map_err(|e| e.message().to_owned())?;
+                let mut res = disc
+                    .watch(params)
+                    .await
+                    .map_err(|e| e.message().to_owned())?;
                 if has_proxy_stream_path(&res)
                     && let Some(base) = self.ensure_http_bridge(false, false).await?
                 {
@@ -479,15 +486,16 @@ impl PeerCommands {
                         .get("url")
                         .and_then(Value::as_str)
                         .unwrap_or_default();
-                    let need_blob = !str_field(&params, "key").is_empty()
-                        || url_str.contains("/v1/blob");
+                    let need_blob =
+                        !str_field(&params, "key").is_empty() || url_str.contains("/v1/blob");
                     if let Some(base) = self.ensure_http_bridge(true, need_blob).await? {
                         rewrite_virtual_ipc_urls(&mut params, &base);
                         if let Ok(parsed) = Url::parse(&base)
                             && let Some(port) = parsed.port()
                             && let Some(obj) = params.as_object_mut()
                         {
-                            obj.entry("apiPort".to_owned()).or_insert_with(|| json!(port));
+                            obj.entry("apiPort".to_owned())
+                                .or_insert_with(|| json!(port));
                         }
                     }
                 }

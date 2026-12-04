@@ -256,8 +256,7 @@ impl Backend {
                 runtime.block_on(async move {
                     let (changes, mut change_rx) = tokio_mpsc::unbounded_channel();
                     let (events, mut event_rx) = tokio_mpsc::unbounded_channel();
-                    let sink: Arc<Mutex<Box<dyn Fn(Vec<u8>) + Send>>> =
-                        Arc::new(Mutex::new(Box::new(on_bytes)));
+                    let sink: BytesSink = Arc::new(Mutex::new(Box::new(on_bytes)));
                     let mut app =
                         App::new(factory, clock.clone(), lan, api, cast, events, changes, parker);
                     app.set_stream_server(stream_server);
@@ -602,16 +601,14 @@ enum BytesProtocol {
     },
 }
 
-fn write_bytes_sink(sink: &Arc<Mutex<Box<dyn Fn(Vec<u8>) + Send>>>, bytes: Vec<u8>) {
+type BytesSink = Arc<Mutex<Box<dyn Fn(Vec<u8>) + Send>>>;
+
+fn write_bytes_sink(sink: &BytesSink, bytes: Vec<u8>) {
     let f = sink.lock().unwrap_or_else(|e| e.into_inner());
     f(bytes);
 }
 
-fn emit_bytes_event(
-    mode: &mut BytesProtocol,
-    sink: &Arc<Mutex<Box<dyn Fn(Vec<u8>) + Send>>>,
-    value: Value,
-) {
+fn emit_bytes_event(mode: &mut BytesProtocol, sink: &BytesSink, value: Value) {
     match mode {
         BytesProtocol::Undecided { buffered, .. } => {
             if buffered.len() < 64 {
@@ -632,7 +629,7 @@ fn emit_bytes_event(
 fn drain_bytes_events(
     events: &mut tokio_mpsc::UnboundedReceiver<crate::app::AppEvent>,
     mode: &mut BytesProtocol,
-    sink: &Arc<Mutex<Box<dyn Fn(Vec<u8>) + Send>>>,
+    sink: &BytesSink,
 ) {
     while let Ok(event) = events.try_recv() {
         if let Ok(val) = serde_json::to_value(&event) {
@@ -648,7 +645,7 @@ async fn handle_bytes_chunk<N, F, C, L, A, K>(
     app: &mut App<N, F, C, L, A, K>,
     event_rx: &mut tokio_mpsc::UnboundedReceiver<crate::app::AppEvent>,
     lines: &mut Vec<String>,
-    sink: &Arc<Mutex<Box<dyn Fn(Vec<u8>) + Send>>>,
+    sink: &BytesSink,
     media: &Arc<MediaSessionManager>,
     peer: &Arc<PeerCommands>,
     loop_commands: &tokio_mpsc::UnboundedSender<Command>,

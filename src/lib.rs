@@ -59,6 +59,7 @@ pub mod wire {
 pub mod ipc_schema {
     include!(concat!(env!("OUT_DIR"), "/peartube_ipc_schema.rs"));
 }
+#[allow(clippy::single_match)]
 pub mod ipc_hrpc {
     include!(concat!(env!("OUT_DIR"), "/peartube_ipc_hrpc.rs"));
 }

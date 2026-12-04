@@ -3119,20 +3119,21 @@ where
     fn combined_stream_state(&self) -> (HashMap<[u8; 32], u64>, HashSet<[u8; 32]>) {
         let mut progress = HashMap::new();
         let mut streaming = HashSet::new();
-        for slot in [
+        for streams in [
             lock(&self.inner.streams).clone(),
             lock(&self.inner.media_streams).clone(),
-        ] {
-            if let Some(streams) = slot {
-                for key in streams.streaming_keys() {
-                    streaming.insert(key);
-                }
-                for (key, pos) in streams.stream_progress() {
-                    progress
-                        .entry(key)
-                        .and_modify(|cur: &mut u64| *cur = (*cur).max(pos))
-                        .or_insert(pos);
-                }
+        ]
+        .into_iter()
+        .flatten()
+        {
+            for key in streams.streaming_keys() {
+                streaming.insert(key);
+            }
+            for (key, pos) in streams.stream_progress() {
+                progress
+                    .entry(key)
+                    .and_modify(|cur: &mut u64| *cur = (*cur).max(pos))
+                    .or_insert(pos);
             }
         }
         (progress, streaming)

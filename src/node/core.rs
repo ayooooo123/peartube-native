@@ -2590,8 +2590,9 @@ impl CatalogBlobs for BlobOps {
     }
 }
 
-static UNBOUND_BLOB_ADDR: std::net::SocketAddr =
-    std::net::SocketAddr::V4(std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 0));
+static UNBOUND_BLOB_ADDR: std::net::SocketAddr = std::net::SocketAddr::V4(
+    std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 0),
+);
 
 impl Node for CoreNode {
     type Error = NodeError;
