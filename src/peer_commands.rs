@@ -673,10 +673,13 @@ async fn dispatch_meta(api: &Api<CoreNode>, method: &str, params: Value) -> Resu
                     .unwrap_or_default(),
             );
             let mut url = format!("/v1/meta/search?q={q}");
-            if let Some(kind) = params.get("type").and_then(Value::as_str)
+            if let Some(kind) = params
+                .get("kind")
+                .or_else(|| params.get("type"))
+                .and_then(Value::as_str)
                 && !kind.is_empty()
             {
-                url.push_str("&type=");
+                url.push_str("&kind=");
                 url.push_str(&encode_uri_component(kind));
             }
             if let Some(limit) = params.get("limit").and_then(Value::as_u64) {
