@@ -149,7 +149,7 @@ fn parse_entry_blob(entry: &Value) -> Option<(String, BlobId, String)> {
     Some((blobs, blob, title))
 }
 
-async fn sniff_head_bytes(session: &Session, blob: BlobId) -> Vec<u8> {
+async fn sniff_head_bytes(session: &Session, blob: BlobId, active: bool) -> Vec<u8> {
     let want = SNIFF_BYTES.min(blob.byte_length);
     if want == 0 {
         return Vec::new();
@@ -160,7 +160,7 @@ async fn sniff_head_bytes(session: &Session, blob: BlobId) -> Vec<u8> {
         start: 0,
         length: Some(want),
         window_bytes: 0,
-        active: false,
+        active: active && !session.writable(),
     };
     let read_fut = async {
         let mut stream = ByteStream::open(&core, blob, opts, bag.clone())
@@ -325,12 +325,19 @@ impl MediaSessionManager {
             .resolve_media_session(key)
             .await
             .ok_or_else(|| "Media blob unavailable or locked".to_owned())?;
+        let core = session.core();
         let active_key = *session.key();
         let probe = req.purpose == "probe";
         let head = if probe {
             Vec::new()
+        } else if req.purpose == "download" {
+            sniff_head_bytes(&session, blob, true).await
+        } else if core.has(blob.block_offset) {
+            sniff_head_bytes(&session, blob, false).await
         } else {
-            sniff_head_bytes(&session, blob).await
+            // Avoid a 1.5 s cold-core sniff stall during playback: native players demux directly
+            // from the live mediaRead stream without using mediaOpen's mime/ext metadata.
+            Vec::new()
         };
         let meta = sniff_media_format(&head, &title);
         let handle = self.next_handle.fetch_add(1, Ordering::Relaxed);
