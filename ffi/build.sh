@@ -3,7 +3,7 @@
 #
 #   sh ffi/build.sh <target> <out-dir>
 #
-#   target    android-arm64 | android-arm64-dev | darwin-arm64
+#   target    android-arm64 | android-arm64-dev | android-armv7 | darwin-arm64
 #             android-arm64-dev is the dev cargo profile, for the apps' debug builds
 #   out-dir   receives the asset; nothing is written outside it and target/
 #
@@ -11,7 +11,7 @@
 # (.github/workflows/release-ffi.yml); ffi/README.md lists the assets.
 set -eu
 
-usage='usage: build.sh <android-arm64|android-arm64-dev|darwin-arm64> <out-dir>'
+usage='usage: build.sh <android-arm64|android-arm64-dev|android-armv7|darwin-arm64> <out-dir>'
 target=${1:?$usage}
 mkdir -p "${2:?$usage}"
 out=$(cd "$2" && pwd)
@@ -41,9 +41,29 @@ esac
 # cargo writes the dev profile to target/<triple>/debug.
 dir=$([ "$profile" = dev ] && echo debug || echo "$profile")
 
+neon_flag="${us}--cfg${us}chacha20_force_neon"
+target_flag=""
 case "$target" in
-  android-arm64|android-arm64-dev)
-    triple=aarch64-linux-android
+  android-arm64|android-arm64-dev|android-armv7)
+    case "$target" in
+      android-armv7)
+        triple=armv7-linux-androideabi
+        cc=armv7a-linux-androideabi30-clang
+        bindgen_target=armv7a-linux-androideabi30
+        # Pin ARMv7-A + Thumb + NEON at API 30 so cc-rs cannot fall back to ARMv4t / API 21
+        # (which breaks ring's x25519-asm-arm.S and ubit's pthread_cond_clockwait).
+        target_flag="--target=armv7a-linux-androideabi30 -march=armv7-a -mthumb -mfpu=neon "
+        neon_flag=""
+        ;;
+      *)
+        triple=aarch64-linux-android
+        cc=aarch64-linux-android29-clang
+        bindgen_target=aarch64-linux-android29
+        # Explicitly pin --target=aarch64-linux-android29 on Android so compiler-cache shims
+        # (whose basename is not *android29-clang*) cannot let cc-rs downgrade __ANDROID_API__ to 21.
+        target_flag="--target=aarch64-linux-android29 "
+        ;;
+    esac
     asset=peartube_native_ffi-$target.so
 
     ndk=${ANDROID_NDK_HOME:-}
@@ -61,14 +81,13 @@ case "$target" in
       *) host=linux-x86_64 ;;
     esac
     bin=$ndk/toolchains/llvm/prebuilt/$host/bin
-    cc=aarch64-linux-android29-clang
     [ -x "$bin/$cc" ] || { echo "no $cc under $ndk" >&2; exit 1; }
 
     name=$(env_name "$triple")
     export "CARGO_TARGET_$(var_name "$triple")_LINKER=$bin/$cc"
     export "CC_$name=$bin/$cc" "CXX_$name=$bin/$cc++" "AR_$name=$bin/llvm-ar"
     # bindgen (rocksdb) parses headers with its own clang: without the NDK sysroot it reads the host's /usr/include.
-    export "BINDGEN_EXTRA_CLANG_ARGS_$name=--sysroot=$ndk/toolchains/llvm/prebuilt/$host/sysroot --target=aarch64-linux-android29"
+    export "BINDGEN_EXTRA_CLANG_ARGS_$name=--sysroot=$ndk/toolchains/llvm/prebuilt/$host/sysroot --target=$bindgen_target"
     # Android 15 devices use 16 KiB pages; fold identical drop glue/stubs and pack relocs
     # (matching android/app/build.gradle.kts).
     rustflags="-Clink-arg=-Wl,-z,max-page-size=16384,--icf=all,--gc-sections,--pack-dyn-relocs=relr"
@@ -86,23 +105,17 @@ case "$target" in
     built=$repo/target/$triple/$dir/libpeartube_native_ffi.dylib
     ;;
   *)
-    echo "unsupported target $target (android-arm64 | android-arm64-dev | darwin-arm64)" >&2
+    echo "unsupported target $target (android-arm64 | android-arm64-dev | android-armv7 | darwin-arm64)" >&2
     exit 1
     ;;
 esac
 
-# These flags replace .cargo/config.toml's, so its aarch64 one is repeated: both targets are aarch64.
-export CARGO_ENCODED_RUSTFLAGS="$rustflags${us}--cfg${us}chacha20_force_neon${us}$remap"
+# These flags replace .cargo/config.toml's, so aarch64 targets repeat chacha20_force_neon.
+export CARGO_ENCODED_RUSTFLAGS="$rustflags$neon_flag${us}$remap"
 # RocksDB's own release builds pass -fno-rtti (its CMake default) and its code asks for no
 # type information without ROCKSDB_USE_RTTI; librocksdb-sys leaves the compiler's default on,
 # which is 0.2 MB of type records nothing reads. Remap C/C++ file/debug prefixes too so
 # unstripped dev assets (e.g. android-arm64-dev) never embed build-machine paths.
-# Explicitly pin --target=aarch64-linux-android29 on Android so compiler-cache shims
-# (whose basename is not *android29-clang*) cannot let cc-rs downgrade __ANDROID_API__ to 21.
-target_flag=""
-case "$target" in
-  android-arm64|android-arm64-dev) target_flag="--target=aarch64-linux-android29 " ;;
-esac
 export "CFLAGS_$(env_name "$triple")=${target_flag}$c_remap"
 export "CXXFLAGS_$(env_name "$triple")=${target_flag}-fno-rtti $c_remap"
 # Only the shared library is asked for. Cargo skips LTO for a target that also emits an rlib
@@ -127,7 +140,7 @@ only_pt_exports() {
 
 # A released asset is frozen: fail the build rather than publish a wrong one.
 case "$target" in
-  android-arm64|android-arm64-dev)
+  android-arm64|android-arm64-dev|android-armv7)
     "$strip" --strip-unneeded -o "$out/$asset" "$built"
     "$bin/llvm-readelf" -l "$out/$asset" | grep -Eq '^  LOAD .*0x4000$' ||
       { echo "$asset: LOAD segments are not 16 KiB aligned" >&2; exit 1; }
