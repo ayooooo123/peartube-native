@@ -94,8 +94,14 @@ export CARGO_ENCODED_RUSTFLAGS="$rustflags${us}--cfg${us}chacha20_force_neon${us
 # type information without ROCKSDB_USE_RTTI; librocksdb-sys leaves the compiler's default on,
 # which is 0.2 MB of type records nothing reads. Remap C/C++ file/debug prefixes too so
 # unstripped dev assets (e.g. android-arm64-dev) never embed build-machine paths.
-export "CFLAGS_$(env_name "$triple")=$c_remap"
-export "CXXFLAGS_$(env_name "$triple")=-fno-rtti $c_remap"
+# Explicitly pin --target=aarch64-linux-android29 on Android so compiler-cache shims
+# (whose basename is not *android29-clang*) cannot let cc-rs downgrade __ANDROID_API__ to 21.
+target_flag=""
+case "$target" in
+  android-arm64|android-arm64-dev) target_flag="--target=aarch64-linux-android29 " ;;
+esac
+export "CFLAGS_$(env_name "$triple")=${target_flag}$c_remap"
+export "CXXFLAGS_$(env_name "$triple")=${target_flag}-fno-rtti $c_remap"
 # Only the shared library is asked for. Cargo skips LTO for a target that also emits an rlib
 # (ffi/Cargo.toml keeps `rlib` for tests/abi.rs), so `cargo build` would link the release
 # asset without the profile's LTO. --target-dir: with CARGO_TARGET_DIR set, cargo built
