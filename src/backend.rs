@@ -373,7 +373,7 @@ impl Backend {
         let stream_server = config
             .get("streamServer")
             .and_then(Value::as_bool)
-            .unwrap_or(false);
+            .unwrap_or(true);
         let (commands, mut incoming) = tokio_mpsc::unbounded_channel();
         let suspension = Suspension::spawn({
             let commands = commands.clone();
