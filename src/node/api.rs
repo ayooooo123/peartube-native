@@ -6,6 +6,18 @@ use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::{Number, Value};
 
+pub use crate::node::account::{
+    AccountClaimResult, AccountDeleteResult, AccountPutResult, AccountState, AccountSyncStatus,
+};
+pub use crate::node::pairing::{
+    PairApproveResult, PairDenyResult, PairJoinOptions, PairJoinResult, PairJoining,
+    PairPendingRequest, PairStartOptions, PairStatus,
+};
+pub use crate::vault::{
+    PublicVaultSlot, VaultRemoveSlotResult, VaultSealPendingResult, VaultSetupResult, VaultStatus,
+    VaultUnlockResult,
+};
+
 fn present_nullable<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -246,6 +258,8 @@ pub struct Writer {
     pub alias: String,
     #[serde(rename = "self")]
     pub is_self: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub indexer: Option<bool>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -255,8 +269,10 @@ pub struct Identity {
     pub role: Option<String>,
     pub writable: bool,
     pub mnemonic_set: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub mnemonic: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault_configured: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault_locked: Option<bool>,
     pub writers: Vec<Writer>,
     pub epoch: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -265,11 +281,20 @@ pub struct Identity {
     pub access_uri: Option<String>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecoveryPhrase {
+    pub mnemonic: String,
+    pub channel_key: String,
+    pub account_key: String,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Grant {
     pub granted: bool,
     pub writer: String,
     pub role: String,
     pub alias: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub indexer: Option<bool>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -277,6 +302,23 @@ pub struct Revoke {
     pub revoked: bool,
     pub writer: String,
     pub purge_entries: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotate_epoch: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epoch: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epoch_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_uri: Option<String>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Rename {
+    pub renamed: bool,
+    pub writer: String,
+    pub name: String,
+    #[serde(default)]
+    pub private: bool,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -370,6 +412,9 @@ pub enum OpenUri {
         epoch: u64,
         source: Source,
     },
+    Meta {
+        source: crate::node::meta_helpers::MetaSourceInfo,
+    },
     Watch {
         entry: Entry,
     },
@@ -399,6 +444,12 @@ pub enum WorkerEvent {
     Cast { cast: CastStatus },
     #[serde(rename = "receiverCommand")]
     ReceiverCommand { command: ReceiverCommand },
+    #[serde(rename = "vault")]
+    Vault { vault: VaultStatus },
+    #[serde(rename = "account")]
+    Account,
+    #[serde(rename = "pair")]
+    Pair { pair: PairStatus },
     #[serde(rename = "fatal")]
     Fatal { error: String },
 }

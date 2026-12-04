@@ -321,23 +321,46 @@ pub struct Music {
     pub title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artist: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mbid: Option<String>,
+    #[serde(rename = "dzAlbum", default, skip_serializing_if = "Option::is_none")]
+    pub dz_album: Option<String>,
 }
 
 /// `cleanMusic`: every value is free text a peer wrote, so it is clamped to `MAX_TITLE` and made
 /// well-formed here, once, on the way in. `None` when it says nothing.
 pub fn clean_music(music: Option<&Value>) -> Option<Music> {
+    let obj = music?.as_object()?;
     let field = |key: &str| {
-        music?
-            .get(key)?
+        obj.get(key)?
             .as_str()
             .filter(|text| !text.is_empty())
             .map(|text| truncate_utf16(text, MAX_TITLE))
     };
+    let mbid = obj
+        .get("mbid")
+        .and_then(Value::as_str)
+        .map(|raw| js_trim(raw).to_ascii_lowercase().replace('-', ""))
+        .filter(|s| is_hex(s, 32));
+    let dz_album = obj
+        .get("dzAlbum")
+        .and_then(|v| match v {
+            Value::String(s) => Some(js_trim(s).to_owned()),
+            Value::Number(n) => Some(n.to_string()),
+            _ => None,
+        })
+        .filter(|s| (1..=15).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit()));
     let music = Music {
         title: field("title"),
         artist: field("artist"),
+        mbid,
+        dz_album,
     };
-    (music.title.is_some() || music.artist.is_some()).then_some(music)
+    (music.title.is_some()
+        || music.artist.is_some()
+        || music.mbid.is_some()
+        || music.dz_album.is_some())
+    .then_some(music)
 }
 
 /// A blob pointer inside a video announcement.
@@ -394,6 +417,17 @@ pub fn format_watch_uri(entry: &WatchEntry, source: &str, source_kind: &str) -> 
     )
 }
 
+/// `formatMetaUri`: a metadata channel link (`peartube://meta/<64hex>[?name=...]`).
+pub fn format_meta_uri(key: &str, alias: &str) -> String {
+    let k = js_trim(key).to_lowercase();
+    let name = clean_text(Some(alias), "");
+    if name.is_empty() {
+        format!("peartube://meta/{k}")
+    } else {
+        format!("peartube://meta/{k}?name={}", encode_uri_component(&name))
+    }
+}
+
 /// Input of `formatReceiverUri`; every field defaults to empty/false.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -448,6 +482,10 @@ pub enum ParsedUri {
         kind: &'static str,
         alias: String,
     },
+    Meta {
+        key: String,
+        alias: String,
+    },
     Access {
         channel: String,
         epoch: u64,
@@ -472,6 +510,15 @@ pub enum ParsedUri {
         token: String,
         name: String,
         p2p: bool,
+    },
+    Pair {
+        token: String,
+        #[serde(rename = "peerKey")]
+        peer_key: String,
+        #[serde(rename = "lanHost")]
+        lan_host: String,
+        #[serde(rename = "lanPort")]
+        lan_port: u16,
     },
 }
 
@@ -536,7 +583,20 @@ pub fn parse_uri(input: &str) -> Result<ParsedUri, UriError> {
                 alias: clean_text(first_truthy(&q, &["name", "alias"]), ""),
             })
         }
+        "meta" => {
+            let key = body.to_lowercase();
+            if !is_hex64(&key) {
+                return Err(UriError::new(
+                    "Metadata channel key must be 64 hex characters",
+                ));
+            }
+            Ok(ParsedUri::Meta {
+                key,
+                alias: clean_text(first_truthy(&q, &["name", "alias"]), ""),
+            })
+        }
         "receiver" | "cast" => parse_receiver(body, &q),
+        "pair" => parse_pair(body, &q),
         "access" => parse_access(body, &q),
         "watch" => parse_watch(body, &q),
         other => Err(UriError::new(format!(
@@ -673,6 +733,43 @@ fn parse_receiver(body: &str, q: &Query) -> Result<ParsedUri, UriError> {
     })
 }
 
+fn parse_pair(body: &str, q: &Query) -> Result<ParsedUri, UriError> {
+    let token = js_trim(body);
+    if !(60..=80).contains(&token.len())
+        || !token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(UriError::new("Malformed peartube://pair invite token"));
+    }
+    let peer_key = q
+        .get("pk")
+        .map(|s| js_trim(s).to_lowercase())
+        .unwrap_or_default();
+    if !peer_key.is_empty() && !is_hex64(&peer_key) {
+        return Err(UriError::new("Malformed peartube://pair peer key"));
+    }
+    let mut lan_host = String::new();
+    let mut lan_port = 0u16;
+    if let Some(lan) = q.get("lan")
+        && !lan.is_empty()
+        && let Some(idx) = lan.rfind(':')
+        && idx > 0
+    {
+        lan_host = js_trim(&lan[..idx]).to_owned();
+        let port_num = js_number(&lan[idx + 1..]);
+        if port_num.is_finite() && port_num.fract() == 0.0 && (1.0..=65535.0).contains(&port_num) {
+            lan_port = port_num as u16;
+        }
+    }
+    Ok(ParsedUri::Pair {
+        token: token.to_owned(),
+        peer_key,
+        lan_host,
+        lan_port,
+    })
+}
+
 fn parse_access(body: &str, q: &Query) -> Result<ParsedUri, UriError> {
     let parts: Vec<&str> = body.split(':').collect();
     if parts.len() != 3
@@ -779,6 +876,9 @@ pub fn decode_op(value: impl AsRef<[u8]>) -> Option<Value> {
         "epoch" if safe_uint(op.get("epoch")).is_some_and(|e| e >= 1) => Some(op),
         "claim" if str_matches(op.get("sig"), is_hex128) => Some(op),
         "grant" if str_matches(op.get("writer"), is_hex64) && valid_role(op.get("role")) => {
+            if op.get("indexer").is_some_and(|v| !v.is_boolean()) {
+                return None;
+            }
             Some(op)
         }
         "revoke" if str_matches(op.get("writer"), is_hex64) => Some(op),
@@ -1228,5 +1328,67 @@ mod tests {
         assert_eq!(out.chars().count(), 300);
         assert!(out.ends_with('\u{fffd}'));
         assert_eq!(utf16_len(&out), 300);
+    }
+
+    #[test]
+    fn clean_music_validates_mbid_and_dz_album() {
+        let valid_mbid = "0123456789abcdef0123456789ABCDEF";
+        let hyphenated = "01234567-89ab-cdef-0123-456789abcdef";
+
+        let cleaned = clean_music(Some(&serde_json::json!({
+            "title": "Song",
+            "artist": "Band",
+            "mbid": format!("  {valid_mbid}  "),
+            "dzAlbum": "  123456789  "
+        })))
+        .expect("valid music");
+        assert_eq!(cleaned.title.as_deref(), Some("Song"));
+        assert_eq!(cleaned.artist.as_deref(), Some("Band"));
+        assert_eq!(
+            cleaned.mbid.as_deref(),
+            Some("0123456789abcdef0123456789abcdef")
+        );
+        assert_eq!(cleaned.dz_album.as_deref(), Some("123456789"));
+
+        let serialized = serde_json::to_value(&cleaned).expect("serialize");
+        assert_eq!(serialized["dzAlbum"], "123456789");
+        assert_eq!(serialized["mbid"], "0123456789abcdef0123456789abcdef");
+
+        // Hyphenated UUID and numeric dzAlbum alone are accepted.
+        let id_only = clean_music(Some(&serde_json::json!({
+            "mbid": hyphenated,
+            "dzAlbum": 42u64
+        })))
+        .expect("ids only");
+        assert_eq!(id_only.title, None);
+        assert_eq!(id_only.artist, None);
+        assert_eq!(
+            id_only.mbid.as_deref(),
+            Some("0123456789abcdef0123456789abcdef")
+        );
+        assert_eq!(id_only.dz_album.as_deref(), Some("42"));
+
+        // Invalid mbid (wrong length, non-hex) and invalid dzAlbum (0 digits, 16 digits, non-digit).
+        assert_eq!(
+            clean_music(Some(&serde_json::json!({
+                "mbid": "0123456789abcdef",
+                "dzAlbum": "abc123"
+            }))),
+            None
+        );
+        assert_eq!(
+            clean_music(Some(&serde_json::json!({
+                "mbid": "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+                "dzAlbum": "1234567890123456"
+            }))),
+            None
+        );
+        assert_eq!(
+            clean_music(Some(&serde_json::json!({
+                "mbid": "",
+                "dzAlbum": ""
+            }))),
+            None
+        );
     }
 }

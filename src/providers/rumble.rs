@@ -724,35 +724,109 @@ impl Provider {
             self.0.search_base,
             encode_uri_component(&query)
         );
-        let reply = match fetch
-            .fetch_opts(&url, timeout, 4 * 1024 * 1024, Some("text/html"))
-            .await
-        {
-            Ok(reply) if (200..300).contains(&reply.status) => reply,
-            Ok(reply) => {
-                let msg = format!("Rumble answered {}", reply.status);
-                self.state().last_error = Some(msg.clone());
-                self.changed();
-                return Err(Self::err(
-                    if reply.status == 429 { 429 } else { 502 },
-                    format!("Rumble search failed: {msg}"),
-                ));
-            }
-            Err(error) => {
-                let said = truncate_utf16(&error, 200);
-                self.state().last_error = Some(said.clone());
-                self.changed();
-                return Err(Self::err(502, format!("Rumble search failed: {said}")));
-            }
-        };
-        let html = String::from_utf8_lossy(&reply.body);
         let mut thumbs = Vec::new();
-        let candidates = parse_search_html(
-            &html,
-            cap + 1,
-            &self.0.site_origin,
-            Some(&mut |id: String, url: String| thumbs.push((id, url))),
-        );
+        let mut candidates: Vec<Value> = Vec::new();
+        // The relay's own TLS client is refused by Rumble's Cloudflare gate; ubit's is not.
+        if let Some(backend) = self.0.backend.as_ref()
+            && let Ok(info) = backend.info(&url, timeout as f64).await
+            && let Some(entries) = info.get("entries").and_then(Value::as_array)
+        {
+            for entry in entries.iter().take(cap + 1) {
+                let rid = entry
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                if !is_rumble_id(&rid) {
+                    continue;
+                }
+                let item_url = entry
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|u| is_http_url(u))
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| {
+                        format!("{}/{rid}.html", self.0.site_origin.trim_end_matches('/'))
+                    });
+                let title = entry
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&rid)
+                    .to_owned();
+                let channel = entry
+                    .get("author")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| Value::String(s.to_owned()))
+                    .unwrap_or(Value::Null);
+                let length = entry
+                    .get("duration")
+                    .and_then(Value::as_f64)
+                    .filter(|d| d.is_finite() && *d > 0.0)
+                    .map(|d| json!(js_round(d) as u64))
+                    .unwrap_or(Value::Null);
+                let upload_date = entry
+                    .get("uploadDate")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| Value::String(s.to_owned()))
+                    .unwrap_or(Value::Null);
+                if let Some(thumb) = entry
+                    .get("thumbnail")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|u| is_http_url(u))
+                {
+                    thumbs.push((rid.clone(), thumb.to_owned()));
+                }
+                candidates.push(json!({
+                    "title": title,
+                    "channel": channel,
+                    "length": length,
+                    "uploadDate": upload_date,
+                    "rumbleId": rid,
+                    "url": item_url,
+                    "thumbnail": format!("/v1/providers/rumble/thumb/{rid}"),
+                    "video": true,
+                }));
+            }
+        }
+        if candidates.is_empty() {
+            let reply = match fetch
+                .fetch_opts(&url, timeout, 4 * 1024 * 1024, Some("text/html"))
+                .await
+            {
+                Ok(reply) if (200..300).contains(&reply.status) => reply,
+                Ok(reply) => {
+                    let msg = format!("Rumble answered {}", reply.status);
+                    self.state().last_error = Some(msg.clone());
+                    self.changed();
+                    return Err(Self::err(
+                        if reply.status == 429 { 429 } else { 502 },
+                        format!("Rumble search failed: {msg}"),
+                    ));
+                }
+                Err(error) => {
+                    let said = truncate_utf16(&error, 200);
+                    self.state().last_error = Some(said.clone());
+                    self.changed();
+                    return Err(Self::err(502, format!("Rumble search failed: {said}")));
+                }
+            };
+            let html = String::from_utf8_lossy(&reply.body);
+            candidates = parse_search_html(
+                &html,
+                cap + 1,
+                &self.0.site_origin,
+                Some(&mut |id: String, url: String| thumbs.push((id, url))),
+            );
+        }
         {
             let mut state = self.state();
             for (id, thumb_url) in thumbs {
@@ -1478,15 +1552,18 @@ impl Provider {
                         }
                     };
                     if reply.status != 200 || reply.body.is_empty() {
+                        provider.evict_thumb(&id_owned, mark);
                         return None;
                     }
-                    let ct = reply.content_type.as_deref().unwrap_or("");
-                    let media = ct.split(';').next().unwrap_or("").trim();
-                    let ok = ["image/jpeg", "image/webp", "image/png", "image/gif"]
-                        .iter()
-                        .any(|t| media.eq_ignore_ascii_case(t));
-                    ok.then(|| Picture {
-                        content_type: media.to_owned(),
+                    let Some(mime) = crate::discover::resolve_image_mime(
+                        reply.content_type.as_deref(),
+                        &reply.body,
+                    ) else {
+                        provider.evict_thumb(&id_owned, mark);
+                        return None;
+                    };
+                    Some(Picture {
+                        content_type: mime,
                         bytes: Bytes::from(reply.body),
                     })
                 }

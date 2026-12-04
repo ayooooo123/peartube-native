@@ -171,6 +171,7 @@ impl Fake {
             music: (n != 3).then(|| Music {
                 title: Some(format!("Track {n}")),
                 artist: Some("Artist".to_owned()),
+                ..Music::default()
             }),
             ..own(
                 &format!("t{n}"),
@@ -307,19 +308,21 @@ fn episode(stream: &str) -> Entry {
     }
 }
 
-fn identity(reveal: bool) -> Identity {
+fn identity(_reveal: bool) -> Identity {
     Identity {
         channel: "chan".to_owned(),
         writer: "wr".to_owned(),
         role: Some("owner".to_owned()),
         writable: true,
         mnemonic_set: true,
-        mnemonic: reveal.then(|| "a b c".to_owned()),
+        vault_configured: None,
+        vault_locked: None,
         writers: vec![Writer {
             key: "wr".to_owned(),
             role: "owner".to_owned(),
             alias: "main".to_owned(),
             is_self: true,
+            indexer: None,
         }],
         epoch: 1,
         epoch_key: None,
@@ -575,6 +578,7 @@ impl Node for Fake {
             writer: writer.to_owned(),
             role: role.to_owned(),
             alias: alias.to_owned(),
+            indexer: None,
         })
     }
     async fn revoke_writer(&self, writer: &str, purge_entries: bool) -> Result<Revoke, FakeError> {
@@ -582,6 +586,26 @@ impl Node for Fake {
             revoked: true,
             writer: writer.to_owned(),
             purge_entries,
+            rotate_epoch: None,
+            epoch: None,
+            epoch_key: None,
+            access_uri: None,
+        })
+    }
+    async fn claim_with_seed(&self, _master_seed: &str, _alias: &str) -> Result<Claim, FakeError> {
+        Ok(Claim {
+            claimed: true,
+            reopen_needed: false,
+            channel: "chan".to_owned(),
+            writer: None,
+        })
+    }
+    async fn rename_writer(&self, writer: &str, name: &str) -> Result<Rename, FakeError> {
+        Ok(Rename {
+            renamed: true,
+            writer: writer.to_owned(),
+            name: name.to_owned(),
+            private: false,
         })
     }
     async fn claim_with_mnemonic(&self, _mnemonic: &str, _alias: &str) -> Result<Claim, FakeError> {
@@ -1565,5 +1589,69 @@ async fn stream_names_carry_the_resolution_read_from_the_blob_server() {
         value["streams"][0]["url"],
         format!("http://{HOST}/v1/blob?key=aaa&blob=bbb&type=video%2Fmp4")
     );
+    server.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn identity_endpoints_never_reveal_mnemonic_and_support_generate_phrase_and_seed_recover() {
+    let api = Api::with_node(Options::default(), Arc::new(Fake::new(STREAM)));
+    let server = api
+        .bind("127.0.0.1:0".parse().unwrap())
+        .await
+        .expect("bind");
+    let addr = server.addr();
+
+    // GET /v1/identity?reveal=1 must never include a `mnemonic` field.
+    let (status, _, body) = get(addr, "/v1/identity?reveal=1", &[("host", HOST)]).await;
+    assert_eq!(status, 200);
+    let id: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(id["mnemonicSet"], true);
+    assert!(id.get("mnemonic").is_none());
+
+    // POST /v1/identity/generate-phrase returns { mnemonic, channelKey, accountKey }.
+    let (status, _, body) = request(
+        addr,
+        "POST",
+        "/v1/identity/generate-phrase",
+        &[("host", HOST)],
+        "{}",
+    )
+    .await;
+    assert_eq!(status, 200);
+    let generated: Value = serde_json::from_str(&body).unwrap();
+    let phrase = generated["mnemonic"].as_str().unwrap();
+    assert_eq!(phrase.split(' ').count(), 12);
+    assert!(peartube_native::mnemonic::validate_mnemonic(phrase));
+    let derived = peartube_native::mnemonic::derive_identity(phrase).unwrap();
+    assert_eq!(generated["channelKey"], derived.channel_key);
+    assert_eq!(generated["accountKey"], derived.account_key);
+
+    // POST /v1/identity/generate-phrase supports 24 words too.
+    let (status, _, body) = request(
+        addr,
+        "POST",
+        "/v1/identity/generate-phrase",
+        &[("host", HOST)],
+        r#"{"wordCount":24}"#,
+    )
+    .await;
+    assert_eq!(status, 200);
+    let gen24: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(gen24["mnemonic"].as_str().unwrap().split(' ').count(), 24);
+
+    // POST /v1/identity/recover accepts `masterSeed`.
+    let (status, _, body) = request(
+        addr,
+        "POST",
+        "/v1/identity/recover",
+        &[("host", HOST)],
+        &json!({ "masterSeed": derived.master_seed_hex(), "alias": "Phone" }).to_string(),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let recovered: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(recovered["claimed"], true);
+    assert!(recovered.get("mnemonic").is_none());
+
     server.close().await;
 }

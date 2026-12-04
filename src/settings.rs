@@ -339,6 +339,37 @@ const SPEC: &[Spec] = &[
     .live()
     .empty(),
     spec(
+        "metaSources",
+        "PEARTUBE_META_SOURCES",
+        Kind::Keys,
+        Default::List,
+    )
+    .live(),
+    spec(
+        "p2pOnlyMetadata",
+        "PEARTUBE_P2P_ONLY_METADATA",
+        Kind::Bool,
+        Default::Bool(false),
+    )
+    .live()
+    .env_parse(env_flag),
+    spec(
+        "seedFullMetadata",
+        "PEARTUBE_SEED_FULL_METADATA",
+        Kind::Bool,
+        Default::Bool(false),
+    )
+    .live()
+    .env_parse(env_flag),
+    spec(
+        "autoMirrorMetadata",
+        "PEARTUBE_AUTO_MIRROR_METADATA",
+        Kind::Bool,
+        Default::Bool(false),
+    )
+    .live()
+    .env_parse(env_flag),
+    spec(
         "slskUser",
         "PEARTUBE_SLSK_USER",
         Kind::Text,

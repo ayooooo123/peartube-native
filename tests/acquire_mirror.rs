@@ -547,6 +547,7 @@ struct FakeNode {
     /// under way; `parked` counts them.
     held: Mutex<Option<Arc<tokio::sync::watch::Sender<bool>>>>,
     parked: std::sync::atomic::AtomicUsize,
+    writable: std::sync::atomic::AtomicBool,
 }
 
 impl FakeNode {
@@ -569,6 +570,7 @@ impl FakeNode {
             refuse: Mutex::new(Vec::new()),
             held: Mutex::new(None),
             parked: std::sync::atomic::AtomicUsize::new(0),
+            writable: std::sync::atomic::AtomicBool::new(true),
         })
     }
 
@@ -955,6 +957,22 @@ impl Node for FakeNode {
         unimplemented!("the mirror host does not manage writers")
     }
 
+    async fn claim_with_seed(
+        &self,
+        _master_seed: &str,
+        _alias: &str,
+    ) -> Result<peartube_native::node::api::Claim, Self::Error> {
+        unimplemented!("the mirror host does not claim")
+    }
+
+    async fn rename_writer(
+        &self,
+        _writer: &str,
+        _name: &str,
+    ) -> Result<peartube_native::node::api::Rename, Self::Error> {
+        unimplemented!("the mirror host does not manage writers")
+    }
+
     async fn claim_with_mnemonic(
         &self,
         _mnemonic: &str,
@@ -1010,7 +1028,45 @@ impl Node for FakeNode {
     }
 
     async fn status(&self) -> peartube_native::node::api::Status {
-        unimplemented!("the mirror host only reads status while replicating")
+        let route = || peartube_native::node::api::Route {
+            peers: 0,
+            rx_bytes: 0,
+            tx_bytes: 0,
+            down_bps: serde_json::Number::from(0),
+            up_bps: serde_json::Number::from(0),
+        };
+        peartube_native::node::api::Status {
+            tracker: String::new(),
+            channel: String::new(),
+            writer: String::new(),
+            writable: self.writable.load(Ordering::SeqCst),
+            blobs: String::new(),
+            blob_bytes: 0,
+            cached_bytes: 0,
+            cache_max_bytes: 0,
+            peers: 0,
+            lan_peers: 0,
+            down_bps: serde_json::Number::from(0),
+            up_bps: serde_json::Number::from(0),
+            rx_bytes: 0,
+            tx_bytes: 0,
+            routes: peartube_native::node::api::Routes {
+                private: route(),
+                public: route(),
+                lan: route(),
+            },
+            inflight_blocks: 0,
+            rtt: serde_json::Number::from(0),
+            retransmits: 0,
+            sources: Vec::new(),
+            reciprocity: peartube_native::node::api::Reciprocity {
+                tier: "leecher".into(),
+                seeded_bytes: 0,
+                contributing_peers: 0,
+                ratio: serde_json::Number::from(0),
+                inflight_max: 0,
+            },
+        }
     }
 
     async fn stream_url(&self, _entry: &Announce) -> String {
@@ -2624,6 +2680,106 @@ mod library {
             Some(json!(0)),
             "the folder import did not start on the closed host"
         );
+        host.close().await;
+    }
+
+    /// A read-only peer (`!node.status().writable`) skips `channel-backfill`, `watch-dir`, and
+    /// `staging/` folder scans on startup (so startup never hangs even when files sit in `staging/`
+    /// or `watch_dir`), returns `{ backfilled: 0, skipped: true }` on explicit `channel-backfill`,
+    /// and keeps all source search plugins (`soulseek`, `youtube`, `soundcloud`, `rumble`) ready.
+    #[tokio::test]
+    async fn read_only_peer_skips_backfill_and_staging_scan_and_serves_sources() {
+        let storage = tempfile::tempdir().unwrap();
+        let import = tempfile::tempdir().unwrap();
+        let staging = storage.path().join("staging");
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::write(import.path().join("WatchClip.mp4"), vec![1u8; 4096]).unwrap();
+        std::fs::write(staging.join("StagedClip.mp4"), vec![2u8; 4096]).unwrap();
+
+        let node = FakeNode::new();
+        node.writable.store(false, Ordering::SeqCst);
+        // Hold every `put` forever: if startup tried to scan `watch_dir` or `staging/`, it would hang.
+        let (hold_tx, _hold_rx) = tokio::sync::watch::channel(false);
+        *node.held.lock().unwrap() = Some(Arc::new(hold_tx));
+
+        let host = tokio::time::timeout(
+            Duration::from_secs(5),
+            MirrorHost::start(
+                node.clone(),
+                None,
+                Arc::new(LocalMirrorFiles),
+                Arc::new(Factory),
+                Arc::new(RechunkFactory),
+                Feeds::new(),
+                Vec::new(),
+                MirrorOptions {
+                    storage: storage.path().display().to_string(),
+                    poll_interval_ms: 0,
+                    mirror_channel: true,
+                    rechunk: true,
+                    watch_dir: Some(import.path().display().to_string()),
+                    ..MirrorOptions::default()
+                },
+            ),
+        )
+        .await
+        .expect("read-only mirror startup must not hang when watch_dir/staging have files");
+
+        let rows = host.list();
+        let runs = |name: &str| {
+            rows.iter()
+                .find(|row| row["name"] == name)
+                .map(|row| row["runs"].clone())
+        };
+        assert_eq!(runs("channel-backfill"), Some(json!(0)));
+        assert_eq!(runs("watch-dir"), Some(json!(0)));
+        assert_eq!(runs("blob-rechunk"), Some(json!(0)));
+        assert!(
+            node.calls.lock().unwrap().is_empty(),
+            "no syncLocalChannel/put/append calls on read-only startup: {:?}",
+            node.calls.lock().unwrap()
+        );
+
+        let backfill = host
+            .run("channel-backfill", Value::Null)
+            .await
+            .expect("channel-backfill returns skipped");
+        assert_eq!(backfill, json!({ "backfilled": 0, "skipped": true }));
+        assert!(
+            node.calls.lock().unwrap().is_empty(),
+            "channel-backfill must not call syncLocalChannel when read-only"
+        );
+
+        // All four source providers are registered and searchable on a read-only peer.
+        let searchable: Vec<&str> = rows
+            .iter()
+            .filter(|row| row["searchable"] == json!(true))
+            .filter_map(|row| row["name"].as_str())
+            .collect();
+        for name in ["soulseek", "youtube", "soundcloud", "rumble"] {
+            assert!(
+                searchable.contains(&name),
+                "expected {name} in searchable plugins on read-only peer: {searchable:?}"
+            );
+        }
+
+        // `search_sources` runs cleanly on the read-only peer across all four providers.
+        let reply = host
+            .search_sources(
+                json!({
+                    "query": "test",
+                    "sources": ["soulseek", "youtube", "soundcloud", "rumble"],
+                    "timeoutMs": 2000
+                }),
+                None,
+            )
+            .await
+            .expect("search_sources works on read-only peer");
+        assert_eq!(
+            reply.summary.sources,
+            vec!["soulseek", "youtube", "soundcloud", "rumble"]
+        );
+
         host.close().await;
     }
 

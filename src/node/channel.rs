@@ -25,6 +25,7 @@ use serde_json::Value;
 
 use super::apply::Apply;
 use super::blobs::{ChannelView, SendFuture, ViewEntries};
+use super::replication::ScopedReplication;
 use crate::protocol::{clean_text, decode_op, hex_encode, is_hex64, is_system_view_key};
 
 /// A read waits at most this long for the view to apply (channel.js `applied`).
@@ -88,6 +89,10 @@ pub trait AppendAuthority: Send + Sync {
     fn owner_public_key(&self) -> Option<String>;
     /// `ctx.identity.idVault.signClaim(primaryKey, writerHex)`.
     fn sign_claim(&self, channel: &str, writer: &str) -> Option<String>;
+    /// `ctx.identity.epochAccess(epoch)`: `(epochKey, accessUri)` when this device manages epoch keys.
+    fn epoch_access(&self, _epoch: u64) -> Option<(String, String)> {
+        None
+    }
 }
 
 /// `ctx.update()`: a change notification.
@@ -136,6 +141,8 @@ struct SlotState {
 pub struct Landings {
     store: Corestore,
     closing: Arc<AtomicBool>,
+    worklet: bool,
+    replication: Option<Arc<ScopedReplication>>,
     /// Channel hex -> `system`/`view` landing.
     by_channel: Mutex<HashMap<String, HashMap<&'static str, Landing>>>,
     /// Core hex -> the landing's slot, reserved before the open resolves; the relay seeds the
@@ -145,9 +152,20 @@ pub struct Landings {
 
 impl Landings {
     pub fn new(store: Corestore, closing: Arc<AtomicBool>) -> Arc<Self> {
+        Self::new_with_options(store, closing, false, None)
+    }
+
+    pub fn new_with_options(
+        store: Corestore,
+        closing: Arc<AtomicBool>,
+        worklet: bool,
+        replication: Option<Arc<ScopedReplication>>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             store,
             closing,
+            worklet,
+            replication,
             by_channel: Mutex::new(HashMap::new()),
             open: Mutex::new(HashMap::new()),
         })
@@ -206,8 +224,20 @@ impl Landings {
         }
     }
 
+    #[cfg(test)]
     fn open_landing(self: &Arc<Self>, hex: [u8; 32]) {
-        if self.closing.load(Ordering::Acquire) {
+        self.open_landing_for(hex, "");
+    }
+
+    fn open_landing_for(self: &Arc<Self>, hex: [u8; 32], channel_hex: &str) {
+        if let Some(rep) = &self.replication
+            && !channel_hex.is_empty()
+        {
+            rep.register_key(hex, &format!("channel:{channel_hex}"));
+        }
+        // Phones and desktop worklets keep landed system/view cores sparse so large channels
+        // and metadata mirrors never download wholesale onto client devices.
+        if self.worklet || self.closing.load(Ordering::Acquire) {
             return;
         }
         let slot = {
@@ -224,10 +254,14 @@ impl Landings {
         };
         let landings = Arc::clone(self);
         let store = self.store.clone();
+        let scope = (!channel_hex.is_empty()).then(|| format!("channel:{channel_hex}"));
         tokio::spawn(async move {
             let Ok(session) = store.get(StoreGetOptions::key(hex)).await else {
                 return;
             };
+            if let (Some(rep), Some(scope)) = (&landings.replication, &scope) {
+                rep.register_core(session.core(), scope);
+            }
             let session = Arc::new(session);
             // Locks are taken in the map-then-slot order every accessor uses.
             let ours = {
@@ -345,7 +379,7 @@ impl Landings {
             }
         }
         for hex in newly_held {
-            self.open_landing(hex);
+            self.open_landing_for(hex, channel_hex);
         }
         for hex in superseded {
             self.drop_landing(&hex);
@@ -463,14 +497,14 @@ pub struct Channel {
     tracker: Corestore,
     closing: Arc<AtomicBool>,
     worklet: bool,
+    replication: Option<Arc<ScopedReplication>>,
 }
 
 impl Channel {
     /// Boots the tracker (`new Autobee(chNs, keyOrNull, opts)`).
     ///
     /// `primary` is the channel key resolved before the store opens (the target key, the founder
-    /// key pair's public key, or the stored local core's key). `wakeup` is the node's swarm,
-    /// shared with every followed channel: one pairing owner per connection, as in `channel.js`.
+    /// key pair's public key, or the stored local core's key). `wakeup` is the channel's wakeup swarm.
     #[allow(clippy::too_many_arguments)] // the reference's tracker fields, in order
     pub async fn open(
         tracker: Corestore,
@@ -483,6 +517,25 @@ impl Channel {
         closing: Arc<AtomicBool>,
         worklet: bool,
     ) -> Result<Arc<Self>, ChannelError> {
+        Self::open_with_replication(
+            tracker, target, primary, founder, apply, hooks, wakeup, closing, worklet, None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn open_with_replication(
+        tracker: Corestore,
+        target: Option<[u8; 32]>,
+        primary: [u8; 32],
+        founder: Option<KeyPair>,
+        apply: Apply,
+        hooks: Hooks,
+        wakeup: Arc<WakeupSwarm>,
+        closing: Arc<AtomicBool>,
+        worklet: bool,
+        replication: Option<Arc<ScopedReplication>>,
+    ) -> Result<Arc<Self>, ChannelError> {
         let store = tracker.clone();
         let handlers = Arc::new(ChannelHandlers {
             apply,
@@ -490,7 +543,12 @@ impl Channel {
         });
         let auto = Autobee::open_with_wakeup(&tracker, target, handlers, wakeup).await?;
         let primary_key = hex_encode(&primary);
-        let landings = Landings::new(store.clone(), closing.clone());
+        let landings = Landings::new_with_options(
+            store.clone(),
+            closing.clone(),
+            worklet,
+            replication.clone(),
+        );
         Ok(Arc::new(Self {
             auto,
             primary_key,
@@ -505,6 +563,7 @@ impl Channel {
             tracker: store,
             closing,
             worklet,
+            replication,
         }))
     }
 
@@ -636,6 +695,9 @@ impl Channel {
             let mut opts = StoreGetOptions::key(key);
             opts.inactive = true;
             if let Ok(session) = self.tracker.get(opts).await {
+                if let Some(rep) = &self.replication {
+                    rep.register_core(session.core(), &format!("channel:{}", self.primary_key));
+                }
                 lock(&self.writer_cores).insert(hex, session);
             }
         }
@@ -691,27 +753,46 @@ impl Channel {
     /// `currentChannelEpoch()`.
     pub async fn current_epoch(&self) -> u64 {
         self.applied().await;
-        self.view_get_timeout(b"meta/epoch")
-            .await
-            .and_then(|value| match value {
-                Value::Number(number) => number.as_u64(),
-                other => Some(
-                    crate::app_settings::js_number(&crate::app_settings::js_string(&other)) as u64,
-                ),
-            })
-            .unwrap_or(1)
+        match tokio::time::timeout(Duration::from_secs(5), self.view().get(b"meta/epoch")).await {
+            Ok(Ok(Some(entry))) => {
+                let text = String::from_utf8_lossy(&entry.value);
+                let parsed = text.trim().parse::<u64>().unwrap_or(1);
+                parsed.max(1)
+            }
+            _ => 1,
+        }
+    }
+
+    /// Raw bytes for `key` under a timeout so sparse reads never hang.
+    pub async fn view_get_raw_timeout(&self, key: &[u8]) -> Option<Bytes> {
+        match tokio::time::timeout(Duration::from_secs(5), self.view().get(key)).await {
+            Ok(Ok(Some(entry))) => Some(entry.value),
+            _ => None,
+        }
+    }
+
+    /// True when `key` is present in the applied view (including raw non-JSON sentinels like `revoked/<key>`).
+    pub async fn view_has_key_timeout(&self, key: &[u8]) -> bool {
+        self.view_get_raw_timeout(key).await.is_some()
     }
 
     /// `localRole()`: owner, the granted role, or `None`.
     pub async fn local_role(&self) -> Option<String> {
         let writer = self.local_key();
+        self.applied().await;
+        if self
+            .view_has_key_timeout(format!("revoked/{writer}").as_bytes())
+            .await
+        {
+            return None;
+        }
         if writer == self.primary_key {
             return Some("owner".to_owned());
         }
-        self.applied().await;
-        if let Some(value) = self
-            .view_get_timeout(format!("writer/{writer}").as_bytes())
+        if let Some(raw) = self
+            .view_get_raw_timeout(format!("writer/{writer}").as_bytes())
             .await
+            && let Ok(value) = serde_json::from_slice::<Value>(&raw)
             && let Some(role) = value.get("role").and_then(Value::as_str)
             && !role.is_empty()
         {
@@ -721,8 +802,8 @@ impl Channel {
         if authority.vault_channel_key().as_deref() == Some(self.primary_key.as_str()) {
             return Some("owner".to_owned());
         }
-        let owner = self.view_get_timeout(b"meta/owner").await?;
-        let owner_key = crate::app_settings::js_string(&owner);
+        let owner_raw = self.view_get_raw_timeout(b"meta/owner").await?;
+        let owner_key = String::from_utf8_lossy(&owner_raw).trim().to_owned();
         (authority.owner_public_key().as_deref() == Some(owner_key.as_str()))
             .then(|| "owner".to_owned())
     }
@@ -731,33 +812,49 @@ impl Channel {
     pub async fn list_writers(&self) -> Vec<Value> {
         self.applied().await;
         let self_hex = self.local_key();
+        let primary_revoked = self
+            .view_has_key_timeout(format!("revoked/{}", self.primary_key).as_bytes())
+            .await;
         let mut out: Vec<Value> = Vec::new();
-        out.push(serde_json::json!({
-            "key": self.primary_key,
-            "role": "owner",
-            "alias": "primary",
-            "self": self.primary_key == self_hex,
-        }));
-        let mut seen: HashSet<String> = HashSet::new();
+        let mut index_by_key: HashMap<String, usize> = HashMap::new();
+        if !primary_revoked {
+            index_by_key.insert(self.primary_key.clone(), 0);
+            out.push(serde_json::json!({
+                "key": self.primary_key,
+                "role": "owner",
+                "alias": "primary",
+                "self": self.primary_key == self_hex,
+                "indexer": true,
+            }));
+        }
         if let Ok(entries) = self.view_prefix("writer/").await {
             for (full, value) in entries {
                 let key = full.get("writer/".len()..).unwrap_or_default().to_owned();
-                if !seen.insert(key.clone()) {
-                    continue;
-                }
-                let meta: Value = decode_op(value).unwrap_or(Value::Null);
+                let meta: Value = serde_json::from_slice(&value).unwrap_or(Value::Null);
                 let role = meta
                     .get("role")
                     .and_then(Value::as_str)
                     .unwrap_or("writer")
                     .to_owned();
                 let alias = clean_text(meta.get("alias").and_then(Value::as_str), "");
-                out.push(serde_json::json!({
+                let indexer = (key == self.primary_key && !primary_revoked)
+                    || meta
+                        .get("indexer")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                let item = serde_json::json!({
                     "key": key,
                     "role": role,
                     "alias": alias,
                     "self": key == self_hex,
-                }));
+                    "indexer": indexer,
+                });
+                if let Some(&idx) = index_by_key.get(&key) {
+                    out[idx] = item;
+                } else {
+                    index_by_key.insert(key, out.len());
+                    out.push(item);
+                }
             }
         }
         out
@@ -780,9 +877,9 @@ impl Channel {
             Some(authority) => {
                 let mut claim =
                     authority.vault_channel_key().as_deref() == Some(self.primary_key.as_str());
-                if !claim && let Some(owner) = self.view_get_timeout(b"meta/owner").await {
-                    claim = authority.owner_public_key().as_deref()
-                        == Some(crate::app_settings::js_string(&owner).as_str());
+                if !claim && let Some(owner_raw) = self.view_get_raw_timeout(b"meta/owner").await {
+                    let owner_key = String::from_utf8_lossy(&owner_raw).trim().to_owned();
+                    claim = authority.owner_public_key().as_deref() == Some(owner_key.as_str());
                 }
                 claim
             }
@@ -813,10 +910,15 @@ impl Channel {
             .append(vec![Bytes::from(text.into_bytes())], !writable)
             .await
             .map_err(|error| ChannelError(error.to_string()))?;
-        self.auto
-            .updated()
-            .await
-            .map_err(|error| ChannelError(error.to_string()))?;
+        if writable {
+            self.auto
+                .updated()
+                .await
+                .map_err(|error| ChannelError(error.to_string()))?;
+        } else {
+            let _ = tokio::time::timeout(Duration::from_secs(5), self.auto.updated()).await;
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
             if self.auto.local.length() > before {
                 break;
@@ -826,8 +928,11 @@ impl Channel {
                     "Node closed before the write was durable".into(),
                 ));
             }
+            if !writable && tokio::time::Instant::now() >= deadline {
+                break;
+            }
             tokio::time::sleep(WRITE_POLL).await;
-            let _ = self.auto.update().await;
+            let _ = tokio::time::timeout(APPLIED_TIMEOUT, self.auto.update()).await;
         }
         self.sync_writer_cores().await;
         Ok(())
@@ -916,6 +1021,18 @@ impl Channel {
         role: &str,
         alias: &str,
     ) -> Result<Value, ChannelError> {
+        self.grant_writer_with_options(writer_key, role, alias, false)
+            .await
+    }
+
+    /// `grantWriter(writerKey, { role, alias, indexer })`.
+    pub async fn grant_writer_with_options(
+        &self,
+        writer_key: &str,
+        role: &str,
+        alias: &str,
+        indexer: bool,
+    ) -> Result<Value, ChannelError> {
         let writer_key = writer_key.trim().to_lowercase();
         if !is_hex64(&writer_key) {
             return Err(ChannelError("Writer key must be 64 hex characters".into()));
@@ -923,19 +1040,23 @@ impl Channel {
         if !ROLES.contains(&role) {
             return Err(ChannelError("Role must be owner, mod, or writer".into()));
         }
+        let promote_indexer = role == "owner" && indexer;
         let alias = clean_text(Some(alias), "");
-        self.append(serde_json::json!({
-            "type": "grant",
-            "writer": writer_key,
-            "role": role,
-            "alias": alias,
-        }))
-        .await?;
+        let mut op = serde_json::Map::new();
+        op.insert("type".to_owned(), Value::String("grant".to_owned()));
+        op.insert("writer".to_owned(), Value::String(writer_key.clone()));
+        op.insert("role".to_owned(), Value::String(role.to_owned()));
+        op.insert("alias".to_owned(), Value::String(alias.clone()));
+        if promote_indexer {
+            op.insert("indexer".to_owned(), Value::Bool(true));
+        }
+        self.append(Value::Object(op)).await?;
         Ok(serde_json::json!({
             "granted": true,
             "writer": writer_key,
             "role": role,
             "alias": alias,
+            "indexer": promote_indexer,
         }))
     }
 
@@ -945,13 +1066,32 @@ impl Channel {
         writer_key: &str,
         purge_entries: bool,
     ) -> Result<Value, ChannelError> {
+        self.revoke_writer_with_options(writer_key, purge_entries, false)
+            .await
+    }
+
+    /// `revokeWriter(writerKey, { purgeEntries, rotateEpoch })`.
+    pub async fn revoke_writer_with_options(
+        &self,
+        writer_key: &str,
+        purge_entries: bool,
+        rotate_epoch: bool,
+    ) -> Result<Value, ChannelError> {
         let writer_key = writer_key.trim().to_lowercase();
         if !is_hex64(&writer_key) {
             return Err(ChannelError("Writer key must be 64 hex characters".into()));
         }
-        if writer_key == self.primary_key {
+        if writer_key == self.local_key() {
+            return Err(ChannelError("Cannot remove this device from itself".into()));
+        }
+        let writers = self.list_writers().await;
+        let has_other_owner = writers.iter().any(|w| {
+            w.get("role").and_then(Value::as_str) == Some("owner")
+                && w.get("key").and_then(Value::as_str) != Some(writer_key.as_str())
+        });
+        if !has_other_owner {
             return Err(ChannelError(
-                "Cannot revoke the genesis channel founder".into(),
+                "Cannot remove the last remaining owner device".into(),
             ));
         }
         self.append(serde_json::json!({
@@ -960,11 +1100,65 @@ impl Channel {
             "purgeEntries": purge_entries,
         }))
         .await?;
+        if rotate_epoch {
+            let next_epoch = self.current_epoch().await + 1;
+            self.append(serde_json::json!({
+                "type": "epoch",
+                "epoch": next_epoch,
+            }))
+            .await?;
+        }
+        self.changed();
+        let mut out = serde_json::Map::new();
+        out.insert("revoked".to_owned(), Value::Bool(true));
+        out.insert("writer".to_owned(), Value::String(writer_key));
+        out.insert("purgeEntries".to_owned(), Value::Bool(purge_entries));
+        out.insert("rotateEpoch".to_owned(), Value::Bool(rotate_epoch));
+        if rotate_epoch {
+            let epoch = self.current_epoch().await;
+            out.insert("epoch".to_owned(), Value::from(epoch));
+            let access = lock(&self.authority)
+                .as_ref()
+                .and_then(|authority| authority.epoch_access(epoch));
+            if let Some((epoch_key, access_uri)) = access {
+                out.insert("epochKey".to_owned(), Value::String(epoch_key));
+                out.insert("accessUri".to_owned(), Value::String(access_uri));
+            }
+        }
+        Ok(Value::Object(out))
+    }
+
+    /// `renameWriter(writerKey, name)`.
+    pub async fn rename_writer(&self, writer_key: &str, name: &str) -> Result<Value, ChannelError> {
+        let writer_key = writer_key.trim().to_lowercase();
+        if !is_hex64(&writer_key) {
+            return Err(ChannelError("Writer key must be 64 hex characters".into()));
+        }
+        let clean = clean_text(Some(name), "");
+        if clean.is_empty() {
+            return Err(ChannelError("Device name cannot be empty".into()));
+        }
+        let writers = self.list_writers().await;
+        let target = writers
+            .iter()
+            .find(|w| w.get("key").and_then(Value::as_str) == Some(writer_key.as_str()))
+            .ok_or_else(|| ChannelError("Device not found in this channel".into()))?;
+        let role = target
+            .get("role")
+            .and_then(Value::as_str)
+            .unwrap_or("writer");
+        let indexer = target
+            .get("indexer")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        self.grant_writer_with_options(&writer_key, role, &clean, indexer)
+            .await?;
         self.changed();
         Ok(serde_json::json!({
-            "revoked": true,
+            "renamed": true,
             "writer": writer_key,
-            "purgeEntries": purge_entries,
+            "name": clean,
+            "private": false,
         }))
     }
 

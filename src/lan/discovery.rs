@@ -69,6 +69,8 @@ impl std::error::Error for LanError {}
 
 /// One `on_connection` subscriber; the node registers exactly one (`setLan`).
 type Listener = Arc<dyn Fn(LanConnection) + Send + Sync>;
+/// One `on_peer_topic` subscriber: `(mux, topic)` when a peer already connected shares a new topic.
+type TopicListener = Arc<dyn Fn(Mux, [u8; 32]) + Send + Sync>;
 
 /// One peer mDNS told us about.
 #[derive(Clone)]
@@ -96,8 +98,8 @@ struct Inner {
     swarm: SwarmHandle,
     port: AtomicU16,
     adapter: SelfAddressAdapter,
-    /// Joined mDNS topic tokens, indexed directly for incoming advertisement lookups.
-    topics: Mutex<HashSet<String>>,
+    /// Joined mDNS topics: full 32-byte topic -> TXT token.
+    topics: Mutex<HashMap<[u8; 32], String>>,
     peers: Mutex<HashMap<String, Peer>>,
     shards: Mutex<HashMap<String, Shards>>,
     /// One live connection per peer: id → its serial and mux. Both sides can dial each other at
@@ -108,7 +110,9 @@ struct Inner {
     pending: Mutex<HashSet<String>>,
     direct: Mutex<HashSet<String>>,
     timers: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
+    retry_attempts: Mutex<HashMap<String, u32>>,
     listeners: Mutex<Vec<(u64, Listener)>>,
+    topic_listeners: Mutex<Vec<(u64, TopicListener)>>,
     next_listener: AtomicU64,
     ads: Mutex<Vec<Advert>>,
     ad_sig: tokio::sync::Mutex<String>,
@@ -164,7 +168,7 @@ impl LanDiscovery {
             swarm,
             port: AtomicU16::new(port),
             adapter,
-            topics: Mutex::new(HashSet::new()),
+            topics: Mutex::new(HashMap::new()),
             peers: Mutex::new(HashMap::new()),
             shards: Mutex::new(HashMap::new()),
             active: Mutex::new(HashMap::new()),
@@ -172,7 +176,9 @@ impl LanDiscovery {
             pending: Mutex::new(HashSet::new()),
             direct: Mutex::new(HashSet::new()),
             timers: Mutex::new(HashMap::new()),
+            retry_attempts: Mutex::new(HashMap::new()),
             listeners: Mutex::new(Vec::new()),
+            topic_listeners: Mutex::new(Vec::new()),
             next_listener: AtomicU64::new(1),
             ads: Mutex::new(Vec::new()),
             ad_sig: tokio::sync::Mutex::new(String::new()),
@@ -243,7 +249,38 @@ impl Inner {
             return false;
         }
         let topics = lock(&self.topics);
-        !topics.is_empty() && tokens.iter().any(|token| topics.contains(token))
+        !topics.is_empty()
+            && tokens
+                .iter()
+                .any(|token| topics.values().any(|local| local == token))
+    }
+
+    fn shared_topics(&self, tokens: &[String]) -> Vec<[u8; 32]> {
+        if tokens.is_empty() {
+            return Vec::new();
+        }
+        let topics = lock(&self.topics);
+        if topics.is_empty() {
+            return Vec::new();
+        }
+        let remote: HashSet<&str> = tokens.iter().map(String::as_str).collect();
+        topics
+            .iter()
+            .filter_map(|(topic, tok)| remote.contains(tok.as_str()).then_some(*topic))
+            .collect()
+    }
+
+    fn emit_peer_topic(&self, mux: &Mux, topic: [u8; 32]) {
+        if mux.is_destroyed() {
+            return;
+        }
+        let listeners: Vec<TopicListener> = lock(&self.topic_listeners)
+            .iter()
+            .map(|(_, cb)| cb.clone())
+            .collect();
+        for cb in listeners {
+            cb(mux.clone(), topic);
+        }
     }
 
     fn cancel(&self, id: &str) {
@@ -314,7 +351,17 @@ impl Inner {
             port: record.port,
             tokens,
         };
-        lock(&self.peers).insert(id, peer.clone());
+        let endpoint_changed = {
+            let mut peers = lock(&self.peers);
+            let changed = peers
+                .get(&id)
+                .is_none_or(|prev| prev.host != peer.host || prev.port != peer.port);
+            peers.insert(id.clone(), peer.clone());
+            changed
+        };
+        if endpoint_changed {
+            lock(&self.retry_attempts).remove(&id);
+        }
         self.consider(peer);
     }
 
@@ -369,6 +416,7 @@ impl Inner {
             }
             None => {
                 lock(&self.peers).remove(&id);
+                lock(&self.retry_attempts).remove(&id);
                 self.cancel(&id);
             }
         }
@@ -380,8 +428,9 @@ impl Inner {
         if self.destroyed.load(Ordering::Acquire) {
             return;
         }
-        let mut tokens: Vec<String> = lock(&self.topics).iter().cloned().collect();
+        let mut tokens: Vec<String> = lock(&self.topics).values().cloned().collect();
         tokens.sort_unstable();
+        tokens.dedup();
         let port = self.port.load(Ordering::Acquire);
         let shape: Vec<Vec<(String, String)>> =
             create_records_with(&self.peer_key, port, &tokens, "")
@@ -443,8 +492,12 @@ impl Inner {
             return;
         }
         let id = hex(&peer.public_key);
-        // A connected peer needs no dial decision or topic-intersection scan.
-        if lock(&self.active).contains_key(&id) {
+        if let Some((_, open)) = lock(&self.active).get(&id).cloned()
+            && !open.is_destroyed()
+        {
+            for topic in self.shared_topics(&peer.tokens) {
+                self.emit_peer_topic(&open, topic);
+            }
             return;
         }
         let direct = lock(&self.direct).contains(&id);
@@ -488,9 +541,19 @@ impl Inner {
             let Ok(connection) = connected else {
                 lock(&inner.pending).remove(&id);
                 // A refused or racing handshake is not the peer going away: the other side may
-                // still be binding its socket, so re-arm the dial instead of dropping the peer.
+                // still be binding its socket, so re-arm with capped exponential backoff
+                // (3s -> 6s -> 12s -> 24s -> 48s -> 60s) instead of hammering every 3s forever.
                 if !inner.destroyed.load(Ordering::Acquire) {
-                    Inner::retry(&inner, peer, DIAL_AFTER);
+                    let delay = {
+                        let mut attempts = lock(&inner.retry_attempts);
+                        let n = attempts.entry(id.clone()).or_insert(0);
+                        let shift = (*n).min(4);
+                        *n = n.saturating_add(1);
+                        DIAL_AFTER
+                            .saturating_mul(1u32 << shift)
+                            .min(Duration::from_secs(60))
+                    };
+                    Inner::retry(&inner, peer, delay);
                 }
                 return;
             };
@@ -523,6 +586,7 @@ impl Inner {
     ) {
         self.cancel(&id);
         lock(&self.pending).remove(&id);
+        lock(&self.retry_attempts).remove(&id);
         let serial = self.next_serial.fetch_add(1, Ordering::AcqRel) + 1;
         // Both ends may dial at once (`dialDirect` on the receiver and on the sender). Two muxes
         // between one pair never pair their protocols, so exactly one is kept, and both ends pick
@@ -573,12 +637,19 @@ impl Inner {
             })
         };
         // The callback registered every pairer; unknown opens can be rejected from here on.
+        let topics = lock(&self.peers)
+            .get(&id)
+            .map(|peer| self.shared_topics(&peer.tokens))
+            .unwrap_or_default();
+        let direct = lock(&self.direct).contains(&id);
         let ready = mux.clone();
         callback(LanConnection {
             mux,
             remote_public_key: Some(peer),
             close,
             bytes,
+            topics,
+            direct,
         });
         ready.ready();
     }
@@ -724,8 +795,12 @@ fn unhex32(text: &str) -> Option<[u8; 32]> {
 impl LanBinding for LanDiscovery {
     fn join(&self, topic: [u8; 32]) {
         let token = topic_token(&topic);
-        if !lock(&self.inner.topics).insert(token) {
-            return;
+        {
+            let mut topics = lock(&self.inner.topics);
+            if topics.contains_key(&topic) {
+                return;
+            }
+            topics.insert(topic, token.clone());
         }
         let inner = self.inner.clone();
         self.inner
@@ -733,13 +808,19 @@ impl LanBinding for LanDiscovery {
             .spawn(async move { Inner::sync_ads(inner).await });
         let peers: Vec<Peer> = lock(&self.inner.peers).values().cloned().collect();
         for peer in peers {
+            let id = hex(&peer.public_key);
+            if let Some((_, open)) = lock(&self.inner.active).get(&id).cloned()
+                && !open.is_destroyed()
+                && peer.tokens.iter().any(|t| t == &token)
+            {
+                self.inner.emit_peer_topic(&open, topic);
+            }
             self.inner.consider(peer);
         }
     }
 
     fn leave(&self, topic: [u8; 32]) {
-        let token = topic_token(&topic);
-        if !lock(&self.inner.topics).remove(&token) {
+        if lock(&self.inner.topics).remove(&topic).is_none() {
             return;
         }
         let inner = self.inner.clone();
@@ -808,6 +889,20 @@ impl LanBinding for LanDiscovery {
         Box::new(move || {
             if let Some(inner) = inner.upgrade() {
                 lock(&inner.listeners).retain(|(kept, _)| *kept != id);
+            }
+        })
+    }
+
+    fn on_peer_topic(
+        &self,
+        callback: Arc<dyn Fn(Mux, [u8; 32]) + Send + Sync>,
+    ) -> Box<dyn Fn() + Send + Sync> {
+        let id = self.inner.next_listener.fetch_add(1, Ordering::AcqRel) + 1;
+        lock(&self.inner.topic_listeners).push((id, callback));
+        let inner = Arc::downgrade(&self.inner);
+        Box::new(move || {
+            if let Some(inner) = inner.upgrade() {
+                lock(&inner.topic_listeners).retain(|(kept, _)| *kept != id);
             }
         })
     }
@@ -949,7 +1044,7 @@ mod tests {
             .unwrap();
         assert_eq!(initial["record"]["txt"]["tc"], "0");
         let topic = [9; 32];
-        lock(&lan.inner.topics).insert(topic_token(&topic));
+        lock(&lan.inner.topics).insert(topic, topic_token(&topic));
         let update = tokio::spawn(Inner::sync_ads(lan.inner.clone()));
         let overlap = tokio::time::timeout(Duration::from_millis(100), records.recv()).await;
         let overtook = overlap.is_ok();

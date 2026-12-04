@@ -1,23 +1,31 @@
-//! Port of the app's `src/node/identity.js`: a private `identity.json` beside `settings.json` that holds
-//! the recovery phrase and subscriber epoch keys, the owner claim and epoch rotation the apps call.
+//! Port of the app's `src/node/identity.js`: a private `identity.json` (or encrypted `vault.enc`)
+//! beside `settings.json` that holds ONLY the derived 32-byte `masterSeed` (64-hex) and subscriber
+//! epoch keys — never the 12/24-word recovery phrase — plus the owner claim, epoch rotation, and
+//! at-rest vault lifecycle the apps and relay call.
 //!
-//! The file is `0600`, written to `.tmp` and renamed so a crash leaves the old one whole, and never goes
-//! into the Corestore. A phrase option wins over the saved one and is fatal when invalid; a saved phrase
-//! that no longer validates is ignored.
+//! Files are `0600`, written to `.tmp` and renamed so a crash leaves the old one whole, and never
+//! go into the Corestore. An explicit `masterSeed` or `mnemonic` option wins over the saved one
+//! and is fatal when invalid; a saved legacy `mnemonic` is auto-migrated to `masterSeed` on save
+//! or unlock, and an invalid saved value is ignored.
 
 use std::fmt;
 use std::fs;
 use std::future::Future;
 use std::path::PathBuf;
 
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
+use zeroize::Zeroize;
 
 use crate::app_settings::{js_number, js_string, js_string_or_empty, js_truthy};
 use crate::mnemonic::{
-    Identity as Vault, MnemonicError, derive_identity, format_access_uri, generate_mnemonic,
-    normalize_mnemonic, validate_mnemonic,
+    Identity as Vault, MnemonicError, derive_identity_from_seed_hex, format_access_uri,
+    generate_mnemonic, mnemonic_to_master_seed, normalize_mnemonic, validate_mnemonic,
 };
 use crate::protocol::{clean_text, hex_encode, is_hex64, js_trim};
+use crate::vault::{
+    PublicVaultSlot, VaultError, VaultManager, VaultMetadata, VaultRemoveSlotResult,
+    VaultSealPendingResult, VaultSetupResult, VaultStatus, VaultUnlockResult,
+};
 
 /// The slice of `ctx.channel` and `ctx.update` this module reads.
 pub trait Channel {
@@ -48,10 +56,14 @@ pub trait Channel {
 
 /// What `createIdentity(ctx)` reads.
 pub struct IdentityContext<C> {
-    /// `ctx.opts.storage`: the folder holding `identity.json`.
+    /// `ctx.opts.storage`: the folder holding `identity.json` and `vault.enc`.
     pub storage: PathBuf,
     /// `ctx.opts.mnemonic`: an explicit phrase wins over the saved one.
     pub mnemonic: Option<String>,
+    /// `ctx.opts.masterSeed`: an explicit 64-hex master seed wins over `mnemonic` and saved state.
+    pub master_seed: Option<String>,
+    /// `ctx.opts.vaultKey`: optional 64-hex VMK to unlock an existing `vault.enc` at boot.
+    pub vault_key: Option<String>,
     pub channel: C,
 }
 
@@ -87,68 +99,249 @@ impl From<MnemonicError> for IdentityError {
     }
 }
 
+impl From<VaultError> for IdentityError {
+    fn from(error: VaultError) -> Self {
+        Self::new(error.to_string())
+    }
+}
+
 /// `createIdentity(ctx)`: the vault, the saved subscriber keys and the channel calls that use them.
 pub struct Identity<C: Channel> {
     channel: C,
     file: PathBuf,
+    vault_mgr: VaultManager,
     access_keys: Map<String, Value>,
-    current_mnemonic: String,
+    current_seed_hex: String,
     vault: Option<Vault>,
     founded_key: String,
     dirty: bool,
 }
 
+impl<C: Channel> Drop for Identity<C> {
+    fn drop(&mut self) {
+        if let Some(mut v) = self.vault.take() {
+            v.zeroize();
+        }
+        self.current_seed_hex.zeroize();
+    }
+}
+
+fn seed_hex_from_mnemonic(phrase: &str) -> Result<String, IdentityError> {
+    let mut seed = mnemonic_to_master_seed(phrase)?;
+    let hex = hex_encode(&seed);
+    seed.zeroize();
+    Ok(hex)
+}
+
+fn parse_optional_seed(
+    master_seed: Option<&str>,
+    mnemonic: Option<&str>,
+    strict: bool,
+) -> Result<String, IdentityError> {
+    let clean_seed = master_seed
+        .map(|s| js_trim(s).to_lowercase())
+        .unwrap_or_default();
+    if !clean_seed.is_empty() {
+        if is_hex64(&clean_seed) {
+            return Ok(clean_seed);
+        }
+        if strict {
+            return Err(IdentityError::new("Master seed must be 64 hex characters"));
+        }
+        return Ok(String::new());
+    }
+    let clean_phrase = mnemonic.map(normalize_mnemonic).unwrap_or_default();
+    if clean_phrase.is_empty() {
+        return Ok(String::new());
+    }
+    if !validate_mnemonic(&clean_phrase) {
+        if strict {
+            return Err(MnemonicError.into());
+        }
+        return Ok(String::new());
+    }
+    seed_hex_from_mnemonic(&clean_phrase)
+}
+
+fn parse_optional_seed_from_json(value: &Value, strict: bool) -> Result<String, IdentityError> {
+    let master_seed = value
+        .get("masterSeed")
+        .filter(|v| js_truthy(v))
+        .map(js_string);
+    let mnemonic = value
+        .get("mnemonic")
+        .filter(|v| js_truthy(v))
+        .map(js_string);
+    parse_optional_seed(master_seed.as_deref(), mnemonic.as_deref(), strict)
+}
+
+fn load_access_map(target: &mut Map<String, Value>, entries: Option<&Value>) {
+    target.clear();
+    let Some(entries) = entries else {
+        return;
+    };
+    for (key, value) in entries_of(entries) {
+        let Value::String(hex) = value else { continue };
+        let hex = hex.to_lowercase();
+        if is_hex64(&hex) {
+            target.insert(key.to_lowercase(), Value::String(hex));
+        }
+    }
+}
+
+fn resolve_setup_slot(opts: &Value) -> Value {
+    if let Some(slot) = opts.get("slot").filter(|v| js_truthy(v)) {
+        return slot.clone();
+    }
+    if opts.get("passphrase").is_some_and(js_truthy) {
+        let mut map = Map::new();
+        map.insert("kind".to_owned(), Value::String("passphrase".to_owned()));
+        map.insert(
+            "label".to_owned(),
+            opts.get("slotLabel")
+                .filter(|v| js_truthy(v))
+                .cloned()
+                .unwrap_or_else(|| Value::String("Passphrase".to_owned())),
+        );
+        if let Some(v) = opts.get("passphrase") {
+            map.insert("passphrase".to_owned(), v.clone());
+        }
+        if let Some(v) = opts.get("saltHex") {
+            map.insert("saltHex".to_owned(), v.clone());
+        }
+        if let Some(v) = opts.get("iterations") {
+            map.insert("iterations".to_owned(), v.clone());
+        }
+        return Value::Object(map);
+    }
+    if opts.get("credentialId").is_some_and(js_truthy) {
+        let mut map = Map::new();
+        map.insert("kind".to_owned(), Value::String("passkey".to_owned()));
+        map.insert(
+            "label".to_owned(),
+            opts.get("slotLabel")
+                .filter(|v| js_truthy(v))
+                .cloned()
+                .unwrap_or_else(|| Value::String("Passkey".to_owned())),
+        );
+        if let Some(v) = opts.get("credentialId") {
+            map.insert("credentialId".to_owned(), v.clone());
+        }
+        map.insert(
+            "rpId".to_owned(),
+            opts.get("rpId")
+                .filter(|v| js_truthy(v))
+                .cloned()
+                .unwrap_or_else(|| Value::String(String::new())),
+        );
+        if let Some(v) = opts.get("saltHex") {
+            map.insert("saltHex".to_owned(), v.clone());
+        }
+        if let Some(v) = opts.get("prfOutputHex") {
+            map.insert("prfOutputHex".to_owned(), v.clone());
+        }
+        return Value::Object(map);
+    }
+    json!({
+        "kind": opts.get("slotKind").filter(|v| js_truthy(v)).cloned().unwrap_or_else(|| Value::String("keychain".to_owned())),
+        "label": opts.get("slotLabel").filter(|v| js_truthy(v)).cloned().unwrap_or_else(|| Value::String("Device Keychain".to_owned())),
+        "rawKeyHex": opts.get("rawKeyHex").filter(|v| js_truthy(v)).cloned().unwrap_or_else(|| Value::String(String::new())),
+    })
+}
+
 impl<C: Channel> Identity<C> {
-    /// Reads `identity.json`; an unreadable or nonsensical file is treated as empty.
+    /// Reads `vault.enc` (if configured) and `identity.json`; an unreadable or nonsensical
+    /// `identity.json` is treated as empty.
     pub fn new(ctx: IdentityContext<C>) -> Result<Self, IdentityError> {
         let file = ctx.storage.join("identity.json");
+        let mut vault_mgr = VaultManager::new(&ctx.storage);
         let saved = fs::read_to_string(&file)
             .ok()
             .and_then(|text| serde_json::from_str::<Value>(&text).ok())
             .unwrap_or(Value::Object(Map::new()));
+
         let mut access_keys = Map::new();
-        if let Some(entries) = saved.get("accessKeys") {
-            for (key, value) in entries_of(entries) {
-                let Value::String(hex) = value else { continue };
-                let hex = hex.to_lowercase();
-                if is_hex64(&hex) {
-                    access_keys.insert(key.to_lowercase(), Value::String(hex));
-                }
-            }
-        }
-        let option_phrase = ctx.mnemonic.filter(|phrase| !phrase.is_empty());
-        let saved_phrase = saved
-            .get("mnemonic")
-            .filter(|value| js_truthy(value))
-            .map(|value| normalize_mnemonic(&js_string(value)))
-            .unwrap_or_default();
-        let mut current_mnemonic = match &option_phrase {
-            Some(phrase) => normalize_mnemonic(phrase),
-            None => saved_phrase.clone(),
-        };
-        if !current_mnemonic.is_empty() && !validate_mnemonic(&current_mnemonic) {
-            if option_phrase.is_some() {
-                return Err(MnemonicError.into());
-            }
-            current_mnemonic.clear();
-        }
-        let vault = if current_mnemonic.is_empty() {
-            None
-        } else {
-            Some(derive_identity(&current_mnemonic)?)
-        };
+        let vault_meta = vault_mgr.metadata();
         let founded_key = match saved.get("founded") {
             Some(Value::String(hex)) if is_hex64(hex) => hex.clone(),
-            _ => String::new(),
+            _ => match vault_meta.as_ref() {
+                Some(meta) if is_hex64(&meta.founded) => meta.founded.clone(),
+                _ => String::new(),
+            },
         };
-        let dirty = option_phrase.is_some()
-            && !current_mnemonic.is_empty()
-            && current_mnemonic != saved_phrase;
+
+        let option_seed = ctx.master_seed.filter(|seed| !seed.is_empty());
+        let option_phrase = ctx.mnemonic.filter(|phrase| !phrase.is_empty());
+        let has_opt = option_seed.is_some() || option_phrase.is_some();
+        let mut current_seed_hex = String::new();
+        let mut vault: Option<Vault> = None;
+        let mut dirty = false;
+
+        if vault_mgr.is_configured() {
+            if let Some(vk) = ctx.vault_key.filter(|k| !k.is_empty()) {
+                let unlocked = vault_mgr.unlock(&json!({ "vmkHex": vk }))?;
+                current_seed_hex = parse_optional_seed_from_json(&unlocked, false)?;
+                if !current_seed_hex.is_empty() {
+                    vault = Some(derive_identity_from_seed_hex(&current_seed_hex)?);
+                }
+                load_access_map(&mut access_keys, unlocked.get("accessKeys"));
+                // Auto-migrate legacy vault payloads that still contained plaintext `mnemonic`.
+                if unlocked.get("mnemonic").is_some_and(js_truthy) && !current_seed_hex.is_empty() {
+                    dirty = true;
+                }
+            }
+            if has_opt {
+                let mut opt_seed =
+                    parse_optional_seed(option_seed.as_deref(), option_phrase.as_deref(), true)?;
+                if !vault_mgr.is_locked() {
+                    if let Some(mut old) = vault.take() {
+                        old.zeroize();
+                    }
+                    current_seed_hex.zeroize();
+                    current_seed_hex = opt_seed;
+                    vault = if current_seed_hex.is_empty() {
+                        None
+                    } else {
+                        Some(derive_identity_from_seed_hex(&current_seed_hex)?)
+                    };
+                    dirty = true;
+                } else {
+                    opt_seed.zeroize();
+                }
+            }
+        } else {
+            load_access_map(&mut access_keys, saved.get("accessKeys"));
+            if has_opt {
+                current_seed_hex =
+                    parse_optional_seed(option_seed.as_deref(), option_phrase.as_deref(), true)?;
+            } else {
+                current_seed_hex = parse_optional_seed_from_json(&saved, false)?;
+            }
+            vault = if current_seed_hex.is_empty() {
+                None
+            } else {
+                Some(derive_identity_from_seed_hex(&current_seed_hex)?)
+            };
+            let saved_seed = parse_optional_seed(
+                saved
+                    .get("masterSeed")
+                    .filter(|v| js_truthy(v))
+                    .map(js_string)
+                    .as_deref(),
+                None,
+                false,
+            )?;
+            // Mark dirty when adopting a new seed OR migrating away from a legacy saved `mnemonic`.
+            dirty = (!current_seed_hex.is_empty() && current_seed_hex != saved_seed)
+                || (saved.get("mnemonic").is_some_and(js_truthy) && !current_seed_hex.is_empty());
+        }
+
         Ok(Self {
             channel: ctx.channel,
             file,
+            vault_mgr,
             access_keys,
-            current_mnemonic,
+            current_seed_hex,
             vault,
             founded_key,
             dirty,
@@ -160,14 +353,23 @@ impl<C: Channel> Identity<C> {
         self.vault.as_ref()
     }
 
-    /// `ensureVault`: a fresh 12-word phrase when none is configured; nothing is saved yet.
-    pub fn ensure_vault(&mut self) -> &Vault {
-        if self.vault.is_none() {
-            self.current_mnemonic = generate_mnemonic(12);
-            self.vault = derive_identity(&self.current_mnemonic).ok();
-            self.dirty = true;
+    /// `ensureVault`: derives a fresh master seed when none is configured; returns `None` while the
+    /// encrypted vault is locked.
+    pub fn ensure_vault(&mut self) -> Option<&Vault> {
+        if self.vault_mgr.is_locked() {
+            return None;
         }
-        self.vault.as_ref().expect("freshly generated phrase")
+        if self.vault.is_none() {
+            let mut phrase = generate_mnemonic(12);
+            if let Ok(seed_hex) = seed_hex_from_mnemonic(&phrase) {
+                self.current_seed_hex.zeroize();
+                self.current_seed_hex = seed_hex;
+                self.vault = derive_identity_from_seed_hex(&self.current_seed_hex).ok();
+                self.dirty = true;
+            }
+            phrase.zeroize();
+        }
+        self.vault.as_ref()
     }
 
     /// `foundedKey`.
@@ -187,27 +389,40 @@ impl<C: Channel> Identity<C> {
         self.dirty
     }
 
+    pub fn is_vault_configured(&self) -> bool {
+        self.vault_mgr.is_configured()
+    }
+
+    pub fn is_vault_locked(&self) -> bool {
+        self.vault_mgr.is_locked()
+    }
+
+    pub fn vault_metadata(&self) -> Option<VaultMetadata> {
+        self.vault_mgr.metadata()
+    }
+
+    pub fn vault_status(&self) -> VaultStatus {
+        self.vault_mgr.status()
+    }
+
     /// The saved subscriber epoch keys, keyed `channel:epoch` in insertion order.
     pub fn access_keys(&self) -> &Map<String, Value> {
         &self.access_keys
     }
 
-    /// `saveIdentity`: tmp then rename with mode `0600`; throws when `identity.json` cannot be
-    /// written.
-    pub fn save_identity(&mut self) -> Result<(), IdentityError> {
+    fn write_plaintext_identity(
+        &self,
+        master_seed: &str,
+        founded: &str,
+        access_keys: &Map<String, Value>,
+    ) -> Result<(), IdentityError> {
         let mut payload = Map::new();
         payload.insert(
-            "mnemonic".to_owned(),
-            Value::String(self.current_mnemonic.clone()),
+            "masterSeed".to_owned(),
+            Value::String(master_seed.to_owned()),
         );
-        payload.insert(
-            "founded".to_owned(),
-            Value::String(self.founded_key.clone()),
-        );
-        payload.insert(
-            "accessKeys".to_owned(),
-            Value::Object(self.access_keys.clone()),
-        );
+        payload.insert("founded".to_owned(), Value::String(founded.to_owned()));
+        payload.insert("accessKeys".to_owned(), Value::Object(access_keys.clone()));
         let text = serde_json::to_string_pretty(&Value::Object(payload))
             .map_err(|e| IdentityError::new(e.to_string()))?;
         let mut tmp = self.file.clone().into_os_string();
@@ -227,29 +442,221 @@ impl<C: Channel> Identity<C> {
             drop(handle);
             fs::rename(&tmp, &self.file)
         };
-        write().map_err(|e| IdentityError::new(e.to_string()))?;
+        write().map_err(|e| IdentityError::new(e.to_string()))
+    }
+
+    /// `saveIdentity`: tmp then rename with mode `0600`; throws when `identity.json` or
+    /// `vault.enc` cannot be written.
+    pub fn save_identity(&mut self) -> Result<(), IdentityError> {
+        if self.vault_mgr.is_configured() {
+            if self.vault_mgr.is_locked() {
+                return Err(IdentityError::new("Vault is locked"));
+            }
+            let existing = self.vault_mgr.metadata().unwrap_or_default();
+            let meta = VaultMetadata {
+                channel_key: self
+                    .vault
+                    .as_ref()
+                    .map(|v| v.channel_key.clone())
+                    .unwrap_or(existing.channel_key),
+                owner_public_key: self
+                    .vault
+                    .as_ref()
+                    .map(|v| v.owner_public_key.clone())
+                    .unwrap_or(existing.owner_public_key),
+                founded: self.founded_key.clone(),
+                seal_public_key: self
+                    .vault
+                    .as_ref()
+                    .map(|v| v.seal_public_key_hex.clone())
+                    .unwrap_or(existing.seal_public_key),
+            };
+            let payload = json!({
+                "masterSeed": self.current_seed_hex,
+                "accessKeys": Value::Object(self.access_keys.clone()),
+            });
+            self.vault_mgr.save_unlocked(&payload, Some(meta))?;
+            self.write_plaintext_identity("", &self.founded_key, &Map::new())?;
+            self.dirty = false;
+            return Ok(());
+        }
+        self.write_plaintext_identity(
+            &self.current_seed_hex,
+            &self.founded_key,
+            &self.access_keys,
+        )?;
         self.dirty = false;
         Ok(())
     }
 
-    /// `claimWithMnemonic`: adopt a phrase, then claim the open channel for it when it matches.
-    pub async fn claim_with_mnemonic(
+    /// `setupVault`: migrates/encrypts current `masterSeed` + access keys into `vault.enc` and
+    /// scrubs plaintext secrets from `identity.json`.
+    pub fn setup_vault(&mut self, opts: &Value) -> Result<VaultSetupResult, IdentityError> {
+        if self.vault_mgr.is_locked() {
+            return Err(IdentityError::new(
+                "Unlock the existing vault before changing it",
+            ));
+        }
+        if self.vault.is_none() {
+            self.ensure_vault();
+        }
+        let slot = resolve_setup_slot(opts);
+        let payload = json!({
+            "masterSeed": self.current_seed_hex,
+            "accessKeys": Value::Object(self.access_keys.clone()),
+        });
+        let meta = VaultMetadata {
+            channel_key: self
+                .vault
+                .as_ref()
+                .map(|v| v.channel_key.clone())
+                .unwrap_or_default(),
+            owner_public_key: self
+                .vault
+                .as_ref()
+                .map(|v| v.owner_public_key.clone())
+                .unwrap_or_default(),
+            founded: self.founded_key.clone(),
+            seal_public_key: self
+                .vault
+                .as_ref()
+                .map(|v| v.seal_public_key_hex.clone())
+                .unwrap_or_default(),
+        };
+        let vmk_hex = js_string_or_empty(opts.get("vmkHex"));
+        let res = self
+            .vault_mgr
+            .setup(&payload, meta, &vmk_hex, Some(&slot))?;
+        self.write_plaintext_identity("", &self.founded_key, &Map::new())?;
+        self.dirty = false;
+        self.channel.update();
+        Ok(res)
+    }
+
+    /// `unlockVault`: unlocks `vault.enc` in RAM, auto-migrating legacy `mnemonic` payloads to
+    /// `masterSeed`-only, and drains `sealed-pending.ndjson`.
+    pub fn unlock_vault(&mut self, creds: &Value) -> Result<VaultUnlockResult, IdentityError> {
+        let payload = self.vault_mgr.unlock(creds)?;
+        if let Some(mut old) = self.vault.take() {
+            old.zeroize();
+        }
+        self.current_seed_hex.zeroize();
+        self.current_seed_hex = parse_optional_seed_from_json(&payload, false)?;
+        self.vault = if !self.current_seed_hex.is_empty() {
+            derive_identity_from_seed_hex(&self.current_seed_hex).ok()
+        } else {
+            None
+        };
+        load_access_map(&mut self.access_keys, payload.get("accessKeys"));
+        // Silently migrate legacy vault.enc payloads that stored `mnemonic` to `masterSeed`-only on unlock.
+        if payload.get("mnemonic").is_some_and(js_truthy) && !self.current_seed_hex.is_empty() {
+            let _ = self.save_identity();
+        }
+        let pending = match &self.vault {
+            Some(v) => self
+                .vault_mgr
+                .drain_sealed_pending(&v.seal_public_key, &v.seal_secret_key),
+            None => Vec::new(),
+        };
+        self.channel.update();
+        Ok(VaultUnlockResult {
+            status: self.vault_mgr.status(),
+            pending,
+        })
+    }
+
+    /// `lockVault`: zeroizes all secret key material in RAM and locks `vault.enc`.
+    pub fn lock_vault(&mut self) -> VaultStatus {
+        if !self.vault_mgr.is_configured() {
+            return self.vault_mgr.status();
+        }
+        if let Some(mut old) = self.vault.take() {
+            old.zeroize();
+        }
+        self.current_seed_hex.zeroize();
+        self.current_seed_hex.clear();
+        self.access_keys.clear();
+        let st = self.vault_mgr.lock();
+        self.channel.update();
+        st
+    }
+
+    /// `addVaultSlot`.
+    pub fn add_vault_slot(&mut self, slot_opts: &Value) -> Result<PublicVaultSlot, IdentityError> {
+        let added = self.vault_mgr.add_slot(slot_opts)?;
+        self.channel.update();
+        Ok(added)
+    }
+
+    /// `removeVaultSlot`.
+    pub fn remove_vault_slot(
         &mut self,
-        phrase: &str,
-        alias: &str,
-    ) -> Result<Value, IdentityError> {
-        let next = derive_identity(phrase)?;
-        let prev_mnemonic = self.current_mnemonic.clone();
-        let prev_vault = self.vault.clone();
-        self.current_mnemonic = next.mnemonic.clone();
-        let channel_key = next.channel_key.clone();
-        let primary = self.channel.primary_key();
-        self.vault = Some(next);
+        slot_id: &str,
+        force: bool,
+    ) -> Result<VaultRemoveSlotResult, IdentityError> {
+        let res = self.vault_mgr.remove_slot(slot_id, force)?;
+        self.channel.update();
+        Ok(res)
+    }
+
+    /// `sealPending`: works while locked or unlocked with zero secret keys in RAM.
+    pub fn seal_pending(&self, record: &Value) -> Result<VaultSealPendingResult, IdentityError> {
+        let fallback = self
+            .vault
+            .as_ref()
+            .map(|v| v.seal_public_key_hex.as_str())
+            .unwrap_or("");
+        Ok(self.vault_mgr.seal_pending(record, fallback)?)
+    }
+
+    /// `switchMasterSeed`: adopt a 64-hex master seed and persist it atomically.
+    pub fn switch_master_seed(&mut self, seed_hex: &str) -> Result<&Vault, IdentityError> {
+        if self.vault_mgr.is_locked() {
+            return Err(IdentityError::new("Vault is locked"));
+        }
+        let clean_seed = js_trim(seed_hex).to_lowercase();
+        if !is_hex64(&clean_seed) {
+            return Err(IdentityError::new("Master seed must be 64 hex characters"));
+        }
+        let next = derive_identity_from_seed_hex(&clean_seed)?;
+        let mut prev_seed = std::mem::replace(&mut self.current_seed_hex, clean_seed);
+        let mut prev_vault = self.vault.replace(next);
         if let Err(err) = self.save_identity() {
-            self.current_mnemonic = prev_mnemonic;
+            self.current_seed_hex.zeroize();
+            self.current_seed_hex = prev_seed;
+            if let Some(mut failed) = self.vault.take() {
+                failed.zeroize();
+            }
             self.vault = prev_vault;
             return Err(err);
         }
+        prev_seed.zeroize();
+        if let Some(mut old) = prev_vault.take() {
+            old.zeroize();
+        }
+        Ok(self.vault.as_ref().expect("just installed"))
+    }
+
+    /// `switchMnemonic`: convert a validated 12/24-word recovery phrase into its one-way
+    /// `masterSeed` and adopt it without retaining the phrase.
+    pub fn switch_mnemonic(&mut self, phrase: &str) -> Result<&Vault, IdentityError> {
+        if self.vault_mgr.is_locked() {
+            return Err(IdentityError::new("Vault is locked"));
+        }
+        let mut seed_hex = seed_hex_from_mnemonic(phrase)?;
+        let res = self.switch_master_seed(&seed_hex);
+        seed_hex.zeroize();
+        res
+    }
+
+    async fn finalize_claim(&mut self, alias: &str) -> Result<Value, IdentityError> {
+        let channel_key = self
+            .vault
+            .as_ref()
+            .expect("just derived")
+            .channel_key
+            .clone();
+        let primary = self.channel.primary_key();
         let mut out = Map::new();
         if channel_key != primary {
             out.insert("claimed".to_owned(), Value::Bool(false));
@@ -280,11 +687,34 @@ impl<C: Channel> Identity<C> {
         Ok(Value::Object(out))
     }
 
+    /// `claimWithSeed`: adopt a 64-hex master seed, then claim the open channel for it when it matches.
+    pub async fn claim_with_seed(
+        &mut self,
+        seed_hex: &str,
+        alias: &str,
+    ) -> Result<Value, IdentityError> {
+        self.switch_master_seed(seed_hex)?;
+        self.finalize_claim(alias).await
+    }
+
+    /// `claimWithMnemonic`: adopt a phrase (converting to `masterSeed`), then claim the open channel for it when it matches.
+    pub async fn claim_with_mnemonic(
+        &mut self,
+        phrase: &str,
+        alias: &str,
+    ) -> Result<Value, IdentityError> {
+        self.switch_mnemonic(phrase)?;
+        self.finalize_claim(alias).await
+    }
+
     /// `rotateEpoch`: append the next epoch and hand back its access link.
     pub async fn rotate_epoch(&mut self) -> Result<Value, IdentityError> {
+        if self.vault_mgr.is_locked() {
+            return Err(IdentityError::new("Vault is locked"));
+        }
         if self.vault.is_none() {
             return Err(IdentityError::new(
-                "12-word recovery vault required to rotate subscriber epochs",
+                "Account vault required to rotate subscriber epochs",
             ));
         }
         let next_epoch = self.channel.current_channel_epoch().await + 1;
@@ -313,6 +743,9 @@ impl<C: Channel> Identity<C> {
 
     /// `addAccessKey`: remember a paid epoch key from a `peartube://access/` link.
     pub async fn add_access_key(&mut self, request: &Value) -> Result<Value, IdentityError> {
+        if self.vault_mgr.is_locked() {
+            return Err(IdentityError::new("Vault is locked"));
+        }
         let channel = js_trim(&js_string_or_empty(request.get("channel"))).to_lowercase();
         let key = js_trim(&js_string_or_empty(request.get("key"))).to_lowercase();
         let epoch = js_number_of(request.get("epoch"));
@@ -340,44 +773,46 @@ impl<C: Channel> Identity<C> {
         Ok(Value::Object(out))
     }
 
+    /// `epochAccess(epoch)`: returns `(epochKey, accessUri)` when this device manages the channel's epoch.
+    pub fn epoch_access(&self, epoch: u64) -> Option<(String, String)> {
+        let vault = self.vault.as_ref()?;
+        let primary = self.channel.primary_key();
+        let can_manage = primary == self.founded_key || vault.channel_key == primary;
+        if !can_manage {
+            return None;
+        }
+        let epoch_key = hex_encode(&vault.epoch_key(&primary, epoch));
+        let access_uri = format_access_uri(&primary, epoch, &epoch_key);
+        Some((epoch_key, access_uri))
+    }
+
     /// `identity`: the channel, this device's writer, role and epoch key for the apps.
-    pub async fn identity(&mut self, reveal_mnemonic: bool) -> Result<Value, IdentityError> {
+    /// The 12-word recovery phrase is shown strictly once at generation and never returned here.
+    pub async fn identity(&mut self, _reveal_mnemonic: bool) -> Result<Value, IdentityError> {
         let epoch = self.channel.current_channel_epoch().await;
         let role = self.channel.local_role().await;
         let primary = self.channel.primary_key();
-        let manages_epoch = self
-            .vault
-            .as_ref()
-            .is_some_and(|vault| primary == self.founded_key || vault.channel_key == primary);
-        let epoch_key = match &self.vault {
-            Some(vault) if manages_epoch => hex_encode(&vault.epoch_key(&primary, epoch)),
-            _ => String::new(),
-        };
+        let access = self.epoch_access(epoch);
         let writable = self.channel.writable() || role.as_deref() == Some("owner");
         let writers = self.channel.list_writers().await;
+        let configured = self.vault_mgr.is_configured();
+        let locked = self.vault_mgr.is_locked();
         let mut out = Map::new();
-        out.insert("channel".to_owned(), Value::String(primary.clone()));
+        out.insert("channel".to_owned(), Value::String(primary));
         out.insert("writer".to_owned(), Value::String(self.channel.local_key()));
         out.insert("role".to_owned(), role.map_or(Value::Null, Value::String));
         out.insert("writable".to_owned(), Value::Bool(writable));
         out.insert(
             "mnemonicSet".to_owned(),
-            Value::Bool(!self.current_mnemonic.is_empty()),
+            Value::Bool(!self.current_seed_hex.is_empty() || configured),
         );
-        if reveal_mnemonic {
-            out.insert(
-                "mnemonic".to_owned(),
-                Value::String(self.current_mnemonic.clone()),
-            );
-        }
+        out.insert("vaultConfigured".to_owned(), Value::Bool(configured));
+        out.insert("vaultLocked".to_owned(), Value::Bool(locked));
         out.insert("writers".to_owned(), Value::Array(writers));
         out.insert("epoch".to_owned(), Value::from(epoch));
-        if !epoch_key.is_empty() {
-            out.insert("epochKey".to_owned(), Value::String(epoch_key.clone()));
-            out.insert(
-                "accessUri".to_owned(),
-                Value::String(format_access_uri(&primary, epoch, &epoch_key)),
-            );
+        if let Some((epoch_key, access_uri)) = access {
+            out.insert("epochKey".to_owned(), Value::String(epoch_key));
+            out.insert("accessUri".to_owned(), Value::String(access_uri));
         }
         Ok(Value::Object(out))
     }

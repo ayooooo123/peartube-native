@@ -1,0 +1,1474 @@
+//! Unified movie & series catalog discovery and metadata details (`src/external/catalog.js`).
+//!
+//! Checks PearTube P2P metadata mesh (`ExternalMeta`) first, then Cinemeta, strictly honoring
+//! `p2pOnlyMetadata` and `privateRouting`.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tokio::sync::broadcast;
+
+use crate::art::{CINEMETA_URL, is_imdb_id};
+use crate::node::api::{Entry, SearchOptions};
+use crate::protocol::{encode_uri_component, js_trim, truncate_utf16};
+
+use super::http_client::{HttpFetchOptions, http_json};
+use super::{ExternalError, ExternalNode, ExternalSettings, lock};
+
+const CATALOG_TTL: Duration = Duration::from_secs(10 * 60);
+const DETAIL_TTL: Duration = Duration::from_secs(15 * 60);
+const LIBRARY_INDEX_TTL: Duration = Duration::from_secs(5);
+const MAX_CATALOG_CACHE: usize = 128;
+const MAX_DETAIL_CACHE: usize = 256;
+const MAX_BROWSE_ITEMS: usize = 60;
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CatalogBrowseQuery {
+    #[serde(rename = "type")]
+    pub media_type: String,
+    pub list: String,
+    pub genre: String,
+    pub query: String,
+    pub skip: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CatalogItem {
+    pub imdb_id: String,
+    pub id: String,
+    #[serde(rename = "type")]
+    pub media_type: String,
+    pub title: String,
+    pub year: Option<u32>,
+    pub rating: String,
+    pub runtime: String,
+    pub genres: Vec<String>,
+    pub description: String,
+    pub poster: String,
+    pub backdrop: String,
+    pub in_library: bool,
+    pub saved_locally: bool,
+    pub library_copies: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CatalogBrowseResponse {
+    pub items: Vec<CatalogItem>,
+    pub source: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CatalogEpisode {
+    pub season: u32,
+    pub episode: u32,
+    pub title: String,
+    pub overview: String,
+    pub released: String,
+    pub thumbnail: String,
+    pub id: String,
+    pub in_library: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TitleDetailResponse {
+    pub imdb_id: String,
+    pub id: String,
+    #[serde(rename = "type")]
+    pub media_type: String,
+    pub title: String,
+    pub year: Option<u32>,
+    pub rating: String,
+    pub runtime: String,
+    pub genres: Vec<String>,
+    pub description: String,
+    pub cast: Vec<String>,
+    pub director: Vec<String>,
+    pub poster: String,
+    pub backdrop: String,
+    pub source: String,
+    pub in_library: bool,
+    pub saved_locally: bool,
+    pub library_copies: usize,
+    pub episodes: Vec<CatalogEpisode>,
+}
+
+#[derive(Clone)]
+struct CachedBrowse {
+    items: Vec<CatalogItem>,
+    source: String,
+    at: Instant,
+}
+
+#[derive(Clone)]
+struct CachedDetail {
+    meta: RawTitleMeta,
+    source: String,
+    at: Instant,
+}
+
+#[derive(Clone)]
+struct RawTitleMeta {
+    imdb_id: String,
+    id: String,
+    media_type: String,
+    title: String,
+    year: Option<u32>,
+    rating: String,
+    runtime: String,
+    genres: Vec<String>,
+    description: String,
+    cast: Vec<String>,
+    director: Vec<String>,
+    poster: String,
+    backdrop: String,
+    episodes: Vec<RawEpisode>,
+}
+
+#[derive(Clone)]
+struct RawEpisode {
+    season: u32,
+    episode: u32,
+    title: String,
+    overview: String,
+    released: String,
+    thumbnail: String,
+}
+
+#[derive(Default, Clone)]
+struct LibraryBucket {
+    count: usize,
+    saved: bool,
+    episodes: HashSet<String>,
+}
+
+fn extract_year(text: &str) -> Option<u32> {
+    let bytes = text.as_bytes();
+    if bytes.len() < 4 {
+        return None;
+    }
+    for i in 0..=bytes.len() - 4 {
+        let lead = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+        let trail = i + 4 == bytes.len() || !bytes[i + 4].is_ascii_alphanumeric();
+        if lead
+            && trail
+            && let Some(chunk) = bytes.get(i..i + 4)
+            && chunk.iter().all(|b| b.is_ascii_digit())
+            && ((chunk[0] == b'1' && chunk[1] == b'9') || (chunk[0] == b'2' && chunk[1] == b'0'))
+            && let Ok(s) = std::str::from_utf8(chunk)
+            && let Ok(y) = s.parse::<u32>()
+        {
+            return Some(y);
+        }
+    }
+    None
+}
+
+fn value_string(val: Option<&Value>) -> String {
+    match val {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Number(n)) => n.to_string(),
+        Some(Value::Bool(b)) => b.to_string(),
+        _ => String::new(),
+    }
+}
+
+fn normalize_catalog_item(m: &Value, fallback_type: &str) -> Option<CatalogItem> {
+    let raw_id = m
+        .get("imdb_id")
+        .or_else(|| m.get("id"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let imdb_id = js_trim(raw_id);
+    if !is_imdb_id(imdb_id) {
+        return None;
+    }
+    let m_type = m.get("type").and_then(Value::as_str).unwrap_or("");
+    let media_type = if m_type == "series"
+        || (m_type.is_empty() && fallback_type == "series")
+        || fallback_type == "series" && m_type != "movie"
+    {
+        "series"
+    } else {
+        "movie"
+    };
+    let year_src = m
+        .get("releaseInfo")
+        .or_else(|| m.get("year"))
+        .map(|v| value_string(Some(v)))
+        .unwrap_or_default();
+    let title_raw = m
+        .get("name")
+        .or_else(|| m.get("title"))
+        .and_then(Value::as_str)
+        .unwrap_or(imdb_id);
+    let title = js_trim(title_raw);
+    let title = if title.is_empty() {
+        imdb_id.to_owned()
+    } else {
+        title.to_owned()
+    };
+    let rating = m
+        .get("imdbRating")
+        .filter(|v| !v.is_null() && v.as_str() != Some(""))
+        .map(|v| value_string(Some(v)))
+        .unwrap_or_default();
+    let runtime = m
+        .get("runtime")
+        .filter(|v| !v.is_null() && v.as_str() != Some(""))
+        .map(|v| value_string(Some(v)))
+        .unwrap_or_default();
+    let genres = m
+        .get("genres")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .map(|v| value_string(Some(v)))
+                .filter(|s| !s.is_empty())
+                .take(6)
+                .collect()
+        })
+        .unwrap_or_default();
+    let description = m
+        .get("description")
+        .and_then(Value::as_str)
+        .map(|s| truncate_utf16(s, 1200))
+        .unwrap_or_default();
+    let poster = m
+        .get("poster")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("/v1/poster/{imdb_id}"));
+    let backdrop = m
+        .get("background")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("/v1/backdrop/{imdb_id}"));
+
+    Some(CatalogItem {
+        imdb_id: imdb_id.to_owned(),
+        id: format!("imdb:{imdb_id}"),
+        media_type: media_type.to_owned(),
+        title,
+        year: extract_year(&year_src),
+        rating,
+        runtime,
+        genres,
+        description,
+        poster,
+        backdrop,
+        in_library: false,
+        saved_locally: false,
+        library_copies: 0,
+    })
+}
+
+fn normalize_episodes(videos: Option<&Value>) -> Vec<RawEpisode> {
+    let Some(arr) = videos.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for v in arr {
+        let Some(season) = v
+            .get("season")
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+        else {
+            continue;
+        };
+        let Some(episode) = v
+            .get("episode")
+            .or_else(|| v.get("number"))
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|&e| e >= 1)
+        else {
+            continue;
+        };
+        let title = v
+            .get("name")
+            .or_else(|| v.get("title"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("Episode {episode}"));
+        let overview = v
+            .get("overview")
+            .or_else(|| v.get("description"))
+            .and_then(Value::as_str)
+            .map(|s| truncate_utf16(s, 600))
+            .unwrap_or_default();
+        let released = v
+            .get("released")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let thumbnail = v
+            .get("thumbnail")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        out.push(RawEpisode {
+            season,
+            episode,
+            title,
+            overview,
+            released,
+            thumbnail,
+        });
+    }
+    out.sort_by(|a, b| a.season.cmp(&b.season).then(a.episode.cmp(&b.episode)));
+    out
+}
+
+fn parse_library_entry_id(id: &str) -> Option<(String, Option<String>)> {
+    let lower = id.to_ascii_lowercase();
+    let rest = lower.strip_prefix("imdb:")?;
+    let mut parts = rest.split(':');
+    let tt = parts.next()?;
+    if !is_imdb_id(tt) {
+        return None;
+    }
+    let ep_tag = parts.next().and_then(|seg| {
+        let b = seg.as_bytes();
+        if b.len() == 6
+            && b[0] == b's'
+            && b[1].is_ascii_digit()
+            && b[2].is_ascii_digit()
+            && b[3] == b'e'
+            && b[4].is_ascii_digit()
+            && b[5].is_ascii_digit()
+        {
+            Some(seg.to_owned())
+        } else {
+            None
+        }
+    });
+    Some((tt.to_owned(), ep_tag))
+}
+
+fn library_index(entries: &[Entry]) -> HashMap<String, LibraryBucket> {
+    let mut by_imdb: HashMap<String, LibraryBucket> = HashMap::new();
+    for e in entries {
+        let Some((tt, ep_tag)) = parse_library_entry_id(&e.id) else {
+            continue;
+        };
+        let bucket = by_imdb.entry(tt).or_default();
+        bucket.count += 1;
+        if e.local || (e.size > 0 && e.cached_bytes >= e.size) {
+            bucket.saved = true;
+        }
+        if let Some(tag) = ep_tag {
+            bucket.episodes.insert(tag);
+        }
+    }
+    by_imdb
+}
+
+struct CachedLibraryIndex {
+    node_id: usize,
+    at: Instant,
+    index: Arc<HashMap<String, LibraryBucket>>,
+}
+
+type BrowseInflightResult = Result<(Vec<CatalogItem>, String), String>;
+
+struct BrowseInflightGuard<'a> {
+    inflight: &'a Mutex<HashMap<String, broadcast::Sender<BrowseInflightResult>>>,
+    key: String,
+    armed: bool,
+}
+
+impl Drop for BrowseInflightGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            lock(self.inflight).remove(&self.key);
+        }
+    }
+}
+
+pub struct CatalogService {
+    allow_private: bool,
+    catalog_cache: Mutex<HashMap<String, CachedBrowse>>,
+    browse_inflight: Mutex<HashMap<String, broadcast::Sender<BrowseInflightResult>>>,
+    detail_cache: Mutex<HashMap<String, CachedDetail>>,
+    library_index_cache: Mutex<Option<CachedLibraryIndex>>,
+    library_index_lock: tokio::sync::Mutex<()>,
+}
+
+impl CatalogService {
+    pub fn new(allow_private: bool) -> Self {
+        Self {
+            allow_private,
+            catalog_cache: Mutex::new(HashMap::new()),
+            browse_inflight: Mutex::new(HashMap::new()),
+            detail_cache: Mutex::new(HashMap::new()),
+            library_index_cache: Mutex::new(None),
+            library_index_lock: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    fn clearnet_base(
+        node: Option<&dyn ExternalNode>,
+        settings: &dyn ExternalSettings,
+    ) -> Option<String> {
+        if node.is_some_and(|n| n.private_routing()) {
+            return None;
+        }
+        let p2p_only = node
+            .and_then(|n| n.meta())
+            .map_or_else(|| settings.p2p_only_metadata(), |m| m.p2p_only());
+        if p2p_only {
+            return None;
+        }
+        let raw = settings.cinemeta_url();
+        let trimmed = raw.trim_end_matches('/');
+        if trimmed.is_empty() {
+            Some(CINEMETA_URL.to_owned())
+        } else {
+            Some(trimmed.to_owned())
+        }
+    }
+
+    async fn get_library_index(
+        &self,
+        node: Option<&dyn ExternalNode>,
+    ) -> Arc<HashMap<String, LibraryBucket>> {
+        let Some(n) = node else {
+            return Arc::new(HashMap::new());
+        };
+        let node_id = std::ptr::from_ref::<dyn ExternalNode>(n).cast::<()>() as usize;
+        if let Some(hit) = lock(&self.library_index_cache)
+            .as_ref()
+            .filter(|c| c.node_id == node_id && c.at.elapsed() < LIBRARY_INDEX_TTL)
+            .map(|c| Arc::clone(&c.index))
+        {
+            return hit;
+        }
+        let _refresh_guard = self.library_index_lock.lock().await;
+        if let Some(hit) = lock(&self.library_index_cache)
+            .as_ref()
+            .filter(|c| c.node_id == node_id && c.at.elapsed() < LIBRARY_INDEX_TTL)
+            .map(|c| Arc::clone(&c.index))
+        {
+            return hit;
+        }
+        let entries = n
+            .search(None, SearchOptions::default())
+            .await
+            .unwrap_or_default();
+        let idx = Arc::new(library_index(&entries));
+        *lock(&self.library_index_cache) = Some(CachedLibraryIndex {
+            node_id,
+            at: Instant::now(),
+            index: Arc::clone(&idx),
+        });
+        idx
+    }
+
+    async fn annotate(
+        &self,
+        items: Vec<CatalogItem>,
+        node: Option<&dyn ExternalNode>,
+    ) -> Vec<CatalogItem> {
+        let idx = self.get_library_index(node).await;
+        items
+            .into_iter()
+            .map(|mut item| {
+                if let Some(hit) = idx.get(&item.imdb_id) {
+                    item.in_library = true;
+                    item.saved_locally = hit.saved;
+                    item.library_copies = hit.count;
+                }
+                item
+            })
+            .collect()
+    }
+
+    pub async fn browse(
+        &self,
+        query: CatalogBrowseQuery,
+        node: Option<&dyn ExternalNode>,
+        settings: &dyn ExternalSettings,
+    ) -> CatalogBrowseResponse {
+        let media_type = if query.media_type == "series" {
+            "series"
+        } else {
+            "movie"
+        };
+        let catalog_id = if query.list == "popular" || query.list.is_empty() {
+            "top"
+        } else {
+            query.list.as_str()
+        };
+        let key = format!(
+            "{media_type}:{catalog_id}:{}:{}:{}",
+            query.genre, query.query, query.skip
+        );
+
+        enum BrowseMode {
+            Hit(Vec<CatalogItem>, String),
+            Wait(broadcast::Receiver<BrowseInflightResult>),
+            Fetch(broadcast::Sender<BrowseInflightResult>),
+        }
+
+        loop {
+            let cached = {
+                let guard = lock(&self.catalog_cache);
+                guard.get(&key).and_then(|c| {
+                    (c.at.elapsed() < CATALOG_TTL).then(|| (c.items.clone(), c.source.clone()))
+                })
+            };
+            if let Some((items, source)) = cached {
+                return CatalogBrowseResponse {
+                    items: self.annotate(items, node).await,
+                    source,
+                    note: None,
+                    error: None,
+                };
+            }
+
+            let Some(base) = Self::clearnet_base(node, settings) else {
+                return CatalogBrowseResponse {
+                    items: Vec::new(),
+                    source: "p2p-only".to_owned(),
+                    note: Some("Clearnet metadata disabled".to_owned()),
+                    error: None,
+                };
+            };
+
+            let mode = {
+                let mut inflight = lock(&self.browse_inflight);
+                let cache_hit = {
+                    let guard = lock(&self.catalog_cache);
+                    guard.get(&key).and_then(|c| {
+                        (c.at.elapsed() < CATALOG_TTL).then(|| (c.items.clone(), c.source.clone()))
+                    })
+                };
+                if let Some((items, source)) = cache_hit {
+                    BrowseMode::Hit(items, source)
+                } else if let Some(tx) = inflight.get(&key) {
+                    BrowseMode::Wait(tx.subscribe())
+                } else {
+                    let (tx, _) = broadcast::channel(1);
+                    inflight.insert(key.clone(), tx.clone());
+                    BrowseMode::Fetch(tx)
+                }
+            };
+
+            match mode {
+                BrowseMode::Hit(items, source) => {
+                    return CatalogBrowseResponse {
+                        items: self.annotate(items, node).await,
+                        source,
+                        note: None,
+                        error: None,
+                    };
+                }
+                BrowseMode::Wait(mut rx) => match rx.recv().await {
+                    Ok(Ok((items, source))) => {
+                        return CatalogBrowseResponse {
+                            items: self.annotate(items, node).await,
+                            source,
+                            note: None,
+                            error: None,
+                        };
+                    }
+                    Ok(Err(err)) => {
+                        return CatalogBrowseResponse {
+                            items: Vec::new(),
+                            source: "cinemeta".to_owned(),
+                            note: None,
+                            error: Some(err),
+                        };
+                    }
+                    Err(
+                        broadcast::error::RecvError::Closed
+                        | broadcast::error::RecvError::Lagged(_),
+                    ) => continue,
+                },
+                BrowseMode::Fetch(tx) => {
+                    // Declared after `tx` so on cancel `guard` removes `key` before `tx` drops.
+                    let mut guard = BrowseInflightGuard {
+                        inflight: &self.browse_inflight,
+                        key: key.clone(),
+                        armed: true,
+                    };
+
+                    let mut extra = Vec::new();
+                    let trimmed_q = js_trim(&query.query);
+                    let trimmed_g = js_trim(&query.genre);
+                    if !trimmed_q.is_empty() {
+                        extra.push(format!("search={}", encode_uri_component(trimmed_q)));
+                    } else if !trimmed_g.is_empty() {
+                        extra.push(format!("genre={}", encode_uri_component(trimmed_g)));
+                    }
+                    if query.skip > 0 {
+                        extra.push(format!("skip={}", query.skip));
+                    }
+                    let suffix = if extra.is_empty() {
+                        ".json".to_owned()
+                    } else {
+                        format!("/{}.json", extra.join("&"))
+                    };
+                    let url = format!(
+                        "{base}/catalog/{media_type}/{}{suffix}",
+                        encode_uri_component(catalog_id)
+                    );
+
+                    let fetched: BrowseInflightResult = match http_json(
+                        &url,
+                        HttpFetchOptions {
+                            timeout_ms: 10_000,
+                            allow_private: self.allow_private,
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    {
+                        Ok(res) => {
+                            let metas = res
+                                .data
+                                .as_ref()
+                                .and_then(|d| d.get("metas"))
+                                .and_then(Value::as_array);
+                            if let Some(metas) = metas.filter(|_| res.status == 200) {
+                                let items: Vec<CatalogItem> = metas
+                                    .iter()
+                                    .filter_map(|m| normalize_catalog_item(m, media_type))
+                                    .take(MAX_BROWSE_ITEMS)
+                                    .collect();
+                                Ok((items, "cinemeta".to_owned()))
+                            } else {
+                                Err(format!("Catalog answered {}", res.status))
+                            }
+                        }
+                        Err(err) => Err(err.message),
+                    };
+
+                    {
+                        let mut inflight = lock(&self.browse_inflight);
+                        if let Ok((ref items, ref source)) = fetched {
+                            let mut cache = lock(&self.catalog_cache);
+                            if cache.len() > MAX_CATALOG_CACHE {
+                                cache.clear();
+                            }
+                            cache.insert(
+                                key.clone(),
+                                CachedBrowse {
+                                    items: items.clone(),
+                                    source: source.clone(),
+                                    at: Instant::now(),
+                                },
+                            );
+                        }
+                        inflight.remove(&key);
+                        guard.armed = false;
+                    }
+                    let _ = tx.send(fetched.clone());
+
+                    return match fetched {
+                        Ok((items, source)) => CatalogBrowseResponse {
+                            items: self.annotate(items, node).await,
+                            source,
+                            note: None,
+                            error: None,
+                        },
+                        Err(err) => CatalogBrowseResponse {
+                            items: Vec::new(),
+                            source: "cinemeta".to_owned(),
+                            note: None,
+                            error: Some(err),
+                        },
+                    };
+                }
+            }
+        }
+    }
+
+    pub async fn title_detail(
+        &self,
+        raw_id: &str,
+        type_hint: &str,
+        node: Option<&dyn ExternalNode>,
+        settings: &dyn ExternalSettings,
+    ) -> Result<TitleDetailResponse, ExternalError> {
+        let trimmed = js_trim(raw_id);
+        let without_prefix = if trimmed
+            .as_bytes()
+            .get(..5)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"imdb:"))
+        {
+            trimmed.get(5..).unwrap_or("")
+        } else {
+            trimmed
+        };
+        let imdb_id = js_trim(without_prefix.split(':').next().unwrap_or(""));
+        if !is_imdb_id(imdb_id) {
+            return Err(ExternalError::bad_request("Invalid IMDb id"));
+        }
+
+        let idx = self.get_library_index(node).await;
+        let lib_hit = idx.get(&imdb_id.to_ascii_lowercase());
+
+        let mut meta: Option<RawTitleMeta> = None;
+        let mut source = "p2p".to_owned();
+
+        if let Some(meta_store) = node.and_then(|n| n.meta()) {
+            let key = format!("imdb:{imdb_id}");
+            let (card_opt, detail_opt) =
+                tokio::join!(meta_store.get_card(&key), meta_store.get_detail(&key));
+            if card_opt.is_some() || detail_opt.is_some() {
+                let card = card_opt.map(|c| c.card);
+                let detail = detail_opt.map(|d| d.detail);
+                let media_type = if card.as_ref().is_some_and(|c| c.kind == "series") {
+                    "series"
+                } else {
+                    "movie"
+                };
+                let title = card
+                    .as_ref()
+                    .map(|c| c.title.clone())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| imdb_id.to_owned());
+                let year = card
+                    .as_ref()
+                    .and_then(|c| (c.year > 0).then_some(u32::from(c.year)));
+                let rating = card
+                    .as_ref()
+                    .filter(|c| c.rating_x10 > 0)
+                    .map(|c| format!("{:.1}", f64::from(c.rating_x10) / 10.0))
+                    .unwrap_or_default();
+                let runtime = card
+                    .as_ref()
+                    .filter(|c| c.runtime_min > 0)
+                    .map(|c| format!("{} min", c.runtime_min))
+                    .unwrap_or_default();
+                let genres = card
+                    .as_ref()
+                    .map(|c| c.genres.iter().take(6).cloned().collect())
+                    .unwrap_or_default();
+                let description = detail
+                    .as_ref()
+                    .map(|d| truncate_utf16(&d.synopsis, 1200))
+                    .unwrap_or_default();
+                let cast = detail
+                    .as_ref()
+                    .map(|d| d.cast.iter().take(12).cloned().collect())
+                    .unwrap_or_default();
+                let director = detail
+                    .as_ref()
+                    .map(|d| d.directors.iter().take(4).cloned().collect())
+                    .unwrap_or_default();
+                let poster = card
+                    .as_ref()
+                    .filter(|c| !c.poster_hash.is_empty())
+                    .map(|c| format!("/v1/art/{}", c.poster_hash))
+                    .unwrap_or_else(|| format!("/v1/poster/{imdb_id}"));
+                let backdrop = detail
+                    .as_ref()
+                    .filter(|d| !d.backdrop_hash.is_empty())
+                    .map(|d| format!("/v1/art/{}", d.backdrop_hash))
+                    .or_else(|| {
+                        card.as_ref()
+                            .filter(|c| !c.backdrop_hash.is_empty())
+                            .map(|c| format!("/v1/art/{}", c.backdrop_hash))
+                    })
+                    .unwrap_or_else(|| format!("/v1/backdrop/{imdb_id}"));
+                let mut episodes: Vec<RawEpisode> = detail
+                    .as_ref()
+                    .map(|d| {
+                        d.items
+                            .iter()
+                            .filter(|it| it.number >= 1)
+                            .map(|it| RawEpisode {
+                                season: u32::from(it.season),
+                                episode: u32::from(it.number),
+                                title: if it.label.is_empty() {
+                                    format!("Episode {}", it.number)
+                                } else {
+                                    it.label.clone()
+                                },
+                                overview: String::new(),
+                                released: String::new(),
+                                thumbnail: String::new(),
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                episodes.sort_by(|a, b| a.season.cmp(&b.season).then(a.episode.cmp(&b.episode)));
+
+                meta = Some(RawTitleMeta {
+                    imdb_id: imdb_id.to_owned(),
+                    id: format!("imdb:{imdb_id}"),
+                    media_type: media_type.to_owned(),
+                    title,
+                    year,
+                    rating,
+                    runtime,
+                    genres,
+                    description,
+                    cast,
+                    director,
+                    poster,
+                    backdrop,
+                    episodes,
+                });
+            }
+        }
+
+        if meta.is_none() {
+            let cached = {
+                let guard = lock(&self.detail_cache);
+                guard.get(imdb_id).and_then(|c| {
+                    (c.at.elapsed() < DETAIL_TTL).then(|| (c.meta.clone(), c.source.clone()))
+                })
+            };
+            if let Some((m, s)) = cached {
+                meta = Some(m);
+                source = s;
+            }
+        }
+
+        let need_cinemeta = meta
+            .as_ref()
+            .is_none_or(|m| m.media_type == "series" && m.episodes.is_empty());
+
+        if need_cinemeta && let Some(base) = Self::clearnet_base(node, settings) {
+            let types = if type_hint == "series" {
+                ["series", "movie"]
+            } else {
+                ["movie", "series"]
+            };
+            for t in types {
+                let res = http_json(
+                    &format!("{base}/meta/{t}/{imdb_id}.json"),
+                    HttpFetchOptions {
+                        timeout_ms: 10_000,
+                        allow_private: self.allow_private,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .ok();
+                let Some(m) = res
+                    .as_ref()
+                    .filter(|r| r.status == 200)
+                    .and_then(|r| r.data.as_ref())
+                    .and_then(|d| d.get("meta"))
+                    .filter(|m| {
+                        m.get("name")
+                            .and_then(Value::as_str)
+                            .is_some_and(|n| !n.is_empty())
+                    })
+                else {
+                    continue;
+                };
+                let Some(norm) = normalize_catalog_item(m, t) else {
+                    continue;
+                };
+                let cast = m
+                    .get("cast")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .map(|v| value_string(Some(v)))
+                            .filter(|s| !s.is_empty())
+                            .take(12)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let director = m
+                    .get("director")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .map(|v| value_string(Some(v)))
+                            .filter(|s| !s.is_empty())
+                            .take(4)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let raw_meta = RawTitleMeta {
+                    imdb_id: norm.imdb_id,
+                    id: norm.id,
+                    media_type: norm.media_type,
+                    title: norm.title,
+                    year: norm.year,
+                    rating: norm.rating,
+                    runtime: norm.runtime,
+                    genres: norm.genres,
+                    description: norm.description,
+                    cast,
+                    director,
+                    poster: norm.poster,
+                    backdrop: norm.backdrop,
+                    episodes: normalize_episodes(m.get("videos")),
+                };
+                source = "cinemeta".to_owned();
+                {
+                    let mut guard = lock(&self.detail_cache);
+                    if guard.len() > MAX_DETAIL_CACHE {
+                        guard.clear();
+                    }
+                    guard.insert(
+                        imdb_id.to_owned(),
+                        CachedDetail {
+                            meta: raw_meta.clone(),
+                            source: source.clone(),
+                            at: Instant::now(),
+                        },
+                    );
+                }
+                meta = Some(raw_meta);
+                break;
+            }
+        }
+
+        let Some(meta) = meta else {
+            return Err(ExternalError::not_found("Title metadata not found"));
+        };
+
+        let episodes = meta
+            .episodes
+            .into_iter()
+            .map(|ep| {
+                let tag = format!("s{:02}e{:02}", ep.season, ep.episode);
+                let in_lib = lib_hit.is_some_and(|h| h.episodes.contains(&tag));
+                CatalogEpisode {
+                    season: ep.season,
+                    episode: ep.episode,
+                    title: ep.title,
+                    overview: ep.overview,
+                    released: ep.released,
+                    thumbnail: ep.thumbnail,
+                    id: format!("imdb:{imdb_id}:{tag}"),
+                    in_library: in_lib,
+                }
+            })
+            .collect();
+
+        Ok(TitleDetailResponse {
+            imdb_id: meta.imdb_id,
+            id: meta.id,
+            media_type: meta.media_type,
+            title: meta.title,
+            year: meta.year,
+            rating: meta.rating,
+            runtime: meta.runtime,
+            genres: meta.genres,
+            description: meta.description,
+            cast: meta.cast,
+            director: meta.director,
+            poster: meta.poster,
+            backdrop: meta.backdrop,
+            source,
+            in_library: lib_hit.is_some(),
+            saved_locally: lib_hit.is_some_and(|h| h.saved),
+            library_copies: lib_hit.map_or(0, |h| h.count),
+            episodes,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::meta_wire::{MetaCard, MetaDetail, MetaDetailItem};
+    use crate::node::account::AccountState;
+    use crate::node::api::OpenUri;
+    use crate::node::meta_helpers::{MetaCardWithSource, MetaDetailWithSource};
+    use bytes::Bytes;
+    use futures_util::future::BoxFuture;
+    use http_body_util::Full;
+    use hyper::body::Incoming;
+    use hyper::server::conn::http1;
+    use hyper::service::service_fn;
+    use hyper::{Request, Response, StatusCode};
+    use hyper_util::rt::TokioIo;
+    use serde_json::json;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::net::TcpListener;
+
+    const TEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+    struct MockMeta {
+        p2p_only: bool,
+        card: Option<MetaCardWithSource>,
+        detail: Option<MetaDetailWithSource>,
+    }
+
+    impl super::super::ExternalMeta for MockMeta {
+        fn p2p_only(&self) -> bool {
+            self.p2p_only
+        }
+        fn get_card<'a>(&'a self, _id: &'a str) -> BoxFuture<'a, Option<MetaCardWithSource>> {
+            Box::pin(async { self.card.clone() })
+        }
+        fn get_detail<'a>(&'a self, _id: &'a str) -> BoxFuture<'a, Option<MetaDetailWithSource>> {
+            Box::pin(async { self.detail.clone() })
+        }
+    }
+
+    struct MockNode {
+        entries: Vec<Entry>,
+        private: bool,
+        meta: Option<Arc<dyn super::super::ExternalMeta>>,
+    }
+
+    impl ExternalNode for MockNode {
+        fn search<'a>(
+            &'a self,
+            _id: Option<&'a str>,
+            _opts: SearchOptions,
+        ) -> BoxFuture<'a, Result<Vec<Entry>, String>> {
+            Box::pin(async { Ok(self.entries.clone()) })
+        }
+        fn search_global<'a>(
+            &'a self,
+            _query: &'a str,
+            _id: Option<&'a str>,
+            _limit: usize,
+        ) -> BoxFuture<'a, Result<Vec<Value>, String>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn open_uri<'a>(
+            &'a self,
+            _uri: &'a str,
+            _join_source: bool,
+        ) -> BoxFuture<'a, Result<OpenUri, String>> {
+            Box::pin(async { Err("unused".to_owned()) })
+        }
+        fn private_routing(&self) -> bool {
+            self.private
+        }
+        fn meta(&self) -> Option<Arc<dyn super::super::ExternalMeta>> {
+            self.meta.clone()
+        }
+        fn vault_locked(&self) -> BoxFuture<'static, bool> {
+            Box::pin(async { false })
+        }
+        fn account_state(&self) -> BoxFuture<'static, Result<AccountState, String>> {
+            Box::pin(async { Ok(AccountState::default()) })
+        }
+        fn account_put(
+            &self,
+            _key: String,
+            _value: Value,
+        ) -> BoxFuture<'static, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    struct StaticSettings {
+        cinemeta: String,
+        p2p_only: bool,
+    }
+
+    impl ExternalSettings for StaticSettings {
+        fn cinemeta_url(&self) -> String {
+            self.cinemeta.clone()
+        }
+        fn p2p_only_metadata(&self) -> bool {
+            self.p2p_only
+        }
+    }
+
+    fn mk_entry(id: &str, local: bool) -> Entry {
+        Entry {
+            key: "k".to_owned(),
+            id: id.to_owned(),
+            title: "t".to_owned(),
+            size: 100,
+            sha256: String::new(),
+            local,
+            cached_bytes: 0,
+            private_entry: false,
+            epoch: 0,
+            locked: false,
+            source: String::new(),
+            source_kind: String::new(),
+            music: None,
+            season: None,
+            episode: None,
+            series_key: String::new(),
+            base_title: String::new(),
+            year: None,
+            stream_url: String::new(),
+            magnet_url: String::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn browse_and_detail_against_mock_cinemeta_with_library_annotation() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind cinemeta mock");
+        let port = listener.local_addr().expect("addr").port();
+
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let hits = Arc::clone(&hits_srv);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let hits = Arc::clone(&hits);
+                        async move {
+                            hits.fetch_add(1, Ordering::Relaxed);
+                            let resp = match req.uri().path() {
+                                "/catalog/movie/top.json" => Response::new(Full::new(Bytes::from(
+                                    json!({
+                                        "metas": [
+                                            { "id": "tt0903747", "type": "series", "name": "Breaking Bad", "releaseInfo": "2008-2013", "imdbRating": "9.5" },
+                                            { "id": "tt0133093", "type": "movie", "name": "The Matrix", "releaseInfo": "1999" }
+                                        ]
+                                    })
+                                    .to_string(),
+                                ))),
+                                "/meta/series/tt0903747.json" => Response::new(Full::new(Bytes::from(
+                                    json!({
+                                        "meta": {
+                                            "id": "tt0903747",
+                                            "type": "series",
+                                            "name": "Breaking Bad",
+                                            "releaseInfo": "2008",
+                                            "videos": [
+                                                { "season": 1, "episode": 2, "name": "Cat's in the Bag" },
+                                                { "season": 1, "episode": 1, "name": "Pilot" }
+                                            ]
+                                        }
+                                    })
+                                    .to_string(),
+                                ))),
+                                _ => Response::builder()
+                                    .status(StatusCode::NOT_FOUND)
+                                    .body(Full::new(Bytes::new()))
+                                    .expect("resp"),
+                            };
+                            Ok::<_, std::convert::Infallible>(resp)
+                        }
+                    });
+                    let _ = http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        let svc = CatalogService::new(true);
+        let node = MockNode {
+            entries: vec![mk_entry("imdb:tt0903747:s01e01", true)],
+            private: false,
+            meta: None,
+        };
+        let settings = StaticSettings {
+            cinemeta: format!("http://127.0.0.1:{port}"),
+            p2p_only: false,
+        };
+
+        let browse = tokio::time::timeout(
+            TEST_TIMEOUT,
+            svc.browse(CatalogBrowseQuery::default(), Some(&node), &settings),
+        )
+        .await
+        .expect("browse timeout");
+        assert_eq!(browse.source, "cinemeta");
+        assert_eq!(browse.items.len(), 2);
+        assert!(browse.items[0].in_library);
+        assert!(browse.items[0].saved_locally);
+        assert_eq!(browse.items[0].library_copies, 1);
+        assert!(!browse.items[1].in_library);
+
+        let detail = tokio::time::timeout(
+            TEST_TIMEOUT,
+            svc.title_detail("imdb:tt0903747", "series", Some(&node), &settings),
+        )
+        .await
+        .expect("detail timeout")
+        .expect("detail ok");
+        assert_eq!(detail.episodes.len(), 2);
+        assert_eq!(detail.episodes[0].episode, 1);
+        assert!(detail.episodes[0].in_library);
+        assert_eq!(detail.episodes[1].episode, 2);
+        assert!(!detail.episodes[1].in_library);
+
+        // Stop mock server; second call must hit cache without network
+        handle.abort();
+        let before = hits.load(Ordering::Relaxed);
+        let browse_cached = svc
+            .browse(CatalogBrowseQuery::default(), Some(&node), &settings)
+            .await;
+        let detail_cached = svc
+            .title_detail("tt0903747", "series", Some(&node), &settings)
+            .await
+            .expect("cached detail");
+        assert_eq!(hits.load(Ordering::Relaxed), before);
+        assert_eq!(browse_cached.items.len(), 2);
+        assert_eq!(detail_cached.episodes.len(), 2);
+
+        // 400 and 404 cases
+        assert_eq!(
+            svc.title_detail("bad-id", "movie", Some(&node), &settings)
+                .await
+                .expect_err("invalid imdb")
+                .status,
+            400
+        );
+        assert_eq!(
+            svc.title_detail("tt9999999", "movie", Some(&node), &settings)
+                .await
+                .expect_err("not found")
+                .status,
+            404
+        );
+    }
+
+    #[tokio::test]
+    async fn p2p_meta_used_before_cinemeta_and_clearnet_block_respected() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let hits = Arc::clone(&hits_srv);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |_req: Request<Incoming>| {
+                        hits.fetch_add(1, Ordering::Relaxed);
+                        async move {
+                            Ok::<_, std::convert::Infallible>(Response::new(Full::new(
+                                Bytes::from("{}"),
+                            )))
+                        }
+                    });
+                    let _ = http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        let meta = Arc::new(MockMeta {
+            p2p_only: false,
+            card: Some(MetaCardWithSource {
+                card: MetaCard {
+                    id: "imdb:tt0133093".to_owned(),
+                    kind: "movie".to_owned(),
+                    title: "The Matrix".to_owned(),
+                    subtitle: String::new(),
+                    year: 1999,
+                    rating_x10: 87,
+                    genres: vec!["Sci-Fi".to_owned()],
+                    runtime_min: 136,
+                    thumb_hash: Vec::new(),
+                    poster_hash: "a".repeat(64),
+                    backdrop_hash: String::new(),
+                    updated_at: 1,
+                },
+                source: "peer:1".to_owned(),
+            }),
+            detail: Some(MetaDetailWithSource {
+                detail: MetaDetail {
+                    id: "imdb:tt0133093".to_owned(),
+                    synopsis: "A computer hacker learns...".to_owned(),
+                    cast: vec!["Keanu Reeves".to_owned()],
+                    directors: vec!["Wachowski".to_owned()],
+                    tags: Vec::new(),
+                    backdrop_hash: "b".repeat(64),
+                    items: Vec::<MetaDetailItem>::new(),
+                    external_ids: Vec::new(),
+                    updated_at: 1,
+                },
+                source: "peer:1".to_owned(),
+            }),
+        });
+
+        let node = MockNode {
+            entries: Vec::new(),
+            private: false,
+            meta: Some(meta),
+        };
+        let settings = StaticSettings {
+            cinemeta: format!("http://127.0.0.1:{port}"),
+            p2p_only: false,
+        };
+        let svc = CatalogService::new(true);
+
+        let detail = tokio::time::timeout(
+            TEST_TIMEOUT,
+            svc.title_detail("imdb:tt0133093", "movie", Some(&node), &settings),
+        )
+        .await
+        .expect("timeout")
+        .expect("p2p detail");
+        assert_eq!(detail.source, "p2p");
+        assert_eq!(detail.rating, "8.7");
+        assert_eq!(detail.runtime, "136 min");
+        assert_eq!(detail.poster, format!("/v1/art/{}", "a".repeat(64)));
+        assert_eq!(detail.backdrop, format!("/v1/art/{}", "b".repeat(64)));
+        assert_eq!(hits.load(Ordering::Relaxed), 0);
+
+        // Private routing or p2p_only blocks clearnet browse
+        let priv_node = MockNode {
+            entries: Vec::new(),
+            private: true,
+            meta: None,
+        };
+        let blocked = svc
+            .browse(CatalogBrowseQuery::default(), Some(&priv_node), &settings)
+            .await;
+        assert_eq!(blocked.source, "p2p-only");
+        assert!(blocked.items.is_empty());
+
+        let p2p_settings = StaticSettings {
+            cinemeta: format!("http://127.0.0.1:{port}"),
+            p2p_only: true,
+        };
+        let blocked2 = svc
+            .browse(CatalogBrowseQuery::default(), None, &p2p_settings)
+            .await;
+        assert_eq!(blocked2.source, "p2p-only");
+        assert_eq!(hits.load(Ordering::Relaxed), 0);
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn browse_coalesces_concurrent_requests_and_caches_library_index() {
+        struct CountingNode {
+            entries: Vec<Entry>,
+            search_calls: AtomicUsize,
+        }
+
+        impl ExternalNode for CountingNode {
+            fn search<'a>(
+                &'a self,
+                _id: Option<&'a str>,
+                _opts: SearchOptions,
+            ) -> BoxFuture<'a, Result<Vec<Entry>, String>> {
+                self.search_calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Ok(self.entries.clone()) })
+            }
+            fn search_global<'a>(
+                &'a self,
+                _query: &'a str,
+                _id: Option<&'a str>,
+                _limit: usize,
+            ) -> BoxFuture<'a, Result<Vec<Value>, String>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn open_uri<'a>(
+                &'a self,
+                _uri: &'a str,
+                _join_source: bool,
+            ) -> BoxFuture<'a, Result<OpenUri, String>> {
+                Box::pin(async { Err("unused".to_owned()) })
+            }
+            fn private_routing(&self) -> bool {
+                false
+            }
+            fn meta(&self) -> Option<Arc<dyn super::super::ExternalMeta>> {
+                None
+            }
+            fn vault_locked(&self) -> BoxFuture<'static, bool> {
+                Box::pin(async { false })
+            }
+            fn account_state(&self) -> BoxFuture<'static, Result<AccountState, String>> {
+                Box::pin(async { Ok(AccountState::default()) })
+            }
+            fn account_put(
+                &self,
+                _key: String,
+                _value: Value,
+            ) -> BoxFuture<'static, Result<(), String>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        let http_hits = Arc::new(AtomicUsize::new(0));
+        let http_hits_srv = Arc::clone(&http_hits);
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let hits = Arc::clone(&http_hits_srv);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |_req: Request<Incoming>| {
+                        let hits = Arc::clone(&hits);
+                        async move {
+                            hits.fetch_add(1, Ordering::SeqCst);
+                            tokio::time::sleep(Duration::from_millis(60)).await;
+                            Ok::<_, std::convert::Infallible>(Response::new(Full::new(Bytes::from(
+                                json!({
+                                    "metas": [
+                                        { "id": "tt0133093", "type": "movie", "name": "The Matrix", "releaseInfo": "1999" }
+                                    ]
+                                })
+                                .to_string(),
+                            ))))
+                        }
+                    });
+                    let _ = http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        let svc = CatalogService::new(true);
+        let node = CountingNode {
+            entries: vec![mk_entry("imdb:tt0133093", true)],
+            search_calls: AtomicUsize::new(0),
+        };
+        let settings = StaticSettings {
+            cinemeta: format!("http://127.0.0.1:{port}"),
+            p2p_only: false,
+        };
+
+        let futs =
+            (0..8).map(|_| svc.browse(CatalogBrowseQuery::default(), Some(&node), &settings));
+        let results = tokio::time::timeout(TEST_TIMEOUT, futures_util::future::join_all(futs))
+            .await
+            .expect("coalesced browse timeout");
+        for r in &results {
+            assert_eq!(r.items.len(), 1);
+            assert!(r.items[0].in_library);
+        }
+        assert_eq!(
+            http_hits.load(Ordering::SeqCst),
+            1,
+            "concurrent identical browse calls must coalesce to 1 Cinemeta HTTP request"
+        );
+        assert_eq!(
+            node.search_calls.load(Ordering::SeqCst),
+            1,
+            "concurrent browse calls within 5s TTL must share 1 library_index scan"
+        );
+
+        handle.abort();
+    }
+}

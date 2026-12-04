@@ -72,7 +72,15 @@ function makeCtx ({ dir, store, ops, epochKey = true }) {
     },
     identity: {
       idVault: epochKey ? { epochKey: () => b4a.from(EPOCH_KEY, 'hex') } : null,
-      accessKeys: new Map()
+      accessKeys: new Map(),
+      onVaultLock: () => () => {},
+      isVaultLocked: () => false
+    },
+    replication: {
+      registerCore () {},
+      registerKey () {},
+      registerDiscoveryKey () {},
+      registerBlobCore () {}
     },
     catalog: { ephemeralWatches: new Map(), findEntry: async () => null, search: async () => [] },
     update () {},

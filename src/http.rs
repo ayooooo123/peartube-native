@@ -61,11 +61,13 @@ type HttpClient = Client<HttpConnector, Full<Bytes>>;
 static CLIENT: LazyLock<HttpClient> =
     LazyLock::new(|| Client::builder(TokioExecutor::new()).build_http());
 
-/// A failure that answers with `{"error": message}`; the status is the app's `err.status || 400`.
+/// A failure that answers with `{"error": message}` (or a structured JSON `body`); the status is
+/// the app's `err.status || 400`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HttpError {
     status: u16,
     message: String,
+    body: Option<Value>,
 }
 
 impl HttpError {
@@ -73,6 +75,15 @@ impl HttpError {
         Self {
             status,
             message: message.into(),
+            body: None,
+        }
+    }
+
+    pub fn with_body(status: u16, message: impl Into<String>, body: Value) -> Self {
+        Self {
+            status,
+            message: message.into(),
+            body: Some(body),
         }
     }
 
@@ -277,6 +288,59 @@ pub trait DiscoverBridge: Send + Sync {
     ) -> BoxFuture<'a, Result<Value, HttpError>>;
     fn browse<'a>(&'a self, payload: Value) -> BoxFuture<'a, Result<Value, HttpError>>;
     fn thumb<'a>(&'a self, token: &'a str) -> BoxFuture<'a, Result<Option<Picture>, HttpError>>;
+    fn watch<'a>(&'a self, payload: Value) -> BoxFuture<'a, Result<Value, HttpError>> {
+        let _ = payload;
+        Box::pin(async {
+            Err(HttpError::new(
+                404,
+                "Discover watch unavailable on this peer",
+            ))
+        })
+    }
+    fn channel<'a>(&'a self, payload: Value) -> BoxFuture<'a, Result<Value, HttpError>> {
+        let _ = payload;
+        Box::pin(async {
+            Err(HttpError::new(
+                404,
+                "Discover channel unavailable on this peer",
+            ))
+        })
+    }
+    fn stream<'a>(
+        &'a self,
+        method: &'a Method,
+        token: &'a str,
+        range: Option<&'a str>,
+    ) -> BoxFuture<'a, crate::external::proxy::StreamProxyResponse> {
+        let _ = (method, token, range);
+        Box::pin(async {
+            crate::external::proxy::StreamProxyResponse::json_error(
+                404,
+                "Discover streaming unavailable on this peer",
+            )
+        })
+    }
+    fn subtitle<'a>(
+        &'a self,
+        method: &'a Method,
+        token: &'a str,
+    ) -> BoxFuture<'a, crate::external::proxy::StreamProxyResponse> {
+        let _ = (method, token);
+        Box::pin(async {
+            crate::external::proxy::StreamProxyResponse {
+                status: 404,
+                headers: Vec::new(),
+                body: crate::external::proxy::ProxyBody::Empty,
+            }
+        })
+    }
+    fn describe_stream_token(
+        &self,
+        token: &str,
+    ) -> Option<crate::discover_video::StreamTokenMetadata> {
+        let _ = token;
+        None
+    }
 }
 
 /// Everything the app reads off `state` besides the node.
@@ -304,6 +368,12 @@ pub struct Options {
     pub identify: Option<Identify>,
     /// `state.onSourcesChanged(sources)`.
     pub on_sources_changed: Option<Arc<dyn Fn(Vec<Source>) + Send + Sync>>,
+    /// `state.p2pOnlyMetadata()`: fallback flag used when no node/meta store is attached yet.
+    pub p2p_only_metadata: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    /// `state.onMetaSourcesChanged(sources)`: persists subscribed metadata channels.
+    pub on_meta_sources_changed: Option<crate::meta_http::OnMetaSourcesChanged>,
+    /// Optional hook invoked after `DELETE /v1/meta/sources/<key>` with the removed key.
+    pub on_meta_source_removed: Option<crate::meta_http::OnMetaSourceRemoved>,
     /// `state.posterUrl` and `state.backdropUrl`.
     pub poster: Option<ArtLookup>,
     pub backdrop: Option<ArtLookup>,
@@ -316,7 +386,9 @@ pub struct Options {
     pub acquirer: Option<Arc<dyn Acquirer>>,
     pub mirror: Option<Arc<dyn Mirror>>,
     pub cast: Option<Arc<dyn CastBridge>>,
+    pub chromecast: Option<Arc<crate::cast::chromecast::ChromecastManager>>,
     pub discover: Option<Arc<dyn DiscoverBridge>>,
+    pub external: Option<Arc<crate::external::ExternalHost>>,
 }
 
 /// A running API server: its address, its event subscribers and its accept task.
@@ -373,6 +445,8 @@ pub struct Api<N: Node> {
     blob: Mutex<Option<BlobAddr>>,
     /// `state.cast`: the cast stack, set when the node opens and cleared when it closes.
     cast: Mutex<Option<Arc<dyn CastBridge>>>,
+    /// Google Cast (Chromecast) sender manager behind `/v1/chromecast/*`.
+    chromecast: Mutex<Option<Arc<crate::cast::chromecast::ChromecastManager>>>,
     web_cache: Mutex<HashMap<String, (Bytes, String)>>,
     sse: Arc<Mutex<Vec<mpsc::Sender<Bytes>>>>,
     /// Client address -> (query, when) of its newest global search.
@@ -385,12 +459,14 @@ impl<N: Node> Api<N> {
         let settings = options.settings.take();
         let blob = Mutex::new(options.blob.take());
         let cast = Mutex::new(options.cast.take());
+        let chromecast = Mutex::new(options.chromecast.take());
         Self {
             node: Mutex::new(None),
             options,
             settings,
             blob,
             cast,
+            chromecast,
             media_infos: Mutex::new(Vec::new()),
             downloads: Mutex::new(HashMap::new()),
             web_cache: Mutex::new(HashMap::new()),
@@ -423,20 +499,47 @@ impl<N: Node> Api<N> {
     /// `state.cast`: `None` while no node (and so no cast stack) is open, as the app's routes
     /// answer 404 until it exists.
     pub fn set_cast(&self, cast: Option<Arc<dyn CastBridge>>) {
-        *self.cast.lock().unwrap() = cast;
+        *self.cast.lock().unwrap_or_else(|e| e.into_inner()) = cast;
     }
 
     fn cast(&self) -> Option<Arc<dyn CastBridge>> {
-        self.cast.lock().unwrap().clone()
+        self.cast.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub fn set_chromecast(
+        &self,
+        chromecast: Option<Arc<crate::cast::chromecast::ChromecastManager>>,
+    ) {
+        *self.chromecast.lock().unwrap_or_else(|e| e.into_inner()) = chromecast;
+    }
+
+    fn chromecast(&self) -> Option<Arc<crate::cast::chromecast::ChromecastManager>> {
+        self.chromecast
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     fn blob(&self) -> Option<BlobAddr> {
-        self.blob.lock().unwrap().clone()
+        self.blob.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// Every stream URL the API hands out goes through `/v1/blob` on the address the client
     /// reached: one port for the relay, and clients that admit private addresses only for their
     /// configured add-on (MediaStorm) can play.
+    fn request_origin(headers: &HeaderMap, remote: SocketAddr) -> Option<String> {
+        let host = headers.get(header::HOST).and_then(|v| v.to_str().ok())?;
+        let candidate = format!("{}://{host}", scheme(headers, remote));
+        let parsed = Url::parse(&candidate).ok()?;
+        (parsed.host_str().is_some()
+            && parsed.username().is_empty()
+            && parsed.password().is_none()
+            && parsed.path() == "/"
+            && parsed.query().is_none()
+            && parsed.fragment().is_none())
+        .then(|| parsed.origin().ascii_serialization())
+    }
+
     fn via_api(&self, headers: &HeaderMap, remote: SocketAddr, entries: &mut [Entry]) {
         let host = headers.get(header::HOST).and_then(|v| v.to_str().ok());
         let (Some(host), true) = (host, self.blob().is_some()) else {
@@ -453,6 +556,32 @@ impl<N: Node> Api<N> {
 
     pub fn node(&self) -> Option<Arc<N>> {
         self.node.lock().unwrap().clone()
+    }
+
+    pub(crate) fn settings_handle(&self) -> Option<&Arc<tokio::sync::Mutex<Settings>>> {
+        self.settings.as_ref()
+    }
+
+    pub(crate) fn options_ref(&self) -> &Options {
+        &self.options
+    }
+
+    pub(crate) fn chromecast_handle(
+        &self,
+    ) -> Option<Arc<crate::cast::chromecast::ChromecastManager>> {
+        self.chromecast()
+    }
+
+    pub(crate) fn enrich_chromecast_play(&self, body: &mut Value) {
+        self.enrich_chromecast_play_body(body);
+    }
+
+    pub(crate) fn notify_update(&self) {
+        broadcast(&self.sse, "update");
+    }
+
+    pub(crate) fn fallback_p2p_only_flag(&self) -> bool {
+        self.fallback_p2p_only()
     }
 
     /// Binds `addr` and serves until [`ApiServer::close`].
@@ -493,6 +622,7 @@ impl<N: Node> Api<N> {
                     _ = &mut stop => break,
                     accepted = listener.accept() => {
                         let Ok((stream, remote)) = accepted else { continue };
+                        let _ = stream.set_nodelay(true);
                         let api = Arc::clone(&api);
                         let handshake = Arc::clone(&handshake);
                         connections.spawn(async move {
@@ -581,6 +711,34 @@ impl<N: Node> Api<N> {
             return response;
         }
         if matches!(method, Method::GET | Method::HEAD)
+            && (path == "/v1/chromecast/receiver" || path == "/v1/chromecast/receiver.js")
+        {
+            let (content_type, raw) = if path == "/v1/chromecast/receiver" {
+                (
+                    "text/html; charset=utf-8",
+                    crate::cast::chromecast::RECEIVER_HTML.as_bytes(),
+                )
+            } else {
+                (
+                    "text/javascript; charset=utf-8",
+                    crate::cast::chromecast::RECEIVER_JS.as_bytes(),
+                )
+            };
+            let mut response = Response::new(if method == Method::HEAD {
+                empty_body()
+            } else {
+                Full::new(Bytes::from_static(raw))
+                    .map_err(|e| match e {})
+                    .boxed_unsync()
+            });
+            let headers = response.headers_mut();
+            cors(headers);
+            headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+            headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+            headers.insert(header::CONTENT_LENGTH, HeaderValue::from(raw.len()));
+            return response;
+        }
+        if matches!(method, Method::GET | Method::HEAD)
             && (path == "/web/peartube_web.wasm" || path == "/web/player-worker.js")
         {
             return self.web_route(
@@ -598,41 +756,46 @@ impl<N: Node> Api<N> {
                 .blob_route(&method, &url, parts.headers.get(header::RANGE))
                 .await;
         }
+        if matches!(method, Method::GET | Method::HEAD)
+            && let Some(token) = external_stream_token(&path)
+        {
+            return self
+                .external_stream_route(&method, token, parts.headers.get(header::RANGE))
+                .await;
+        }
+        if matches!(method, Method::GET | Method::HEAD)
+            && let Some(token) = discover_stream_token(&path)
+        {
+            return self
+                .discover_stream_route(&method, token, parts.headers.get(header::RANGE))
+                .await;
+        }
+        if matches!(method, Method::GET | Method::HEAD)
+            && let Some(token) = discover_sub_token(&path)
+        {
+            return self.discover_sub_route(&method, token).await;
+        }
         if method == Method::GET && path == "/v1/events" {
             return self.events_route();
         }
-        if method == Method::GET
-            && (self.options.poster.is_some() || self.options.backdrop.is_some())
-            && let Some(captures) = art_match(&path)
+        if matches!(method, Method::GET | Method::HEAD)
+            && path.starts_with("/v1/art/")
+            && let Some(response) = crate::meta_http::handle_art_request(
+                &method,
+                &path,
+                &parts.headers,
+                self.node().and_then(|n| n.meta()).as_ref(),
+            )
+            .await
         {
-            let lookup = if captures.0 == "poster" {
-                &self.options.poster
-            } else {
-                &self.options.backdrop
-            };
-            let art = match lookup {
-                Some(lookup) => lookup(captures.1.to_owned()).await,
-                None => None,
-            };
-            let mut response = Response::new(empty_body());
-            *response.status_mut() = if art.is_some() {
-                StatusCode::FOUND
-            } else {
-                StatusCode::NOT_FOUND
-            };
-            let headers = response.headers_mut();
-            cors(headers);
-            if let Some(location) = art {
-                headers.insert(
-                    header::LOCATION,
-                    HeaderValue::from_str(&location)
-                        .unwrap_or_else(|_| HeaderValue::from_static("")),
-                );
-                headers.insert(
-                    header::CACHE_CONTROL,
-                    HeaderValue::from_static("max-age=86400"),
-                );
-            }
+            return response;
+        }
+        if method == Method::GET
+            && let Some((kind, tt)) = art_match(&path)
+            && let Some(response) = self
+                .legacy_art_route(kind, tt, parts.headers.get(header::IF_NONE_MATCH))
+                .await
+        {
             return response;
         }
         if method == Method::GET && path == "/v1/playlist.m3u" {
@@ -712,7 +875,13 @@ impl<N: Node> Api<N> {
                 (StatusCode::NOT_FOUND, json!({"error": "not found"}))
             }
             Ok(Some(payload)) => (StatusCode::OK, payload),
-            Err(error) => (status(error.status()), json!({"error": error.message})),
+            Err(error) => {
+                let code = status(error.status());
+                let body = error
+                    .body
+                    .unwrap_or_else(|| json!({"error": error.message}));
+                (code, body)
+            }
         };
         json_response(payload.0, &payload.1, restricted)
     }
@@ -939,10 +1108,18 @@ impl<N: Node> Api<N> {
                 .clone()
                 .ok_or_else(|| HttpError::new(503, "Node still starting"))?;
             if *method == Method::GET && path == "/v1/identity" {
-                let reveal = query(url, "reveal").as_deref() == Some("1");
                 return Ok(Some(value(
-                    node.identity(reveal).await.map_err(node_error)?,
+                    node.identity(false).await.map_err(node_error)?,
                 )?));
+            }
+            if *method == Method::POST && path == "/v1/identity/generate-phrase" {
+                let body = self.read_body(req.body).await?;
+                let word_count = body
+                    .get("wordCount")
+                    .and_then(Value::as_u64)
+                    .and_then(|n| usize::try_from(n).ok())
+                    .unwrap_or(12);
+                return Ok(Some(value(node.generate_recovery_phrase(word_count))?));
             }
             if *method == Method::POST && path == "/v1/identity/writers" {
                 let body = self.read_body(req.body).await?;
@@ -971,6 +1148,24 @@ impl<N: Node> Api<N> {
                 let identity = value(node.identity(false).await.map_err(node_error)?)?;
                 return Ok(Some(merge(revoked, identity)));
             }
+            if matches!(*method, Method::PATCH | Method::PUT)
+                && let Some(writer) = hex_tail(path, "/v1/identity/writers/", 64)
+            {
+                let body = self.read_body(req.body).await?;
+                let name = if !text(&body, "name").is_empty() {
+                    text(&body, "name")
+                } else {
+                    text(&body, "alias")
+                };
+                let renamed = value(
+                    node.rename_writer(&writer, &name)
+                        .await
+                        .map_err(node_error)?,
+                )?;
+                broadcast(&self.sse, "update");
+                let identity = value(node.identity(false).await.map_err(node_error)?)?;
+                return Ok(Some(merge(renamed, identity)));
+            }
             if *method == Method::POST && path == "/v1/identity/epoch" {
                 let epoch = value(node.rotate_epoch().await.map_err(node_error)?)?;
                 broadcast(&self.sse, "update");
@@ -979,19 +1174,211 @@ impl<N: Node> Api<N> {
             }
             if *method == Method::POST && path == "/v1/identity/recover" {
                 let body = self.read_body(req.body).await?;
+                let master_seed = text(&body, "masterSeed");
                 let mnemonic = text(&body, "mnemonic");
                 let alias = text(&body, "alias");
                 if let Some(recover) = &self.options.recover_mnemonic {
-                    return recover(mnemonic, alias).await.map(Some);
+                    let secret = if !master_seed.is_empty() {
+                        master_seed
+                    } else {
+                        mnemonic
+                    };
+                    return recover(secret, alias).await.map(Some);
                 }
-                let claimed = value(
-                    node.claim_with_mnemonic(&mnemonic, &alias)
+                let claimed = if !master_seed.is_empty() {
+                    value(
+                        node.claim_with_seed(&master_seed, &alias)
+                            .await
+                            .map_err(node_error)?,
+                    )?
+                } else {
+                    value(
+                        node.claim_with_mnemonic(&mnemonic, &alias)
+                            .await
+                            .map_err(node_error)?,
+                    )?
+                };
+                broadcast(&self.sse, "update");
+                let identity = value(node.identity(false).await.map_err(node_error)?)?;
+                return Ok(Some(merge(claimed, identity)));
+            }
+        }
+        if path == "/v1/vault" || path.starts_with("/v1/vault/") {
+            // Covered by require_owner above.
+            let node = node
+                .clone()
+                .ok_or_else(|| HttpError::new(503, "Node still starting"))?;
+            if *method == Method::GET && path == "/v1/vault/status" {
+                return Ok(Some(value(node.vault_status().await)?));
+            }
+            if *method == Method::POST && path == "/v1/vault/passkey/challenge" {
+                let challenge: [u8; 32] = rand::random();
+                let salt: [u8; 32] = rand::random();
+                return Ok(Some(json!({
+                    "challengeHex": crate::protocol::hex_encode(&challenge),
+                    "saltHex": crate::protocol::hex_encode(&salt),
+                })));
+            }
+            if *method == Method::POST && path == "/v1/vault/setup" {
+                let body = self.read_body(req.body).await?;
+                let res = value(node.setup_vault(body).await.map_err(node_error)?)?;
+                broadcast(&self.sse, "update");
+                return Ok(Some(res));
+            }
+            if *method == Method::POST && path == "/v1/vault/unlock" {
+                let body = self.read_body(req.body).await?;
+                let res = value(node.unlock_vault(body).await.map_err(node_error)?)?;
+                broadcast(&self.sse, "update");
+                return Ok(Some(res));
+            }
+            if *method == Method::POST && path == "/v1/vault/lock" {
+                let st = value(node.lock_vault().await)?;
+                broadcast(&self.sse, "update");
+                return Ok(Some(st));
+            }
+            if *method == Method::POST && path == "/v1/vault/slots" {
+                let body = self.read_body(req.body).await?;
+                let slot = value(node.add_vault_slot(body).await.map_err(node_error)?)?;
+                broadcast(&self.sse, "update");
+                let vault = value(node.vault_status().await)?;
+                return Ok(Some(json!({ "slot": slot, "vault": vault })));
+            }
+            if *method == Method::DELETE
+                && let Some(id) = rest(path, "/v1/vault/slots/")
+            {
+                let force = query(url, "force").as_deref() == Some("1");
+                let res = value(
+                    node.remove_vault_slot(&percent_decode(&id), force)
                         .await
                         .map_err(node_error)?,
                 )?;
                 broadcast(&self.sse, "update");
-                let identity = value(node.identity(false).await.map_err(node_error)?)?;
-                return Ok(Some(merge(claimed, identity)));
+                let vault = value(node.vault_status().await)?;
+                return Ok(Some(merge(res, json!({ "vault": vault }))));
+            }
+        }
+        if path == "/v1/account" || path.starts_with("/v1/account/") {
+            // Covered by require_owner above.
+            let node = node
+                .clone()
+                .ok_or_else(|| HttpError::new(503, "Node still starting"))?;
+            if *method == Method::GET && path == "/v1/account/status" {
+                return Ok(Some(value(node.account_sync_status().await)?));
+            }
+            if *method == Method::GET && path == "/v1/account/state" {
+                return Ok(Some(value(
+                    node.account_state().await.map_err(node_error)?,
+                )?));
+            }
+            if *method == Method::PUT && path == "/v1/account/item" {
+                let body = self.read_body(req.body).await?;
+                let key = text(&body, "key");
+                let val = body.get("value").cloned().unwrap_or(Value::Null);
+                let res = value(node.account_put(&key, val).await.map_err(node_error)?)?;
+                broadcast(&self.sse, "update");
+                return Ok(Some(res));
+            }
+            if *method == Method::DELETE && path == "/v1/account/item" {
+                let key = match query(url, "key").filter(|k| !k.is_empty()) {
+                    Some(k) => k,
+                    None => {
+                        let body = self.read_body(req.body).await?;
+                        text(&body, "key")
+                    }
+                };
+                let res = value(node.account_delete(&key).await.map_err(node_error)?)?;
+                broadcast(&self.sse, "update");
+                return Ok(Some(res));
+            }
+        }
+        if path == "/v1/pair" || path.starts_with("/v1/pair/") {
+            // Covered by require_owner above.
+            let node = node
+                .clone()
+                .ok_or_else(|| HttpError::new(503, "Node still starting"))?;
+            let with_qr = |st: crate::node::api::PairStatus| -> Result<Value, HttpError> {
+                let qr = st
+                    .active
+                    .then(|| st.uri.as_deref().filter(|u| !u.is_empty()))
+                    .flatten()
+                    .map(crate::cast::qr::qr_svg);
+                let mut out = object(value(st)?);
+                if let Some(svg) = qr {
+                    out.insert("qrSvg".to_owned(), Value::String(svg));
+                }
+                Ok(Value::Object(out))
+            };
+            if *method == Method::GET && path == "/v1/pair/status" {
+                return Ok(Some(with_qr(node.pair_status().await)?));
+            }
+            if *method == Method::POST && path == "/v1/pair/start" {
+                let body = self.read_body(req.body).await?;
+                let opts = crate::node::api::PairStartOptions {
+                    ttl_ms: body.get("ttlMs").and_then(Value::as_u64),
+                    device_name: body
+                        .get("deviceName")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                };
+                let st = node.pair_start(opts).await.map_err(node_error)?;
+                broadcast(&self.sse, "update");
+                return Ok(Some(with_qr(st)?));
+            }
+            if *method == Method::POST && path == "/v1/pair/cancel" {
+                let st = node.pair_cancel().await;
+                broadcast(&self.sse, "update");
+                return Ok(Some(value(st)?));
+            }
+            if *method == Method::POST && path == "/v1/pair/approve" {
+                let body = self.read_body(req.body).await?;
+                let request_id = text(&body, "requestId");
+                let res = value(node.pair_approve(&request_id).await.map_err(node_error)?)?;
+                broadcast(&self.sse, "update");
+                let pair = value(node.pair_status().await)?;
+                return Ok(Some(merge(res, json!({ "pair": pair }))));
+            }
+            if *method == Method::POST && path == "/v1/pair/deny" {
+                let body = self.read_body(req.body).await?;
+                let request_id = text(&body, "requestId");
+                let res = value(node.pair_deny(&request_id).await.map_err(node_error)?)?;
+                broadcast(&self.sse, "update");
+                let pair = with_qr(node.pair_status().await)?;
+                return Ok(Some(merge(res, json!({ "pair": pair }))));
+            }
+            if *method == Method::POST && path == "/v1/pair/join" {
+                let body = self.read_body(req.body).await?;
+                let device_name = text(&body, "deviceName");
+                let opts = crate::node::api::PairJoinOptions {
+                    uri: body.get("uri").and_then(Value::as_str).map(str::to_owned),
+                    code: body.get("code").and_then(Value::as_str).map(str::to_owned),
+                    device_name: (!device_name.is_empty()).then(|| device_name.clone()),
+                    timeout_ms: body.get("timeoutMs").and_then(Value::as_u64),
+                    apply_now: Some(self.options.recover_mnemonic.is_none()),
+                };
+                let mut res = node.pair_join(opts).await.map_err(node_error)?;
+                if let Some(recover) = &self.options.recover_mnemonic
+                    && !res.master_seed.is_empty()
+                {
+                    let alias = if device_name.is_empty() {
+                        "Relay".to_owned()
+                    } else {
+                        device_name
+                    };
+                    let recover_res = recover(res.master_seed.clone(), alias).await;
+                    zeroize::Zeroize::zeroize(&mut res.master_seed);
+                    recover_res?;
+                } else {
+                    zeroize::Zeroize::zeroize(&mut res.master_seed);
+                }
+                broadcast(&self.sse, "update");
+                return Ok(Some(json!({
+                    "paired": true,
+                    "sasCode": res.sas_code,
+                    "channelKey": res.channel_key,
+                    "accountKey": res.account_key,
+                    "inviterName": res.inviter_name,
+                    "reopenNeeded": res.reopen_needed,
+                })));
             }
         }
         if path.starts_with("/v1/discover") {
@@ -1033,6 +1420,20 @@ impl<N: Node> Api<N> {
                 let body = self.read_body(req.body).await?;
                 return discover.browse(body).await.map(Some);
             }
+            if *method == Method::POST && path == "/v1/discover/watch" {
+                let body = self.read_body(req.body).await?;
+                return discover.watch(body).await.map(Some);
+            }
+            if *method == Method::POST && path == "/v1/discover/channel" {
+                let body = self.read_body(req.body).await?;
+                return discover.channel(body).await.map(Some);
+            }
+        }
+        if path.starts_with("/v1/external/") {
+            return self.external_route(req).await;
+        }
+        if path.starts_with("/v1/catalog/") {
+            return self.catalog_route(req).await;
         }
         if *method == Method::POST
             && path == "/v1/identify"
@@ -1195,6 +1596,9 @@ impl<N: Node> Api<N> {
             let body = self.read_body(req.body).await?;
             return self.remove_entries(&node, &body).await.map(Some);
         }
+        if path.starts_with("/v1/meta/") {
+            return self.meta_route(req, node.as_ref()).await;
+        }
         if *method == Method::GET && path == "/v1/sources" {
             let Some(node) = &node else {
                 let tracker = self
@@ -1319,13 +1723,18 @@ impl<N: Node> Api<N> {
                 .clone()
                 .ok_or_else(|| HttpError::new(503, "Node still starting"))?;
             let opened = node.open_uri(&uri, true).await.map_err(node_error)?;
-            let action = match &opened {
-                crate::node::api::OpenUri::Source { .. } => "source",
-                crate::node::api::OpenUri::Access { .. } => "access",
-                crate::node::api::OpenUri::Watch { .. } => "watch",
-            };
-            if action != "watch" {
-                self.sources_changed(&node).await;
+            match &opened {
+                crate::node::api::OpenUri::Source { .. }
+                | crate::node::api::OpenUri::Access { .. } => {
+                    self.sources_changed(&node).await;
+                }
+                crate::node::api::OpenUri::Meta { .. } => {
+                    if let Some(meta) = node.meta() {
+                        self.meta_sources_changed(&meta).await;
+                    }
+                    broadcast(&self.sse, "update");
+                }
+                crate::node::api::OpenUri::Watch { .. } => {}
             }
             return Ok(Some(value(opened)?));
         }
@@ -1496,6 +1905,57 @@ impl<N: Node> Api<N> {
                     .map(Some);
             }
         }
+        if let Some(chromecast) = self.chromecast()
+            && path.starts_with("/v1/chromecast/")
+        {
+            if *method == Method::GET && path == "/v1/chromecast/devices" {
+                return Ok(Some(json!({ "devices": chromecast.devices() })));
+            }
+            if *method == Method::POST && path == "/v1/chromecast/discover" {
+                let body = self.read_body(req.body).await?;
+                let timeout_ms = body.get("timeoutMs").and_then(Value::as_u64);
+                let devices = chromecast.discover(timeout_ms).await;
+                return Ok(Some(json!({ "devices": devices })));
+            }
+            if *method == Method::GET && path == "/v1/chromecast/status" {
+                return Ok(Some(chromecast.status().await));
+            }
+            if *method == Method::POST && path == "/v1/chromecast/play" {
+                let mut body = self.read_body(req.body).await?;
+                self.enrich_chromecast_play_body(&mut body);
+                let origin = Self::request_origin(req.headers, req.remote);
+                return chromecast
+                    .play(&body, origin.as_deref())
+                    .await
+                    .map(Some)
+                    .map_err(|err| {
+                        let code = err.status();
+                        let json_body = err.to_json_body();
+                        let msg = json_body
+                            .get("error")
+                            .and_then(Value::as_str)
+                            .unwrap_or("Chromecast playback failed")
+                            .to_owned();
+                        HttpError::with_body(code, msg, json_body)
+                    });
+            }
+            if *method == Method::POST && path == "/v1/chromecast/control" {
+                let body = self.read_body(req.body).await?;
+                return chromecast
+                    .control(&body)
+                    .await
+                    .map(Some)
+                    .map_err(|(code, msg)| HttpError::new(code, msg));
+            }
+            if *method == Method::POST && path == "/v1/chromecast/stop" {
+                let body = self.read_body(req.body).await?;
+                return chromecast
+                    .stop(&body)
+                    .await
+                    .map(Some)
+                    .map_err(|(code, msg)| HttpError::new(code, msg));
+            }
+        }
         if *method == Method::GET && path == "/manifest.json" {
             return Ok(Some(json!({
                 "id": "org.peartube.p2p",
@@ -1539,9 +1999,11 @@ impl<N: Node> Api<N> {
                 }
             }
             let host = req.headers.get(header::HOST).and_then(|v| v.to_str().ok());
+            let has_poster =
+                self.options.poster.is_some() || node.as_ref().is_some_and(|n| n.meta().is_some());
             let mut metas = Vec::with_capacity(seen.len());
             for (_, mut meta) in seen {
-                if self.options.poster.is_some()
+                if has_poster
                     && let Some(host) = host
                     && let Value::Object(map) = &mut meta
                     && let Some(id) = map.get("id").and_then(Value::as_str).map(str::to_owned)
@@ -1730,6 +2192,14 @@ impl<N: Node> Api<N> {
 
     /// The bytes of one request body, as the app parses it.
     async fn read_body(&self, body: &mut Option<Incoming>) -> Result<Value, HttpError> {
+        self.read_body_limited(body, MAX_BODY).await
+    }
+
+    async fn read_body_limited(
+        &self,
+        body: &mut Option<Incoming>,
+        max_bytes: usize,
+    ) -> Result<Value, HttpError> {
         let Some(mut incoming) = body.take() else {
             return Ok(Value::Object(Map::new()));
         };
@@ -1739,7 +2209,7 @@ impl<N: Node> Api<N> {
             let Some(chunk) = frame.data_ref() else {
                 continue;
             };
-            if data.len() + chunk.len() > MAX_BODY {
+            if data.len() + chunk.len() > max_bytes {
                 return Err(HttpError::new(413, "Body too large"));
             }
             data.extend_from_slice(chunk);
@@ -1754,6 +2224,134 @@ impl<N: Node> Api<N> {
         if let Some(changed) = &self.options.on_sources_changed {
             changed(node.list_sources().await);
         }
+    }
+
+    async fn meta_sources_changed(&self, meta: &crate::node::meta::MetaStore) {
+        if let Some(changed) = &self.options.on_meta_sources_changed {
+            changed(meta.list_sources()).await;
+        }
+    }
+
+    fn fallback_p2p_only(&self) -> bool {
+        self.options
+            .p2p_only_metadata
+            .as_ref()
+            .is_some_and(|flag| flag())
+    }
+
+    async fn legacy_art_route(
+        &self,
+        kind: &str,
+        tt: &str,
+        if_none_match: Option<&HeaderValue>,
+    ) -> Option<Response<Body>> {
+        let node = self.node();
+        let meta = node.as_ref().and_then(|n| n.meta());
+        let private_routing = node.as_ref().is_some_and(|n| n.private_routing());
+        let fallback_p2p = self.fallback_p2p_only();
+        let has_lookup = self.options.poster.is_some() || self.options.backdrop.is_some();
+        if meta.is_none() && !has_lookup && !private_routing && !fallback_p2p {
+            return None;
+        }
+        let is_backdrop = kind == "backdrop";
+        match crate::meta_http::try_serve_p2p_art(
+            meta.as_ref(),
+            tt,
+            is_backdrop,
+            private_routing,
+            fallback_p2p,
+            if_none_match,
+        )
+        .await
+        {
+            crate::meta_http::P2pArtResult::Served(response) => return Some(response),
+            crate::meta_http::P2pArtResult::NotFound { fail_closed: true } => {
+                return Some(error_response(StatusCode::NOT_FOUND));
+            }
+            crate::meta_http::P2pArtResult::NotFound { fail_closed: false } => {}
+        }
+        let lookup = if is_backdrop {
+            &self.options.backdrop
+        } else {
+            &self.options.poster
+        };
+        let art = match lookup {
+            Some(lookup) => lookup(tt.to_owned()).await,
+            None => None,
+        };
+        if let Some(location) = art.as_deref()
+            && let Some((mime, bytes)) = parse_data_url(location)
+        {
+            let len = bytes.len();
+            let mut response = full(Bytes::from(bytes));
+            let headers = response.headers_mut();
+            cors(headers);
+            headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
+            headers.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
+            headers.insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("max-age=86400"),
+            );
+            headers.insert(
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            );
+            return Some(response);
+        }
+        let redirect = art.filter(|location| {
+            is_http_link(location)
+                && location.bytes().all(|b| (0x20..=0x7e).contains(&b))
+                && HeaderValue::from_str(location).is_ok()
+        });
+        let mut response = Response::new(empty_body());
+        *response.status_mut() = if redirect.is_some() {
+            StatusCode::FOUND
+        } else {
+            StatusCode::NOT_FOUND
+        };
+        let headers = response.headers_mut();
+        cors(headers);
+        if let Some(location) = redirect
+            && let Ok(value) = HeaderValue::from_str(&location)
+        {
+            headers.insert(header::LOCATION, value);
+            headers.insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("max-age=86400"),
+            );
+        }
+        Some(response)
+    }
+
+    async fn meta_route(
+        &self,
+        req: &mut RequestContext<'_>,
+        node: Option<&Arc<N>>,
+    ) -> Result<Option<Value>, HttpError> {
+        let body = if *req.method == Method::POST && req.url.path() == "/v1/meta/sources" {
+            Some(self.read_body(req.body).await?)
+        } else if *req.method == Method::POST && req.url.path() == "/v1/meta/cache" {
+            Some(
+                self.read_body_limited(req.body, crate::meta_http::MAX_META_CACHE_BODY)
+                    .await?,
+            )
+        } else {
+            None
+        };
+        let notify = || broadcast(&self.sse, "update");
+        let ctx = crate::meta_http::MetaRouteCtx {
+            method: req.method,
+            url: req.url,
+            has_node: node.is_some(),
+            private_routing: node.is_some_and(|n| n.private_routing()),
+            meta: node.and_then(|n| n.meta()),
+            fallback_p2p_only: self.fallback_p2p_only(),
+            settings: self.settings.as_ref(),
+            on_meta_sources_changed: self.options.on_meta_sources_changed.as_ref(),
+            on_meta_source_removed: self.options.on_meta_source_removed.as_ref(),
+            notify_update: &notify,
+        };
+        crate::meta_http::handle_meta_api_route(&ctx, body).await
     }
 
     fn has_token(&self, headers: &HeaderMap) -> bool {
@@ -2078,6 +2676,279 @@ impl<N: Node> Api<N> {
         headers.insert(header::CONNECTION, HeaderValue::from_static("keep-alive"));
         response
     }
+
+    async fn external_stream_route(
+        &self,
+        method: &Method,
+        token: &str,
+        range: Option<&HeaderValue>,
+    ) -> Response<Body> {
+        let Some(external) = self.options.external.as_ref() else {
+            return json_response(
+                StatusCode::NOT_FOUND,
+                &json!({ "error": "External streaming unavailable on this peer" }),
+                false,
+            );
+        };
+        let range_str = range.and_then(|v| v.to_str().ok());
+        let proxied = external.proxy_stream(token, method, range_str).await;
+        let mut response = Response::new(proxied.body.into_http_body());
+        *response.status_mut() = status(proxied.status);
+        let headers = response.headers_mut();
+        cors(headers);
+        for (k, v) in proxied.headers {
+            if let (Ok(name), Ok(val)) = (
+                hyper::header::HeaderName::from_bytes(k.as_bytes()),
+                HeaderValue::from_str(&v),
+            ) {
+                headers.insert(name, val);
+            }
+        }
+        response
+    }
+
+    async fn discover_stream_route(
+        &self,
+        method: &Method,
+        token: &str,
+        range: Option<&HeaderValue>,
+    ) -> Response<Body> {
+        let Some(discover) = self.options.discover.as_ref() else {
+            return json_response(
+                StatusCode::NOT_FOUND,
+                &json!({ "error": "Discover streaming unavailable on this peer" }),
+                false,
+            );
+        };
+        let range_str = range.and_then(|v| v.to_str().ok());
+        let proxied = discover.stream(method, token, range_str).await;
+        let mut response = Response::new(proxied.body.into_http_body());
+        *response.status_mut() = status(proxied.status);
+        let headers = response.headers_mut();
+        cors(headers);
+        for (k, v) in proxied.headers {
+            if let (Ok(name), Ok(val)) = (
+                hyper::header::HeaderName::from_bytes(k.as_bytes()),
+                HeaderValue::from_str(&v),
+            ) {
+                headers.insert(name, val);
+            }
+        }
+        response
+    }
+
+    async fn discover_sub_route(&self, method: &Method, token: &str) -> Response<Body> {
+        let Some(discover) = self.options.discover.as_ref() else {
+            let mut response = Response::new(empty_body());
+            *response.status_mut() = StatusCode::NOT_FOUND;
+            cors(response.headers_mut());
+            return response;
+        };
+        let proxied = discover.subtitle(method, token).await;
+        let mut response = Response::new(proxied.body.into_http_body());
+        *response.status_mut() = status(proxied.status);
+        let headers = response.headers_mut();
+        cors(headers);
+        for (k, v) in proxied.headers {
+            if let (Ok(name), Ok(val)) = (
+                hyper::header::HeaderName::from_bytes(k.as_bytes()),
+                HeaderValue::from_str(&v),
+            ) {
+                headers.insert(name, val);
+            }
+        }
+        response
+    }
+
+    async fn external_route(
+        &self,
+        req: &mut RequestContext<'_>,
+    ) -> Result<Option<Value>, HttpError> {
+        let external =
+            self.options.external.as_ref().ok_or_else(|| {
+                HttpError::new(404, "External streaming unavailable on this peer")
+            })?;
+        let method = req.method;
+        let path = req.url.path();
+        if *method == Method::GET && path == "/v1/external/config" {
+            return Ok(Some(external.get_config()));
+        }
+        if *method == Method::PUT && path == "/v1/external/config" {
+            let body = self.read_body(req.body).await?;
+            let res = external.update_config(body).await?;
+            broadcast(&self.sse, "update");
+            return Ok(Some(res));
+        }
+        if *method != Method::POST {
+            return Ok(None);
+        }
+        let body = self.read_body(req.body).await?;
+        match path {
+            "/v1/external/test" => Ok(Some(value(external.test_target(body).await?)?)),
+            "/v1/external/search" => {
+                let mut res = external.search_streams(body).await?;
+                self.via_api(req.headers, req.remote, &mut res.peartube.library);
+                res.peartube_hits = crate::external::unified::format_peartube_hits(
+                    &res.peartube.library,
+                    &res.peartube.global,
+                );
+                Ok(Some(value(res)?))
+            }
+            "/v1/external/resolve" => {
+                let cid = text(&body, "candidateId");
+                Ok(Some(value(external.resolve_candidate(&cid).await?)?))
+            }
+            "/v1/external/refresh" => {
+                let tok = text(&body, "token");
+                let force = body.get("force").and_then(Value::as_bool).unwrap_or(true);
+                Ok(Some(value(external.refresh_stream(&tok, force).await?)?))
+            }
+            "/v1/external/play" => {
+                let mut play = external.resolve_play(body).await?;
+                if let crate::external::PlayResponse::PearTube {
+                    ref mut entry,
+                    ref mut stream_url,
+                    ..
+                } = play
+                {
+                    self.via_api(req.headers, req.remote, std::slice::from_mut(entry));
+                    *stream_url = entry.stream_url.clone();
+                }
+                Ok(Some(value(play)?))
+            }
+            "/v1/external/prewarm" => Ok(Some(value(external.prewarm_play(body).await)?)),
+            "/v1/external/save" => {
+                let origin = Self::request_origin(req.headers, req.remote);
+                let res = external
+                    .save_to_peartube_with_origin(body, origin.as_deref())
+                    .await?;
+                broadcast(&self.sse, "update");
+                Ok(Some(value(res)?))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    async fn catalog_route(&self, req: &RequestContext<'_>) -> Result<Option<Value>, HttpError> {
+        let external = self
+            .options
+            .external
+            .as_ref()
+            .ok_or_else(|| HttpError::new(404, "Catalog unavailable on this peer"))?;
+        if *req.method != Method::GET {
+            return Ok(None);
+        }
+        let path = req.url.path();
+        if path == "/v1/catalog/browse" {
+            let browse = crate::external::catalog::CatalogBrowseQuery {
+                media_type: query(req.url, "type").unwrap_or_default(),
+                list: query(req.url, "list")
+                    .or_else(|| query(req.url, "catalog"))
+                    .unwrap_or_default(),
+                genre: query(req.url, "genre").unwrap_or_default(),
+                query: query(req.url, "q")
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| query(req.url, "query").filter(|s| !s.is_empty()))
+                    .or_else(|| query(req.url, "search").filter(|s| !s.is_empty()))
+                    .unwrap_or_default(),
+                skip: query(req.url, "skip")
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(0),
+            };
+            return Ok(Some(value(external.browse_catalog(browse).await)?));
+        }
+        if let Some(raw_id) = path.strip_prefix("/v1/catalog/title/")
+            && !raw_id.is_empty()
+        {
+            let id = percent_decode(raw_id);
+            let type_hint = query(req.url, "type").unwrap_or_default();
+            return Ok(Some(value(external.title_detail(&id, &type_hint).await?)?));
+        }
+        Ok(None)
+    }
+    fn enrich_chromecast_play_body(&self, body: &mut Value) {
+        let Some(disc) = self.options.discover.as_ref() else {
+            return;
+        };
+        let Some(obj) = body.as_object_mut() else {
+            return;
+        };
+        if obj.contains_key("formats")
+            || obj.contains_key("streamingData")
+            || obj.contains_key("adaptiveFormats")
+        {
+            return;
+        }
+        let has_str = |k: &str| {
+            obj.get(k)
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty())
+        };
+        if has_str("contentType")
+            || has_str("mimeType")
+            || has_str("container")
+            || has_str("vcodec")
+            || has_str("video")
+            || has_str("acodec")
+            || has_str("audio")
+            || obj.get("hls").and_then(Value::as_bool) == Some(true)
+        {
+            return;
+        }
+        let has_title = has_str("title");
+        let raw_url = obj
+            .get("url")
+            .or_else(|| obj.get("mediaUrl"))
+            .or_else(|| obj.get("streamUrl"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let path_owned = Url::parse(raw_url)
+            .map(|u| u.path().to_owned())
+            .unwrap_or_else(|_| raw_url.split('?').next().unwrap_or(raw_url).to_owned());
+        let Some(tok) = discover_stream_token(&path_owned) else {
+            return;
+        };
+        let Some(meta) = disc.describe_stream_token(tok) else {
+            return;
+        };
+        obj.insert("contentType".to_owned(), Value::String(meta.content_type));
+        obj.insert("container".to_owned(), Value::String(meta.container));
+        obj.insert("hls".to_owned(), Value::Bool(meta.hls));
+        obj.insert("kind".to_owned(), Value::String(meta.kind));
+        if !meta.source.is_empty() {
+            obj.insert("source".to_owned(), Value::String(meta.source));
+        }
+        if let Some(v) = meta.video {
+            obj.insert("vcodec".to_owned(), Value::String(v));
+        } else {
+            obj.insert("vcodec".to_owned(), Value::String("none".to_owned()));
+        }
+        if let Some(a) = meta.audio {
+            obj.insert("acodec".to_owned(), Value::String(a));
+        }
+        if meta.height > 0 && !obj.contains_key("height") {
+            obj.insert("height".to_owned(), Value::from(meta.height));
+        }
+        if !has_title && !meta.title.is_empty() {
+            obj.insert("title".to_owned(), Value::String(meta.title));
+        }
+    }
+}
+
+fn external_stream_token(path: &str) -> Option<&str> {
+    let tok = path.strip_prefix("/v1/external/stream/")?;
+    (tok.len() == 48 && tok.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))).then_some(tok)
+}
+
+fn discover_stream_token(path: &str) -> Option<&str> {
+    let tok = path.strip_prefix("/v1/discover/stream/")?;
+    (tok.len() == 48 && tok.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))).then_some(tok)
+}
+
+fn discover_sub_token(path: &str) -> Option<&str> {
+    let tok = path.strip_prefix("/v1/discover/sub/")?;
+    (tok.len() == 48 && tok.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))).then_some(tok)
 }
 
 /// The parts of one request `route` reads.
@@ -2168,11 +3039,22 @@ fn is_owner_path(path: &str) -> bool {
     path == "/v1/settings"
         || path == "/v1/restart"
         || path.starts_with("/v1/identity")
-        || path.starts_with("/v1/discover")
+        || path.starts_with("/v1/vault")
+        || path.starts_with("/v1/account")
+        || path.starts_with("/v1/pair")
+        || (path.starts_with("/v1/discover")
+            && !path.starts_with("/v1/discover/stream/")
+            && !path.starts_with("/v1/discover/sub/"))
+        || (path.starts_with("/v1/external") && !path.starts_with("/v1/external/stream/"))
+        || path == "/v1/meta/sources"
+        || path.starts_with("/v1/meta/sources/")
 }
 
 fn is_write(method: &Method) -> bool {
-    matches!(*method, Method::POST | Method::PUT | Method::DELETE)
+    matches!(
+        *method,
+        Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+    )
 }
 
 fn is_local_host(raw: Option<&str>) -> bool {
@@ -2466,6 +3348,70 @@ fn art_match(path: &str) -> Option<(&'static str, &str)> {
         _ => return None,
     };
     crate::art::is_imdb_id(id).then_some((kind, id))
+}
+
+fn safe_raster_mime(mime: &str) -> Option<&'static str> {
+    const ALLOWED: [&str; 9] = [
+        "image/png",
+        "image/jpeg",
+        "image/jpg",
+        "image/webp",
+        "image/gif",
+        "image/avif",
+        "image/bmp",
+        "image/x-icon",
+        "image/vnd.microsoft.icon",
+    ];
+    ALLOWED
+        .iter()
+        .copied()
+        .find(|allowed| mime.eq_ignore_ascii_case(allowed))
+}
+
+fn has_valid_base64_shape(b64: &str) -> bool {
+    let mut data_len = 0usize;
+    let mut pad_len = 0usize;
+    for byte in b64.bytes() {
+        match byte {
+            b'\r' | b'\n' => {}
+            b'=' => pad_len += 1,
+            _ if pad_len > 0 => return false,
+            _ => data_len += 1,
+        }
+    }
+    data_len >= 2
+        && data_len % 4 != 1
+        && (pad_len == 0 || (pad_len <= 2 && (data_len + pad_len).is_multiple_of(4)))
+}
+
+fn parse_data_url(raw: &str) -> Option<(&'static str, Vec<u8>)> {
+    let prefix = raw.get(..5)?;
+    if !prefix.eq_ignore_ascii_case("data:") {
+        return None;
+    }
+    let rest = raw.get(5..)?;
+    let (meta, b64) = rest.split_once(',')?;
+    if b64.is_empty() || !has_valid_base64_shape(b64) {
+        return None;
+    }
+    let mut parts = meta.split(';');
+    let mime = safe_raster_mime(parts.next()?)?;
+    let params: Vec<&str> = parts.collect();
+    if !params
+        .last()
+        .is_some_and(|p| p.eq_ignore_ascii_case("base64"))
+    {
+        return None;
+    }
+    let is_param_byte = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'=' | b'.' | b'+' | b'-');
+    if params[..params.len() - 1]
+        .iter()
+        .any(|p| p.is_empty() || !p.bytes().all(is_param_byte))
+    {
+        return None;
+    }
+    let decoded = crate::node::hash_state::base64_decode(b64)?;
+    (!decoded.is_empty()).then_some((mime, decoded))
 }
 
 /// `/catalog/(movie|series)/<anything>.json`.
@@ -2781,4 +3727,28 @@ fn content_disposition(raw: &str, ext: &str) -> String {
         "attachment; filename=\"{ascii}\"; filename*=UTF-8''{}",
         encode_uri_component(&full)
     )
+}
+
+#[cfg(test)]
+mod discover_route_tests {
+    use super::*;
+
+    #[test]
+    fn discover_stream_and_sub_paths_are_exempt_from_owner_guard() {
+        let tok = "a".repeat(48);
+        let stream_path = format!("/v1/discover/stream/{tok}");
+        let sub_path = format!("/v1/discover/sub/{tok}");
+
+        assert!(!is_owner_path(&stream_path));
+        assert!(!is_owner_path(&sub_path));
+        assert_eq!(discover_stream_token(&stream_path), Some(tok.as_str()));
+        assert_eq!(discover_sub_token(&sub_path), Some(tok.as_str()));
+
+        assert!(is_owner_path("/v1/discover/watch"));
+        assert!(is_owner_path("/v1/discover/channel"));
+        assert!(is_owner_path("/v1/discover/creators"));
+        assert!(is_owner_path("/v1/discover/feed"));
+        assert!(is_owner_path("/v1/discover/browse"));
+        assert!(is_owner_path("/v1/discover/thumb/0123456789abcdef0123"));
+    }
 }

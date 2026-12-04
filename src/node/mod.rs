@@ -101,6 +101,23 @@ pub trait Node: Send + Sync + 'static {
     }
     /// `serveSearch(opts)`: answer global searches with the files `is_media` accepts, or stop.
     fn serve_search(&self, _is_media: Option<crate::search::IsMedia>) {}
+    /// `publishMagnets(records, strict)`: validate, normalize, deduplicate, and store public magnet records.
+    fn publish_magnets(
+        &self,
+        _records: Vec<crate::magnet_index::MagnetRecord>,
+        _strict: bool,
+    ) -> impl Future<Output = Result<crate::magnet_index::PublishStats, String>> + Send {
+        async { Err("Magnet index is not available".to_owned()) }
+    }
+    /// `searchMagnets(query)`: query PearTube's P2P public magnet index.
+    fn search_magnets(
+        &self,
+        _query: crate::magnet_index::MagnetQuery,
+    ) -> impl Future<Output = Result<Vec<crate::magnet_index::MagnetHit>, String>> + Send {
+        async { Err("Magnet index is not available".to_owned()) }
+    }
+    /// `serveMagnetIndex(enabled)`: enable or disable answering `peartube/magnet-index/v1` queries.
+    fn serve_magnet_index(&self, _enabled: bool) {}
     fn put(
         &self,
         meta: PutMeta,
@@ -181,6 +198,114 @@ pub trait Node: Send + Sync + 'static {
         &self,
         reveal_mnemonic: bool,
     ) -> impl Future<Output = Result<Identity, Self::Error>> + Send;
+    fn vault_status(&self) -> impl Future<Output = VaultStatus> + Send {
+        async {
+            VaultStatus {
+                configured: false,
+                locked: false,
+                channel_key: String::new(),
+                owner_public_key: String::new(),
+                seal_public_key: String::new(),
+                slots: Vec::new(),
+                pending_count: 0,
+            }
+        }
+    }
+    fn setup_vault(
+        &self,
+        _opts: Value,
+    ) -> impl Future<Output = Result<VaultSetupResult, String>> + Send {
+        async { Err("Vault is not available".to_owned()) }
+    }
+    fn unlock_vault(
+        &self,
+        _creds: Value,
+    ) -> impl Future<Output = Result<VaultUnlockResult, String>> + Send {
+        async { Err("Vault is not available".to_owned()) }
+    }
+    fn lock_vault(&self) -> impl Future<Output = VaultStatus> + Send {
+        self.vault_status()
+    }
+    fn add_vault_slot(
+        &self,
+        _slot_opts: Value,
+    ) -> impl Future<Output = Result<PublicVaultSlot, String>> + Send {
+        async { Err("Vault is not available".to_owned()) }
+    }
+    fn remove_vault_slot(
+        &self,
+        _id: &str,
+        _force: bool,
+    ) -> impl Future<Output = Result<VaultRemoveSlotResult, String>> + Send {
+        async { Err("Vault is not available".to_owned()) }
+    }
+    fn seal_pending(
+        &self,
+        _record: Value,
+    ) -> impl Future<Output = Result<VaultSealPendingResult, String>> + Send {
+        async { Err("Vault is not available".to_owned()) }
+    }
+    fn account_sync_status(&self) -> impl Future<Output = AccountSyncStatus> + Send {
+        async { AccountSyncStatus::default() }
+    }
+    fn account_state(&self) -> impl Future<Output = Result<AccountState, String>> + Send {
+        async { Err("Account sync is not available".to_owned()) }
+    }
+    fn account_put(
+        &self,
+        _key: &str,
+        _value: Value,
+    ) -> impl Future<Output = Result<AccountPutResult, String>> + Send {
+        async { Err("Account sync is not available".to_owned()) }
+    }
+    fn account_delete(
+        &self,
+        _key: &str,
+    ) -> impl Future<Output = Result<AccountDeleteResult, String>> + Send {
+        async { Err("Account sync is not available".to_owned()) }
+    }
+    fn account_claim_device(
+        &self,
+        _alias: &str,
+    ) -> impl Future<Output = Result<AccountClaimResult, String>> + Send {
+        async { Err("Account sync is not available".to_owned()) }
+    }
+    fn on_account_change(&self) -> watch::Receiver<u64> {
+        watch::channel(0u64).1
+    }
+    fn pair_start(
+        &self,
+        _opts: PairStartOptions,
+    ) -> impl Future<Output = Result<PairStatus, String>> + Send {
+        async { Err("Device pairing is not available".to_owned()) }
+    }
+    fn pair_cancel(&self) -> impl Future<Output = PairStatus> + Send {
+        async { PairStatus::default() }
+    }
+    fn pair_status(&self) -> impl Future<Output = PairStatus> + Send {
+        async { PairStatus::default() }
+    }
+    fn pair_approve(
+        &self,
+        _request_id: &str,
+    ) -> impl Future<Output = Result<PairApproveResult, String>> + Send {
+        async { Err("Device pairing is not available".to_owned()) }
+    }
+    fn pair_deny(
+        &self,
+        _request_id: &str,
+    ) -> impl Future<Output = Result<PairDenyResult, String>> + Send {
+        async { Err("Device pairing is not available".to_owned()) }
+    }
+    fn pair_join(
+        &self,
+        _opts: PairJoinOptions,
+    ) -> impl Future<Output = Result<PairJoinResult, String>> + Send {
+        async { Err("Device pairing is not available".to_owned()) }
+    }
+    fn on_pair_change(&self) -> watch::Receiver<u64> {
+        watch::channel(0u64).1
+    }
     fn grant_writer(
         &self,
         writer: &str,
@@ -192,11 +317,30 @@ pub trait Node: Send + Sync + 'static {
         writer: &str,
         purge_entries: bool,
     ) -> impl Future<Output = Result<Revoke, Self::Error>> + Send;
+    fn claim_with_seed(
+        &self,
+        master_seed: &str,
+        alias: &str,
+    ) -> impl Future<Output = Result<Claim, Self::Error>> + Send;
+    fn rename_writer(
+        &self,
+        writer: &str,
+        name: &str,
+    ) -> impl Future<Output = Result<Rename, Self::Error>> + Send;
     fn claim_with_mnemonic(
         &self,
         mnemonic: &str,
         alias: &str,
     ) -> impl Future<Output = Result<Claim, Self::Error>> + Send;
+    fn generate_recovery_phrase(&self, word_count: usize) -> RecoveryPhrase {
+        let (mnemonic, channel_key, account_key) =
+            crate::mnemonic::generate_recovery_phrase(word_count);
+        RecoveryPhrase {
+            mnemonic,
+            channel_key,
+            account_key,
+        }
+    }
     fn rotate_epoch(&self) -> impl Future<Output = Result<Epoch, Self::Error>> + Send;
     fn set_allowed_peers(
         &self,
@@ -228,16 +372,24 @@ pub trait Node: Send + Sync + 'static {
         lan: Option<Self::Lan>,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
     fn lan_stats(&self) -> impl Future<Output = Option<Value>> + Send;
+    fn meta(&self) -> Option<std::sync::Arc<meta::MetaStore>> {
+        None
+    }
     fn close(&self) -> impl Future<Output = Result<(), Self::Error>> + Send;
 }
 
+pub mod account;
 pub mod blobs;
 pub mod catalog;
 pub mod channel;
 pub mod core;
 pub mod factory;
 pub mod hash_state;
+pub mod meta;
+pub mod meta_helpers;
 pub mod network;
+pub mod pairing;
+pub mod replication;
 pub mod sources;
 pub mod storage;
 

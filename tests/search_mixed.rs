@@ -359,3 +359,138 @@ fn global_search_request_limits_match_js() {
         (reference["node"].clone(), reference["http"].clone())
     );
 }
+
+struct SearchLocalTestnet {
+    _udx: libudx::UdxRuntime,
+    tasks: Vec<tokio::task::JoinHandle<Result<(), peeroxide_dht::hyperdht::HyperDhtError>>>,
+    bootstrap: Value,
+}
+
+impl SearchLocalTestnet {
+    async fn start() -> Self {
+        let udx = libudx::UdxRuntime::new().expect("udx");
+        let mut tasks = Vec::new();
+        let mut config0 = peeroxide_dht::hyperdht::HyperDhtConfig::default();
+        config0.dht.bootstrap = Vec::new();
+        config0.dht.host = "127.0.0.1".to_owned();
+        config0.dht.port = 0;
+        config0.dht.firewalled = false;
+        let (task0, handle0, _) = peeroxide_dht::hyperdht::spawn(&udx, config0)
+            .await
+            .expect("testnet root");
+        let port0 = tokio::time::timeout(Duration::from_secs(5), handle0.local_port())
+            .await
+            .expect("port timeout")
+            .expect("port");
+        tasks.push(task0);
+        let root_addr = format!("127.0.0.1:{port0}");
+        let mut addrs = vec![root_addr.clone()];
+        for _ in 0..2 {
+            let mut cfg = peeroxide_dht::hyperdht::HyperDhtConfig::default();
+            cfg.dht.bootstrap = vec![root_addr.clone()];
+            cfg.dht.host = "127.0.0.1".to_owned();
+            cfg.dht.port = 0;
+            cfg.dht.firewalled = false;
+            let (task, handle, _) = peeroxide_dht::hyperdht::spawn(&udx, cfg)
+                .await
+                .expect("testnet node");
+            let port = tokio::time::timeout(Duration::from_secs(5), handle.local_port())
+                .await
+                .expect("port timeout")
+                .expect("port");
+            tasks.push(task);
+            addrs.push(format!("127.0.0.1:{port}"));
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        Self {
+            _udx: udx,
+            tasks,
+            bootstrap: json!(addrs),
+        }
+    }
+}
+
+impl Drop for SearchLocalTestnet {
+    fn drop(&mut self) {
+        for task in &self.tasks {
+            task.abort();
+        }
+    }
+}
+
+#[tokio::test]
+async fn stale_session_discovers_late_search_relay_after_refresh_cooldown() {
+    let testnet = SearchLocalTestnet::start().await;
+    let dir_a = tempfile::tempdir().expect("dir_a");
+    let dir_b = tempfile::tempdir().expect("dir_b");
+
+    let node_b = peartube_native::node::core::create_node(json!({
+        "storage": dir_b.path(),
+        "bootstrap": testnet.bootstrap,
+        "lanDiscovery": false,
+    }))
+    .await
+    .expect("node_b");
+
+    // Cold search before any relay joins opens SEARCH_TOPIC session and returns empty.
+    let cold = tokio::time::timeout(
+        Duration::from_secs(10),
+        node_b.search_global("stalker 1979", None, 20),
+    )
+    .await
+    .expect("cold search timeout")
+    .expect("cold search");
+    assert!(cold.is_empty());
+
+    // Late relay starts, publishes film, and enables serve_search.
+    let node_a = peartube_native::node::core::create_node(json!({
+        "storage": dir_a.path(),
+        "bootstrap": testnet.bootstrap,
+        "lanDiscovery": false,
+    }))
+    .await
+    .expect("node_a");
+    let mut film = vec![0u8; 512 * 1024 + 13];
+    film[..4].copy_from_slice(&[0x1a, 0x45, 0xdf, 0xa3]);
+    let published = node_a
+        .publish(
+            peartube_native::node::api::PutMeta {
+                id: "imdb:tt0079944".into(),
+                title: "Stalker (1979)".into(),
+                private_entry: None,
+                epoch: None,
+                store: None,
+                expected_size: Some(Some(film.len() as u64)),
+                extra: serde_json::Map::new(),
+            },
+            peartube_native::node::core::NodeSource::bytes(film),
+        )
+        .await
+        .expect("publish");
+    let key = format!(
+        "{}:{}",
+        published.announce.blobs, published.announce.blob.block_offset
+    );
+    node_a.serve_search(Some(Arc::new(move |held: &str| held == key)));
+
+    tokio::time::sleep(Duration::from_millis(2600)).await;
+    let hits = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let rows = node_b
+                .search_global("stalker 1979", None, 20)
+                .await
+                .expect("repeat search");
+            if !rows.is_empty() {
+                break rows;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    })
+    .await
+    .expect("stale session failed to discover late search relay");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0]["id"], "imdb:tt0079944");
+
+    let _ = node_b.close().await;
+    let _ = node_a.close().await;
+}

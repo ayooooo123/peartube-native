@@ -106,6 +106,7 @@ struct Inner {
     browse_host: Mutex<Option<Option<String>>>,
     local_receiver: Mutex<Option<Arc<Receiver>>>,
     active: Mutex<Option<Active>>,
+    stream_relay: super::stream_relay::CastStreamRelay,
     attempt: AtomicU64,
     serial: AtomicU64,
     closing: AtomicBool,
@@ -489,6 +490,50 @@ impl Inner {
             return Err(cast_error("P2P node is not started"));
         };
         let receiver_id = text(params, "receiverId");
+        let start_position_ms = params
+            .get("startPositionMs")
+            .map(state::num)
+            .unwrap_or(0.0)
+            .max(0.0);
+        let stream_url = text(params, "streamUrl").trim().to_owned();
+        if !stream_url.is_empty() {
+            if !super::stream_relay::is_http_stream_url(&stream_url) {
+                return Err(cast_error("Stream URL must start with http:// or https://"));
+            }
+            let magnet_url = if super::stream_relay::url_is_loopback(&stream_url) {
+                let lan_host = (self.get_lan_host)()
+                    .filter(|host| !host.trim().is_empty())
+                    .or_else(super::stream_relay::fallback_lan_host)
+                    .unwrap_or_default();
+                self.stream_relay.expose(&stream_url, &lan_host).await?
+            } else {
+                self.stream_relay.clear();
+                stream_url
+            };
+            let entry_key = text(params, "key");
+            let entry_id = text(params, "id");
+            let entry_title = text(params, "title");
+            let entry_size = params.get("size").map(state::num).unwrap_or(0.0).max(0.0);
+            let command = json!({
+                "action": "load",
+                "entry": {
+                    "key": if entry_key.is_empty() { "ext:stream" } else { entry_key.as_str() },
+                    "id": if entry_id.is_empty() { "ext" } else { entry_id.as_str() },
+                    "title": if entry_title.is_empty() { "PearTube Stream" } else { entry_title.as_str() },
+                    "size": entry_size,
+                    "sha256": ""
+                },
+                "magnetUrl": magnet_url,
+                "startPositionMs": start_position_ms
+            });
+            let result = self
+                .start_session(&receiver_id, command, Duration::from_secs(20))
+                .await;
+            if result.is_err() {
+                self.stream_relay.clear();
+            }
+            return result;
+        }
         let key = text(params, "key");
         let uri = text(params, "uri");
         let (item, raw) = self.resolve_entry_to_cast(&node, &key, &uri).await?;
@@ -500,15 +545,11 @@ impl Inner {
         if local || cached {
             node.warm(&raw).await;
         }
-        let start_position_ms = params
-            .get("startPositionMs")
-            .map(state::num)
-            .unwrap_or(0.0)
-            .max(0.0);
         let source = item
             .get("source")
             .map(state::text_value)
             .unwrap_or_default();
+        self.stream_relay.clear();
         let command = json!({
             "action": "load",
             "entry": {
@@ -580,6 +621,7 @@ impl Inner {
                 .as_ref()
                 .is_some_and(|session| session.serial == serial)
         {
+            self.stream_relay.clear();
             self.close_active_transport();
         }
         self.emit_change();
@@ -590,6 +632,7 @@ impl Inner {
         if stop_playback && lock(&self.active).is_some() {
             let _ = self.cast_control(&json!({ "action": "stop" })).await;
         }
+        self.stream_relay.clear();
         self.close_active_transport();
         self.emit_change();
         Ok(self.status())
@@ -771,6 +814,7 @@ impl CastController {
                 browse_host: Mutex::new(None),
                 local_receiver: Mutex::new(None),
                 active: Mutex::new(None),
+                stream_relay: super::stream_relay::CastStreamRelay::new(),
                 attempt: AtomicU64::new(0),
                 serial: AtomicU64::new(0),
                 closing: AtomicBool::new(false),
@@ -864,6 +908,7 @@ impl CastController {
         if self.inner.closing.swap(true, Ordering::AcqRel) {
             return;
         }
+        self.inner.stream_relay.close().await;
         self.inner.close_active_transport();
         if let Some(previous) = lock(&self.inner.browse).take() {
             previous.stop();

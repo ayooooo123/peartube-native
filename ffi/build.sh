@@ -21,9 +21,12 @@ repo=$(cd "$(dirname "$0")/.." && pwd)
 us=$(printf '\037')
 cargo_home=${CARGO_HOME:-$HOME/.cargo}
 # No build-machine paths in panic messages or debug info: the libraries are published.
+workspace=$(dirname "$repo")
 remap="--remap-path-prefix=$HOME=~"
+remap="$remap${us}--remap-path-prefix=$workspace=~/src"
 remap="$remap${us}--remap-path-prefix=$cargo_home/registry=~/.cargo/registry"
 remap="$remap${us}--remap-path-prefix=$cargo_home/git=~/.cargo/git"
+c_remap="-ffile-prefix-map=$HOME=~ -ffile-prefix-map=$workspace=~/src -ffile-prefix-map=$cargo_home=~/.cargo"
 
 # Builds for one hyphenated triple need that triple's dashes as underscores in
 # CC_/CXX_/AR_ and upper-cased in CARGO_TARGET_<triple>_LINKER.
@@ -75,6 +78,9 @@ case "$target" in
   darwin-arm64)
     triple=aarch64-apple-darwin
     asset=peartube_native_ffi-darwin-arm64.dylib
+    # Match desktop/bundle.sh's LSMinimumSystemVersion (13.0) so ld emits chained fixups
+    # and properly 8-byte-aligns LC_SYMTAB.stroff even when nindirectsyms is odd.
+    export MACOSX_DEPLOYMENT_TARGET=13.0
     # The host loads it from the app bundle as lib<name>.dylib, under @rpath.
     rustflags="-Clink-arg=-Wl,-install_name,@rpath/libpeartube_native_ffi.dylib,-dead_strip"
     built=$repo/target/$triple/$dir/libpeartube_native_ffi.dylib
@@ -89,8 +95,16 @@ esac
 export CARGO_ENCODED_RUSTFLAGS="$rustflags${us}--cfg${us}chacha20_force_neon${us}$remap"
 # RocksDB's own release builds pass -fno-rtti (its CMake default) and its code asks for no
 # type information without ROCKSDB_USE_RTTI; librocksdb-sys leaves the compiler's default on,
-# which is 0.2 MB of type records nothing reads.
-export "CXXFLAGS_$(env_name "$triple")=-fno-rtti"
+# which is 0.2 MB of type records nothing reads. Remap C/C++ file/debug prefixes too so
+# unstripped dev assets (e.g. android-arm64-dev) never embed build-machine paths.
+# Explicitly pin --target=aarch64-linux-android29 on Android so compiler-cache shims
+# (whose basename is not *android29-clang*) cannot let cc-rs downgrade __ANDROID_API__ to 21.
+target_flag=""
+case "$target" in
+  android-arm64|android-arm64-dev) target_flag="--target=aarch64-linux-android29 " ;;
+esac
+export "CFLAGS_$(env_name "$triple")=${target_flag}$c_remap"
+export "CXXFLAGS_$(env_name "$triple")=${target_flag}-fno-rtti $c_remap"
 # Only the shared library is asked for. Cargo skips LTO for a target that also emits an rlib
 # (ffi/Cargo.toml keeps `rlib` for tests/abi.rs), so `cargo build` would link the release
 # asset without the profile's LTO. --target-dir: with CARGO_TARGET_DIR set, cargo built
@@ -98,15 +112,15 @@ export "CXXFLAGS_$(env_name "$triple")=-fno-rtti"
 cargo rustc --manifest-path "$repo/Cargo.toml" --target-dir "$repo/target" -p peartube-native-ffi \
   --lib --crate-type cdylib --profile "$profile" --target "$triple"
 
-# The asset's whole ABI is six pt_ functions. Reads nm's defined, exported symbols and fails on
-# any other count or name: a dependency that exports C symbols of its own (the Soulseek client
-# does, for its addon) would have them exported from this library too.
+# The asset's whole ABI is eight pt_ functions (v1 + v2 bytes API). Reads nm's defined, exported
+# symbols and fails on any other count or name: a dependency that exports C symbols of its own
+# (the Soulseek client does, for its addon) would have them exported from this library too.
 only_pt_exports() {
   awk -v asset="$asset" '
     { count++; if ($NF !~ /^_?pt_/) other = other " " $NF }
     END {
-      if (count == 6 && other == "") exit 0
-      print asset ": exports are not the six pt_ symbols alone (" count " symbols;" other ")" > "/dev/stderr"
+      if (count == 8 && other == "") exit 0
+      print asset ": exports are not the eight pt_ symbols alone (" count " symbols;" other ")" > "/dev/stderr"
       exit 1
     }'
 }
@@ -127,12 +141,16 @@ case "$target" in
     [ "$(otool -D "$out/$asset" | sed -n 2p)" = "@rpath/libpeartube_native_ffi.dylib" ] ||
       { echo "$asset: install name is not @rpath/libpeartube_native_ffi.dylib" >&2; exit 1; }
     nm -gU "$out/$asset" | only_pt_exports
+    stroff=$(otool -l "$out/$asset" | awk '/stroff/ { print $2; exit }')
+    [ -n "$stroff" ] && [ $((stroff % 8)) -eq 0 ] ||
+      { echo "$asset: LC_SYMTAB stroff ($stroff) is not 8-byte aligned" >&2; exit 1; }
     ;;
 esac
 
 # Home paths must not reach a published artifact.
 if strings "$out/$asset" | grep -Eq '/(Users|home)/'; then
   echo "$asset: contains a build-machine path" >&2
+  strings "$out/$asset" | grep -E '/(Users|home)/' | head -n 5 >&2
   exit 1
 fi
 

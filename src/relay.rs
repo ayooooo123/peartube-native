@@ -24,6 +24,12 @@ use crate::app_settings::{js_string, js_truthy};
 use crate::cast::adapters::NodePeer;
 use crate::cast::traits::CastPeer;
 use crate::cast::{CastController, ControllerOptions};
+use crate::external::bridge::{
+    CoreExternalAcquirer, CoreExternalNode, ExternalHttpOpen, LiveExternalSettings,
+};
+use crate::external::store::ExternalStore;
+use crate::external::torrent::open_embedded_torrent_resolver;
+use crate::external::{ExternalAcquirer, ExternalHost, ExternalNode, ExternalOptions};
 use crate::http::{self, Api, ApiServer, BlobAddr, HttpError, Options};
 use crate::mirror::{
     ArtFeed, ArtPictures, LocalMirrorFiles, MirrorConfig, MirrorHost, MirrorOptions,
@@ -54,9 +60,12 @@ struct Open {
     /// `mirrorStarting`: true once the host's start runs have ended, or a close has ended them.
     started: tokio::sync::watch::Receiver<bool>,
     changes: tokio::task::JoinHandle<()>,
+    account_sync: tokio::task::JoinHandle<()>,
     replication: Replication,
     /// The files global search may offer.
     media_check: Arc<crate::media_check::MediaCheck>,
+    /// Background auto-mirror metadata task, aborted in `close_locked`.
+    auto_mirror: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
 }
 
 /// `p2p-replicate` and the traffic gate whose `peersBusy` it waits on.
@@ -93,6 +102,9 @@ struct Inner {
     extra: Arc<Mutex<Value>>,
     /// `privateGuard`: the forwarder for other peers' private routing, with the settings it runs.
     guard: Arc<Mutex<Option<(String, PrivateGuard)>>>,
+    p2p_only_metadata: Arc<AtomicBool>,
+    external: Arc<ExternalHost>,
+    external_settings: Arc<LiveExternalSettings>,
     retry_pending: AtomicBool,
     shutdown_state: AtomicU8,
 }
@@ -118,6 +130,8 @@ impl Relay {
         let settings = Settings::new(&storage, env.clone());
         let cinemeta = text(&settings.get("cinemetaUrl"));
         let channel = text(&settings.get("channel"));
+        let p2p_only_metadata =
+            Arc::new(AtomicBool::new(js_truthy(&settings.get("p2pOnlyMetadata"))));
         let settings = Arc::new(tokio::sync::Mutex::new(settings));
         let ubit_config = env
             .get("UBIT_CONFIG_DIR")
@@ -140,8 +154,114 @@ impl Relay {
             env.get("PEARTUBE_ALLOW_PRIVATE_URLS").map(String::as_str),
             Some("1" | "true")
         );
+        let private_routing = js_truthy(&settings.lock().await.get("privateRouting"));
+        let initial_torrent_cfg = ExternalStore::open(&storage).get().torrent;
+        let torrent_resolver =
+            open_embedded_torrent_resolver(&storage, &initial_torrent_cfg, private_routing)
+                .await
+                .map_err(|e| format!("torrent engine: {e}"))?;
+        let external_settings =
+            LiveExternalSettings::new(p2p_only_metadata.clone(), cinemeta.clone());
         let relay = Arc::new_cyclic(|weak: &std::sync::Weak<Inner>| {
             let weak = weak.clone();
+            let external = ExternalHost::open(ExternalOptions {
+                storage: storage.clone(),
+                node: {
+                    let weak = weak.clone();
+                    Arc::new(move || {
+                        weak.upgrade()
+                            .and_then(|inner| inner.api.node())
+                            .map(|n| Arc::new(CoreExternalNode(n)) as Arc<dyn ExternalNode>)
+                    })
+                },
+                acquirer: {
+                    let weak = weak.clone();
+                    Arc::new(move || {
+                        weak.upgrade().and_then(|inner| {
+                            inner
+                                .acquirer
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .clone()
+                                .map(|a| {
+                                    Arc::new(CoreExternalAcquirer(a)) as Arc<dyn ExternalAcquirer>
+                                })
+                        })
+                    })
+                },
+                settings: external_settings.clone(),
+                native_torrent_resolver: Some(torrent_resolver),
+                allow_private_urls,
+                onchange: Some({
+                    let weak = weak.clone();
+                    Arc::new(move || {
+                        if let Some(inner) = weak.upgrade() {
+                            Relay(inner).notify("update");
+                        }
+                    })
+                }),
+            });
+            let discover = crate::discover::DiscoverHost::open(
+                &storage,
+                allow_private_urls,
+                {
+                    let weak = weak.clone();
+                    Arc::new(move || weak.upgrade().and_then(|inner| inner.api.node()))
+                },
+                {
+                    let weak = weak.clone();
+                    Arc::new(move || {
+                        weak.upgrade().and_then(|inner| {
+                            inner
+                                .mirror
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .clone()
+                        })
+                    })
+                },
+            );
+            let chromecast_direct: crate::cast::chromecast::DirectUrlResolver = {
+                let ext = external.clone();
+                let disc = discover.clone();
+                Arc::new(move |raw_url: &str| {
+                    let path_owned = url::Url::parse(raw_url)
+                        .map(|u| u.path().to_owned())
+                        .unwrap_or_else(|_| {
+                            raw_url.split('?').next().unwrap_or(raw_url).to_owned()
+                        });
+                    let path = path_owned.as_str();
+                    if let Some(tok) = path.strip_prefix("/v1/external/stream/") {
+                        let (url, filename, _size) = ext.direct_stream_info(tok)?;
+                        let ct = crate::external::proxy::guess_content_type(&filename).to_owned();
+                        return Some(crate::cast::chromecast::DirectStreamInfo {
+                            url,
+                            content_type: Some(ct),
+                            filename: Some(filename),
+                            is_hls: false,
+                            ..Default::default()
+                        });
+                    }
+                    if let Some(tok) = path.strip_prefix("/v1/discover/stream/") {
+                        let meta = disc.describe_stream_token(tok)?;
+                        return Some(crate::cast::chromecast::DirectStreamInfo {
+                            url: meta.url.unwrap_or_default(),
+                            content_type: (!meta.content_type.is_empty())
+                                .then_some(meta.content_type),
+                            filename: None,
+                            is_hls: meta.hls,
+                            container: (!meta.container.is_empty()).then_some(meta.container),
+                            vcodec: meta.video,
+                            acodec: meta.audio,
+                            height: (meta.height > 0).then_some(meta.height),
+                            title: (!meta.title.is_empty()).then_some(meta.title),
+                            source: (!meta.source.is_empty()).then_some(meta.source),
+                            kind: (!meta.kind.is_empty()).then_some(meta.kind),
+                        });
+                    }
+                    None
+                })
+            };
             let jobs_file = storage.join("jobs.json");
             let options = Options {
                 api_token: env
@@ -235,6 +355,32 @@ impl Relay {
                         }
                     })
                 }),
+                p2p_only_metadata: Some({
+                    let flag = p2p_only_metadata.clone();
+                    Arc::new(move || flag.load(Ordering::Acquire))
+                }),
+                on_meta_sources_changed: Some({
+                    let storage = storage.clone();
+                    let settings = settings.clone();
+                    Arc::new(move |list| {
+                        let storage = storage.clone();
+                        let settings = settings.clone();
+                        Box::pin(async move {
+                            if let Some(saved) =
+                                crate::node::meta_helpers::load_meta_channel(&storage)
+                                && !list.iter().any(|s| s.key == saved.key)
+                            {
+                                let _ = std::fs::remove_file(storage.join("meta-channel.json"));
+                            }
+                            let keys: Vec<String> = list.into_iter().map(|s| s.key).collect();
+                            let _ = settings
+                                .lock()
+                                .await
+                                .update(&json!({ "metaSources": keys }));
+                        })
+                    })
+                }),
+                on_meta_source_removed: None,
                 poster: Some(http::cinemeta_lookup_with(
                     &cinemeta,
                     http::Art::Poster,
@@ -252,26 +398,13 @@ impl Relay {
                 acquirer: Some(Arc::new(AcquirerBridge(weak.clone()))),
                 mirror: Some(Arc::new(MirrorBridge(weak.clone()))),
                 cast: None,
-                discover: Some(crate::discover::DiscoverHost::open(
-                    &storage,
-                    allow_private_urls,
-                    {
-                        let weak = weak.clone();
-                        Arc::new(move || weak.upgrade().and_then(|inner| inner.api.node()))
-                    },
-                    {
-                        let weak = weak.clone();
-                        Arc::new(move || {
-                            weak.upgrade().and_then(|inner| {
-                                inner
-                                    .mirror
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .clone()
-                            })
-                        })
-                    },
+                chromecast: Some(Arc::new(
+                    crate::cast::chromecast::ChromecastManager::with_direct_resolver(
+                        chromecast_direct,
+                    ),
                 )),
+                discover: Some(discover),
+                external: Some(external.clone()),
             };
             Inner {
                 env: env.clone(),
@@ -287,6 +420,9 @@ impl Relay {
                 cast_host: cast_host.clone(),
                 extra: extra.clone(),
                 guard: guard.clone(),
+                p2p_only_metadata: p2p_only_metadata.clone(),
+                external,
+                external_settings,
                 retry_pending: AtomicBool::new(false),
                 shutdown_state: AtomicU8::new(RUNNING),
             }
@@ -385,6 +521,7 @@ impl Relay {
         let mut open = self.0.open.lock().await;
         self.close_locked(&mut open, host.as_ref()).await;
         self.stop_guard().await;
+        self.0.external.shutdown().await;
         // Still holding the node lock: nothing that arrives behind this stop may reopen storage.
         self.0.shutdown_state.store(STOPPED, Ordering::SeqCst);
     }
@@ -448,7 +585,12 @@ impl Relay {
     }
 
     async fn stop_guard(&self) {
-        let running = self.0.guard.lock().unwrap().take();
+        let running = self
+            .0
+            .guard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
         if let Some((_, guard)) = running {
             let _ = guard.close().await;
         }
@@ -502,15 +644,26 @@ impl Relay {
             Value::Array(items) if !items.is_empty() => Value::Array(items),
             _ => Value::Null,
         };
+        let p2p_only_meta = js_truthy(&cfg("p2pOnlyMetadata"));
+        self.0
+            .p2p_only_metadata
+            .store(p2p_only_meta, Ordering::Release);
+        let vault_key = crate::vault::read_relay_env_vmk(&self.0.env).map_err(|e| e.to_string())?;
         let mut options = json!({
             "storage": self.0.storage.display().to_string(),
             "keyPair": relay_key_pair_seed(&self.0.storage)?,
             "tracker": non_empty(text(&cfg("channel"))),
+            "vaultKey": non_empty(vault_key),
             "sources": self.saved_sources(),
             "allowedPeers": list("allowedPeers"),
             // The blob server stays on loopback; clients stream through /v1/blob on the API port.
             "privateRouting": js_truthy(&cfg("privateRouting")),
+            "shareMagnetIndex": self.0.external.capabilities().p2p_magnet_index
+                && !js_truthy(&cfg("privateRouting")),
             "relayThrough": list("relayThrough"),
+            "metaSources": cfg("metaSources"),
+            "p2pOnlyMetadata": p2p_only_meta,
+            "seedFullMetadata": js_truthy(&cfg("seedFullMetadata")),
             // A relay's job: announce the complete copies it caches, not only what it published.
             "announceCache": true,
         });
@@ -586,6 +739,9 @@ impl Relay {
             "privateRouting": node.private_routing(),
         });
         self.0.api.set_node(node.clone());
+        if let Some(saved_local) = crate::node::meta_helpers::load_meta_channel(&self.0.storage) {
+            let _ = node.meta().add_source(&saved_local.key, None).await;
+        }
         let sources = node.list_sources().await;
         if let Err(error) = self.sync_directory(&node, &sources).await {
             log("directory sync failed", json!({ "error": error }));
@@ -604,15 +760,18 @@ impl Relay {
             Arc::new(UbitPages {
                 ubit: ubit_bin(&self.0.env),
             }),
-            Arc::new(HyperHttp {
-                allow_private_urls: matches!(
-                    self.0
-                        .env
-                        .get("PEARTUBE_ALLOW_PRIVATE_URLS")
-                        .map(String::as_str),
-                    Some("1" | "true")
-                ),
-            }),
+            Arc::new(ExternalHttpOpen::new(
+                Arc::downgrade(&self.0.external),
+                HyperHttp {
+                    allow_private_urls: matches!(
+                        self.0
+                            .env
+                            .get("PEARTUBE_ALLOW_PRIVATE_URLS")
+                            .map(String::as_str),
+                        Some("1" | "true")
+                    ),
+                },
+            )),
             Arc::new(NodeStreams),
             Arc::new(OsRandom),
             AcquireOptions {
@@ -769,14 +928,28 @@ impl Relay {
                 kick.notify_one();
             }
         });
+        self.0.external.sync_from_account().await;
+        self.0.external.apply_torrent_config().await;
+        let mut acc_rx = node.on_account_change();
+        let ext_sync = self.0.external.clone();
+        let account_sync = tokio::spawn(async move {
+            while acc_rx.changed().await.is_ok() {
+                ext_sync.sync_from_account().await;
+            }
+        });
+        let auto_mirror: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>> =
+            Arc::new(Mutex::new(None));
+        self.trigger_auto_mirror_metadata(&node, &auto_mirror).await;
         *open = Some(Open {
             node,
             acquirer,
             mirror,
             started,
             changes,
+            account_sync,
             replication,
             media_check,
+            auto_mirror,
         });
         self.notify("update");
         Ok(())
@@ -848,12 +1021,17 @@ impl Relay {
             mirror,
             started,
             changes,
+            account_sync,
             replication,
             media_check: _,
+            auto_mirror,
         }) = open.take()
         else {
             return;
         };
+        if let Some(handle) = auto_mirror.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            handle.abort();
+        }
         if !stopped_host.is_some_and(|host| Arc::ptr_eq(host, &mirror)) {
             mirror.close().await;
         }
@@ -872,6 +1050,7 @@ impl Relay {
         *self.0.acquirer.lock().unwrap() = None;
         acquirer.close();
         changes.abort();
+        account_sync.abort();
         self.0.api.clear_node();
         self.0.api.set_blob(None);
         if let Err(error) = node.close().await {
@@ -944,6 +1123,7 @@ impl Relay {
             current.mirror.clone(),
         );
         let media_check = current.media_check.clone();
+        let auto_mirror = current.auto_mirror.clone();
         let started = current.started.clone();
         let (replicator, kick) = (
             current.replication.replicator.clone(),
@@ -972,6 +1152,13 @@ impl Relay {
         if has(&["directory"]) {
             let sources = node.list_sources().await;
             self.sync_directory(&node, &sources).await?;
+        }
+        self.apply_meta_settings(&node, &changed, &auto_mirror)
+            .await;
+        if has(&["cinemetaUrl"]) {
+            self.0
+                .external_settings
+                .set_cinemeta_url(&text(&self.cfg("cinemetaUrl").await));
         }
         // `await mirrorStarting`: these changes go to the plugins, which must have started.
         let convert = has(&["rechunk"]) && js_truthy(&self.cfg("rechunk").await);
@@ -1046,31 +1233,66 @@ impl Relay {
         Ok(())
     }
 
-    async fn recover_mnemonic(&self, mnemonic: String, alias: String) -> Result<Value, HttpError> {
+    async fn recover_mnemonic(
+        &self,
+        mut secret: String,
+        alias: String,
+    ) -> Result<Value, HttpError> {
+        use zeroize::Zeroize;
         let node = self
             .0
             .api
             .node()
             .ok_or_else(|| HttpError::new(503, "Node still starting"))?;
-        let claim = node
-            .claim_with_mnemonic(&mnemonic, &alias)
-            .await
-            .map_err(|e| HttpError::new(400, e.to_string()))?;
+        let mut trimmed = secret.trim().to_lowercase();
+        let is_seed = crate::protocol::is_hex64(&trimmed);
+        let claim = if is_seed {
+            node.claim_with_seed(&trimmed, &alias)
+                .await
+                .map_err(|e| HttpError::new(400, e.to_string()))
+        } else {
+            node.claim_with_mnemonic(&secret, &alias)
+                .await
+                .map_err(|e| HttpError::new(400, e.to_string()))
+        };
+        let claim = match claim {
+            Ok(claim) => claim,
+            Err(err) => {
+                trimmed.zeroize();
+                secret.zeroize();
+                return Err(err);
+            }
+        };
         if claim.reopen_needed {
             // Finish reopening if the client leaves. The later claim may need a peer;
             // leave that wait with the request so it can release the identity lock.
             let patch = json!({ "channel": claim.channel });
             let relay = self.clone();
-            http::finish_node_change(async move {
+            let reopen = http::finish_node_change(async move {
                 let _ = relay.0.settings.lock().await.update(&patch);
                 relay.reopen().await
             })
-            .await?
-            .map_err(|e| HttpError::new(500, e))?;
+            .await;
+            let reopen = match reopen {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(e)) => Err(HttpError::new(500, e)),
+                Err(e) => Err(e),
+            };
+            if let Err(err) = reopen {
+                trimmed.zeroize();
+                secret.zeroize();
+                return Err(err);
+            }
             if let Some(node) = self.0.api.node() {
-                let _ = node.claim_with_mnemonic(&mnemonic, &alias).await;
+                if is_seed {
+                    let _ = node.claim_with_seed(&trimmed, &alias).await;
+                } else {
+                    let _ = node.claim_with_mnemonic(&secret, &alias).await;
+                }
             }
         }
+        trimmed.zeroize();
+        secret.zeroize();
         self.notify("update");
         match self.0.api.node() {
             Some(node) => node
@@ -1211,6 +1433,139 @@ impl Relay {
             .cloned()
             .unwrap_or_else(|| self.0.storage.join("ubit").display().to_string())
     }
+
+    async fn apply_meta_settings(
+        &self,
+        node: &Arc<CoreNode>,
+        changed: &[String],
+        auto_mirror: &Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    ) {
+        let has = |keys: &[&str]| changed.iter().any(|key| keys.contains(&key.as_str()));
+        if has(&["metaSources"]) {
+            let meta = node.meta();
+            let want: std::collections::HashSet<String> = strings(&self.cfg("metaSources").await)
+                .into_iter()
+                .collect();
+            for src in meta.list_sources() {
+                if !want.contains(&src.key) && !src.writable {
+                    let _ = meta.remove_source(&src.key).await;
+                }
+            }
+            for key in want {
+                let _ = meta.add_source(&key, None).await;
+            }
+        }
+        if has(&["p2pOnlyMetadata"]) {
+            let p2p_only = js_truthy(&self.cfg("p2pOnlyMetadata").await);
+            self.0.p2p_only_metadata.store(p2p_only, Ordering::Release);
+            node.meta().set_p2p_only(p2p_only);
+        }
+        if has(&["seedFullMetadata"]) {
+            let seed_full = js_truthy(&self.cfg("seedFullMetadata").await);
+            node.meta().set_seed_full(seed_full);
+        }
+        if has(&["autoMirrorMetadata", "p2pOnlyMetadata"])
+            && js_truthy(&self.cfg("autoMirrorMetadata").await)
+        {
+            self.trigger_auto_mirror_metadata(node, auto_mirror).await;
+        }
+    }
+
+    async fn trigger_auto_mirror_metadata(
+        &self,
+        node: &Arc<CoreNode>,
+        slot: &Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    ) {
+        if self.running().is_err() {
+            return;
+        }
+        if !js_truthy(&self.cfg("autoMirrorMetadata").await)
+            || js_truthy(&self.cfg("privateRouting").await)
+            || js_truthy(&self.cfg("p2pOnlyMetadata").await)
+        {
+            return;
+        }
+        let cinemeta_url = text(&self.cfg("cinemetaUrl").await);
+        let allow_private = matches!(
+            self.0
+                .env
+                .get("PEARTUBE_ALLOW_PRIVATE_URLS")
+                .map(String::as_str),
+            Some("1" | "true")
+        );
+        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.as_ref().is_some_and(|handle| !handle.is_finished()) {
+            return;
+        }
+        let relay = self.clone();
+        let node = node.clone();
+        *guard = Some(tokio::spawn(async move {
+            if let Err(error) =
+                run_auto_mirror_metadata(&relay, &node, cinemeta_url, allow_private).await
+            {
+                log("auto-mirror metadata failed", json!({ "error": error }));
+            }
+        }));
+    }
+}
+
+async fn run_auto_mirror_metadata(
+    relay: &Relay,
+    node: &Arc<CoreNode>,
+    cinemeta_url: String,
+    allow_private: bool,
+) -> Result<(), String> {
+    let meta = node.meta().clone();
+    let mut meta_key = crate::node::meta_helpers::load_meta_channel(&relay.0.storage)
+        .map(|saved| saved.key)
+        .unwrap_or_default();
+    let mut writable = false;
+    if !meta_key.is_empty()
+        && let Ok(src) = meta.add_source(&meta_key, None).await
+    {
+        writable = src.writable;
+    }
+    if !writable {
+        let ch = meta.create_channel(Some("Local Relay")).await?;
+        meta_key = ch.key.clone();
+        let persisted = crate::node::meta_helpers::PersistedMetaChannel {
+            key: ch.key,
+            alias: ch.alias,
+            writer_key: ch.writer_key,
+        };
+        crate::node::meta_helpers::save_meta_channel(&relay.0.storage, &persisted)?;
+    }
+    if relay.running().is_err()
+        || !relay
+            .0
+            .api
+            .node()
+            .is_some_and(|cur| Arc::ptr_eq(&cur, node))
+    {
+        return Ok(());
+    }
+    let mirror = crate::meta_mirror::MetaMirror::new(
+        meta,
+        &meta_key,
+        crate::meta_mirror::MetaMirrorOptions {
+            cinemeta_url: non_empty(cinemeta_url),
+            allow_private,
+            private_routing: node.private_routing(),
+            ..Default::default()
+        },
+    )?;
+    let res = mirror.mirror_node_catalog(node.as_ref(), 25).await?;
+    if res.mirrored > 0
+        && relay.running().is_ok()
+        && relay
+            .0
+            .api
+            .node()
+            .is_some_and(|cur| Arc::ptr_eq(&cur, node))
+    {
+        let _ = mirror.rebuild_snapshot(Vec::new(), 0).await?;
+    }
+    Ok(())
 }
 
 /// Runs one lifecycle step on its own task and waits for it there. `bin/relay.js` gets this from

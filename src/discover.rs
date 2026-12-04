@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
+use futures_util::StreamExt as _;
 use futures_util::future::BoxFuture;
 use hyper::Method;
 use serde::{Deserialize, Serialize};
@@ -20,7 +21,26 @@ use sha2::{Digest, Sha256};
 use url::Url;
 
 use crate::art::{SendOptions, send_bytes};
+use crate::discover_channels::{
+    DEFAULT_RUMBLE_SITE, RUMBLE_CHALLENGE_ERROR, RumbleCreatorSearchOptions,
+    fetch_youtube_channel_page, is_cloudflare_challenge, search_rumble_creators_via_ubit,
+    search_youtube_innertube,
+};
+use crate::discover_platforms::{
+    DEFAULT_ODYSEE_API_BASE, DEFAULT_ODYSEE_SEARCH_BASE, DEFAULT_ODYSEE_SITE,
+    DEFAULT_SEPIA_CHANNEL_SEARCH_BASE, DEFAULT_SEPIA_SEARCH_BASE, DEFAULT_YT_API_BASE,
+    PlatformCreator, fetch_odysee_channel_items, fetch_peertube_channel_items,
+    parse_peertube_channel_path, parse_peertube_video_path, resolve_odysee_creator,
+    resolve_peertube_creator, search_odysee, search_odysee_creators, search_peertube,
+    search_peertube_creators,
+};
+use crate::discover_video::{
+    DiscoverCreatorOps, DiscoverVideo, DiscoverVideoConfig, FollowedCreatorInfo,
+    StreamTokenMetadata,
+};
+use crate::external::proxy::StreamProxyResponse;
 use crate::http::{DiscoverBridge, HttpError};
+use crate::identify::ubit_info;
 use crate::mirror::MirrorHost;
 use crate::node::Node as _;
 use crate::node::api::SearchOptions;
@@ -28,15 +48,49 @@ use crate::node::core::CoreNode;
 use crate::providers::youtube::Picture;
 use crate::providers::{rumble, soundcloud};
 
-pub const DISCOVER_SOURCES: &[&str] = &["youtube", "soundcloud", "rumble"];
+pub const DISCOVER_SOURCES: &[&str] = &["youtube", "soundcloud", "rumble", "odysee", "peertube"];
 const MAX_CREATORS: usize = 200;
 const FEED_TTL_MS: u64 = 10 * 60 * 1000;
 const FETCH_TIMEOUT: Duration = Duration::from_secs(12);
 const THUMB_TIMEOUT: Duration = Duration::from_secs(8);
-const THUMB_MAX_BYTES: usize = 512 * 1024;
-const THUMB_URLS_MAX: usize = 512;
-const THUMB_CACHE_MAX: usize = 256;
+const THUMB_MAX_BYTES: usize = 4 * 1024 * 1024;
+const THUMB_URLS_MAX: usize = 2048;
+const THUMB_CACHE_MAX: usize = 512;
+const THUMB_ACCEPT: &str = "image/webp,image/png,image/jpeg,image/gif,*/*;q=0.8";
 const BROWSER_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
+
+pub(crate) fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() >= 8 && &bytes[..8] == b"\x89PNG\r\n\x1a\n" {
+        return Some("image/png");
+    }
+    if bytes.len() >= 3 && bytes[0] == 0xff && bytes[1] == 0xd8 && bytes[2] == 0xff {
+        return Some("image/jpeg");
+    }
+    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    if bytes.len() >= 6 && (&bytes[..6] == b"GIF87a" || &bytes[..6] == b"GIF89a") {
+        return Some("image/gif");
+    }
+    None
+}
+
+pub(crate) fn resolve_image_mime(header_ct: Option<&str>, bytes: &[u8]) -> Option<String> {
+    let raw = header_ct
+        .unwrap_or("")
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    match raw.as_str() {
+        "image/jpeg" | "image/jpg" => Some("image/jpeg".to_owned()),
+        "image/png" => Some("image/png".to_owned()),
+        "image/webp" => Some("image/webp".to_owned()),
+        "image/gif" => Some("image/gif".to_owned()),
+        _ => sniff_image_mime(bytes).map(str::to_owned),
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -149,9 +203,12 @@ pub type GetMirror = Arc<dyn Fn() -> Option<Arc<MirrorHost<CoreNode>>> + Send + 
 pub struct DiscoverHost {
     file: PathBuf,
     allow_private_urls: bool,
+    ubit_config_dir: String,
+    ubit_bin: String,
     get_node: GetNode,
     get_mirror: GetMirror,
     state: Mutex<State>,
+    video: DiscoverVideo,
 }
 
 impl DiscoverHost {
@@ -161,7 +218,8 @@ impl DiscoverHost {
         get_node: GetNode,
         get_mirror: GetMirror,
     ) -> Arc<Self> {
-        let file = storage.as_ref().join("discover.json");
+        let storage_path = storage.as_ref();
+        let file = storage_path.join("discover.json");
         let creators = load_saved(&file);
         let mut state = State::default();
         for c in &creators {
@@ -170,13 +228,32 @@ impl DiscoverHost {
             }
         }
         state.creators = creators;
+        let mut video_cfg = DiscoverVideoConfig::new(allow_private_urls);
+        let ubit_config_dir = storage_path.join("ubit").to_string_lossy().into_owned();
+        let ubit_bin = video_cfg.ubit_bin.clone();
+        video_cfg.ubit_config_dir = ubit_config_dir.clone();
         Arc::new(Self {
             file,
             allow_private_urls,
+            ubit_config_dir,
+            ubit_bin,
             get_node,
             get_mirror,
             state: Mutex::new(state),
+            video: DiscoverVideo::new(video_cfg),
         })
+    }
+
+    /// Look up a direct upstream URL for an active `/v1/discover/stream/<token>` when it does not
+    /// require proxy-only muxing or custom request headers.
+    pub fn direct_stream_info(&self, token: &str) -> Option<(String, String, bool)> {
+        self.video.direct_stream_info(token)
+    }
+
+    /// Return rich metadata (container, codecs, HLS flag, contentType, title, source, kind, and
+    /// optional passthrough URL) for an active `/v1/discover/stream/<token>`.
+    pub fn describe_stream_token(&self, token: &str) -> Option<StreamTokenMetadata> {
+        self.video.describe_stream_token(token)
     }
 
     fn lock_state(&self) -> std::sync::MutexGuard<'_, State> {
@@ -189,12 +266,89 @@ impl DiscoverHost {
         save_creators(&self.file, creators);
     }
 
-    async fn fetch_text(
+    fn backfill_creator_avatar(&self, payload: &Value) {
+        let creator_obj = payload
+            .get("creator")
+            .filter(|v| v.is_object())
+            .or_else(|| payload.get("author").filter(|v| v.is_object()));
+        let Some(obj) = creator_obj else {
+            return;
+        };
+        let avatar_field = obj
+            .get("avatar")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if avatar_field.is_empty() {
+            return;
+        }
+        let cid = obj
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let curl = obj
+            .get("url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let cname = obj
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let csource = obj
+            .get("source")
+            .and_then(Value::as_str)
+            .or_else(|| payload.get("source").and_then(Value::as_str))
+            .map(str::trim)
+            .unwrap_or("");
+
+        let mut state = self.lock_state();
+        let raw_avatar = if let Some(tok) = avatar_field.strip_prefix("/v1/discover/thumb/") {
+            state.thumb_url(tok).unwrap_or_default()
+        } else if avatar_field.starts_with("http://") || avatar_field.starts_with("https://") {
+            avatar_field.to_owned()
+        } else {
+            String::new()
+        };
+        if raw_avatar.is_empty() {
+            return;
+        }
+        let mut updated = false;
+        for saved in &mut state.creators {
+            if !saved.avatar_url.is_empty() {
+                continue;
+            }
+            let id_match = !cid.is_empty() && saved.id.eq_ignore_ascii_case(cid);
+            let url_match = !curl.is_empty()
+                && saved
+                    .url
+                    .trim_end_matches('/')
+                    .eq_ignore_ascii_case(curl.trim_end_matches('/'));
+            let name_match = !cname.is_empty()
+                && !csource.is_empty()
+                && saved.source.eq_ignore_ascii_case(csource)
+                && saved.name.eq_ignore_ascii_case(cname);
+            if id_match || url_match || name_match {
+                saved.avatar_url = raw_avatar.clone();
+                updated = true;
+            }
+        }
+        if updated {
+            let _ = state.register_thumb(&raw_avatar);
+            let snapshot = state.creators.clone();
+            drop(state);
+            self.persist_creators(&snapshot);
+        }
+    }
+
+    async fn fetch_text_with_headers(
         &self,
         url: &str,
         max_bytes: u64,
         browser_headers: bool,
-    ) -> Result<(u16, String), HttpError> {
+    ) -> Result<(u16, Vec<(String, String)>, String), HttpError> {
         let mut headers = Vec::new();
         if browser_headers {
             headers.push(("user-agent".to_owned(), BROWSER_UA.to_owned()));
@@ -219,7 +373,19 @@ impl DiscoverHost {
         .map_err(|e| HttpError::new(e.status().unwrap_or(502), e.to_string()))?;
         let text = String::from_utf8(reply.body)
             .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
-        Ok((reply.status, text))
+        Ok((reply.status, reply.headers, text))
+    }
+
+    async fn fetch_text(
+        &self,
+        url: &str,
+        max_bytes: u64,
+        browser_headers: bool,
+    ) -> Result<(u16, String), HttpError> {
+        let (status, _, text) = self
+            .fetch_text_with_headers(url, max_bytes, browser_headers)
+            .await?;
+        Ok((status, text))
     }
 
     async fn ensure_sc_client_id(&self, force_refresh: bool) -> Result<String, HttpError> {
@@ -470,10 +636,49 @@ impl DiscoverHost {
             fallback_name.to_owned()
         };
         let mut avatar_url = String::new();
+        let mut named = false;
+        if let Ok(info) = ubit_info(
+            &self.ubit_bin,
+            &canonical,
+            &self.ubit_config_dir,
+            Duration::from_secs(12),
+        )
+        .await
+        {
+            if let Some(first_author) = info
+                .get("entries")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+                .and_then(|e| e.get("author"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                && !first_author.is_empty()
+            {
+                name = truncate_chars(first_author, 120);
+                named = true;
+            }
+            if !named
+                && let Some(t) = info.get("title").and_then(Value::as_str).map(str::trim)
+                && !t.is_empty()
+                && !t.eq_ignore_ascii_case("rumble channel")
+                && !t.eq_ignore_ascii_case("rumble search")
+            {
+                name = truncate_chars(t, 120);
+                named = true;
+            }
+            if let Some(thumb) = info
+                .get("thumbnail")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+            {
+                avatar_url = thumb.to_owned();
+            }
+        }
         if let Ok((status, html)) = self.fetch_text(&canonical, 2 * 1024 * 1024, true).await
             && (200..300).contains(&status)
         {
-            if let Some(og) = meta_content(&html, "og:title") {
+            if !named && let Some(og) = meta_content(&html, "og:title") {
                 let cleaned = og
                     .strip_suffix(" - Rumble")
                     .or_else(|| og.strip_suffix("- Rumble"))
@@ -483,7 +688,10 @@ impl DiscoverHost {
                     name = cleaned.to_owned();
                 }
             }
-            if let Some(img) = meta_content(&html, "og:image") {
+            if avatar_url.is_empty()
+                && let Some(img) = meta_content(&html, "og:image")
+                && !img.to_ascii_lowercase().contains("/i/logo")
+            {
                 avatar_url = img;
             }
         }
@@ -501,27 +709,82 @@ impl DiscoverHost {
 
     async fn fetch_creator_items(&self, creator: &SavedCreator) -> Result<Vec<Value>, String> {
         if creator.source == "youtube" {
-            let feed_url = format!(
-                "https://www.youtube.com/feeds/videos.xml?channel_id={}",
-                percent_encode(&creator.channel_id)
-            );
-            let (status, xml) = self
-                .fetch_text(&feed_url, 1024 * 1024, false)
-                .await
-                .map_err(|e| e.message().to_owned())?;
-            if !(200..300).contains(&status) {
-                return Err(format!("YouTube feed answered {status}"));
-            }
-            let mut thumb_pairs = Vec::new();
-            let (_, mut items) =
-                parse_youtube_feed_xml(&xml, Some(creator), Some(&mut thumb_pairs));
-            let mut state = self.lock_state();
-            for (idx, raw_url) in thumb_pairs {
-                if let Some(item) = items.get_mut(idx) {
-                    item["thumbnail"] = Value::String(state.register_thumb(&raw_url));
+            let mut rss_err: Option<String> = None;
+            if is_yt_channel_id(&creator.channel_id) {
+                let feed_url = format!(
+                    "https://www.youtube.com/feeds/videos.xml?channel_id={}",
+                    percent_encode(&creator.channel_id)
+                );
+                for attempt in 0..2 {
+                    match self.fetch_text(&feed_url, 1024 * 1024, false).await {
+                        Ok((status, xml)) if (200..300).contains(&status) => {
+                            let mut thumb_pairs = Vec::new();
+                            let (_, mut items) =
+                                parse_youtube_feed_xml(&xml, Some(creator), Some(&mut thumb_pairs));
+                            if !items.is_empty() {
+                                let mut state = self.lock_state();
+                                for (idx, raw_url) in thumb_pairs {
+                                    if let Some(item) = items.get_mut(idx) {
+                                        item["thumbnail"] =
+                                            Value::String(state.register_thumb(&raw_url));
+                                    }
+                                }
+                                return Ok(items);
+                            }
+                            rss_err = Some("YouTube feed returned no videos".to_owned());
+                            break;
+                        }
+                        Ok((status, _)) => {
+                            rss_err = Some(format!("YouTube feed answered {status}"));
+                            if attempt == 0 && (status == 404 || status == 429 || status >= 500) {
+                                tokio::time::sleep(Duration::from_millis(180)).await;
+                                continue;
+                            }
+                            break;
+                        }
+                        Err(e) => {
+                            rss_err = Some(e.message().to_owned());
+                            if attempt == 0 {
+                                tokio::time::sleep(Duration::from_millis(180)).await;
+                                continue;
+                            }
+                            break;
+                        }
+                    }
                 }
             }
-            return Ok(items);
+
+            // Fallback to InnerTube channel browse whenever YouTube's legacy Atom RSS
+            // returns spurious 404s or when channel_id is a handle/legacy slug.
+            let mut refs: Vec<&str> = Vec::new();
+            for cand in [
+                creator.channel_id.as_str(),
+                creator.url.as_str(),
+                creator.handle.as_str(),
+            ] {
+                let clean = cand.trim();
+                if !clean.is_empty() && !refs.contains(&clean) {
+                    refs.push(clean);
+                }
+            }
+            let reg = |u: &str| self.register_thumb(u);
+            for cand in refs {
+                if let Ok(yt) = fetch_youtube_channel_page(
+                    cand,
+                    30,
+                    DEFAULT_YT_API_BASE,
+                    self.allow_private_urls,
+                    &reg,
+                )
+                .await
+                    && !yt.items.is_empty()
+                {
+                    return Ok(yt.items);
+                }
+            }
+            return Err(
+                rss_err.unwrap_or_else(|| "Could not load YouTube channel videos".to_owned())
+            );
         }
 
         if creator.source == "soundcloud" {
@@ -618,10 +881,129 @@ impl DiscoverHost {
             return Ok(items);
         }
 
-        let (status, body) = self
-            .fetch_text(&creator.url, 2 * 1024 * 1024, true)
+        if creator.source == "odysee" {
+            let reg = |u: &str| self.lock_state().register_thumb(u);
+            return fetch_odysee_channel_items(
+                &creator.channel_id,
+                15,
+                DEFAULT_ODYSEE_API_BASE,
+                DEFAULT_ODYSEE_SITE,
+                self.allow_private_urls,
+                &reg,
+            )
+            .await
+            .map_err(|e| e.message().to_owned());
+        }
+
+        if creator.source == "peertube" {
+            let reg = |u: &str| self.lock_state().register_thumb(u);
+            return fetch_peertube_channel_items(
+                &creator.url,
+                &creator.channel_id,
+                &creator.handle,
+                15,
+                self.allow_private_urls,
+                &reg,
+            )
+            .await
+            .map_err(|e| e.message().to_owned());
+        }
+
+        if creator.source == "rumble"
+            && let Ok(info) = ubit_info(
+                &self.ubit_bin,
+                &creator.url,
+                &self.ubit_config_dir,
+                Duration::from_secs(20),
+            )
+            .await
+            && let Some(entries) = info.get("entries").and_then(Value::as_array)
+            && !entries.is_empty()
+        {
+            let mut state = self.lock_state();
+            let mut items = Vec::new();
+            for entry in entries.iter().take(30) {
+                let rmb_id = entry
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                let url = entry
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_owned();
+                if rmb_id.is_empty() || url.is_empty() {
+                    continue;
+                }
+                let title = truncate_chars(
+                    entry
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&rmb_id),
+                    300,
+                );
+                let creator_name = truncate_chars(
+                    entry
+                        .get("author")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&creator.name),
+                    120,
+                );
+                let thumb = entry
+                    .get("thumbnail")
+                    .and_then(Value::as_str)
+                    .map(|u| state.register_thumb(u))
+                    .unwrap_or_default();
+                let duration = entry
+                    .get("duration")
+                    .and_then(Value::as_f64)
+                    .filter(|d| d.is_finite() && *d > 0.0)
+                    .map(|d| json!(d.round() as u64))
+                    .unwrap_or(Value::Null);
+                let published_at = entry
+                    .get("uploadDate")
+                    .and_then(Value::as_str)
+                    .and_then(parse_iso_timestamp_ms)
+                    .unwrap_or(0);
+                let acq = acquire_id_for("rumble", &url);
+                items.push(json!({
+                    "id": format!("rumble:{rmb_id}"),
+                    "source": "rumble",
+                    "kind": "video",
+                    "itemId": rmb_id,
+                    "title": title,
+                    "creatorId": creator.id,
+                    "creatorName": creator_name,
+                    "creatorUrl": creator.url,
+                    "url": url,
+                    "thumbnail": thumb,
+                    "duration": duration,
+                    "publishedAt": published_at,
+                    "acquireId": acq,
+                    "audioOnly": false,
+                    "music": Value::Null,
+                    "inLibrary": false,
+                }));
+            }
+            if !items.is_empty() {
+                return Ok(items);
+            }
+        }
+
+        let (status, headers, body) = self
+            .fetch_text_with_headers(&creator.url, 2 * 1024 * 1024, true)
             .await
             .map_err(|e| e.message().to_owned())?;
+        if is_cloudflare_challenge(status, &headers, &body) {
+            return Err(RUMBLE_CHALLENGE_ERROR.to_owned());
+        }
         if !(200..300).contains(&status) {
             return Err(format!("Rumble answered {status}"));
         }
@@ -713,6 +1095,109 @@ impl DiscoverHost {
     }
 }
 
+fn saved_from_platform(c: PlatformCreator) -> SavedCreator {
+    SavedCreator {
+        id: c.id,
+        source: c.source,
+        handle: c.handle,
+        name: c.name,
+        url: c.url,
+        channel_id: c.channel_id,
+        avatar_url: c.avatar_url,
+        followed_at: now_ms(),
+    }
+}
+
+fn platform_from_saved(c: SavedCreator) -> PlatformCreator {
+    PlatformCreator {
+        id: c.id,
+        source: c.source,
+        handle: c.handle,
+        name: c.name,
+        url: c.url,
+        channel_id: c.channel_id,
+        avatar_url: c.avatar_url,
+        banner_url: String::new(),
+        description: String::new(),
+        subscriber_text: String::new(),
+    }
+}
+
+impl DiscoverCreatorOps for DiscoverHost {
+    fn register_thumb(&self, raw_url: &str) -> String {
+        self.lock_state().register_thumb(raw_url)
+    }
+
+    fn followed_creators(&self) -> Vec<FollowedCreatorInfo> {
+        self.lock_state()
+            .creators
+            .iter()
+            .map(|c| FollowedCreatorInfo {
+                id: c.id.clone(),
+                source: c.source.clone(),
+                handle: c.handle.clone(),
+                name: c.name.clone(),
+                url: c.url.clone(),
+                channel_id: c.channel_id.clone(),
+                avatar_url: c.avatar_url.clone(),
+            })
+            .collect()
+    }
+
+    fn library_matcher<'a>(&'a self) -> BoxFuture<'a, (HashSet<String>, HashSet<String>)> {
+        Box::pin(async move { DiscoverHost::library_matcher(self).await })
+    }
+
+    fn resolve_creator<'a>(
+        &'a self,
+        source: &'a str,
+        url: &'a str,
+        fallback_name: &'a str,
+    ) -> BoxFuture<'a, Result<PlatformCreator, HttpError>> {
+        Box::pin(async move {
+            let detected = detect_source_from_input(url);
+            let target_url = detected.as_ref().map(|d| d.url.as_str()).unwrap_or(url);
+            let saved = match source {
+                "youtube" => {
+                    let cid = detected
+                        .as_ref()
+                        .map(|d| d.channel_id.clone())
+                        .unwrap_or_default();
+                    let handle = detected
+                        .as_ref()
+                        .map(|d| d.handle.clone())
+                        .unwrap_or_default();
+                    self.resolve_youtube(target_url, cid, handle, fallback_name)
+                        .await?
+                }
+                "soundcloud" => self.resolve_soundcloud(target_url, fallback_name).await?,
+                "rumble" => self.resolve_rumble(target_url, fallback_name).await?,
+                _ => return Err(HttpError::new(400, "Unsupported channel URL")),
+            };
+            Ok(platform_from_saved(saved))
+        })
+    }
+
+    fn fetch_creator_items<'a>(
+        &'a self,
+        creator: &'a PlatformCreator,
+    ) -> BoxFuture<'a, Result<Vec<Value>, String>> {
+        Box::pin(async move {
+            let saved = SavedCreator {
+                id: creator.id.clone(),
+                source: creator.source.clone(),
+                handle: creator.handle.clone(),
+                name: creator.name.clone(),
+                url: creator.url.clone(),
+                channel_id: creator.channel_id.clone(),
+                avatar_url: creator.avatar_url.clone(),
+                followed_at: 0,
+            };
+            DiscoverHost::fetch_creator_items(self, &saved).await
+        })
+    }
+}
+
 impl DiscoverBridge for DiscoverHost {
     fn list_creators(&self) -> Value {
         let creators = self.lock_state().list_hydrated();
@@ -782,7 +1267,7 @@ impl DiscoverBridge for DiscoverHost {
                 let detected = detect_source_from_input(&raw_url).ok_or_else(|| {
                     HttpError::new(
                         400,
-                        "Paste a YouTube (@handle or channel link), SoundCloud artist link, or Rumble channel link",
+                        "Paste a YouTube (@handle or link), Rumble, Odysee, PeerTube, or SoundCloud creator link",
                     )
                 })?;
                 match detected.source {
@@ -799,6 +1284,18 @@ impl DiscoverBridge for DiscoverHost {
                         self.resolve_soundcloud(&detected.url, &fallback_name)
                             .await?
                     }
+                    "odysee" => saved_from_platform(
+                        resolve_odysee_creator(
+                            &detected.url,
+                            DEFAULT_ODYSEE_API_BASE,
+                            DEFAULT_ODYSEE_SITE,
+                            self.allow_private_urls,
+                        )
+                        .await?,
+                    ),
+                    "peertube" => saved_from_platform(
+                        resolve_peertube_creator(&detected.url, self.allow_private_urls).await?,
+                    ),
                     _ => self.resolve_rumble(&detected.url, &fallback_name).await?,
                 }
             };
@@ -880,14 +1377,15 @@ impl DiscoverBridge for DiscoverHost {
             let mut merged: Vec<Value> = Vec::new();
             let mut seen: HashSet<String> = HashSet::new();
 
-            for creator in selected {
-                let cached = self.lock_state().feed_cache.get(&creator.id).cloned();
-                let batch = if !refresh
-                    && let Some(c) = cached.as_ref()
-                    && t_now.saturating_sub(c.at) < FEED_TTL_MS
-                {
-                    c.items.clone()
-                } else {
+            let fetched: Vec<(Vec<Value>, Option<Value>)> = futures_util::stream::iter(selected)
+                .map(|creator| async move {
+                    let cached = self.lock_state().feed_cache.get(&creator.id).cloned();
+                    if !refresh
+                        && let Some(c) = cached.as_ref()
+                        && t_now.saturating_sub(c.at) < FEED_TTL_MS
+                    {
+                        return (c.items.clone(), None);
+                    }
                     match self.fetch_creator_items(&creator).await {
                         Ok(items) => {
                             self.lock_state().feed_cache.insert(
@@ -897,19 +1395,27 @@ impl DiscoverBridge for DiscoverHost {
                                     items: items.clone(),
                                 },
                             );
-                            items
+                            (items, None)
                         }
                         Err(msg) => {
-                            errors.push(json!({
+                            let err = json!({
                                 "creatorId": creator.id,
                                 "source": creator.source,
                                 "name": creator.name,
                                 "message": truncate_chars(&msg, 200),
-                            }));
-                            cached.map(|c| c.items).unwrap_or_default()
+                            });
+                            (cached.map(|c| c.items).unwrap_or_default(), Some(err))
                         }
                     }
-                };
+                })
+                .buffer_unordered(4)
+                .collect()
+                .await;
+
+            for (batch, err) in fetched {
+                if let Some(e) = err {
+                    errors.push(e);
+                }
                 for item in batch {
                     let id = item
                         .get("id")
@@ -969,9 +1475,6 @@ impl DiscoverBridge for DiscoverHost {
             if query.is_empty() {
                 return Err(HttpError::new(400, "query is required"));
             }
-            let mirror = (self.get_mirror)().ok_or_else(|| {
-                HttpError::new(503, "Source search is not available on this device")
-            })?;
             let picked: Vec<String> = payload
                 .get("sources")
                 .and_then(Value::as_array)
@@ -993,16 +1496,373 @@ impl DiscoverBridge for DiscoverHost {
                 .and_then(Value::as_u64)
                 .unwrap_or(12)
                 .clamp(1, 20);
+            let use_yt_direct = active_sources.iter().any(|s| s == "youtube");
+            let want_rumble = active_sources.iter().any(|s| s == "rumble");
+            let mirror_sources: Vec<String> = active_sources
+                .iter()
+                .filter(|s| s.as_str() == "soundcloud")
+                .cloned()
+                .collect();
+            let mirror = (self.get_mirror)();
+            if !mirror_sources.is_empty()
+                && active_sources.len() == mirror_sources.len()
+                && mirror.is_none()
+            {
+                return Err(HttpError::new(
+                    503,
+                    "Source search is not available on this device",
+                ));
+            }
 
-            let search_req = json!({
-                "query": query,
-                "sources": active_sources,
-                "limit": limit,
-            });
-            let res = mirror
-                .search_sources(search_req, None)
+            let want_odysee = active_sources.iter().any(|s| s == "odysee");
+            let want_peertube = active_sources.iter().any(|s| s == "peertube");
+
+            let yt_direct_fut = async {
+                if !use_yt_direct {
+                    return (Vec::new(), Vec::new(), Vec::new());
+                }
+                let reg = |u: &str| self.lock_state().register_thumb(u);
+                match search_youtube_innertube(
+                    &query,
+                    limit as usize,
+                    DEFAULT_YT_API_BASE,
+                    self.allow_private_urls,
+                    &reg,
+                )
                 .await
-                .map_err(|e| HttpError::new(e.status.unwrap_or(500), e.message))?;
+                {
+                    Ok(res) => (res.creators, res.items, Vec::new()),
+                    Err(err) => {
+                        if let Some(m) = mirror.as_ref() {
+                            let fb_req = json!({
+                                "query": query,
+                                "sources": ["youtube"],
+                                "limit": limit,
+                            });
+                            if let Ok(fb) = m.search_sources(fb_req, None).await
+                                && !fb.results.is_empty()
+                            {
+                                return (Vec::new(), fb.results, Vec::new());
+                            }
+                        }
+                        (
+                            Vec::new(),
+                            Vec::new(),
+                            vec![json!({
+                                "source": "youtube",
+                                "status": err.status(),
+                                "message": truncate_chars(err.message(), 200),
+                            })],
+                        )
+                    }
+                }
+            };
+
+            let mirror_fut = async {
+                let Some(m) = mirror.as_ref() else {
+                    return (Vec::new(), Vec::new());
+                };
+                if mirror_sources.is_empty() {
+                    return (Vec::new(), Vec::new());
+                }
+                let search_req = json!({
+                    "query": query,
+                    "sources": mirror_sources,
+                    "limit": limit,
+                });
+                match m.search_sources(search_req, None).await {
+                    Ok(res) => {
+                        let errs: Vec<Value> = res
+                            .summary
+                            .errors
+                            .into_iter()
+                            .filter_map(|e| serde_json::to_value(e).ok())
+                            .map(|mut e| {
+                                let is_rmb =
+                                    e.get("source").and_then(Value::as_str) == Some("rumble");
+                                let has_403 = e
+                                    .get("message")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|m| m.contains("403"));
+                                if is_rmb && has_403 {
+                                    e["message"] = Value::String(RUMBLE_CHALLENGE_ERROR.to_owned());
+                                }
+                                e
+                            })
+                            .collect();
+                        let rows = res
+                            .results
+                            .into_iter()
+                            .filter(|row| {
+                                let s = row.get("source").and_then(Value::as_str).unwrap_or("");
+                                let u = row.get("url").and_then(Value::as_str).unwrap_or("");
+                                DISCOVER_SOURCES.contains(&s) && !u.is_empty()
+                            })
+                            .collect();
+                        (rows, errs)
+                    }
+                    Err(err) => (
+                        Vec::new(),
+                        vec![json!({
+                            "source": "mirror",
+                            "message": truncate_chars(&err.message, 200),
+                        })],
+                    ),
+                }
+            };
+
+            let odysee_fut = async {
+                if !want_odysee {
+                    return (Vec::new(), Vec::new());
+                }
+                let reg = |u: &str| self.lock_state().register_thumb(u);
+                match search_odysee(
+                    &query,
+                    limit as usize,
+                    DEFAULT_ODYSEE_SEARCH_BASE,
+                    DEFAULT_ODYSEE_API_BASE,
+                    self.allow_private_urls,
+                    &reg,
+                )
+                .await
+                {
+                    Ok(rows) => (rows, Vec::new()),
+                    Err(err) => (
+                        Vec::new(),
+                        vec![json!({
+                            "source": "odysee",
+                            "status": err.status(),
+                            "message": truncate_chars(err.message(), 200),
+                        })],
+                    ),
+                }
+            };
+
+            let peertube_fut = async {
+                if !want_peertube {
+                    return (Vec::new(), Vec::new());
+                }
+                let reg = |u: &str| self.lock_state().register_thumb(u);
+                match search_peertube(
+                    &query,
+                    limit as usize,
+                    DEFAULT_SEPIA_SEARCH_BASE,
+                    self.allow_private_urls,
+                    &reg,
+                )
+                .await
+                {
+                    Ok(rows) => (rows, Vec::new()),
+                    Err(err) => (
+                        Vec::new(),
+                        vec![json!({
+                            "source": "peertube",
+                            "status": err.status(),
+                            "message": truncate_chars(err.message(), 200),
+                        })],
+                    ),
+                }
+            };
+
+            let rumble_direct_fut = async {
+                if !want_rumble {
+                    return (Vec::new(), Vec::new());
+                }
+                let search_url = format!(
+                    "https://rumble.com/search/video?q={}",
+                    percent_encode(&query)
+                );
+                match ubit_info(
+                    &self.ubit_bin,
+                    &search_url,
+                    &self.ubit_config_dir,
+                    Duration::from_secs(15),
+                )
+                .await
+                {
+                    Ok(info) => {
+                        let entries = info
+                            .get("entries")
+                            .and_then(Value::as_array)
+                            .cloned()
+                            .unwrap_or_default();
+                        let mut state = self.lock_state();
+                        let mut rows = Vec::new();
+                        for entry in entries.into_iter().take(limit as usize) {
+                            let rmb_id = entry
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .trim()
+                                .to_ascii_lowercase();
+                            let url = entry
+                                .get("url")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .trim()
+                                .to_owned();
+                            if rmb_id.is_empty() || url.is_empty() {
+                                continue;
+                            }
+                            let title = truncate_chars(
+                                entry
+                                    .get("title")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or(&rmb_id),
+                                300,
+                            );
+                            let creator_name = truncate_chars(
+                                entry
+                                    .get("author")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or("Rumble"),
+                                120,
+                            );
+                            let thumb = entry
+                                .get("thumbnail")
+                                .and_then(Value::as_str)
+                                .map(|u| state.register_thumb(u))
+                                .unwrap_or_default();
+                            let duration = entry
+                                .get("duration")
+                                .and_then(Value::as_f64)
+                                .filter(|d| d.is_finite() && *d > 0.0)
+                                .map(|d| json!(d.round() as u64))
+                                .unwrap_or(Value::Null);
+                            let published_at = entry
+                                .get("uploadDate")
+                                .and_then(Value::as_str)
+                                .and_then(parse_iso_timestamp_ms)
+                                .unwrap_or(0);
+                            let acq = acquire_id_for("rumble", &url);
+                            rows.push(json!({
+                                "id": format!("rumble:{rmb_id}"),
+                                "source": "rumble",
+                                "kind": "video",
+                                "itemId": rmb_id,
+                                "title": title,
+                                "creatorId": "",
+                                "creatorName": creator_name,
+                                "creatorUrl": "",
+                                "url": url,
+                                "thumbnail": thumb,
+                                "duration": duration,
+                                "publishedAt": published_at,
+                                "acquireId": acq,
+                                "audioOnly": false,
+                                "music": Value::Null,
+                                "inLibrary": false,
+                            }));
+                        }
+                        (rows, Vec::new())
+                    }
+                    Err(err) => {
+                        if let Some(m) = mirror.as_ref() {
+                            let fb_req = json!({
+                                "query": query,
+                                "sources": ["rumble"],
+                                "limit": limit,
+                            });
+                            if let Ok(fb) = m.search_sources(fb_req, None).await
+                                && !fb.results.is_empty()
+                            {
+                                return (fb.results, Vec::new());
+                            }
+                        }
+                        (
+                            Vec::new(),
+                            vec![json!({
+                                "source": "rumble",
+                                "status": err.status().unwrap_or(502),
+                                "message": truncate_chars(err.message(), 200),
+                            })],
+                        )
+                    }
+                }
+            };
+
+            let rumble_creators_fut = async {
+                if !want_rumble {
+                    return Vec::new();
+                }
+                let reg = |u: &str| self.lock_state().register_thumb(u);
+                search_rumble_creators_via_ubit(
+                    &query,
+                    RumbleCreatorSearchOptions {
+                        site_origin: DEFAULT_RUMBLE_SITE,
+                        ubit_bin: &self.ubit_bin,
+                        ubit_config_dir: &self.ubit_config_dir,
+                        allow_private: self.allow_private_urls,
+                        limit: 8,
+                    },
+                    &reg,
+                )
+                .await
+            };
+
+            let odysee_creators_fut = async {
+                if !want_odysee {
+                    return Vec::new();
+                }
+                let reg = |u: &str| self.lock_state().register_thumb(u);
+                search_odysee_creators(
+                    &query,
+                    6,
+                    DEFAULT_ODYSEE_SEARCH_BASE,
+                    DEFAULT_ODYSEE_API_BASE,
+                    self.allow_private_urls,
+                    &reg,
+                )
+                .await
+                .unwrap_or_default()
+            };
+
+            let peertube_creators_fut = async {
+                if !want_peertube {
+                    return Vec::new();
+                }
+                let reg = |u: &str| self.lock_state().register_thumb(u);
+                search_peertube_creators(
+                    &query,
+                    6,
+                    DEFAULT_SEPIA_CHANNEL_SEARCH_BASE,
+                    self.allow_private_urls,
+                    &reg,
+                )
+                .await
+                .unwrap_or_default()
+            };
+
+            let (
+                (direct_creators, yt_rows, yt_errs),
+                (rmb_rows, rmb_errs),
+                (m_rows, m_errs),
+                (o_rows, o_errs),
+                (p_rows, p_errs),
+                rmb_creators,
+                odysee_creators,
+                peertube_creators,
+            ) = tokio::join!(
+                yt_direct_fut,
+                rumble_direct_fut,
+                mirror_fut,
+                odysee_fut,
+                peertube_fut,
+                rumble_creators_fut,
+                odysee_creators_fut,
+                peertube_creators_fut
+            );
+
+            let mut errors = Vec::new();
+            errors.extend(yt_errs);
+            errors.extend(rmb_errs);
+            errors.extend(m_errs);
+            errors.extend(o_errs);
+            errors.extend(p_errs);
 
             let (lib_ids, lib_titles) = self.library_matcher().await;
             let (followed_urls, followed_names): (HashSet<String>, HashSet<String>) = {
@@ -1021,113 +1881,190 @@ impl DiscoverBridge for DiscoverHost {
             };
 
             let mut items = Vec::new();
+            let mut seen_items: HashSet<String> = HashSet::new();
             let mut creators_out: Vec<Value> = Vec::new();
             let mut seen_creators: HashSet<String> = HashSet::new();
+            let mut seen_creator_names: HashSet<String> = HashSet::new();
 
-            for row in res.results {
-                let source = row
-                    .get("source")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned();
-                let url = row
-                    .get("url")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned();
-                if !DISCOVER_SOURCES.contains(&source.as_str()) || url.is_empty() {
-                    continue;
+            for mut ch in rmb_creators
+                .into_iter()
+                .chain(direct_creators)
+                .chain(odysee_creators)
+                .chain(peertube_creators)
+            {
+                let source = ch.get("source").and_then(Value::as_str).unwrap_or("");
+                let name = ch.get("name").and_then(Value::as_str).unwrap_or("");
+                let cid = ch.get("channelId").and_then(Value::as_str).unwrap_or("");
+                let url = ch.get("url").and_then(Value::as_str).unwrap_or("");
+                let name_key = format!("{source}:{}", norm_text(name));
+                let dedup_key = if !cid.is_empty() {
+                    format!("{source}:{}", cid.to_ascii_lowercase())
+                } else {
+                    name_key.clone()
+                };
+                if creators_out.len() < 24 && seen_creators.insert(dedup_key) {
+                    seen_creator_names.insert(name_key.clone());
+                    let followed = followed_urls.contains(&url.to_ascii_lowercase())
+                        || followed_names.contains(&name_key);
+                    ch["followed"] = Value::Bool(followed);
+                    creators_out.push(ch);
                 }
-                let item_id = row
-                    .get("videoId")
-                    .or_else(|| row.get("trackId"))
-                    .or_else(|| row.get("rumbleId"))
+            }
+
+            for mut row in yt_rows
+                .into_iter()
+                .chain(rmb_rows)
+                .chain(m_rows)
+                .chain(o_rows)
+                .chain(p_rows)
+            {
+                let item = if row
+                    .get("itemId")
                     .and_then(Value::as_str)
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| {
-                        let h = sha256_hex(&url);
-                        h.get(..12).unwrap_or(&h).to_owned()
-                    });
-                let title = truncate_chars(
-                    row.get("title")
+                    .is_some_and(|s| !s.is_empty())
+                    && row
+                        .get("acquireId")
                         .and_then(Value::as_str)
-                        .unwrap_or(&item_id)
-                        .trim(),
-                    300,
-                );
-                let is_audio = source == "soundcloud";
-                let mut creator_name = truncate_chars(
-                    row.get("artist")
-                        .or_else(|| row.get("channel"))
+                        .is_some_and(|s| !s.is_empty())
+                {
+                    let acq = row
+                        .get("acquireId")
                         .and_then(Value::as_str)
                         .unwrap_or("")
-                        .trim(),
-                    120,
-                );
-                let mut creator_url = String::new();
-                if source == "soundcloud" {
-                    if let Ok(parsed) = Url::parse(&url)
-                        && let Some(seg) = parsed.path().split('/').find(|s| !s.is_empty())
-                    {
-                        creator_url = format!("https://soundcloud.com/{seg}");
-                        if creator_name.is_empty() {
-                            creator_name = seg.to_owned();
-                        }
-                    }
-                } else if source == "youtube" {
-                    creator_url = url.clone();
-                }
-                if creator_name.is_empty() {
-                    creator_name = match source.as_str() {
-                        "youtube" => "YouTube".to_owned(),
-                        "soundcloud" => "SoundCloud".to_owned(),
-                        _ => "Rumble".to_owned(),
-                    };
-                }
-                let creator_id = if creator_url.is_empty() {
-                    String::new()
+                        .to_ascii_lowercase();
+                    let title = row.get("title").and_then(Value::as_str).unwrap_or("");
+                    let in_lib = lib_ids.contains(&acq) || lib_titles.contains(&norm_text(title));
+                    row["inLibrary"] = Value::Bool(in_lib);
+                    row
                 } else {
-                    let h = sha256_hex(&creator_url);
-                    format!("{source}:{}", h.get(..12).unwrap_or(&h))
+                    let source = row
+                        .get("source")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let url = row
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    if !DISCOVER_SOURCES.contains(&source.as_str()) || url.is_empty() {
+                        continue;
+                    }
+                    let item_id = row
+                        .get("videoId")
+                        .or_else(|| row.get("trackId"))
+                        .or_else(|| row.get("rumbleId"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| {
+                            let h = sha256_hex(&url);
+                            h.get(..12).unwrap_or(&h).to_owned()
+                        });
+                    let title = truncate_chars(
+                        row.get("title")
+                            .and_then(Value::as_str)
+                            .unwrap_or(&item_id)
+                            .trim(),
+                        300,
+                    );
+                    let is_audio = source == "soundcloud";
+                    let mut creator_name = truncate_chars(
+                        row.get("artist")
+                            .or_else(|| row.get("channel"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .trim(),
+                        120,
+                    );
+                    let mut creator_url = String::new();
+                    if source == "soundcloud" {
+                        if let Ok(parsed) = Url::parse(&url)
+                            && let Some(seg) = parsed.path().split('/').find(|s| !s.is_empty())
+                        {
+                            creator_url = format!("https://soundcloud.com/{seg}");
+                            if creator_name.is_empty() {
+                                creator_name = seg.to_owned();
+                            }
+                        }
+                    } else if source == "youtube" {
+                        creator_url = url.clone();
+                    }
+                    if creator_name.is_empty() {
+                        creator_name = match source.as_str() {
+                            "youtube" => "YouTube".to_owned(),
+                            "soundcloud" => "SoundCloud".to_owned(),
+                            "odysee" => "Odysee".to_owned(),
+                            "peertube" => "PeerTube".to_owned(),
+                            _ => "Rumble".to_owned(),
+                        };
+                    }
+                    let creator_id = if creator_url.is_empty() {
+                        String::new()
+                    } else {
+                        let h = sha256_hex(&creator_url);
+                        format!("{source}:{}", h.get(..12).unwrap_or(&h))
+                    };
+                    let acq = acquire_id_for(&source, &url);
+                    let in_lib = lib_ids.contains(&acq.to_ascii_lowercase())
+                        || lib_titles.contains(&norm_text(&title));
+                    let raw_thumb = row
+                        .get("thumbnail")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim();
+                    let thumb =
+                        if raw_thumb.starts_with("http://") || raw_thumb.starts_with("https://") {
+                            self.lock_state().register_thumb(raw_thumb)
+                        } else {
+                            raw_thumb.to_owned()
+                        };
+                    let music = if is_audio {
+                        json!({ "title": title, "artist": creator_name })
+                    } else {
+                        Value::Null
+                    };
+                    json!({
+                        "id": format!("{source}:{item_id}"),
+                        "source": source,
+                        "kind": if is_audio { "audio" } else { "video" },
+                        "itemId": item_id,
+                        "title": title,
+                        "creatorId": creator_id,
+                        "creatorName": creator_name,
+                        "creatorUrl": creator_url,
+                        "url": url,
+                        "thumbnail": thumb,
+                        "duration": row.get("length").cloned().unwrap_or(Value::Null),
+                        "publishedAt": 0,
+                        "acquireId": acq,
+                        "audioOnly": is_audio,
+                        "music": music,
+                        "inLibrary": in_lib,
+                    })
                 };
-                let acq = acquire_id_for(&source, &url);
-                let in_lib = lib_ids.contains(&acq.to_ascii_lowercase())
-                    || lib_titles.contains(&norm_text(&title));
-                let thumb = row
-                    .get("thumbnail")
+
+                let item_id_key = item
+                    .get("id")
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_owned();
-                let music = if is_audio {
-                    json!({ "title": title, "artist": creator_name })
-                } else {
-                    Value::Null
-                };
-                items.push(json!({
-                    "id": format!("{source}:{item_id}"),
-                    "source": source,
-                    "kind": if is_audio { "audio" } else { "video" },
-                    "itemId": item_id,
-                    "title": title,
-                    "creatorId": creator_id,
-                    "creatorName": creator_name,
-                    "creatorUrl": creator_url,
-                    "url": url,
-                    "thumbnail": thumb,
-                    "duration": row.get("length").cloned().unwrap_or(Value::Null),
-                    "publishedAt": 0,
-                    "acquireId": acq,
-                    "audioOnly": is_audio,
-                    "music": music,
-                    "inLibrary": in_lib,
-                }));
+                if item_id_key.is_empty() || !seen_items.insert(item_id_key) {
+                    continue;
+                }
 
-                let c_key = format!("{source}:{}", norm_text(&creator_name));
+                let source = item.get("source").and_then(Value::as_str).unwrap_or("");
+                let creator_name = item
+                    .get("creatorName")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let creator_url = item.get("creatorUrl").and_then(Value::as_str).unwrap_or("");
+                let creator_id = item.get("creatorId").and_then(Value::as_str).unwrap_or("");
+                let thumb = item.get("thumbnail").and_then(Value::as_str).unwrap_or("");
+                let c_key = format!("{source}:{}", norm_text(creator_name));
                 if !creator_url.is_empty()
-                    && creator_name != "YouTube"
-                    && creator_name != "Rumble"
-                    && creators_out.len() < 12
-                    && seen_creators.insert(c_key.clone())
+                    && !matches!(creator_name, "YouTube" | "Rumble" | "Odysee" | "PeerTube")
+                    && creators_out.len() < 24
+                    && seen_creator_names.insert(c_key.clone())
                 {
                     let followed = followed_urls.contains(&creator_url.to_ascii_lowercase())
                         || followed_names.contains(&c_key);
@@ -1143,6 +2080,8 @@ impl DiscoverBridge for DiscoverHost {
                         "followed": followed,
                     }));
                 }
+
+                items.push(item);
             }
 
             Ok(json!({
@@ -1150,7 +2089,7 @@ impl DiscoverBridge for DiscoverHost {
                 "sources": active_sources,
                 "creators": creators_out,
                 "items": items,
-                "errors": res.summary.errors,
+                "errors": errors,
             }))
         })
     }
@@ -1170,7 +2109,10 @@ impl DiscoverBridge for DiscoverHost {
                 &url,
                 SendOptions {
                     method: Method::GET,
-                    headers: Vec::new(),
+                    headers: vec![
+                        ("user-agent".to_owned(), BROWSER_UA.to_owned()),
+                        ("accept".to_owned(), THUMB_ACCEPT.to_owned()),
+                    ],
                     timeout: THUMB_TIMEOUT,
                     max_bytes: Some(THUMB_MAX_BYTES as u64),
                     redirects: 0,
@@ -1184,28 +2126,54 @@ impl DiscoverBridge for DiscoverHost {
             if reply.status != 200 || reply.body.is_empty() || reply.body.len() > THUMB_MAX_BYTES {
                 return Ok(None);
             }
-            let raw_ct = reply
-                .header("content-type")
-                .unwrap_or("")
-                .split(';')
-                .next()
-                .unwrap_or("")
-                .trim()
-                .to_ascii_lowercase();
-            if !matches!(
-                raw_ct.as_str(),
-                "image/jpeg" | "image/png" | "image/webp" | "image/gif"
-            ) {
+            let Some(mime) = resolve_image_mime(reply.header("content-type"), &reply.body) else {
                 return Ok(None);
-            }
+            };
             let pic = Picture {
-                content_type: raw_ct,
+                content_type: mime,
                 bytes: Bytes::from(reply.body),
             };
             self.lock_state()
                 .insert_thumb(token.to_owned(), pic.clone());
             Ok(Some(pic))
         })
+    }
+
+    fn watch<'a>(&'a self, payload: Value) -> BoxFuture<'a, Result<Value, HttpError>> {
+        Box::pin(async move {
+            let res = self.video.watch(payload, self).await?;
+            self.backfill_creator_avatar(&res);
+            Ok(res)
+        })
+    }
+
+    fn channel<'a>(&'a self, payload: Value) -> BoxFuture<'a, Result<Value, HttpError>> {
+        Box::pin(async move {
+            let res = self.video.channel(payload, self).await?;
+            self.backfill_creator_avatar(&res);
+            Ok(res)
+        })
+    }
+
+    fn stream<'a>(
+        &'a self,
+        method: &'a Method,
+        token: &'a str,
+        range: Option<&'a str>,
+    ) -> BoxFuture<'a, StreamProxyResponse> {
+        Box::pin(async move { self.video.serve_stream(method, token, range).await })
+    }
+
+    fn subtitle<'a>(
+        &'a self,
+        method: &'a Method,
+        token: &'a str,
+    ) -> BoxFuture<'a, StreamProxyResponse> {
+        Box::pin(async move { self.video.serve_subtitle(method, token).await })
+    }
+
+    fn describe_stream_token(&self, token: &str) -> Option<StreamTokenMetadata> {
+        self.video.describe_stream_token(token)
     }
 }
 
@@ -1248,6 +2216,12 @@ fn detect_source_from_input(raw: &str) -> Option<DetectedInput> {
         "youtube.com" | "youtu.be" | "music.youtube.com" => "youtube",
         "soundcloud.com" | "on.soundcloud.com" => "soundcloud",
         "rumble.com" => "rumble",
+        "odysee.com" | "lbry.tv" => "odysee",
+        _ if parse_peertube_channel_path(parsed.path()).is_some()
+            || parse_peertube_video_path(parsed.path()).is_some() =>
+        {
+            "peertube"
+        }
         _ => return None,
     };
     Some(DetectedInput {
@@ -1703,21 +2677,41 @@ fn percent_decode(input: &str) -> String {
 /// Minimal ISO-8601 (`YYYY-MM-DDTHH:MM:SSZ` or `+00:00`) parser -> epoch ms.
 fn parse_iso_timestamp_ms(raw: &str) -> Option<u64> {
     let s = raw.trim();
-    if s.len() < 19 {
-        return None;
+    if s.len() >= 19 && s.as_bytes().get(4) == Some(&b'-') && s.as_bytes().get(7) == Some(&b'-') {
+        let y: i64 = s.get(0..4)?.parse().ok()?;
+        let m: i64 = s.get(5..7)?.parse().ok()?;
+        let d: i64 = s.get(8..10)?.parse().ok()?;
+        let hh: i64 = s.get(11..13)?.parse().ok()?;
+        let mm: i64 = s.get(14..16)?.parse().ok()?;
+        let ss: i64 = s.get(17..19)?.parse().ok()?;
+        if !(1..=12).contains(&m) || !(1..=31).contains(&d) || hh > 23 || mm > 59 || ss > 60 {
+            return None;
+        }
+        let days = days_from_civil(y, m, d);
+        let secs = days * 86_400 + hh * 3_600 + mm * 60 + ss;
+        return u64::try_from(secs).ok().map(|v| v * 1000);
     }
-    let y: i64 = s.get(0..4)?.parse().ok()?;
-    let m: i64 = s.get(5..7)?.parse().ok()?;
-    let d: i64 = s.get(8..10)?.parse().ok()?;
-    let hh: i64 = s.get(11..13)?.parse().ok()?;
-    let mm: i64 = s.get(14..16)?.parse().ok()?;
-    let ss: i64 = s.get(17..19)?.parse().ok()?;
-    if !(1..=12).contains(&m) || !(1..=31).contains(&d) || hh > 23 || mm > 59 || ss > 60 {
-        return None;
+    if s.len() >= 10 && s.as_bytes().get(4) == Some(&b'-') && s.as_bytes().get(7) == Some(&b'-') {
+        let y: i64 = s.get(0..4)?.parse().ok()?;
+        let m: i64 = s.get(5..7)?.parse().ok()?;
+        let d: i64 = s.get(8..10)?.parse().ok()?;
+        if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+            return None;
+        }
+        let secs = days_from_civil(y, m, d) * 86_400;
+        return u64::try_from(secs).ok().map(|v| v * 1000);
     }
-    let days = days_from_civil(y, m, d);
-    let secs = days * 86_400 + hh * 3_600 + mm * 60 + ss;
-    u64::try_from(secs).ok().map(|v| v * 1000)
+    if s.len() == 8 && s.bytes().all(|b| b.is_ascii_digit()) {
+        let y: i64 = s.get(0..4)?.parse().ok()?;
+        let m: i64 = s.get(4..6)?.parse().ok()?;
+        let d: i64 = s.get(6..8)?.parse().ok()?;
+        if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+            return None;
+        }
+        let secs = days_from_civil(y, m, d) * 86_400;
+        return u64::try_from(secs).ok().map(|v| v * 1000);
+    }
+    None
 }
 
 fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
@@ -1790,5 +2784,49 @@ mod tests {
         let removed = reopened.unfollow_creator("youtube%3AUCSJ4gkVC6NrvII8umztf0Ow");
         assert_eq!(removed["removed"], true);
         assert_eq!(removed["creators"].as_array().map(Vec::len), Some(0));
+    }
+
+    #[test]
+    fn discover_sources_and_input_detection_include_odysee_and_peertube() {
+        assert!(DISCOVER_SOURCES.contains(&"odysee"));
+        assert!(DISCOVER_SOURCES.contains(&"peertube"));
+
+        let ody = detect_source_from_input("https://odysee.com/@veritasium:f").expect("odysee");
+        assert_eq!(ody.source, "odysee");
+
+        let pt_ch = detect_source_from_input("https://tilvids.com/c/linux_channel").expect("pt ch");
+        assert_eq!(pt_ch.source, "peertube");
+
+        let pt_vid =
+            detect_source_from_input("https://tilvids.com/w/abcd1234EFGH").expect("pt vid");
+        assert_eq!(pt_vid.source, "peertube");
+    }
+
+    #[test]
+    fn resolve_image_mime_normalizes_and_sniffs_magic_bytes() {
+        let png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR";
+        let jpg = b"\xff\xd8\xff\xe0\x00\x10JFIF";
+        let webp = b"RIFF\x24\x00\x00\x00WEBPVP8 ";
+        let gif = b"GIF89a\x01\x00\x01\x00";
+        assert_eq!(
+            resolve_image_mime(Some("image/jpg; charset=binary"), jpg).as_deref(),
+            Some("image/jpeg")
+        );
+        assert_eq!(
+            resolve_image_mime(Some("application/octet-stream"), png).as_deref(),
+            Some("image/png")
+        );
+        assert_eq!(
+            resolve_image_mime(None, webp).as_deref(),
+            Some("image/webp")
+        );
+        assert_eq!(
+            resolve_image_mime(Some("binary/octet-stream"), gif).as_deref(),
+            Some("image/gif")
+        );
+        assert_eq!(
+            resolve_image_mime(Some("text/html"), b"<html>not an image</html>"),
+            None
+        );
     }
 }

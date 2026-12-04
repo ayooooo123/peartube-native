@@ -12,6 +12,12 @@ use crate::acquire::{
     AcquireOptions, Acquirer, AddJob, HyperHttp, LocalJobFiles, OsRandom, SourceSpec, UbitPages,
 };
 use crate::app_settings::{js_string, js_truthy};
+use crate::external::bridge::{
+    CoreExternalAcquirer, CoreExternalNode, ExternalHttpOpen, LiveExternalSettings,
+};
+use crate::external::store::ExternalStore;
+use crate::external::torrent::open_embedded_torrent_resolver;
+use crate::external::{ExternalAcquirer, ExternalHost, ExternalNode, ExternalOptions};
 use crate::http::{self, Api, ApiServer, ArtLookup, BlobAddr, HttpError, Options};
 use crate::identify::{self, IdentifyOptions};
 use crate::mirror::{
@@ -50,6 +56,30 @@ fn extra_status(
 
 fn text_setting(value: &Value) -> String {
     value.as_str().map(str::to_owned).unwrap_or_default()
+}
+
+fn string_list_setting(value: &Value) -> Vec<String> {
+    value
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+async fn sync_meta_sources_setting(meta: &crate::node::meta::MetaStore, keys: Vec<String>) {
+    let want: std::collections::HashSet<String> = keys.into_iter().collect();
+    for src in meta.list_sources() {
+        if !want.contains(&src.key) && !src.writable {
+            let _ = meta.remove_source(&src.key).await;
+        }
+    }
+    for key in want {
+        let _ = meta.add_source(&key, None).await;
+    }
 }
 
 struct PeerAcquirer(Acquirer<CoreNode>);
@@ -171,11 +201,24 @@ impl http::Mirror for PeerMirror {
     }
 }
 
+/// Virtual non-TCP origin reported as `apiUrl` when the embedded app runs purely over
+/// binary HRPC with no loopback HTTP socket bound.
+pub const VIRTUAL_IPC_API_URL: &str = "http://peartube.ipc";
+
 struct RunningApi {
+    api: Arc<Api<CoreNode>>,
+    node: Arc<CoreNode>,
+    api_url: Arc<Mutex<Option<String>>>,
     server: Arc<Mutex<Option<ApiServer>>>,
+    server_bind_all: Arc<std::sync::atomic::AtomicBool>,
+    server_init: Arc<tokio::sync::Mutex<()>>,
     acquirer: Acquirer<CoreNode>,
     mirror: Arc<MirrorHost<CoreNode>>,
+    external: Arc<ExternalHost>,
+    account_sync: tokio::task::JoinHandle<()>,
 }
+
+type LiveApiHook = Arc<dyn Fn(Option<Arc<Api<CoreNode>>>, Option<Arc<CoreNode>>) + Send + Sync>;
 
 /// `createApi` + `listenLoopback`: the loopback HTTP service over the node the worker opened.
 ///
@@ -188,6 +231,11 @@ struct RunningApi {
 pub struct LoopbackApi {
     /// The first port `start` tries; `0` skips straight to an ephemeral one.
     preferred: u16,
+    /// When `true`, skips binding any TCP socket at startup and reports [`VIRTUAL_IPC_API_URL`],
+    /// binding an ephemeral HTTP bridge only on demand (external/discover proxy or Chromecast).
+    lazy_http: bool,
+    /// Optional hook notified when the peer API / CoreNode opens or closes (used by HRPC IPC).
+    on_live: Option<LiveApiHook>,
     /// The server, acquirer, and mirror host this adapter started; `start` replaces them.
     running: Mutex<Option<RunningApi>>,
 }
@@ -202,8 +250,96 @@ impl LoopbackApi {
     pub fn new(preferred: u16) -> Self {
         Self {
             preferred,
+            lazy_http: false,
+            on_live: None,
             running: Mutex::new(None),
         }
+    }
+
+    pub(crate) fn with_live_hook(preferred: u16, hook: LiveApiHook) -> Self {
+        Self {
+            preferred,
+            lazy_http: false,
+            on_live: Some(hook),
+            running: Mutex::new(None),
+        }
+    }
+
+    pub(crate) fn with_live_hook_lazy(hook: LiveApiHook) -> Self {
+        Self {
+            preferred: 0,
+            lazy_http: true,
+            on_live: Some(hook),
+            running: Mutex::new(None),
+        }
+    }
+
+    /// Ensures a live HTTP bridge listener is bound for callers that require an HTTP URL
+    /// (such as Chromecast LAN receiver/media serving or local external/discover proxy streams).
+    pub(crate) async fn ensure_http_bridge(
+        &self,
+        bind_all: bool,
+        need_blob_server: bool,
+    ) -> Result<String, String> {
+        let (api, node, api_url, server_slot, server_bind_all, init_lock) = {
+            let guard = self
+                .running
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let Some(running) = guard.as_ref() else {
+                return Err("Peer API not started".to_owned());
+            };
+            (
+                Arc::clone(&running.api),
+                Arc::clone(&running.node),
+                Arc::clone(&running.api_url),
+                Arc::clone(&running.server),
+                Arc::clone(&running.server_bind_all),
+                Arc::clone(&running.server_init),
+            )
+        };
+        let _init = init_lock.lock().await;
+        if need_blob_server {
+            let bound = node.ensure_blob_server().await.map_err(|e| e.to_string())?;
+            api.set_blob(Some(BlobAddr::new(bound.ip().to_string(), bound.port())));
+        }
+        {
+            let guard = server_slot
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if let Some(existing) = guard.as_ref()
+                && (!bind_all || server_bind_all.load(std::sync::atomic::Ordering::Acquire))
+            {
+                return Ok(existing.url());
+            }
+        }
+        let addr = if bind_all {
+            SocketAddr::from(([0, 0, 0, 0], 0))
+        } else {
+            SocketAddr::from(([127, 0, 0, 1], 0))
+        };
+        let server = api.serve(addr).await.map_err(|e| e.to_string())?;
+        let url = server.url();
+        let prev = {
+            let mut guard = server_slot
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            guard.replace(server)
+        };
+        server_bind_all.store(bind_all, std::sync::atomic::Ordering::Release);
+        *api_url.lock().unwrap_or_else(|error| error.into_inner()) = Some(url.clone());
+        if let Some(old) = prev {
+            old.close().await;
+        }
+        Ok(url)
+    }
+
+    pub fn current_api(&self) -> Option<Arc<Api<CoreNode>>> {
+        self.running
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+            .map(|r| Arc::clone(&r.api))
     }
 }
 
@@ -221,7 +357,16 @@ impl ApiServerTrait<CoreNode> for LoopbackApi {
             &storage,
             HashMap::new(),
         )));
-        let (slsk_user, slsk_pass, slsk_server, slsk_share, slsk_share_max) = {
+        let (
+            slsk_user,
+            slsk_pass,
+            slsk_server,
+            slsk_share,
+            slsk_share_max,
+            p2p_only_meta,
+            seed_full_meta,
+            saved_meta_sources,
+        ) = {
             let guard = settings.lock().await;
             (
                 text_setting(&guard.get("slskUser")),
@@ -233,8 +378,21 @@ impl ApiServerTrait<CoreNode> for LoopbackApi {
                     .as_u64()
                     .and_then(|n| u32::try_from(n).ok())
                     .unwrap_or(soulseek::DEFAULT_SHARE_MAX_FILES),
+                js_truthy(&guard.get("p2pOnlyMetadata")),
+                js_truthy(&guard.get("seedFullMetadata")),
+                string_list_setting(&guard.get("metaSources")),
             )
         };
+        let meta = node.meta();
+        if p2p_only_meta {
+            meta.set_p2p_only(true);
+        }
+        if seed_full_meta {
+            meta.set_seed_full(true);
+        }
+        for key in saved_meta_sources {
+            let _ = meta.add_source(&key, None).await;
+        }
 
         let server_slot: Arc<Mutex<Option<ApiServer>>> = Arc::new(Mutex::new(None));
         let notify: Arc<dyn Fn() + Send + Sync> = {
@@ -246,13 +404,48 @@ impl ApiServerTrait<CoreNode> for LoopbackApi {
             })
         };
 
+        let p2p_only_flag = Arc::new(std::sync::atomic::AtomicBool::new(
+            p2p_only_meta || node.meta().p2p_only(),
+        ));
+        let initial_torrent_cfg = ExternalStore::open(&storage).get().torrent;
+        let torrent_resolver =
+            open_embedded_torrent_resolver(&storage, &initial_torrent_cfg, node.private_routing())
+                .await
+                .map_err(std::io::Error::other)?;
+        let acquirer_slot: Arc<Mutex<Option<Acquirer<CoreNode>>>> = Arc::new(Mutex::new(None));
+        let external = ExternalHost::open(ExternalOptions {
+            storage: storage.clone(),
+            node: {
+                let node = node.clone();
+                Arc::new(move || {
+                    Some(Arc::new(CoreExternalNode(node.clone())) as Arc<dyn ExternalNode>)
+                })
+            },
+            acquirer: {
+                let slot = acquirer_slot.clone();
+                Arc::new(move || {
+                    slot.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone()
+                        .map(|a| Arc::new(CoreExternalAcquirer(a)) as Arc<dyn ExternalAcquirer>)
+                })
+            },
+            settings: LiveExternalSettings::new(p2p_only_flag.clone(), CINEMETA_URL.to_owned()),
+            native_torrent_resolver: Some(torrent_resolver),
+            allow_private_urls: false,
+            onchange: Some(notify.clone()),
+        });
+
         let acquirer = Acquirer::new(
             node.clone(),
             Arc::new(LocalJobFiles::new(storage.join("jobs.json"))),
             Arc::new(UbitPages {
                 ubit: String::new(),
             }),
-            Arc::new(HyperHttp::default()),
+            Arc::new(ExternalHttpOpen::new(
+                Arc::downgrade(&external),
+                HyperHttp::default(),
+            )),
             Arc::new(NodeStreams),
             Arc::new(OsRandom),
             AcquireOptions {
@@ -266,6 +459,7 @@ impl ApiServerTrait<CoreNode> for LoopbackApi {
                 ..AcquireOptions::default()
             },
         );
+        *acquirer_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(acquirer.clone());
 
         let mirror = Arc::new(MirrorHost::open(
             node.clone(),
@@ -313,7 +507,9 @@ impl ApiServerTrait<CoreNode> for LoopbackApi {
         });
 
         let api_url = Arc::new(Mutex::new(None));
-        let blob = node.blob_server();
+        let blob = node
+            .blob_server_opt()
+            .map(|b| BlobAddr::new(b.ip().to_string(), b.port()));
         let network = node.net();
         let identify_opts = IdentifyOptions {
             cinemeta_url: CINEMETA_URL.to_owned(),
@@ -334,17 +530,59 @@ impl ApiServerTrait<CoreNode> for LoopbackApi {
             },
         );
         let options = Options {
-            blob: Some(BlobAddr::new(blob.ip().to_string(), blob.port())),
+            blob,
             poster: Some(metahub("poster", "small")),
             backdrop: Some(metahub("background", "medium")),
             extra_status: Some(extra_status(api_url.clone(), network)),
             on_sources_changed: Some(on_sources),
+            p2p_only_metadata: Some({
+                let flag = p2p_only_flag.clone();
+                Arc::new(move || flag.load(std::sync::atomic::Ordering::Acquire))
+            }),
+            on_meta_sources_changed: Some({
+                let settings = settings.clone();
+                Arc::new(move |list| {
+                    let settings = settings.clone();
+                    Box::pin(async move {
+                        let keys: Vec<String> = list.into_iter().map(|s| s.key).collect();
+                        let _ = settings
+                            .lock()
+                            .await
+                            .update(&json!({ "metaSources": keys }));
+                    })
+                })
+            }),
             settings: Some(settings.clone()),
             apply_settings: Some({
-                let (settings, mirror) = (settings.clone(), mirror.clone());
+                let (settings, mirror, node, p2p_only_flag) = (
+                    settings.clone(),
+                    mirror.clone(),
+                    node.clone(),
+                    p2p_only_flag.clone(),
+                );
                 Arc::new(move |changed: Vec<String>| {
-                    let (settings, mirror) = (settings.clone(), mirror.clone());
+                    let (settings, mirror, node, p2p_only_flag) = (
+                        settings.clone(),
+                        mirror.clone(),
+                        node.clone(),
+                        p2p_only_flag.clone(),
+                    );
                     Box::pin(async move {
+                        let has = |key: &str| changed.iter().any(|k| k == key);
+                        if has("p2pOnlyMetadata") {
+                            let on = js_truthy(&settings.lock().await.get("p2pOnlyMetadata"));
+                            p2p_only_flag.store(on, std::sync::atomic::Ordering::Release);
+                            node.meta().set_p2p_only(on);
+                        }
+                        if has("seedFullMetadata") {
+                            let on = js_truthy(&settings.lock().await.get("seedFullMetadata"));
+                            node.meta().set_seed_full(on);
+                        }
+                        if has("metaSources") {
+                            let keys =
+                                string_list_setting(&settings.lock().await.get("metaSources"));
+                            sync_meta_sources_setting(node.meta(), keys).await;
+                        }
                         let has_slsk = changed.iter().any(|key| {
                             matches!(key.as_str(), "slskUser" | "slskPass" | "slskServer")
                         });
@@ -374,33 +612,104 @@ impl ApiServerTrait<CoreNode> for LoopbackApi {
             })),
             acquirer: Some(Arc::new(PeerAcquirer(acquirer.clone()))),
             mirror: Some(Arc::new(PeerMirror(mirror.clone()))),
+            chromecast: Some(Arc::new(
+                crate::cast::chromecast::ChromecastManager::with_direct_resolver({
+                    let ext = external.clone();
+                    let disc = discover.clone();
+                    Arc::new(move |raw_url: &str| {
+                        let path_owned = url::Url::parse(raw_url)
+                            .map(|u| u.path().to_owned())
+                            .unwrap_or_else(|_| {
+                                raw_url.split('?').next().unwrap_or(raw_url).to_owned()
+                            });
+                        let path = path_owned.as_str();
+                        if let Some(tok) = path.strip_prefix("/v1/external/stream/") {
+                            let (url, filename, _size) = ext.direct_stream_info(tok)?;
+                            let ct =
+                                crate::external::proxy::guess_content_type(&filename).to_owned();
+                            return Some(crate::cast::chromecast::DirectStreamInfo {
+                                url,
+                                content_type: Some(ct),
+                                filename: Some(filename),
+                                is_hls: false,
+                                ..Default::default()
+                            });
+                        }
+                        if let Some(tok) = path.strip_prefix("/v1/discover/stream/") {
+                            let meta = disc.describe_stream_token(tok)?;
+                            return Some(crate::cast::chromecast::DirectStreamInfo {
+                                url: meta.url.unwrap_or_default(),
+                                content_type: (!meta.content_type.is_empty())
+                                    .then_some(meta.content_type),
+                                filename: None,
+                                is_hls: meta.hls,
+                                container: (!meta.container.is_empty()).then_some(meta.container),
+                                vcodec: meta.video,
+                                acodec: meta.audio,
+                                height: (meta.height > 0).then_some(meta.height),
+                                title: (!meta.title.is_empty()).then_some(meta.title),
+                                source: (!meta.source.is_empty()).then_some(meta.source),
+                                kind: (!meta.kind.is_empty()).then_some(meta.kind),
+                            });
+                        }
+                        None
+                    })
+                }),
+            )),
             discover: Some(discover),
+            external: Some(external.clone()),
             ..Options::default()
         };
 
-        let api = Arc::new(Api::with_node(options, node));
-        let ephemeral = SocketAddr::from(([127, 0, 0, 1], 0));
-        let server = if self.preferred == 0 {
-            api.serve(ephemeral).await?
-        } else {
-            let preferred = SocketAddr::from(([127, 0, 0, 1], self.preferred));
-            match api.clone().serve(preferred).await {
-                Ok(server) => server,
-                Err(_) => api.serve(ephemeral).await?,
+        external.sync_from_account().await;
+        external.apply_torrent_config().await;
+        let mut acc_rx = node.on_account_change();
+        let ext_sync = external.clone();
+        let account_sync = tokio::spawn(async move {
+            while acc_rx.changed().await.is_ok() {
+                ext_sync.sync_from_account().await;
             }
+        });
+
+        let api_node = Arc::clone(&node);
+        let api = Arc::new(Api::with_node(options, node));
+        let url = if self.lazy_http {
+            VIRTUAL_IPC_API_URL.to_owned()
+        } else {
+            let ephemeral = SocketAddr::from(([127, 0, 0, 1], 0));
+            let server = if self.preferred == 0 {
+                api.clone().serve(ephemeral).await?
+            } else {
+                let preferred = SocketAddr::from(([127, 0, 0, 1], self.preferred));
+                match api.clone().serve(preferred).await {
+                    Ok(server) => server,
+                    Err(_) => api.clone().serve(ephemeral).await?,
+                }
+            };
+            let bound_url = server.url();
+            *server_slot
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()) = Some(server);
+            bound_url
         };
-        let url = server.url();
         *api_url.lock().unwrap_or_else(|error| error.into_inner()) = Some(url.clone());
-        *server_slot
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()) = Some(server);
+        if let Some(hook) = &self.on_live {
+            hook(Some(Arc::clone(&api)), Some(Arc::clone(&api_node)));
+        }
         *self
             .running
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = Some(RunningApi {
+            api,
+            node: api_node,
+            api_url,
             server: server_slot,
+            server_bind_all: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            server_init: Arc::new(tokio::sync::Mutex::new(())),
             acquirer,
             mirror,
+            external,
+            account_sync,
         });
         Ok(Some(url))
     }
@@ -433,12 +742,16 @@ impl ApiServerTrait<CoreNode> for LoopbackApi {
     }
 
     async fn close(&self) {
+        if let Some(hook) = &self.on_live {
+            hook(None, None);
+        }
         let running = self
             .running
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .take();
         if let Some(running) = running {
+            running.account_sync.abort();
             let server = running
                 .server
                 .lock()
@@ -449,6 +762,7 @@ impl ApiServerTrait<CoreNode> for LoopbackApi {
             }
             running.mirror.close().await;
             running.acquirer.close();
+            running.external.shutdown().await;
         }
     }
 }

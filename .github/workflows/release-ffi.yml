@@ -45,6 +45,11 @@ jobs:
           path: compact-encoding-rs
       - uses: actions/checkout@v4
         with:
+          repository: ${{ github.repository_owner }}/bare-rpc-rs
+          ref: ${{ steps.stack.outputs['bare-rpc-rs'] }}
+          path: bare-rpc-rs
+      - uses: actions/checkout@v4
+        with:
           repository: ${{ github.repository_owner }}/protomux-rs
           ref: ${{ steps.stack.outputs['protomux-rs'] }}
           path: protomux-rs
@@ -58,6 +63,11 @@ jobs:
           repository: ${{ github.repository_owner }}/hyperschema-rs
           ref: ${{ steps.stack.outputs['hyperschema-rs'] }}
           path: hyperschema-rs
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/hrpc-rs
+          ref: ${{ steps.stack.outputs['hrpc-rs'] }}
+          path: hrpc-rs
       - uses: actions/checkout@v4
         with:
           repository: ${{ github.repository_owner }}/hypercore-id-encoding-rs
@@ -131,7 +141,7 @@ jobs:
           sh ffi/build.sh android-arm64-dev "${{ github.workspace }}/dist"
       # What this library was built from: the release checks it against STACK.lock.
       - name: Stack commits
-        run: for r in compact-encoding-rs protomux-rs protomux-wakeup-rs hyperschema-rs hypercore-id-encoding-rs hypercore-storage-rs tinyrocks-rs hypercore-rs corestore-rs hyperbee-rs hyperblobs-rs byte-stream-rs autobee-rs peeroxide mdns-sd; do printf '%s %s\n' "$r" "$(git -C ../$r rev-parse HEAD)"; done > "${{ github.workspace }}/dist/stack-android-arm64.txt"
+        run: for r in compact-encoding-rs bare-rpc-rs protomux-rs protomux-wakeup-rs hyperschema-rs hrpc-rs hypercore-id-encoding-rs hypercore-storage-rs tinyrocks-rs hypercore-rs corestore-rs hyperbee-rs hyperblobs-rs byte-stream-rs autobee-rs peeroxide mdns-sd; do printf '%s %s\n' "$r" "$(git -C ../$r rev-parse HEAD)"; done > "${{ github.workspace }}/dist/stack-android-arm64.txt"
       - uses: actions/upload-artifact@v4
         with:
           name: android-arm64
@@ -163,6 +173,11 @@ jobs:
           path: compact-encoding-rs
       - uses: actions/checkout@v4
         with:
+          repository: ${{ github.repository_owner }}/bare-rpc-rs
+          ref: ${{ steps.stack.outputs['bare-rpc-rs'] }}
+          path: bare-rpc-rs
+      - uses: actions/checkout@v4
+        with:
           repository: ${{ github.repository_owner }}/protomux-rs
           ref: ${{ steps.stack.outputs['protomux-rs'] }}
           path: protomux-rs
@@ -176,6 +191,11 @@ jobs:
           repository: ${{ github.repository_owner }}/hyperschema-rs
           ref: ${{ steps.stack.outputs['hyperschema-rs'] }}
           path: hyperschema-rs
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/hrpc-rs
+          ref: ${{ steps.stack.outputs['hrpc-rs'] }}
+          path: hrpc-rs
       - uses: actions/checkout@v4
         with:
           repository: ${{ github.repository_owner }}/hypercore-id-encoding-rs
@@ -238,7 +258,7 @@ jobs:
         run: sh ffi/build.sh darwin-arm64 "${{ github.workspace }}/dist"
       # What this library was built from: the release checks it against STACK.lock.
       - name: Stack commits
-        run: for r in compact-encoding-rs protomux-rs protomux-wakeup-rs hyperschema-rs hypercore-id-encoding-rs hypercore-storage-rs tinyrocks-rs hypercore-rs corestore-rs hyperbee-rs hyperblobs-rs byte-stream-rs autobee-rs peeroxide mdns-sd; do printf '%s %s\n' "$r" "$(git -C ../$r rev-parse HEAD)"; done > "${{ github.workspace }}/dist/stack-darwin-arm64.txt"
+        run: for r in compact-encoding-rs bare-rpc-rs protomux-rs protomux-wakeup-rs hyperschema-rs hrpc-rs hypercore-id-encoding-rs hypercore-storage-rs tinyrocks-rs hypercore-rs corestore-rs hyperbee-rs hyperblobs-rs byte-stream-rs autobee-rs peeroxide mdns-sd; do printf '%s %s\n' "$r" "$(git -C ../$r rev-parse HEAD)"; done > "${{ github.workspace }}/dist/stack-darwin-arm64.txt"
       - uses: actions/upload-artifact@v4
         with:
           name: darwin-arm64

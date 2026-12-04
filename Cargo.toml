@@ -13,6 +13,7 @@ name = "peartube_native"
 
 [dependencies]
 compact-encoding-rs = { path = "../compact-encoding-rs" }
+bare-rpc-rs = { path = "../bare-rpc-rs" }
 hypercore-rs = { path = "../hypercore-rs" }
 hyperblobs-rs = { path = "../hyperblobs-rs" }
 corestore-rs = { path = "../corestore-rs" }
@@ -32,7 +33,10 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 # `compress`: node/hash_state.rs keeps libsodium's exportable state and borrows the rounds.
 sha2 = { version = "0.10", features = ["compress"] }
+blake2b_simd = "1"
+curve25519-dalek = "4"
 xsalsa20poly1305 = "0.9"
+zeroize = "1"
 protomux-rs = { path = "../protomux-rs" }
 protomux-wakeup-rs = { path = "../protomux-wakeup-rs" }
 peeroxide-dht = "1.7.4"
@@ -52,12 +56,13 @@ icu_collator = "2"
 icu_properties = { version = "2", features = ["compiled_data"] }
 # The Soulseek client the app's `peartube-soulseek-bare` addon wraps, at the commit that gates its C ABI behind `c-api`.
 peartube-soulseek = { git = "https://github.com/ayooooo123/peartube-soulseek", rev = "4a06f70729d478e8ed2fa0803fee8f78fbf70d09", default-features = false, optional = true }
+peartube-torrent = { path = "crates/peartube-torrent", default-features = false }
 # The relay's HTTPS listener (hyper-rustls already builds it for the client).
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 unicode-normalization = "0.1"
 url = "2"
 tempfile = "3"
-ubit = { git = "https://github.com/ayooooo123/ubit", rev = "a243219e3b98387e80526122a28f91b0b533be10" }
+ubit = { git = "https://github.com/ayooooo123/ubit", rev = "3d1a526877453eb611e9e463735ea71f83b742f0" }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs", "process"] }
@@ -70,6 +75,7 @@ sha2 = { version = "0.10", features = ["asm"] }
 
 [build-dependencies]
 hyperschema-rs = { path = "../hyperschema-rs" }
+hrpc-rs = { path = "../hrpc-rs" }
 
 [dev-dependencies]
 # A reference holds the app's numbers with every digit: read them exactly (the default parser may be
@@ -80,6 +86,12 @@ tokio = { version = "1", features = ["test-util"] }
 
 [workspace]
 members = ["ffi"]
+exclude = [
+  "crates/shims/librqbit-sha1-wrapper",
+  "crates/shims/librqbit-upnp",
+  "crates/shims/reqwest",
+  "crates/shims/regex",
+]
 
 [workspace.lints.clippy]
 todo = "deny"
@@ -126,3 +138,12 @@ hypercore-rs.opt-level = 3
 peeroxide = { path = "../peeroxide/peeroxide" }
 peeroxide-dht = { path = "../peeroxide/peeroxide-dht" }
 libudx = { path = "../peeroxide/libudx" }
+# Slim drop-ins for librqbit transitive bloat: reuse peartube-native's ring/sha2/hyper-rustls
+# instead of shipping duplicate aws-lc-rs, reqwest, rustls-platform-verifier, upnp, and regex.
+librqbit-sha1-wrapper = { path = "crates/shims/librqbit-sha1-wrapper" }
+librqbit-upnp = { path = "crates/shims/librqbit-upnp" }
+reqwest = { path = "crates/shims/reqwest" }
+regex = { path = "crates/shims/regex" }
+
+[patch."https://github.com/ayooooo123/compact-encoding-rs"]
+compact-encoding-rs = { path = "../compact-encoding-rs" }

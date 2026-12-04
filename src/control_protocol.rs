@@ -84,6 +84,15 @@ bodies! {
     GuardOpen => "guard-open", false, |v| v.udx_id <= MAX_UINT;
     GuardReady => "guard-ready", false, |v| v.status <= MAX_UINT && v.udx_id <= MAX_UINT;
     GuardCircuitDead => "guard-circuit-dead", false, |v| v.udx_id <= MAX_UINT;
+    AccountAuthHello => "account-auth-hello", false, |_v| true;
+    AccountAuthChallenge => "account-auth-challenge", false, |_v| true;
+    AccountAuthConfirm => "account-auth-confirm", false, |_v| true;
+    AccountAuthAck => "account-auth-ack", true, |_v| true;
+    PairRequest => "pair-request", false, |_v| true;
+    PairDecision => "pair-decision", true, |_v| true;
+    MagnetQuery => "magnet-query", false, |q| q.season <= MAX_UINT && q.episode <= MAX_UINT && q.limit <= MAX_UINT;
+    MagnetRecord => "magnet-record", false, |r| int(r.file_idx) && r.season <= MAX_UINT && r.episode <= MAX_UINT && r.size_bytes <= MAX_UINT && r.seeders <= MAX_UINT && r.updated_at <= MAX_UINT;
+    MagnetHits => "magnet-hits", false, |h| h.records.iter().all(|r| int(r.file_idx) && r.season <= MAX_UINT && r.episode <= MAX_UINT && r.size_bytes <= MAX_UINT && r.seeders <= MAX_UINT && r.updated_at <= MAX_UINT);
 }
 
 impl Struct {
@@ -92,6 +101,7 @@ impl Struct {
             Self::SearchHits => Some(20),
             Self::GuardCards => Some(64),
             Self::CastState => Some(128),
+            Self::MagnetHits => Some(24),
             _ => None,
         }
     }
@@ -103,6 +113,7 @@ impl Body {
             Self::SearchHits(v) => v.hits.len(),
             Self::GuardCards(v) => v.cards.len(),
             Self::CastState(v) => v.tracks.len(),
+            Self::MagnetHits(v) => v.records.len(),
             _ => 0,
         }
     }
@@ -167,4 +178,31 @@ pub const GUARD: Protocol = Protocol {
         request("incOpen", Struct::GuardOpen, Struct::GuardReady),
         event("circuitDead", Struct::GuardCircuitDead),
     ],
+};
+pub const ACCOUNT_AUTH: Protocol = Protocol {
+    name: "peartube/account-auth/v1",
+    ops: &[
+        request(
+            "hello",
+            Struct::AccountAuthHello,
+            Struct::AccountAuthChallenge,
+        ),
+        request(
+            "confirm",
+            Struct::AccountAuthConfirm,
+            Struct::AccountAuthAck,
+        ),
+    ],
+};
+pub const PAIR: Protocol = Protocol {
+    name: "peartube/pair/v1",
+    ops: &[request(
+        "request",
+        Struct::PairRequest,
+        Struct::PairDecision,
+    )],
+};
+pub const MAGNET_INDEX: Protocol = Protocol {
+    name: "peartube/magnet-index/v1",
+    ops: &[request("query", Struct::MagnetQuery, Struct::MagnetHits)],
 };

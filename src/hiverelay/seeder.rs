@@ -136,6 +136,7 @@ type Https = HttpsConnector<HttpConnector>;
 type HttpClient = Client<Https, http_body_util::Full<hyper::body::Bytes>>;
 
 static CLIENT: LazyLock<HttpClient> = LazyLock::new(|| {
+    let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
     let https = hyper_rustls::HttpsConnectorBuilder::new()
         .with_webpki_roots()
         .https_or_http()

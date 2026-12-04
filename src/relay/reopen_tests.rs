@@ -94,14 +94,20 @@ async fn disconnect(
     );
     client.write_all(request.as_bytes()).await.unwrap();
     let settings = if let Some(gate) = save_gate {
-        // The mnemonic is durable. Disconnect before the relay can save the corresponding channel.
-        let phrase = serde_json::from_str::<Value>(&body).unwrap()["mnemonic"].clone();
+        // The master seed is durable. Disconnect before the relay can save the corresponding channel.
+        let phrase = serde_json::from_str::<Value>(&body).expect("json body")["mnemonic"]
+            .as_str()
+            .expect("mnemonic string")
+            .to_owned();
+        let expected_seed = derive_identity(&phrase).expect("derive").master_seed_hex();
         let file = dir.path().join("identity.json");
-        wait_for("recovery did not save the mnemonic", || {
+        wait_for("recovery did not save the master seed", || {
             std::fs::read(&file)
                 .ok()
                 .and_then(|data| serde_json::from_slice::<Value>(&data).ok())
-                .is_some_and(|saved| saved["mnemonic"] == phrase)
+                .is_some_and(|saved| {
+                    saved["masterSeed"] == expected_seed && saved.get("mnemonic").is_none()
+                })
         })
         .await;
         gate

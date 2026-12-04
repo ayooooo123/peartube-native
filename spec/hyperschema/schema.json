@@ -1,5 +1,5 @@
 {
-  "version": 1,
+  "version": 4,
   "schema": [
     {
       "name": "frame",
@@ -722,6 +722,302 @@
           "required": true,
           "type": "uint",
           "version": 1
+        }
+      ]
+    },
+    {
+      "name": "account-auth-hello",
+      "namespace": "peartube",
+      "compact": false,
+      "flagsPosition": -1,
+      "fields": [
+        {
+          "name": "nonce",
+          "required": true,
+          "type": "fixed32",
+          "version": 2
+        }
+      ]
+    },
+    {
+      "name": "account-auth-challenge",
+      "namespace": "peartube",
+      "compact": false,
+      "flagsPosition": -1,
+      "fields": [
+        {
+          "name": "nonce",
+          "required": true,
+          "type": "fixed32",
+          "version": 2
+        },
+        {
+          "name": "mac",
+          "required": true,
+          "type": "fixed32",
+          "version": 2
+        }
+      ]
+    },
+    {
+      "name": "account-auth-confirm",
+      "namespace": "peartube",
+      "compact": false,
+      "flagsPosition": -1,
+      "fields": [
+        {
+          "name": "nonceA",
+          "required": true,
+          "type": "fixed32",
+          "version": 2
+        },
+        {
+          "name": "nonceB",
+          "required": true,
+          "type": "fixed32",
+          "version": 2
+        },
+        {
+          "name": "mac",
+          "required": true,
+          "type": "fixed32",
+          "version": 2
+        }
+      ]
+    },
+    {
+      "name": "account-auth-ack",
+      "namespace": "peartube",
+      "compact": false,
+      "flagsPosition": 0,
+      "fields": [
+        {
+          "name": "ok",
+          "required": false,
+          "type": "bool",
+          "version": 2
+        }
+      ]
+    },
+    {
+      "name": "pair-request",
+      "namespace": "peartube",
+      "compact": false,
+      "flagsPosition": -1,
+      "fields": [
+        {
+          "name": "sessionId",
+          "required": true,
+          "type": "fixed16",
+          "version": 3
+        },
+        {
+          "name": "nonceC",
+          "required": true,
+          "type": "fixed32",
+          "version": 3
+        },
+        {
+          "name": "mac",
+          "required": true,
+          "type": "fixed32",
+          "version": 3
+        },
+        {
+          "name": "deviceName",
+          "required": true,
+          "type": "string",
+          "version": 3
+        },
+        {
+          "name": "channelWriterKey",
+          "required": true,
+          "type": "fixed32",
+          "version": 3
+        },
+        {
+          "name": "accountWriterKey",
+          "required": true,
+          "type": "fixed32",
+          "version": 3
+        }
+      ]
+    },
+    {
+      "name": "pair-decision",
+      "namespace": "peartube",
+      "compact": false,
+      "flagsPosition": 0,
+      "fields": [
+        {
+          "name": "approved",
+          "required": false,
+          "type": "bool",
+          "version": 3
+        },
+        {
+          "name": "nonce",
+          "required": true,
+          "type": "fixed24",
+          "version": 3
+        },
+        {
+          "name": "ciphertext",
+          "required": true,
+          "type": "buffer",
+          "version": 3
+        },
+        {
+          "name": "error",
+          "required": true,
+          "type": "string",
+          "version": 3
+        }
+      ]
+    },
+    {
+      "name": "magnet-query",
+      "namespace": "peartube",
+      "compact": false,
+      "flagsPosition": -1,
+      "fields": [
+        {
+          "name": "q",
+          "required": true,
+          "type": "string",
+          "version": 4
+        },
+        {
+          "name": "imdbId",
+          "required": true,
+          "type": "string",
+          "version": 4
+        },
+        {
+          "name": "mediaType",
+          "required": true,
+          "type": "string",
+          "version": 4
+        },
+        {
+          "name": "season",
+          "required": true,
+          "type": "uint",
+          "version": 4
+        },
+        {
+          "name": "episode",
+          "required": true,
+          "type": "uint",
+          "version": 4
+        },
+        {
+          "name": "limit",
+          "required": true,
+          "type": "uint",
+          "version": 4
+        }
+      ]
+    },
+    {
+      "name": "magnet-record",
+      "namespace": "peartube",
+      "compact": false,
+      "flagsPosition": -1,
+      "fields": [
+        {
+          "name": "infoHash",
+          "required": true,
+          "type": "string",
+          "version": 4
+        },
+        {
+          "name": "fileIdx",
+          "required": true,
+          "type": "int",
+          "version": 4
+        },
+        {
+          "name": "imdbId",
+          "required": true,
+          "type": "string",
+          "version": 4
+        },
+        {
+          "name": "mediaType",
+          "required": true,
+          "type": "string",
+          "version": 4
+        },
+        {
+          "name": "season",
+          "required": true,
+          "type": "uint",
+          "version": 4
+        },
+        {
+          "name": "episode",
+          "required": true,
+          "type": "uint",
+          "version": 4
+        },
+        {
+          "name": "title",
+          "required": true,
+          "type": "string",
+          "version": 4
+        },
+        {
+          "name": "releaseName",
+          "required": true,
+          "type": "string",
+          "version": 4
+        },
+        {
+          "name": "sizeBytes",
+          "required": true,
+          "type": "uint",
+          "version": 4
+        },
+        {
+          "name": "seeders",
+          "required": true,
+          "type": "uint",
+          "version": 4
+        },
+        {
+          "name": "quality",
+          "required": true,
+          "type": "string",
+          "version": 4
+        },
+        {
+          "name": "trackers",
+          "required": true,
+          "array": true,
+          "type": "string",
+          "version": 4
+        },
+        {
+          "name": "updatedAt",
+          "required": true,
+          "type": "uint",
+          "version": 4
+        }
+      ]
+    },
+    {
+      "name": "magnet-hits",
+      "namespace": "peartube",
+      "compact": false,
+      "flagsPosition": -1,
+      "fields": [
+        {
+          "name": "records",
+          "required": true,
+          "array": true,
+          "type": "@peartube/magnet-record",
+          "version": 4
         }
       ]
     }

@@ -366,6 +366,7 @@ mod fake {
                 writer: String::new(),
                 role: String::new(),
                 alias: String::new(),
+                indexer: None,
             })
         }
         async fn revoke_writer(
@@ -374,6 +375,26 @@ mod fake {
             _purge_entries: bool,
         ) -> Result<Revoke, FakeError> {
             Ok(self.typed("revoke"))
+        }
+        async fn claim_with_seed(
+            &self,
+            _master_seed: &str,
+            _alias: &str,
+        ) -> Result<Claim, FakeError> {
+            Ok(Claim {
+                claimed: true,
+                reopen_needed: false,
+                channel: String::new(),
+                writer: None,
+            })
+        }
+        async fn rename_writer(&self, writer: &str, name: &str) -> Result<Rename, FakeError> {
+            Ok(Rename {
+                renamed: true,
+                writer: writer.to_owned(),
+                name: name.to_owned(),
+                private: false,
+            })
         }
         async fn claim_with_mnemonic(
             &self,

@@ -12,16 +12,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::Duration;
 
-use autobee::Autobee;
 use corestore::Corestore;
 use hypercore::core::Session;
-use protomux_wakeup::WakeupSwarm;
 use serde_json::{Map, Value, json};
 use tokio::io::AsyncRead;
 use tokio::sync::watch;
 
 use super::Node;
 use super::PutSource;
+use super::account::{AccountHost, AccountOptions, AccountSync};
 use super::api::Identity as ApiIdentity;
 use super::api::PutMeta as BlobPutMeta;
 use super::api::*;
@@ -29,7 +28,11 @@ use super::apply::{Apply, Mirror};
 use super::blobs::{BlobHost, Blobs, BlobsError, Compact, EvictOptions, RechunkOptions};
 use super::catalog::{Catalog, CatalogBlobs};
 use super::channel::{AppendAuthority, Channel, ChannelError, Hooks};
+use super::meta::{MetaDeps, MetaStore};
+use super::meta_helpers::{MetaSourceSpec, parse_meta_spec_value};
 use super::network::{LanBinding, Network, NetworkSwarm};
+use super::pairing::{DevicePairing, PairHost};
+use super::replication::ScopedReplication;
 use super::sources::{Sources, SourcesDeps};
 use super::storage::Storage;
 use crate::acquire::JobSource;
@@ -319,7 +322,9 @@ impl IdentityChannel for ChannelHandle {
     }
 
     fn update(&mut self) {
-        self.require().changed();
+        if let Some(channel) = self.get() {
+            channel.changed();
+        }
     }
 }
 
@@ -345,6 +350,16 @@ impl AppendAuthority for Authority {
         vault
             .as_ref()
             .map(|vault| vault.sign_claim(channel, writer))
+    }
+
+    fn epoch_access(&self, epoch: u64) -> Option<(String, String)> {
+        let shared = self.0.upgrade()?;
+        let channel_key = shared.channel.get()?.primary_key();
+        let vault = lock(&shared.vault);
+        let vault = vault.as_ref()?;
+        let epoch_key = hex(&vault.epoch_key(&channel_key, epoch));
+        let access_uri = crate::mnemonic::format_access_uri(&channel_key, epoch, &epoch_key);
+        Some((epoch_key, access_uri))
     }
 }
 
@@ -450,6 +465,42 @@ impl BlobHost for Host {
             }
         })
     }
+
+    fn register_owned_disc(&self, disc: [u8; 32]) {
+        if let Some(shared) = self.0.upgrade()
+            && let Some(channel) = shared.channel.get()
+        {
+            shared
+                .replication
+                .register_discovery_key(disc, &format!("channel:{}", channel.primary_key()));
+        }
+    }
+
+    fn register_channel_core(&self, core: &hypercore::Core) {
+        if let Some(shared) = self.0.upgrade()
+            && let Some(channel) = shared.channel.get()
+        {
+            shared
+                .replication
+                .register_core(core, &format!("channel:{}", channel.primary_key()));
+        }
+    }
+
+    fn register_channel_blob_key(&self, key: [u8; 32]) {
+        if let Some(shared) = self.0.upgrade()
+            && let Some(channel) = shared.channel.get()
+        {
+            shared
+                .replication
+                .register_key(key, &format!("channel:{}", channel.primary_key()));
+        }
+    }
+
+    fn register_blob_core(&self, core: &hypercore::Core, key: [u8; 32]) {
+        if let Some(shared) = self.0.upgrade() {
+            shared.replication.register_blob_core(core, key);
+        }
+    }
 }
 
 fn dir_bytes(path: &Path) -> u64 {
@@ -476,16 +527,20 @@ pub struct Shared {
     pub opts: Value,
     memory_window_budget: Option<Arc<tokio::sync::Semaphore>>,
     pub closing: Arc<AtomicBool>,
-    /// The node's one wakeup swarm, shared by the channel and every followed
-    /// channel: a connection pairs wakeup once, so there can only be one.
-    pub wakeup: Arc<WakeupSwarm>,
+    /// Scoped per-connection core & wakeup replication controller.
+    pub replication: Arc<ScopedReplication>,
     pub channel: OnceLock<Arc<Channel>>,
     pub net: OnceLock<Arc<Network>>,
     pub blobs: OnceLock<Blobs<Arc<Channel>, Arc<Network>, Host>>,
     pub sources: OnceLock<Arc<Sources>>,
     pub catalog: OnceLock<Arc<Catalog>>,
+    pub meta: OnceLock<Arc<MetaStore>>,
+    pub account: OnceLock<Arc<AccountSync>>,
+    pub pairing: OnceLock<Arc<DevicePairing>>,
     pub identity: tokio::sync::Mutex<Option<IdentityStore<ChannelHandle>>>,
     pub vault: Mutex<Option<crate::mnemonic::Identity>>,
+    pub vault_locked: AtomicBool,
+    pub founded_key: Mutex<String>,
     pub access_keys: Mutex<Map<String, Value>>,
     pub handle: ChannelHandle,
     pub changes: Mutex<Option<watch::Sender<u64>>>,
@@ -494,12 +549,22 @@ pub struct Shared {
     pub swarm_cell: OnceLock<NetworkSwarm>,
     pub dht: OnceLock<peeroxide_dht::hyperdht::HyperDhtHandle>,
     pub blob_server: OnceLock<std::net::SocketAddr>,
+    pub blob_server_init: tokio::sync::Mutex<()>,
+    pub stream_addr: std::net::SocketAddr,
+    pub stream_window: u64,
 }
 
 impl Shared {
     /// Copies the vault and saved access keys out for the synchronous callers.
     fn refresh_from(&self, identity: &IdentityStore<ChannelHandle>) {
-        *lock(&self.vault) = identity.id_vault().cloned();
+        let mut slot = lock(&self.vault);
+        if let Some(mut old) = slot.take() {
+            old.zeroize();
+        }
+        *slot = identity.id_vault().cloned();
+        self.vault_locked
+            .store(identity.is_vault_locked(), Ordering::Release);
+        *lock(&self.founded_key) = identity.founded_key().to_owned();
         *lock(&self.access_keys) = identity.access_keys().clone();
     }
 
@@ -509,6 +574,49 @@ impl Shared {
             sender.send_modify(|value| *value += 1);
         }
     }
+
+    pub fn is_vault_locked(&self) -> bool {
+        self.vault_locked.load(Ordering::Acquire)
+    }
+
+    pub async fn record_self_device_link(&self, alias: &str) {
+        if self.is_vault_locked() {
+            return;
+        }
+        let (Some(channel), Some(account)) = (self.channel.get(), self.account.get()) else {
+            return;
+        };
+        let st = account.status().await;
+        if !st.open {
+            return;
+        }
+        let self_hex = channel.local_key();
+        let Some(acc_writer_key) = account.local_writer_key() else {
+            return;
+        };
+        let mut name = crate::protocol::clean_text(Some(alias), "");
+        if name.is_empty()
+            && let Ok(acc_state) = account.state().await
+            && let Some(prev) = acc_state
+                .devices
+                .get(&self_hex)
+                .and_then(|d| d.get("name"))
+                .and_then(Value::as_str)
+        {
+            name = crate::protocol::clean_text(Some(prev), "");
+        }
+        let _ = account
+            .put(
+                &format!("device:{self_hex}"),
+                json!({
+                    "key": self_hex,
+                    "name": name,
+                    "accountWriterKey": acc_writer_key,
+                    "updatedAt": now_ms(),
+                }),
+            )
+            .await;
+    }
 }
 
 /// The real node: `createNode(opts)`.
@@ -517,6 +625,14 @@ pub struct CoreNode {
 }
 
 impl CoreNode {
+    pub fn replication(&self) -> &Arc<ScopedReplication> {
+        &self.inner.replication
+    }
+
+    pub fn meta(&self) -> &Arc<MetaStore> {
+        self.inner.meta.get().expect("meta open")
+    }
+
     pub fn memory_window_budget(&self) -> Option<Arc<tokio::sync::Semaphore>> {
         self.inner.memory_window_budget.clone()
     }
@@ -526,6 +642,30 @@ impl CoreNode {
             .opts
             .get("memoryCacheBytes")
             .and_then(Value::as_u64)
+    }
+
+    /// Returns the bound Range blob server address, or `None` when started with
+    /// `streamServer: false` (embedded HRPC mode) and no HTTP bridge has bound it yet.
+    pub fn blob_server_opt(&self) -> Option<std::net::SocketAddr> {
+        self.inner.blob_server.get().copied()
+    }
+
+    /// Lazily binds the Range blob server on demand (for example, when Chromecast casts a P2P
+    /// blob over the LAN HTTP bridge).
+    pub async fn ensure_blob_server(&self) -> Result<std::net::SocketAddr, NodeError> {
+        if let Some(addr) = self.inner.blob_server.get().copied() {
+            return Ok(addr);
+        }
+        let _guard = self.inner.blob_server_init.lock().await;
+        if let Some(addr) = self.inner.blob_server.get().copied() {
+            return Ok(addr);
+        }
+        let bound = self
+            .blobs()
+            .start_server(self.inner.stream_addr, self.inner.stream_window)
+            .await?;
+        let _ = self.inner.blob_server.set(bound);
+        Ok(bound)
     }
 
     fn channel(&self) -> Arc<Channel> {
@@ -585,6 +725,28 @@ impl CoreNode {
         now_ms().saturating_sub(self.blobs().last_http_view_at()) < 3_000
     }
 
+    /// Resolves a P2P blob core for direct HRPC `MediaSession` playback.
+    pub async fn resolve_media_session(&self, key: [u8; 32]) -> Option<hypercore::Session> {
+        self.blobs().resolve_media(key).await
+    }
+
+    /// Read-ahead window matching the node's blob server (96 MiB mobile worklet, 256 MiB desktop).
+    pub fn media_window_bytes(&self) -> u64 {
+        if self.inner.storage.is_mobile_worklet() {
+            96 * 1024 * 1024
+        } else {
+            256 * 1024 * 1024
+        }
+    }
+
+    /// Registers direct HRPC `MediaSessionManager` streams for cache GC protection and aborting.
+    pub fn register_media_streams(
+        &self,
+        streams: Option<Arc<dyn crate::node::blobs::BlobStreams>>,
+    ) {
+        self.blobs().register_media_streams(streams);
+    }
+
     fn blobs(&self) -> &Blobs<Arc<Channel>, Arc<Network>, Host> {
         self.inner.blobs.get().expect("blobs open")
     }
@@ -599,6 +761,14 @@ impl CoreNode {
 
     fn global_search(&self) -> crate::search::GlobalSearch {
         self.net().search.get().cloned().expect("search open")
+    }
+
+    fn magnet_index(&self) -> crate::magnet_index::MagnetIndex {
+        self.net()
+            .magnet_index
+            .get()
+            .cloned()
+            .expect("magnet index open")
     }
 
     /// The first block of the file at `blobs:block_offset`, from this disk only, never the
@@ -641,6 +811,28 @@ impl CoreNode {
     /// `node.serveSearch(opts)`: answer global searches with the files `is_media` accepts, or stop.
     pub fn serve_search(&self, is_media: Option<crate::search::IsMedia>) {
         self.global_search().serve(is_media);
+    }
+
+    /// `node.publishMagnets(records, strict)`.
+    pub async fn publish_magnets(
+        &self,
+        records: Vec<crate::magnet_index::MagnetRecord>,
+        strict: bool,
+    ) -> Result<crate::magnet_index::PublishStats, String> {
+        self.magnet_index().publish_magnets(records, strict).await
+    }
+
+    /// `node.searchMagnets(query)`.
+    pub async fn search_magnets(
+        &self,
+        query: crate::magnet_index::MagnetQuery,
+    ) -> Result<Vec<crate::magnet_index::MagnetHit>, String> {
+        self.magnet_index().search_magnets(query).await
+    }
+
+    /// `node.serveMagnetIndex(enabled)`.
+    pub fn serve_magnet_index(&self, enabled: bool) {
+        self.magnet_index().serve(enabled);
     }
     /// `status()`.
     pub async fn status_value(&self) -> Status {
@@ -917,6 +1109,7 @@ impl CoreNode {
             *closed = true;
         }
         self.inner.closing.store(true, Ordering::Release);
+        let _ = self.lock_vault().await;
         // `close()` resumes a suspended store before anything else touches it; here first,
         // because a store access blocks its thread while the store is suspended. A store that
         // cannot reopen is closed instead, so the accesses waiting on it fail with `Closed`
@@ -927,14 +1120,26 @@ impl CoreNode {
         if let Some(search) = self.inner.net.get().and_then(|net| net.search.get()) {
             search.close();
         }
+        if let Some(magnet_index) = self.inner.net.get().and_then(|net| net.magnet_index.get()) {
+            magnet_index.close();
+        }
+        if let Some(meta) = self.inner.meta.get() {
+            meta.close().await;
+        }
         if let Some(sources) = self.inner.sources.get() {
             sources.flush();
         }
         if let Some(blobs) = self.inner.blobs.get() {
             blobs.stop_server().await;
         }
+        if let Some(pairing) = self.inner.pairing.get() {
+            pairing.close();
+        }
         if let Some(net) = self.inner.net.get() {
             net.close().await;
+        }
+        if let Some(account) = self.inner.account.get() {
+            account.close().await;
         }
         if let Some(sources) = self.inner.sources.get() {
             for key in sources.keys() {
@@ -946,10 +1151,38 @@ impl CoreNode {
         if let Some(channel) = self.inner.channel.get() {
             channel.close().await;
         }
-        // Every bee shares this swarm and none of them owns it.
-        self.inner.wakeup.destroy();
+        self.inner.replication.close();
         self.inner.storage.close().await;
         Ok(())
+    }
+
+    /// `grantWriter(writer, { role, alias, indexer })`.
+    pub async fn grant_writer_with_options(
+        &self,
+        writer: &str,
+        role: &str,
+        alias: &str,
+        indexer: bool,
+    ) -> Result<Grant, NodeError> {
+        let value = self
+            .channel()
+            .grant_writer_with_options(writer, role, alias, indexer)
+            .await?;
+        serde_json::from_value(value).map_err(|error| NodeError(error.to_string()))
+    }
+
+    /// `revokeWriter(writer, { purgeEntries, rotateEpoch })`.
+    pub async fn revoke_writer_with_options(
+        &self,
+        writer: &str,
+        purge_entries: bool,
+        rotate_epoch: bool,
+    ) -> Result<Revoke, NodeError> {
+        let value = self
+            .channel()
+            .revoke_writer_with_options(writer, purge_entries, rotate_epoch)
+            .await?;
+        serde_json::from_value(value).map_err(|error| NodeError(error.to_string()))
     }
 }
 
@@ -964,7 +1197,8 @@ fn key_pair_option(value: &Value) -> Option<peeroxide::KeyPair> {
     }
     let mut seed = [0u8; 32];
     for (index, byte) in seed.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&secret[index * 2..index * 2 + 2], 16).ok()?;
+        let pair = secret.get(index * 2..index * 2 + 2)?;
+        *byte = u8::from_str_radix(pair, 16).ok()?;
     }
     Some(peeroxide::KeyPair::from_seed(seed))
 }
@@ -984,8 +1218,28 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
     let storage = Storage::open(&storage_path, worklet, wal)?;
     let closing = Arc::new(AtomicBool::new(false));
     let handle = ChannelHandle::default();
-    let wakeup = Arc::new(WakeupSwarm::new(|_, _| {}));
+    let replication = ScopedReplication::new(storage.store().clone(), closing.clone());
 
+    let stream_host = options
+        .get("streamHost")
+        .and_then(Value::as_str)
+        .unwrap_or("127.0.0.1");
+    let stream_port = options
+        .get("streamPort")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as u16;
+    let stream_server = options
+        .get("streamServer")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let stream_window = if storage.is_mobile_worklet() {
+        96 * 1024 * 1024
+    } else {
+        256 * 1024 * 1024
+    };
+    let stream_addr: std::net::SocketAddr = format!("{stream_host}:{stream_port}")
+        .parse()
+        .map_err(|_| NodeError("invalid stream host".into()))?;
     let shared: Arc<Shared> = Arc::new_cyclic(|_weak| Shared {
         storage,
         opts: options.clone(),
@@ -1000,14 +1254,19 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
             },
         ),
         closing: closing.clone(),
-        wakeup: wakeup.clone(),
+        replication: replication.clone(),
         channel: OnceLock::new(),
         net: OnceLock::new(),
         blobs: OnceLock::new(),
         sources: OnceLock::new(),
         catalog: OnceLock::new(),
+        meta: OnceLock::new(),
+        account: OnceLock::new(),
+        pairing: OnceLock::new(),
         identity: tokio::sync::Mutex::new(None),
         vault: Mutex::new(None),
+        vault_locked: AtomicBool::new(false),
+        founded_key: Mutex::new(String::new()),
         access_keys: Mutex::new(Map::new()),
         handle: handle.clone(),
         changes: Mutex::new(None),
@@ -1016,6 +1275,9 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
         swarm_cell: OnceLock::new(),
         dht: OnceLock::new(),
         blob_server: OnceLock::new(),
+        blob_server_init: tokio::sync::Mutex::new(()),
+        stream_addr,
+        stream_window,
     });
     let node = Arc::new(CoreNode {
         inner: shared.clone(),
@@ -1031,6 +1293,14 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
         storage: PathBuf::from(&storage_path),
         mnemonic: options
             .get("mnemonic")
+            .and_then(Value::as_str)
+            .map(|text| text.to_owned()),
+        master_seed: options
+            .get("masterSeed")
+            .and_then(Value::as_str)
+            .map(|text| text.to_owned()),
+        vault_key: options
+            .get("vaultKey")
             .and_then(Value::as_str)
             .map(|text| text.to_owned()),
         channel: handle.clone(),
@@ -1054,6 +1324,7 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
         return Err(NodeError("Channel key must be 64 hex characters".into()));
     }
     let join_opt = options.get("join").is_some_and(js_truthy);
+    let found_opt = options.get("found").is_some_and(js_truthy);
     let initial_sources: Vec<SourceSpec> = options
         .get("sources")
         .and_then(Value::as_array)
@@ -1065,14 +1336,20 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
         })
         .unwrap_or_default();
 
-    let tracker_store = shared.storage.store().namespace("tracker");
-    let has_pre_mnemonic_local = {
+    let legacy_ns = shared.storage.store().namespace("tracker");
+    let (has_pre_mnemonic_local, ref_hex, legacy_local_hex) = {
         let mut opts = corestore::GetOptions::name("local".as_bytes());
         opts.inactive = true;
-        let probe = tracker_store.get(opts).await?;
+        let probe = legacy_ns.get(opts).await?;
         let length = probe.length();
+        let ref_hex = probe
+            .user_data("referrer")
+            .map_err(|e| NodeError(e.to_string()))?
+            .map(|bytes| hex_encode(&bytes))
+            .unwrap_or_default();
+        let local_hex = hex_encode(probe.key());
         probe.close();
-        length > 0
+        (length > 0, ref_hex, local_hex)
     };
 
     let mut founder = None;
@@ -1081,7 +1358,26 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
     {
         let mut guard = shared.identity.lock().await;
         let identity = guard.as_mut().expect("identity constructed");
-        if target_key.is_none() {
+        if !join_opt
+            && !identity.is_vault_locked()
+            && let Some(tk) = target_key
+        {
+            let vault_key = identity
+                .id_vault()
+                .map(|vault| vault.channel_key.clone())
+                .unwrap_or_default();
+            let founded = identity.founded_key().to_owned();
+            if parse_hex32(&vault_key) == Some(tk)
+                && (found_opt || parse_hex32(&founded) == Some(tk))
+            {
+                founder = identity
+                    .id_vault()
+                    .map(|vault| vault.genesis_key_pair.clone());
+                founder_channel = Some(tk);
+                target_key = None;
+            }
+        }
+        if target_key.is_none() && founder.is_none() {
             let join_vault = join_opt
                 .then(|| identity.id_vault())
                 .flatten()
@@ -1090,8 +1386,24 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
                 target_key = parse_hex32(&vault_key);
             }
         }
-        if target_key.is_none() {
-            if has_pre_mnemonic_local && identity.founded_key().is_empty() {
+        if target_key.is_none() && founder.is_none() {
+            if identity.is_vault_locked() {
+                let meta = identity.vault_metadata();
+                let chosen = if !identity.founded_key().is_empty() {
+                    Some(identity.founded_key().to_owned())
+                } else if let Some(m) = meta {
+                    if !m.founded.is_empty() {
+                        Some(m.founded)
+                    } else if !m.channel_key.is_empty() {
+                        Some(m.channel_key)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                target_key = chosen.as_deref().and_then(parse_hex32);
+            } else if has_pre_mnemonic_local && identity.founded_key().is_empty() {
                 identity.ensure_vault();
             } else {
                 identity.ensure_vault();
@@ -1101,7 +1413,7 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
                     .map(|vault| vault.channel_key.clone())
                     .unwrap_or_default();
                 if !founded.is_empty() && founded != vault_key {
-                    target_key = parse_hex32(&founded);
+                    target_key = parse_hex32(&vault_key);
                 } else {
                     founder = identity
                         .id_vault()
@@ -1111,8 +1423,58 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
                     founder_channel = parse_hex32(&vault_key);
                 }
             }
-        } else if identity.id_vault().is_none() && !join_opt {
+        } else if identity.id_vault().is_none() && !join_opt && !identity.is_vault_locked() {
             identity.ensure_vault();
+        }
+    }
+
+    let founded_key = {
+        let guard = shared.identity.lock().await;
+        guard
+            .as_ref()
+            .map(|identity| identity.founded_key().to_owned())
+            .unwrap_or_default()
+    };
+    let mut tracker_store = legacy_ns;
+    if let Some(tk) = target_key {
+        let target_hex = hex_encode(&tk);
+        let legacy_has_other_founder = !founded_key.is_empty() && founded_key != target_hex;
+        let mut matches_legacy =
+            (!has_pre_mnemonic_local && ref_hex.is_empty() && !legacy_has_other_founder)
+                || ref_hex == target_hex
+                || legacy_local_hex == target_hex;
+        if !matches_legacy && has_pre_mnemonic_local && ref_hex.is_empty() {
+            let mut opts = corestore::GetOptions::key(tk);
+            opts.inactive = true;
+            let tb = tracker_store.get(opts).await?;
+            matches_legacy = tb
+                .user_data("autobee/local")
+                .map_err(|e| NodeError(e.to_string()))?
+                .is_some()
+                || tb
+                    .user_data("autobase/local")
+                    .map_err(|e| NodeError(e.to_string()))?
+                    .is_some();
+            tb.close();
+        }
+        if !matches_legacy {
+            tracker_store = shared
+                .storage
+                .store()
+                .namespace(format!("channel:{target_hex}"));
+        }
+    } else if let Some(founder_kp) = &founder {
+        let founder_hex = hex_encode(&founder_kp.public_key);
+        let founder_ch_hex = founder_channel.map(|k| hex_encode(&k));
+        let ref_matches_founder =
+            ref_hex == founder_hex || founder_ch_hex.as_deref() == Some(ref_hex.as_str());
+        if (!ref_hex.is_empty() && !ref_matches_founder)
+            || (has_pre_mnemonic_local && ref_hex.is_empty() && legacy_local_hex != founder_hex)
+        {
+            tracker_store = shared
+                .storage
+                .store()
+                .namespace(format!("channel:{founder_hex}"));
         }
     }
 
@@ -1143,6 +1505,12 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
             };
             let hex = channel.primary_key();
             channel.landings().mirror_landing(changes, &hex);
+            let repl = shared.replication.clone();
+            let scope_id = format!("channel:{hex}");
+            let bee = channel.auto().clone();
+            tokio::spawn(async move {
+                repl.sync_bee_cores(&scope_id, &bee).await;
+            });
             if let Some(shared) = apply_writer_sync.upgrade()
                 && let Some(channel) = shared.channel.get().cloned()
             {
@@ -1179,18 +1547,28 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
             }) as Arc<dyn Fn(&str) + Send + Sync>)
         },
     };
-    let channel = Channel::open(
+    let primary_scope = format!("channel:{primary_hex}");
+    let primary_wakeup = replication.wakeup_for(&primary_scope);
+    let channel = Channel::open_with_replication(
         tracker_store,
         target_key,
         primary,
         founder,
         apply,
         hooks,
-        wakeup.clone(),
+        primary_wakeup,
         closing.clone(),
         worklet,
+        Some(replication.clone()),
     )
     .await?;
+    replication.register_topic(
+        hypercore::crypto::discovery_key(&channel.auto().key),
+        &primary_scope,
+    );
+    replication
+        .register_bee(&primary_scope, channel.auto().clone())
+        .await;
     {
         let mut guard = shared.identity.lock().await;
         let identity = guard.as_mut().expect("identity constructed");
@@ -1267,8 +1645,9 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
         });
     // `createNode({ keyPair })`: a TV receiver keeps the key senders paired with.
     let key_pair = options.get("keyPair").and_then(key_pair_option);
-    let net = Network::open_with_key(
+    let net = Network::open_with_replication(
         shared.storage.store().clone(),
+        replication.clone(),
         bootstrap,
         private_host,
         dht_port,
@@ -1280,7 +1659,6 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
         key_pair,
     )
     .await?;
-    net.attach_wakeup(channel.auto().clone());
     if channel.use_primary() {
         net.join_overlay_topic(&format!("channel:{}", channel.primary_key()), channel.key());
     }
@@ -1296,24 +1674,12 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
         worklet,
     )
     .await?;
-    let stream_host = options
-        .get("streamHost")
-        .and_then(Value::as_str)
-        .unwrap_or("127.0.0.1");
-    let stream_port = options
-        .get("streamPort")
-        .and_then(Value::as_u64)
-        .unwrap_or(0) as u16;
-    let window = if shared.storage.is_mobile_worklet() {
-        96 * 1024 * 1024
-    } else {
-        256 * 1024 * 1024
-    };
-    let addr: std::net::SocketAddr = format!("{stream_host}:{stream_port}")
-        .parse()
-        .map_err(|_| NodeError("invalid stream host".into()))?;
-    let bound = blobs.start_server(addr, window).await?;
-    let _ = shared.blob_server.set(bound);
+    if stream_server {
+        let bound = blobs
+            .start_server(shared.stream_addr, shared.stream_window)
+            .await?;
+        let _ = shared.blob_server.set(bound);
+    }
     let _ = shared.blobs.set(blobs.clone());
     // `createNetwork` reads `ctx.blobs`: what this node published is announced at open, and a
     // relay's complete cached copies rotate past the cap.
@@ -1329,7 +1695,7 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
     let sources = Sources::new(
         Arc::new(SourcesDeps {
             store: shared.storage.store().clone(),
-            wakeup: wakeup.clone(),
+            replication: replication.clone(),
             closing: closing.clone(),
             update: {
                 let weak = weak.clone();
@@ -1362,16 +1728,6 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
                     tokio::spawn(async move {
                         net.leave_overlay_topic(&id).await;
                     });
-                })
-            },
-            attach_wakeup: {
-                let weak = weak.clone();
-                Arc::new(move |bee: Arc<Autobee>| {
-                    if let Some(shared) = weak.upgrade()
-                        && let Some(net) = shared.net.get()
-                    {
-                        net.attach_wakeup_now(bee);
-                    }
                 })
             },
             make_apply: {
@@ -1451,6 +1807,28 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
         &initial_sources,
     );
     let _ = shared.sources.set(sources.clone());
+    let account_opts = AccountOptions {
+        storage: PathBuf::from(&storage_path),
+        wal,
+        join: join_opt,
+        has_tracker: options
+            .get("tracker")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty()),
+        blind_mirror_account: options.get("blindMirrorAccount").is_some_and(js_truthy),
+        account_key: options
+            .get("accountKey")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_lowercase())
+            .unwrap_or_default(),
+        account_auth_key: parse_bytes32_option(options.get("accountAuthKey")),
+    };
+    let account = AccountSync::create(account_opts, Arc::new(AccountHostImpl(weak.clone())))
+        .await
+        .map_err(NodeError)?;
+    let _ = shared.account.set(account);
+    let pairing = DevicePairing::create(Arc::new(PairHostImpl(weak.clone())));
+    let _ = shared.pairing.set(pairing);
     // Wake the first `cap` saved channels, as `createSources` does at boot.
     let mut woken = 0usize;
     for spec in initial_sources.iter().take(sources.cap()) {
@@ -1485,6 +1863,75 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
         let search = search.clone();
         let _detach = net.on_connection(Arc::new(move |conn| search.connected(conn)));
     }
+    let share_magnet_index = options.get("shareMagnetIndex").is_none_or(js_truthy);
+    let magnet_idle_ms = options
+        .get("magnetIndexIdleMs")
+        .and_then(Value::as_u64)
+        .map(Duration::from_millis);
+    let magnet_host = Arc::new(MagnetIndexOps {
+        shared: weak.clone(),
+        swarm: net.swarm().clone(),
+    });
+    let magnet_path = Some(PathBuf::from(&storage_path).join("magnet-index.json"));
+    let magnet_index = crate::magnet_index::MagnetIndex::open_with_options(
+        magnet_path,
+        magnet_host,
+        share_magnet_index,
+        magnet_idle_ms.unwrap_or(crate::magnet_index::IDLE),
+    );
+    let _ = net.magnet_index.set(magnet_index.clone());
+    {
+        let magnet_index = magnet_index.clone();
+        let _detach = net.on_connection(Arc::new(move |conn| magnet_index.connected(conn)));
+    }
+
+    let initial_meta_sources: Vec<MetaSourceSpec> = options
+        .get("metaSources")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| parse_meta_spec_value(item).ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    let p2p_only_metadata = options.get("p2pOnlyMetadata").is_some_and(js_truthy);
+    let seed_full_metadata = options.get("seedFullMetadata").is_some_and(js_truthy);
+    let art_cache_max_bytes = options.get("artCacheMaxBytes").and_then(Value::as_u64);
+    let meta = MetaStore::open(
+        MetaDeps {
+            store: shared.storage.store().clone(),
+            replication: replication.clone(),
+            net: net.clone(),
+            storage_dir: PathBuf::from(&storage_path),
+            worklet,
+            private_routing,
+            p2p_only_metadata,
+            seed_full_metadata,
+            art_cache_max_bytes,
+            owner_public_key: {
+                let weak = weak.clone();
+                Arc::new(move || {
+                    weak.upgrade()
+                        .and_then(|s| lock(&s.vault).as_ref().map(|v| v.owner_public_key.clone()))
+                        .unwrap_or_default()
+                })
+            },
+            update: {
+                let weak = weak.clone();
+                Arc::new(move || {
+                    if let Some(shared) = weak.upgrade() {
+                        shared.changed();
+                    }
+                })
+            },
+            closing: closing.clone(),
+        },
+        &initial_meta_sources,
+    )
+    .await
+    .map_err(NodeError)?;
+    let _ = shared.meta.set(meta);
 
     // A primary channel is hydrated once the update that follows the swarm's join has run.
     if channel.use_primary() {
@@ -1518,6 +1965,189 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
     });
 
     Ok(node)
+}
+
+/// What `AccountSync` reads from the node.
+struct AccountHostImpl(Weak<Shared>);
+
+impl AccountHost for AccountHostImpl {
+    fn closing(&self) -> bool {
+        self.0
+            .upgrade()
+            .is_none_or(|shared| shared.closing.load(Ordering::Acquire))
+    }
+
+    fn vault(&self) -> Option<crate::mnemonic::Identity> {
+        let shared = self.0.upgrade()?;
+        lock(&shared.vault).clone()
+    }
+
+    fn is_vault_locked(&self) -> bool {
+        self.0
+            .upgrade()
+            .is_some_and(|shared| shared.vault_locked.load(Ordering::Acquire))
+    }
+
+    fn founded_key(&self) -> String {
+        self.0
+            .upgrade()
+            .map(|shared| lock(&shared.founded_key).clone())
+            .unwrap_or_default()
+    }
+
+    fn network(&self) -> Arc<Network> {
+        self.0
+            .upgrade()
+            .and_then(|shared| shared.net.get().cloned())
+            .expect("network open")
+    }
+
+    fn update(&self) {
+        if let Some(shared) = self.0.upgrade() {
+            shared.changed();
+        }
+    }
+}
+
+/// What `DevicePairing` reads from and calls on the node.
+struct PairHostImpl(Weak<Shared>);
+
+impl PairHost for PairHostImpl {
+    fn closing(&self) -> bool {
+        self.0
+            .upgrade()
+            .is_none_or(|shared| shared.closing.load(Ordering::Acquire))
+    }
+
+    fn is_vault_locked(&self) -> bool {
+        self.0
+            .upgrade()
+            .is_some_and(|shared| shared.vault_locked.load(Ordering::Acquire))
+    }
+
+    fn vault(&self) -> Option<crate::mnemonic::Identity> {
+        let shared = self.0.upgrade()?;
+        lock(&shared.vault).clone()
+    }
+
+    fn primary_key(&self) -> String {
+        self.0
+            .upgrade()
+            .and_then(|shared| shared.channel.get().map(|ch| ch.primary_key()))
+            .unwrap_or_default()
+    }
+
+    fn channel_writable(&self) -> bool {
+        self.0
+            .upgrade()
+            .and_then(|shared| shared.channel.get().map(|ch| ch.writable()))
+            .unwrap_or(false)
+    }
+
+    fn channel_local_key(&self) -> [u8; 32] {
+        self.0
+            .upgrade()
+            .and_then(|shared| shared.channel.get().map(|ch| ch.local_key()))
+            .and_then(|hex_key| parse_hex32(&hex_key))
+            .unwrap_or([0u8; 32])
+    }
+
+    fn grant_writer(
+        &self,
+        writer: String,
+        role: String,
+        alias: String,
+    ) -> futures_util::future::BoxFuture<'static, Result<(), String>> {
+        let weak = self.0.clone();
+        Box::pin(async move {
+            let Some(channel) = weak
+                .upgrade()
+                .and_then(|shared| shared.channel.get().cloned())
+            else {
+                return Err("Channel unavailable".to_owned());
+            };
+            channel
+                .grant_writer_with_options(&writer, &role, &alias, role == "owner")
+                .await
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    fn claim_with_seed(
+        &self,
+        master_seed: String,
+        alias: String,
+    ) -> futures_util::future::BoxFuture<'static, Result<bool, String>> {
+        let weak = self.0.clone();
+        Box::pin(async move {
+            let Some(shared) = weak.upgrade() else {
+                return Err("Node closed".to_owned());
+            };
+            let value = {
+                let mut guard = shared.identity.lock().await;
+                let identity = guard
+                    .as_mut()
+                    .ok_or_else(|| "Identity unavailable".to_owned())?;
+                let value = identity
+                    .claim_with_seed(&master_seed, &alias)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                shared.refresh_from(identity);
+                value
+            };
+            Ok(value
+                .get("reopenNeeded")
+                .and_then(Value::as_bool)
+                .unwrap_or(false))
+        })
+    }
+
+    fn open_and_claim_account(
+        &self,
+        alias: String,
+    ) -> futures_util::future::BoxFuture<'static, ()> {
+        let weak = self.0.clone();
+        Box::pin(async move {
+            let Some(shared) = weak.upgrade() else {
+                return;
+            };
+            let Some(account) = shared.account.get().cloned() else {
+                return;
+            };
+            let _ = account.open().await;
+            let _ = account.claim_device(&alias).await;
+            shared.record_self_device_link(&alias).await;
+        })
+    }
+
+    fn network(&self) -> Arc<Network> {
+        self.0
+            .upgrade()
+            .and_then(|shared| shared.net.get().cloned())
+            .expect("network open")
+    }
+
+    fn update(&self) {
+        if let Some(shared) = self.0.upgrade() {
+            shared.changed();
+        }
+    }
+}
+
+fn parse_bytes32_option(value: Option<&Value>) -> Option<[u8; 32]> {
+    match value? {
+        Value::String(s) => parse_hex32(&s.trim().to_lowercase()),
+        Value::Array(items) if items.len() == 32 => {
+            let mut out = [0u8; 32];
+            for (slot, item) in out.iter_mut().zip(items.iter()) {
+                let n = item.as_u64()?;
+                *slot = u8::try_from(n).ok()?;
+            }
+            Some(out)
+        }
+        _ => None,
+    }
 }
 
 /// What global search reads from the node (`createGlobalSearch({ ... })` in `index.js`).
@@ -1585,6 +2215,82 @@ impl crate::search::SearchHost for SearchOps {
             .and_then(|shared| shared.net.get().cloned())
         {
             net.release_lan_topic(id);
+        }
+    }
+    fn swarm(&self) -> peeroxide::SwarmHandle {
+        self.swarm.clone()
+    }
+    fn on_search_conn(&self, conn: &super::network::ConnectionHandle) {
+        if let Some(shared) = self.shared.upgrade() {
+            shared.replication.mark_search_only_conn(conn.mux());
+        }
+    }
+    fn allow_core_on_conn(&self, mux: &protomux::Mux, blobs_hex: &str) {
+        if let Some(shared) = self.shared.upgrade()
+            && let Some(key) = parse_hex32(blobs_hex)
+        {
+            shared.replication.allow_core_on_conn(mux, key);
+        }
+    }
+}
+
+struct MagnetIndexOps {
+    shared: Weak<Shared>,
+    swarm: peeroxide::SwarmHandle,
+}
+
+impl crate::magnet_index::MagnetIndexHost for MagnetIndexOps {
+    fn closing(&self) -> bool {
+        self.shared
+            .upgrade()
+            .is_none_or(|shared| shared.closing.load(Ordering::Acquire))
+    }
+    fn private_routing(&self) -> bool {
+        self.shared
+            .upgrade()
+            .and_then(|shared| shared.net.get().map(|net| net.private_routing()))
+            .unwrap_or(true)
+    }
+    fn connections(&self) -> Vec<super::network::ConnectionHandle> {
+        self.shared
+            .upgrade()
+            .and_then(|shared| shared.net.get().map(|net| net.connections()))
+            .unwrap_or_default()
+    }
+    fn is_source_peer(&self, key_hex: &str) -> bool {
+        self.shared.upgrade().is_some_and(|shared| {
+            shared
+                .blobs
+                .get()
+                .is_some_and(|blobs| blobs.is_source_peer(key_hex))
+        })
+    }
+    fn update(&self) {
+        if let Some(shared) = self.shared.upgrade() {
+            shared.changed();
+        }
+    }
+    fn join_lan_topic(&self, id: &str, topic: [u8; 32]) {
+        if let Some(net) = self
+            .shared
+            .upgrade()
+            .and_then(|shared| shared.net.get().cloned())
+        {
+            net.join_lan_topic(id, topic);
+        }
+    }
+    fn release_lan_topic(&self, id: &str) {
+        if let Some(net) = self
+            .shared
+            .upgrade()
+            .and_then(|shared| shared.net.get().cloned())
+        {
+            net.release_lan_topic(id);
+        }
+    }
+    fn on_index_conn(&self, conn: &super::network::ConnectionHandle) {
+        if let Some(shared) = self.shared.upgrade() {
+            shared.replication.mark_search_only_conn(conn.mux());
         }
     }
     fn swarm(&self) -> peeroxide::SwarmHandle {
@@ -1854,6 +2560,22 @@ impl CatalogBlobs for BlobOps {
         }
     }
 
+    fn join_ephemeral_source(&self, source: &[u8; 32]) {
+        if let Some(net) = self
+            .0
+            .upgrade()
+            .and_then(|shared| shared.net.get().cloned())
+        {
+            net.join_ephemeral_source(*source);
+        }
+    }
+
+    fn register_blob_scope(&self, blob: [u8; 32], scope: &str) {
+        if let Some(shared) = self.0.upgrade() {
+            shared.replication.register_key(blob, scope);
+        }
+    }
+
     fn stream_url(&self, entry: &Announce) -> String {
         self.blobs()
             .map_or_else(String::new, |blobs| blobs.stream_url(entry))
@@ -1867,6 +2589,10 @@ impl CatalogBlobs for BlobOps {
         })
     }
 }
+
+static UNBOUND_BLOB_ADDR: std::net::SocketAddr = std::net::SocketAddr::V4(
+    std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 0),
+);
 
 impl Node for CoreNode {
     type Error = NodeError;
@@ -1907,10 +2633,7 @@ impl Node for CoreNode {
     }
 
     fn blob_server(&self) -> &Self::BlobServer {
-        self.inner
-            .blob_server
-            .get()
-            .expect("the blob server starts with the node")
+        self.inner.blob_server.get().unwrap_or(&UNBOUND_BLOB_ADDR)
     }
 
     fn private_routing(&self) -> bool {
@@ -2042,6 +2765,25 @@ impl Node for CoreNode {
         CoreNode::serve_search(self, is_media);
     }
 
+    async fn publish_magnets(
+        &self,
+        records: Vec<crate::magnet_index::MagnetRecord>,
+        strict: bool,
+    ) -> Result<crate::magnet_index::PublishStats, String> {
+        CoreNode::publish_magnets(self, records, strict).await
+    }
+
+    async fn search_magnets(
+        &self,
+        query: crate::magnet_index::MagnetQuery,
+    ) -> Result<Vec<crate::magnet_index::MagnetHit>, String> {
+        CoreNode::search_magnets(self, query).await
+    }
+
+    fn serve_magnet_index(&self, enabled: bool) {
+        CoreNode::serve_magnet_index(self, enabled);
+    }
+
     async fn put(
         &self,
         meta: super::api::PutMeta,
@@ -2170,6 +2912,10 @@ impl Node for CoreNode {
     }
 
     async fn open_uri(&self, uri: &str, join_source: bool) -> Result<OpenUri, Self::Error> {
+        if let Ok(crate::protocol::ParsedUri::Meta { .. }) = crate::protocol::parse_uri(uri) {
+            let source = self.meta().add_source(uri, None).await.map_err(NodeError)?;
+            return Ok(OpenUri::Meta { source });
+        }
         Ok(self.catalog().open_uri(uri, join_source).await?)
     }
 
@@ -2328,15 +3074,213 @@ impl Node for CoreNode {
         Ok(actual == sha256_expected)
     }
 
-    async fn identity(&self, reveal_mnemonic: bool) -> Result<ApiIdentity, Self::Error> {
-        let value = {
+    async fn identity(&self, _reveal_mnemonic: bool) -> Result<ApiIdentity, Self::Error> {
+        let mut value = {
             let mut guard = self.inner.identity.lock().await;
             let identity = guard.as_mut().expect("identity constructed");
-            let value = identity.identity(reveal_mnemonic).await?;
+            let value = identity.identity(false).await?;
             self.inner.refresh_from(identity);
             value
         };
+        if let Some(account) = self.inner.account.get()
+            && let Ok(state) = account.state().await
+            && !state.devices.is_empty()
+            && let Some(writers) = value.get_mut("writers").and_then(Value::as_array_mut)
+        {
+            for w in writers.iter_mut() {
+                let Some(key) = w.get("key").and_then(Value::as_str).map(str::to_lowercase) else {
+                    continue;
+                };
+                if let Some(name) = state
+                    .devices
+                    .get(&key)
+                    .and_then(|d| d.get("name"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    && let Some(obj) = w.as_object_mut()
+                {
+                    obj.insert("alias".to_owned(), Value::String(name.to_owned()));
+                }
+            }
+        }
         serde_json::from_value(value).map_err(|error| NodeError(error.to_string()))
+    }
+
+    async fn vault_status(&self) -> VaultStatus {
+        let guard = self.inner.identity.lock().await;
+        guard.as_ref().expect("identity constructed").vault_status()
+    }
+
+    async fn setup_vault(&self, opts: Value) -> Result<VaultSetupResult, String> {
+        let res = {
+            let mut guard = self.inner.identity.lock().await;
+            let identity = guard.as_mut().expect("identity constructed");
+            let res = identity.setup_vault(&opts).map_err(|e| e.to_string())?;
+            self.inner.refresh_from(identity);
+            res
+        };
+        if let Some(account) = self.inner.account.get() {
+            let _ = account.open().await;
+        }
+        Ok(res)
+    }
+
+    async fn unlock_vault(&self, creds: Value) -> Result<VaultUnlockResult, String> {
+        let res = {
+            let mut guard = self.inner.identity.lock().await;
+            let identity = guard.as_mut().expect("identity constructed");
+            let res = identity.unlock_vault(&creds).map_err(|e| e.to_string())?;
+            self.inner.refresh_from(identity);
+            res
+        };
+        if let Some(account) = self.inner.account.get() {
+            account.on_vault_unlock(&res.pending).await;
+        }
+        Ok(res)
+    }
+
+    async fn lock_vault(&self) -> VaultStatus {
+        let st = {
+            let mut guard = self.inner.identity.lock().await;
+            let Some(identity) = guard.as_mut() else {
+                return VaultStatus {
+                    configured: false,
+                    locked: false,
+                    channel_key: String::new(),
+                    owner_public_key: String::new(),
+                    seal_public_key: String::new(),
+                    slots: Vec::new(),
+                    pending_count: 0,
+                };
+            };
+            let st = identity.lock_vault();
+            self.inner.refresh_from(identity);
+            st
+        };
+        if let Some(account) = self.inner.account.get() {
+            account.on_vault_lock().await;
+        }
+        st
+    }
+
+    async fn add_vault_slot(&self, slot_opts: Value) -> Result<PublicVaultSlot, String> {
+        let mut guard = self.inner.identity.lock().await;
+        let identity = guard.as_mut().expect("identity constructed");
+        identity
+            .add_vault_slot(&slot_opts)
+            .map_err(|e| e.to_string())
+    }
+
+    async fn remove_vault_slot(
+        &self,
+        id: &str,
+        force: bool,
+    ) -> Result<VaultRemoveSlotResult, String> {
+        let mut guard = self.inner.identity.lock().await;
+        let identity = guard.as_mut().expect("identity constructed");
+        identity
+            .remove_vault_slot(id, force)
+            .map_err(|e| e.to_string())
+    }
+
+    async fn seal_pending(&self, record: Value) -> Result<VaultSealPendingResult, String> {
+        let guard = self.inner.identity.lock().await;
+        let identity = guard.as_ref().expect("identity constructed");
+        identity.seal_pending(&record).map_err(|e| e.to_string())
+    }
+
+    async fn account_sync_status(&self) -> AccountSyncStatus {
+        match self.inner.account.get() {
+            Some(account) => account.status().await,
+            None => AccountSyncStatus::default(),
+        }
+    }
+
+    async fn account_state(&self) -> Result<AccountState, String> {
+        match self.inner.account.get() {
+            Some(account) => account.state().await,
+            None => Err("Account sync is not available".to_owned()),
+        }
+    }
+
+    async fn account_put(&self, key: &str, value: Value) -> Result<AccountPutResult, String> {
+        match self.inner.account.get() {
+            Some(account) => account.put(key, value).await,
+            None => Err("Account sync is not available".to_owned()),
+        }
+    }
+
+    async fn account_delete(&self, key: &str) -> Result<AccountDeleteResult, String> {
+        match self.inner.account.get() {
+            Some(account) => account.del(key).await,
+            None => Err("Account sync is not available".to_owned()),
+        }
+    }
+
+    async fn account_claim_device(&self, alias: &str) -> Result<AccountClaimResult, String> {
+        match self.inner.account.get() {
+            Some(account) => account.claim_device(alias).await,
+            None => Err("Account sync is not available".to_owned()),
+        }
+    }
+
+    fn on_account_change(&self) -> watch::Receiver<u64> {
+        self.inner
+            .account
+            .get()
+            .map(|account| account.onchange())
+            .unwrap_or_else(|| watch::channel(0u64).1)
+    }
+
+    async fn pair_start(&self, opts: PairStartOptions) -> Result<PairStatus, String> {
+        match self.inner.pairing.get() {
+            Some(pairing) => pairing.start(opts),
+            None => Err("Device pairing is not available".to_owned()),
+        }
+    }
+
+    async fn pair_cancel(&self) -> PairStatus {
+        match self.inner.pairing.get() {
+            Some(pairing) => pairing.cancel(),
+            None => PairStatus::default(),
+        }
+    }
+
+    async fn pair_status(&self) -> PairStatus {
+        match self.inner.pairing.get() {
+            Some(pairing) => pairing.status(),
+            None => PairStatus::default(),
+        }
+    }
+
+    async fn pair_approve(&self, request_id: &str) -> Result<PairApproveResult, String> {
+        match self.inner.pairing.get() {
+            Some(pairing) => pairing.approve(request_id).await,
+            None => Err("Device pairing is not available".to_owned()),
+        }
+    }
+
+    async fn pair_deny(&self, request_id: &str) -> Result<PairDenyResult, String> {
+        match self.inner.pairing.get() {
+            Some(pairing) => pairing.deny(request_id),
+            None => Err("Device pairing is not available".to_owned()),
+        }
+    }
+
+    async fn pair_join(&self, opts: PairJoinOptions) -> Result<PairJoinResult, String> {
+        match self.inner.pairing.get() {
+            Some(pairing) => pairing.join(opts).await,
+            None => Err("Device pairing is not available".to_owned()),
+        }
+    }
+
+    fn on_pair_change(&self) -> watch::Receiver<u64> {
+        self.inner
+            .pairing
+            .get()
+            .map(|pairing| pairing.onchange())
+            .unwrap_or_else(|| watch::channel(0u64).1)
     }
 
     async fn grant_writer(
@@ -2354,7 +3298,114 @@ impl Node for CoreNode {
         writer: &str,
         purge_entries: bool,
     ) -> Result<Revoke, Self::Error> {
-        let value = self.channel().revoke_writer(writer, purge_entries).await?;
+        let w_hex = writer.trim().to_lowercase();
+        let mut account_writer_key: Option<String> = None;
+        if let Some(account) = self.inner.account.get()
+            && let Ok(state) = account.state().await
+            && let Some(k) = state
+                .devices
+                .get(&w_hex)
+                .and_then(|d| d.get("accountWriterKey"))
+                .and_then(Value::as_str)
+                .filter(|k| is_hex64(k))
+        {
+            account_writer_key = Some(k.to_owned());
+        }
+        if account_writer_key.is_none() && w_hex == self.channel().primary_key() {
+            let guard = self.inner.identity.lock().await;
+            if let Some(vault) = guard.as_ref().and_then(|id| id.id_vault()) {
+                account_writer_key = Some(vault.account_key.clone());
+            }
+        }
+        let value = self.channel().revoke_writer(&w_hex, purge_entries).await?;
+        if let Some(account) = self.inner.account.get() {
+            if let Some(acc_writer) = account_writer_key {
+                let _ = account.revoke_writer(&acc_writer).await;
+            }
+            let _ = account.del(&format!("device:{w_hex}")).await;
+        }
+        serde_json::from_value(value).map_err(|error| NodeError(error.to_string()))
+    }
+
+    async fn claim_with_seed(&self, master_seed: &str, alias: &str) -> Result<Claim, Self::Error> {
+        let value = {
+            let mut guard = self.inner.identity.lock().await;
+            let identity = guard.as_mut().expect("identity constructed");
+            let value = identity.claim_with_seed(master_seed, alias).await?;
+            self.inner.refresh_from(identity);
+            value
+        };
+        let reopen_needed = value
+            .get("reopenNeeded")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if !reopen_needed && let Some(account) = self.inner.account.get() {
+            let _ = account.open().await;
+            let _ = account.claim_device(alias).await;
+            self.inner.record_self_device_link(alias).await;
+        }
+        serde_json::from_value(value).map_err(|error| NodeError(error.to_string()))
+    }
+
+    async fn rename_writer(&self, writer: &str, name: &str) -> Result<Rename, Self::Error> {
+        let w_hex = writer.trim().to_lowercase();
+        if !is_hex64(&w_hex) {
+            return Err(NodeError("Writer key must be 64 hex characters".to_owned()));
+        }
+        let clean = crate::protocol::clean_text(Some(name), "");
+        if clean.is_empty() {
+            return Err(NodeError("Device name cannot be empty".to_owned()));
+        }
+        let writers = self.channel().list_writers().await;
+        if !writers
+            .iter()
+            .any(|w| w.get("key").and_then(Value::as_str) == Some(w_hex.as_str()))
+        {
+            return Err(NodeError("Device not found in this channel".to_owned()));
+        }
+        if let Some(account) = self.inner.account.get() {
+            let vault_locked = self.inner.is_vault_locked();
+            if account.is_bee_writable() && !vault_locked {
+                let mut record = json!({
+                    "key": w_hex,
+                    "name": clean,
+                    "updatedAt": now_ms(),
+                });
+                if let Ok(acc_state) = account.state().await
+                    && let Some(acc_writer) = acc_state
+                        .devices
+                        .get(&w_hex)
+                        .and_then(|d| d.get("accountWriterKey"))
+                        .and_then(Value::as_str)
+                        .filter(|k| is_hex64(k))
+                    && let Some(obj) = record.as_object_mut()
+                {
+                    obj.insert(
+                        "accountWriterKey".to_owned(),
+                        Value::String(acc_writer.to_owned()),
+                    );
+                } else if w_hex == self.channel().local_key()
+                    && let Some(acc_local) = account.local_writer_key()
+                    && let Some(obj) = record.as_object_mut()
+                {
+                    obj.insert("accountWriterKey".to_owned(), Value::String(acc_local));
+                }
+                if account
+                    .put(&format!("device:{w_hex}"), record)
+                    .await
+                    .is_ok()
+                {
+                    self.inner.changed();
+                    return Ok(Rename {
+                        renamed: true,
+                        writer: w_hex,
+                        name: clean,
+                        private: true,
+                    });
+                }
+            }
+        }
+        let value = self.channel().rename_writer(&w_hex, &clean).await?;
         serde_json::from_value(value).map_err(|error| NodeError(error.to_string()))
     }
 
@@ -2366,6 +3417,15 @@ impl Node for CoreNode {
             self.inner.refresh_from(identity);
             value
         };
+        let reopen_needed = value
+            .get("reopenNeeded")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if !reopen_needed && let Some(account) = self.inner.account.get() {
+            let _ = account.open().await;
+            let _ = account.claim_device(alias).await;
+            self.inner.record_self_device_link(alias).await;
+        }
         serde_json::from_value(value).map_err(|error| NodeError(error.to_string()))
     }
 
@@ -2437,6 +3497,10 @@ impl Node for CoreNode {
 
     async fn lan_stats(&self) -> Option<Value> {
         self.net().lan_stats()
+    }
+
+    fn meta(&self) -> Option<Arc<MetaStore>> {
+        Some(Arc::clone(self.meta()))
     }
 
     async fn close(&self) -> Result<(), Self::Error> {
@@ -2658,17 +3722,20 @@ mod tests {
         let record = node.sources().get(&source).unwrap();
         assert!(record.active());
         assert_eq!(record.entries().len(), 2, "keep the hibernation snapshot");
-        assert!(
-            node.search(None, SearchOptions::default())
-                .await
-                .unwrap()
-                .is_empty()
-        );
-        assert!(
+        // PR #634: an awake source at genesis (head length 0) preserves its cached snapshot
+        // until real view blocks apply so rebooting offline never blanks the catalog.
+        let genesis = node
+            .search(None, SearchOptions::default())
+            .await
+            .expect("genesis search");
+        assert_eq!(genesis.len(), 1);
+        assert!(genesis[0].key.ends_with(":0"), "JS deduplication ranking");
+        assert_eq!(
             node.search(Some("deleted"), SearchOptions::default())
                 .await
-                .unwrap()
-                .is_empty()
+                .expect("genesis id search")
+                .len(),
+            1
         );
 
         node.sources().hibernate(&record).await;
@@ -2688,10 +3755,10 @@ mod tests {
     async fn a_landed_core_is_seeded_by_its_own_byte_length() {
         let dir = tempfile::tempdir().unwrap();
         let node = create_node(json!({
-            "storage": dir.path(), "bootstrap": ["127.0.0.1:9"], "worklet": true
+            "storage": dir.path(), "bootstrap": ["127.0.0.1:9"], "worklet": false
         }))
         .await
-        .unwrap();
+        .expect("relay node");
         // A landed core with content: written under a name, so the same store reopens it writable.
         let store = node.storage().store().clone();
         let landed = store

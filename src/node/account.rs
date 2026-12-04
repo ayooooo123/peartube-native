@@ -1,0 +1,1397 @@
+//! Isolated private Account Sync Autobee subsystem (`<storage>/account-store/`),
+//! ported from `src/node/account.js`.
+//!
+//! Never attached to public `store.replicate(conn)`; replicates ONLY over peers that mutually
+//! authenticate with `accountAuthKey` over `peartube/account-auth/v1`.
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::time::Duration;
+
+use autobee::Autobee;
+use bytes::Bytes;
+use corestore::{Corestore, GetOptions as StoreGetOptions};
+use hyperbee::RangeOptions;
+use hypercore::core::Session;
+use protomux_wakeup::WakeupSwarm;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use tokio::sync::watch;
+use zeroize::Zeroize;
+
+use super::network::{ConnectionHandle, Network};
+use crate::account_apply::{
+    AccountApply, SlotViewRecord, account_topic, compute_account_auth_mac, decrypt_account_value,
+    derive_account_slot_key, encrypt_account_value,
+};
+use crate::app_settings::js_number;
+use crate::control_channel::{
+    Control, ControlHandlers, RequestHandler, ServeHandle, Spec, open_channel, serve_channel,
+};
+use crate::control_protocol::Body;
+use crate::mnemonic::Identity as VaultIdentity;
+use crate::protocol::{clean_text, hex_decode, hex_encode, is_hex64};
+use crate::traffic::Connection as _;
+use crate::wire::peartube::{
+    AccountAuthAck, AccountAuthChallenge, AccountAuthConfirm, AccountAuthHello,
+};
+
+const APPLIED_TIMEOUT: Duration = Duration::from_secs(1);
+const AUTH_TIMEOUT: Duration = Duration::from_secs(5);
+const WRITE_POLL: Duration = Duration::from_millis(250);
+const ACCOUNT_LAN_TOPIC_ID: &str = "account:sync";
+
+static ACCOUNT_AUTH_SPEC: Spec = Spec {
+    protocol: &crate::control_protocol::ACCOUNT_AUTH,
+    label: "AccountAuth",
+    refused: "AccountAuth refused",
+    duplicate: "AccountAuth already open",
+    timed_out: "AccountAuth open timed out",
+};
+
+fn lock<T>(cell: &Mutex<T>) -> MutexGuard<'_, T> {
+    cell.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis() as u64)
+}
+
+fn parse_hex32(text: &str) -> Option<[u8; 32]> {
+    if !is_hex64(text) {
+        return None;
+    }
+    hex_decode(text)?.try_into().ok()
+}
+
+fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn json_u64(value: Option<&Value>) -> Option<u64> {
+    let v = value?;
+    match v {
+        Value::Number(n) => n
+            .as_f64()
+            .filter(|f| f.is_finite() && *f >= 0.0)
+            .map(|f| f.floor() as u64),
+        Value::String(s) => {
+            let n = js_number(s);
+            (n.is_finite() && n >= 0.0).then_some(n.floor() as u64)
+        }
+        _ => None,
+    }
+}
+
+/// `accountSyncStatus()` reply shape.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountSyncStatus {
+    pub open: bool,
+    pub writable: bool,
+    pub blind_mirror: bool,
+    pub account_key: String,
+    pub authenticated_peers: usize,
+    pub record_count: usize,
+    pub last_sync_at: u64,
+}
+
+/// `accountPut()` reply shape.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountPutResult {
+    pub key: String,
+    pub slot_key: String,
+    pub rev: u64,
+    pub ts: u64,
+}
+
+/// `accountDelete()` reply shape.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountDeleteResult {
+    pub key: String,
+    pub slot_key: String,
+    pub rev: u64,
+    pub ts: u64,
+    pub deleted: bool,
+}
+
+/// `accountClaimDevice()` reply shape.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountClaimResult {
+    pub claimed: bool,
+    pub writer: String,
+}
+
+/// `accountState()` reply shape: decrypted records grouped by logical namespace.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountState {
+    pub sources: Vec<Value>,
+    #[serde(default)]
+    pub meta_sources: Vec<Value>,
+    pub watch_history: Map<String, Value>,
+    pub music_state: Option<Value>,
+    pub discover_creators: Vec<Value>,
+    pub access_keys: Map<String, Value>,
+    pub soulseek: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_config: Option<Value>,
+    pub visited_shelves: Vec<Value>,
+    pub network_prefs: Option<Value>,
+    #[serde(default)]
+    pub album_art: Map<String, Value>,
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub devices: Map<String, Value>,
+    pub raw: Map<String, Value>,
+}
+
+/// Configuration for [`AccountSync`].
+pub struct AccountOptions {
+    pub storage: PathBuf,
+    pub wal: bool,
+    pub join: bool,
+    pub has_tracker: bool,
+    pub blind_mirror_account: bool,
+    pub account_key: String,
+    pub account_auth_key: Option<[u8; 32]>,
+}
+
+impl Drop for AccountOptions {
+    fn drop(&mut self) {
+        if let Some(mut key) = self.account_auth_key.take() {
+            key.zeroize();
+        }
+    }
+}
+
+/// What [`AccountSync`] reads from the owning node.
+pub trait AccountHost: Send + Sync + 'static {
+    fn closing(&self) -> bool;
+    fn vault(&self) -> Option<VaultIdentity>;
+    fn is_vault_locked(&self) -> bool;
+    fn founded_key(&self) -> String;
+    fn network(&self) -> Arc<Network>;
+    fn update(&self);
+}
+
+#[derive(Default)]
+struct State {
+    store: Option<Corestore>,
+    bee: Option<Arc<Autobee>>,
+    wakeup: Option<Arc<WakeupSwarm>>,
+    account_key: String,
+    blind_mirror: bool,
+    current_topic: Option<[u8; 32]>,
+    writer_cores: HashMap<String, Session>,
+    auth_peers: HashSet<u64>,
+    pending_nonces: HashMap<u64, ([u8; 32], [u8; 32])>,
+    served: HashMap<u64, ServeHandle>,
+}
+
+type ChangeListener = Box<dyn Fn() + Send + Sync>;
+
+/// Private Account Sync Autobee subsystem.
+pub struct AccountSync {
+    weak: Weak<AccountSync>,
+    opts: AccountOptions,
+    host: Arc<dyn AccountHost>,
+    lifecycle: tokio::sync::Mutex<()>,
+    writer_sync: tokio::sync::Mutex<()>,
+    state: Mutex<State>,
+    last_sync_at: AtomicU64,
+    changes: watch::Sender<u64>,
+    listeners: Mutex<Vec<(u64, ChangeListener)>>,
+    next_listener: AtomicU64,
+    conn_unlisten: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+}
+
+async fn applied(bee: &Autobee) {
+    let _ = tokio::time::timeout(APPLIED_TIMEOUT, bee.update()).await;
+}
+
+fn group_account_records(decrypted: Vec<(String, Value, u64, u64, String)>) -> AccountState {
+    let mut out = AccountState::default();
+    for (k, v, rev, ts, writer) in decrypted {
+        out.raw.insert(
+            k.clone(),
+            json!({
+                "value": v,
+                "rev": rev,
+                "ts": ts,
+                "writer": writer,
+            }),
+        );
+        if k.starts_with("source:") {
+            out.sources.push(v);
+        } else if k.starts_with("meta:") {
+            out.meta_sources.push(v);
+        } else if let Some(rest) = k.strip_prefix("watch:") {
+            out.watch_history.insert(rest.to_owned(), v);
+        } else if k == "music:state" {
+            out.music_state = Some(v);
+        } else if k.starts_with("discover:") {
+            out.discover_creators.push(v);
+        } else if let Some(rest) = k.strip_prefix("access:") {
+            out.access_keys.insert(rest.to_owned(), v);
+        } else if k == "soulseek:config" {
+            out.soulseek = Some(v);
+        } else if k == "external:config" {
+            out.external_config = Some(v);
+        } else if k.starts_with("shelf:") {
+            out.visited_shelves.push(v);
+        } else if k == "prefs:network" {
+            out.network_prefs = Some(v);
+        } else if let Some(rest) = k.strip_prefix("art:") {
+            out.album_art.insert(rest.to_owned(), v);
+        } else if let Some(rest) = k.strip_prefix("device:") {
+            out.devices.insert(rest.to_owned(), v);
+        }
+    }
+    out
+}
+
+impl AccountSync {
+    /// Creates the subsystem, registers its connection listener, and opens immediately when an
+    /// unlocked vault or blind-mirror config is available.
+    pub async fn create(
+        opts: AccountOptions,
+        host: Arc<dyn AccountHost>,
+    ) -> Result<Arc<Self>, String> {
+        let (changes, _rx) = watch::channel(0u64);
+        let acc = Arc::new_cyclic(|weak| Self {
+            weak: weak.clone(),
+            opts,
+            host,
+            lifecycle: tokio::sync::Mutex::new(()),
+            writer_sync: tokio::sync::Mutex::new(()),
+            state: Mutex::new(State::default()),
+            last_sync_at: AtomicU64::new(0),
+            changes,
+            listeners: Mutex::new(Vec::new()),
+            next_listener: AtomicU64::new(0),
+            conn_unlisten: Mutex::new(None),
+        });
+
+        let weak_conn = acc.weak.clone();
+        let unlisten = acc.host.network().on_connection(Arc::new(move |conn| {
+            if let Some(acc) = weak_conn.upgrade() {
+                acc.on_peer_connection(conn);
+            }
+        }));
+        *lock(&acc.conn_unlisten) = Some(unlisten);
+
+        acc.open().await?;
+        Ok(acc)
+    }
+
+    /// Subscribes to account sync changes as a `watch::Receiver`.
+    pub fn onchange(&self) -> watch::Receiver<u64> {
+        self.changes.subscribe()
+    }
+
+    /// `onChange(fn)`: callback invoked whenever account sync state updates.
+    pub fn on_change(&self, cb: ChangeListener) -> Box<dyn Fn() + Send + Sync> {
+        let id = self.next_listener.fetch_add(1, Ordering::AcqRel) + 1;
+        lock(&self.listeners).push((id, cb));
+        let weak = self.weak.clone();
+        Box::new(move || {
+            if let Some(acc) = weak.upgrade() {
+                lock(&acc.listeners).retain(|(kept, _)| *kept != id);
+            }
+        })
+    }
+
+    fn notify_change(&self) {
+        self.last_sync_at.store(now_ms(), Ordering::Release);
+        self.changes.send_modify(|n| *n += 1);
+        {
+            let guard = lock(&self.listeners);
+            for (_, cb) in guard.iter() {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(cb));
+            }
+        }
+        self.host.update();
+    }
+
+    fn auth_key_for_session(&self) -> Option<[u8; 32]> {
+        let blind = lock(&self.state).blind_mirror;
+        if blind && let Some(key) = self.opts.account_auth_key {
+            return Some(key);
+        }
+        if let Some(mut vault) = self.host.vault() {
+            let key = vault.account_auth_key;
+            vault.zeroize();
+            return Some(key);
+        }
+        None
+    }
+
+    fn attach_replicated_conn(&self, conn: &ConnectionHandle) {
+        if conn.destroyed() {
+            return;
+        }
+        let conn_id = conn.id();
+        let (store, bee, inserted) = {
+            let mut st = lock(&self.state);
+            let (Some(store), Some(bee)) = (st.store.clone(), st.bee.clone()) else {
+                return;
+            };
+            let inserted = st.auth_peers.insert(conn_id);
+            (store, bee, inserted)
+        };
+        if inserted {
+            store.replicate(conn.mux());
+            bee.wakeup.add_stream(conn.mux());
+            let weak = self.weak.clone();
+            let mux = conn.mux().clone();
+            tokio::spawn(async move {
+                mux.closed().await;
+                if let Some(acc) = weak.upgrade() {
+                    let mut st = lock(&acc.state);
+                    st.auth_peers.remove(&conn_id);
+                    st.pending_nonces.remove(&conn_id);
+                    st.served.remove(&conn_id);
+                }
+            });
+        }
+        bee.wakeup.request_lookup();
+        let bee_update = bee.clone();
+        tokio::spawn(async move {
+            let _ = bee_update.update().await;
+        });
+        self.notify_change();
+    }
+
+    fn serve_auth_on_conn(&self, conn: &ConnectionHandle) {
+        if conn.destroyed() {
+            return;
+        }
+        let conn_id = conn.id();
+        {
+            let st = lock(&self.state);
+            if st.store.is_none() || st.served.contains_key(&conn_id) {
+                return;
+            }
+        }
+        let weak = self.weak.clone();
+        let conn_for_handler = conn.clone();
+        let on_request: RequestHandler = Arc::new(move |op, body, _ctrl: Control| {
+            let weak = weak.clone();
+            let conn = conn_for_handler.clone();
+            Box::pin(async move {
+                let Some(acc) = weak.upgrade() else {
+                    return Err("Account sync unavailable".to_owned());
+                };
+                match (op, body) {
+                    (0, Body::AccountAuthHello(AccountAuthHello { nonce: nonce_a })) => {
+                        let Some(mut auth_key) = acc.auth_key_for_session() else {
+                            return Err("Account sync unavailable".to_owned());
+                        };
+                        let has_store = lock(&acc.state).store.is_some();
+                        let remote_pub = crate::traffic::Connection::remote_public_key(&conn);
+                        if !has_store || remote_pub.is_none() {
+                            auth_key.zeroize();
+                            return Err("Account sync unavailable".to_owned());
+                        }
+                        let remote_pub = remote_pub.expect("checked above");
+                        let local_pub = acc.host.network().peer_key();
+                        let nonce_b: [u8; 32] = rand::random();
+                        lock(&acc.state)
+                            .pending_nonces
+                            .insert(conn.id(), (nonce_a, nonce_b));
+                        let mac = compute_account_auth_mac(
+                            &auth_key,
+                            "resp",
+                            &remote_pub,
+                            &local_pub,
+                            &nonce_a,
+                            &nonce_b,
+                        );
+                        auth_key.zeroize();
+                        Ok(AccountAuthChallenge {
+                            nonce: nonce_b,
+                            mac,
+                        }
+                        .into())
+                    }
+                    (
+                        1,
+                        Body::AccountAuthConfirm(AccountAuthConfirm {
+                            nonce_a,
+                            nonce_b,
+                            mac,
+                        }),
+                    ) => {
+                        let saved = lock(&acc.state).pending_nonces.remove(&conn.id());
+                        let has_store = lock(&acc.state).store.is_some();
+                        let Some(mut auth_key) = acc.auth_key_for_session() else {
+                            return Ok(AccountAuthAck { ok: false }.into());
+                        };
+                        let (Some((saved_a, saved_b)), Some(remote_pub)) =
+                            (saved, crate::traffic::Connection::remote_public_key(&conn))
+                        else {
+                            auth_key.zeroize();
+                            return Ok(AccountAuthAck { ok: false }.into());
+                        };
+                        if !has_store
+                            || !ct_eq_32(&saved_a, &nonce_a)
+                            || !ct_eq_32(&saved_b, &nonce_b)
+                        {
+                            auth_key.zeroize();
+                            return Ok(AccountAuthAck { ok: false }.into());
+                        }
+                        let local_pub = acc.host.network().peer_key();
+                        let expected = compute_account_auth_mac(
+                            &auth_key,
+                            "init",
+                            &remote_pub,
+                            &local_pub,
+                            &nonce_a,
+                            &nonce_b,
+                        );
+                        auth_key.zeroize();
+                        if !ct_eq_32(&expected, &mac) {
+                            return Ok(AccountAuthAck { ok: false }.into());
+                        }
+                        acc.attach_replicated_conn(&conn);
+                        Ok(AccountAuthAck { ok: true }.into())
+                    }
+                    _ => Err("Unknown account auth op".to_owned()),
+                }
+            })
+        });
+
+        let handle = serve_channel(
+            conn.mux(),
+            &ACCOUNT_AUTH_SPEC,
+            ControlHandlers {
+                handled: 0b11,
+                on_request: Some(on_request),
+                on_event: None,
+                on_open: None,
+                on_close: None,
+            },
+        );
+        {
+            let mut st = lock(&self.state);
+            if st.store.is_none() {
+                drop(handle);
+                return;
+            }
+            st.served.insert(conn_id, handle);
+        }
+        let weak = self.weak.clone();
+        let mux = conn.mux().clone();
+        tokio::spawn(async move {
+            mux.closed().await;
+            if let Some(acc) = weak.upgrade() {
+                let mut st = lock(&acc.state);
+                st.served.remove(&conn_id);
+                st.pending_nonces.remove(&conn_id);
+                st.auth_peers.remove(&conn_id);
+            }
+        });
+    }
+
+    async fn initiate_auth_on_conn(&self, conn: ConnectionHandle, force: bool) {
+        if conn.destroyed() {
+            return;
+        }
+        let Some(mut auth_key) = self.auth_key_for_session() else {
+            return;
+        };
+        let ready = {
+            let st = lock(&self.state);
+            st.store.is_some() && !st.auth_peers.contains(&conn.id())
+        };
+        let Some(remote_pub) = crate::traffic::Connection::remote_public_key(&conn) else {
+            auth_key.zeroize();
+            return;
+        };
+        if !ready {
+            auth_key.zeroize();
+            return;
+        }
+        let local_pub = self.host.network().peer_key();
+        if !force && local_pub <= remote_pub {
+            auth_key.zeroize();
+            return;
+        }
+
+        let Ok(ctrl) = open_channel(
+            conn.mux(),
+            &ACCOUNT_AUTH_SPEC,
+            ControlHandlers::default(),
+            AUTH_TIMEOUT,
+        )
+        .await
+        else {
+            auth_key.zeroize();
+            return;
+        };
+
+        let nonce_a: [u8; 32] = rand::random();
+        let res = match ctrl
+            .call(0, AccountAuthHello { nonce: nonce_a }.into(), AUTH_TIMEOUT)
+            .await
+        {
+            Ok(Body::AccountAuthChallenge(challenge)) => challenge,
+            _ => {
+                auth_key.zeroize();
+                ctrl.close();
+                return;
+            }
+        };
+
+        let expected_resp = compute_account_auth_mac(
+            &auth_key,
+            "resp",
+            &local_pub,
+            &remote_pub,
+            &nonce_a,
+            &res.nonce,
+        );
+        if !ct_eq_32(&expected_resp, &res.mac) {
+            auth_key.zeroize();
+            ctrl.close();
+            return;
+        }
+
+        let mac_a = compute_account_auth_mac(
+            &auth_key,
+            "init",
+            &local_pub,
+            &remote_pub,
+            &nonce_a,
+            &res.nonce,
+        );
+        auth_key.zeroize();
+
+        let ok = matches!(
+            ctrl.call(
+                1,
+                AccountAuthConfirm {
+                    nonce_a,
+                    nonce_b: res.nonce,
+                    mac: mac_a,
+                }
+                .into(),
+                AUTH_TIMEOUT,
+            )
+            .await,
+            Ok(Body::AccountAuthAck(AccountAuthAck { ok: true }))
+        );
+        if ok {
+            self.attach_replicated_conn(&conn);
+        }
+        ctrl.close();
+    }
+
+    fn on_peer_connection(&self, conn: ConnectionHandle) {
+        if lock(&self.state).store.is_none() {
+            return;
+        }
+        self.serve_auth_on_conn(&conn);
+        if let Some(acc) = self.weak.upgrade() {
+            tokio::spawn(async move {
+                acc.initiate_auth_on_conn(conn, false).await;
+            });
+        }
+    }
+
+    fn spawn_sync_writer_cores(&self) {
+        if let Some(acc) = self.weak.upgrade() {
+            tokio::spawn(async move {
+                acc.sync_writer_cores().await;
+            });
+        }
+    }
+
+    async fn sync_writer_cores(&self) {
+        let _serial = self.writer_sync.lock().await;
+        if self.host.closing() {
+            return;
+        }
+        let (bee, store, acc_key) = {
+            let st = lock(&self.state);
+            let (Some(bee), Some(store)) = (st.bee.clone(), st.store.clone()) else {
+                return;
+            };
+            (bee, store, st.account_key.clone())
+        };
+        let mut wanted = HashSet::new();
+        let mut stream = bee.view.view().range(RangeOptions {
+            gte: Some(Bytes::from_static(b"writer/")),
+            lt: Some(Bytes::from_static(b"writer/\xff")),
+            ..RangeOptions::default()
+        });
+        while let Ok(Some(entry)) = stream.next().await {
+            let key_str = String::from_utf8_lossy(&entry.key);
+            if let Some(w_hex) = key_str.strip_prefix("writer/")
+                && is_hex64(w_hex)
+                && w_hex != acc_key
+            {
+                wanted.insert(w_hex.to_owned());
+            }
+        }
+        if self.host.closing() {
+            return;
+        }
+        let stale: Vec<Session> = {
+            let mut st = lock(&self.state);
+            let stale_keys: Vec<String> = st
+                .writer_cores
+                .keys()
+                .filter(|k| !wanted.contains(*k))
+                .cloned()
+                .collect();
+            stale_keys
+                .into_iter()
+                .filter_map(|k| st.writer_cores.remove(&k))
+                .collect()
+        };
+        for core in stale {
+            core.close();
+        }
+        for hex in wanted {
+            if self.host.closing() || lock(&self.state).writer_cores.contains_key(&hex) {
+                continue;
+            }
+            let Some(key) = parse_hex32(&hex) else {
+                continue;
+            };
+            let mut opts = StoreGetOptions::key(key);
+            opts.inactive = true;
+            if let Ok(session) = store.get(opts).await {
+                let mut st = lock(&self.state);
+                if st.store.is_some() {
+                    st.writer_cores.insert(hex, session);
+                } else {
+                    session.close();
+                }
+            }
+        }
+    }
+
+    async fn close_unlocked(&self) {
+        let (topic, served, writer_cores, bee, wakeup, store) = {
+            let mut st = lock(&self.state);
+            let topic = st.current_topic.take();
+            let served = std::mem::take(&mut st.served);
+            st.pending_nonces.clear();
+            st.auth_peers.clear();
+            let writer_cores: Vec<Session> = st
+                .writer_cores
+                .drain()
+                .map(|(_, session)| session)
+                .collect();
+            let bee = st.bee.take();
+            let wakeup = st.wakeup.take();
+            let store = st.store.take();
+            st.account_key.clear();
+            st.blind_mirror = false;
+            (topic, served, writer_cores, bee, wakeup, store)
+        };
+        drop(served);
+        if let Some(topic) = topic {
+            let net = self.host.network();
+            net.release_lan_topic(ACCOUNT_LAN_TOPIC_ID);
+            if !self.host.closing() {
+                let _ =
+                    tokio::time::timeout(Duration::from_secs(2), net.swarm().leave(topic)).await;
+            }
+        }
+        for c in writer_cores {
+            c.close();
+        }
+        if let Some(wk) = wakeup {
+            wk.destroy();
+        }
+        if let Some(bee) = bee {
+            let _ = bee.close().await;
+        }
+        if let Some(store) = store {
+            store.close().await;
+        }
+    }
+
+    async fn open_unlocked(&self) -> Result<(), String> {
+        if self.host.closing() {
+            return Ok(());
+        }
+        let mut id_vault = self.host.vault();
+        let founded = self.host.founded_key();
+        let explicit_key = self.opts.account_key.trim().to_lowercase();
+        let has_explicit_mirror = self.opts.blind_mirror_account
+            && is_hex64(&explicit_key)
+            && self.opts.account_auth_key.is_some();
+        let can_blind = has_explicit_mirror
+            && id_vault
+                .as_ref()
+                .is_none_or(|v| v.account_key != explicit_key);
+        if id_vault.is_none() && !can_blind {
+            return Ok(());
+        }
+        let target_acc_key = if can_blind {
+            explicit_key
+        } else {
+            id_vault
+                .as_ref()
+                .expect("checked above")
+                .account_key
+                .clone()
+        };
+        {
+            let st = lock(&self.state);
+            if st.store.is_some()
+                && st.account_key == target_acc_key
+                && st.blind_mirror == can_blind
+            {
+                if let Some(mut v) = id_vault.take() {
+                    v.zeroize();
+                }
+                return Ok(());
+            }
+        }
+        self.close_unlocked().await;
+
+        let acc_dir = self.opts.storage.join("account-store");
+        let store = match Corestore::open_with_options(
+            &acc_dir,
+            hypercore::storage::StoreOptions {
+                wal: self.opts.wal,
+                ..Default::default()
+            },
+        ) {
+            Ok(s) => s,
+            Err(err) => {
+                if let Some(mut v) = id_vault.take() {
+                    v.zeroize();
+                }
+                return Err(err.to_string());
+            }
+        };
+        let account_wakeup = Arc::new(WakeupSwarm::new(|_, _| {}));
+
+        let ns = store.namespace("account");
+        let (local_hex, has_local) = {
+            let mut probe_opts = StoreGetOptions::name("local");
+            probe_opts.inactive = true;
+            match ns.get(probe_opts).await {
+                Ok(probe) => {
+                    let lh = hex_encode(probe.key());
+                    let hl = probe.length() > 0;
+                    probe.close();
+                    (lh, hl)
+                }
+                Err(err) => {
+                    account_wakeup.destroy();
+                    store.close().await;
+                    if let Some(mut v) = id_vault.take() {
+                        v.zeroize();
+                    }
+                    return Err(err.to_string());
+                }
+            }
+        };
+
+        let is_existing_founder = has_local && local_hex == target_acc_key;
+        let is_channel_founder = !self.opts.join
+            && id_vault
+                .as_ref()
+                .is_some_and(|v| !founded.is_empty() && founded == v.channel_key);
+        let is_new_founder = !has_local
+            && !self.opts.join
+            && !self.opts.has_tracker
+            && (founded.is_empty() || is_channel_founder);
+        let use_founder = !can_blind
+            && id_vault.is_some()
+            && (is_existing_founder || is_channel_founder || is_new_founder);
+
+        let weak = self.weak.clone();
+        let apply = AccountApply::new(target_acc_key.clone())
+            .with_key_pair(if use_founder {
+                id_vault.as_ref().map(|v| v.account_key_pair.clone())
+            } else {
+                None
+            })
+            .with_update(Arc::new(move || {
+                if let Some(acc) = weak.upgrade() {
+                    acc.spawn_sync_writer_cores();
+                    acc.notify_change();
+                }
+            }));
+
+        let target_bytes = if use_founder {
+            None
+        } else {
+            parse_hex32(&target_acc_key)
+        };
+        let bee = match Autobee::open_with_wakeup(
+            &ns,
+            target_bytes,
+            Arc::new(apply),
+            account_wakeup.clone(),
+        )
+        .await
+        {
+            Ok(b) => b,
+            Err(err) => {
+                account_wakeup.destroy();
+                store.close().await;
+                if let Some(mut v) = id_vault.take() {
+                    v.zeroize();
+                }
+                return Err(err.to_string());
+            }
+        };
+
+        if use_founder
+            && bee.local.length() == 0
+            && bee.bootstrap.writable()
+            && let Some(v) = &id_vault
+        {
+            let init_op = json!({ "type": "init", "owner": v.owner_public_key });
+            let bytes = Bytes::from(serde_json::to_vec(&init_op).expect("init op serializes"));
+            if let Err(err) = bee.append(vec![bytes], false).await {
+                let _ = bee.close().await;
+                account_wakeup.destroy();
+                store.close().await;
+                if let Some(mut v) = id_vault.take() {
+                    v.zeroize();
+                }
+                return Err(err.to_string());
+            }
+            let _ = bee.updated().await;
+        }
+        if let Some(mut v) = id_vault.take() {
+            v.zeroize();
+        }
+
+        let topic = account_topic(&target_acc_key).map_err(|e| e.to_string())?;
+        let net = self.host.network();
+        let join_topic = !net.private_routing();
+        {
+            let mut st = lock(&self.state);
+            st.store = Some(store);
+            st.bee = Some(bee);
+            st.wakeup = Some(account_wakeup);
+            st.account_key = target_acc_key;
+            st.blind_mirror = can_blind;
+            if join_topic {
+                st.current_topic = Some(topic);
+            }
+        }
+        if join_topic {
+            net.join_lan_topic(ACCOUNT_LAN_TOPIC_ID, topic);
+            let mut opts = peeroxide::JoinOpts::default();
+            opts.server = true;
+            opts.client = true;
+            let _ = net.swarm().join(topic, opts).await;
+        }
+        for conn in net.connections() {
+            self.serve_auth_on_conn(&conn);
+            if let Some(acc) = self.weak.upgrade() {
+                tokio::spawn(async move {
+                    acc.initiate_auth_on_conn(conn, true).await;
+                });
+            }
+        }
+        self.notify_change();
+        Ok(())
+    }
+
+    /// Serialized open.
+    pub async fn open(&self) -> Result<(), String> {
+        let _guard = self.lifecycle.lock().await;
+        self.open_unlocked().await
+    }
+
+    /// Called when the vault locks: closes the Account Sync store & Autobee immediately.
+    pub async fn on_vault_lock(&self) {
+        let _guard = self.lifecycle.lock().await;
+        self.close_unlocked().await;
+    }
+
+    /// Called when the vault unlocks: reopens Account Sync and drains any pending sealed deltas.
+    pub async fn on_vault_unlock(&self, pending: &[Value]) {
+        let _ = self.open().await;
+        self.flush_pending(pending).await;
+    }
+
+    /// Final teardown on node close.
+    pub async fn close(&self) {
+        if let Some(unlisten) = lock(&self.conn_unlisten).take() {
+            unlisten();
+        }
+        let _guard = self.lifecycle.lock().await;
+        self.close_unlocked().await;
+    }
+
+    async fn append_op(&self, mut op: Value) -> Result<(), String> {
+        let (bee, acc_key) = {
+            let st = lock(&self.state);
+            let Some(bee) = st.bee.clone() else {
+                return Err("Account sync requires an unlocked vault".to_owned());
+            };
+            (bee, st.account_key.clone())
+        };
+        let Some(mut id_vault) = self.host.vault() else {
+            return Err("Account sync requires an unlocked vault".to_owned());
+        };
+        let writer_hex = hex_encode(bee.local.key());
+        let writable = bee.writable();
+        let is_claim = op.get("type").and_then(Value::as_str) == Some("claim");
+        if !writable && !is_claim {
+            let sig = id_vault.sign_claim(&acc_key, &writer_hex);
+            if let Value::Object(map) = &mut op {
+                map.insert("claim".to_owned(), Value::String(sig));
+            }
+        }
+        id_vault.zeroize();
+
+        let text = serde_json::to_string(&op).map_err(|e| e.to_string())?;
+        let before = bee.local.length();
+        bee.append(vec![Bytes::from(text.into_bytes())], !writable)
+            .await
+            .map_err(|e| e.to_string())?;
+        if writable {
+            bee.updated().await.map_err(|e| e.to_string())?;
+        } else {
+            let _ = tokio::time::timeout(Duration::from_secs(5), bee.updated()).await;
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while bee.local.length() <= before {
+            if self.host.closing() || lock(&self.state).bee.is_none() {
+                return Err("Account sync closed before write was durable".to_owned());
+            }
+            if !writable && tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(WRITE_POLL).await;
+            let _ = tokio::time::timeout(APPLIED_TIMEOUT, bee.update()).await;
+        }
+        self.sync_writer_cores().await;
+        self.notify_change();
+        Ok(())
+    }
+
+    async fn read_current_rev(&self, slot_key: &str) -> u64 {
+        let Some(bee) = lock(&self.state).bee.clone() else {
+            return 0;
+        };
+        applied(&bee).await;
+        let path = format!("a/{slot_key}");
+        let Ok(Some(entry)) = bee.view.view().get(path.as_bytes()).await else {
+            return 0;
+        };
+        serde_json::from_slice::<SlotViewRecord>(&entry.value)
+            .map(|rec| rec.rev)
+            .unwrap_or(0)
+    }
+
+    /// Encrypts and appends a `set` op (`rev = cur + 1`).
+    pub async fn put(&self, logical_key: &str, value: Value) -> Result<AccountPutResult, String> {
+        if self.host.is_vault_locked() {
+            return Err("Vault is locked".to_owned());
+        }
+        if self.host.vault().is_none() {
+            return Err("Vault is locked".to_owned());
+        }
+        self.open().await?;
+        let Some(mut id_vault) = self.host.vault() else {
+            return Err("Vault is locked".to_owned());
+        };
+        let acc_key = lock(&self.state).account_key.clone();
+        let slot_key = match derive_account_slot_key(&id_vault.account_encryption_key, logical_key)
+        {
+            Ok(s) => s,
+            Err(err) => {
+                id_vault.zeroize();
+                return Err(err.to_string());
+            }
+        };
+        let rev = self.read_current_rev(&slot_key).await + 1;
+        let ts = now_ms();
+        let op = encrypt_account_value(
+            &id_vault.account_encryption_key,
+            &acc_key,
+            logical_key,
+            false,
+            Some(&value),
+            rev,
+            ts,
+            None,
+        );
+        id_vault.zeroize();
+        let op = op.map_err(|e| e.to_string())?;
+        let op_val = serde_json::to_value(&op).map_err(|e| e.to_string())?;
+        self.append_op(op_val).await?;
+        Ok(AccountPutResult {
+            key: logical_key.to_owned(),
+            slot_key,
+            rev,
+            ts,
+        })
+    }
+
+    /// Encrypts and appends a deletion tombstone `set` op (`d: true`, `rev = cur + 1`).
+    pub async fn del(&self, logical_key: &str) -> Result<AccountDeleteResult, String> {
+        if self.host.is_vault_locked() {
+            return Err("Vault is locked".to_owned());
+        }
+        if self.host.vault().is_none() {
+            return Err("Vault is locked".to_owned());
+        }
+        self.open().await?;
+        let Some(mut id_vault) = self.host.vault() else {
+            return Err("Vault is locked".to_owned());
+        };
+        let acc_key = lock(&self.state).account_key.clone();
+        let slot_key = match derive_account_slot_key(&id_vault.account_encryption_key, logical_key)
+        {
+            Ok(s) => s,
+            Err(err) => {
+                id_vault.zeroize();
+                return Err(err.to_string());
+            }
+        };
+        let rev = self.read_current_rev(&slot_key).await + 1;
+        let ts = now_ms();
+        let op = encrypt_account_value(
+            &id_vault.account_encryption_key,
+            &acc_key,
+            logical_key,
+            true,
+            None,
+            rev,
+            ts,
+            None,
+        );
+        id_vault.zeroize();
+        let op = op.map_err(|e| e.to_string())?;
+        let op_val = serde_json::to_value(&op).map_err(|e| e.to_string())?;
+        self.append_op(op_val).await?;
+        Ok(AccountDeleteResult {
+            key: logical_key.to_owned(),
+            slot_key,
+            rev,
+            ts,
+            deleted: true,
+        })
+    }
+
+    /// Hex public key of this device's local Account Sync writer core, if open.
+    pub fn local_writer_key(&self) -> Option<String> {
+        lock(&self.state)
+            .bee
+            .as_ref()
+            .map(|bee| hex_encode(bee.local.key()))
+    }
+
+    /// True when the Account Sync Autobee is open and currently writable by this device.
+    pub fn is_bee_writable(&self) -> bool {
+        let st = lock(&self.state);
+        !st.blind_mirror && st.bee.as_ref().is_some_and(|bee| bee.writable())
+    }
+
+    /// Revokes another owner writer from the private Account Sync Autobee.
+    pub async fn revoke_writer(&self, writer_key: &str) -> Result<Value, String> {
+        let w_hex = writer_key.trim().to_lowercase();
+        if !is_hex64(&w_hex) {
+            return Err("Writer key must be 64 hex characters".to_owned());
+        }
+        if self.host.is_vault_locked() || self.host.vault().is_none() {
+            return Err("Vault is locked".to_owned());
+        }
+        self.open().await?;
+        let self_hex = self
+            .local_writer_key()
+            .ok_or_else(|| "Account sync requires an unlocked vault".to_owned())?;
+        if w_hex == self_hex {
+            return Err("Cannot remove this device from itself".to_owned());
+        }
+        self.append_op(json!({
+            "type": "revoke",
+            "writer": w_hex,
+        }))
+        .await?;
+        Ok(json!({ "revoked": true, "writer": w_hex }))
+    }
+
+    /// Claims this device as an owner writer of the private Account Sync Autobee.
+    pub async fn claim_device(&self, alias: &str) -> Result<AccountClaimResult, String> {
+        if self.host.is_vault_locked() || self.host.vault().is_none() {
+            return Err("Vault is locked".to_owned());
+        }
+        self.open().await?;
+        let (bee, acc_key) = {
+            let st = lock(&self.state);
+            let Some(bee) = st.bee.clone() else {
+                return Err("Account sync requires an unlocked vault".to_owned());
+            };
+            (bee, st.account_key.clone())
+        };
+        let writer_hex = hex_encode(bee.local.key());
+        if bee.writable() {
+            return Ok(AccountClaimResult {
+                claimed: true,
+                writer: writer_hex,
+            });
+        }
+        let Some(mut id_vault) = self.host.vault() else {
+            return Err("Vault is locked".to_owned());
+        };
+        let sig = id_vault.sign_claim(&acc_key, &writer_hex);
+        id_vault.zeroize();
+        self.append_op(json!({
+            "type": "claim",
+            "sig": sig,
+            "alias": clean_text(Some(alias), ""),
+        }))
+        .await?;
+        Ok(AccountClaimResult {
+            claimed: true,
+            writer: writer_hex,
+        })
+    }
+
+    /// Full decrypted account snapshot grouped by namespace.
+    pub async fn state(&self) -> Result<AccountState, String> {
+        if self.host.is_vault_locked() || self.host.vault().is_none() {
+            return Err("Vault is locked".to_owned());
+        }
+        self.open().await?;
+        let (bee, acc_key) = {
+            let st = lock(&self.state);
+            let Some(bee) = st.bee.clone() else {
+                return Err("Account sync requires an unlocked vault".to_owned());
+            };
+            (bee, st.account_key.clone())
+        };
+        applied(&bee).await;
+        let Some(mut id_vault) = self.host.vault() else {
+            return Err("Vault is locked".to_owned());
+        };
+        let mut decrypted = Vec::new();
+        let mut stream = bee.view.view().range(RangeOptions {
+            gte: Some(Bytes::from_static(b"a/")),
+            lt: Some(Bytes::from_static(b"a/\xff")),
+            ..RangeOptions::default()
+        });
+        while let Ok(Some(entry)) = stream.next().await {
+            let key_str = String::from_utf8_lossy(&entry.key);
+            let Some(slot_key) = key_str.strip_prefix("a/") else {
+                continue;
+            };
+            let Ok(rec) = serde_json::from_slice::<SlotViewRecord>(&entry.value) else {
+                continue;
+            };
+            let Some(opened) = decrypt_account_value(
+                &id_vault.account_encryption_key,
+                &acc_key,
+                slot_key,
+                rec.rev,
+                rec.ts,
+                &rec.nonce,
+                &rec.ct,
+            ) else {
+                continue;
+            };
+            if opened.d {
+                continue;
+            }
+            decrypted.push((opened.k, opened.v, rec.rev, rec.ts, rec.writer));
+        }
+        id_vault.zeroize();
+        Ok(group_account_records(decrypted))
+    }
+
+    /// Current sync status, safe to call while locked or in blind-mirror mode.
+    pub async fn status(&self) -> AccountSyncStatus {
+        // Wait for any in-flight open/close lifecycle step to settle (JS `await lifecycle`).
+        let _settled = self.lifecycle.lock().await;
+        drop(_settled);
+
+        let bee = lock(&self.state).bee.clone();
+        let mut record_count = 0usize;
+        if let Some(bee) = bee {
+            applied(&bee).await;
+            let same_bee = lock(&self.state)
+                .bee
+                .as_ref()
+                .is_some_and(|cur| Arc::ptr_eq(cur, &bee));
+            if same_bee {
+                let mut stream = bee.view.view().range(RangeOptions {
+                    gte: Some(Bytes::from_static(b"a/")),
+                    lt: Some(Bytes::from_static(b"a/\xff")),
+                    ..RangeOptions::default()
+                });
+                loop {
+                    match stream.next().await {
+                        Ok(Some(_)) => record_count += 1,
+                        Ok(None) => break,
+                        Err(_) => {
+                            record_count = 0;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        let has_vault = self.host.vault().map(|mut v| {
+            v.zeroize();
+            true
+        }) == Some(true);
+        let st = lock(&self.state);
+        let open = st.bee.is_some();
+        let writable = open
+            && !st.blind_mirror
+            && (st.bee.as_ref().is_some_and(|b| b.writable()) || has_vault);
+        AccountSyncStatus {
+            open,
+            writable,
+            blind_mirror: st.blind_mirror,
+            account_key: st.account_key.clone(),
+            authenticated_peers: st.auth_peers.len(),
+            record_count,
+            last_sync_at: self.last_sync_at.load(Ordering::Acquire),
+        }
+    }
+
+    /// Flushes drained `sealed-pending.ndjson` records into the Account Sync Autobee.
+    pub async fn flush_pending(&self, pending: &[Value]) {
+        for item in pending {
+            let Some(rec) = item.get("record").filter(|r| r.is_object()) else {
+                continue;
+            };
+            let kind = rec.get("type").and_then(Value::as_str).unwrap_or_default();
+            match kind {
+                "put" => {
+                    if let Some(key) = rec.get("key").and_then(Value::as_str) {
+                        let val = rec.get("value").cloned().unwrap_or(Value::Null);
+                        let _ = self.put(key, val).await;
+                    }
+                }
+                "del" => {
+                    if let Some(key) = rec.get("key").and_then(Value::as_str) {
+                        let _ = self.del(key).await;
+                    }
+                }
+                "watchProgress" | "history" => {
+                    let entry_key = rec
+                        .get("key")
+                        .and_then(Value::as_str)
+                        .or_else(|| rec.get("id").and_then(Value::as_str));
+                    if let Some(entry_key) = entry_key {
+                        let id = rec.get("id").and_then(Value::as_str).unwrap_or(entry_key);
+                        let position_ms = json_u64(rec.get("positionMs"))
+                            .or_else(|| json_u64(rec.get("posMs")))
+                            .unwrap_or(0);
+                        let duration_ms = json_u64(rec.get("durationMs")).unwrap_or(0);
+                        let updated_at = json_u64(rec.get("updatedAt"))
+                            .or_else(|| json_u64(item.get("ts")))
+                            .unwrap_or_else(now_ms);
+                        let _ = self
+                            .put(
+                                &format!("watch:{entry_key}"),
+                                json!({
+                                    "key": entry_key,
+                                    "id": id,
+                                    "positionMs": position_ms,
+                                    "durationMs": duration_ms,
+                                    "updatedAt": updated_at,
+                                }),
+                            )
+                            .await;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn group_account_records_separates_meta_sources() {
+        let state = group_account_records(vec![
+            (
+                "source:aaa".to_owned(),
+                json!({ "key": "aaa", "alias": "Movies" }),
+                1,
+                100,
+                "w1".to_owned(),
+            ),
+            (
+                "meta:bbb".to_owned(),
+                json!({ "key": "bbb", "title": "Meta" }),
+                2,
+                101,
+                "w1".to_owned(),
+            ),
+            (
+                "watch:tt1".to_owned(),
+                json!({ "posMs": 5000 }),
+                3,
+                102,
+                "w1".to_owned(),
+            ),
+        ]);
+        assert_eq!(state.sources.len(), 1);
+        assert_eq!(state.sources[0]["key"], "aaa");
+        assert_eq!(state.meta_sources.len(), 1);
+        assert_eq!(state.meta_sources[0]["key"], "bbb");
+        assert_eq!(state.watch_history["tt1"]["posMs"], 5000);
+        assert!(state.raw.contains_key("meta:bbb"));
+    }
+
+    #[test]
+    fn group_account_records_groups_album_art() {
+        let state = group_account_records(vec![
+            (
+                "art:album:deadbeef".to_owned(),
+                json!({ "url": "https://img.example/cover.jpg", "updatedAt": 1234 }),
+                1,
+                100,
+                "w1".to_owned(),
+            ),
+            (
+                "art:mb:0123456789abcdef0123456789abcdef".to_owned(),
+                json!({ "url": "https://img.example/mb.jpg" }),
+                2,
+                101,
+                "w1".to_owned(),
+            ),
+        ]);
+        assert_eq!(state.album_art.len(), 2);
+        assert_eq!(
+            state.album_art["album:deadbeef"]["url"],
+            "https://img.example/cover.jpg"
+        );
+        assert_eq!(
+            state.album_art["mb:0123456789abcdef0123456789abcdef"]["url"],
+            "https://img.example/mb.jpg"
+        );
+        assert!(state.raw.contains_key("art:album:deadbeef"));
+        let serialized = serde_json::to_value(&state).expect("serialize");
+        assert_eq!(
+            serialized["albumArt"]["album:deadbeef"]["url"],
+            "https://img.example/cover.jpg"
+        );
+    }
+}

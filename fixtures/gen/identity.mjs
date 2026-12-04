@@ -6,7 +6,8 @@ import { tmpdir } from 'node:os'
 import { load, outFile } from './app.mjs'
 
 const { createIdentity } = await load('src/node/identity.js')
-const { deriveIdentity } = await load('src/mnemonic.js')
+const { deriveIdentity, formatAccessUri } = await load('src/mnemonic.js')
+const { cleanText } = await load('src/protocol.js')
 
 // The slice of ctx.channel identity.js reads, with the appended ops recorded.
 function channelOf (config = {}) {
@@ -33,16 +34,60 @@ function channelOf (config = {}) {
   }
 }
 
-function open (storage, mnemonic, channel) {
-  return createIdentity({ opts: { storage, mnemonic }, channel, update () {} })
+function open (storage, mnemonic, channel, masterSeed = null) {
+  const id = createIdentity({ storage, mnemonic, masterSeed, onUpdate () {} })
+  async function finalizeClaim (nextVault, alias = '') {
+    if (nextVault.channelKey !== channel.primaryKey) {
+      return { claimed: false, reopenNeeded: true, channel: nextVault.channelKey }
+    }
+    const writerHex = channel.channel.local.key.toString('hex')
+    if (!channel.channel.writable) {
+      await channel.append({ type: 'claim', sig: nextVault.signClaim(channel.primaryKey, writerHex), alias: cleanText(alias) })
+    }
+    return { claimed: true, reopenNeeded: false, channel: channel.primaryKey, writer: writerHex }
+  }
+  return {
+    get idVault () { return id.idVault },
+    ensureVault: () => id.ensureVault(),
+    foundedKey: () => id.foundedKey(),
+    markFounded: key => id.markFounded(key),
+    accessKeys: id.accessKeys,
+    saveIdentity: () => id.saveIdentity(),
+    addAccessKey: req => id.addAccessKey(req),
+    claimWithSeed: async (seedHex, { alias = '' } = {}) => finalizeClaim(id.switchMasterSeed(seedHex), alias),
+    claimWithMnemonic: async (phrase, { alias = '' } = {}) => finalizeClaim(id.switchMnemonic(phrase), alias),
+    rotateEpoch: async () => {
+      if (id.isVaultLocked()) throw new Error('Vault is locked')
+      if (!id.idVault) throw new Error('Account vault required to rotate subscriber epochs')
+      const nextEpoch = (await channel.currentChannelEpoch()) + 1
+      await channel.append({ type: 'epoch', epoch: nextEpoch })
+      const epochKeyHex = id.idVault.epochKey(channel.primaryKey, nextEpoch).toString('hex')
+      return { epoch: nextEpoch, epochKey: epochKeyHex, accessUri: formatAccessUri(channel.primaryKey, nextEpoch, epochKeyHex) }
+    },
+    identity: async () => {
+      const ep = await channel.currentChannelEpoch()
+      const role = await channel.localRole()
+      const access = id.epochAccess(ep, channel.primaryKey)
+      return {
+        channel: channel.primaryKey,
+        writer: channel.channel.local.key.toString('hex'),
+        role,
+        writable: Boolean(channel.channel.writable || role === 'owner'),
+        ...id.vaultIdentityFields(),
+        writers: await channel.listWriters(),
+        epoch: ep,
+        ...(access ? { epochKey: access.epochKey, accessUri: access.accessUri } : {})
+      }
+    }
+  }
 }
 
 if (process.argv[2] === 'verify') {
   const cases = JSON.parse(readFileSync(process.argv[3], 'utf8'))
   let failed = 0
   for (const entry of cases) {
-    const id = open(entry.dir, entry.mnemonic, channelOf(entry.channel))
-    const value = { view: await id.identity({ revealMnemonic: true }), accessKeys: Object.fromEntries(id.accessKeys) }
+    const id = open(entry.dir, entry.mnemonic, channelOf(entry.channel), entry.masterSeed ?? null)
+    const value = { view: await id.identity(), accessKeys: Object.fromEntries(id.accessKeys) }
     if (JSON.stringify(value) !== JSON.stringify(entry.value)) {
       failed++
       console.error('mismatch', entry.dir)
@@ -73,20 +118,21 @@ const tmp = () => mkdtempSync(join(tmpdir(), 'peartube-identity-'))
 
 async function runStep (id, mock, step) {
   switch (step.op) {
-    case 'identity': return await id.identity({ revealMnemonic: step.revealMnemonic ?? false })
+    case 'identity': return await id.identity()
     case 'claim': return await id.claimWithMnemonic(step.phrase, { alias: step.alias ?? '' })
+    case 'claimSeed': return await id.claimWithSeed(step.seed, { alias: step.alias ?? '' })
     case 'rotate': return await id.rotateEpoch()
     case 'addAccessKey': return await id.addAccessKey(step.request)
     case 'ensureVault': {
       const vault = id.ensureVault()
-      return { channelKey: vault.channelKey, ownerPublicKey: vault.ownerPublicKey, mnemonic: vault.mnemonic }
+      return { channelKey: vault.channelKey, ownerPublicKey: vault.ownerPublicKey, masterSeed: vault.masterSeedHex() }
     }
     case 'save': id.saveIdentity(); return null
     case 'foundedKey': return id.foundedKey()
     case 'markFounded': id.markFounded(step.key); return null
     case 'idVault':
       return id.idVault
-        ? { channelKey: id.idVault.channelKey, ownerPublicKey: id.idVault.ownerPublicKey, mnemonic: id.idVault.mnemonic }
+        ? { channelKey: id.idVault.channelKey, ownerPublicKey: id.idVault.ownerPublicKey, masterSeed: id.idVault.masterSeedHex() }
         : null
     case 'accessKeys': return Object.fromEntries(id.accessKeys)
     case 'appends': return mock.state.appends
@@ -95,14 +141,14 @@ async function runStep (id, mock, step) {
   }
 }
 
-async function fileCase (name, { initial = null, mnemonic = null, channel = {}, steps = [] } = {}) {
+async function fileCase (name, { initial = null, mnemonic = null, masterSeed = null, channel = {}, steps = [] } = {}) {
   const dir = tmp()
   if (initial !== null) writeFileSync(join(dir, 'identity.json'), initial, { mode: 0o600 })
   const mock = channelOf(channel)
-  const entry = { name, initial, mnemonic, channel, steps: [], finalFile: null, finalMode: null, reloadedView: null }
+  const entry = { name, initial, mnemonic, masterSeed, channel, steps: [], finalFile: null, finalMode: null, reloadedView: null }
   let id
   try {
-    id = open(dir, mnemonic, mock)
+    id = open(dir, mnemonic, mock, masterSeed)
   } catch (e) {
     entry.createErr = e.message
     files.push(entry)
@@ -118,9 +164,9 @@ async function fileCase (name, { initial = null, mnemonic = null, channel = {}, 
   if (existsSync(file)) {
     entry.finalFile = readFileSync(file, 'utf8')
     entry.finalMode = (statSync(file).mode & 0o777).toString(8)
-    const restarted = open(dir, mnemonic, channelOf(channel))
+    const restarted = open(dir, mnemonic, channelOf(channel), masterSeed)
     entry.reloadedView = {
-      view: await restarted.identity({ revealMnemonic: true }),
+      view: await restarted.identity(),
       accessKeys: Object.fromEntries(restarted.accessKeys)
     }
   }

@@ -4,6 +4,7 @@
       "name": "fresh writable channel",
       "initial": null,
       "mnemonic": null,
+      "masterSeed": null,
       "channel": {
         "primaryKey": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
         "localKey": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
@@ -43,6 +44,8 @@
             "role": null,
             "writable": true,
             "mnemonicSet": false,
+            "vaultConfigured": false,
+            "vaultLocked": false,
             "writers": [
               {
                 "key": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
@@ -69,6 +72,7 @@
       "name": "fresh read-only writer",
       "initial": null,
       "mnemonic": null,
+      "masterSeed": null,
       "channel": {
         "primaryKey": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
         "writable": false,
@@ -84,6 +88,8 @@
             "role": "mod",
             "writable": false,
             "mnemonicSet": false,
+            "vaultConfigured": false,
+            "vaultLocked": false,
             "writers": [],
             "epoch": 1
           }
@@ -97,6 +103,7 @@
       "name": "owner role on a read-only core",
       "initial": null,
       "mnemonic": null,
+      "masterSeed": null,
       "channel": {
         "primaryKey": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
         "writable": false,
@@ -112,6 +119,8 @@
             "role": "owner",
             "writable": true,
             "mnemonicSet": false,
+            "vaultConfigured": false,
+            "vaultLocked": false,
             "writers": [],
             "epoch": 1
           }
@@ -125,6 +134,7 @@
       "name": "saved phrase",
       "initial": "{\n  \"mnemonic\": \"abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about\",\n  \"founded\": \"\",\n  \"accessKeys\": {}\n}",
       "mnemonic": null,
+      "masterSeed": null,
       "channel": {
         "primaryKey": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
       },
@@ -134,7 +144,7 @@
           "ok": {
             "channelKey": "e44795e4446ef14ae85595220ac288a02c520b49263d71f40b978c5890999395",
             "ownerPublicKey": "322bfd1b1fd51d5dcd6af75943b3a60721574705ff1a8c003a1fe081b116befc",
-            "mnemonic": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
+            "masterSeed": "ce7116b0a5b52cbc9dbca8c3c879a0b8803688cc57571fd20f8616811e96bfc8"
           }
         },
         {
@@ -145,6 +155,8 @@
             "role": null,
             "writable": true,
             "mnemonicSet": true,
+            "vaultConfigured": false,
+            "vaultLocked": false,
             "writers": [],
             "epoch": 1
           }
@@ -158,7 +170,8 @@
             "role": null,
             "writable": true,
             "mnemonicSet": true,
-            "mnemonic": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+            "vaultConfigured": false,
+            "vaultLocked": false,
             "writers": [],
             "epoch": 1
           }
@@ -172,7 +185,7 @@
           "ok": []
         }
       ],
-      "finalFile": "{\n  \"mnemonic\": \"abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about\",\n  \"founded\": \"\",\n  \"accessKeys\": {}\n}",
+      "finalFile": "{\n  \"masterSeed\": \"ce7116b0a5b52cbc9dbca8c3c879a0b8803688cc57571fd20f8616811e96bfc8\",\n  \"founded\": \"\",\n  \"accessKeys\": {}\n}",
       "finalMode": "600",
       "reloadedView": {
         "view": {
@@ -181,7 +194,8 @@
           "role": null,
           "writable": true,
           "mnemonicSet": true,
-          "mnemonic": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+          "vaultConfigured": false,
+          "vaultLocked": false,
           "writers": [],
           "epoch": 1
         },
@@ -192,6 +206,7 @@
       "name": "saved phrase messy",
       "initial": "{\n  \"mnemonic\": \"  ABANDON   ABANDON   ABANDON   ABANDON   ABANDON   ABANDON   ABANDON   ABANDON   ABANDON   ABANDON   ABANDON   ABOUT  \",\n  \"founded\": \"\",\n  \"accessKeys\": {}\n}",
       "mnemonic": null,
+      "masterSeed": null,
       "channel": {
         "primaryKey": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
       },
@@ -201,7 +216,7 @@
           "ok": {
             "channelKey": "e44795e4446ef14ae85595220ac288a02c520b49263d71f40b978c5890999395",
             "ownerPublicKey": "322bfd1b1fd51d5dcd6af75943b3a60721574705ff1a8c003a1fe081b116befc",
-            "mnemonic": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
+            "masterSeed": "ce7116b0a5b52cbc9dbca8c3c879a0b8803688cc57571fd20f8616811e96bfc8"
           }
         },
         {
@@ -213,7 +228,8 @@
             "role": null,
             "writable": true,
             "mnemonicSet": true,
-            "mnemonic": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+            "vaultConfigured": false,
+            "vaultLocked": false,
             "writers": [],
             "epoch": 1
           }
@@ -228,7 +244,8 @@
           "role": null,
           "writable": true,
           "mnemonicSet": true,
-          "mnemonic": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+          "vaultConfigured": false,
+          "vaultLocked": false,
           "writers": [],
           "epoch": 1
         },
@@ -239,6 +256,7 @@
       "name": "saved 24-word phrase",
       "initial": "{\n  \"mnemonic\": \"abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art\",\n  \"founded\": \"\",\n  \"accessKeys\": {}\n}",
       "mnemonic": null,
+      "masterSeed": null,
       "channel": {
         "primaryKey": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
       },
@@ -248,7 +266,7 @@
           "ok": {
             "channelKey": "1f6009ab592e18e462fbab63b84be72f1dd97bc4892ebe4cae0db40172ee4e2a",
             "ownerPublicKey": "4cd873a574eae2c60e842583e9275ea4ea702567ce0a5901e1ce96ff7354c47b",
-            "mnemonic": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art"
+            "masterSeed": "b9439091fa9ef66739c5993af1deee5bba046a1b40dffc62d3b83a10c8c48399"
           }
         },
         {
@@ -260,7 +278,8 @@
             "role": null,
             "writable": true,
             "mnemonicSet": true,
-            "mnemonic": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art",
+            "vaultConfigured": false,
+            "vaultLocked": false,
             "writers": [],
             "epoch": 1
           }
@@ -275,7 +294,8 @@
           "role": null,
           "writable": true,
           "mnemonicSet": true,
-          "mnemonic": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art",
+          "vaultConfigured": false,
+          "vaultLocked": false,
           "writers": [],
           "epoch": 1
         },
@@ -286,6 +306,7 @@
       "name": "saved phrase invalid",
       "initial": "{\n  \"mnemonic\": \"abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon\",\n  \"founded\": \"\",\n  \"accessKeys\": {}\n}",
       "mnemonic": null,
+      "masterSeed": null,
       "channel": {
         "primaryKey": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
       },
@@ -303,7 +324,8 @@
             "role": null,
             "writable": true,
             "mnemonicSet": false,
-            "mnemonic": "",
+            "vaultConfigured": false,
+            "vaultLocked": false,
             "writers": [],
             "epoch": 1
           }
@@ -313,7 +335,7 @@
           "ok": null
         }
       ],
-      "finalFile": "{\n  \"mnemonic\": \"\",\n  \"founded\": \"\",\n  \"accessKeys\": {}\n}",
+      "finalFile": "{\n  \"masterSeed\": \"\",\n  \"founded\": \"\",\n  \"accessKeys\": {}\n}",
       "finalMode": "600",
       "reloadedView": {
         "view": {
@@ -322,7 +344,8 @@
           "role": null,
           "writable": true,
           "mnemonicSet": false,
-          "mnemonic": "",
+          "vaultConfigured": false,
+          "vaultLocked": false,
           "writers": [],
           "epoch": 1
         },
@@ -333,6 +356,7 @@
       "name": "saved phrase short",
       "initial": "{\n  \"mnemonic\": \"abandon abandon abandon\",\n  \"founded\": \"\",\n  \"accessKeys\": {}\n}",
       "mnemonic": null,
+      "masterSeed": null,
       "channel": {
         "primaryKey": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
       },
@@ -345,6 +369,8 @@
             "role": null,
             "writable": true,
             "mnemonicSet": false,
+            "vaultConfigured": false,
+            "vaultLocked": false,
             "writers": [],
             "epoch": 1
           }
@@ -359,7 +385,8 @@
           "role": null,
           "writable": true,
           "mnemonicSet": false,
-          "mnemonic": "",
+          "vaultConfigured": false,
+          "vaultLocked": false,
           "writers": [],
           "epoch": 1
         },
@@ -370,6 +397,7 @@
       "name": "saved phrase is a number",
       "initial": "{\"mnemonic\":123,\"founded\":\"\",\"accessKeys\":{}}",
       "mnemonic": null,
+      "masterSeed": null,
       "channel": {
         "primaryKey": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
       },
@@ -383,7 +411,8 @@
             "role": null,
             "writable": true,
             "mnemonicSet": false,
-            "mnemonic": "",
+            "vaultConfigured": false,
+            "vaultLocked": false,
             "writers": [],
             "epoch": 1
           }
@@ -393,7 +422,7 @@
           "ok": null
         }
       ],
-      "finalFile": "{\n  \"mnemonic\": \"\",\n  \"founded\": \"\",\n  \"accessKeys\": {}\n}",
+      "finalFile": "{\n  \"masterSeed\": \"\",\n  \"founded\": \"\",\n  \"accessKeys\": {}\n}",
       "finalMode": "600",
       "reloadedView": {
         "view": {
@@ -402,7 +431,8 @@
           "role": null,
           "writable": true,
           "mnemonicSet": false,
-          "mnemonic": "",
+          "vaultConfigured": false,
+          "vaultLocked": false,
           "writers": [],
           "epoch": 1
         },
@@ -413,6 +443,7 @@
       "name": "saved phrase is a boolean",
       "initial": "{\"mnemonic\":true}",
       "mnemonic": null,
+      "masterSeed": null,
       "channel": {
         "primaryKey": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
       },
@@ -425,6 +456,8 @@
             "role": null,
             "writable": true,
             "mnemonicSet": false,
+            "vaultConfigured": false,
+            "vaultLocked": false,
             "writers": [],
             "epoch": 1
           }
@@ -439,7 +472,8 @@
           "role": null,
           "writable": true,
           "mnemonicSet": false,
-          "mnemonic": "",
+          "vaultConfigured": false,
+          "vaultLocked": false,
           "writers": [],
           "epoch": 1
         },
@@ -450,6 +484,7 @@
       "name": "corrupt file",
       "initial": "{ not json",
       "mnemonic": null,
+      "masterSeed": null,
       "channel": {
         "primaryKey": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
       },
@@ -462,6 +497,8 @@
             "role": null,
             "writable": true,
             "mnemonicSet": false,
+            "vaultConfigured": false,
+            "vaultLocked": false,
             "writers": [],
             "epoch": 1
           }
@@ -475,7 +512,7 @@
           "ok": {}
         }
       ],
-      "finalFile": "{\n  \"mnemonic\": \"\",\n  \"founded\": \"\",\n  \"accessKeys\": {}\n}",
+      "finalFile": "{\n  \"masterSeed\": \"\",\n  \"founded\": \"\",\n  \"accessKeys\": {}\n}",
       "finalMode": "600",
       "reloadedView": {
         "view": {
@@ -484,7 +521,8 @@
           "role": null,
           "writable": true,
           "mnemonicSet": false,
-          "mnemonic": "",
+          "vaultConfigured": false,
+          "vaultLocked": false,
           "writers": [],
           "epoch": 1
         },
@@ -495,6 +533,7 @@
       "name": "truncated file",
       "initial": "{\"mnemonic\":\"abandon abandon",
       "mnemonic": null,
+      "masterSeed": null,
       "channel": {
         "primaryKey": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
       },
@@ -507,6 +546,8 @@
             "role": null,
             "writable": true,
             "mnemonicSet": false,
+            "vaultConfigured": false,
+            "vaultLocked": false,
             "writers": [],
             "epoch": 1
           }
@@ -525,7 +566,8 @@
           "role": null,
           "writable": true,
           "mnemonicSet": false,
-          "mnemonic": "",
+          "vaultConfigured": false,
+          "vaultLocked": false,
           "writers": [],
           "epoch": 1
         },
@@ -536,6 +578,7 @@
       "name": "file is json null",
       "initial": "null",
       "mnemonic": null,
+      "masterSeed": null,
       "channel": {
         "primaryKey": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
       },
@@ -548,6 +591,8 @@
             "role": null,
             "writable": true,
             "mnemonicSet": false,
+            "vaultConfigured": false,
+            "vaultLocked": false,
             "writers": [],
             "epoch": 1
           }
@@ -557,7 +602,7 @@
           "ok": null
         }
       ],
-      "finalFile": "{\n  \"mnemonic\": \"\",\n  \"founded\": \"\",\n  \"accessKeys\": {}\n}",
+      "finalFile": "{\n  \"masterSeed\": \"\",\n  \"founded\": \"\",\n  \"accessKeys\": {}\n}",
       "finalMode": "600",
       "reloadedView": {
         "view": {
@@ -566,7 +611,8 @@
           "role": null,
           "writable": true,
           "mnemonicSet": false,
-          "mnemonic": "",
+          "vaultConfigured": false,
+          "vaultLocked": false,
           "writers": [],
           "epoch": 1
         },
@@ -577,6 +623,7 @@
       "name": "file is an array",
       "initial": "[\"x\",\"y\"]",
       "mnemonic": null,
+      "masterSeed": null,
       "channel": {
         "primaryKey": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
       },
@@ -589,6 +636,8 @@
             "role": null,
             "writable": true,
             "mnemonicSet": false,
+            "vaultConfigured": false,
+            "vaultLocked": false,
             "writers": [],
             "epoch": 1
           }
@@ -598,7 +647,7 @@
           "ok": null
         }
       ],
-      "finalFile": "{\n  \"mnemonic\": \"\",\n  \"founded\": \"\",\n  \"accessKeys\": {}\n}",
+      "finalFile": "{\n  \"masterSeed\": \"\",\n  \"founded\": \"\",\n  \"accessKeys\": {}\n}",
       "finalMode": "600",
       "reloadedView": {
         "view": {
@@ -607,7 +656,8 @@
           "role": null,
           "writable": true,
           "mnemonicSet": false,
-          "mnemonic": "",
+          "vaultConfigured": false,
+          "vaultLocked": false,
           "writers": [],
           "epoch": 1
         },
@@ -618,6 +668,7 @@
       "name": "empty object",
       "initial": "{}",
       "mnemonic": null,
+      "masterSeed": null,
       "channel": {
         "primaryKey": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
       },
@@ -630,6 +681,8 @@
             "role": null,
             "writable": true,
             "mnemonicSet": false,
+            "vaultConfigured": false,
+            "vaultLocked": false,
             "writers": [],
             "epoch": 1
           }
@@ -639,7 +692,7 @@
           "ok": null
         }
       ],
-      "finalFile": "{\n  \"mnemonic\": \"\",\n  \"founded\": \"\",\n  \"accessKeys\": {}\n}",
+      "finalFile": "{\n  \"masterSeed\": \"\",\n  \"founded\": \"\",\n  \"accessKeys\": {}\n}",
       "finalMode": "600",
       "reloadedView": {
         "view": {
@@ -648,7 +701,8 @@
           "role": null,
           "writable": true,
           "mnemonicSet": false,
-          "mnemonic": "",
+          "vaultConfigured": false,
+          "vaultLocked": false,
           "writers": [],
           "epoch": 1
         },
@@ -659,6 +713,7 @@
       "name": "access keys uppercase and junk",
       "initial": "{\n  \"mnemonic\": \"\",\n  \"founded\": \"\",\n  \"accessKeys\": {\n    \"0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF:2\": \"FEDCBA9876543210FEDCBA9876543210FEDCBA9876543210FEDCBA9876543210\",\n    \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef:3\": \"9abcdef0123456789abcdef0123456789abcdef0123456789abcdef01234567\",\n    \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef:4\": 42,\n    \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef:5\": null,\n    \"nokey\": \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"\n  }\n}",
       "mnemonic": null,
+      "masterSeed": null,
       "channel": {
         "primaryKey": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
       },
@@ -675,7 +730,7 @@
           "ok": null
         }
       ],
-      "finalFile": "{\n  \"mnemonic\": \"\",\n  \"founded\": \"\",\n  \"accessKeys\": {\n    \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef:2\": \"fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210\",\n    \"nokey\": \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"\n  }\n}",
+      "finalFile": "{\n  \"masterSeed\": \"\",\n  \"founded\": \"\",\n  \"accessKeys\": {\n    \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef:2\": \"fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210\",\n    \"nokey\": \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"\n  }\n}",
       "finalMode": "600",
       "reloadedView": {
         "view": {
@@ -684,7 +739,8 @@
           "role": null,
           "writable": true,
           "mnemonicSet": false,
-          "mnemonic": "",
+          "vaultConfigured": false,
+          "vaultLocked": false,
           "writers": [],
           "epoch": 1
         },
@@ -698,6 +754,7 @@
       "name": "access keys keep insertion order",
       "initial": "{\"accessKeys\":{\"fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210:1\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef:1\":\"fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210\"}}",
       "mnemonic": null,
+      "masterSeed": null,
       "channel": {
         "primaryKey": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
       },
@@ -714,7 +771,7 @@
           "ok": null
         }
       ],
-      "finalFile": "{\n  \"mnemonic\": \"\",\n  \"founded\": \"\",\n  \"accessKeys\": {\n    \"fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210:1\": \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\n    \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef:1\": \"fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210\"\n  }\n}",
+      "finalFile": "{\n  \"masterSeed\": \"\",\n  \"founded\": \"\",\n  \"accessKeys\": {\n    \"fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210:1\": \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\n    \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef:1\": \"fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210\"\n  }\n}",
       "finalMode": "600",
       "reloadedView": {
         "view": {
@@ -723,7 +780,8 @@
           "role": null,
           "writable": true,
           "mnemonicSet": false,
-          "mnemonic": "",
+          "vaultConfigured": false,
+          "vaultLocked": false,
           "writers": [],
           "epoch": 1
         },
@@ -737,6 +795,7 @@
       "name": "access keys is a string",
       "initial": "{\"accessKeys\":\"abcdef\"}",
       "mnemonic": null,
+      "masterSeed": null,
       "channel": {
         "primaryKey": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
       },
@@ -750,7 +809,7 @@
           "ok": null
         }
       ],
-      "finalFile": "{\n  \"mnemonic\": \"\",\n  \"founded\": \"\",\n  \"accessKeys\": {}\n}",
+      "finalFile": "{\n  \"masterSeed\": \"\",\n  \"founded\": \"\",\n  \"accessKeys\": {}\n}",
       "finalMode": "600",
       "reloadedView": {
         "view": {
@@ -759,7 +818,8 @@
           "role": null,
           "writable": true,
           "mnemonicSet": false,
-          "mnemonic": "",
+          "vaultConfigured": false,
+          "vaultLocked": false,
           "writers": [],
           "epoch": 1
         },
@@ -770,6 +830,7 @@
       "name": "access keys is a number",
       "initial": "{\"accessKeys\":7}",
       "mnemonic": null,
+      "masterSeed": null,
       "channel": {
         "primaryKey": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
       },
@@ -788,7 +849,8 @@
           "role": null,
           "writable": true,
           "mnemonicSet": false,
-          "mnemonic": "",
+          "vaultConfigured": false,
+          "vaultLocked": false,
           "writers": [],
           "epoch": 1
         },
@@ -799,6 +861,7 @@
       "name": "founded uppercase is ignored",
       "initial": "{\n  \"mnemonic\": \"abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about\",\n  \"founded\": \"E44795E4446EF14AE85595220AC288A02C520B49263D71F40B978C5890999395\",\n  \"accessKeys\": {}\n}",
       "mnemonic": null,
+      "masterSeed": null,
       "channel": {
         "primaryKey": "e44795e4446ef14ae85595220ac288a02c520b49263d71f40b978c5890999395"
       },
@@ -815,6 +878,8 @@
             "role": null,
             "writable": true,
             "mnemonicSet": true,
+            "vaultConfigured": false,
+            "vaultLocked": false,
             "writers": [],
             "epoch": 1,
             "epochKey": "5293118103e314f45fed62314c77c87a6ed3705bd5794b90ce900a6305540d72",
@@ -831,7 +896,8 @@
           "role": null,
           "writable": true,
           "mnemonicSet": true,
-          "mnemonic": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+          "vaultConfigured": false,
+          "vaultLocked": false,
           "writers": [],
           "epoch": 1,
           "epochKey": "5293118103e314f45fed62314c77c87a6ed3705bd5794b90ce900a6305540d72",
@@ -844,6 +910,7 @@
       "name": "founded marks this channel even for another phrase",
       "initial": "{\n  \"mnemonic\": \"abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about\",\n  \"founded\": \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\n  \"accessKeys\": {}\n}",
       "mnemonic": null,
+      "masterSeed": null,
       "channel": {
         "primaryKey": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
         "epoch": 3
@@ -861,6 +928,8 @@
             "role": null,
             "writable": true,
             "mnemonicSet": true,
+            "vaultConfigured": false,
+            "vaultLocked": false,
             "writers": [],
             "epoch": 3,
             "epochKey": "327f5961e828c865d53ef17221fea8f7d12c8e7c2fb3c64d590dd3f2048b1f95",
@@ -877,7 +946,8 @@
           "role": null,
           "writable": true,
           "mnemonicSet": true,
-          "mnemonic": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+          "vaultConfigured": false,
+          "vaultLocked": false,
           "writers": [],
           "epoch": 3,
           "epochKey": "327f5961e828c865d53ef17221fea8f7d12c8e7c2fb3c64d590dd3f2048b1f95",
@@ -890,6 +960,7 @@
       "name": "vault channel is this channel",
       "initial": "{\n  \"mnemonic\": \"abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about\",\n  \"founded\": \"fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210\",\n  \"accessKeys\": {}\n}",
       "mnemonic": null,
+      "masterSeed": null,
       "channel": {
         "primaryKey": "e44795e4446ef14ae85595220ac288a02c520b49263d71f40b978c5890999395",
         "epoch": 4
@@ -903,6 +974,8 @@
             "role": null,
             "writable": true,
             "mnemonicSet": true,
+            "vaultConfigured": false,
+            "vaultLocked": false,
             "writers": [],
             "epoch": 4,
             "epochKey": "94ebe4da19e82595202b4a37c875fc2135f66a34544f67d09d93d6109d5d5a60",
@@ -918,7 +991,8 @@
             "role": null,
             "writable": true,
             "mnemonicSet": true,
-            "mnemonic": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+            "vaultConfigured": false,
+            "vaultLocked": false,
             "writers": [],
             "epoch": 4,
             "epochKey": "94ebe4da19e82595202b4a37c875fc2135f66a34544f67d09d93d6109d5d5a60",
@@ -935,7 +1009,8 @@
           "role": null,
           "writable": true,
           "mnemonicSet": true,
-          "mnemonic": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+          "vaultConfigured": false,
+          "vaultLocked": false,
           "writers": [],
           "epoch": 4,
           "epochKey": "94ebe4da19e82595202b4a37c875fc2135f66a34544f67d09d93d6109d5d5a60",
@@ -948,6 +1023,7 @@
       "name": "foreign vault gets no epoch key",
       "initial": "{\n  \"mnemonic\": \"abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about\",\n  \"founded\": \"89abcdef0123456789abcdef0123456789abcdef0123456789abcdef01234567\",\n  \"accessKeys\": {}\n}",
       "mnemonic": null,
+      "masterSeed": null,
       "channel": {
         "primaryKey": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
         "epoch": 2,
@@ -963,6 +1039,8 @@
             "role": "writer",
             "writable": false,
             "mnemonicSet": true,
+            "vaultConfigured": false,
+            "vaultLocked": false,
             "writers": [],
             "epoch": 2
           }
@@ -977,7 +1055,8 @@
           "role": "writer",
           "writable": false,
           "mnemonicSet": true,
-          "mnemonic": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+          "vaultConfigured": false,
+          "vaultLocked": false,
           "writers": [],
           "epoch": 2
         },
@@ -988,6 +1067,7 @@
       "name": "founded unset and vault foreign",
       "initial": "{\"mnemonic\":\"abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about\",\"accessKeys\":{}}",
       "mnemonic": null,
+      "masterSeed": null,
       "channel": {
         "primaryKey": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
       },
@@ -1000,6 +1080,8 @@
             "role": null,
             "writable": true,
             "mnemonicSet": true,
+            "vaultConfigured": false,
+            "vaultLocked": false,
             "writers": [],
             "epoch": 1
           }
@@ -1018,7 +1100,8 @@
           "role": null,
           "writable": true,
           "mnemonicSet": true,
-          "mnemonic": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+          "vaultConfigured": false,
+          "vaultLocked": false,
           "writers": [],
           "epoch": 1
         },
@@ -1029,6 +1112,7 @@
       "name": "option wins over saved phrase",
       "initial": "{\n  \"mnemonic\": \"abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about\",\n  \"founded\": \"\",\n  \"accessKeys\": {}\n}",
       "mnemonic": "legal winner thank year wave sausage worth useful legal winner thank yellow",
+      "masterSeed": null,
       "channel": {
         "primaryKey": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
       },
@@ -1038,7 +1122,7 @@
           "ok": {
             "channelKey": "45483c3b8c4c91aa85c2c70cbc9a7c1fa5b742a776b2d215e2238605ab0ee8e9",
             "ownerPublicKey": "011f008950b7d9150f37c0a4f3e521ba551b84227d80afb90447da380c2ad817",
-            "mnemonic": "legal winner thank year wave sausage worth useful legal winner thank yellow"
+            "masterSeed": "bf034d459f448c7a4919f070c0b9730ad8ae7b273c99bc82890e71d4ae27ea91"
           }
         },
         {
@@ -1050,7 +1134,8 @@
             "role": null,
             "writable": true,
             "mnemonicSet": true,
-            "mnemonic": "legal winner thank year wave sausage worth useful legal winner thank yellow",
+            "vaultConfigured": false,
+            "vaultLocked": false,
             "writers": [],
             "epoch": 1
           }
@@ -1060,7 +1145,7 @@
           "ok": null
         }
       ],
-      "finalFile": "{\n  \"mnemonic\": \"legal winner thank year wave sausage worth useful legal winner thank yellow\",\n  \"founded\": \"\",\n  \"accessKeys\": {}\n}",
+      "finalFile": "{\n  \"masterSeed\": \"bf034d459f448c7a4919f070c0b9730ad8ae7b273c99bc82890e71d4ae27ea91\",\n  \"founded\": \"\",\n  \"accessKeys\": {}\n}",
       "finalMode": "600",
       "reloadedView": {
         "view": {
@@ -1069,7 +1154,8 @@
           "role": null,
           "writable": true,
           "mnemonicSet": true,
-          "mnemonic": "legal winner thank year wave sausage worth useful legal winner thank yellow",
+          "vaultConfigured": false,
+          "vaultLocked": false,
           "writers": [],
           "epoch": 1
         },
@@ -1080,6 +1166,7 @@
       "name": "empty option falls back to the file",
       "initial": "{\n  \"mnemonic\": \"abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about\",\n  \"founded\": \"\",\n  \"accessKeys\": {}\n}",
       "mnemonic": "",
+      "masterSeed": null,
       "channel": {
         "primaryKey": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
       },
@@ -1089,7 +1176,7 @@
           "ok": {
             "channelKey": "e44795e4446ef14ae85595220ac288a02c520b49263d71f40b978c5890999395",
             "ownerPublicKey": "322bfd1b1fd51d5dcd6af75943b3a60721574705ff1a8c003a1fe081b116befc",
-            "mnemonic": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
+            "masterSeed": "ce7116b0a5b52cbc9dbca8c3c879a0b8803688cc57571fd20f8616811e96bfc8"
           }
         }
       ],
@@ -1102,7 +1189,8 @@
           "role": null,
           "writable": true,
           "mnemonicSet": true,
-          "mnemonic": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+          "vaultConfigured": false,
+          "vaultLocked": false,
           "writers": [],
           "epoch": 1
         },
@@ -1113,6 +1201,7 @@
       "name": "invalid option throws",
       "initial": null,
       "mnemonic": "not a phrase",
+      "masterSeed": null,
       "channel": {
         "primaryKey": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
       },
@@ -1126,6 +1215,7 @@
       "name": "invalid option checksum throws",
       "initial": null,
       "mnemonic": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon zoo",
+      "masterSeed": null,
       "channel": {
         "primaryKey": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
       },
@@ -1139,6 +1229,7 @@
       "name": "invalid 24-word option throws",
       "initial": null,
       "mnemonic": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon zoo",
+      "masterSeed": null,
       "channel": {
         "primaryKey": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
       },
@@ -1152,6 +1243,7 @@
       "name": "claim on the matching writable channel",
       "initial": null,
       "mnemonic": null,
+      "masterSeed": null,
       "channel": {
         "primaryKey": "e44795e4446ef14ae85595220ac288a02c520b49263d71f40b978c5890999395",
         "writable": true,
@@ -1177,6 +1269,8 @@
             "role": null,
             "writable": true,
             "mnemonicSet": true,
+            "vaultConfigured": false,
+            "vaultLocked": false,
             "writers": [],
             "epoch": 1,
             "epochKey": "5293118103e314f45fed62314c77c87a6ed3705bd5794b90ce900a6305540d72",
@@ -1192,11 +1286,11 @@
           "ok": {
             "channelKey": "e44795e4446ef14ae85595220ac288a02c520b49263d71f40b978c5890999395",
             "ownerPublicKey": "322bfd1b1fd51d5dcd6af75943b3a60721574705ff1a8c003a1fe081b116befc",
-            "mnemonic": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
+            "masterSeed": "ce7116b0a5b52cbc9dbca8c3c879a0b8803688cc57571fd20f8616811e96bfc8"
           }
         }
       ],
-      "finalFile": "{\n  \"mnemonic\": \"abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about\",\n  \"founded\": \"\",\n  \"accessKeys\": {}\n}",
+      "finalFile": "{\n  \"masterSeed\": \"ce7116b0a5b52cbc9dbca8c3c879a0b8803688cc57571fd20f8616811e96bfc8\",\n  \"founded\": \"\",\n  \"accessKeys\": {}\n}",
       "finalMode": "600",
       "reloadedView": {
         "view": {
@@ -1205,7 +1299,8 @@
           "role": null,
           "writable": true,
           "mnemonicSet": true,
-          "mnemonic": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+          "vaultConfigured": false,
+          "vaultLocked": false,
           "writers": [],
           "epoch": 1,
           "epochKey": "5293118103e314f45fed62314c77c87a6ed3705bd5794b90ce900a6305540d72",
@@ -1218,6 +1313,7 @@
       "name": "claim on the matching read-only channel",
       "initial": null,
       "mnemonic": null,
+      "masterSeed": null,
       "channel": {
         "primaryKey": "e44795e4446ef14ae85595220ac288a02c520b49263d71f40b978c5890999395",
         "writable": false,
@@ -1245,7 +1341,8 @@
             "role": "writer",
             "writable": false,
             "mnemonicSet": true,
-            "mnemonic": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+            "vaultConfigured": false,
+            "vaultLocked": false,
             "writers": [],
             "epoch": 1,
             "epochKey": "5293118103e314f45fed62314c77c87a6ed3705bd5794b90ce900a6305540d72",
@@ -1263,7 +1360,7 @@
           ]
         }
       ],
-      "finalFile": "{\n  \"mnemonic\": \"abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about\",\n  \"founded\": \"\",\n  \"accessKeys\": {}\n}",
+      "finalFile": "{\n  \"masterSeed\": \"ce7116b0a5b52cbc9dbca8c3c879a0b8803688cc57571fd20f8616811e96bfc8\",\n  \"founded\": \"\",\n  \"accessKeys\": {}\n}",
       "finalMode": "600",
       "reloadedView": {
         "view": {
@@ -1272,7 +1369,8 @@
           "role": "writer",
           "writable": false,
           "mnemonicSet": true,
-          "mnemonic": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+          "vaultConfigured": false,
+          "vaultLocked": false,
           "writers": [],
           "epoch": 1,
           "epochKey": "5293118103e314f45fed62314c77c87a6ed3705bd5794b90ce900a6305540d72",
@@ -1285,6 +1383,7 @@
       "name": "claim on another channel",
       "initial": "{\n  \"mnemonic\": \"legal winner thank year wave sausage worth useful legal winner thank yellow\",\n  \"founded\": \"\",\n  \"accessKeys\": {}\n}",
       "mnemonic": null,
+      "masterSeed": null,
       "channel": {
         "primaryKey": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
         "writable": true,
@@ -1309,11 +1408,11 @@
           "ok": {
             "channelKey": "e44795e4446ef14ae85595220ac288a02c520b49263d71f40b978c5890999395",
             "ownerPublicKey": "322bfd1b1fd51d5dcd6af75943b3a60721574705ff1a8c003a1fe081b116befc",
-            "mnemonic": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
+            "masterSeed": "ce7116b0a5b52cbc9dbca8c3c879a0b8803688cc57571fd20f8616811e96bfc8"
           }
         }
       ],
-      "finalFile": "{\n  \"mnemonic\": \"abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about\",\n  \"founded\": \"\",\n  \"accessKeys\": {}\n}",
+      "finalFile": "{\n  \"masterSeed\": \"ce7116b0a5b52cbc9dbca8c3c879a0b8803688cc57571fd20f8616811e96bfc8\",\n  \"founded\": \"\",\n  \"accessKeys\": {}\n}",
       "finalMode": "600",
       "reloadedView": {
         "view": {
@@ -1322,7 +1421,8 @@
           "role": null,
           "writable": true,
           "mnemonicSet": true,
-          "mnemonic": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+          "vaultConfigured": false,
+          "vaultLocked": false,
           "writers": [],
           "epoch": 1
         },
@@ -1333,6 +1433,7 @@
       "name": "claim invalid phrase",
       "initial": null,
       "mnemonic": null,
+      "masterSeed": null,
       "channel": {
         "primaryKey": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
       },
@@ -1355,6 +1456,7 @@
       "name": "claim twice",
       "initial": null,
       "mnemonic": null,
+      "masterSeed": null,
       "channel": {
         "primaryKey": "e44795e4446ef14ae85595220ac288a02c520b49263d71f40b978c5890999395",
         "writable": false,
@@ -1392,7 +1494,7 @@
           ]
         }
       ],
-      "finalFile": "{\n  \"mnemonic\": \"abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about\",\n  \"founded\": \"\",\n  \"accessKeys\": {}\n}",
+      "finalFile": "{\n  \"masterSeed\": \"ce7116b0a5b52cbc9dbca8c3c879a0b8803688cc57571fd20f8616811e96bfc8\",\n  \"founded\": \"\",\n  \"accessKeys\": {}\n}",
       "finalMode": "600",
       "reloadedView": {
         "view": {
@@ -1401,7 +1503,8 @@
           "role": null,
           "writable": false,
           "mnemonicSet": true,
-          "mnemonic": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+          "vaultConfigured": false,
+          "vaultLocked": false,
           "writers": [],
           "epoch": 1,
           "epochKey": "5293118103e314f45fed62314c77c87a6ed3705bd5794b90ce900a6305540d72",
@@ -1414,6 +1517,7 @@
       "name": "claim then rotate",
       "initial": null,
       "mnemonic": null,
+      "masterSeed": null,
       "channel": {
         "primaryKey": "e44795e4446ef14ae85595220ac288a02c520b49263d71f40b978c5890999395",
         "writable": false,
@@ -1448,6 +1552,8 @@
             "role": null,
             "writable": false,
             "mnemonicSet": true,
+            "vaultConfigured": false,
+            "vaultLocked": false,
             "writers": [],
             "epoch": 2,
             "epochKey": "a156923ab19939b669dc63ed141141edfa8fa6d5debb32ed441b743caae86ad2",
@@ -1469,7 +1575,7 @@
           ]
         }
       ],
-      "finalFile": "{\n  \"mnemonic\": \"abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about\",\n  \"founded\": \"\",\n  \"accessKeys\": {}\n}",
+      "finalFile": "{\n  \"masterSeed\": \"ce7116b0a5b52cbc9dbca8c3c879a0b8803688cc57571fd20f8616811e96bfc8\",\n  \"founded\": \"\",\n  \"accessKeys\": {}\n}",
       "finalMode": "600",
       "reloadedView": {
         "view": {
@@ -1478,7 +1584,8 @@
           "role": null,
           "writable": false,
           "mnemonicSet": true,
-          "mnemonic": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+          "vaultConfigured": false,
+          "vaultLocked": false,
           "writers": [],
           "epoch": 1,
           "epochKey": "5293118103e314f45fed62314c77c87a6ed3705bd5794b90ce900a6305540d72",
@@ -1491,13 +1598,14 @@
       "name": "rotate without a vault",
       "initial": null,
       "mnemonic": null,
+      "masterSeed": null,
       "channel": {
         "primaryKey": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
       },
       "steps": [
         {
           "op": "rotate",
-          "err": "12-word recovery vault required to rotate subscriber epochs"
+          "err": "Account vault required to rotate subscriber epochs"
         },
         {
           "op": "appends",
@@ -1512,6 +1620,7 @@
       "name": "rotate once",
       "initial": "{\n  \"mnemonic\": \"abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about\",\n  \"founded\": \"e44795e4446ef14ae85595220ac288a02c520b49263d71f40b978c5890999395\",\n  \"accessKeys\": {}\n}",
       "mnemonic": null,
+      "masterSeed": null,
       "channel": {
         "primaryKey": "e44795e4446ef14ae85595220ac288a02c520b49263d71f40b978c5890999395",
         "epoch": 1
@@ -1537,6 +1646,8 @@
             "role": null,
             "writable": true,
             "mnemonicSet": true,
+            "vaultConfigured": false,
+            "vaultLocked": false,
             "writers": [],
             "epoch": 2,
             "epochKey": "a156923ab19939b669dc63ed141141edfa8fa6d5debb32ed441b743caae86ad2",
@@ -1562,7 +1673,8 @@
           "role": null,
           "writable": true,
           "mnemonicSet": true,
-          "mnemonic": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+          "vaultConfigured": false,
+          "vaultLocked": false,
           "writers": [],
           "epoch": 1,
           "epochKey": "5293118103e314f45fed62314c77c87a6ed3705bd5794b90ce900a6305540d72",
@@ -1575,6 +1687,7 @@
       "name": "rotate twice",
       "initial": "{\n  \"mnemonic\": \"abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about\",\n  \"founded\": \"e44795e4446ef14ae85595220ac288a02c520b49263d71f40b978c5890999395\",\n  \"accessKeys\": {}\n}",
       "mnemonic": null,
+      "masterSeed": null,
       "channel": {
         "primaryKey": "e44795e4446ef14ae85595220ac288a02c520b49263d71f40b978c5890999395",
         "epoch": 5
@@ -1604,6 +1717,8 @@
             "role": null,
             "writable": true,
             "mnemonicSet": true,
+            "vaultConfigured": false,
+            "vaultLocked": false,
             "writers": [],
             "epoch": 7,
             "epochKey": "a864cf30a5a3b0ad74107b0217c1328cee7073a6d48793003d623bf1e260e358",
@@ -1633,7 +1748,8 @@
           "role": null,
           "writable": true,
           "mnemonicSet": true,
-          "mnemonic": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+          "vaultConfigured": false,
+          "vaultLocked": false,
           "writers": [],
           "epoch": 5,
           "epochKey": "ad3656d33baf6c74883f558088e5565ee08cfa775a91b21c97be74e61f23fe60",
@@ -1646,6 +1762,7 @@
       "name": "add access key",
       "initial": null,
       "mnemonic": null,
+      "masterSeed": null,
       "channel": {
         "primaryKey": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
       },
@@ -1669,7 +1786,7 @@
           }
         }
       ],
-      "finalFile": "{\n  \"mnemonic\": \"\",\n  \"founded\": \"\",\n  \"accessKeys\": {\n    \"fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210:2\": \"89abcdef0123456789abcdef0123456789abcdef0123456789abcdef01234567\"\n  }\n}",
+      "finalFile": "{\n  \"masterSeed\": \"\",\n  \"founded\": \"\",\n  \"accessKeys\": {\n    \"fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210:2\": \"89abcdef0123456789abcdef0123456789abcdef0123456789abcdef01234567\"\n  }\n}",
       "finalMode": "600",
       "reloadedView": {
         "view": {
@@ -1678,7 +1795,8 @@
           "role": null,
           "writable": true,
           "mnemonicSet": false,
-          "mnemonic": "",
+          "vaultConfigured": false,
+          "vaultLocked": false,
           "writers": [],
           "epoch": 1
         },
@@ -1691,6 +1809,7 @@
       "name": "add access key uppercase and spaces",
       "initial": null,
       "mnemonic": null,
+      "masterSeed": null,
       "channel": {
         "primaryKey": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
       },
@@ -1714,7 +1833,7 @@
           }
         }
       ],
-      "finalFile": "{\n  \"mnemonic\": \"\",\n  \"founded\": \"\",\n  \"accessKeys\": {\n    \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef:1\": \"fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210\"\n  }\n}",
+      "finalFile": "{\n  \"masterSeed\": \"\",\n  \"founded\": \"\",\n  \"accessKeys\": {\n    \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef:1\": \"fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210\"\n  }\n}",
       "finalMode": "600",
       "reloadedView": {
         "view": {
@@ -1723,7 +1842,8 @@
           "role": null,
           "writable": true,
           "mnemonicSet": false,
-          "mnemonic": "",
+          "vaultConfigured": false,
+          "vaultLocked": false,
           "writers": [],
           "epoch": 1
         },
@@ -1736,6 +1856,7 @@
       "name": "add access key numeric strings",
       "initial": null,
       "mnemonic": null,
+      "masterSeed": null,
       "channel": {
         "primaryKey": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
       },
@@ -1765,7 +1886,7 @@
           }
         }
       ],
-      "finalFile": "{\n  \"mnemonic\": \"\",\n  \"founded\": \"\",\n  \"accessKeys\": {\n    \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef:2\": \"fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210\",\n    \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef:1\": \"89abcdef0123456789abcdef0123456789abcdef0123456789abcdef01234567\"\n  }\n}",
+      "finalFile": "{\n  \"masterSeed\": \"\",\n  \"founded\": \"\",\n  \"accessKeys\": {\n    \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef:2\": \"fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210\",\n    \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef:1\": \"89abcdef0123456789abcdef0123456789abcdef0123456789abcdef01234567\"\n  }\n}",
       "finalMode": "600",
       "reloadedView": {
         "view": {
@@ -1774,7 +1895,8 @@
           "role": null,
           "writable": true,
           "mnemonicSet": false,
-          "mnemonic": "",
+          "vaultConfigured": false,
+          "vaultLocked": false,
           "writers": [],
           "epoch": 1
         },
@@ -1788,6 +1910,7 @@
       "name": "add access key fractional epoch",
       "initial": null,
       "mnemonic": null,
+      "masterSeed": null,
       "channel": {
         "primaryKey": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
       },
@@ -1814,6 +1937,7 @@
       "name": "add access key epoch zero",
       "initial": null,
       "mnemonic": null,
+      "masterSeed": null,
       "channel": {
         "primaryKey": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
       },
@@ -1836,6 +1960,7 @@
       "name": "add access key negative epoch",
       "initial": null,
       "mnemonic": null,
+      "masterSeed": null,
       "channel": {
         "primaryKey": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
       },
@@ -1858,6 +1983,7 @@
       "name": "add access key epoch null",
       "initial": null,
       "mnemonic": null,
+      "masterSeed": null,
       "channel": {
         "primaryKey": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
       },
@@ -1880,6 +2006,7 @@
       "name": "add access key missing epoch",
       "initial": null,
       "mnemonic": null,
+      "masterSeed": null,
       "channel": {
         "primaryKey": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
       },
@@ -1901,6 +2028,7 @@
       "name": "add access key short hex",
       "initial": null,
       "mnemonic": null,
+      "masterSeed": null,
       "channel": {
         "primaryKey": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
       },
@@ -1923,6 +2051,7 @@
       "name": "add access key missing key",
       "initial": null,
       "mnemonic": null,
+      "masterSeed": null,
       "channel": {
         "primaryKey": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
       },
@@ -1944,6 +2073,7 @@
       "name": "add access key replaces a value in place",
       "initial": "{\n  \"mnemonic\": \"abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about\",\n  \"founded\": \"\",\n  \"accessKeys\": {\n    \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef:2\": \"fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210\",\n    \"fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210:1\": \"89abcdef0123456789abcdef0123456789abcdef0123456789abcdef01234567\"\n  }\n}",
       "mnemonic": null,
+      "masterSeed": null,
       "channel": {
         "primaryKey": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
       },
@@ -1972,7 +2102,7 @@
           "ok": null
         }
       ],
-      "finalFile": "{\n  \"mnemonic\": \"abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about\",\n  \"founded\": \"\",\n  \"accessKeys\": {\n    \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef:2\": \"89abcdef0123456789abcdef0123456789abcdef0123456789abcdef01234567\",\n    \"fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210:1\": \"89abcdef0123456789abcdef0123456789abcdef0123456789abcdef01234567\"\n  }\n}",
+      "finalFile": "{\n  \"masterSeed\": \"ce7116b0a5b52cbc9dbca8c3c879a0b8803688cc57571fd20f8616811e96bfc8\",\n  \"founded\": \"\",\n  \"accessKeys\": {\n    \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef:2\": \"89abcdef0123456789abcdef0123456789abcdef0123456789abcdef01234567\",\n    \"fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210:1\": \"89abcdef0123456789abcdef0123456789abcdef0123456789abcdef01234567\"\n  }\n}",
       "finalMode": "600",
       "reloadedView": {
         "view": {
@@ -1981,7 +2111,8 @@
           "role": null,
           "writable": true,
           "mnemonicSet": true,
-          "mnemonic": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+          "vaultConfigured": false,
+          "vaultLocked": false,
           "writers": [],
           "epoch": 1
         },
@@ -1995,6 +2126,7 @@
       "name": "add access key persists across restart",
       "initial": null,
       "mnemonic": null,
+      "masterSeed": null,
       "channel": {
         "primaryKey": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
       },
@@ -2016,7 +2148,7 @@
           "ok": null
         }
       ],
-      "finalFile": "{\n  \"mnemonic\": \"\",\n  \"founded\": \"\",\n  \"accessKeys\": {\n    \"fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210:7\": \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"\n  }\n}",
+      "finalFile": "{\n  \"masterSeed\": \"\",\n  \"founded\": \"\",\n  \"accessKeys\": {\n    \"fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210:7\": \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"\n  }\n}",
       "finalMode": "600",
       "reloadedView": {
         "view": {
@@ -2025,7 +2157,8 @@
           "role": null,
           "writable": true,
           "mnemonicSet": false,
-          "mnemonic": "",
+          "vaultConfigured": false,
+          "vaultLocked": false,
           "writers": [],
           "epoch": 1
         },
@@ -2038,6 +2171,7 @@
       "name": "ensure vault returns the saved one",
       "initial": "{\n  \"mnemonic\": \"abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about\",\n  \"founded\": \"\",\n  \"accessKeys\": {}\n}",
       "mnemonic": null,
+      "masterSeed": null,
       "channel": {
         "primaryKey": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
       },
@@ -2047,7 +2181,7 @@
           "ok": {
             "channelKey": "e44795e4446ef14ae85595220ac288a02c520b49263d71f40b978c5890999395",
             "ownerPublicKey": "322bfd1b1fd51d5dcd6af75943b3a60721574705ff1a8c003a1fe081b116befc",
-            "mnemonic": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
+            "masterSeed": "ce7116b0a5b52cbc9dbca8c3c879a0b8803688cc57571fd20f8616811e96bfc8"
           }
         },
         {
@@ -2055,7 +2189,7 @@
           "ok": null
         }
       ],
-      "finalFile": "{\n  \"mnemonic\": \"abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about\",\n  \"founded\": \"\",\n  \"accessKeys\": {}\n}",
+      "finalFile": "{\n  \"masterSeed\": \"ce7116b0a5b52cbc9dbca8c3c879a0b8803688cc57571fd20f8616811e96bfc8\",\n  \"founded\": \"\",\n  \"accessKeys\": {}\n}",
       "finalMode": "600",
       "reloadedView": {
         "view": {
@@ -2064,7 +2198,8 @@
           "role": null,
           "writable": true,
           "mnemonicSet": true,
-          "mnemonic": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+          "vaultConfigured": false,
+          "vaultLocked": false,
           "writers": [],
           "epoch": 1
         },
@@ -2075,6 +2210,7 @@
       "name": "mark founded",
       "initial": "{\"mnemonic\":\"abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about\",\"founded\":\"\",\"accessKeys\":{}}",
       "mnemonic": null,
+      "masterSeed": null,
       "channel": {
         "primaryKey": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
       },
@@ -2096,6 +2232,8 @@
             "role": null,
             "writable": true,
             "mnemonicSet": true,
+            "vaultConfigured": false,
+            "vaultLocked": false,
             "writers": [],
             "epoch": 1,
             "epochKey": "aebfc88176259cc5c302daa63f16b774d8fb4b64534a7d1f495013d566e6d0db",
@@ -2107,7 +2245,7 @@
           "ok": null
         }
       ],
-      "finalFile": "{\n  \"mnemonic\": \"abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about\",\n  \"founded\": \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\n  \"accessKeys\": {}\n}",
+      "finalFile": "{\n  \"masterSeed\": \"ce7116b0a5b52cbc9dbca8c3c879a0b8803688cc57571fd20f8616811e96bfc8\",\n  \"founded\": \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\n  \"accessKeys\": {}\n}",
       "finalMode": "600",
       "reloadedView": {
         "view": {
@@ -2116,7 +2254,8 @@
           "role": null,
           "writable": true,
           "mnemonicSet": true,
-          "mnemonic": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+          "vaultConfigured": false,
+          "vaultLocked": false,
           "writers": [],
           "epoch": 1,
           "epochKey": "aebfc88176259cc5c302daa63f16b774d8fb4b64534a7d1f495013d566e6d0db",
@@ -2129,6 +2268,7 @@
       "name": "mark founded then restart",
       "initial": null,
       "mnemonic": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+      "masterSeed": null,
       "channel": {
         "primaryKey": "e44795e4446ef14ae85595220ac288a02c520b49263d71f40b978c5890999395"
       },
@@ -2147,7 +2287,7 @@
           "ok": 1
         }
       ],
-      "finalFile": "{\n  \"mnemonic\": \"abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about\",\n  \"founded\": \"e44795e4446ef14ae85595220ac288a02c520b49263d71f40b978c5890999395\",\n  \"accessKeys\": {}\n}",
+      "finalFile": "{\n  \"masterSeed\": \"ce7116b0a5b52cbc9dbca8c3c879a0b8803688cc57571fd20f8616811e96bfc8\",\n  \"founded\": \"e44795e4446ef14ae85595220ac288a02c520b49263d71f40b978c5890999395\",\n  \"accessKeys\": {}\n}",
       "finalMode": "600",
       "reloadedView": {
         "view": {
@@ -2156,7 +2296,8 @@
           "role": null,
           "writable": true,
           "mnemonicSet": true,
-          "mnemonic": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+          "vaultConfigured": false,
+          "vaultLocked": false,
           "writers": [],
           "epoch": 1,
           "epochKey": "5293118103e314f45fed62314c77c87a6ed3705bd5794b90ce900a6305540d72",
@@ -2169,6 +2310,7 @@
       "name": "save with nothing set",
       "initial": null,
       "mnemonic": null,
+      "masterSeed": null,
       "channel": {
         "primaryKey": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
       },
@@ -2185,6 +2327,8 @@
             "role": null,
             "writable": true,
             "mnemonicSet": false,
+            "vaultConfigured": false,
+            "vaultLocked": false,
             "writers": [],
             "epoch": 1
           }
@@ -2194,7 +2338,7 @@
           "ok": {}
         }
       ],
-      "finalFile": "{\n  \"mnemonic\": \"\",\n  \"founded\": \"\",\n  \"accessKeys\": {}\n}",
+      "finalFile": "{\n  \"masterSeed\": \"\",\n  \"founded\": \"\",\n  \"accessKeys\": {}\n}",
       "finalMode": "600",
       "reloadedView": {
         "view": {
@@ -2203,7 +2347,8 @@
           "role": null,
           "writable": true,
           "mnemonicSet": false,
-          "mnemonic": "",
+          "vaultConfigured": false,
+          "vaultLocked": false,
           "writers": [],
           "epoch": 1
         },
@@ -2214,6 +2359,7 @@
       "name": "identity before and after a save",
       "initial": "{\n  \"mnemonic\": \"abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about\",\n  \"founded\": \"e44795e4446ef14ae85595220ac288a02c520b49263d71f40b978c5890999395\",\n  \"accessKeys\": {}\n}",
       "mnemonic": null,
+      "masterSeed": null,
       "channel": {
         "primaryKey": "e44795e4446ef14ae85595220ac288a02c520b49263d71f40b978c5890999395",
         "writable": false,
@@ -2230,6 +2376,8 @@
             "role": "mod",
             "writable": false,
             "mnemonicSet": true,
+            "vaultConfigured": false,
+            "vaultLocked": false,
             "writers": [],
             "epoch": 9,
             "epochKey": "ff565177b2ae462491f533ba6504de5504a24e8863a273a4f2460ca3fabbecc7",
@@ -2249,7 +2397,8 @@
             "role": "mod",
             "writable": false,
             "mnemonicSet": true,
-            "mnemonic": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+            "vaultConfigured": false,
+            "vaultLocked": false,
             "writers": [],
             "epoch": 9,
             "epochKey": "ff565177b2ae462491f533ba6504de5504a24e8863a273a4f2460ca3fabbecc7",
@@ -2257,7 +2406,7 @@
           }
         }
       ],
-      "finalFile": "{\n  \"mnemonic\": \"abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about\",\n  \"founded\": \"e44795e4446ef14ae85595220ac288a02c520b49263d71f40b978c5890999395\",\n  \"accessKeys\": {}\n}",
+      "finalFile": "{\n  \"masterSeed\": \"ce7116b0a5b52cbc9dbca8c3c879a0b8803688cc57571fd20f8616811e96bfc8\",\n  \"founded\": \"e44795e4446ef14ae85595220ac288a02c520b49263d71f40b978c5890999395\",\n  \"accessKeys\": {}\n}",
       "finalMode": "600",
       "reloadedView": {
         "view": {
@@ -2266,7 +2415,8 @@
           "role": "mod",
           "writable": false,
           "mnemonicSet": true,
-          "mnemonic": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+          "vaultConfigured": false,
+          "vaultLocked": false,
           "writers": [],
           "epoch": 9,
           "epochKey": "ff565177b2ae462491f533ba6504de5504a24e8863a273a4f2460ca3fabbecc7",
