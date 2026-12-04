@@ -3,6 +3,7 @@
 // album folders and their pins, what the owner removed, and the Soulseek provider on the scripted network of
 // soulseek-network.mjs. Prints one JSON trace that tests/acquire_mirror.rs must reproduce.
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -18,9 +19,12 @@ mkdirSync(gen, { recursive: true })
 const plant = `"${pathToFileURL(join(here, 'acquire-mirror-plants.mjs')).href}"`
 const b4aStub = `"${pathToFileURL(join(here, 'acquire-mirror-b4a.mjs')).href}"`
 const app = path => `"${pathToFileURL(join(APP, path)).href}"`
+const appRequire = createRequire(join(APP, 'package.json'))
+const appPkg = name => `"${pathToFileURL(appRequire.resolve(name)).href}"`
 let source = readFileSync(join(APP, 'src/mirror.js'), 'utf8')
 for (const [from, to] of Object.entries({
   "'b4a'": b4aStub,
+  "'task-backoff'": appPkg('task-backoff'),
   "'./protocol.js'": app('src/protocol.js'),
   "'./tags.js'": app('src/tags.js'),
   "'./providers/soulseek.js'": app('src/providers/soulseek.js'),

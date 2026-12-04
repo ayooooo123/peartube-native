@@ -10,8 +10,8 @@ export const workerUrl = pathToFileURL(`${appRoot}/worklet/worker.js`).href
 
 const shared = {
   'bare-process/global': './stubs/bare-process.mjs',
-  b4a: './stubs/b4a.mjs',
-  'bare-os': './stubs/bare-os.mjs'
+  'bare-os': './stubs/bare-os.mjs',
+  'bare-stow-runtime': './stubs/bare-stow-runtime.mjs'
 }
 
 const fromWorklet = {
