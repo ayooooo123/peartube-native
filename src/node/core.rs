@@ -2884,12 +2884,14 @@ impl Node for CoreNode {
         let lower = key.trim().to_lowercase();
         let primary = self.channel().primary_key().to_lowercase();
         if !lower.is_empty() && lower == primary && self.channel().use_primary() {
-            self.net().refresh_overlay_topic(&format!("channel:{lower}"));
+            self.net()
+                .refresh_overlay_topic(&format!("channel:{lower}"));
             return Ok(true);
         }
         let ok = self.sources().focus(&lower).await;
         if ok {
-            self.net().refresh_overlay_topic(&format!("channel:{lower}"));
+            self.net()
+                .refresh_overlay_topic(&format!("channel:{lower}"));
         }
         Ok(ok)
     }

@@ -1434,7 +1434,9 @@ impl Network {
     /// Refresh every joined overlay topic (rate-limited per topic).
     pub fn refresh_all_overlay_topics(&self) -> usize {
         let ids: Vec<String> = lock(&self.overlay_topics).keys().cloned().collect();
-        ids.iter().filter(|id| self.refresh_overlay_topic(id)).count()
+        ids.iter()
+            .filter(|id| self.refresh_overlay_topic(id))
+            .count()
     }
 
     /// `joinLanTopic(id, topic)`: a topic only this LAN hears. The peers on it connect to each
@@ -1666,10 +1668,7 @@ impl Network {
     /// worker, because two detached `join`/`leave` tasks could otherwise reach the swarm in
     /// either order.
     fn join_topic(&self, key: [u8; 32], server: bool, client: bool) -> HeldTopic {
-        let topic = lock(&self.overlay_disc_keys)
-            .get(id)
-            .copied()
-            .unwrap_or_else(|| hypercore::crypto::discovery_key(&key));
+        let topic = hypercore::crypto::discovery_key(&key);
         let scope = format!("watch:{}", hex(&key));
         self.replication.register_topic(topic, &scope);
         self.replication.register_discovery_key(topic, &scope);
