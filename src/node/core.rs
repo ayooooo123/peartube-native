@@ -698,6 +698,28 @@ impl CoreNode {
         now_ms().saturating_sub(self.blobs().last_http_view_at()) < 3_000
     }
 
+    /// Resolves a P2P blob core for direct HRPC `MediaSession` playback.
+    pub async fn resolve_media_session(&self, key: [u8; 32]) -> Option<hypercore::Session> {
+        self.blobs().resolve_media(key).await
+    }
+
+    /// Read-ahead window matching the node's blob server (96 MiB mobile worklet, 256 MiB desktop).
+    pub fn media_window_bytes(&self) -> u64 {
+        if self.inner.storage.is_mobile_worklet() {
+            96 * 1024 * 1024
+        } else {
+            256 * 1024 * 1024
+        }
+    }
+
+    /// Registers direct HRPC `MediaSessionManager` streams for cache GC protection and aborting.
+    pub fn register_media_streams(
+        &self,
+        streams: Option<Arc<dyn crate::node::blobs::BlobStreams>>,
+    ) {
+        self.blobs().register_media_streams(streams);
+    }
+
     fn blobs(&self) -> &Blobs<Arc<Channel>, Arc<Network>, Host> {
         self.inner.blobs.get().expect("blobs open")
     }

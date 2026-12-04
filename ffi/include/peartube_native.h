@@ -27,12 +27,14 @@ extern "C" {
 #endif
 
 /* Bumped on any change to a signature, a status code or a callback contract. */
-#define PT_ABI_VERSION 1u
+#define PT_ABI_VERSION 2u
 
-/* Largest config document accepted by pt_init. */
+/* Largest config document accepted by pt_init / pt_init_bytes. */
 #define PT_MAX_CONFIG_BYTES (1u << 20)
 /* Largest single line accepted by pt_send_line. */
 #define PT_MAX_LINE_BYTES (16u << 20)
+/* Largest single binary chunk accepted by pt_send_bytes. */
+#define PT_MAX_BYTES (16u << 20)
 
 typedef int32_t pt_status;
 
@@ -56,6 +58,13 @@ typedef int32_t pt_status;
  */
 typedef void (*pt_line_cb)(void *user_data, const uint8_t *line, size_t len);
 
+/*
+ * Called once per raw byte chunk emitted by a binary-mode backend started with
+ * pt_init_bytes. Bytes are borrowed for the duration of the call; no UTF-8
+ * check or newline stripping is performed.
+ */
+typedef void (*pt_bytes_cb)(void *user_data, const uint8_t *bytes, size_t len);
+
 /* ABI version of the loaded library. Compare with PT_ABI_VERSION at startup. */
 uint32_t pt_abi_version(void);
 
@@ -67,8 +76,19 @@ uint32_t pt_abi_version(void);
 pt_status pt_init(const uint8_t *config_ptr, size_t config_len,
                   pt_line_cb on_line, void *user_data, void **out_handle);
 
+/*
+ * Starts the backend in binary stream mode (HRPC/bare-rpc or legacy NDJSON,
+ * auto-detected on the first 4 bytes). `on_bytes` fires on the output thread
+ * until pt_shutdown returns.
+ */
+pt_status pt_init_bytes(const uint8_t *config_ptr, size_t config_len,
+                        pt_bytes_cb on_bytes, void *user_data, void **out_handle);
+
 /* Sends one UTF-8 JSON line (a trailing newline is optional and stripped). */
 pt_status pt_send_line(void *handle, const uint8_t *ptr, size_t len);
+
+/* Sends raw bytes (HRPC frames or NDJSON) with no UTF-8 check or framing strip. */
+pt_status pt_send_bytes(void *handle, const uint8_t *ptr, size_t len);
 
 /* Marks the backend idle, lingering on the network for linger_ms. */
 void pt_suspend(void *handle, uint64_t linger_ms);

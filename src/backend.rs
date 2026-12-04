@@ -7,12 +7,19 @@ use std::{
     thread::{self, JoinHandle},
 };
 
+use bytes::Bytes;
 use serde_json::Value;
-use tokio::sync::mpsc as tokio_mpsc;
+use tokio::sync::{mpsc as tokio_mpsc, oneshot};
 
 use crate::app::{App, SystemClock};
+use crate::hrpc_server::{
+    WorkerHrpcHandler, attach_hrpc, emit_worker_event_value, is_binary_rpc_header,
+};
 use crate::ipc::Framer;
+use crate::ipc_hrpc::HrpcClient;
 use crate::lifecycle;
+use crate::media_session::MediaSessionManager;
+use crate::peer_commands::PeerCommands;
 use crate::suspend::{Lifecycle, Suspension};
 
 #[derive(Debug)]
@@ -70,6 +77,13 @@ fn raise_fd_limit() {
 
 enum Command {
     Input(String),
+    Bytes(Vec<u8>),
+    AppCall {
+        method: String,
+        params: Value,
+        reply: oneshot::Sender<Result<Value, String>>,
+    },
+    HostEvent(Value),
     /// The linger and the suspension thread's number for this suspend.
     Suspend(u64, u64),
     /// The store is already resumed; the error is its own, if it could not reopen.
@@ -126,6 +140,202 @@ impl Backend {
         };
         Self::spawn_with(config, adapters(api_port, Arc::new(lan)), move |line| {
             write(&sink, line)
+        })
+    }
+
+    /// Spawns a binary-stream backend (ABI v2) supporting both multiplexed HRPC/bare-rpc
+    /// and legacy NDJSON, auto-detected on the first 4 bytes from the host.
+    pub fn spawn_bytes(
+        config: Value,
+        on_bytes: impl Fn(Vec<u8>) + Send + 'static,
+    ) -> Result<Self, BackendError> {
+        let api_port = config
+            .get("apiPort")
+            .and_then(Value::as_u64)
+            .and_then(|port| u16::try_from(port).ok())
+            .unwrap_or(crate::protocol::API_PORT);
+        let media = Arc::new(MediaSessionManager::new());
+        let peer = Arc::new(PeerCommands::new());
+        let (bonjour_tx, bonjour_rx) = tokio_mpsc::unbounded_channel::<Value>();
+        let lan = if config.get("bonjour").and_then(Value::as_str) == Some("host") {
+            let tx = bonjour_tx.clone();
+            crate::lan::Choice::Host(crate::lan::HostFactory::new(move |value: Value| {
+                let _ = tx.send(value);
+            }))
+        } else {
+            crate::lan::Choice::Native(crate::lan::Factory)
+        };
+        let hook_media = Arc::clone(&media);
+        let hook_peer = Arc::clone(&peer);
+        let api = Arc::new(crate::adapters::LoopbackApi::with_live_hook(
+            api_port,
+            Arc::new(move |live_api, live_node| {
+                hook_peer.set_api(live_api);
+                hook_media.set_node(live_node);
+            }),
+        ));
+        let adapters = Adapters {
+            factory: Arc::new(crate::node::factory::Factory),
+            clock: Arc::new(SystemClock),
+            lan: Arc::new(lan),
+            api: Some(api),
+            cast: Some(Arc::new(crate::cast::adapters::Factory)),
+        };
+        Self::spawn_with_bytes(config, adapters, media, peer, bonjour_rx, on_bytes)
+    }
+
+    pub fn spawn_with_bytes<F, C, L, A, K>(
+        config: Value,
+        adapters: Adapters<F, C, L, A, K>,
+        media: Arc<MediaSessionManager>,
+        peer: Arc<PeerCommands>,
+        mut bonjour_rx: tokio_mpsc::UnboundedReceiver<Value>,
+        on_bytes: impl Fn(Vec<u8>) + Send + 'static,
+    ) -> Result<Self, BackendError>
+    where
+        F: crate::node::api::NodeFactory + Send + Sync + 'static,
+        C: crate::node::api::Clock + Send + Sync + 'static,
+        L: crate::node::api::LanFactory<F::Node> + Send + Sync + 'static,
+        A: crate::node::api::ApiServer<F::Node> + Send + Sync + 'static,
+        K: crate::node::api::CastFactory<F::Node> + Send + Sync + 'static,
+        F::Node: 'static,
+    {
+        let _ = config;
+        let (commands, mut incoming) = tokio_mpsc::unbounded_channel();
+        let suspension = Suspension::spawn({
+            let commands = commands.clone();
+            move |step| {
+                let _ = commands.send(match step {
+                    Lifecycle::Suspend(linger, generation) => Command::Suspend(linger, generation),
+                    Lifecycle::Resume(error) => Command::Resume(error),
+                });
+            }
+        })
+        .map_err(|e| BackendError(e.to_string()))?;
+        let parker = suspension.parker();
+        let loop_commands = commands.clone();
+        let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+        let thread = thread::Builder::new()
+            .name("peartube-backend".into())
+            .spawn(move || {
+                let runtime = match runtime() {
+                    Ok(runtime) => {
+                        let _ = ready_tx.send(Ok(()));
+                        runtime
+                    }
+                    Err(err) => {
+                        let _ = ready_tx.send(Err(err.to_string()));
+                        return;
+                    }
+                };
+                let Adapters {
+                    factory,
+                    clock,
+                    lan,
+                    api,
+                    cast,
+                } = adapters;
+                runtime.block_on(async move {
+                    let (changes, mut change_rx) = tokio_mpsc::unbounded_channel();
+                    let (events, mut event_rx) = tokio_mpsc::unbounded_channel();
+                    let sink: Arc<Mutex<Box<dyn Fn(Vec<u8>) + Send>>> =
+                        Arc::new(Mutex::new(Box::new(on_bytes)));
+                    let mut app =
+                        App::new(factory, clock.clone(), lan, api, cast, events, changes, parker);
+                    let mut mode = BytesProtocol::Undecided {
+                        pending: Vec::new(),
+                        buffered: Vec::new(),
+                    };
+                    let mut lines: Vec<String> = Vec::new();
+                    let mut writer_task: Option<tokio::task::JoinHandle<()>> = None;
+
+                    loop {
+                        while let Some(timer) = app.take_due() {
+                            app.timer(timer).await;
+                        }
+                        drain_bytes_events(&mut event_rx, &mut mode, &sink);
+                        let deadline = app.next_deadline();
+                        tokio::select! {
+                            command = incoming.recv() => match command {
+                                None => break,
+                                Some(Command::Input(text)) => {
+                                    let bytes = text.into_bytes();
+                                    handle_bytes_chunk(
+                                        bytes,
+                                        &mut mode,
+                                        &mut app,
+                                        &mut event_rx,
+                                        &mut lines,
+                                        &sink,
+                                        &media,
+                                        &peer,
+                                        &loop_commands,
+                                        &mut writer_task,
+                                    ).await;
+                                }
+                                Some(Command::Bytes(bytes)) => {
+                                    handle_bytes_chunk(
+                                        bytes,
+                                        &mut mode,
+                                        &mut app,
+                                        &mut event_rx,
+                                        &mut lines,
+                                        &sink,
+                                        &media,
+                                        &peer,
+                                        &loop_commands,
+                                        &mut writer_task,
+                                    ).await;
+                                }
+                                Some(Command::AppCall { method, params, reply }) => {
+                                    let res = lifecycle::call(&mut app, &method, params).await;
+                                    drain_bytes_events(&mut event_rx, &mut mode, &sink);
+                                    let _ = reply.send(res);
+                                }
+                                Some(Command::HostEvent(value)) => {
+                                    app.host_event(value).await;
+                                }
+                                Some(Command::Suspend(linger, generation)) => {
+                                    app.suspend(linger, generation).await
+                                }
+                                Some(Command::Resume(error)) => app.resume(error).await,
+                                Some(Command::Barrier(reached)) => {
+                                    let _ = reached.send(());
+                                }
+                                Some(Command::Shutdown) => {
+                                    media.abort_all(None, None);
+                                    peer.set_api(None);
+                                    app.shutdown().await;
+                                    break;
+                                }
+                            },
+                            () = clock.wait_until(deadline.unwrap_or(u64::MAX)), if deadline.is_some() => {},
+                            Some(()) = change_rx.recv() => app.changed(),
+                            Some(event) = event_rx.recv() => {
+                                if let Ok(val) = serde_json::to_value(&event) {
+                                    emit_bytes_event(&mut mode, &sink, val);
+                                }
+                            }
+                            Some(bonjour_val) = bonjour_rx.recv() => {
+                                emit_bytes_event(&mut mode, &sink, bonjour_val);
+                            }
+                        }
+                    }
+                    drop(mode);
+                    if let Some(task) = writer_task {
+                        task.abort();
+                    }
+                });
+            })
+            .map_err(|e| BackendError(e.to_string()))?;
+        ready_rx
+            .recv()
+            .map_err(|e| BackendError(e.to_string()))?
+            .map_err(BackendError)?;
+        Ok(Self {
+            commands,
+            suspension,
+            thread: Mutex::new(Some(thread)),
         })
     }
 
@@ -202,6 +412,25 @@ impl Backend {
                                         }
                                     }
                                 }
+                                Some(Command::Bytes(bytes)) => {
+                                    lines.clear();
+                                    framing.push(&bytes, |line| lines.push(line.to_owned()));
+                                    for line in lines.drain(..) {
+                                        let response = lifecycle::input(&mut app, &line).await;
+                                        write_events(&mut event_rx, &write);
+                                        if let Some(response) = response {
+                                            write(response);
+                                        }
+                                    }
+                                }
+                                Some(Command::AppCall { method, params, reply }) => {
+                                    let res = lifecycle::call(&mut app, &method, params).await;
+                                    write_events(&mut event_rx, &write);
+                                    let _ = reply.send(res);
+                                }
+                                Some(Command::HostEvent(value)) => {
+                                    app.host_event(value).await;
+                                }
                                 Some(Command::Suspend(linger, generation)) => {
                                     app.suspend(linger, generation).await
                                 }
@@ -244,6 +473,11 @@ impl Backend {
         }
         self.commands
             .send(Command::Input(line))
+            .map_err(|_| BackendError("backend is shut down".into()))
+    }
+    pub fn send_bytes(&self, bytes: Vec<u8>) -> Result<(), BackendError> {
+        self.commands
+            .send(Command::Bytes(bytes))
             .map_err(|_| BackendError("backend is shut down".into()))
     }
     pub fn suspend(&self, linger_ms: u64) {
@@ -327,6 +561,159 @@ fn write_events(
     while let Ok(event) = events.try_recv() {
         if let Some(line) = lifecycle::event_line(&event) {
             write(line);
+        }
+    }
+}
+
+enum BytesProtocol {
+    Undecided {
+        pending: Vec<u8>,
+        buffered: Vec<Value>,
+    },
+    Hrpc {
+        in_tx: tokio_mpsc::UnboundedSender<Bytes>,
+        client: HrpcClient,
+    },
+    Ndjson {
+        framing: Framer,
+    },
+}
+
+fn write_bytes_sink(sink: &Arc<Mutex<Box<dyn Fn(Vec<u8>) + Send>>>, bytes: Vec<u8>) {
+    let f = sink.lock().unwrap_or_else(|e| e.into_inner());
+    f(bytes);
+}
+
+fn emit_bytes_event(
+    mode: &mut BytesProtocol,
+    sink: &Arc<Mutex<Box<dyn Fn(Vec<u8>) + Send>>>,
+    value: Value,
+) {
+    match mode {
+        BytesProtocol::Undecided { buffered, .. } => {
+            if buffered.len() < 64 {
+                buffered.push(value);
+            }
+        }
+        BytesProtocol::Hrpc { client, .. } => {
+            emit_worker_event_value(client, value);
+        }
+        BytesProtocol::Ndjson { .. } => {
+            let mut line = value.to_string();
+            line.push('\n');
+            write_bytes_sink(sink, line.into_bytes());
+        }
+    }
+}
+
+fn drain_bytes_events(
+    events: &mut tokio_mpsc::UnboundedReceiver<crate::app::AppEvent>,
+    mode: &mut BytesProtocol,
+    sink: &Arc<Mutex<Box<dyn Fn(Vec<u8>) + Send>>>,
+) {
+    while let Ok(event) = events.try_recv() {
+        if let Ok(val) = serde_json::to_value(&event) {
+            emit_bytes_event(mode, sink, val);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_bytes_chunk<N, F, C, L, A, K>(
+    chunk: Vec<u8>,
+    mode: &mut BytesProtocol,
+    app: &mut App<N, F, C, L, A, K>,
+    event_rx: &mut tokio_mpsc::UnboundedReceiver<crate::app::AppEvent>,
+    lines: &mut Vec<String>,
+    sink: &Arc<Mutex<Box<dyn Fn(Vec<u8>) + Send>>>,
+    media: &Arc<MediaSessionManager>,
+    peer: &Arc<PeerCommands>,
+    loop_commands: &tokio_mpsc::UnboundedSender<Command>,
+    writer_task: &mut Option<tokio::task::JoinHandle<()>>,
+) where
+    N: crate::node::Node + 'static,
+    F: crate::node::api::NodeFactory<Node = N> + 'static,
+    C: crate::node::api::Clock + 'static,
+    L: crate::node::api::LanFactory<N> + 'static,
+    A: crate::node::api::ApiServer<N> + 'static,
+    K: crate::node::api::CastFactory<N> + 'static,
+{
+    match mode {
+        BytesProtocol::Hrpc { in_tx, .. } => {
+            let _ = in_tx.send(Bytes::from(chunk));
+            return;
+        }
+        BytesProtocol::Ndjson { framing } => {
+            lines.clear();
+            framing.push(&chunk, |line| lines.push(line.to_owned()));
+        }
+        BytesProtocol::Undecided { pending, buffered } => {
+            pending.extend_from_slice(&chunk);
+            if pending.len() < 4 {
+                return;
+            }
+            let initial = std::mem::take(pending);
+            let queued = std::mem::take(buffered);
+            if is_binary_rpc_header(&initial) {
+                let (in_tx, in_rx) = tokio_mpsc::unbounded_channel::<Bytes>();
+                let (out_tx, mut out_rx) = tokio_mpsc::unbounded_channel::<Bytes>();
+                let writer_sink = Arc::clone(sink);
+                *writer_task = Some(tokio::spawn(async move {
+                    while let Some(bytes) = out_rx.recv().await {
+                        write_bytes_sink(&writer_sink, bytes.to_vec());
+                    }
+                }));
+                let call_tx = loop_commands.clone();
+                let app_call = Arc::new(move |method: String, params: Value| {
+                    let tx = call_tx.clone();
+                    Box::pin(async move {
+                        let (reply_tx, reply_rx) = oneshot::channel();
+                        tx.send(Command::AppCall {
+                            method,
+                            params,
+                            reply: reply_tx,
+                        })
+                        .map_err(|_| "backend is shut down".to_owned())?;
+                        reply_rx
+                            .await
+                            .map_err(|_| "backend closed before answering".to_owned())?
+                    }) as bare_rpc::BoxFuture<'static, Result<Value, String>>
+                });
+                let host_tx = loop_commands.clone();
+                let on_host_event = Arc::new(move |value: Value| {
+                    let _ = host_tx.send(Command::HostEvent(value));
+                });
+                let handler = Arc::new(WorkerHrpcHandler::new(
+                    Arc::clone(media),
+                    Arc::clone(peer),
+                    app_call,
+                    on_host_event,
+                ));
+                let client = attach_hrpc(out_tx, in_rx, handler);
+                for ev in queued {
+                    emit_worker_event_value(&client, ev);
+                }
+                let _ = in_tx.send(Bytes::from(initial));
+                *mode = BytesProtocol::Hrpc { in_tx, client };
+                return;
+            }
+            let mut framing = Framer::new();
+            for ev in queued {
+                let mut line = ev.to_string();
+                line.push('\n');
+                write_bytes_sink(sink, line.into_bytes());
+            }
+            lines.clear();
+            framing.push(&initial, |line| lines.push(line.to_owned()));
+            *mode = BytesProtocol::Ndjson { framing };
+        }
+    }
+
+    for line in lines.drain(..) {
+        let response = lifecycle::input(app, &line).await;
+        drain_bytes_events(event_rx, mode, sink);
+        if let Some(response) = response {
+            write_bytes_sink(sink, response.into_bytes());
         }
     }
 }

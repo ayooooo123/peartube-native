@@ -558,6 +558,32 @@ impl<N: Node> Api<N> {
         self.node.lock().unwrap().clone()
     }
 
+    pub(crate) fn settings_handle(&self) -> Option<&Arc<tokio::sync::Mutex<Settings>>> {
+        self.settings.as_ref()
+    }
+
+    pub(crate) fn options_ref(&self) -> &Options {
+        &self.options
+    }
+
+    pub(crate) fn chromecast_handle(
+        &self,
+    ) -> Option<Arc<crate::cast::chromecast::ChromecastManager>> {
+        self.chromecast()
+    }
+
+    pub(crate) fn enrich_chromecast_play(&self, body: &mut Value) {
+        self.enrich_chromecast_play_body(body);
+    }
+
+    pub(crate) fn notify_update(&self) {
+        broadcast(&self.sse, "update");
+    }
+
+    pub(crate) fn fallback_p2p_only_flag(&self) -> bool {
+        self.fallback_p2p_only()
+    }
+
     /// Binds `addr` and serves until [`ApiServer::close`].
     pub async fn bind(self, addr: SocketAddr) -> io::Result<ApiServer> {
         Arc::new(self).serve(addr).await

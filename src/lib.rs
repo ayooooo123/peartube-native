@@ -28,6 +28,7 @@ pub mod discover_platforms;
 pub mod discover_video;
 pub mod external;
 pub mod hiverelay;
+pub mod hrpc_server;
 pub mod http;
 pub mod identify;
 pub mod identity;
@@ -35,8 +36,10 @@ pub mod ipc;
 pub mod lifecycle;
 pub mod magnet_index;
 pub mod media_check;
+pub mod media_session;
 pub mod mirror;
 pub mod node;
+pub mod peer_commands;
 pub mod private_overlay;
 pub mod providers;
 pub mod relay;
@@ -52,6 +55,12 @@ pub mod vault;
 pub mod virtual_webm;
 pub mod wire {
     include!(concat!(env!("OUT_DIR"), "/peartube_wire.rs"));
+}
+pub mod ipc_schema {
+    include!(concat!(env!("OUT_DIR"), "/peartube_ipc_schema.rs"));
+}
+pub mod ipc_hrpc {
+    include!(concat!(env!("OUT_DIR"), "/peartube_ipc_hrpc.rs"));
 }
 pub mod meta_http;
 pub mod meta_image;

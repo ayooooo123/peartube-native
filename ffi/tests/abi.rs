@@ -20,7 +20,7 @@ const PT_ERR_TOO_LARGE: i32 = 3;
 const PT_ERR_UNKNOWN_HANDLE: i32 = 4;
 const PT_ERR_PANIC: i32 = 6;
 
-const ABI_VERSION: u32 = 1;
+const ABI_VERSION: u32 = 2;
 
 /// The reply must echo the request id; the rest of the payload belongs to the
 /// backend's protocol, which this ABI deliberately does not pin down.
@@ -41,7 +41,15 @@ unsafe extern "C" {
         user_data: *mut c_void,
         out_handle: *mut *mut c_void,
     ) -> i32;
+    fn pt_init_bytes(
+        config: *const u8,
+        config_len: usize,
+        on_bytes: Option<LineCallback>,
+        user_data: *mut c_void,
+        out_handle: *mut *mut c_void,
+    ) -> i32;
     fn pt_send_line(handle: *mut c_void, ptr: *const u8, len: usize) -> i32;
+    fn pt_send_bytes(handle: *mut c_void, ptr: *const u8, len: usize) -> i32;
     fn pt_suspend(handle: *mut c_void, linger_ms: u64);
     fn pt_resume(handle: *mut c_void);
     fn pt_shutdown(handle: *mut c_void);
@@ -187,6 +195,45 @@ fn invalid_input_is_rejected() {
     assert_eq!(status, PT_ERR_NULL_ARG);
 
     assert!(lines.try_recv().is_err());
+    // SAFETY: valid handle.
+    unsafe { pt_shutdown(handle) };
+}
+
+#[test]
+fn bytes_abi_roundtrip_accepts_raw_frames_without_newline_stripping() {
+    let (sender, chunks) = channel::<Vec<u8>>();
+    let mut handle = std::ptr::null_mut();
+    let config = "{}";
+    let user = &sender as *const Sender<Vec<u8>> as *mut c_void;
+    // SAFETY: `config` and `user` outlive the call; `handle` is writable.
+    let status = unsafe {
+        pt_init_bytes(
+            config.as_ptr(),
+            config.len(),
+            Some(collect),
+            user,
+            &mut handle,
+        )
+    };
+    assert_eq!(status, PT_OK);
+    assert!(!handle.is_null());
+
+    // Legacy NDJSON still works through `pt_send_bytes` and preserves the trailing newline.
+    let request = b"{\"id\":11,\"method\":\"init\"}\n";
+    // SAFETY: valid handle; `request` outlives the call.
+    assert_eq!(
+        unsafe { pt_send_bytes(handle, request.as_ptr(), request.len()) },
+        PT_OK
+    );
+    let reply = chunks
+        .recv_timeout(Duration::from_secs(5))
+        .expect("raw reply bytes");
+    assert!(
+        reply.ends_with(b"\n"),
+        "pt_init_bytes preserves raw framing"
+    );
+    assert_eq!(reply_id(&reply), 11);
+
     // SAFETY: valid handle.
     unsafe { pt_shutdown(handle) };
 }

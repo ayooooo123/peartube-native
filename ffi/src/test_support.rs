@@ -25,6 +25,10 @@ impl Engine for Panicking {
         panic!("test backend panic");
     }
 
+    fn send_bytes(&self, _bytes: Vec<u8>) -> Result<(), String> {
+        panic!("test backend panic");
+    }
+
     fn suspend(&self, _linger_ms: u64) {}
 
     fn resume(&self) {}

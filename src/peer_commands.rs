@@ -1,0 +1,752 @@
+//! Transport-agnostic peer command, streaming search, and binary-art router
+//! mirroring JS `src/peer-commands.js` over a live `Arc<http::Api<CoreNode>>`.
+
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use bytes::Bytes;
+use hyper::Method;
+use serde_json::{Map, Value, json};
+use tokio::sync::mpsc;
+use url::Url;
+
+use crate::http::{Api, ProviderCall, finish_node_change};
+use crate::ipc_schema::peartube_ipc::{ArtGetReq, ArtGetRes};
+use crate::meta_http::{MetaRouteCtx, handle_meta_api_route};
+use crate::mirror::sources::SourcePart;
+use crate::node::Node;
+use crate::node::core::CoreNode;
+use crate::protocol::{encode_uri_component, is_hex64};
+use crate::providers::youtube::Picture;
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn str_field<'a>(v: &'a Value, key: &str) -> &'a str {
+    v.get(key).and_then(Value::as_str).unwrap_or_default()
+}
+
+fn object_map(v: Value) -> Map<String, Value> {
+    match v {
+        Value::Object(m) => m,
+        _ => Map::new(),
+    }
+}
+
+fn serialize_val<T: serde::Serialize>(v: T) -> Result<Value, String> {
+    serde_json::to_value(v).map_err(|e| e.to_string())
+}
+
+/// Thread-safe peer command dispatcher backed by the live `Api<CoreNode>`.
+pub struct PeerCommands {
+    api: Mutex<Option<Arc<Api<CoreNode>>>>,
+}
+
+impl Default for PeerCommands {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PeerCommands {
+    pub fn new() -> Self {
+        Self {
+            api: Mutex::new(None),
+        }
+    }
+
+    pub fn set_api(&self, api: Option<Arc<Api<CoreNode>>>) {
+        *lock(&self.api) = api;
+    }
+
+    pub fn current_api(&self) -> Option<Arc<Api<CoreNode>>> {
+        lock(&self.api).clone()
+    }
+
+    pub fn is_peer_method(method: &str) -> bool {
+        matches!(
+            method,
+            "settings.get"
+                | "settings.update"
+                | "identify"
+                | "acquire"
+                | "jobs.list"
+                | "jobs.get"
+                | "jobs.delete"
+                | "jobs.retry"
+                | "jobs.resume"
+                | "plugins.list"
+                | "plugins.run"
+                | "mirror.run"
+                | "providers.search"
+                | "providers.browse"
+                | "providers.mirror"
+                | "discover.creators.list"
+                | "discover.creators.add"
+                | "discover.creators.delete"
+                | "discover.feed"
+                | "discover.browse"
+                | "discover.watch"
+                | "discover.channel"
+                | "external.config.get"
+                | "external.config.put"
+                | "external.test"
+                | "external.search"
+                | "external.resolve"
+                | "external.refresh"
+                | "external.play"
+                | "external.prewarm"
+                | "external.save"
+                | "catalog.browse"
+                | "catalog.title"
+                | "meta.sources.list"
+                | "meta.sources.add"
+                | "meta.sources.delete"
+                | "meta.search"
+                | "meta.card"
+                | "meta.detail"
+                | "meta.list"
+                | "meta.cache"
+                | "chromecast.devices"
+                | "chromecast.discover"
+                | "chromecast.status"
+                | "chromecast.play"
+                | "chromecast.control"
+                | "chromecast.stop"
+        )
+    }
+
+    pub async fn dispatch_control(&self, method: &str, params: Value) -> Result<Value, String> {
+        let api = self
+            .current_api()
+            .ok_or_else(|| "Peer state not started".to_owned())?;
+        let opts = api.options_ref();
+
+        match method {
+            "settings.get" => {
+                let settings = api
+                    .settings_handle()
+                    .ok_or_else(|| "Settings unavailable on this peer".to_owned())?;
+                Ok(settings.lock().await.view())
+            }
+            "settings.update" => {
+                let settings = api
+                    .settings_handle()
+                    .ok_or_else(|| "Settings unavailable on this peer".to_owned())?;
+                let changed = settings
+                    .lock()
+                    .await
+                    .save_patch(&params)
+                    .map_err(|e| e.message().to_owned())?;
+                let warning = if !changed.is_empty()
+                    && let Some(apply) = &opts.apply_settings
+                {
+                    finish_node_change(apply(changed.clone()))
+                        .await
+                        .map_err(|e| e.message().to_owned())?
+                        .err()
+                } else {
+                    None
+                };
+                let mut out = Map::new();
+                out.insert("changed".into(), changed.into());
+                out.extend(object_map(settings.lock().await.view()));
+                if let Some(msg) = warning {
+                    out.insert("warning".into(), Value::String(msg));
+                }
+                Ok(Value::Object(out))
+            }
+
+            "identify" => {
+                let identify = opts
+                    .identify
+                    .as_ref()
+                    .ok_or_else(|| "Identify unavailable on this peer".to_owned())?;
+                let url = str_field(&params, "url").trim().to_owned();
+                identify(url).await.map_err(|e| e.message().to_owned())
+            }
+            "acquire" => {
+                let acq = opts
+                    .acquirer
+                    .as_ref()
+                    .ok_or_else(|| "Acquirer unavailable on this peer".to_owned())?;
+                acq.add(params).await.map_err(|e| e.message().to_owned())
+            }
+            "jobs.list" => {
+                let jobs = opts
+                    .acquirer
+                    .as_ref()
+                    .map(|a| a.list())
+                    .unwrap_or_else(|| json!([]));
+                let provider_jobs = opts
+                    .mirror
+                    .as_ref()
+                    .map(|m| Value::Array(m.provider_jobs()))
+                    .unwrap_or_else(|| json!([]));
+                Ok(json!({ "jobs": jobs, "providerJobs": provider_jobs }))
+            }
+            "jobs.get" => {
+                let id = str_field(&params, "id");
+                if let Some(acq) = opts.acquirer.as_ref() {
+                    let v = acq.get(id);
+                    if !v.is_null() {
+                        return Ok(v);
+                    }
+                }
+                if let Some(mirror) = opts.mirror.as_ref()
+                    && let Some(job) = mirror.provider_job(id)
+                {
+                    return Ok(job);
+                }
+                Err("Job not found".into())
+            }
+            "jobs.delete" => {
+                let id = str_field(&params, "id");
+                if let Some(acq) = opts.acquirer.as_ref() {
+                    let v = acq.cancel(id);
+                    if !v.is_null() {
+                        return Ok(json!({ "removed": true, "id": id }));
+                    }
+                }
+                if let Some(mirror) = opts.mirror.as_ref()
+                    && mirror.cancel_provider_job(id).is_some()
+                {
+                    return Ok(json!({ "removed": true, "id": id }));
+                }
+                Err("Job not found".into())
+            }
+            "jobs.retry" => {
+                let id = str_field(&params, "id");
+                if let Some(mirror) = opts.mirror.as_ref()
+                    && let Some(job) = mirror.retry_provider_job(id)
+                {
+                    return Ok(job);
+                }
+                Err("Job not found".into())
+            }
+            "jobs.resume" => {
+                let woken = opts
+                    .mirror
+                    .as_ref()
+                    .map(|m| m.wake_provider_jobs())
+                    .unwrap_or(0);
+                Ok(json!({ "ok": true, "woken": woken }))
+            }
+
+            "plugins.list" => {
+                let plugins = opts
+                    .mirror
+                    .as_ref()
+                    .map(|m| m.list())
+                    .unwrap_or_else(|| json!([]));
+                Ok(json!({ "plugins": plugins }))
+            }
+            "plugins.run" => {
+                let mirror = opts
+                    .mirror
+                    .as_ref()
+                    .ok_or_else(|| "Mirror host unavailable on this peer".to_owned())?;
+                let name = str_field(&params, "name").to_owned();
+                let payload = params.get("params").cloned().unwrap_or_else(|| json!({}));
+                mirror
+                    .run(&name, payload)
+                    .await
+                    .map_err(|e| e.message().to_owned())
+            }
+            "mirror.run" => {
+                let mirror = opts
+                    .mirror
+                    .as_ref()
+                    .ok_or_else(|| "Mirror host unavailable on this peer".to_owned())?;
+                mirror
+                    .run("feed-mirror", params)
+                    .await
+                    .map_err(|e| e.message().to_owned())
+            }
+            "providers.search" | "providers.browse" | "providers.mirror" => {
+                let mirror = opts
+                    .mirror
+                    .as_ref()
+                    .ok_or_else(|| "Mirror host unavailable on this peer".to_owned())?;
+                let mut map = object_map(params);
+                let name = map
+                    .shift_remove("name")
+                    .and_then(|v| v.as_str().map(str::to_owned))
+                    .unwrap_or_default();
+                let call = match method {
+                    "providers.search" => ProviderCall::Search,
+                    "providers.browse" => ProviderCall::Browse,
+                    _ => ProviderCall::Mirror,
+                };
+                mirror
+                    .provider(call, &name, Value::Object(map))
+                    .await
+                    .map_err(|e| e.message().to_owned())
+            }
+
+            "discover.creators.list" => {
+                let disc = opts
+                    .discover
+                    .as_ref()
+                    .ok_or_else(|| "Discover unavailable on this peer".to_owned())?;
+                Ok(disc.list_creators())
+            }
+            "discover.creators.add" => {
+                let disc = opts
+                    .discover
+                    .as_ref()
+                    .ok_or_else(|| "Discover unavailable on this peer".to_owned())?;
+                let res = disc
+                    .follow_creator(params)
+                    .await
+                    .map_err(|e| e.message().to_owned())?;
+                api.notify_update();
+                Ok(res)
+            }
+            "discover.creators.delete" => {
+                let disc = opts
+                    .discover
+                    .as_ref()
+                    .ok_or_else(|| "Discover unavailable on this peer".to_owned())?;
+                let res = disc.unfollow_creator(str_field(&params, "id"));
+                api.notify_update();
+                Ok(res)
+            }
+            "discover.feed" => {
+                let disc = opts
+                    .discover
+                    .as_ref()
+                    .ok_or_else(|| "Discover unavailable on this peer".to_owned())?;
+                let source = str_field(&params, "source").to_owned();
+                let creator = str_field(&params, "creator").to_owned();
+                let refresh = params
+                    .get("refresh")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let limit = params
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| usize::try_from(v).ok())
+                    .unwrap_or(40);
+                disc.feed(source, creator, refresh, limit)
+                    .await
+                    .map_err(|e| e.message().to_owned())
+            }
+            "discover.browse" => {
+                let disc = opts
+                    .discover
+                    .as_ref()
+                    .ok_or_else(|| "Discover unavailable on this peer".to_owned())?;
+                disc.browse(params)
+                    .await
+                    .map_err(|e| e.message().to_owned())
+            }
+            "discover.watch" => {
+                let disc = opts
+                    .discover
+                    .as_ref()
+                    .ok_or_else(|| "Discover unavailable on this peer".to_owned())?;
+                disc.watch(params).await.map_err(|e| e.message().to_owned())
+            }
+            "discover.channel" => {
+                let disc = opts
+                    .discover
+                    .as_ref()
+                    .ok_or_else(|| "Discover unavailable on this peer".to_owned())?;
+                disc.channel(params)
+                    .await
+                    .map_err(|e| e.message().to_owned())
+            }
+
+            "external.config.get"
+            | "external.config.put"
+            | "external.test"
+            | "external.search"
+            | "external.resolve"
+            | "external.refresh"
+            | "external.play"
+            | "external.prewarm"
+            | "external.save"
+            | "catalog.browse"
+            | "catalog.title" => dispatch_external(&api, method, params).await,
+
+            "meta.sources.list"
+            | "meta.sources.add"
+            | "meta.sources.delete"
+            | "meta.search"
+            | "meta.card"
+            | "meta.detail"
+            | "meta.list"
+            | "meta.cache" => dispatch_meta(&api, method, params).await,
+
+            "chromecast.devices"
+            | "chromecast.discover"
+            | "chromecast.status"
+            | "chromecast.play"
+            | "chromecast.control"
+            | "chromecast.stop" => dispatch_chromecast(&api, method, params).await,
+
+            other => Err(format!("Unknown control method {other}")),
+        }
+    }
+
+    pub async fn dispatch_stream(
+        &self,
+        method: &str,
+        params: Value,
+        mut out: bare_rpc::OutgoingStream,
+        cancel: bare_rpc::CancelSignal,
+    ) {
+        if method != "search.sources" {
+            let _ = out
+                .abort(bare_rpc::RemoteError::new(format!(
+                    "Unknown streaming method {method}"
+                )))
+                .await;
+            return;
+        }
+        let Some(api) = self.current_api() else {
+            let _ = out
+                .abort(bare_rpc::RemoteError::new("Peer state not started"))
+                .await;
+            return;
+        };
+        let host = match api.options_ref().mirror.as_ref() {
+            Some(mirror) => match Arc::clone(mirror).source_search() {
+                Ok(h) => h,
+                Err(err) => {
+                    let _ = out
+                        .abort(bare_rpc::RemoteError::new(err.message().to_owned()))
+                        .await;
+                    return;
+                }
+            },
+            None => {
+                let _ = out
+                    .abort(bare_rpc::RemoteError::new(
+                        "Mirror host unavailable on this peer",
+                    ))
+                    .await;
+                return;
+            }
+        };
+
+        let (tx, mut rx) = mpsc::unbounded_channel::<Result<Bytes, String>>();
+        let task = tokio::spawn(async move {
+            let mut emit = |part: &SourcePart| {
+                if !tx.is_closed() {
+                    let frame = json!({ "event": "source", "data": part }).to_string();
+                    let _ = tx.send(Ok(Bytes::from(frame)));
+                }
+            };
+            match host.search(params, Some(&mut emit)).await {
+                Ok(all) => {
+                    if !tx.is_closed() {
+                        let frame = json!({ "event": "done", "data": all.summary }).to_string();
+                        let _ = tx.send(Ok(Bytes::from(frame)));
+                    }
+                }
+                Err(err) => {
+                    let _ = tx.send(Err(err.message().to_owned()));
+                }
+            }
+        });
+
+        loop {
+            let next = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    task.abort();
+                    return;
+                }
+                () = out.cancelled() => {
+                    task.abort();
+                    return;
+                }
+                item = rx.recv() => item,
+            };
+            match next {
+                Some(Ok(bytes)) => {
+                    if out.write(bytes).await.is_err() {
+                        task.abort();
+                        return;
+                    }
+                }
+                Some(Err(msg)) => {
+                    let _ = out.abort(bare_rpc::RemoteError::new(msg)).await;
+                    return;
+                }
+                None => {
+                    let _ = out.finish().await;
+                    return;
+                }
+            }
+        }
+    }
+
+    pub async fn get_art(&self, req: ArtGetReq) -> ArtGetRes {
+        let empty = ArtGetRes {
+            found: false,
+            mime: String::new(),
+            etag: String::new(),
+            bytes: Bytes::new(),
+        };
+        if req.id.is_empty() {
+            return empty;
+        }
+        let Some(api) = self.current_api() else {
+            return empty;
+        };
+
+        match req.kind.as_str() {
+            "p2p" | "" => {
+                let hex = req.id.to_ascii_lowercase();
+                if !is_hex64(&hex) {
+                    return empty;
+                }
+                let Some(node) = api.node() else {
+                    return empty;
+                };
+                let Some(art) = node.meta().get_art(&hex).await else {
+                    return empty;
+                };
+                ArtGetRes {
+                    found: true,
+                    mime: art.mime,
+                    etag: format!("\"{hex}\""),
+                    bytes: art.bytes.into(),
+                }
+            }
+            "discover-thumb" => {
+                let Some(disc) = api.options_ref().discover.as_ref() else {
+                    return empty;
+                };
+                match disc.thumb(&req.id).await {
+                    Ok(Some(Picture {
+                        content_type,
+                        bytes,
+                    })) => ArtGetRes {
+                        found: true,
+                        mime: content_type,
+                        etag: String::new(),
+                        bytes,
+                    },
+                    _ => empty,
+                }
+            }
+            "provider-thumb" => {
+                if req.provider.is_empty() {
+                    return empty;
+                }
+                let Some(mirror) = api.options_ref().mirror.as_ref() else {
+                    return empty;
+                };
+                match mirror.provider_thumb(&req.provider, &req.id).await {
+                    Ok(Some(Picture {
+                        content_type,
+                        bytes,
+                    })) => ArtGetRes {
+                        found: true,
+                        mime: content_type,
+                        etag: String::new(),
+                        bytes,
+                    },
+                    _ => empty,
+                }
+            }
+            _ => empty,
+        }
+    }
+}
+
+async fn dispatch_external(
+    api: &Api<CoreNode>,
+    method: &str,
+    params: Value,
+) -> Result<Value, String> {
+    let external = api
+        .options_ref()
+        .external
+        .as_ref()
+        .ok_or_else(|| "External streaming unavailable on this peer".to_owned())?;
+    match method {
+        "external.config.get" => Ok(external.get_config()),
+        "external.config.put" => {
+            let res = external
+                .update_config(params)
+                .await
+                .map_err(|e| e.message)?;
+            api.notify_update();
+            Ok(res)
+        }
+        "external.test" => {
+            serialize_val(external.test_target(params).await.map_err(|e| e.message)?)
+        }
+        "external.search" => {
+            let mut res = external
+                .search_streams(params)
+                .await
+                .map_err(|e| e.message)?;
+            res.peartube_hits = crate::external::unified::format_peartube_hits(
+                &res.peartube.library,
+                &res.peartube.global,
+            );
+            serialize_val(res)
+        }
+        "external.resolve" => serialize_val(
+            external
+                .resolve_candidate(str_field(&params, "candidateId"))
+                .await
+                .map_err(|e| e.message)?,
+        ),
+        "external.refresh" => {
+            let tok = str_field(&params, "token");
+            let force = params.get("force").and_then(Value::as_bool).unwrap_or(true);
+            serialize_val(
+                external
+                    .refresh_stream(tok, force)
+                    .await
+                    .map_err(|e| e.message)?,
+            )
+        }
+        "external.play" => {
+            serialize_val(external.resolve_play(params).await.map_err(|e| e.message)?)
+        }
+        "external.prewarm" => serialize_val(external.prewarm_play(params).await),
+        "external.save" => {
+            let res = external
+                .save_to_peartube_with_origin(params, None)
+                .await
+                .map_err(|e| e.message)?;
+            api.notify_update();
+            serialize_val(res)
+        }
+        "catalog.browse" => {
+            let browse = crate::external::catalog::CatalogBrowseQuery {
+                media_type: str_field(&params, "type").to_owned(),
+                list: params
+                    .get("list")
+                    .or_else(|| params.get("catalog"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                genre: str_field(&params, "genre").to_owned(),
+                query: params
+                    .get("q")
+                    .or_else(|| params.get("query"))
+                    .or_else(|| params.get("search"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                skip: params.get("skip").and_then(Value::as_u64).unwrap_or(0),
+            };
+            serialize_val(external.browse_catalog(browse).await)
+        }
+        "catalog.title" => {
+            let id = str_field(&params, "id");
+            let type_hint = str_field(&params, "type");
+            serialize_val(
+                external
+                    .title_detail(id, type_hint)
+                    .await
+                    .map_err(|e| e.message)?,
+            )
+        }
+        other => Err(format!("Unknown external method {other}")),
+    }
+}
+
+async fn dispatch_meta(api: &Api<CoreNode>, method: &str, params: Value) -> Result<Value, String> {
+    let (http_method, path_and_query, body) = match method {
+        "meta.sources.list" => (Method::GET, "/v1/meta/sources".to_owned(), None),
+        "meta.sources.add" => (Method::POST, "/v1/meta/sources".to_owned(), Some(params)),
+        "meta.sources.delete" => {
+            let key = encode_uri_component(str_field(&params, "key"));
+            (Method::DELETE, format!("/v1/meta/sources/{key}"), None)
+        }
+        "meta.search" => {
+            let q = encode_uri_component(
+                params
+                    .get("q")
+                    .or_else(|| params.get("query"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+            );
+            let mut url = format!("/v1/meta/search?q={q}");
+            if let Some(kind) = params.get("type").and_then(Value::as_str)
+                && !kind.is_empty()
+            {
+                url.push_str("&type=");
+                url.push_str(&encode_uri_component(kind));
+            }
+            if let Some(limit) = params.get("limit").and_then(Value::as_u64) {
+                url.push_str(&format!("&limit={limit}"));
+            }
+            (Method::GET, url, None)
+        }
+        "meta.card" => {
+            let id = encode_uri_component(str_field(&params, "id"));
+            (Method::GET, format!("/v1/meta/card/{id}"), None)
+        }
+        "meta.detail" => {
+            let id = encode_uri_component(str_field(&params, "id"));
+            (Method::GET, format!("/v1/meta/detail/{id}"), None)
+        }
+        "meta.list" => {
+            let kind = encode_uri_component(str_field(&params, "kind"));
+            let slug = encode_uri_component(str_field(&params, "slug"));
+            (Method::GET, format!("/v1/meta/list/{kind}/{slug}"), None)
+        }
+        "meta.cache" => (Method::POST, "/v1/meta/cache".to_owned(), Some(params)),
+        other => return Err(format!("Unknown meta method {other}")),
+    };
+    let url = Url::parse(&format!("http://ipc.local{path_and_query}"))
+        .map_err(|e| format!("Invalid meta route: {e}"))?;
+    let node = api.node();
+    let opts = api.options_ref();
+    let notify = || api.notify_update();
+    let ctx = MetaRouteCtx {
+        method: &http_method,
+        url: &url,
+        has_node: node.is_some(),
+        private_routing: node.as_ref().is_some_and(|n| n.private_routing()),
+        meta: node.as_ref().map(|n| Arc::clone(n.meta())),
+        fallback_p2p_only: api.fallback_p2p_only_flag(),
+        settings: api.settings_handle(),
+        on_meta_sources_changed: opts.on_meta_sources_changed.as_ref(),
+        on_meta_source_removed: opts.on_meta_source_removed.as_ref(),
+        notify_update: &notify,
+    };
+    handle_meta_api_route(&ctx, body)
+        .await
+        .map_err(|e| e.message().to_owned())?
+        .ok_or_else(|| format!("Meta route not found for {method}"))
+}
+
+async fn dispatch_chromecast(
+    api: &Api<CoreNode>,
+    method: &str,
+    mut params: Value,
+) -> Result<Value, String> {
+    let chromecast = api
+        .chromecast_handle()
+        .ok_or_else(|| "Chromecast unavailable on this peer".to_owned())?;
+    match method {
+        "chromecast.devices" => Ok(json!({ "devices": chromecast.devices() })),
+        "chromecast.discover" => {
+            let timeout_ms = params.get("timeoutMs").and_then(Value::as_u64);
+            Ok(json!({ "devices": chromecast.discover(timeout_ms).await }))
+        }
+        "chromecast.status" => Ok(chromecast.status().await),
+        "chromecast.play" => {
+            api.enrich_chromecast_play(&mut params);
+            chromecast
+                .play(&params, None)
+                .await
+                .map_err(|e| e.to_json_body().to_string())
+        }
+        "chromecast.control" => chromecast.control(&params).await.map_err(|(_, msg)| msg),
+        "chromecast.stop" => chromecast.stop(&params).await.map_err(|(_, msg)| msg),
+        other => Err(format!("Unknown chromecast method {other}")),
+    }
+}

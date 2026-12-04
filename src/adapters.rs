@@ -202,12 +202,15 @@ impl http::Mirror for PeerMirror {
 }
 
 struct RunningApi {
+    api: Arc<Api<CoreNode>>,
     server: Arc<Mutex<Option<ApiServer>>>,
     acquirer: Acquirer<CoreNode>,
     mirror: Arc<MirrorHost<CoreNode>>,
     external: Arc<ExternalHost>,
     account_sync: tokio::task::JoinHandle<()>,
 }
+
+type LiveApiHook = Arc<dyn Fn(Option<Arc<Api<CoreNode>>>, Option<Arc<CoreNode>>) + Send + Sync>;
 
 /// `createApi` + `listenLoopback`: the loopback HTTP service over the node the worker opened.
 ///
@@ -220,6 +223,8 @@ struct RunningApi {
 pub struct LoopbackApi {
     /// The first port `start` tries; `0` skips straight to an ephemeral one.
     preferred: u16,
+    /// Optional hook notified when the peer API / CoreNode opens or closes (used by HRPC IPC).
+    on_live: Option<LiveApiHook>,
     /// The server, acquirer, and mirror host this adapter started; `start` replaces them.
     running: Mutex<Option<RunningApi>>,
 }
@@ -234,8 +239,25 @@ impl LoopbackApi {
     pub fn new(preferred: u16) -> Self {
         Self {
             preferred,
+            on_live: None,
             running: Mutex::new(None),
         }
+    }
+
+    pub(crate) fn with_live_hook(preferred: u16, hook: LiveApiHook) -> Self {
+        Self {
+            preferred,
+            on_live: Some(hook),
+            running: Mutex::new(None),
+        }
+    }
+
+    pub fn current_api(&self) -> Option<Arc<Api<CoreNode>>> {
+        self.running
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+            .map(|r| Arc::clone(&r.api))
     }
 }
 
@@ -565,15 +587,16 @@ impl ApiServerTrait<CoreNode> for LoopbackApi {
             }
         });
 
+        let api_node = Arc::clone(&node);
         let api = Arc::new(Api::with_node(options, node));
         let ephemeral = SocketAddr::from(([127, 0, 0, 1], 0));
         let server = if self.preferred == 0 {
-            api.serve(ephemeral).await?
+            api.clone().serve(ephemeral).await?
         } else {
             let preferred = SocketAddr::from(([127, 0, 0, 1], self.preferred));
             match api.clone().serve(preferred).await {
                 Ok(server) => server,
-                Err(_) => api.serve(ephemeral).await?,
+                Err(_) => api.clone().serve(ephemeral).await?,
             }
         };
         let url = server.url();
@@ -581,10 +604,14 @@ impl ApiServerTrait<CoreNode> for LoopbackApi {
         *server_slot
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = Some(server);
+        if let Some(hook) = &self.on_live {
+            hook(Some(Arc::clone(&api)), Some(api_node));
+        }
         *self
             .running
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = Some(RunningApi {
+            api,
             server: server_slot,
             acquirer,
             mirror,
@@ -622,6 +649,9 @@ impl ApiServerTrait<CoreNode> for LoopbackApi {
     }
 
     async fn close(&self) {
+        if let Some(hook) = &self.on_live {
+            hook(None, None);
+        }
         let running = self
             .running
             .lock()
