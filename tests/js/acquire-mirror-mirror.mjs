@@ -5,6 +5,7 @@
 // `p2p-replicate`, `hiverelay-seed` and `media-check` are registered by the app but live in other modules of the
 // port, so `list()` is filtered to the six shared plugins before comparing.
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
 import { createHash } from 'node:crypto'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { dirname, join, resolve } from 'node:path'
@@ -18,6 +19,8 @@ mkdirSync(gen, { recursive: true })
 
 const stub = name => `"${pathToFileURL(join(here, name)).href}"`
 const app_url = path => `"${pathToFileURL(join(APP, path)).href}"`
+const appRequire = createRequire(join(APP, 'package.json'))
+const app_pkg = name => `"${pathToFileURL(appRequire.resolve(name)).href}"`
 
 function load (file, rewrites, out) {
   let text = readFileSync(join(APP, file), 'utf8')
@@ -50,6 +53,7 @@ const acquireRewrites = {
 const mirrorRewrites = {
   "'node:fs'": stub('acquire-mirror-stubs.mjs'),
   "'b4a'": stub('acquire-mirror-b4a.mjs'),
+  "'task-backoff'": app_pkg('task-backoff'),
   "'./protocol.js'": app_url('src/protocol.js'),
   "'./tags.js'": app_url('src/tags.js'),
   "'./providers/soulseek.js'": app_url('src/providers/soulseek.js'),

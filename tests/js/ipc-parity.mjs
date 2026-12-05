@@ -12,6 +12,10 @@ ipc.write = chunk => out.push(String(chunk))
 globalThis.Bare = {
   IPC: ipc,
   on (event, listener) { bare.on(event, listener); return globalThis.Bare },
+  once (event, listener) { bare.once(event, listener); return globalThis.Bare },
+  off (event, listener) { bare.off(event, listener); return globalThis.Bare },
+  removeListener (event, listener) { bare.removeListener(event, listener); return globalThis.Bare },
+  listeners: event => bare.listeners(event),
   emit: (event, ...args) => bare.emit(event, ...args)
 }
 

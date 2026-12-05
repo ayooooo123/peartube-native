@@ -325,13 +325,17 @@ impl MediaSessionManager {
             .resolve_media_session_blob(key, Some(blob))
             .await
             .ok_or_else(|| "Media blob unavailable or locked".to_owned())?;
+        let core = session.core();
         let active_key = *session.key();
         let probe = req.purpose == "probe";
         let head = if req.purpose == "download" {
             sniff_head_bytes(&session, blob, true).await
+        } else if !probe && core.has(blob.block_offset) {
+            // Keep mediaOpen's mime/ext parity with JS src/media-session.js when block 0 is local.
+            sniff_head_bytes(&session, blob, false).await
         } else {
-            // Native players probe directly from the live mediaRead stream without using
-            // mediaOpen's mime/ext metadata, so skip redundant block reads during playback/probe.
+            // Avoid a 1.5 s cold-core sniff stall during playback: native players probe directly
+            // from the live mediaRead stream without using mediaOpen's mime/ext metadata.
             Vec::new()
         };
         let meta = sniff_media_format(&head, &title);
