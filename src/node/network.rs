@@ -229,7 +229,7 @@ struct HeldTopic {
 pub enum TopicJoin {
     /// The public swarm's join runs on a task of its own: the leave goes after it.
     Public {
-        swarm: SwarmHandle,
+        swarm: Box<SwarmHandle>,
         topic: [u8; 32],
         join: tokio::task::JoinHandle<()>,
     },
@@ -269,7 +269,7 @@ impl TopicJoin {
 #[derive(Clone)]
 pub enum TopicRefresh {
     Public {
-        swarm: SwarmHandle,
+        swarm: Box<SwarmHandle>,
         topic: [u8; 32],
     },
     #[cfg(feature = "peeroxide-dht")]
@@ -1563,7 +1563,7 @@ impl Network {
             let _ = swarm.join(topic, opts).await;
         });
         Some(TopicJoin::Public {
-            swarm: self.swarm.clone(),
+            swarm: Box::new(self.swarm.clone()),
             topic,
             join,
         })
