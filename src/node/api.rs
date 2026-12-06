@@ -542,7 +542,7 @@ pub enum WorkerEvent {
     #[serde(rename = "account")]
     Account,
     #[serde(rename = "pair")]
-    Pair { pair: PairStatus },
+    Pair { pair: Box<PairStatus> },
     /// `onPairEvent`: one pairing step, as `{ type, sessionId, …, at }`.
     #[serde(rename = "pairEvent")]
     PairEvent {

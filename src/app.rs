@@ -903,7 +903,7 @@ where
         let mut on_pair = node.on_pair_change();
         tokio::spawn(async move {
             while on_pair.changed().await.is_ok() {
-                let pair = pair_node.pair_status().await;
+                let pair = Box::new(pair_node.pair_status().await);
                 if pair_events.send(AppEvent::Pair { pair }).is_err() {
                     return;
                 }
