@@ -37,14 +37,13 @@ use crate::meta_wire::{
     shard_index_for_hash_hex,
 };
 use crate::node::meta_helpers::{
-    ArtDiskCache, CacheLocalMetaInput, CacheLocalMetaResult, CardDiskCache,
-    DEFAULT_RELAY_ART_CACHE_BYTES, DEFAULT_RELAY_CARD_CACHE_MAX, DEFAULT_WORKLET_ART_CACHE_BYTES,
-    DEFAULT_WORKLET_CARD_CACHE_MAX, MAX_BUCKET_CAP, MetaApply, MetaCardWithSource,
-    MetaDetailWithSource, MetaGrantResult, MetaListWithCards, MetaRevokeResult, MetaSearchHit,
-    MetaSourceInfo, MetaSourceSpec, ResolvedArt, StoredArt, as_mime_code, build_lists_and_buckets,
-    cache_local_meta, is_removable_key, manifest_key_for_key_pair, match_bucket_hit, now_unix_ms,
-    pad5, parse_hex32, parse_meta_spec,
+    ArtDiskCache, CacheLocalMetaInput, CacheLocalMetaResult, MAX_BUCKET_CAP, MetaApply, MetaBatch,
+    MetaBatchHook, MetaCardWithSource, MetaDetailWithSource, MetaGrantResult, MetaListWithCards,
+    MetaRevokeResult, MetaSearchHit, MetaSourceInfo, MetaSourceSpec, ResolvedArt, StoredArt,
+    as_mime_code, build_lists_and_buckets, cache_local_meta, is_removable_key,
+    manifest_key_for_key_pair, match_bucket_hit, now_unix_ms, pad5, parse_hex32, parse_meta_spec,
 };
+use crate::node::meta_tombstones::{MetaCacheLimits, MetaCacheOptions, MetaCaches};
 use crate::node::network::{ConnectionHandle, Network};
 use crate::node::replication::ScopedReplication;
 use crate::protocol::{ROLES, clean_text, format_meta_uri, hex_encode, is_hex64};
@@ -64,6 +63,20 @@ fn read_opts() -> ReadOptions {
     }
 }
 
+/// Read options for a view lookup. A local-only read uses the blocks that this device holds and
+/// never waits on a peer for a missing block.
+fn read_opts_for(local_only: bool) -> ReadOptions {
+    if local_only {
+        ReadOptions {
+            wait: false,
+            timeout: None,
+            ..ReadOptions::default()
+        }
+    } else {
+        read_opts()
+    }
+}
+
 async fn applied(bee: &Autobee) {
     let _ = tokio::time::timeout(APPLIED_TIMEOUT, bee.update()).await;
 }
@@ -78,7 +91,8 @@ pub struct MetaDeps {
     pub private_routing: bool,
     pub p2p_only_metadata: bool,
     pub seed_full_metadata: bool,
-    pub art_cache_max_bytes: Option<u64>,
+    /// Explicit cache sizes from the node options.
+    pub cache_options: MetaCacheOptions,
     pub owner_public_key: Arc<dyn Fn() -> String + Send + Sync>,
     pub update: Arc<dyn Fn() + Send + Sync>,
     pub closing: Arc<AtomicBool>,
@@ -216,7 +230,7 @@ impl MetaPeerHost for PeerHostBridge {
         let meta = self.meta.clone();
         Box::pin(async move {
             let store = meta.upgrade()?;
-            store.local_get_card(&id).await.map(|r| r.card)
+            store.local_get_card(&id, false).await.map(|r| r.card)
         })
     }
 
@@ -224,7 +238,7 @@ impl MetaPeerHost for PeerHostBridge {
         let meta = self.meta.clone();
         Box::pin(async move {
             let store = meta.upgrade()?;
-            store.local_get_detail(&id).await.map(|r| r.detail)
+            store.local_get_detail(&id, false).await.map(|r| r.detail)
         })
     }
 
@@ -232,7 +246,7 @@ impl MetaPeerHost for PeerHostBridge {
         let meta = self.meta.clone();
         Box::pin(async move {
             let store = meta.upgrade()?;
-            let art = store.local_get_art(&hash).await.ok()??;
+            let art = store.local_get_art(&hash, false).await.ok()??;
             Some(LocalArt {
                 bytes: art.bytes,
                 mime: art.mime,
@@ -252,8 +266,7 @@ pub struct MetaStore {
     weak: Weak<Self>,
     deps: MetaDeps,
     max_open_shards: usize,
-    art_cache: Arc<ArtDiskCache>,
-    card_cache: Arc<CardDiskCache>,
+    caches: MetaCaches,
     p2p_only: AtomicBool,
     global_seed_full: AtomicBool,
     closed: AtomicBool,
@@ -271,30 +284,21 @@ impl MetaStore {
         deps: MetaDeps,
         initial_sources: &[MetaSourceSpec],
     ) -> Result<Arc<Self>, String> {
-        let default_cache = if deps.worklet {
-            DEFAULT_WORKLET_ART_CACHE_BYTES
-        } else {
-            DEFAULT_RELAY_ART_CACHE_BYTES
-        };
-        let cache_max = deps.art_cache_max_bytes.unwrap_or(default_cache).max(1024);
-        let art_cache = ArtDiskCache::open(deps.storage_dir.join("meta-art-cache"), cache_max);
-        let card_cache_max = if deps.worklet {
-            DEFAULT_WORKLET_CARD_CACHE_MAX
-        } else {
-            DEFAULT_RELAY_CARD_CACHE_MAX
-        };
-        let card_cache =
-            CardDiskCache::open(deps.storage_dir.join("meta-card-cache"), card_cache_max);
         let max_open_shards = if deps.worklet { 4 } else { 16 };
         let p2p_only = deps.p2p_only_metadata;
         let seed_full = deps.seed_full_metadata;
+        let caches = MetaCaches::open(
+            &deps.storage_dir,
+            deps.worklet,
+            deps.cache_options,
+            seed_full,
+        );
 
         let meta = Arc::new_cyclic(|weak| Self {
             weak: weak.clone(),
             deps,
             max_open_shards,
-            art_cache,
-            card_cache,
+            caches,
             p2p_only: AtomicBool::new(p2p_only),
             global_seed_full: AtomicBool::new(seed_full),
             closed: AtomicBool::new(false),
@@ -309,7 +313,7 @@ impl MetaStore {
             meta: meta.weak.clone(),
             net: Arc::clone(&meta.deps.net),
             replication: Arc::clone(&meta.deps.replication),
-            art_cache: Arc::clone(&meta.art_cache),
+            art_cache: Arc::clone(&meta.caches.art),
         });
         let mesh = MetaPeerMesh::new(bridge);
         let _ = meta.peer_mesh.set(Arc::clone(&mesh));
@@ -345,7 +349,12 @@ impl MetaStore {
     }
 
     pub fn art_cache(&self) -> &Arc<ArtDiskCache> {
-        &self.art_cache
+        &self.caches.art
+    }
+
+    /// The limits the metadata disk caches run with.
+    pub fn cache_limits(&self) -> MetaCacheLimits {
+        self.caches.limits()
     }
 
     pub fn peer_mesh(&self) -> Option<&Arc<MetaPeerMesh>> {
@@ -367,6 +376,7 @@ impl MetaStore {
 
     pub fn set_seed_full(&self, on: bool) -> bool {
         self.global_seed_full.store(on, Ordering::Release);
+        self.caches.apply_limits(on);
         for src in self.all_sources() {
             if src.is_seed_full(on) {
                 let Some(meta) = self.weak.upgrade() else {
@@ -451,7 +461,15 @@ impl MetaStore {
             (meta.deps.update)();
         });
 
-        let handlers = Arc::new(MetaApply::new(key_hex.clone(), key_pair, Some(on_update)));
+        let weak_meta = self.weak.clone();
+        let on_batch: MetaBatchHook = Arc::new(move |batch: MetaBatch| {
+            if let Some(meta) = weak_meta.upgrade() {
+                meta.on_source_batch(&batch);
+            }
+        });
+        let handlers = Arc::new(
+            MetaApply::new(key_hex.clone(), key_pair, Some(on_update)).with_batch_hook(on_batch),
+        );
         let bee = Autobee::open_with_wakeup(&ns, target_key, handlers, wakeup)
             .await
             .map_err(|e| format!("Failed to open metadata Autobee: {e}"))?;
@@ -825,6 +843,7 @@ impl MetaStore {
         let Some(src) = removed else {
             return Ok(false);
         };
+        self.caches.removed.clear_source(&k);
         self.close_source_record(&src).await;
         (self.deps.update)();
         Ok(true)
@@ -1098,6 +1117,7 @@ impl MetaStore {
         src: &MetaSource,
         core_hex: &str,
         ptr: &crate::meta_wire::ArtBlobPtr,
+        local_only: bool,
     ) -> Option<Vec<u8>> {
         // Fast path: check this source's own shards first.
         let own = {
@@ -1113,8 +1133,8 @@ impl MetaStore {
             byte_length: u64::from(ptr.byte_length),
         };
         let get_opts = hypercore::GetOptions {
-            wait: true,
-            timeout: Some(READ_TIMEOUT),
+            wait: !local_only,
+            timeout: (!local_only).then_some(READ_TIMEOUT),
             ..Default::default()
         };
         if let Some(session) = own {
@@ -1201,22 +1221,28 @@ impl MetaStore {
         }
     }
 
-    async fn local_get_art(&self, hash_hex: &str) -> Result<Option<ResolvedArt>, String> {
+    async fn local_get_art(
+        &self,
+        hash_hex: &str,
+        local_only: bool,
+    ) -> Result<Option<ResolvedArt>, String> {
         let hash = hash_hex.trim().to_ascii_lowercase();
         if !is_hex64(&hash) {
             return Err("Artwork hash must be 64 hex characters".to_owned());
         }
-        if let Some(hit) = self.art_cache.get(&hash) {
+        if let Some(hit) = self.caches.art.get(&hash) {
             return Ok(Some(hit));
         }
         let mut mismatch_err: Option<String> = None;
         for src in self.ordered_sources() {
-            applied(&src.bee).await;
+            if !local_only {
+                applied(&src.bee).await;
+            }
             let Ok(Some(art_node)) = src
                 .bee
                 .view
                 .view()
-                .get_with_options(format!("art/{hash}").as_bytes(), read_opts())
+                .get_with_options(format!("art/{hash}").as_bytes(), read_opts_for(local_only))
                 .await
             else {
                 continue;
@@ -1230,7 +1256,7 @@ impl MetaStore {
                 .view()
                 .get_with_options(
                     format!("shard/{}", pad5(ptr.shard_id)).as_bytes(),
-                    read_opts(),
+                    read_opts_for(local_only),
                 )
                 .await
             else {
@@ -1240,7 +1266,7 @@ impl MetaStore {
                 continue;
             };
             let Some(bytes) = self
-                .read_remote_shard_blob(&src, &shard_entry.core_key, &ptr)
+                .read_remote_shard_blob(&src, &shard_entry.core_key, &ptr, local_only)
                 .await
             else {
                 continue;
@@ -1255,7 +1281,8 @@ impl MetaStore {
             let Some(mime) = art_mime_from_code(ptr.mime) else {
                 continue;
             };
-            self.art_cache
+            self.caches
+                .art
                 .put(&hash, &bytes, ptr.mime, ptr.width, ptr.height);
             return Ok(Some(ResolvedArt {
                 bytes,
@@ -1279,53 +1306,72 @@ impl MetaStore {
         &self,
         input: CacheLocalMetaInput,
     ) -> Result<CacheLocalMetaResult, (u16, String)> {
-        cache_local_meta(&self.art_cache, &self.card_cache, input)
+        let res = cache_local_meta(
+            &self.caches.art,
+            &self.caches.cards,
+            &self.caches.details,
+            input,
+        )?;
+        if let Some(mesh) = self.peer_mesh.get() {
+            mesh.invalidate_record(&res.id);
+        }
+        Ok(res)
     }
 
-    async fn local_get_card(&self, id: &str) -> Option<MetaCardWithSource> {
-        let cid = canonical_meta_id(id)?;
+    /// The record under `key` in the first subscribed source that holds it, with that source's
+    /// key. Writable sources are asked first.
+    async fn source_get_record<T>(
+        &self,
+        key: &str,
+        local_only: bool,
+        decode: impl Fn(&[u8]) -> Result<T, String>,
+    ) -> Option<(T, String)> {
         for src in self.ordered_sources() {
-            applied(&src.bee).await;
+            if !local_only {
+                applied(&src.bee).await;
+            }
             if let Ok(Some(node)) = src
                 .bee
                 .view
                 .view()
-                .get_with_options(format!("card/{cid}").as_bytes(), read_opts())
+                .get_with_options(key.as_bytes(), read_opts_for(local_only))
                 .await
-                && let Ok(card) = decode_card(&node.value)
+                && let Ok(record) = decode(&node.value)
             {
-                return Some(MetaCardWithSource {
-                    card,
-                    source: src.key.clone(),
-                });
+                return Some((record, src.key.clone()));
             }
         }
-        let cached = self.card_cache.get(&cid)?;
+        None
+    }
+
+    async fn local_get_card(&self, id: &str, local_only: bool) -> Option<MetaCardWithSource> {
+        let cid = canonical_meta_id(id)?;
+        if let Some((card, source)) = self
+            .source_get_record(&format!("card/{cid}"), local_only, decode_card)
+            .await
+        {
+            return Some(MetaCardWithSource { card, source });
+        }
+        let card = self.caches.cards.get(&cid)?;
         Some(MetaCardWithSource {
-            card: cached,
+            card,
             source: "local-cache".to_owned(),
         })
     }
 
-    async fn local_get_detail(&self, id: &str) -> Option<MetaDetailWithSource> {
+    async fn local_get_detail(&self, id: &str, local_only: bool) -> Option<MetaDetailWithSource> {
         let cid = canonical_meta_id(id)?;
-        for src in self.ordered_sources() {
-            applied(&src.bee).await;
-            if let Ok(Some(node)) = src
-                .bee
-                .view
-                .view()
-                .get_with_options(format!("detail/{cid}").as_bytes(), read_opts())
-                .await
-                && let Ok(detail) = decode_detail(&node.value)
-            {
-                return Some(MetaDetailWithSource {
-                    detail,
-                    source: src.key.clone(),
-                });
-            }
+        if let Some((detail, source)) = self
+            .source_get_record(&format!("detail/{cid}"), local_only, decode_detail)
+            .await
+        {
+            return Some(MetaDetailWithSource { detail, source });
         }
-        None
+        let detail = self.caches.details.get(&cid)?;
+        Some(MetaDetailWithSource {
+            detail,
+            source: "local-cache".to_owned(),
+        })
     }
 
     fn is_bootstrapping_source(&self) -> bool {
@@ -1347,41 +1393,93 @@ impl MetaStore {
         false
     }
 
-    /// 3-layer card resolution: Layer 1 local writable -> Layer 2 subscribed -> Layer 3 peer mesh.
+    /// Whether a subscribed source removed the record under `key`.
+    fn is_removed(&self, key: &str) -> bool {
+        self.caches
+            .removed
+            .has(key, |source| lock(&self.sources).contains_key(source))
+    }
+
+    /// Records the removals of one applied batch, so that a removed record is not answered again
+    /// from the peer mesh.
+    fn on_source_batch(&self, batch: &MetaBatch) {
+        self.caches
+            .removed
+            .apply_batch(&batch.source_key, &batch.puts, &batch.removes);
+        let Some(mesh) = self.peer_mesh.get() else {
+            return;
+        };
+        for key in &batch.removes {
+            if let Some((prefix, id)) = key.split_once('/')
+                && !prefix.is_empty()
+            {
+                mesh.invalidate_record(id);
+            }
+        }
+    }
+
+    /// Card resolution: subscribed sources, then the disk cache, then the peer mesh. A card that
+    /// a subscribed source removed is not answered from the peer mesh.
     pub async fn get_card(&self, id: &str) -> Option<MetaCardWithSource> {
-        if let Some(local) = self.local_get_card(id).await {
+        if let Some(local) = self.local_get_card(id, false).await {
             return Some(local);
         }
-        if self.is_bootstrapping_source() {
+        let cid = canonical_meta_id(id)?;
+        if self.is_removed(&format!("card/{cid}")) {
             return None;
         }
         let mesh = self.peer_mesh.get()?;
-        let hit = mesh.query_card(id).await?;
+        let hit = match mesh.get_cached_card(&cid) {
+            Some(hit) => hit,
+            None if self.is_bootstrapping_source() => return None,
+            None => mesh.query_card(&cid).await?,
+        };
         Some(MetaCardWithSource {
             card: hit.card,
             source: hit.source,
         })
     }
 
-    /// 3-layer detail resolution: Layer 1 local writable -> Layer 2 subscribed -> Layer 3 peer mesh.
+    /// Detail resolution: subscribed sources, then the disk cache, then the peer mesh. A detail
+    /// that a subscribed source removed is not answered from the peer mesh.
     pub async fn get_detail(&self, id: &str) -> Option<MetaDetailWithSource> {
-        if let Some(local) = self.local_get_detail(id).await {
+        if let Some(local) = self.local_get_detail(id, false).await {
             return Some(local);
         }
-        if self.is_bootstrapping_source() {
+        let cid = canonical_meta_id(id)?;
+        if self.is_removed(&format!("detail/{cid}")) {
             return None;
         }
         let mesh = self.peer_mesh.get()?;
-        let hit = mesh.query_detail(id).await?;
+        let hit = match mesh.get_cached_detail(&cid) {
+            Some(hit) => hit,
+            None if self.is_bootstrapping_source() => return None,
+            None => mesh.query_detail(&cid).await?,
+        };
         Some(MetaDetailWithSource {
             detail: hit.detail,
             source: hit.source,
         })
     }
 
+    /// The card that this device already holds. It never waits on a peer.
+    pub async fn get_local_card(&self, id: &str) -> Option<MetaCardWithSource> {
+        self.local_get_card(id, true).await
+    }
+
+    /// The detail that this device already holds. It never waits on a peer.
+    pub async fn get_local_detail(&self, id: &str) -> Option<MetaDetailWithSource> {
+        self.local_get_detail(id, true).await
+    }
+
+    /// The artwork that this device already holds. It never waits on a peer.
+    pub async fn get_local_art(&self, hash: &str) -> Result<Option<ResolvedArt>, String> {
+        self.local_get_art(hash, true).await
+    }
+
     /// 3-layer artwork resolution: disk LRU -> subscribed channels -> peer mesh (BLAKE2b verified).
     pub async fn get_art(&self, hash: &str) -> Option<ResolvedArt> {
-        match self.local_get_art(hash).await {
+        match self.local_get_art(hash, false).await {
             Ok(Some(art)) => return Some(art),
             Ok(None) => {}
             Err(_) => return None,

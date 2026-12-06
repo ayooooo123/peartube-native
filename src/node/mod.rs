@@ -387,6 +387,7 @@ pub mod factory;
 pub mod hash_state;
 pub mod meta;
 pub mod meta_helpers;
+pub mod meta_tombstones;
 pub mod network;
 pub mod pairing;
 pub mod replication;

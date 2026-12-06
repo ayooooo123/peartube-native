@@ -38,6 +38,7 @@ const sources = [
   { file: 'js-reference.json', script: 'fixtures/gen/gen.mjs' },
   { file: 'resolution-reference.json', script: 'fixtures/gen/resolution.mjs' },
   { file: 'settings-reference.json', script: 'fixtures/gen/settings.mjs' },
+  { file: 'similar-reference.json', script: 'fixtures/gen/similar.mjs' },
   { file: 'soulseek-reference.json', script: 'fixtures/gen/soulseek.mjs' },
   { file: 'tags-reference.json', script: 'fixtures/gen/tags.mjs' }
 ]

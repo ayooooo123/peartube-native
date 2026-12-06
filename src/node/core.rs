@@ -1906,7 +1906,20 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
         .unwrap_or_default();
     let p2p_only_metadata = options.get("p2pOnlyMetadata").is_some_and(js_truthy);
     let seed_full_metadata = options.get("seedFullMetadata").is_some_and(js_truthy);
-    let art_cache_max_bytes = options.get("artCacheMaxBytes").and_then(Value::as_u64);
+    // JS reads each cache size with `Number(x) || 0` and floors it.
+    let cache_size = |name: &str| -> Option<u64> {
+        let n = options.get(name).and_then(Value::as_f64)?;
+        (n.is_finite() && n > 0.0).then(|| (n.floor() as u64).max(1))
+    };
+    let cache_count =
+        |name: &str| cache_size(name).map(|n| usize::try_from(n).unwrap_or(usize::MAX));
+    let cache_options = crate::node::meta_tombstones::MetaCacheOptions {
+        art_cache_max_bytes: cache_size("artCacheMaxBytes"),
+        card_cache_max: cache_count("cardCacheMax"),
+        detail_cache_max: cache_count("detailCacheMax"),
+        detail_cache_max_bytes: cache_size("detailCacheMaxBytes"),
+        tombstone_max: cache_count("tombstoneMax"),
+    };
     let meta = MetaStore::open(
         MetaDeps {
             store: shared.storage.store().clone(),
@@ -1917,7 +1930,7 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
             private_routing,
             p2p_only_metadata,
             seed_full_metadata,
-            art_cache_max_bytes,
+            cache_options,
             owner_public_key: {
                 let weak = weak.clone();
                 Arc::new(move || {

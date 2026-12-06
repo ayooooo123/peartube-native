@@ -345,3 +345,11 @@ pub async fn backdrop_url_with(base: &str, imdb: &str, allow_private: bool) -> O
     let meta = meta_for_with(base, imdb, allow_private).await;
     art_of(meta.as_ref(), "background").or_else(|| art_of(meta.as_ref(), "poster"))
 }
+
+/// The title logo Cinemeta has for an imdb id.
+pub async fn logo_url_with(base: &str, imdb: &str, allow_private: bool) -> Option<String> {
+    art_of(
+        meta_for_with(base, imdb, allow_private).await.as_ref(),
+        "logo",
+    )
+}

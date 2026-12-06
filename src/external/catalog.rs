@@ -12,11 +12,13 @@ use serde_json::Value;
 use tokio::sync::broadcast;
 
 use crate::art::{CINEMETA_URL, is_imdb_id};
+use crate::meta_wire::{MetaCard, MetaDetail, MetaDetailItem, MetaExternalId};
 use crate::node::api::{Entry, SearchOptions};
-use crate::protocol::{encode_uri_component, js_trim, truncate_utf16};
+use crate::node::meta_helpers::{CacheLocalDetailInput, CacheLocalMetaInput};
+use crate::protocol::{encode_uri_component, js_number, js_trim, truncate_utf16};
 
-use super::http_client::{HttpFetchOptions, http_json};
-use super::{ExternalError, ExternalNode, ExternalSettings, lock};
+use super::http_client::{HttpFetchOptions, http_fetch_bytes, http_json};
+use super::{ExternalError, ExternalMeta, ExternalNode, ExternalSettings, NodeGetter, lock};
 
 const CATALOG_TTL: Duration = Duration::from_secs(10 * 60);
 const DETAIL_TTL: Duration = Duration::from_secs(15 * 60);
@@ -24,6 +26,11 @@ const LIBRARY_INDEX_TTL: Duration = Duration::from_secs(5);
 const MAX_CATALOG_CACHE: usize = 128;
 const MAX_DETAIL_CACHE: usize = 256;
 const MAX_BROWSE_ITEMS: usize = 60;
+/// The largest picture that an art write-through keeps.
+const MAX_WRITE_THROUGH_ART_BYTES: usize = 256 * 1024;
+const ART_WRITE_THROUGH_TIMEOUT_MS: u64 = 5_000;
+const MAX_ART_WRITEBACK_SEEN: usize = 512;
+const MAX_WIRE_DETAIL_ITEMS: usize = 512;
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -153,7 +160,7 @@ struct LibraryBucket {
     episodes: HashSet<String>,
 }
 
-fn extract_year(text: &str) -> Option<u32> {
+pub(super) fn extract_year(text: &str) -> Option<u32> {
     let bytes = text.as_bytes();
     if bytes.len() < 4 {
         return None;
@@ -400,6 +407,227 @@ impl Drop for BrowseInflightGuard<'_> {
     }
 }
 
+/// `isClearnetBlocked`: Private Routing and P2P-only metadata allow no clearnet metadata
+/// request.
+pub(super) fn clearnet_blocked(
+    node: Option<&dyn ExternalNode>,
+    settings: &dyn ExternalSettings,
+) -> bool {
+    node.is_some_and(|n| n.private_routing())
+        || node
+            .and_then(|n| n.meta())
+            .map_or_else(|| settings.p2p_only_metadata(), |m| m.p2p_only())
+}
+
+/// The address of a node, which tells one open node from the next.
+fn node_identity(node: &dyn ExternalNode) -> usize {
+    std::ptr::from_ref::<dyn ExternalNode>(node).cast::<()>() as usize
+}
+
+/// `parseRatingX10`: a rating like `8.7` in tenths (0 to 100). 0 when it is no positive number.
+fn parse_rating_x10(raw: &str) -> u16 {
+    let n = js_number(raw);
+    if n.is_finite() && n > 0.0 {
+        (n * 10.0 + 0.5).floor().clamp(0.0, 100.0) as u16
+    } else {
+        0
+    }
+}
+
+/// `parseRuntimeMin`: the first run of digits in a runtime like `136 min`, at most 65535.
+fn parse_runtime_min(raw: &str) -> u16 {
+    raw.bytes()
+        .skip_while(|b| !b.is_ascii_digit())
+        .take_while(u8::is_ascii_digit)
+        .fold(0_u16, |acc, b| {
+            acc.saturating_mul(10).saturating_add(u16::from(b - b'0'))
+        })
+}
+
+/// `^https?://`, in any letter case.
+fn is_http_url(url: &str) -> bool {
+    ["http://", "https://"].iter().any(|scheme| {
+        url.get(..scheme.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(scheme))
+    })
+}
+
+/// The card fields that every write-through of a title names.
+fn local_card_input(id: &str, media_type: &str, title: &str) -> CacheLocalMetaInput {
+    let kind = if media_type == "series" {
+        "series"
+    } else {
+        "movie"
+    };
+    CacheLocalMetaInput {
+        id: id.to_owned(),
+        kind: Some(kind.to_owned()),
+        title: Some(title.to_owned()),
+        ..CacheLocalMetaInput::default()
+    }
+}
+
+/// `writeThroughCard`: keeps the card of a browsed title in the node's own metadata cache, so
+/// peers can get it over P2P. A failed write does not fail the browse.
+fn write_through_card(store: &dyn ExternalMeta, item: &CatalogItem) {
+    if item.id.is_empty() || item.title.is_empty() {
+        return;
+    }
+    let _ = store.cache_local(CacheLocalMetaInput {
+        year: item.year.and_then(|year| u16::try_from(year).ok()),
+        rating_x10: Some(parse_rating_x10(&item.rating)),
+        runtime_min: Some(parse_runtime_min(&item.runtime)),
+        genres: Some(item.genres.clone()),
+        ..local_card_input(&item.id, &item.media_type, &item.title)
+    });
+}
+
+/// `toWireDetailItems`: the episodes of a title as detail items. `None` when a season or an
+/// episode number does not fit the wire format.
+fn wire_detail_items(imdb_id: &str, episodes: &[RawEpisode]) -> Option<Vec<MetaDetailItem>> {
+    episodes
+        .iter()
+        .take(MAX_WIRE_DETAIL_ITEMS)
+        .map(|ep| {
+            Some(MetaDetailItem {
+                label: if ep.title.is_empty() {
+                    format!("Episode {}", ep.episode)
+                } else {
+                    ep.title.clone()
+                },
+                sub_id: format!("imdb:{imdb_id}:s{:02}e{:02}", ep.season, ep.episode),
+                season: u16::try_from(ep.season).ok()?,
+                number: u16::try_from(ep.episode).ok()?,
+                runtime_min: 0,
+            })
+        })
+        .collect()
+}
+
+/// `writeThroughTitle`: keeps the card and the detail of a title that Cinemeta described in
+/// the node's own metadata cache. A failed write does not fail the request.
+fn write_through_title(store: &dyn ExternalMeta, meta: &RawTitleMeta) {
+    if meta.id.is_empty() || meta.title.is_empty() {
+        return;
+    }
+    let Some(items) = wire_detail_items(&meta.imdb_id, &meta.episodes) else {
+        return;
+    };
+    let _ = store.cache_local(CacheLocalMetaInput {
+        year: meta.year.and_then(|year| u16::try_from(year).ok()),
+        rating_x10: Some(parse_rating_x10(&meta.rating)),
+        runtime_min: Some(parse_runtime_min(&meta.runtime)),
+        genres: Some(meta.genres.clone()),
+        detail: Some(CacheLocalDetailInput {
+            synopsis: meta.description.clone(),
+            cast: meta.cast.clone(),
+            directors: meta.director.clone(),
+            tags: meta.genres.clone(),
+            items,
+            external_ids: vec![MetaExternalId {
+                key: "imdb".to_owned(),
+                value: meta.imdb_id.clone(),
+            }],
+            backdrop_hash: String::new(),
+        }),
+        ..local_card_input(&meta.id, &meta.media_type, &meta.title)
+    });
+}
+
+/// The title as the P2P metadata mesh knows it: from its card, its detail, or both.
+fn p2p_title_meta(
+    imdb_id: &str,
+    card: Option<&MetaCard>,
+    detail: Option<&MetaDetail>,
+) -> RawTitleMeta {
+    let art_route = |hash: Option<&String>, fallback: &str| match hash.filter(|h| !h.is_empty()) {
+        Some(hash) => format!("/v1/art/{hash}"),
+        None => format!("/v1/{fallback}/{imdb_id}"),
+    };
+    let genres = match card.map(|c| &c.genres).filter(|g| !g.is_empty()) {
+        Some(genres) => genres.clone(),
+        None => detail.map(|d| d.tags.clone()).unwrap_or_default(),
+    };
+    let description = detail
+        .map(|d| d.synopsis.as_str())
+        .filter(|s| !s.is_empty())
+        .or_else(|| card.map(|c| c.subtitle.as_str()))
+        .unwrap_or_default();
+    let backdrop_hash = detail
+        .map(|d| &d.backdrop_hash)
+        .filter(|h| !h.is_empty())
+        .or_else(|| card.map(|c| &c.backdrop_hash));
+    let mut episodes: Vec<RawEpisode> = detail
+        .map(|d| {
+            d.items
+                .iter()
+                .filter(|it| it.number >= 1)
+                .map(|it| RawEpisode {
+                    season: u32::from(it.season),
+                    episode: u32::from(it.number),
+                    title: if it.label.is_empty() {
+                        format!("Episode {}", it.number)
+                    } else {
+                        it.label.clone()
+                    },
+                    overview: String::new(),
+                    released: String::new(),
+                    thumbnail: String::new(),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    episodes.sort_by(|a, b| a.season.cmp(&b.season).then(a.episode.cmp(&b.episode)));
+
+    let media_type = if card.is_some_and(|c| c.kind == "series") {
+        "series"
+    } else {
+        "movie"
+    };
+    RawTitleMeta {
+        imdb_id: imdb_id.to_owned(),
+        id: format!("imdb:{imdb_id}"),
+        media_type: media_type.to_owned(),
+        title: card
+            .map(|c| c.title.as_str())
+            .filter(|title| !title.is_empty())
+            .unwrap_or(imdb_id)
+            .to_owned(),
+        year: card.filter(|c| c.year > 0).map(|c| u32::from(c.year)),
+        rating: card
+            .filter(|c| c.rating_x10 > 0)
+            .map(|c| format!("{:.1}", f64::from(c.rating_x10) / 10.0))
+            .unwrap_or_default(),
+        runtime: card
+            .filter(|c| c.runtime_min > 0)
+            .map(|c| format!("{} min", c.runtime_min))
+            .unwrap_or_default(),
+        genres,
+        description: description.to_owned(),
+        cast: detail.map(|d| d.cast.clone()).unwrap_or_default(),
+        director: detail.map(|d| d.directors.clone()).unwrap_or_default(),
+        poster: art_route(card.map(|c| &c.poster_hash), "poster"),
+        backdrop: art_route(backdrop_hash, "backdrop"),
+        episodes,
+    }
+}
+
+/// The picture of a title that an art write-through fills.
+#[derive(Clone, Copy)]
+enum ArtSlot {
+    Poster,
+    Backdrop,
+}
+
+impl ArtSlot {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Poster => "poster",
+            Self::Backdrop => "backdrop",
+        }
+    }
+}
+
 pub struct CatalogService {
     allow_private: bool,
     catalog_cache: Mutex<HashMap<String, CachedBrowse>>,
@@ -407,6 +635,10 @@ pub struct CatalogService {
     detail_cache: Mutex<HashMap<String, CachedDetail>>,
     library_index_cache: Mutex<Option<CachedLibraryIndex>>,
     library_index_lock: tokio::sync::Mutex<()>,
+    /// `<imdb id>:<slot>` of each picture that a write-through already asked for.
+    art_writeback_seen: Mutex<HashSet<String>>,
+    /// Tells a late art write-through whether its node is still the open one.
+    current_node: Option<NodeGetter>,
 }
 
 impl CatalogService {
@@ -418,20 +650,23 @@ impl CatalogService {
             detail_cache: Mutex::new(HashMap::new()),
             library_index_cache: Mutex::new(None),
             library_index_lock: tokio::sync::Mutex::new(()),
+            art_writeback_seen: Mutex::new(HashSet::new()),
+            current_node: None,
         }
+    }
+
+    /// Gives the service the host's node getter, so a job that outlives a request can see that
+    /// its node was replaced.
+    pub fn with_node_getter(mut self, node: NodeGetter) -> Self {
+        self.current_node = Some(node);
+        self
     }
 
     fn clearnet_base(
         node: Option<&dyn ExternalNode>,
         settings: &dyn ExternalSettings,
     ) -> Option<String> {
-        if node.is_some_and(|n| n.private_routing()) {
-            return None;
-        }
-        let p2p_only = node
-            .and_then(|n| n.meta())
-            .map_or_else(|| settings.p2p_only_metadata(), |m| m.p2p_only());
-        if p2p_only {
+        if clearnet_blocked(node, settings) {
             return None;
         }
         let raw = settings.cinemeta_url();
@@ -450,7 +685,7 @@ impl CatalogService {
         let Some(n) = node else {
             return Arc::new(HashMap::new());
         };
-        let node_id = std::ptr::from_ref::<dyn ExternalNode>(n).cast::<()>() as usize;
+        let node_id = node_identity(n);
         if let Some(hit) = lock(&self.library_index_cache)
             .as_ref()
             .filter(|c| c.node_id == node_id && c.at.elapsed() < LIBRARY_INDEX_TTL)
@@ -479,7 +714,7 @@ impl CatalogService {
         idx
     }
 
-    async fn annotate(
+    pub(super) async fn annotate(
         &self,
         items: Vec<CatalogItem>,
         node: Option<&dyn ExternalNode>,
@@ -496,6 +731,86 @@ impl CatalogService {
                 item
             })
             .collect()
+    }
+
+    /// `enqueueArtWriteThrough`: loads the poster and the backdrop that the node's card does
+    /// not have yet, and keeps them in the node's own metadata cache. Each picture of a title
+    /// loads once. The jobs run on their own and end with the time limit of the load.
+    fn enqueue_art_write_through(
+        &self,
+        node: &dyn ExternalNode,
+        store: &Arc<dyn ExternalMeta>,
+        settings: &dyn ExternalSettings,
+        meta: &RawTitleMeta,
+        existing: Option<&MetaCard>,
+    ) {
+        if clearnet_blocked(Some(node), settings) {
+            return;
+        }
+        let slots = [
+            (
+                ArtSlot::Poster,
+                &meta.poster,
+                existing.is_some_and(|c| !c.poster_hash.is_empty()),
+            ),
+            (
+                ArtSlot::Backdrop,
+                &meta.backdrop,
+                existing.is_some_and(|c| !c.backdrop_hash.is_empty()),
+            ),
+        ];
+        for (slot, url, have_hash) in slots {
+            if have_hash || !is_http_url(url) {
+                continue;
+            }
+            {
+                let mut seen = lock(&self.art_writeback_seen);
+                let key = format!("{}:{}", meta.imdb_id, slot.name());
+                if seen.contains(&key) {
+                    continue;
+                }
+                if seen.len() >= MAX_ART_WRITEBACK_SEEN {
+                    seen.clear();
+                }
+                seen.insert(key);
+            }
+            let url = url.clone();
+            let store = Arc::clone(store);
+            let mut input = local_card_input(&meta.id, &meta.media_type, &meta.title);
+            let allow_private = self.allow_private;
+            let current_node = self.current_node.clone();
+            let node_id = node_identity(node);
+            tokio::spawn(async move {
+                let opts = HttpFetchOptions {
+                    timeout_ms: ART_WRITE_THROUGH_TIMEOUT_MS,
+                    max_bytes: MAX_WRITE_THROUGH_ART_BYTES,
+                    allow_private,
+                    ..Default::default()
+                };
+                let Ok(res) = http_fetch_bytes(&url, opts).await else {
+                    return;
+                };
+                if res.status != 200
+                    || res.body.is_empty()
+                    || res.body.len() > MAX_WRITE_THROUGH_ART_BYTES
+                {
+                    return;
+                }
+                // The node was replaced while the picture loaded: its cache is not the one to
+                // fill.
+                let replaced = current_node.is_some_and(|current| {
+                    !current().is_some_and(|now| node_identity(now.as_ref()) == node_id)
+                });
+                if replaced {
+                    return;
+                }
+                match slot {
+                    ArtSlot::Poster => input.poster_bytes = Some(res.body),
+                    ArtSlot::Backdrop => input.backdrop_bytes = Some(res.body),
+                }
+                let _ = store.cache_local(input);
+            });
+        }
     }
 
     pub async fn browse(
@@ -679,6 +994,18 @@ impl CatalogService {
                         guard.armed = false;
                     }
                     let _ = tx.send(fetched.clone());
+                    if let Ok((items, _)) = &fetched
+                        && let Some(store) = node.and_then(|n| n.meta())
+                    {
+                        // One small file per card: keep the writes off the async workers.
+                        let items = items.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            for item in &items {
+                                write_through_card(store.as_ref(), item);
+                            }
+                        })
+                        .await;
+                    }
 
                     return match fetched {
                         Ok((items, source)) => CatalogBrowseResponse {
@@ -726,107 +1053,21 @@ impl CatalogService {
 
         let mut meta: Option<RawTitleMeta> = None;
         let mut source = "p2p".to_owned();
+        let meta_store = node.and_then(|n| n.meta());
+        let mut p2p_card: Option<MetaCard> = None;
+        let mut p2p_detail: Option<MetaDetail> = None;
 
-        if let Some(meta_store) = node.and_then(|n| n.meta()) {
+        if let Some(store) = &meta_store {
             let key = format!("imdb:{imdb_id}");
-            let (card_opt, detail_opt) =
-                tokio::join!(meta_store.get_card(&key), meta_store.get_detail(&key));
-            if card_opt.is_some() || detail_opt.is_some() {
-                let card = card_opt.map(|c| c.card);
-                let detail = detail_opt.map(|d| d.detail);
-                let media_type = if card.as_ref().is_some_and(|c| c.kind == "series") {
-                    "series"
-                } else {
-                    "movie"
-                };
-                let title = card
-                    .as_ref()
-                    .map(|c| c.title.clone())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| imdb_id.to_owned());
-                let year = card
-                    .as_ref()
-                    .and_then(|c| (c.year > 0).then_some(u32::from(c.year)));
-                let rating = card
-                    .as_ref()
-                    .filter(|c| c.rating_x10 > 0)
-                    .map(|c| format!("{:.1}", f64::from(c.rating_x10) / 10.0))
-                    .unwrap_or_default();
-                let runtime = card
-                    .as_ref()
-                    .filter(|c| c.runtime_min > 0)
-                    .map(|c| format!("{} min", c.runtime_min))
-                    .unwrap_or_default();
-                let genres = card
-                    .as_ref()
-                    .map(|c| c.genres.iter().take(6).cloned().collect())
-                    .unwrap_or_default();
-                let description = detail
-                    .as_ref()
-                    .map(|d| truncate_utf16(&d.synopsis, 1200))
-                    .unwrap_or_default();
-                let cast = detail
-                    .as_ref()
-                    .map(|d| d.cast.iter().take(12).cloned().collect())
-                    .unwrap_or_default();
-                let director = detail
-                    .as_ref()
-                    .map(|d| d.directors.iter().take(4).cloned().collect())
-                    .unwrap_or_default();
-                let poster = card
-                    .as_ref()
-                    .filter(|c| !c.poster_hash.is_empty())
-                    .map(|c| format!("/v1/art/{}", c.poster_hash))
-                    .unwrap_or_else(|| format!("/v1/poster/{imdb_id}"));
-                let backdrop = detail
-                    .as_ref()
-                    .filter(|d| !d.backdrop_hash.is_empty())
-                    .map(|d| format!("/v1/art/{}", d.backdrop_hash))
-                    .or_else(|| {
-                        card.as_ref()
-                            .filter(|c| !c.backdrop_hash.is_empty())
-                            .map(|c| format!("/v1/art/{}", c.backdrop_hash))
-                    })
-                    .unwrap_or_else(|| format!("/v1/backdrop/{imdb_id}"));
-                let mut episodes: Vec<RawEpisode> = detail
-                    .as_ref()
-                    .map(|d| {
-                        d.items
-                            .iter()
-                            .filter(|it| it.number >= 1)
-                            .map(|it| RawEpisode {
-                                season: u32::from(it.season),
-                                episode: u32::from(it.number),
-                                title: if it.label.is_empty() {
-                                    format!("Episode {}", it.number)
-                                } else {
-                                    it.label.clone()
-                                },
-                                overview: String::new(),
-                                released: String::new(),
-                                thumbnail: String::new(),
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                episodes.sort_by(|a, b| a.season.cmp(&b.season).then(a.episode.cmp(&b.episode)));
-
-                meta = Some(RawTitleMeta {
-                    imdb_id: imdb_id.to_owned(),
-                    id: format!("imdb:{imdb_id}"),
-                    media_type: media_type.to_owned(),
-                    title,
-                    year,
-                    rating,
-                    runtime,
-                    genres,
-                    description,
-                    cast,
-                    director,
-                    poster,
-                    backdrop,
-                    episodes,
-                });
+            let (card, detail) = tokio::join!(store.get_card(&key), store.get_detail(&key));
+            p2p_card = card.map(|c| c.card);
+            p2p_detail = detail.map(|d| d.detail);
+            if p2p_card.is_some() || p2p_detail.is_some() {
+                meta = Some(p2p_title_meta(
+                    imdb_id,
+                    p2p_card.as_ref(),
+                    p2p_detail.as_ref(),
+                ));
             }
         }
 
@@ -843,11 +1084,13 @@ impl CatalogService {
             }
         }
 
-        let need_cinemeta = meta
-            .as_ref()
-            .is_none_or(|m| m.media_type == "series" && m.episodes.is_empty());
+        // Without a P2P detail the title still needs its cast, synopsis and episodes.
+        let needs_enrich = p2p_detail.is_none()
+            || meta
+                .as_ref()
+                .is_none_or(|m| m.media_type == "series" && m.episodes.is_empty());
 
-        if need_cinemeta && let Some(base) = Self::clearnet_base(node, settings) {
+        if needs_enrich && let Some(base) = Self::clearnet_base(node, settings) {
             let types = if type_hint == "series" {
                 ["series", "movie"]
             } else {
@@ -902,7 +1145,7 @@ impl CatalogService {
                             .collect()
                     })
                     .unwrap_or_default();
-                let raw_meta = RawTitleMeta {
+                let enriched = RawTitleMeta {
                     imdb_id: norm.imdb_id,
                     id: norm.id,
                     media_type: norm.media_type,
@@ -918,6 +1161,30 @@ impl CatalogService {
                     backdrop: norm.backdrop,
                     episodes: normalize_episodes(m.get("videos")),
                 };
+                if let (Some(node), Some(store)) = (node, &meta_store) {
+                    write_through_title(store.as_ref(), &enriched);
+                    self.enqueue_art_write_through(
+                        node,
+                        store,
+                        settings,
+                        &enriched,
+                        p2p_card.as_ref(),
+                    );
+                }
+                // Pictures that the P2P mesh already holds stay in front of Cinemeta's.
+                let own_art = |hash: Option<&String>| {
+                    hash.filter(|h| !h.is_empty())
+                        .map(|h| format!("/v1/art/{h}"))
+                };
+                let mut merged = enriched;
+                if let Some(poster) = own_art(p2p_card.as_ref().map(|c| &c.poster_hash)) {
+                    merged.poster = poster;
+                }
+                let backdrop = own_art(p2p_detail.as_ref().map(|d| &d.backdrop_hash))
+                    .or_else(|| own_art(p2p_card.as_ref().map(|c| &c.backdrop_hash)));
+                if let Some(backdrop) = backdrop {
+                    merged.backdrop = backdrop;
+                }
                 source = "cinemeta".to_owned();
                 {
                     let mut guard = lock(&self.detail_cache);
@@ -927,13 +1194,13 @@ impl CatalogService {
                     guard.insert(
                         imdb_id.to_owned(),
                         CachedDetail {
-                            meta: raw_meta.clone(),
+                            meta: merged.clone(),
                             source: source.clone(),
                             at: Instant::now(),
                         },
                     );
                 }
-                meta = Some(raw_meta);
+                meta = Some(merged);
                 break;
             }
         }
@@ -990,7 +1257,9 @@ mod tests {
     use crate::meta_wire::{MetaCard, MetaDetail, MetaDetailItem};
     use crate::node::account::AccountState;
     use crate::node::api::OpenUri;
-    use crate::node::meta_helpers::{MetaCardWithSource, MetaDetailWithSource};
+    use crate::node::meta_helpers::{
+        CacheLocalMetaResult, MetaCardWithSource, MetaDetailWithSource,
+    };
     use bytes::Bytes;
     use futures_util::future::BoxFuture;
     use http_body_util::Full;
@@ -1010,6 +1279,7 @@ mod tests {
         p2p_only: bool,
         card: Option<MetaCardWithSource>,
         detail: Option<MetaDetailWithSource>,
+        cached: Mutex<Vec<CacheLocalMetaInput>>,
     }
 
     impl super::super::ExternalMeta for MockMeta {
@@ -1021,6 +1291,21 @@ mod tests {
         }
         fn get_detail<'a>(&'a self, _id: &'a str) -> BoxFuture<'a, Option<MetaDetailWithSource>> {
             Box::pin(async { self.detail.clone() })
+        }
+        fn cache_local(
+            &self,
+            input: CacheLocalMetaInput,
+        ) -> Result<CacheLocalMetaResult, (u16, String)> {
+            let id = input.id.clone();
+            lock(&self.cached).push(input);
+            Ok(CacheLocalMetaResult {
+                cached: true,
+                id,
+                poster_hash: String::new(),
+                backdrop_hash: String::new(),
+                card: None,
+                detail: None,
+            })
         }
     }
 
@@ -1270,6 +1555,7 @@ mod tests {
         });
 
         let meta = Arc::new(MockMeta {
+            cached: Mutex::default(),
             p2p_only: false,
             card: Some(MetaCardWithSource {
                 card: MetaCard {
@@ -1470,5 +1756,187 @@ mod tests {
         );
 
         handle.abort();
+    }
+
+    #[tokio::test]
+    async fn cinemeta_titles_are_written_through_to_the_node_meta_cache() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| async move {
+                        let title = json!({
+                            "id": "tt0903747",
+                            "type": "series",
+                            "name": "Breaking Bad",
+                            "releaseInfo": "2008-2013",
+                            "imdbRating": "9.5",
+                            "runtime": "49 min",
+                            "genres": ["Crime", "Drama"],
+                            "description": "A chemistry teacher turns to crime.",
+                            "cast": ["Bryan Cranston"],
+                            "director": ["Vince Gilligan"],
+                            "poster": format!("http://127.0.0.1:{port}/poster.jpg"),
+                            "videos": [{ "season": 1, "episode": 1, "name": "Pilot" }]
+                        });
+                        let body = match req.uri().path() {
+                            "/catalog/movie/top.json" => json!({ "metas": [title] }).to_string(),
+                            "/meta/series/tt0903747.json" => json!({ "meta": title }).to_string(),
+                            "/poster.jpg" => "poster-bytes".to_owned(),
+                            _ => String::new(),
+                        };
+                        let status = if body.is_empty() {
+                            StatusCode::NOT_FOUND
+                        } else {
+                            StatusCode::OK
+                        };
+                        Ok::<_, std::convert::Infallible>(
+                            Response::builder()
+                                .status(status)
+                                .body(Full::new(Bytes::from(body)))
+                                .expect("resp"),
+                        )
+                    });
+                    let _ = http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        let meta = Arc::new(MockMeta {
+            p2p_only: false,
+            card: None,
+            detail: None,
+            cached: Mutex::default(),
+        });
+        let node = MockNode {
+            entries: Vec::new(),
+            private: false,
+            meta: Some(Arc::clone(&meta) as Arc<dyn super::super::ExternalMeta>),
+        };
+        let settings = StaticSettings {
+            cinemeta: format!("http://127.0.0.1:{port}"),
+            p2p_only: false,
+        };
+        let svc = CatalogService::new(true);
+
+        let browse = tokio::time::timeout(
+            TEST_TIMEOUT,
+            svc.browse(CatalogBrowseQuery::default(), Some(&node), &settings),
+        )
+        .await
+        .expect("browse timeout");
+        assert_eq!(browse.items.len(), 1);
+        {
+            let cached = lock(&meta.cached);
+            assert_eq!(cached.len(), 1, "one card for the one browsed title");
+            let card = &cached[0];
+            assert_eq!(card.id, "imdb:tt0903747");
+            assert_eq!(card.kind.as_deref(), Some("series"));
+            assert_eq!(card.title.as_deref(), Some("Breaking Bad"));
+            assert_eq!(card.year, Some(2008));
+            assert_eq!(card.rating_x10, Some(95));
+            assert_eq!(card.runtime_min, Some(49));
+            assert_eq!(
+                card.genres,
+                Some(vec!["Crime".to_owned(), "Drama".to_owned()])
+            );
+            assert!(card.detail.is_none());
+        }
+
+        let detail = tokio::time::timeout(
+            TEST_TIMEOUT,
+            svc.title_detail("tt0903747", "series", Some(&node), &settings),
+        )
+        .await
+        .expect("detail timeout")
+        .expect("detail ok");
+        assert_eq!(detail.source, "cinemeta");
+        assert_eq!(detail.poster, format!("http://127.0.0.1:{port}/poster.jpg"));
+        {
+            let cached = lock(&meta.cached);
+            let written = cached
+                .iter()
+                .find_map(|input| input.detail.as_ref())
+                .expect("the title detail is written through");
+            assert_eq!(written.synopsis, "A chemistry teacher turns to crime.");
+            assert_eq!(written.cast, ["Bryan Cranston"]);
+            assert_eq!(written.directors, ["Vince Gilligan"]);
+            assert_eq!(written.tags, ["Crime", "Drama"]);
+            assert_eq!(written.items.len(), 1);
+            assert_eq!(written.items[0].label, "Pilot");
+            assert_eq!(written.items[0].sub_id, "imdb:tt0903747:s01e01");
+            assert_eq!(written.external_ids.len(), 1);
+            assert_eq!(written.external_ids[0].key, "imdb");
+            assert_eq!(written.external_ids[0].value, "tt0903747");
+        }
+
+        // The poster loads on its own after the answer. The backdrop has no URL of its own,
+        // so nothing asks for it.
+        let deadline = tokio::time::Instant::now() + TEST_TIMEOUT;
+        loop {
+            let poster = lock(&meta.cached)
+                .iter()
+                .find_map(|input| input.poster_bytes.clone());
+            if let Some(poster) = poster {
+                assert_eq!(poster, b"poster-bytes");
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the poster was not written through"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            lock(&meta.cached)
+                .iter()
+                .all(|input| input.backdrop_bytes.is_none())
+        );
+
+        handle.abort();
+    }
+
+    #[test]
+    fn write_through_fields_follow_the_js_parsers() {
+        assert_eq!(parse_rating_x10("9.5"), 95);
+        assert_eq!(parse_rating_x10("8.74"), 87);
+        assert_eq!(parse_rating_x10("12"), 100);
+        assert_eq!(parse_rating_x10(""), 0);
+        assert_eq!(parse_rating_x10("n/a"), 0);
+        assert_eq!(parse_rating_x10("-3"), 0);
+
+        assert_eq!(parse_runtime_min("136 min"), 136);
+        assert_eq!(parse_runtime_min("about 2h 5min"), 2);
+        assert_eq!(parse_runtime_min("99999 min"), u16::MAX);
+        assert_eq!(parse_runtime_min("unknown"), 0);
+
+        assert!(is_http_url("http://example.test/a.jpg"));
+        assert!(is_http_url("HTTPS://example.test/a.jpg"));
+        assert!(!is_http_url("/v1/poster/tt0903747"));
+        assert!(!is_http_url("ftp://example.test/a.jpg"));
+        assert!(!is_http_url("http"));
+
+        let episode = |season: u32, episode: u32, title: &str| RawEpisode {
+            season,
+            episode,
+            title: title.to_owned(),
+            overview: String::new(),
+            released: String::new(),
+            thumbnail: String::new(),
+        };
+        let items = wire_detail_items("tt0903747", &[episode(1, 2, ""), episode(12, 104, "End")])
+            .expect("the numbers fit the wire format");
+        assert_eq!(items[0].label, "Episode 2");
+        assert_eq!(items[0].sub_id, "imdb:tt0903747:s01e02");
+        assert_eq!(items[1].label, "End");
+        assert_eq!(items[1].sub_id, "imdb:tt0903747:s12e104");
+        assert_eq!((items[1].season, items[1].number), (12, 104));
+        assert!(wire_detail_items("tt0903747", &[episode(70_000, 1, "")]).is_none());
     }
 }

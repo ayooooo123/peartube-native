@@ -175,7 +175,9 @@ fn has_m3u8_token(text: &str, stops: &[u8]) -> bool {
 fn strip_ascii_suffix<'a>(text: &'a str, suffix: &str) -> Option<&'a str> {
     let cut = text.len().checked_sub(suffix.len())?;
     let head = text.get(..cut)?;
-    text.get(cut..)?.eq_ignore_ascii_case(suffix).then_some(head)
+    text.get(cut..)?
+        .eq_ignore_ascii_case(suffix)
+        .then_some(head)
 }
 
 /// `isHlsPlaylistUrl(rawUrl)`: the path, or the path and query, of the URL names an `.m3u8` playlist.

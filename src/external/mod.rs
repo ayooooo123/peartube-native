@@ -11,6 +11,10 @@ pub mod http_client;
 pub mod indexers;
 pub mod proxy;
 pub mod release_parser;
+pub mod similar;
+pub mod similar_jobs;
+pub mod similar_score;
+pub mod similar_series;
 pub mod store;
 pub mod torrent;
 pub mod unified;
@@ -34,7 +38,9 @@ use crate::magnet_index::{MagnetHit, MagnetQuery, MagnetRecord, PublishStats};
 use crate::node::account::AccountState;
 use crate::node::api::{Entry, OpenUri, SearchOptions};
 use crate::node::meta::MetaStore;
-use crate::node::meta_helpers::{MetaCardWithSource, MetaDetailWithSource};
+use crate::node::meta_helpers::{
+    CacheLocalMetaInput, CacheLocalMetaResult, MetaCardWithSource, MetaDetailWithSource,
+};
 use crate::protocol::{hex_encode, js_trim};
 use crate::settings::CINEMETA_URL;
 use crate::ssrf::{SsrfError, private_urls_allowed};
@@ -51,6 +57,7 @@ use self::proxy::{
     serve_proxied_stream_with_torrent,
 };
 use self::release_parser::{Candidate, RankedCandidate, rank_candidates};
+use self::similar::{SimilarEngine, SimilarQuery, SimilarResponse};
 use self::store::{
     DebridProviderConfig, ExternalStore, IndexerConfig, KEEP_SECRET, UsenetServerConfig,
 };
@@ -224,6 +231,12 @@ pub trait ExternalMeta: Send + Sync {
     fn p2p_only(&self) -> bool;
     fn get_card<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Option<MetaCardWithSource>>;
     fn get_detail<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Option<MetaDetailWithSource>>;
+    /// `cacheLocal`: keeps metadata that this device made from a clearnet source in the node's
+    /// own caches, so peers can get it over P2P.
+    fn cache_local(
+        &self,
+        input: CacheLocalMetaInput,
+    ) -> Result<CacheLocalMetaResult, (u16, String)>;
 }
 
 impl ExternalMeta for MetaStore {
@@ -237,6 +250,13 @@ impl ExternalMeta for MetaStore {
 
     fn get_detail<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Option<MetaDetailWithSource>> {
         Box::pin(Self::get_detail(self, id))
+    }
+
+    fn cache_local(
+        &self,
+        input: CacheLocalMetaInput,
+    ) -> Result<CacheLocalMetaResult, (u16, String)> {
+        Self::cache_local(self, input)
     }
 }
 
@@ -686,6 +706,7 @@ pub struct ExternalHost {
     settings: Arc<dyn ExternalSettings>,
     torrent: TorrentAdapter,
     catalog: CatalogService,
+    similar: SimilarEngine,
     allow_private_urls: bool,
     onchange: Option<Arc<dyn Fn() + Send + Sync>>,
     candidate_cache: Mutex<HashMap<String, CachedCandidateEntry>>,
@@ -698,7 +719,16 @@ impl ExternalHost {
         let store = ExternalStore::open(&options.storage);
         let torrent =
             TorrentAdapter::new(options.native_torrent_resolver, options.allow_private_urls);
-        let catalog = CatalogService::new(options.allow_private_urls);
+        let catalog = CatalogService::new(options.allow_private_urls)
+            .with_node_getter(Arc::clone(&options.node));
+        let similar = {
+            let node = Arc::clone(&options.node);
+            let settings = Arc::clone(&options.settings);
+            SimilarEngine::http(
+                Arc::new(move || catalog::clearnet_blocked(node().as_deref(), settings.as_ref())),
+                options.allow_private_urls,
+            )
+        };
         if let Some(node) = (options.node)() {
             node.serve_magnet_index(store.get().share_magnet_index && !node.private_routing());
         }
@@ -709,6 +739,7 @@ impl ExternalHost {
             settings: options.settings,
             torrent,
             catalog,
+            similar,
             allow_private_urls: options.allow_private_urls,
             onchange: options.onchange,
             candidate_cache: Mutex::new(HashMap::new()),
@@ -2515,6 +2546,31 @@ impl ExternalHost {
         self.catalog
             .title_detail(raw_id, type_hint, node.as_deref(), self.settings.as_ref())
             .await
+    }
+
+    /// `catalog.similar`: titles like `raw_id`, with the library marks of this node.
+    pub async fn similar_catalog(
+        &self,
+        raw_id: &str,
+        query: SimilarQuery,
+    ) -> Result<SimilarResponse, ExternalError> {
+        let mut res = self
+            .similar
+            .similar(
+                raw_id,
+                query,
+                &self.settings.cinemeta_url(),
+                &self.store.get().tmdb_api_key,
+            )
+            .await?;
+        if !res.items.is_empty() {
+            let node = (self.node)();
+            res.items = self
+                .catalog
+                .annotate(std::mem::take(&mut res.items), node.as_deref())
+                .await;
+        }
+        Ok(res)
     }
 }
 

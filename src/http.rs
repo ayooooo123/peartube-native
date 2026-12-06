@@ -133,9 +133,10 @@ impl BlobAddr {
 pub enum Art {
     Poster,
     Backdrop,
+    Logo,
 }
 
-/// `state.posterUrl` / `state.backdropUrl`: an IMDb id to a Cinemeta image URL.
+/// `state.posterUrl` / `state.backdropUrl` / `state.logoUrl`: an IMDb id to a Cinemeta image URL.
 pub type ArtLookup = Arc<dyn Fn(String) -> BoxFuture<'static, Option<String>> + Send + Sync>;
 /// `state.applySettings(changed)`: an apply error becomes a warning on the saved settings.
 pub type ApplySettings =
@@ -171,6 +172,7 @@ pub fn cinemeta_lookup_with(base: &str, art: Art, allow_private: bool) -> ArtLoo
             match art {
                 Art::Poster => art::poster_url_with(&base, &imdb, allow_private).await,
                 Art::Backdrop => art::backdrop_url_with(&base, &imdb, allow_private).await,
+                Art::Logo => art::logo_url_with(&base, &imdb, allow_private).await,
             }
         })
     })
@@ -374,9 +376,10 @@ pub struct Options {
     pub on_meta_sources_changed: Option<crate::meta_http::OnMetaSourcesChanged>,
     /// Optional hook invoked after `DELETE /v1/meta/sources/<key>` with the removed key.
     pub on_meta_source_removed: Option<crate::meta_http::OnMetaSourceRemoved>,
-    /// `state.posterUrl` and `state.backdropUrl`.
+    /// `state.posterUrl`, `state.backdropUrl` and `state.logoUrl`.
     pub poster: Option<ArtLookup>,
     pub backdrop: Option<ArtLookup>,
+    pub logo: Option<ArtLookup>,
     /// The node's blob server, for `/v1/blob`, artwork-adjacent stream reads and resolutions.
     pub blob: Option<BlobAddr>,
     /// `state.tls.ca`, served at `/ca.crt`.
@@ -792,11 +795,8 @@ impl<N: Node> Api<N> {
         }
         if method == Method::GET
             && let Some((kind, tt)) = art_match(&path)
-            && let Some(response) = self
-                .legacy_art_route(kind, tt, parts.headers.get(header::IF_NONE_MATCH))
-                .await
         {
-            return response;
+            return self.legacy_art_route(kind, tt, &url).await;
         }
         if method == Method::GET && path == "/v1/playlist.m3u" {
             let mut entries = match self.node() {
@@ -2239,46 +2239,107 @@ impl<N: Node> Api<N> {
             .is_some_and(|flag| flag())
     }
 
-    async fn legacy_art_route(
+    /// Privacy modes have no clearnet fallback: answer with the art's `/v1/art` address, which
+    /// waits for the peers, or with `missing` when no hash is known.
+    async fn p2p_art_redirect(
         &self,
-        kind: &str,
+        meta: Option<&crate::node::meta::MetaStore>,
+        kind: Art,
         tt: &str,
-        if_none_match: Option<&HeaderValue>,
-    ) -> Option<Response<Body>> {
+        hint: &str,
+        missing: StatusCode,
+    ) -> Response<Body> {
+        let hash = if crate::meta_http::is_lower_hex64(hint) {
+            hint.to_owned()
+        } else {
+            crate::meta_http::title_art_hash(meta, kind, tt, false).await
+        };
+        let location = if hash.is_empty() {
+            None
+        } else {
+            HeaderValue::from_str(&format!("/v1/art/{hash}")).ok()
+        };
+        let mut response = Response::new(empty_body());
+        cors(response.headers_mut());
+        let Some(location) = location else {
+            *response.status_mut() = missing;
+            return response;
+        };
+        *response.status_mut() = StatusCode::FOUND;
+        let headers = response.headers_mut();
+        headers.insert(header::LOCATION, location);
+        headers.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static(LEGACY_ART_CACHE_CONTROL),
+        );
+        response
+    }
+
+    /// `/v1/(poster|backdrop|logo)/<tt>`: the title's P2P art when this device holds the bytes,
+    /// else the clearnet art. Privacy modes never reach the clearnet.
+    async fn legacy_art_route(&self, kind: Art, tt: &str, url: &Url) -> Response<Body> {
+        let missing = if query(url, "optional").as_deref() == Some("1") {
+            StatusCode::NO_CONTENT
+        } else {
+            StatusCode::NOT_FOUND
+        };
+        let hint = query(url, "hash").unwrap_or_default();
         let node = self.node();
         let meta = node.as_ref().and_then(|n| n.meta());
-        let private_routing = node.as_ref().is_some_and(|n| n.private_routing());
-        let fallback_p2p = self.fallback_p2p_only();
-        let has_lookup = self.options.poster.is_some() || self.options.backdrop.is_some();
-        if meta.is_none() && !has_lookup && !private_routing && !fallback_p2p {
-            return None;
+        let meta = meta.as_deref();
+        // The privacy settings can change while a lookup runs, so each step reads them again.
+        let blocked = || {
+            crate::meta_http::is_clearnet_meta_blocked(
+                node.as_ref().is_some_and(|n| n.private_routing()),
+                meta,
+                self.fallback_p2p_only(),
+            )
+        };
+        if blocked() {
+            return self.p2p_art_redirect(meta, kind, tt, &hint, missing).await;
         }
-        let is_backdrop = kind == "backdrop";
-        match crate::meta_http::try_serve_p2p_art(
-            meta.as_ref(),
-            tt,
-            is_backdrop,
-            private_routing,
-            fallback_p2p,
-            if_none_match,
-        )
-        .await
-        {
-            crate::meta_http::P2pArtResult::Served(response) => return Some(response),
-            crate::meta_http::P2pArtResult::NotFound { fail_closed: true } => {
-                return Some(error_response(StatusCode::NOT_FOUND));
+        // The clearnet is allowed: serve the P2P art only when this device holds the bytes, so
+        // a title whose seeders are offline gets the clearnet copy at once.
+        if let Some(art) = crate::meta_http::title_art(meta, kind, tt, true, &hint).await {
+            let etag = HeaderValue::from_str(&format!("\"{}\"", art.hash)).ok();
+            let mime = HeaderValue::from_str(&art.mime)
+                .ok()
+                .filter(|mime| !mime.is_empty())
+                .unwrap_or_else(|| HeaderValue::from_static("image/webp"));
+            let len = art.bytes.len();
+            let mut response = full(Bytes::from(art.bytes));
+            let headers = response.headers_mut();
+            cors(headers);
+            headers.insert(header::CONTENT_TYPE, mime);
+            headers.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
+            headers.insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static(LEGACY_ART_CACHE_CONTROL),
+            );
+            headers.insert(
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            );
+            if let Some(etag) = etag {
+                headers.insert(header::ETAG, etag);
             }
-            crate::meta_http::P2pArtResult::NotFound { fail_closed: false } => {}
+            return response;
         }
-        let lookup = if is_backdrop {
-            &self.options.backdrop
-        } else {
-            &self.options.poster
+        if blocked() {
+            return self.p2p_art_redirect(meta, kind, tt, &hint, missing).await;
+        }
+        let lookup = match kind {
+            Art::Poster => &self.options.poster,
+            Art::Backdrop => &self.options.backdrop,
+            Art::Logo => &self.options.logo,
         };
         let art = match lookup {
             Some(lookup) => lookup(tt.to_owned()).await,
             None => None,
         };
+        if blocked() {
+            return self.p2p_art_redirect(meta, kind, tt, &hint, missing).await;
+        }
         if let Some(location) = art.as_deref()
             && let Some((mime, bytes)) = parse_data_url(location)
         {
@@ -2296,7 +2357,7 @@ impl<N: Node> Api<N> {
                 header::X_CONTENT_TYPE_OPTIONS,
                 HeaderValue::from_static("nosniff"),
             );
-            return Some(response);
+            return response;
         }
         let redirect = art.filter(|location| {
             is_http_link(location)
@@ -2307,7 +2368,7 @@ impl<N: Node> Api<N> {
         *response.status_mut() = if redirect.is_some() {
             StatusCode::FOUND
         } else {
-            StatusCode::NOT_FOUND
+            missing
         };
         let headers = response.headers_mut();
         cors(headers);
@@ -2320,7 +2381,7 @@ impl<N: Node> Api<N> {
                 HeaderValue::from_static("max-age=86400"),
             );
         }
-        Some(response)
+        response
     }
 
     async fn meta_route(
@@ -2872,6 +2933,20 @@ impl<N: Node> Api<N> {
             let type_hint = query(req.url, "type").unwrap_or_default();
             return Ok(Some(value(external.title_detail(&id, &type_hint).await?)?));
         }
+        if let Some(raw_id) = path.strip_prefix("/v1/catalog/similar/")
+            && !raw_id.is_empty()
+            && !raw_id.contains('/')
+        {
+            use crate::external::similar::{SimilarQuery, number_text};
+            let id = percent_decode(raw_id);
+            let number = |name: &str| number_text(query(req.url, name).as_deref());
+            let similar = SimilarQuery::new(
+                &query(req.url, "type").unwrap_or_default(),
+                number("skip"),
+                number("limit"),
+            );
+            return Ok(Some(value(external.similar_catalog(&id, similar).await?)?));
+        }
         Ok(None)
     }
     fn enrich_chromecast_play_body(&self, body: &mut Value) {
@@ -3346,13 +3421,16 @@ fn provider_call(path: &str) -> Option<(&str, ProviderCall)> {
     (!name.is_empty()).then_some((name, call))
 }
 
-/// `/v1/(poster|backdrop)/(tt` + five to ten digits + `)`.
-fn art_match(path: &str) -> Option<(&'static str, &str)> {
+const LEGACY_ART_CACHE_CONTROL: &str = "public, max-age=86400";
+
+/// `/v1/(poster|backdrop|logo)/(tt` + five to ten digits + `)`.
+fn art_match(path: &str) -> Option<(Art, &str)> {
     let tail = path.strip_prefix("/v1/")?;
     let (kind, id) = tail.split_once('/')?;
     let kind = match kind {
-        "poster" => "poster",
-        "backdrop" => "backdrop",
+        "poster" => Art::Poster,
+        "backdrop" => Art::Backdrop,
+        "logo" => Art::Logo,
         _ => return None,
     };
     crate::art::is_imdb_id(id).then_some((kind, id))

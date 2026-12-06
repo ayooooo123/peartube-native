@@ -533,6 +533,7 @@ impl ApiServerTrait<CoreNode> for LoopbackApi {
             blob,
             poster: Some(metahub("poster", "small")),
             backdrop: Some(metahub("background", "medium")),
+            logo: Some(metahub("logo", "medium")),
             extra_status: Some(extra_status(api_url.clone(), network)),
             on_sources_changed: Some(on_sources),
             p2p_only_metadata: Some({

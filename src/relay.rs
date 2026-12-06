@@ -391,6 +391,11 @@ impl Relay {
                     http::Art::Backdrop,
                     allow_private_urls,
                 )),
+                logo: Some(http::cinemeta_lookup_with(
+                    &cinemeta,
+                    http::Art::Logo,
+                    allow_private_urls,
+                )),
                 // Set when the node opens: its blob server binds loopback on a fresh port.
                 blob: None,
                 tls_ca: tls_ca.map(Into::into),
