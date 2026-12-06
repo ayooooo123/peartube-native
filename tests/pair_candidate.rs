@@ -1113,7 +1113,7 @@ async fn a_cancelled_qr_stops_working_at_once() {
 
     let old = tv.pair_start(candidate("Cancel TV")).await.expect("start");
     assert!(!tv.pair_cancel("cancelled").await.active);
-    connection(&phone, &tv.peer_key()).await;
+    let original = connection(&phone, &tv.peer_key()).await;
     let refused = within("the cancelled QR", phone.pair_accept(quick(&old)))
         .await
         .expect_err("a cancelled QR");
@@ -1188,6 +1188,11 @@ async fn a_cancelled_qr_stops_working_at_once() {
     within("the phone's dials", phone.net().swarm().flush())
         .await
         .expect("flush");
+    assert!(
+        !original.destroyed(),
+        "the phone keeps its first connection to the TV through both QR refusals, the accept \
+         and the lookups"
+    );
     let linked = within(
         "the phone's approve",
         phone.pair_approve(&accepted.request_id),

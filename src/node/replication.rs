@@ -6,7 +6,7 @@
 //! receives proactive opens for scopes it actually shares, and strict scopes (`search`, `meta:*`)
 //! refuse discovery-key probes for cores outside their allowed boundary.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
@@ -137,8 +137,9 @@ impl State {
         cur.to_owned()
     }
 
-    fn scopes_from_topics(&self, topics: &[[u8; 32]]) -> HashSet<String> {
-        let mut out = HashSet::new();
+    /// The scopes of `topics`, in name order, so that a grant goes in the same order each time.
+    fn scopes_from_topics(&self, topics: &[[u8; 32]]) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
         for topic in topics {
             if let Some(scopes) = self.topic_scopes.get(topic) {
                 for raw in scopes {
@@ -696,7 +697,7 @@ impl ScopedReplication {
         let conn_id = mux_id(mux);
         let effects: Vec<GrantEffects> = {
             let mut st = lock(&self.state);
-            let scopes: Vec<String> = st.scopes_from_topics(topics).into_iter().collect();
+            let scopes = st.scopes_from_topics(topics);
             let mut effects = Vec::new();
             for scope in &scopes {
                 let Some(conn) = st.conns.get_mut(&conn_id) else {
@@ -1227,8 +1228,9 @@ mod tests {
     }
 
     /// One grant that carries a strict scope and a shared one leaves the connection open to the
-    /// shared scope, whichever scope goes first. The order comes from a hash set, so the test
-    /// grants both on many new connections.
+    /// shared scope. Scopes go in name order, so the bucket goes before the meta scope: the
+    /// order in which a strictness check that ran before the scopes went in left the connection
+    /// strict.
     #[tokio::test]
     async fn a_grant_with_a_shared_scope_leaves_the_connection_not_strict() {
         let storage = tempfile::tempdir().expect("tempdir");
@@ -1240,20 +1242,18 @@ mod tests {
         let meta = [2u8; 32];
         replication.register_topic(shared, "bucket:ab");
         replication.register_topic(meta, "meta:cd");
-        for _ in 0..64 {
-            let (mux, _remote) = mux_pair();
-            let conn_id = replication.replicate_conn(&mux, &[]);
-            replication.grant_topics_on_conn(&mux, &[shared, meta]);
-            let strict = lock(&replication.state)
-                .conns
-                .get(&conn_id)
-                .map(|conn| conn.strict);
-            assert_eq!(
-                strict,
-                Some(false),
-                "a connection with a shared scope is not strict"
-            );
-        }
+        let (mux, _remote) = mux_pair();
+        let conn_id = replication.replicate_conn(&mux, &[]);
+        replication.grant_topics_on_conn(&mux, &[meta, shared]);
+        let strict = lock(&replication.state)
+            .conns
+            .get(&conn_id)
+            .map(|conn| conn.strict);
+        assert_eq!(
+            strict,
+            Some(false),
+            "a connection with a shared scope is not strict"
+        );
         replication.close();
     }
 }

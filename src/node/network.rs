@@ -47,8 +47,67 @@ pub const MAX_LOOKUPS: usize = 4;
 pub const MAX_EPHEMERAL_SOURCES: usize = 4;
 /// Opt-in coarse 256-bucket content discovery topics.
 pub const MAX_CONTENT_BUCKETS: usize = 16;
-/// Seconds before each new try of the topic lookups for an explicit peer that failed.
-const EXPLICIT_LOOKUP_RETRY_SECS: [u64; 2] = [10, 30];
+/// Pauses before each new try of the topic lookups for an explicit peer that got no answer.
+const EXPLICIT_LOOKUP_RETRIES: [Duration; 2] = [Duration::from_secs(10), Duration::from_secs(30)];
+/// How long a caller waits for one topic lookup before it goes on without the answer.
+const LOOKUP_WAIT: Duration = Duration::from_secs(5);
+
+/// One topic lookup that runs in its own task: the peers that announce the topic, or `None`
+/// when the lookup failed.
+type Lookup = tokio::task::JoinHandle<Option<HashSet<[u8; 32]>>>;
+
+/// The peers that announce `topic`, from one DHT lookup that runs to its own end; `None` when
+/// the lookup fails.
+async fn announcers_of(dht: HyperDhtHandle, topic: [u8; 32]) -> Option<HashSet<[u8; 32]>> {
+    let results = dht.lookup(topic).await.ok()?;
+    Some(
+        results
+            .into_iter()
+            .flat_map(|res| res.peers.into_iter().map(|peer| peer.public_key))
+            .collect(),
+    )
+}
+
+/// Runs a lookup for each topic in `pending` and gives each answer to `found`. It waits up to
+/// `wait` for one lookup and then goes on to the next topic, so a lookup that does not end
+/// holds up no other topic. After each pause in `retries`, it tries the topics that got no
+/// answer again: a lookup that failed starts again, and a lookup that is still running is
+/// waited for again, so a topic never has two lookups at once. A lookup that is still running
+/// after the last try ends on its own, and nobody reads its answer. The scan stops when `live`
+/// returns false.
+async fn scan_lookups(
+    mut pending: Vec<[u8; 32]>,
+    wait: Duration,
+    retries: impl IntoIterator<Item = Duration>,
+    mut live: impl FnMut() -> bool,
+    mut lookup: impl FnMut([u8; 32]) -> Lookup,
+    mut found: impl FnMut([u8; 32], HashSet<[u8; 32]>),
+) {
+    let mut running: HashMap<[u8; 32], Lookup> = HashMap::new();
+    let mut retries = retries.into_iter();
+    loop {
+        let mut unanswered = Vec::new();
+        for topic in pending {
+            if !live() {
+                return;
+            }
+            let mut current = running.remove(&topic).unwrap_or_else(|| lookup(topic));
+            match tokio::time::timeout(wait, &mut current).await {
+                Ok(Ok(Some(announcers))) => found(topic, announcers),
+                Ok(_) => unanswered.push(topic),
+                Err(_) => {
+                    running.insert(topic, current);
+                    unanswered.push(topic);
+                }
+            }
+        }
+        let Some(pause) = retries.next().filter(|_| !unanswered.is_empty()) else {
+            return;
+        };
+        pending = unanswered;
+        tokio::time::sleep(pause).await;
+    }
+}
 
 /// Coarse 256-bucket content discovery topic (`00`..`ff`), keyed by the first byte of a file's SHA-256.
 pub fn content_bucket_topic(sha256_hex: &str) -> Result<[u8; 32], String> {
@@ -735,18 +794,22 @@ impl ConnectionHandle {
     pub fn has_topic(&self, topic: &[u8; 32]) -> bool {
         lock(&self.0.topics).contains(topic)
     }
-    /// Records a later match, as hyperswarm's `peerInfo._topic` does. A closed connection records
-    /// nothing more.
-    pub(crate) fn add_topic(&self, topic: [u8; 32]) {
+    /// Records a later match, as hyperswarm's `peerInfo._topic` does, and returns whether the
+    /// connection is still open. A closed connection records nothing more.
+    pub(crate) fn add_topic(&self, topic: [u8; 32]) -> bool {
         let mut topics = lock(&self.0.topics);
-        if !self.0.closed.load(Ordering::Acquire) && !topics.contains(&topic) {
+        if self.0.closed.load(Ordering::Acquire) {
+            return false;
+        }
+        if !topics.contains(&topic) {
             topics.push(topic);
         }
+        true
     }
     /// Closes the connection when `topic` is the only topic that found its peer, as the app's
-    /// search and index cleanups do. The check and the close hold the lock that `add_topic`
-    /// takes, so a match that a lookup records at the same time either keeps the connection or
-    /// finds it closed.
+    /// search and index cleanups do. The check and the `closed` flag change under the lock that
+    /// `add_topic` takes, so a match that a lookup records at the same time either keeps the
+    /// connection or finds it closed. The close callback runs after the lock is released.
     pub fn close_if_only_topic(&self, topic: &[u8; 32]) -> bool {
         {
             let topics = lock(&self.0.topics);
@@ -2312,9 +2375,9 @@ impl Network {
     /// connects first carries no topics, so neither side would open the channels that they share.
     /// Each topic that this node looks up is looked up again here, once for each connection to
     /// an explicit peer, and the topic is recorded and its scope granted when the peer announces
-    /// it, as hyperswarm's `peerInfo.topics` would. A lookup that fails is tried again later.
-    /// peeroxide can report a lookup whose requests all failed as an empty result, and that
-    /// result is not tried again.
+    /// it, as hyperswarm's `peerInfo.topics` would. `scan_lookups` gives each lookup
+    /// `LOOKUP_WAIT` and tries the topics without an answer again later. peeroxide can report a
+    /// lookup whose requests all failed as an empty result, and that result is not tried again.
     fn grant_looked_up_topics(&self, connection: &ConnectionHandle) {
         if connection
             .0
@@ -2331,44 +2394,43 @@ impl Network {
         let peer = connection.0.peer;
         let state = Arc::downgrade(&connection.0);
         let weak = self.weak.clone();
-        tokio::spawn(async move {
-            let mut retries = EXPLICIT_LOOKUP_RETRY_SECS.into_iter();
-            loop {
-                let mut failed = Vec::new();
-                for topic in pending {
-                    let (Some(net), Some(connection)) =
-                        (weak.upgrade(), state.upgrade().map(ConnectionHandle))
-                    else {
-                        return;
-                    };
-                    if net.closing.load(Ordering::Acquire) || connection.destroyed() {
-                        return;
-                    }
-                    match net.announcers(topic).await {
-                        Some(announcers) if announcers.contains(&peer) => {
-                            net.grant_late_topic(&connection, topic);
-                        }
-                        Some(_) => {}
-                        None => failed.push(topic),
-                    }
-                }
-                let Some(secs) = retries.next().filter(|_| !failed.is_empty()) else {
-                    return;
-                };
-                pending = failed;
-                tokio::time::sleep(Duration::from_secs(secs)).await;
+        let dht = self.dht.clone();
+        let live = {
+            let (weak, state) = (weak.clone(), state.clone());
+            move || {
+                weak.upgrade()
+                    .is_some_and(|net| !net.closing.load(Ordering::Acquire))
+                    && state
+                        .upgrade()
+                        .is_some_and(|state| !ConnectionHandle(state).destroyed())
             }
-        });
+        };
+        tokio::spawn(scan_lookups(
+            pending,
+            LOOKUP_WAIT,
+            EXPLICIT_LOOKUP_RETRIES,
+            live,
+            move |topic| tokio::spawn(announcers_of(dht.clone(), topic)),
+            move |topic, announcers| {
+                if announcers.contains(&peer)
+                    && let (Some(net), Some(state)) = (weak.upgrade(), state.upgrade())
+                {
+                    net.grant_late_topic(&ConnectionHandle(state), topic);
+                }
+            },
+        ));
     }
 
     /// A lookup found `connection`'s peer on `topic` after the connection opened. Record the
     /// topic, as hyperswarm's `peerInfo._topic` does, so that the search and index cleanups see
     /// it, and open its scope on the connection. A topic that is already recorded still gets
     /// the grant: its scope may have come back since the first match (a leave, then a new join).
+    /// A connection that a cleanup closed gets neither, though its mux can stay open.
     fn grant_late_topic(&self, connection: &ConnectionHandle, topic: [u8; 32]) {
-        connection.add_topic(topic);
-        self.replication
-            .grant_topics_on_conn(connection.mux(), &[topic]);
+        if connection.add_topic(topic) {
+            self.replication
+                .grant_topics_on_conn(connection.mux(), &[topic]);
+        }
     }
 
     /// The public topics that this node looks up: its overlays, the titles that it looks up and
@@ -2387,17 +2449,13 @@ impl Network {
         topics
     }
 
-    /// The peers that announce `topic`, from one DHT lookup; `None` when the lookup fails. The
-    /// lookup runs to its own end: the DHT finishes a query whose caller stopped waiting, so a
-    /// timeout here would only start a second query for the same topic on the next try.
+    /// The peers that announce `topic`, from one DHT lookup; `None` when the lookup fails or
+    /// does not end within `LOOKUP_WAIT`.
     async fn announcers(&self, topic: [u8; 32]) -> Option<HashSet<[u8; 32]>> {
-        let results = self.dht.lookup(topic).await.ok()?;
-        Some(
-            results
-                .into_iter()
-                .flat_map(|res| res.peers.into_iter().map(|peer| peer.public_key))
-                .collect(),
-        )
+        tokio::time::timeout(LOOKUP_WAIT, announcers_of(self.dht.clone(), topic))
+            .await
+            .ok()
+            .flatten()
     }
 
     pub fn inflight_range(&self) -> Option<(u32, u32)> {
@@ -2898,6 +2956,35 @@ mod tests {
             .expect("the fallback task")
     }
 
+    /// Closes `network`, and fails the test when the close stalls.
+    async fn close_within(network: &Network) {
+        tokio::time::timeout(Duration::from_secs(10), network.close())
+            .await
+            .expect("the network closes");
+    }
+
+    /// A connection that `network`'s replication serves, as `accept` attaches one, with the
+    /// remote mux that keeps it open.
+    fn scoped_test_conn(
+        network: &Network,
+        peer: [u8; 32],
+        topics: Vec<[u8; 32]>,
+    ) -> (ConnectionHandle, Mux) {
+        let ((ar, aw), (br, bw)) = protomux::memory::duplex(64);
+        let mux = Mux::new(
+            ar,
+            aw,
+            StreamInfo {
+                is_initiator: true,
+                ..StreamInfo::default()
+            },
+        );
+        let remote = Mux::new(br, bw, StreamInfo::default());
+        let conn = ConnectionHandle::for_test(peer, mux, false, topics);
+        network.replication.replicate_conn(conn.mux(), &[]);
+        (conn, remote)
+    }
+
     /// A `leave_peer` cancels the deferred public dial of an earlier LAN-first join, through the
     /// public API, also when a new join names the peer again before that dial is due.
     #[tokio::test]
@@ -2933,7 +3020,7 @@ mod tests {
         );
         assert!(lock(&network.explicit_peers).contains_key(&peer));
 
-        network.close().await;
+        close_within(&network).await;
     }
 
     /// A topic that a lookup matched while no scope was registered for it gets its scope at the
@@ -2941,18 +3028,7 @@ mod tests {
     #[tokio::test]
     async fn a_recorded_topic_gets_its_scope_at_the_next_match() {
         let (network, _storage, _blackhole) = open_blackholed().await;
-        let ((ar, aw), (br, bw)) = protomux::memory::duplex(64);
-        let mux = Mux::new(
-            ar,
-            aw,
-            StreamInfo {
-                is_initiator: true,
-                ..StreamInfo::default()
-            },
-        );
-        let _remote = Mux::new(br, bw, StreamInfo::default());
-        let conn = ConnectionHandle::for_test([66u8; 32], mux, false, Vec::new());
-        network.replication.replicate_conn(conn.mux(), &[]);
+        let (conn, _remote) = scoped_test_conn(&network, [66u8; 32], Vec::new());
         let topic = [77u8; 32];
 
         network.grant_late_topic(&conn, topic);
@@ -2966,7 +3042,101 @@ mod tests {
             "the next match grants the scope that came back"
         );
 
-        network.close().await;
+        close_within(&network).await;
+    }
+
+    /// A cleanup that closes a connection first wins: a lookup that matches the connection
+    /// later records no topic and grants no scope on its mux, which stays open on a public
+    /// connection.
+    #[tokio::test]
+    async fn a_closed_connection_gets_no_late_scope() {
+        let (network, _storage, _blackhole) = open_blackholed().await;
+        let found_by = [88u8; 32];
+        let (conn, _remote) = scoped_test_conn(&network, [67u8; 32], vec![found_by]);
+        let topic = [77u8; 32];
+        network.replication.register_topic(topic, "bucket:ab");
+
+        assert!(
+            conn.close_if_only_topic(&found_by),
+            "the cleanup closes the connection"
+        );
+        network.grant_late_topic(&conn, topic);
+        assert!(!conn.has_topic(&topic));
+        assert!(
+            !network.replication.conn_has_scope(conn.mux(), "bucket:ab"),
+            "a closed connection gets no late scope"
+        );
+
+        close_within(&network).await;
+    }
+
+    /// The scan of an explicit peer's topics: a lookup that does not end holds up no other
+    /// topic, a lookup that ends after the wait counts at the next try with no second lookup,
+    /// and a lookup that keeps failing stops after the last try.
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_lookup_holds_up_no_other_topic_and_none_runs_twice() {
+        let peer = [9u8; 32];
+        let (stalled, slow, failing, quick) = ([1u8; 32], [2u8; 32], [3u8; 32], [4u8; 32]);
+        let started: Arc<Mutex<HashMap<[u8; 32], usize>>> = Arc::default();
+        let found: Arc<Mutex<Vec<([u8; 32], Duration)>>> = Arc::default();
+        let begin = tokio::time::Instant::now();
+        let scan = scan_lookups(
+            vec![stalled, slow, failing, quick],
+            LOOKUP_WAIT,
+            EXPLICIT_LOOKUP_RETRIES,
+            || true,
+            {
+                let started = started.clone();
+                move |topic| {
+                    *lock(&started).entry(topic).or_default() += 1;
+                    tokio::spawn(async move {
+                        if topic == stalled {
+                            std::future::pending::<()>().await;
+                        }
+                        if topic == slow {
+                            tokio::time::sleep(LOOKUP_WAIT * 2).await;
+                        }
+                        (topic != failing).then(|| HashSet::from([peer]))
+                    })
+                }
+            },
+            {
+                let found = found.clone();
+                move |topic, announcers: HashSet<[u8; 32]>| {
+                    if announcers.contains(&peer) {
+                        lock(&found).push((topic, begin.elapsed()));
+                    }
+                }
+            },
+        );
+        tokio::time::timeout(Duration::from_secs(600), scan)
+            .await
+            .expect("the scan ends");
+
+        let found = lock(&found).clone();
+        let topics: Vec<[u8; 32]> = found.iter().map(|(topic, _)| *topic).collect();
+        assert_eq!(
+            topics,
+            vec![quick, slow],
+            "the quick lookup counts at the first try, the slow one at the next"
+        );
+        assert!(
+            found[0].1 < LOOKUP_WAIT * 3,
+            "the stalled and the slow lookups held up the quick one for one wait each, not more"
+        );
+        let started = lock(&started).clone();
+        assert_eq!(
+            started.get(&stalled),
+            Some(&1),
+            "a running lookup is not started again"
+        );
+        assert_eq!(started.get(&slow), Some(&1));
+        assert_eq!(
+            started.get(&failing),
+            Some(&3),
+            "a failing lookup gets the first try and two more"
+        );
+        assert_eq!(started.get(&quick), Some(&1));
     }
 
     #[tokio::test]
