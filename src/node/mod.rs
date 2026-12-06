@@ -273,6 +273,10 @@ pub trait Node: Send + Sync + 'static {
     fn on_account_change(&self) -> watch::Receiver<u64> {
         watch::channel(0u64).1
     }
+    /// `node.onVaultUnlock`: the value changes on each vault unlock. A node without a vault never changes it.
+    fn on_vault_unlock(&self) -> watch::Receiver<u64> {
+        watch::channel(0u64).1
+    }
     fn pair_start(
         &self,
         _opts: PairStartOptions,

@@ -544,6 +544,8 @@ pub struct Shared {
     pub access_keys: Mutex<Map<String, Value>>,
     pub handle: ChannelHandle,
     pub changes: Mutex<Option<watch::Sender<u64>>>,
+    /// Counts the vault unlocks. Each one wakes the `on_vault_unlock` receivers.
+    pub vault_unlocks: watch::Sender<u64>,
     pub primary_alias: Mutex<String>,
     pub close_started: Mutex<bool>,
     pub swarm_cell: OnceLock<NetworkSwarm>,
@@ -1279,6 +1281,7 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
         access_keys: Mutex::new(Map::new()),
         handle: handle.clone(),
         changes: Mutex::new(None),
+        vault_unlocks: watch::channel(0u64).0,
         primary_alias: Mutex::new(String::new()),
         close_started: Mutex::new(false),
         swarm_cell: OnceLock::new(),
@@ -3161,6 +3164,9 @@ impl Node for CoreNode {
         if let Some(account) = self.inner.account.get() {
             account.on_vault_unlock(&res.pending).await;
         }
+        self.inner
+            .vault_unlocks
+            .send_modify(|count| *count = count.wrapping_add(1));
         Ok(res)
     }
 
@@ -3255,6 +3261,10 @@ impl Node for CoreNode {
             .get()
             .map(|account| account.onchange())
             .unwrap_or_else(|| watch::channel(0u64).1)
+    }
+
+    fn on_vault_unlock(&self) -> watch::Receiver<u64> {
+        self.inner.vault_unlocks.subscribe()
     }
 
     async fn pair_start(&self, opts: PairStartOptions) -> Result<PairStatus, String> {

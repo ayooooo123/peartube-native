@@ -200,6 +200,8 @@ pub trait Acquirer: Send + Sync {
     fn get(&self, id: &str) -> Value;
     /// The cancel result, or `null`.
     fn cancel(&self, id: &str) -> Value;
+    /// `acquirer.kick?.()`: end the wait of every failed announce. An acquirer without one does nothing.
+    fn kick(&self) {}
 }
 
 /// `state.mirror`: the plugin host behind `/v1/plugins`, `/v1/mirror` and `/v1/providers`, whose
@@ -1829,6 +1831,9 @@ impl<N: Node> Api<N> {
             }));
         }
         if *method == Method::POST && path == "/v1/jobs/resume" {
+            if let Some(acquirer) = &self.options.acquirer {
+                acquirer.kick();
+            }
             let resumed = self
                 .options
                 .mirror

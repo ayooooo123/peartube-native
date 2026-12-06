@@ -1710,6 +1710,12 @@ impl http::Acquirer for AcquirerBridge {
             .and_then(|a| a.cancel(id))
             .unwrap_or(Value::Null)
     }
+
+    fn kick(&self) {
+        if let Some(acquirer) = self.current() {
+            acquirer.kick();
+        }
+    }
 }
 
 /// `acquirer.add({ id, title, source, channel, private, music })` from the API's JSON.

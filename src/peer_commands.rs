@@ -303,12 +303,15 @@ impl PeerCommands {
                 Err("Job not found".into())
             }
             "jobs.resume" => {
-                let woken = opts
+                if let Some(acquirer) = opts.acquirer.as_ref() {
+                    acquirer.kick();
+                }
+                let resumed = opts
                     .mirror
                     .as_ref()
                     .map(|m| m.wake_provider_jobs())
                     .unwrap_or(0);
-                Ok(json!({ "ok": true, "woken": woken }))
+                Ok(json!({ "resumed": resumed }))
             }
 
             "plugins.list" => {
