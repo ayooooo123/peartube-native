@@ -1490,6 +1490,61 @@ async fn an_announcing_job_restores_and_finishes() {
     assert_eq!(trace["saved"][0]["hashBytes"], 0);
 }
 
+/// A reloaded `announcing` job starts with `retryAt` 0 (app #734). The backoff timer that wrote the old value
+/// ended with its process, and the app's `next()` hides an announcing job while `retryAt` is in the future.
+#[tokio::test]
+async fn a_reloaded_announcing_job_drops_the_old_backoff() {
+    let announce = json!({
+        "type": "announce", "id": "imdb:tt4444444", "title": "Seeded", "size": 4,
+        "sha256": "a".repeat(64), "blobs": "AAAA",
+        "blob": {"blockOffset": 0, "blockLength": 1, "byteOffset": 0, "byteLength": 4}
+    });
+    let stale = NOW + 60_000;
+    // Saved as `announcing`, its source already dropped.
+    let mut announcing = seeded_job(
+        "cccccccc-0000-4000-8000-000000000005",
+        "announcing",
+        "video:announced",
+        false,
+    );
+    announcing["source"] = Value::Null;
+    announcing["announce"] = announce.clone();
+    announcing["retryAt"] = json!(stale);
+    // Saved as `running` with a durable announce: the reload makes it `announcing`.
+    let mut interrupted = seeded_job(
+        "cccccccc-0000-4000-8000-000000000006",
+        "running",
+        "video:interrupted",
+        false,
+    );
+    interrupted["announce"] = announce;
+    interrupted["retryAt"] = json!(stale);
+    let harness = Harness::with_jobs(
+        AcquirePath::Acquirer,
+        Some(json!([announcing, interrupted])),
+    );
+
+    // No await yet: this is the state the reload left, before a job ran to `done`.
+    let listed = harness.acquirer.as_ref().unwrap().list();
+    assert_eq!(listed.len(), 2);
+    for job in &listed {
+        assert_eq!(job["status"], "announcing", "{job}");
+        assert_eq!(job["retryAt"], 0, "{job}");
+    }
+    let saved = saved_jobs(&harness);
+    assert_eq!(saved.len(), 2);
+    for job in &saved {
+        assert_eq!(job["retryAt"], 0, "{job}");
+    }
+
+    tokio::time::timeout(Duration::from_secs(10), settle(&harness))
+        .await
+        .expect("both announces finish");
+    let trace = harness.trace();
+    assert_eq!(trace["list"][0]["status"], "done");
+    assert_eq!(trace["list"][1]["status"], "done");
+}
+
 /// A job with neither an announce nor a source can never run: it fails, drops its half-written core and does
 /// not leave the acquirer waiting on it.
 #[tokio::test]

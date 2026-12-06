@@ -18,6 +18,7 @@ use crate::node::meta_helpers::{CacheLocalDetailInput, CacheLocalMetaInput};
 use crate::protocol::{encode_uri_component, js_number, js_trim, truncate_utf16};
 
 use super::http_client::{HttpFetchOptions, http_fetch_bytes, http_json};
+use super::similar_score::truthy;
 use super::{ExternalError, ExternalMeta, ExternalNode, ExternalSettings, NodeGetter, lock};
 
 const CATALOG_TTL: Duration = Duration::from_secs(10 * 60);
@@ -339,6 +340,61 @@ fn normalize_episodes(videos: Option<&Value>) -> Vec<RawEpisode> {
     }
     out.sort_by(|a, b| a.season.cmp(&b.season).then(a.episode.cmp(&b.episode)));
     out
+}
+
+/// One Cinemeta `meta/<type>/<id>.json` reply, as a title lookup counts it (the app's `titleDetail`).
+enum TitleReply<'a> {
+    /// A meta object with a name.
+    Meta(&'a Value),
+    /// Cinemeta does not know the title: `404`, or `200` with `{}`, `{ "meta": null }` or a meta without a name.
+    Miss,
+    /// Not an answer about the title: another status, a body that is not a JSON object, an error envelope, or
+    /// a meta that is not an object. The text names the reason in the `502`.
+    Failed(String),
+}
+
+fn title_reply(status: u16, data: Option<&Value>) -> TitleReply<'_> {
+    if status == 404 {
+        return TitleReply::Miss;
+    }
+    let Some(reply) = data.and_then(Value::as_object).filter(|_| status == 200) else {
+        let shape = if data.is_some_and(truthy) {
+            "not a JSON object"
+        } else {
+            "no JSON body"
+        };
+        return TitleReply::Failed(format!("HTTP {status}, {shape}"));
+    };
+    if let Some(error) = reply.get("error").filter(|error| !error.is_null()) {
+        return TitleReply::Failed(format!("error reply: {}", json_head(error)));
+    }
+    let Some(meta) = reply.get("meta") else {
+        return if reply.is_empty() {
+            TitleReply::Miss
+        } else {
+            TitleReply::Failed(format!("malformed reply: {}", json_head(reply)))
+        };
+    };
+    if meta.is_null() {
+        return TitleReply::Miss;
+    }
+    if !meta.is_object() {
+        return TitleReply::Failed("malformed reply: meta is not an object".to_owned());
+    }
+    let named = meta
+        .get("name")
+        .and_then(Value::as_str)
+        .is_some_and(|name| !name.is_empty());
+    if named {
+        TitleReply::Meta(meta)
+    } else {
+        TitleReply::Miss
+    }
+}
+
+/// `JSON.stringify(value).slice(0, 120)`: the start of a reply, for an error text.
+fn json_head(value: &impl Serialize) -> String {
+    truncate_utf16(&serde_json::to_string(value).unwrap_or_default(), 120)
 }
 
 fn parse_library_entry_id(id: &str) -> Option<(String, Option<String>)> {
@@ -1084,6 +1140,9 @@ impl CatalogService {
             }
         }
 
+        // Absence (a 404, or a reply with no named meta) is "not found". A failed lookup is not: when no
+        // source answered, it stays an error (502), so that `?optional=1` cannot hide an outage.
+        let mut failure: Option<String> = None;
         // Without a P2P detail the title still needs its cast, synopsis and episodes.
         let needs_enrich = p2p_detail.is_none()
             || meta
@@ -1097,7 +1156,7 @@ impl CatalogService {
                 ["movie", "series"]
             };
             for t in types {
-                let res = http_json(
+                let res = match http_json(
                     &format!("{base}/meta/{t}/{imdb_id}.json"),
                     HttpFetchOptions {
                         timeout_ms: 10_000,
@@ -1106,21 +1165,23 @@ impl CatalogService {
                     },
                 )
                 .await
-                .ok();
-                let Some(m) = res
-                    .as_ref()
-                    .filter(|r| r.status == 200)
-                    .and_then(|r| r.data.as_ref())
-                    .and_then(|d| d.get("meta"))
-                    .filter(|m| {
-                        m.get("name")
-                            .and_then(Value::as_str)
-                            .is_some_and(|n| !n.is_empty())
-                    })
-                else {
-                    continue;
+                {
+                    Ok(res) => res,
+                    Err(err) => {
+                        failure = Some(err.message);
+                        continue;
+                    }
+                };
+                let m = match title_reply(res.status, res.data.as_ref()) {
+                    TitleReply::Meta(m) => m,
+                    TitleReply::Miss => continue,
+                    TitleReply::Failed(detail) => {
+                        failure = Some(detail);
+                        continue;
+                    }
                 };
                 let Some(norm) = normalize_catalog_item(m, t) else {
+                    failure = Some("malformed reply: meta has no valid IMDb id".to_owned());
                     continue;
                 };
                 let cast = m
@@ -1206,7 +1267,12 @@ impl CatalogService {
         }
 
         let Some(meta) = meta else {
-            return Err(ExternalError::not_found("Title metadata not found"));
+            return Err(match failure {
+                Some(failure) => {
+                    ExternalError::bad_gateway(format!("Title metadata source failed: {failure}"))
+                }
+                None => ExternalError::not_found("Title metadata not found"),
+            });
         };
 
         let episodes = meta
@@ -1495,21 +1561,8 @@ mod tests {
         assert_eq!(detail.episodes[1].episode, 2);
         assert!(!detail.episodes[1].in_library);
 
-        // Stop mock server; second call must hit cache without network
-        handle.abort();
-        let before = hits.load(Ordering::Relaxed);
-        let browse_cached = svc
-            .browse(CatalogBrowseQuery::default(), Some(&node), &settings)
-            .await;
-        let detail_cached = svc
-            .title_detail("tt0903747", "series", Some(&node), &settings)
-            .await
-            .expect("cached detail");
-        assert_eq!(hits.load(Ordering::Relaxed), before);
-        assert_eq!(browse_cached.items.len(), 2);
-        assert_eq!(detail_cached.episodes.len(), 2);
-
-        // 400 and 404 cases
+        // 400 and 404 cases, while the source answers: its 404 is an absent title. A source that
+        // does not answer is a 502 (`tests/catalog_title_fixtures.rs`).
         assert_eq!(
             svc.title_detail("bad-id", "movie", Some(&node), &settings)
                 .await
@@ -1524,6 +1577,20 @@ mod tests {
                 .status,
             404
         );
+
+        // Stop mock server; second call must hit cache without network
+        handle.abort();
+        let before = hits.load(Ordering::Relaxed);
+        let browse_cached = svc
+            .browse(CatalogBrowseQuery::default(), Some(&node), &settings)
+            .await;
+        let detail_cached = svc
+            .title_detail("tt0903747", "series", Some(&node), &settings)
+            .await
+            .expect("cached detail");
+        assert_eq!(hits.load(Ordering::Relaxed), before);
+        assert_eq!(browse_cached.items.len(), 2);
+        assert_eq!(detail_cached.episodes.len(), 2);
     }
 
     #[tokio::test]

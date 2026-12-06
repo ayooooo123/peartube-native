@@ -870,7 +870,28 @@ impl<N: Node> Api<N> {
         }
 
         let restricted = is_write(&method) || is_owner_path(&path);
-        let payload = match self.route(&mut request).await {
+        // `?optional=1` on a title, as for art: a page that only adds details asks this way, and a title that
+        // no source knows is an empty answer (the app's `NO_CONTENT`), not a 404 in the browser console. Only
+        // the lookup's own 404 becomes 204. Without a catalog, `route` answers as for every other request.
+        let routed = if method == Method::GET
+            && query(&url, "optional").as_deref() == Some("1")
+            && let Some(id) = rest(&path, "/v1/catalog/title/")
+            && let Some(external) = &self.options.external
+        {
+            let type_hint = query(&url, "type").unwrap_or_default();
+            match external
+                .title_detail(&percent_decode(&id), &type_hint)
+                .await
+            {
+                Err(error) if error.status == 404 => {
+                    return error_response(StatusCode::NO_CONTENT);
+                }
+                detail => detail.map_err(HttpError::from).and_then(value).map(Some),
+            }
+        } else {
+            self.route(&mut request).await
+        };
+        let payload = match routed {
             Ok(Some(Value::Null)) | Ok(None) => {
                 (StatusCode::NOT_FOUND, json!({"error": "not found"}))
             }
@@ -2926,10 +2947,8 @@ impl<N: Node> Api<N> {
             };
             return Ok(Some(value(external.browse_catalog(browse).await)?));
         }
-        if let Some(raw_id) = path.strip_prefix("/v1/catalog/title/")
-            && !raw_id.is_empty()
-        {
-            let id = percent_decode(raw_id);
+        if let Some(raw_id) = rest(path, "/v1/catalog/title/") {
+            let id = percent_decode(&raw_id);
             let type_hint = query(req.url, "type").unwrap_or_default();
             return Ok(Some(value(external.title_detail(&id, &type_hint).await?)?));
         }

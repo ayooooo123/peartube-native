@@ -2392,6 +2392,10 @@ where
                     JobStatus::Queued
                 };
             }
+            // `retryAt` is a backoff timer of the process that wrote it, and that timer ended with it.
+            if job.status == JobStatus::Announcing {
+                job.extra.insert("retryAt".into(), json!(0));
+            }
         }
         let concurrency = opts.concurrency;
         let acquirer = Self {

@@ -31,6 +31,7 @@ const sources = [
   { file: 'art-identify-reference.json', script: 'fixtures/gen/art-identify.mjs' },
   { file: 'blobs-reference.json', script: 'tests/js/blobs-fixtures.mjs', stdout: true },
   { file: 'cast-reference.json', script: 'tests/js/cast-fixtures.mjs', stdout: true },
+  { file: 'catalog-title-reference.json', script: 'fixtures/gen/catalog-title.mjs' },
   { file: 'control-wire-reference.json', script: 'fixtures/gen/control-wire.mjs', stdout: true },
   { file: 'hiverelay-reference.json', script: 'fixtures/gen/hiverelay.mjs' },
   { file: 'http-reference.json', script: 'fixtures/gen/http.mjs' },
