@@ -108,6 +108,9 @@ where
         "castControl" => app.cast_control(params).await,
         "castStop" => app.cast_stop(params).await,
         "receiverStart" => value(app.receiver_start(decode(params)?).await),
+        "registerExternalLegacyDirs" => {
+            value(app.register_external_legacy_dirs(decode(params)?).await)
+        }
         "receiverReportState" => app.receiver_report_state(params).await,
         "openUri" => value(app.open_uri(decode(params)?).await),
         other => Err(format!("Unknown method {other}")),
