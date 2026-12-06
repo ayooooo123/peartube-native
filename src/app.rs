@@ -874,6 +874,19 @@ where
                 Ok(())
             };
         };
+        let config_storage = self
+            .cast_storage
+            .as_deref()
+            .filter(|dir| !dir.is_empty())
+            .map(std::path::PathBuf::from);
+        let legacy_dirs = self
+            .cast_peer_storage
+            .as_deref()
+            .filter(|dir| !dir.is_empty())
+            .map(std::path::PathBuf::from)
+            .into_iter()
+            .collect();
+        api_factory.set_external_storage(config_storage, legacy_dirs);
         let events = self.events.clone();
         let on_sources = Arc::new(move |list: Vec<Source>| {
             let _ = events.send(AppEvent::Sources {

@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use futures_util::future::BoxFuture;
@@ -220,6 +221,33 @@ struct RunningApi {
 
 type LiveApiHook = Arc<dyn Fn(Option<Arc<Api<CoreNode>>>, Option<Arc<CoreNode>>) + Send + Sync>;
 
+#[derive(Default)]
+struct ExternalStorageConfig {
+    config_dir: Option<PathBuf>,
+    legacy_dirs: Vec<PathBuf>,
+}
+
+fn resolve_external_storage(
+    configured: &ExternalStorageConfig,
+    node_storage: &Path,
+) -> (PathBuf, Vec<PathBuf>) {
+    let config_dir = configured
+        .config_dir
+        .clone()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| node_storage.to_path_buf());
+    let mut legacy = Vec::new();
+    if node_storage != config_dir.as_path() {
+        legacy.push(node_storage.to_path_buf());
+    }
+    for dir in &configured.legacy_dirs {
+        if !dir.as_os_str().is_empty() && *dir != config_dir && !legacy.contains(dir) {
+            legacy.push(dir.clone());
+        }
+    }
+    (config_dir, legacy)
+}
+
 /// `createApi` + `listenLoopback`: the loopback HTTP service over the node the worker opened.
 ///
 /// Every device runs the full peer HTTP API locally — `ubit` link identification and acquisition,
@@ -234,6 +262,8 @@ pub struct LoopbackApi {
     /// When `true`, skips binding any TCP socket at startup and reports [`VIRTUAL_IPC_API_URL`],
     /// binding an ephemeral HTTP bridge only on demand (external/discover proxy or Chromecast).
     lazy_http: bool,
+    /// Stable internal storage pinning `external-providers.json` across node storage switches.
+    external_storage: Mutex<ExternalStorageConfig>,
     /// Optional hook notified when the peer API / CoreNode opens or closes (used by HRPC IPC).
     on_live: Option<LiveApiHook>,
     /// The server, acquirer, and mirror host this adapter started; `start` replaces them.
@@ -251,6 +281,7 @@ impl LoopbackApi {
         Self {
             preferred,
             lazy_http: false,
+            external_storage: Mutex::new(ExternalStorageConfig::default()),
             on_live: None,
             running: Mutex::new(None),
         }
@@ -260,6 +291,7 @@ impl LoopbackApi {
         Self {
             preferred,
             lazy_http: false,
+            external_storage: Mutex::new(ExternalStorageConfig::default()),
             on_live: Some(hook),
             running: Mutex::new(None),
         }
@@ -269,6 +301,7 @@ impl LoopbackApi {
         Self {
             preferred: 0,
             lazy_http: true,
+            external_storage: Mutex::new(ExternalStorageConfig::default()),
             on_live: Some(hook),
             running: Mutex::new(None),
         }
@@ -407,34 +440,46 @@ impl ApiServerTrait<CoreNode> for LoopbackApi {
         let p2p_only_flag = Arc::new(std::sync::atomic::AtomicBool::new(
             p2p_only_meta || node.meta().p2p_only(),
         ));
-        let initial_torrent_cfg = ExternalStore::open(&storage).get().torrent;
+        let (external_config_dir, legacy_external_dirs) = {
+            let guard = self
+                .external_storage
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            resolve_external_storage(&guard, &storage)
+        };
+        let external_store =
+            ExternalStore::open_with_migration(&external_config_dir, &legacy_external_dirs);
+        let initial_torrent_cfg = external_store.get().torrent;
         let torrent_resolver =
             open_embedded_torrent_resolver(&storage, &initial_torrent_cfg, node.private_routing())
                 .await
                 .map_err(std::io::Error::other)?;
         let acquirer_slot: Arc<Mutex<Option<Acquirer<CoreNode>>>> = Arc::new(Mutex::new(None));
-        let external = ExternalHost::open(ExternalOptions {
-            storage: storage.clone(),
-            node: {
-                let node = node.clone();
-                Arc::new(move || {
-                    Some(Arc::new(CoreExternalNode(node.clone())) as Arc<dyn ExternalNode>)
-                })
+        let external = ExternalHost::open_with_store(
+            ExternalOptions {
+                storage: external_config_dir,
+                node: {
+                    let node = node.clone();
+                    Arc::new(move || {
+                        Some(Arc::new(CoreExternalNode(node.clone())) as Arc<dyn ExternalNode>)
+                    })
+                },
+                acquirer: {
+                    let slot = acquirer_slot.clone();
+                    Arc::new(move || {
+                        slot.lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone()
+                            .map(|a| Arc::new(CoreExternalAcquirer(a)) as Arc<dyn ExternalAcquirer>)
+                    })
+                },
+                settings: LiveExternalSettings::new(p2p_only_flag.clone(), CINEMETA_URL.to_owned()),
+                native_torrent_resolver: Some(torrent_resolver),
+                allow_private_urls: false,
+                onchange: Some(notify.clone()),
             },
-            acquirer: {
-                let slot = acquirer_slot.clone();
-                Arc::new(move || {
-                    slot.lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .clone()
-                        .map(|a| Arc::new(CoreExternalAcquirer(a)) as Arc<dyn ExternalAcquirer>)
-                })
-            },
-            settings: LiveExternalSettings::new(p2p_only_flag.clone(), CINEMETA_URL.to_owned()),
-            native_torrent_resolver: Some(torrent_resolver),
-            allow_private_urls: false,
-            onchange: Some(notify.clone()),
-        });
+            external_store,
+        );
 
         let acquirer = Acquirer::new(
             node.clone(),
@@ -714,6 +759,15 @@ impl ApiServerTrait<CoreNode> for LoopbackApi {
         Ok(Some(url))
     }
 
+    fn set_external_storage(&self, config_storage: Option<PathBuf>, legacy_dirs: Vec<PathBuf>) {
+        let mut guard = self
+            .external_storage
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        guard.config_dir = config_storage;
+        guard.legacy_dirs = legacy_dirs;
+    }
+
     fn notify(&self, event: &str) {
         if let Some(running) = self
             .running
@@ -764,5 +818,38 @@ impl ApiServerTrait<CoreNode> for LoopbackApi {
             running.acquirer.close();
             running.external.shutdown().await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn external_storage_pins_to_config_dir_and_dedupes_legacy_dirs() {
+        let node_dir = PathBuf::from("/usb/peer-seed");
+        let stable_dir = PathBuf::from("/data/app/no_backup/cast");
+        let prev_peer = PathBuf::from("/data/app/no_backup/cast/peer");
+
+        let (config_dir, legacy) = resolve_external_storage(
+            &ExternalStorageConfig {
+                config_dir: Some(stable_dir.clone()),
+                legacy_dirs: vec![
+                    node_dir.clone(),
+                    stable_dir.clone(),
+                    prev_peer.clone(),
+                    PathBuf::new(),
+                ],
+            },
+            &node_dir,
+        );
+        assert_eq!(config_dir, stable_dir);
+        assert_eq!(legacy, vec![node_dir.clone(), prev_peer]);
+
+        // Without a configured stable dir, falls back to node storage.
+        let (fallback_dir, fallback_legacy) =
+            resolve_external_storage(&ExternalStorageConfig::default(), &node_dir);
+        assert_eq!(fallback_dir, node_dir);
+        assert!(fallback_legacy.is_empty());
     }
 }

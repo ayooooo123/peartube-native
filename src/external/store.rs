@@ -919,6 +919,61 @@ fn merge_update(cur: &ExternalConfig, patch: &Value) -> Result<ExternalConfig, E
     Ok(next)
 }
 
+#[cfg(unix)]
+fn ignore_non_posix_chmod_error(res: std::io::Result<()>) -> std::io::Result<()> {
+    match res {
+        Ok(()) => Ok(()),
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::Unsupported
+            ) =>
+        {
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn load_config_file(file: &Path) -> Option<ExternalConfig> {
+    if !file.exists() {
+        return None;
+    }
+    let raw_text = fs::read_to_string(file).ok()?;
+    let raw_val = serde_json::from_str::<Value>(&raw_text).ok()?;
+    if !raw_val.is_object() {
+        return None;
+    }
+    merge_update(&ExternalConfig::default(), &raw_val).ok()
+}
+
+fn serialize_config(cfg: &ExternalConfig) -> Result<String, ExternalError> {
+    let mut json = serde_json::to_string_pretty(cfg)
+        .map_err(|e| ExternalError::new(500, format!("Serialize error: {e}")))?;
+    json.push('\n');
+    Ok(json)
+}
+
+fn migrate_from_legacy(
+    target_file: &Path,
+    storage_dir: &Path,
+    legacy_dirs: &[PathBuf],
+) -> Option<ExternalConfig> {
+    for legacy_dir in legacy_dirs {
+        if legacy_dir.as_os_str().is_empty() || legacy_dir.as_path() == storage_dir {
+            continue;
+        }
+        let legacy_file = legacy_dir.join("external-providers.json");
+        if let Some(migrated) = load_config_file(&legacy_file) {
+            if let Ok(json) = serialize_config(&migrated) {
+                let _ = write_atomic_0600(target_file, &json);
+            }
+            return Some(migrated);
+        }
+    }
+    None
+}
+
 fn write_atomic_0600(path: &Path, text: &str) -> Result<(), ExternalError> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
@@ -943,7 +998,9 @@ fn write_atomic_0600(path: &Path, text: &str) -> Result<(), ExternalError> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            handle.set_permissions(fs::Permissions::from_mode(0o600))?;
+            ignore_non_posix_chmod_error(
+                handle.set_permissions(fs::Permissions::from_mode(0o600)),
+            )?;
         }
         drop(handle);
         fs::rename(&tmp, path)
@@ -966,16 +1023,19 @@ pub struct ExternalStore {
 
 impl ExternalStore {
     pub fn open(storage: impl AsRef<Path>) -> Self {
-        let file = storage.as_ref().join("external-providers.json");
-        let mut state = ExternalConfig::default();
-        if file.exists()
-            && let Ok(raw_text) = fs::read_to_string(&file)
-            && let Ok(raw_val) = serde_json::from_str::<Value>(&raw_text)
-            && raw_val.is_object()
-            && let Ok(merged) = merge_update(&ExternalConfig::default(), &raw_val)
-        {
-            state = merged;
-        }
+        Self::open_with_migration(storage, &[])
+    }
+
+    pub fn open_with_migration(storage: impl AsRef<Path>, legacy_dirs: &[PathBuf]) -> Self {
+        let storage_dir = storage.as_ref();
+        let file = storage_dir.join("external-providers.json");
+        let state = if let Some(loaded) = load_config_file(&file) {
+            loaded
+        } else if !file.exists() {
+            migrate_from_legacy(&file, storage_dir, legacy_dirs).unwrap_or_default()
+        } else {
+            ExternalConfig::default()
+        };
         Self {
             file,
             state: Mutex::new(state),
@@ -1001,9 +1061,7 @@ impl ExternalStore {
         }
         let mut guard = lock(&self.state);
         let next = merge_update(&guard, patch)?;
-        let mut json = serde_json::to_string_pretty(&next)
-            .map_err(|e| ExternalError::new(500, format!("Serialize error: {e}")))?;
-        json.push('\n');
+        let json = serialize_config(&next)?;
         write_atomic_0600(&self.file, &json)?;
         *guard = next;
         Ok(redact_config(&guard))
@@ -1022,13 +1080,20 @@ impl ExternalStore {
         if remote_at > 0 && guard.updated_at > 0 && remote_at <= guard.updated_at {
             return false;
         }
-        let Ok(next) = merge_update(&ExternalConfig::default(), remote) else {
+        let Ok(mut next) = merge_update(&ExternalConfig::default(), remote) else {
             return false;
         };
-        let Ok(mut json) = serde_json::to_string_pretty(&next) else {
+        let clear_debrid = remote.get("clearDebrid") == Some(&Value::Bool(true));
+        let clear_indexers = remote.get("clearIndexers") == Some(&Value::Bool(true));
+        if !guard.debrid.is_empty() && next.debrid.is_empty() && !clear_debrid {
+            next.debrid = guard.debrid.clone();
+        }
+        if !guard.indexers.is_empty() && next.indexers.is_empty() && !clear_indexers {
+            next.indexers = guard.indexers.clone();
+        }
+        let Ok(json) = serialize_config(&next) else {
             return false;
         };
-        json.push('\n');
         if write_atomic_0600(&self.file, &json).is_err() {
             return false;
         }
@@ -1313,5 +1378,179 @@ mod tests {
         assert_eq!(non_torrent.debrid[0].priority, 0);
         assert_eq!(non_torrent.usenet.servers[0].port, 563);
         assert!(non_torrent.ranking.max_size_gb.abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn migrates_keys_from_legacy_node_storage_to_stable_dir_once() {
+        let stable_dir = tempfile::tempdir().expect("stable dir");
+        let legacy_peer_dir = tempfile::tempdir().expect("legacy peer dir");
+        let next_peer_dir = tempfile::tempdir().expect("next peer dir");
+
+        // Pre-fix keys lived inside switchable node storage (`peer_dir`).
+        let legacy_store = ExternalStore::open(legacy_peer_dir.path());
+        legacy_store
+            .update(&json!({
+                "tmdbApiKey": "tmdb-legacy-key",
+                "debrid": [{ "id": "tb1", "type": "torbox", "apiKey": "tb-secret-1234" }],
+                "indexers": [{
+                    "id": "ix1",
+                    "type": "torznab",
+                    "url": "https://ix.example",
+                    "apiKey": "ix-secret-5678"
+                }],
+                "updatedAt": 5000
+            }))
+            .expect("seed legacy store");
+
+        // First open pinned to stable dir migrates keys from legacy node storage.
+        let migrated = ExternalStore::open_with_migration(
+            stable_dir.path(),
+            &[legacy_peer_dir.path().to_path_buf()],
+        );
+        assert!(stable_dir.path().join("external-providers.json").exists());
+        assert_eq!(
+            migrated.file_path(),
+            stable_dir.path().join("external-providers.json")
+        );
+        let cfg = migrated.get();
+        assert_eq!(cfg.tmdb_api_key, "tmdb-legacy-key");
+        assert_eq!(cfg.debrid.len(), 1);
+        assert_eq!(cfg.debrid[0].provider_type, "torbox");
+        assert_eq!(cfg.debrid[0].api_key, "tb-secret-1234");
+        assert_eq!(cfg.indexers.len(), 1);
+        assert_eq!(cfg.indexers[0].api_key, "ix-secret-5678");
+        assert_eq!(cfg.updated_at, 5000);
+
+        // Switching node storage to a brand-new empty dir keeps keys from stable dir.
+        let after_switch = ExternalStore::open_with_migration(
+            stable_dir.path(),
+            &[next_peer_dir.path().to_path_buf()],
+        );
+        assert_eq!(after_switch.get().debrid[0].api_key, "tb-secret-1234");
+        assert_eq!(after_switch.get().indexers[0].api_key, "ix-secret-5678");
+
+        // Once stable dir has a config file, later legacy files never overwrite it.
+        after_switch
+            .update(&json!({
+                "debrid": [{ "id": "tb1", "type": "torbox", "apiKey": "tb-updated-9999" }]
+            }))
+            .expect("update stable store");
+        let reopened = ExternalStore::open_with_migration(
+            stable_dir.path(),
+            &[legacy_peer_dir.path().to_path_buf()],
+        );
+        assert_eq!(reopened.get().debrid[0].api_key, "tb-updated-9999");
+    }
+
+    #[test]
+    fn import_from_sync_preserves_local_providers_against_empty_remote_lists() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = ExternalStore::open(dir.path());
+        store
+            .update(&json!({
+                "allowExternalOverClearnet": false,
+                "tmdbApiKey": "tmdb-old",
+                "debrid": [{ "id": "tb1", "type": "torbox", "apiKey": "tb-secret-key" }],
+                "indexers": [{
+                    "id": "ix1",
+                    "type": "torznab",
+                    "url": "https://indexer.test",
+                    "apiKey": "ix-secret-key"
+                }],
+                "updatedAt": 1000
+            }))
+            .expect("seed local providers");
+
+        // Newer sync payload from a fresh device has empty debrid/indexers without deletion markers.
+        assert!(store.import_from_sync(&json!({
+            "allowExternalOverClearnet": true,
+            "tmdbApiKey": "tmdb-new",
+            "debrid": [],
+            "indexers": [],
+            "ranking": { "maxResolution": "1080p", "preferRemux": true },
+            "updatedAt": 2000
+        })));
+        let after = store.get();
+        assert!(after.allow_external_over_clearnet);
+        assert_eq!(after.tmdb_api_key, "tmdb-new");
+        assert_eq!(after.ranking.max_resolution, "1080p");
+        assert!(after.ranking.prefer_remux);
+        assert_eq!(after.updated_at, 2000);
+        assert_eq!(after.debrid.len(), 1);
+        assert_eq!(after.debrid[0].api_key, "tb-secret-key");
+        assert_eq!(after.indexers.len(), 1);
+        assert_eq!(after.indexers[0].api_key, "ix-secret-key");
+
+        // Reopening from disk confirms preserved providers were persisted.
+        let reopened = ExternalStore::open(dir.path());
+        assert_eq!(reopened.get().debrid[0].api_key, "tb-secret-key");
+        assert_eq!(reopened.get().indexers[0].api_key, "ix-secret-key");
+        assert_eq!(reopened.get().tmdb_api_key, "tmdb-new");
+
+        // Explicit deletion markers allow clearing debrid and indexers.
+        assert!(store.import_from_sync(&json!({
+            "debrid": [],
+            "indexers": [],
+            "clearDebrid": true,
+            "clearIndexers": true,
+            "updatedAt": 3000
+        })));
+        assert!(store.get().debrid.is_empty());
+        assert!(store.get().indexers.is_empty());
+    }
+
+    #[test]
+    fn write_atomic_0600_persists_cleanly_and_ignores_non_posix_chmod_errors() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("nested").join("external-providers.json");
+
+        write_atomic_0600(
+            &file,
+            "{\"debrid\":[{\"type\":\"torbox\",\"apiKey\":\"k1\"}]}\n",
+        )
+        .expect("initial atomic write");
+        write_atomic_0600(
+            &file,
+            "{\"debrid\":[{\"type\":\"torbox\",\"apiKey\":\"k2\"}]}\n",
+        )
+        .expect("overwrite atomic write");
+        let text = fs::read_to_string(&file).expect("read written file");
+        assert!(text.contains("\"k2\""));
+        assert!(!text.contains("\"k1\""));
+
+        // No leftover `.tmp.*` files remain after atomic rename.
+        let leftovers: Vec<_> = fs::read_dir(file.parent().expect("parent"))
+            .expect("read_dir")
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty());
+
+        #[cfg(unix)]
+        {
+            assert!(
+                ignore_non_posix_chmod_error(Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "EPERM on FUSE/FAT"
+                )))
+                .is_ok()
+            );
+            assert!(
+                ignore_non_posix_chmod_error(Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "ENOSYS on non-POSIX fs"
+                )))
+                .is_ok()
+            );
+            assert_eq!(
+                ignore_non_posix_chmod_error(Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "other io error"
+                )))
+                .expect_err("non-chmod error must propagate")
+                .kind(),
+                std::io::ErrorKind::InvalidInput
+            );
+        }
     }
 }

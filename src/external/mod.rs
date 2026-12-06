@@ -708,6 +708,10 @@ pub struct ExternalHost {
 impl ExternalHost {
     pub fn open(options: ExternalOptions) -> Arc<Self> {
         let store = ExternalStore::open(&options.storage);
+        Self::open_with_store(options, store)
+    }
+
+    pub fn open_with_store(options: ExternalOptions, store: ExternalStore) -> Arc<Self> {
         let torrent =
             TorrentAdapter::new(options.native_torrent_resolver, options.allow_private_urls);
         let catalog = CatalogService::new(options.allow_private_urls);
