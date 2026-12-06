@@ -995,7 +995,7 @@ fn ignore_non_posix_chmod_error(res: std::io::Result<()>) -> std::io::Result<()>
 
 enum ConfigFileState {
     Uninitialized,
-    Loaded(ExternalConfig),
+    Loaded(Box<ExternalConfig>),
     Corrupt,
 }
 
@@ -1035,7 +1035,7 @@ fn inspect_config_file(file: &Path) -> ConfigFileState {
         return ConfigFileState::Corrupt;
     }
     match merge_update(&ExternalConfig::default(), &raw_val, false) {
-        Ok(cfg) => ConfigFileState::Loaded(cfg),
+        Ok(cfg) => ConfigFileState::Loaded(Box::new(cfg)),
         Err(_) => ConfigFileState::Corrupt,
     }
 }
@@ -1061,7 +1061,7 @@ fn collect_legacy_candidates(storage_dir: &Path, legacy_dirs: &[PathBuf]) -> Vec
         if let ConfigFileState::Loaded(cfg) =
             inspect_config_file(&legacy_dir.join("external-providers.json"))
         {
-            candidates.push(cfg);
+            candidates.push(*cfg);
         }
     }
     candidates
@@ -1163,7 +1163,7 @@ impl ExternalStore {
     pub fn open(storage: impl AsRef<Path>) -> Self {
         let file = storage.as_ref().join("external-providers.json");
         let (state, has_primary) = match inspect_config_file(&file) {
-            ConfigFileState::Loaded(cfg) => (cfg, true),
+            ConfigFileState::Loaded(cfg) => (*cfg, true),
             ConfigFileState::Uninitialized | ConfigFileState::Corrupt => {
                 (ExternalConfig::default(), false)
             }
