@@ -52,9 +52,10 @@ const EXPLICIT_LOOKUP_RETRIES: [Duration; 2] = [Duration::from_secs(10), Duratio
 /// How long a caller waits for one topic lookup before it goes on without the answer.
 const LOOKUP_WAIT: Duration = Duration::from_secs(5);
 
-/// One topic lookup that runs in its own task: the peers that announce the topic, or `None`
-/// when the lookup failed.
-type Lookup = tokio::task::JoinHandle<Option<HashSet<[u8; 32]>>>;
+/// One topic lookup: the peers that announce the topic, or `None` when the lookup failed. The
+/// DHT runs the query in its own task, and the future only waits for the answer, so a lookup
+/// that nobody polls for a while still ends, and its answer waits for the next poll.
+type Lookup = std::pin::Pin<Box<dyn Future<Output = Option<HashSet<[u8; 32]>>> + Send>>;
 
 /// The peers that announce `topic`, from one DHT lookup that runs to its own end; `None` when
 /// the lookup fails.
@@ -72,9 +73,9 @@ async fn announcers_of(dht: HyperDhtHandle, topic: [u8; 32]) -> Option<HashSet<[
 /// `wait` for one lookup and then goes on to the next topic, so a lookup that does not end
 /// holds up no other topic. After each pause in `retries`, it tries the topics that got no
 /// answer again: a lookup that failed starts again, and a lookup that is still running is
-/// waited for again, so a topic never has two lookups at once. A lookup that is still running
-/// after the last try ends on its own, and nobody reads its answer. The scan stops when `live`
-/// returns false.
+/// waited for again, so a topic never has two lookups at once. When the scan ends, it drops
+/// each lookup that is still running, with the DHT handle that the lookup holds. The scan
+/// stops when `live` returns false.
 async fn scan_lookups(
     mut pending: Vec<[u8; 32]>,
     wait: Duration,
@@ -93,8 +94,8 @@ async fn scan_lookups(
             }
             let mut current = running.remove(&topic).unwrap_or_else(|| lookup(topic));
             match tokio::time::timeout(wait, &mut current).await {
-                Ok(Ok(Some(announcers))) => found(topic, announcers),
-                Ok(_) => unanswered.push(topic),
+                Ok(Some(announcers)) => found(topic, announcers),
+                Ok(None) => unanswered.push(topic),
                 Err(_) => {
                     running.insert(topic, current);
                     unanswered.push(topic);
@@ -2410,7 +2411,7 @@ impl Network {
             LOOKUP_WAIT,
             EXPLICIT_LOOKUP_RETRIES,
             live,
-            move |topic| tokio::spawn(announcers_of(dht.clone(), topic)),
+            move |topic| -> Lookup { Box::pin(announcers_of(dht.clone(), topic)) },
             move |topic, announcers| {
                 if announcers.contains(&peer)
                     && let (Some(net), Some(state)) = (weak.upgrade(), state.upgrade())
@@ -3072,22 +3073,26 @@ mod tests {
 
     /// The scan of an explicit peer's topics: a lookup that does not end holds up no other
     /// topic, a lookup that ends after the wait counts at the next try with no second lookup,
-    /// and a lookup that keeps failing stops after the last try.
+    /// a lookup that keeps failing stops after the last try, and the scan drops a lookup that
+    /// is still running when it ends.
     #[tokio::test(start_paused = true)]
     async fn a_stalled_lookup_holds_up_no_other_topic_and_none_runs_twice() {
         let peer = [9u8; 32];
         let (stalled, slow, failing, quick) = ([1u8; 32], [2u8; 32], [3u8; 32], [4u8; 32]);
         let mut started: HashMap<[u8; 32], usize> = HashMap::new();
         let mut found: Vec<([u8; 32], Duration)> = Vec::new();
+        let held_by_lookups = Arc::new(());
         let begin = tokio::time::Instant::now();
         let scan = scan_lookups(
             vec![stalled, slow, failing, quick],
             LOOKUP_WAIT,
             EXPLICIT_LOOKUP_RETRIES,
             || true,
-            |topic| {
+            |topic| -> Lookup {
                 *started.entry(topic).or_default() += 1;
-                tokio::spawn(async move {
+                let held = held_by_lookups.clone();
+                Box::pin(async move {
+                    let _held = held;
                     if topic == stalled {
                         std::future::pending::<()>().await;
                     }
@@ -3107,6 +3112,11 @@ mod tests {
             .await
             .expect("the scan ends");
 
+        assert_eq!(
+            Arc::strong_count(&held_by_lookups),
+            1,
+            "the scan drops the lookup that did not end"
+        );
         let topics: Vec<[u8; 32]> = found.iter().map(|(topic, _)| *topic).collect();
         assert_eq!(
             topics,

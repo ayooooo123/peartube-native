@@ -10,7 +10,7 @@
 use std::future::Future;
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -1114,6 +1114,17 @@ async fn a_cancelled_qr_stops_working_at_once() {
     let old = tv.pair_start(candidate("Cancel TV")).await.expect("start");
     assert!(!tv.pair_cancel("cancelled").await.active);
     let original = connection(&phone, &tv.peer_key()).await;
+    // A later connection between the phone and the TV would replace the first one, at any step
+    // of the test: count each one that the phone opens or accepts, up to the end of the approve.
+    let later_connections = Arc::new(AtomicUsize::new(0));
+    let stop_counting = phone.net().on_connection({
+        let (count, tv_key) = (later_connections.clone(), tv.peer_key());
+        Arc::new(move |conn: ConnectionHandle| {
+            if conn.remote_public_key() == tv_key {
+                count.fetch_add(1, Ordering::SeqCst);
+            }
+        })
+    });
     let refused = within("the cancelled QR", phone.pair_accept(quick(&old)))
         .await
         .expect_err("a cancelled QR");
@@ -1200,6 +1211,12 @@ async fn a_cancelled_qr_stops_working_at_once() {
     .await
     .expect("approve");
     assert_eq!(linked.linked, Some(true));
+    stop_counting();
+    assert_eq!(
+        later_connections.load(Ordering::SeqCst),
+        0,
+        "the phone has no second connection to the TV from the cancelled QR through the approve"
+    );
 
     tv.close().await.expect("close TV");
     phone.close().await.expect("close phone");
