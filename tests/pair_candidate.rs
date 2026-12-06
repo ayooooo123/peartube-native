@@ -43,6 +43,7 @@ use peartube_native::pairing::{
     derive_pair_session_key, encrypt_pair_payload, parse_pair_candidate_invite,
 };
 use peartube_native::peer_commands::PeerCommands;
+use peartube_native::traffic::Connection as _;
 use peartube_native::wire::peartube::{
     PairCandidateDeliver, PairCandidateOffer, PairCandidateOfferAck, PairCandidateResult,
     PairCandidateReveal, PairCandidateRevealAck,
@@ -1116,11 +1117,14 @@ async fn a_cancelled_qr_stops_working_at_once() {
     let original = connection(&phone, &tv.peer_key()).await;
     // A later connection between the phone and the TV would replace the first one, at any step
     // of the test: count each one that the phone opens or accepts, up to the end of the approve.
+    // `wire` lists a connection before it calls the listeners, so the first connection can still
+    // reach this listener; its id leaves it out.
     let later_connections = Arc::new(AtomicUsize::new(0));
+    let original_id = original.id();
     let stop_counting = phone.net().on_connection({
         let (count, tv_key) = (later_connections.clone(), tv.peer_key());
         Arc::new(move |conn: ConnectionHandle| {
-            if conn.remote_public_key() == tv_key {
+            if conn.id() != original_id && conn.remote_public_key() == tv_key {
                 count.fetch_add(1, Ordering::SeqCst);
             }
         })
