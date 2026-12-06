@@ -1157,6 +1157,7 @@ pub struct ExternalStore {
     state: Mutex<ExternalConfig>,
     has_primary_on_disk: Mutex<bool>,
     pending_legacy_dirs: Mutex<Vec<PathBuf>>,
+    last_migration_error: Mutex<Option<ExternalError>>,
 }
 
 impl ExternalStore {
@@ -1173,6 +1174,7 @@ impl ExternalStore {
             state: Mutex::new(state),
             has_primary_on_disk: Mutex::new(has_primary),
             pending_legacy_dirs: Mutex::new(Vec::new()),
+            last_migration_error: Mutex::new(None),
         }
     }
 
@@ -1183,6 +1185,10 @@ impl ExternalStore {
         let store = Self::open(storage);
         store.recover_legacy_storage(legacy_dirs)?;
         Ok(store)
+    }
+
+    pub fn migration_error(&self) -> Option<ExternalError> {
+        lock(&self.last_migration_error).clone()
     }
 
     pub fn recover_legacy_storage(
@@ -1224,9 +1230,13 @@ impl ExternalStore {
         };
 
         let json = serialize_config(&next)?;
-        write_atomic_0600(&self.file, &json)?;
+        if let Err(err) = write_atomic_0600(&self.file, &json) {
+            *lock(&self.last_migration_error) = Some(err.clone());
+            return Err(err);
+        }
         *guard = next;
         *has_primary = true;
+        *lock(&self.last_migration_error) = None;
         if !needs_legacy_recovery(&guard) {
             pending.clear();
         }
@@ -1277,25 +1287,36 @@ impl ExternalStore {
         let Ok(mut next) = merge_update(&ExternalConfig::default(), remote, false) else {
             return false;
         };
-        let clear_debrid = remote_obj.get("debridCleared") == Some(&Value::Bool(true))
+        // Destructive clears require a valid strictly newer timestamp (`remote_at > 0 && remote_at > local_at`).
+        // Legacy timestamp-less (`remote_at == 0`) payloads remain allowed only for non-destructive fields
+        // and never advance `updated_at` past the local timestamp.
+        let has_newer_timestamp = remote_at > 0 && remote_at > guard.updated_at;
+        if remote_at == 0 {
+            next.updated_at = guard.updated_at;
+        }
+        let raw_clear_debrid = remote_obj.get("debridCleared") == Some(&Value::Bool(true))
             || remote_obj.get("clearDebrid") == Some(&Value::Bool(true));
-        let clear_indexers = remote_obj.get("indexersCleared") == Some(&Value::Bool(true))
+        let raw_clear_indexers = remote_obj.get("indexersCleared") == Some(&Value::Bool(true))
             || remote_obj.get("clearIndexers") == Some(&Value::Bool(true));
-        if !guard.debrid.is_empty() && next.debrid.is_empty() && !clear_debrid {
+        let allow_clear_debrid = has_newer_timestamp && raw_clear_debrid;
+        let allow_clear_indexers = has_newer_timestamp && raw_clear_indexers;
+
+        if !guard.debrid.is_empty() && next.debrid.is_empty() && !allow_clear_debrid {
             next.debrid = guard.debrid.clone();
             next.debrid_cleared = false;
-        } else if next.debrid.is_empty()
-            && (clear_debrid || (guard.debrid.is_empty() && guard.debrid_cleared))
-        {
-            next.debrid_cleared = true;
+        } else if next.debrid.is_empty() {
+            next.debrid_cleared =
+                allow_clear_debrid || (guard.debrid.is_empty() && guard.debrid_cleared);
         }
-        if !guard.indexers.is_empty() && next.indexers.is_empty() && !clear_indexers {
+        if !guard.indexers.is_empty() && next.indexers.is_empty() && !allow_clear_indexers {
             next.indexers = guard.indexers.clone();
             next.indexers_cleared = false;
-        } else if next.indexers.is_empty()
-            && (clear_indexers || (guard.indexers.is_empty() && guard.indexers_cleared))
-        {
-            next.indexers_cleared = true;
+        } else if next.indexers.is_empty() {
+            next.indexers_cleared =
+                allow_clear_indexers || (guard.indexers.is_empty() && guard.indexers_cleared);
+        }
+        if next == *guard {
+            return false;
         }
         let Ok(json) = serialize_config(&next) else {
             return false;
@@ -1933,6 +1954,102 @@ mod tests {
         })));
         assert!(store.get().debrid.is_empty());
         assert!(store.get().indexers.is_empty());
+    }
+
+    #[test]
+    fn import_from_sync_requires_strictly_newer_timestamp_for_destructive_clear() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = ExternalStore::open(dir.path());
+        store
+            .update(&json!({
+                "allowExternalOverClearnet": false,
+                "debrid": [{ "id": "tb1", "type": "torbox", "apiKey": "tb-keep-secret" }],
+                "indexers": [{
+                    "id": "ix1",
+                    "type": "torznab",
+                    "url": "https://ix.keep.test",
+                    "apiKey": "ix-keep-secret"
+                }],
+                "updatedAt": 1000
+            }))
+            .expect("seed local providers");
+
+        // Zero or missing updatedAt must NEVER clear populated lists or persist clear markers.
+        assert!(!store.import_from_sync(&json!({
+            "debrid": [],
+            "indexers": [],
+            "debridCleared": true,
+            "indexersCleared": true,
+            "updatedAt": 0
+        })));
+        assert!(!store.import_from_sync(&json!({
+            "debrid": [],
+            "indexers": [],
+            "debridCleared": true,
+            "indexersCleared": true
+        })));
+        assert_eq!(store.get().debrid.len(), 1);
+        assert_eq!(store.get().debrid[0].api_key, "tb-keep-secret");
+        assert!(!store.get().debrid_cleared);
+        assert_eq!(store.get().indexers.len(), 1);
+        assert_eq!(store.get().indexers[0].api_key, "ix-keep-secret");
+        assert!(!store.get().indexers_cleared);
+        assert_eq!(store.get().updated_at, 1000);
+
+        // Equal or older timestamp with explicit clear is also rejected.
+        assert!(!store.import_from_sync(&json!({
+            "debrid": [],
+            "debridCleared": true,
+            "updatedAt": 1000
+        })));
+        assert!(!store.import_from_sync(&json!({
+            "debrid": [],
+            "debridCleared": true,
+            "updatedAt": 999
+        })));
+        assert_eq!(store.get().debrid.len(), 1);
+        assert!(!store.get().debrid_cleared);
+
+        // Non-destructive legacy payload with updatedAt: 0 may still update non-destructive fields
+        // without applying the destructive clear or advancing updated_at.
+        assert!(store.import_from_sync(&json!({
+            "allowExternalOverClearnet": true,
+            "debrid": [],
+            "debridCleared": true,
+            "updatedAt": 0
+        })));
+        assert!(store.get().allow_external_over_clearnet);
+        assert_eq!(store.get().debrid.len(), 1);
+        assert_eq!(store.get().debrid[0].api_key, "tb-keep-secret");
+        assert!(!store.get().debrid_cleared);
+        assert_eq!(store.get().updated_at, 1000);
+
+        // Even on an empty store, updatedAt: 0 must NOT persist incoming clear markers.
+        let empty_dir = tempfile::tempdir().expect("empty dir");
+        let empty_store = ExternalStore::open(empty_dir.path());
+        assert!(!empty_store.import_from_sync(&json!({
+            "debrid": [],
+            "indexers": [],
+            "debridCleared": true,
+            "indexersCleared": true,
+            "updatedAt": 0
+        })));
+        assert!(!empty_store.get().debrid_cleared);
+        assert!(!empty_store.get().indexers_cleared);
+
+        // Strictly newer valid timestamp (> 0 and > local_at) DOES apply the clear.
+        assert!(store.import_from_sync(&json!({
+            "debrid": [],
+            "indexers": [],
+            "debridCleared": true,
+            "indexersCleared": true,
+            "updatedAt": 1001
+        })));
+        assert!(store.get().debrid.is_empty());
+        assert!(store.get().debrid_cleared);
+        assert!(store.get().indexers.is_empty());
+        assert!(store.get().indexers_cleared);
+        assert_eq!(store.get().updated_at, 1001);
     }
 
     #[test]

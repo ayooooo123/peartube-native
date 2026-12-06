@@ -447,9 +447,10 @@ impl ApiServerTrait<CoreNode> for LoopbackApi {
                 .unwrap_or_else(|error| error.into_inner());
             resolve_external_storage(&guard, &storage)
         };
-        let external_store =
-            ExternalStore::open_with_migration(&external_config_dir, &legacy_external_dirs)
-                .map_err(|error| std::io::Error::other(error.to_string()))?;
+        let external_store = ExternalStore::open(&external_config_dir);
+        if let Err(error) = external_store.recover_legacy_storage(&legacy_external_dirs) {
+            eprintln!("external store legacy migration failed: {error}");
+        }
         let initial_torrent_cfg = external_store.get().torrent;
         let torrent_resolver =
             open_embedded_torrent_resolver(&storage, &initial_torrent_cfg, node.private_routing())
