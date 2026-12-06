@@ -1160,6 +1160,12 @@ async fn a_cancelled_qr_stops_working_at_once() {
         tv.pair_status().await.sas_code,
         Some(accepted.sas_code.clone())
     );
+    // The accept joined the pair topic. Wait until the phone's swarm has looked the topic up,
+    // which finds the TV. The phone must keep its connection to the TV: a second dial would make
+    // the TV's swarm close the first connection, and the session with it.
+    within("the phone's lookup", phone.net().swarm().flush())
+        .await
+        .expect("flush");
     let before = (connections_of(&phone), connections_of(&tv));
     let linked = match within(
         "the phone's approve",
