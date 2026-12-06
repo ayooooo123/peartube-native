@@ -575,6 +575,7 @@ pub struct MetaPeerMesh {
     cache_hits: AtomicU64,
     peer_hits: AtomicU64,
     rejected_corrupt: AtomicU64,
+    peer_queries_sent: AtomicU64,
     state: Mutex<MeshState>,
 }
 
@@ -588,6 +589,7 @@ impl MetaPeerMesh {
             cache_hits: AtomicU64::new(0),
             peer_hits: AtomicU64::new(0),
             rejected_corrupt: AtomicU64::new(0),
+            peer_queries_sent: AtomicU64::new(0),
             state: Mutex::new(MeshState::new()),
         });
         for conn in mesh.host.peer_connections() {
@@ -1005,6 +1007,7 @@ impl MetaPeerMesh {
             lock(&state.pending).remove(&req_id);
             return None;
         }
+        self.peer_queries_sent.fetch_add(1, Ordering::Relaxed);
         match tokio::time::timeout(remaining, rx).await {
             Ok(Ok(res)) => Some(res),
             _ => {
@@ -1315,6 +1318,11 @@ impl MetaPeerMesh {
         };
         let cache_key = format!("segments/{}", key_info.cache_key());
         lock(&self.state).lru.remove(&cache_key);
+    }
+
+    /// Total outbound `peartube/meta-query/v1` request frames sent to peers (diagnostics/tests).
+    pub fn peer_queries_sent(&self) -> u64 {
+        self.peer_queries_sent.load(Ordering::Relaxed)
     }
 
     pub fn stats(&self) -> MetaPeerStats {

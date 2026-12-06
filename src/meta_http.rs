@@ -23,8 +23,9 @@ use std::time::Duration;
 
 use crate::http::{Body, HttpError};
 use crate::meta_segments::{
-    CoalescedSegments, FlightSlot, IntroDbConfig, SegmentsData, SegmentsQuery, SegmentsResponse,
-    SegmentsSource, await_coalesced, fetch_introdb_segments, parse_segments_query,
+    CoalescedSegments, FlightSlot, IntroDbConfig, SegmentsCoordinator, SegmentsData, SegmentsQuery,
+    SegmentsResponse, SegmentsSource, await_coalesced, fetch_introdb_segments,
+    parse_segments_query,
 };
 use crate::meta_wire::{MetaCard, MetaDetail, canonical_meta_id};
 use crate::node::hash_state::base64_decode;
@@ -45,6 +46,9 @@ pub type OnMetaSourcesChanged =
 /// Optional callback invoked after `DELETE /v1/meta/sources/<key>` with the removed key.
 pub type OnMetaSourceRemoved = Arc<dyn Fn(String) -> BoxFuture<'static, ()> + Send + Sync>;
 
+/// Live callback returning `p2pOnlyMetadata` fallback state.
+pub type P2pOnlyFlag = Arc<dyn Fn() -> bool + Send + Sync>;
+
 /// Context handed to [`handle_meta_api_route`] by [`crate::http::Api`].
 pub struct MetaRouteCtx<'a> {
     pub method: &'a Method,
@@ -52,12 +56,19 @@ pub struct MetaRouteCtx<'a> {
     pub has_node: bool,
     pub private_routing: bool,
     pub meta: Option<Arc<MetaStore>>,
-    pub fallback_p2p_only: bool,
+    pub p2p_only_fn: Option<&'a P2pOnlyFlag>,
     pub settings: Option<&'a Arc<tokio::sync::Mutex<Settings>>>,
     pub introdb: Option<&'a IntroDbConfig>,
+    pub segments_coordinator: &'a Arc<SegmentsCoordinator>,
     pub on_meta_sources_changed: Option<&'a OnMetaSourcesChanged>,
     pub on_meta_source_removed: Option<&'a OnMetaSourceRemoved>,
     pub notify_update: &'a (dyn Fn() + Send + Sync),
+}
+
+impl MetaRouteCtx<'_> {
+    fn fallback_p2p_only(&self) -> bool {
+        self.p2p_only_fn.is_some_and(|f| f())
+    }
 }
 
 /// Outcome of attempting to satisfy `/v1/poster/:tt` or `/v1/backdrop/:tt` from P2P metadata.
@@ -225,15 +236,33 @@ pub fn is_clearnet_meta_blocked(
     fallback_p2p_only
 }
 
-/// Returns `true` when `p2pOnlyMetadata` is enabled (used for clearnet IntroDB gating).
+/// Returns `true` when any live or persisted `p2pOnlyMetadata` source is active
+/// (used for clearnet IntroDB gating).
 ///
-/// Does NOT gate on `privateRouting`: `privateRouting` applies only when sharing stored
-/// video blocks to peers.
-pub fn is_p2p_only_metadata(meta: Option<&MetaStore>, fallback_p2p_only: bool) -> bool {
-    if let Some(meta) = meta {
-        return meta.p2p_only();
+/// Always checks all configured sources freshly (live `MetaStore`, live `p2p_only_fn`,
+/// and persisted `Settings`), and intentionally excludes `privateRouting`.
+pub async fn is_effective_p2p_only_metadata(
+    meta: Option<&MetaStore>,
+    p2p_only_fn: Option<&P2pOnlyFlag>,
+    settings: Option<&Arc<tokio::sync::Mutex<Settings>>>,
+) -> bool {
+    if meta.is_some_and(MetaStore::p2p_only) {
+        return true;
     }
-    fallback_p2p_only
+    if p2p_only_fn.is_some_and(|f| f()) {
+        return true;
+    }
+    if let Some(settings) = settings
+        && settings
+            .lock()
+            .await
+            .get("p2pOnlyMetadata")
+            .as_bool()
+            .unwrap_or(false)
+    {
+        return true;
+    }
+    false
 }
 
 /// Serializes a [`MetaCard`] with computed `posterUrl`, `backdropUrl`, and `source`.
@@ -511,7 +540,7 @@ async fn post_meta_sources(ctx: &MetaRouteCtx<'_>, payload: Value) -> Result<Val
     Ok(Value::Object(sources_payload(
         Some(meta),
         ctx.private_routing,
-        ctx.fallback_p2p_only,
+        ctx.fallback_p2p_only(),
         added,
     )))
 }
@@ -542,7 +571,7 @@ async fn delete_meta_source(ctx: &MetaRouteCtx<'_>, raw_key: &str) -> Result<Val
     out.extend(sources_payload(
         Some(meta),
         ctx.private_routing,
-        ctx.fallback_p2p_only,
+        ctx.fallback_p2p_only(),
         None,
     ));
     Ok(Value::Object(out))
@@ -553,52 +582,62 @@ fn serialize_segments(resp: SegmentsResponse) -> Result<Value, HttpError> {
         .map_err(|e| HttpError::new(500, format!("Serialize segments response: {e}")))
 }
 
-async fn resolve_fallback_p2p_only(ctx: &MetaRouteCtx<'_>) -> bool {
-    if ctx.fallback_p2p_only {
-        return true;
-    }
-    if ctx.meta.is_none()
-        && let Some(settings) = ctx.settings
-    {
-        return settings
-            .lock()
-            .await
-            .get("p2pOnlyMetadata")
-            .as_bool()
-            .unwrap_or(false);
-    }
-    false
-}
-
-async fn fetch_and_cache_segments_leader(
-    meta: &MetaStore,
+async fn resolve_cold_segments_leader(
+    ctx: &MetaRouteCtx<'_>,
     query: &SegmentsQuery,
     cfg: &IntroDbConfig,
-    is_blocked: &(dyn Fn() -> bool + Send + Sync),
+    p2p_only_flight: bool,
 ) -> CoalescedSegments {
-    if let Some(local) = meta.local_get_segments(query) {
-        let source = if local.has_any_data() {
-            SegmentsSource::P2p
-        } else {
-            SegmentsSource::None
-        };
-        return CoalescedSegments {
-            source,
-            data: local.data(),
-        };
+    if let Some(meta) = &ctx.meta {
+        if let Some(local) = meta.local_get_segments(query) {
+            let source = if local.has_any_data() {
+                SegmentsSource::P2p
+            } else {
+                SegmentsSource::None
+            };
+            return CoalescedSegments {
+                source,
+                data: local.data(),
+            };
+        }
+        if let Some(peer) = meta.query_peer_segments(query).await
+            && peer.has_any_data()
+        {
+            return CoalescedSegments {
+                source: SegmentsSource::P2p,
+                data: peer.data(),
+            };
+        }
     }
-    if is_blocked() {
+
+    if p2p_only_flight
+        || is_effective_p2p_only_metadata(ctx.meta.as_deref(), ctx.p2p_only_fn, ctx.settings).await
+    {
         return CoalescedSegments {
             source: SegmentsSource::None,
             data: SegmentsData::default(),
         };
     }
+
     let key = query.cache_key();
-    let coord = meta.segments_coordinator();
-    let upstream = fetch_introdb_segments(query, cfg, is_blocked).await;
+    let coord = ctx.segments_coordinator;
+    if coord.is_in_transient_backoff(&key) {
+        return CoalescedSegments {
+            source: SegmentsSource::None,
+            data: SegmentsData::default(),
+        };
+    }
+
+    let upstream = fetch_introdb_segments(query, cfg, || {
+        is_effective_p2p_only_metadata(ctx.meta.as_deref(), ctx.p2p_only_fn, ctx.settings)
+    })
+    .await;
+
     if upstream.found {
         coord.clear_transient_failure(&key);
-        let _ = meta.put_segments(query, &upstream.data);
+        if let Some(meta) = &ctx.meta {
+            let _ = meta.put_segments(query, &upstream.data);
+        }
         return CoalescedSegments {
             source: SegmentsSource::Introdb,
             data: upstream.data,
@@ -606,7 +645,9 @@ async fn fetch_and_cache_segments_leader(
     }
     if upstream.cache_negative {
         coord.clear_transient_failure(&key);
-        let _ = meta.put_segments(query, &SegmentsData::default());
+        if let Some(meta) = &ctx.meta {
+            let _ = meta.put_segments(query, &SegmentsData::default());
+        }
         return CoalescedSegments {
             source: SegmentsSource::None,
             data: SegmentsData::default(),
@@ -634,74 +675,52 @@ async fn handle_meta_segments(ctx: &MetaRouteCtx<'_>) -> Result<Value, HttpError
     )
     .map_err(|msg| HttpError::new(400, msg))?;
 
-    if let Some(meta) = &ctx.meta {
-        if let Some(local) = meta.local_get_segments(&query) {
-            let source = if local.has_any_data() {
-                SegmentsSource::P2p
-            } else {
-                SegmentsSource::None
-            };
-            return serialize_segments(SegmentsResponse::from_data(&query, source, local.data()));
-        }
-        if let Some(peer) = meta.query_peer_segments(&query).await
-            && peer.has_any_data()
-        {
-            return serialize_segments(SegmentsResponse::from_data(
-                &query,
-                SegmentsSource::P2p,
-                peer.data(),
-            ));
-        }
+    // Fast path: local disk cache hit requires no mesh or upstream I/O.
+    if let Some(meta) = &ctx.meta
+        && let Some(local) = meta.local_get_segments(&query)
+    {
+        let source = if local.has_any_data() {
+            SegmentsSource::P2p
+        } else {
+            SegmentsSource::None
+        };
+        return serialize_segments(SegmentsResponse::from_data(&query, source, local.data()));
     }
 
-    let fallback_blocked = resolve_fallback_p2p_only(ctx).await;
-    let meta_ref = ctx.meta.as_deref();
-    let is_blocked = || is_p2p_only_metadata(meta_ref, fallback_blocked);
-    if is_blocked() {
-        return serialize_segments(SegmentsResponse::empty(&query));
-    }
+    let p2p_only_now =
+        is_effective_p2p_only_metadata(ctx.meta.as_deref(), ctx.p2p_only_fn, ctx.settings).await;
+    let cache_key = query.cache_key();
+    let flight_key = if p2p_only_now {
+        format!("p2p:{cache_key}")
+    } else {
+        format!("full:{cache_key}")
+    };
 
     let default_cfg = IntroDbConfig::default();
     let cfg = ctx.introdb.unwrap_or(&default_cfg);
-
-    if let Some(meta) = &ctx.meta {
-        let key = query.cache_key();
-        let coord = meta.segments_coordinator();
-        if coord.is_in_transient_backoff(&key) {
-            return serialize_segments(SegmentsResponse::empty(&query));
+    let outcome = match ctx.segments_coordinator.begin_or_join(&flight_key) {
+        FlightSlot::Waiter(rx) => {
+            // Cover both the 3s peer-mesh window and the upstream timeout.
+            let wait_limit = cfg.timeout.saturating_add(Duration::from_secs(5));
+            await_coalesced(rx, wait_limit)
+                .await
+                .unwrap_or(CoalescedSegments {
+                    source: SegmentsSource::None,
+                    data: SegmentsData::default(),
+                })
         }
-        let outcome = match coord.begin_or_join(&key) {
-            FlightSlot::Waiter(rx) => {
-                let wait_limit = cfg.timeout.saturating_add(Duration::from_secs(2));
-                await_coalesced(rx, wait_limit)
-                    .await
-                    .unwrap_or(CoalescedSegments {
-                        source: SegmentsSource::None,
-                        data: SegmentsData::default(),
-                    })
-            }
-            FlightSlot::Leader(leader) => {
-                let res = fetch_and_cache_segments_leader(meta, &query, cfg, &is_blocked).await;
-                leader.finish(res.clone());
-                res
-            }
-        };
-        return serialize_segments(SegmentsResponse::from_data(
-            &query,
-            outcome.source,
-            outcome.data,
-        ));
-    }
+        FlightSlot::Leader(leader) => {
+            let res = resolve_cold_segments_leader(ctx, &query, cfg, p2p_only_now).await;
+            leader.finish(res.clone());
+            res
+        }
+    };
 
-    let upstream = fetch_introdb_segments(&query, cfg, &is_blocked).await;
-    if upstream.found {
-        return serialize_segments(SegmentsResponse::from_data(
-            &query,
-            SegmentsSource::Introdb,
-            upstream.data,
-        ));
-    }
-    serialize_segments(SegmentsResponse::empty(&query))
+    serialize_segments(SegmentsResponse::from_data(
+        &query,
+        outcome.source,
+        outcome.data,
+    ))
 }
 
 async fn handle_meta_read(ctx: &MetaRouteCtx<'_>, path: &str) -> Result<Option<Value>, HttpError> {
@@ -913,7 +932,7 @@ pub async fn handle_meta_api_route(
         return Ok(Some(Value::Object(sources_payload(
             ctx.meta.as_deref(),
             ctx.private_routing,
-            ctx.fallback_p2p_only,
+            ctx.fallback_p2p_only(),
             None,
         ))));
     }

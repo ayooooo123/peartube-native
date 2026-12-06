@@ -7,6 +7,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::fs;
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -36,10 +37,10 @@ pub const MAX_INTRODB_RESPONSE_BYTES: u64 = 64 * 1024;
 /// Positive segment cache TTL (7 days in milliseconds).
 pub const SEGMENTS_POSITIVE_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 
-/// Negative (404 / empty 200) local-only segment cache TTL (6 hours in milliseconds).
+/// Negative (documented all-null 200) local-only segment cache TTL (6 hours in milliseconds).
 pub const SEGMENTS_NEGATIVE_TTL_MS: u64 = 6 * 60 * 60 * 1000;
 
-/// Short bounded in-memory retry delay after transient upstream failures (5xx/timeout/malformed).
+/// Short bounded in-memory retry delay after transient upstream failures (404/5xx/timeout/malformed).
 pub const SEGMENTS_TRANSIENT_RETRY_DELAY: Duration = Duration::from_secs(30);
 
 /// Maximum number of transient failure backoff entries kept in RAM.
@@ -327,7 +328,7 @@ impl CachedSegmentsRecord {
     }
 }
 
-/// Structured result of an upstream IntroDB lookup (mirrors JS `fetchIntroDbSegments`).
+/// Structured result of an upstream IntroDB lookup.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IntroDbFetchOutcome {
     pub ok: bool,
@@ -366,25 +367,46 @@ pub struct CoalescedSegments {
     pub data: SegmentsData,
 }
 
-/// Leader guard for a single-flight cold segment lookup; removes the in-flight key on drop.
+struct FlightEntry {
+    id: u64,
+    rx: watch::Receiver<Option<CoalescedSegments>>,
+}
+
+/// Leader guard for a single-flight cold segment lookup.
+///
+/// Removes its own flight entry at most once (guarded by both `removed` and monotonic `id`)
+/// so a finished or dropped leader can never delete a successor's active flight.
 pub struct FlightLeader {
     coord: Arc<SegmentsCoordinator>,
     key: String,
+    id: u64,
     tx: Option<watch::Sender<Option<CoalescedSegments>>>,
+    removed: bool,
 }
 
 impl FlightLeader {
+    fn remove_self(&mut self) {
+        if self.removed {
+            return;
+        }
+        self.removed = true;
+        let mut map = lock(&self.coord.inflight);
+        if map.get(&self.key).is_some_and(|entry| entry.id == self.id) {
+            map.remove(&self.key);
+        }
+    }
+
     pub fn finish(mut self, outcome: CoalescedSegments) {
         if let Some(tx) = self.tx.take() {
             let _ = tx.send(Some(outcome));
         }
-        lock(&self.coord.inflight).remove(&self.key);
+        self.remove_self();
     }
 }
 
 impl Drop for FlightLeader {
     fn drop(&mut self) {
-        lock(&self.coord.inflight).remove(&self.key);
+        self.remove_self();
     }
 }
 
@@ -396,13 +418,15 @@ pub enum FlightSlot {
 
 /// Coordinates per-key cold-lookup coalescing and short bounded transient failure backoff.
 pub struct SegmentsCoordinator {
-    inflight: Mutex<HashMap<String, watch::Receiver<Option<CoalescedSegments>>>>,
+    next_id: AtomicU64,
+    inflight: Mutex<HashMap<String, FlightEntry>>,
     transient_backoff: Mutex<VecDeque<(String, Instant)>>,
 }
 
 impl SegmentsCoordinator {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
+            next_id: AtomicU64::new(1),
             inflight: Mutex::new(HashMap::new()),
             transient_backoff: Mutex::new(VecDeque::new()),
         })
@@ -422,7 +446,7 @@ impl SegmentsCoordinator {
         false
     }
 
-    /// Records a short bounded retry delay for `key` after a 5xx / timeout / malformed response.
+    /// Records a short bounded retry delay for `key` after a 404 / 5xx / timeout / malformed response.
     pub fn record_transient_failure(&self, key: &str, delay: Duration) {
         if delay.is_zero() {
             return;
@@ -451,15 +475,18 @@ impl SegmentsCoordinator {
     /// Claims leadership for `key` or attaches a waiter to the active in-flight lookup.
     pub fn begin_or_join(self: &Arc<Self>, key: &str) -> FlightSlot {
         let mut map = lock(&self.inflight);
-        if let Some(rx) = map.get(key) {
-            return FlightSlot::Waiter(rx.clone());
+        if let Some(entry) = map.get(key) {
+            return FlightSlot::Waiter(entry.rx.clone());
         }
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = watch::channel(None);
-        map.insert(key.to_owned(), rx);
+        map.insert(key.to_owned(), FlightEntry { id, rx });
         FlightSlot::Leader(FlightLeader {
             coord: Arc::clone(self),
             key: key.to_owned(),
+            id,
             tx: Some(tx),
+            removed: false,
         })
     }
 }
@@ -641,6 +668,17 @@ pub fn parse_segments_json(params: &Value) -> Result<SegmentsQuery, String> {
     })
 }
 
+fn parse_strict_safe_uint(val: &Value) -> Option<u64> {
+    if let Some(u) = val.as_u64() {
+        return (u <= MAX_SAFE_UINT).then_some(u);
+    }
+    let f = val.as_f64()?;
+    if !f.is_finite() || f.fract() != 0.0 || f < 0.0 || f > MAX_SAFE_UINT as f64 {
+        return None;
+    }
+    Some(f as u64)
+}
+
 fn parse_optional_strict_bool(
     obj: &Map<String, Value>,
     camel: &str,
@@ -649,9 +687,6 @@ fn parse_optional_strict_bool(
     let Some(val) = obj.get(camel).or_else(|| obj.get(snake)) else {
         return Ok(false);
     };
-    if val.is_null() {
-        return Ok(false);
-    }
     val.as_bool().ok_or(())
 }
 
@@ -690,55 +725,97 @@ pub fn normalize_segment_span(raw: &Value) -> Option<SegmentWindow> {
     Some(SegmentWindow { start_ms, end_ms })
 }
 
-/// Normalizes an upstream IntroDB JSON object into [`SegmentsData`].
-/// Individual invalid spans are dropped; absence flags must be booleans (non-bool defaults false).
-pub fn normalize_segments_payload(raw: &Value) -> SegmentsData {
-    let Some(obj) = raw.as_object() else {
-        return SegmentsData::default();
-    };
-    SegmentsData {
-        intro: obj.get("intro").and_then(normalize_segment_span),
-        recap: obj.get("recap").and_then(normalize_segment_span),
-        outro: obj.get("outro").and_then(normalize_segment_span),
-        post_credits: obj
-            .get("postCredits")
-            .or_else(|| obj.get("post_credits"))
-            .and_then(normalize_segment_span),
-        no_intro: obj
-            .get("noIntro")
-            .or_else(|| obj.get("no_intro"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
-        no_recap: obj
-            .get("noRecap")
-            .or_else(|| obj.get("no_recap"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
-        no_outro: obj
-            .get("noOutro")
-            .or_else(|| obj.get("no_outro"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
+fn check_upstream_identity(obj: &Map<String, Value>, query: &SegmentsQuery) -> bool {
+    if let Some(id_val) = obj.get("imdb_id").or_else(|| obj.get("imdbId"))
+        && !id_val.is_null()
+    {
+        let Some(resp_id) = id_val.as_str() else {
+            return false;
+        };
+        let clean = resp_id.trim();
+        if clean.is_empty() || !clean.eq_ignore_ascii_case(&query.imdb_id) {
+            return false;
+        }
     }
+    if let Some(mt_val) = obj.get("media_type").or_else(|| obj.get("mediaType"))
+        && !mt_val.is_null()
+    {
+        let Some(mt) = mt_val.as_str() else {
+            return false;
+        };
+        let clean = mt.trim().to_ascii_lowercase();
+        let valid_type = if query.is_movie {
+            clean == "movie"
+        } else {
+            matches!(clean.as_str(), "tv" | "series" | "episode")
+        };
+        if !valid_type {
+            return false;
+        }
+    }
+    if let Some(movie_val) = obj.get("is_movie").or_else(|| obj.get("isMovie"))
+        && !movie_val.is_null()
+        && movie_val.as_bool() != Some(query.is_movie)
+    {
+        return false;
+    }
+    check_upstream_season_episode(obj, query)
 }
 
-/// Parses an upstream IntroDB HTTP 200 JSON body into [`SegmentsData`].
-/// Returns `None` if the body is empty, exceeds 64 KiB, is not a JSON object, or disagrees on `imdb_id`.
-pub fn parse_introdb_body(body: &[u8], query: &SegmentsQuery) -> Option<SegmentsData> {
+fn check_upstream_season_episode(obj: &Map<String, Value>, query: &SegmentsQuery) -> bool {
+    if query.is_movie {
+        // IntroDB's documented GET /segments response emits season: 0, episode: 0 for movies;
+        // accept null or 0 (normalized to None in our internal envelope) and reject non-zero values.
+        let season_ok = obj
+            .get("season")
+            .is_none_or(|v| v.is_null() || parse_strict_safe_uint(v) == Some(0));
+        let ep_ok = obj
+            .get("episode")
+            .is_none_or(|v| v.is_null() || parse_strict_safe_uint(v) == Some(0));
+        return season_ok && ep_ok;
+    }
+    let season_ok = obj
+        .get("season")
+        .is_none_or(|v| v.is_null() || parse_strict_safe_uint(v) == query.season.map(u64::from));
+    let ep_ok = obj
+        .get("episode")
+        .is_none_or(|v| v.is_null() || parse_strict_safe_uint(v) == query.episode.map(u64::from));
+    season_ok && ep_ok
+}
+
+fn has_recognizable_all_null_shape(obj: &Map<String, Value>) -> bool {
+    // Require explicit null values for IntroDB's documented core segment fields so `{}`
+    // or unrelated JSON objects are never cached for 6 hours as confirmed absence.
+    obj.get("intro").is_some_and(Value::is_null)
+        && obj.get("recap").is_some_and(Value::is_null)
+        && obj.get("outro").is_some_and(Value::is_null)
+}
+
+/// Strictly parses an upstream IntroDB HTTP 200 JSON body into `(SegmentsData, is_confirmed_all_null)`.
+///
+/// Rejects oversized bodies, non-objects, mismatched `imdb_id`/`media_type`/`is_movie`/`season`/`episode`,
+/// malformed segment spans, and non-boolean (including `null`) absence flags. Accepts IntroDB's
+/// documented movie zero sentinels (`season: 0, episode: 0`) and normalizes them to `None`.
+pub fn parse_introdb_body(body: &[u8], query: &SegmentsQuery) -> Option<(SegmentsData, bool)> {
     if body.is_empty() || (body.len() as u64) > MAX_INTRODB_RESPONSE_BYTES {
         return None;
     }
     let root: Value = serde_json::from_slice(body).ok()?;
     let obj = root.as_object()?;
-    if let Some(id_val) = obj.get("imdb_id").or_else(|| obj.get("imdbId"))
-        && !id_val.is_null()
-    {
-        let resp_id = id_val.as_str()?;
-        if !resp_id.is_empty() && !resp_id.eq_ignore_ascii_case(&query.imdb_id) {
-            return None;
-        }
+    if !check_upstream_identity(obj, query) {
+        return None;
     }
-    Some(normalize_segments_payload(&root))
+    let data = SegmentsData {
+        intro: parse_optional_strict_span(obj, "intro", "intro").ok()?,
+        recap: parse_optional_strict_span(obj, "recap", "recap").ok()?,
+        outro: parse_optional_strict_span(obj, "outro", "outro").ok()?,
+        post_credits: parse_optional_strict_span(obj, "postCredits", "post_credits").ok()?,
+        no_intro: parse_optional_strict_bool(obj, "noIntro", "no_intro").ok()?,
+        no_recap: parse_optional_strict_bool(obj, "noRecap", "no_recap").ok()?,
+        no_outro: parse_optional_strict_bool(obj, "noOutro", "no_outro").ok()?,
+    };
+    let confirmed_all_null = !data.has_any_data() && has_recognizable_all_null_shape(obj);
+    Some((data, confirmed_all_null))
 }
 
 fn validate_window_bounds(w: Option<SegmentWindow>) -> bool {
@@ -746,7 +823,7 @@ fn validate_window_bounds(w: Option<SegmentWindow>) -> bool {
 }
 
 /// Encodes normalized segments (positive or negative) into the canonical v1 cache/wire JSON
-/// record (`<= 4096` bytes), matching JS `encodeSegmentsCacheRecord`.
+/// record (`<= 4096` bytes), clamping outgoing `expiresAt` to at most `cachedAt + 7d`.
 pub fn encode_segments_cache_record(
     query: &SegmentsQuery,
     data: &SegmentsData,
@@ -777,12 +854,18 @@ pub fn encode_segments_cache_record(
         return Err("Invalid segment timestamps".to_owned());
     }
     let now = cached_at.unwrap_or_else(now_ms);
-    let ttl = if data.has_any_data() {
+    let default_ttl = if data.has_any_data() {
         SEGMENTS_POSITIVE_TTL_MS
     } else {
         SEGMENTS_NEGATIVE_TTL_MS
     };
-    let exp = expires_at.unwrap_or_else(|| now.saturating_add(ttl));
+    let max_exp = now.saturating_add(SEGMENTS_POSITIVE_TTL_MS);
+    let exp = expires_at
+        .unwrap_or_else(|| now.saturating_add(default_ttl))
+        .min(max_exp);
+    if exp <= now {
+        return Err("Segments expiresAt must be greater than cachedAt".to_owned());
+    }
     let rec = CachedSegmentsRecord {
         v: 1,
         id: query.cache_key(),
@@ -809,30 +892,14 @@ pub fn encode_segments_cache_record(
     Ok(raw)
 }
 
-fn parse_epoch_ms_field(obj: &Map<String, Value>, key: &str) -> Option<u64> {
-    let val = obj.get(key)?;
-    if let Some(u) = val.as_u64() {
-        return (u <= MAX_SAFE_UINT).then_some(u);
+fn check_strict_v1_identity(obj: &Map<String, Value>, key_info: &SegmentsQuery) -> bool {
+    let Some(imdb_str) = obj.get("imdbId").and_then(Value::as_str) else {
+        return false;
+    };
+    if imdb_str != key_info.imdb_id {
+        return false;
     }
-    let f = val.as_f64()?;
-    if !f.is_finite() || f < 0.0 || f > MAX_SAFE_UINT as f64 {
-        return None;
-    }
-    Some(f.floor() as u64)
-}
-
-fn check_wire_identity(obj: &Map<String, Value>, key_info: &SegmentsQuery) -> bool {
-    if let Some(id_val) = obj.get("imdbId").or_else(|| obj.get("imdb_id")) {
-        let Some(id_str) = id_val.as_str() else {
-            return false;
-        };
-        if id_str != key_info.imdb_id {
-            return false;
-        }
-    }
-    if let Some(movie_val) = obj.get("isMovie").or_else(|| obj.get("is_movie"))
-        && movie_val.as_bool() != Some(key_info.is_movie)
-    {
+    if obj.get("isMovie").and_then(Value::as_bool) != Some(key_info.is_movie) {
         return false;
     }
     if key_info.is_movie {
@@ -842,19 +909,22 @@ fn check_wire_identity(obj: &Map<String, Value>, key_info: &SegmentsQuery) -> bo
     }
     let season_ok = obj
         .get("season")
-        .is_none_or(|v| v.as_u64() == key_info.season.map(u64::from));
+        .and_then(parse_strict_safe_uint)
+        .is_some_and(|v| Some(v) == key_info.season.map(u64::from));
     let ep_ok = obj
         .get("episode")
-        .is_none_or(|v| v.as_u64() == key_info.episode.map(u64::from));
+        .and_then(parse_strict_safe_uint)
+        .is_some_and(|v| Some(v) == key_info.episode.map(u64::from));
     season_ok && ep_ok
 }
 
 /// Strictly decodes and validates a cached or peer-supplied v1 segments JSON record
 /// (`<= 4096` bytes), enforcing:
-/// - `v == 1` and canonical `id` matching `expected_key`
-/// - consistent identity fields (`imdbId`, `isMovie`, `season`, `episode`)
-/// - live absolute `expiresAt` (`now < expiresAt <= now + SEGMENTS_POSITIVE_TTL_MS`)
-/// - valid spans and strict boolean absence flags
+/// - `v == 1` and exact canonical `id` matching `expected_key`
+/// - explicit exact canonical `imdbId`, explicit `isMovie`, explicit TV `season`/`episode`
+/// - explicit `cachedAt` and `expiresAt` with BOTH 7-day bounds:
+///   `expiresAt > cachedAt`, `expiresAt - cachedAt <= 7d`, `expiresAt > now`, `expiresAt <= now + 7d`
+/// - valid spans and strict boolean absence flags (rejecting non-boolean/null flags)
 /// - non-empty data when `require_data` is `true` (P2P peer answers)
 pub fn decode_segments_cache_record(
     raw: &[u8],
@@ -867,10 +937,7 @@ pub fn decode_segments_cache_record(
     }
     let root: Value = serde_json::from_slice(raw).ok()?;
     let obj = root.as_object()?;
-    let ver_ok = obj
-        .get("v")
-        .is_some_and(|v| v.as_u64() == Some(1) || v.as_f64() == Some(1.0));
-    if !ver_ok {
+    if obj.get("v").and_then(parse_strict_safe_uint) != Some(1) {
         return None;
     }
     let id_str = obj.get("id")?.as_str()?;
@@ -884,19 +951,17 @@ pub fn decode_segments_cache_record(
     {
         return None;
     }
-    if !check_wire_identity(obj, &key_info) {
+    if !check_strict_v1_identity(obj, &key_info) {
         return None;
     }
-    let expires_at = parse_epoch_ms_field(obj, "expiresAt")?;
-    let max_expires = now.saturating_add(SEGMENTS_POSITIVE_TTL_MS);
-    if expires_at <= now || expires_at > max_expires {
+    let cached_at = obj.get("cachedAt").and_then(parse_strict_safe_uint)?;
+    let expires_at = obj.get("expiresAt").and_then(parse_strict_safe_uint)?;
+    if expires_at <= cached_at || expires_at - cached_at > SEGMENTS_POSITIVE_TTL_MS {
         return None;
     }
-    let cached_at = if obj.contains_key("cachedAt") {
-        parse_epoch_ms_field(obj, "cachedAt")?
-    } else {
-        now
-    };
+    if expires_at <= now || expires_at > now.saturating_add(SEGMENTS_POSITIVE_TTL_MS) {
+        return None;
+    }
     let data = SegmentsData {
         intro: parse_optional_strict_span(obj, "intro", "intro").ok()?,
         recap: parse_optional_strict_span(obj, "recap", "recap").ok()?,
@@ -929,16 +994,17 @@ pub fn decode_segments_cache_record(
 }
 
 /// Fetches segments from clearnet IntroDB (`GET <base>/segments?...`) with a bounded 5s total
-/// deadline, 64 KiB body cap, and live `is_blocked()` check before hop 0 and before every redirect.
-pub async fn fetch_introdb_segments<F>(
+/// deadline, 64 KiB body cap, and live async `is_blocked()` check before hop 0 and before every redirect.
+pub async fn fetch_introdb_segments<F, Fut>(
     query: &SegmentsQuery,
     config: &IntroDbConfig,
-    is_blocked: F,
+    mut is_blocked: F,
 ) -> IntroDbFetchOutcome
 where
-    F: Fn() -> bool,
+    F: FnMut() -> Fut,
+    Fut: Future<Output = bool>,
 {
-    if is_blocked() {
+    if is_blocked().await {
         return IntroDbFetchOutcome::blocked();
     }
     let base = config.effective_base_url();
@@ -955,7 +1021,7 @@ where
     let mut hops = 0u8;
 
     loop {
-        if is_blocked() {
+        if is_blocked().await {
             return IntroDbFetchOutcome::blocked();
         }
         if !matches!(current.scheme(), "http" | "https") {
@@ -985,7 +1051,7 @@ where
             && hops < MAX_INTRODB_REDIRECTS
             && let Some(location) = reply.header("location")
         {
-            if is_blocked() {
+            if is_blocked().await {
                 return IntroDbFetchOutcome::blocked();
             }
             let Ok(next) = current.join(location) else {
@@ -1000,30 +1066,30 @@ where
 }
 
 fn classify_introdb_reply(status: u16, body: &[u8], query: &SegmentsQuery) -> IntroDbFetchOutcome {
-    if status == 404 {
-        return IntroDbFetchOutcome {
-            ok: true,
-            found: false,
-            cache_negative: true,
-            blocked_by_privacy: false,
-            data: SegmentsData::default(),
-        };
-    }
+    // Per IntroDB API contract, /segments never returns 404 for missing data; a normal miss
+    // is HTTP 200 with well-formed all-null segment fields. Unexpected 404s, 5xx, and malformed
+    // 200 bodies are treated as transient errors (short retry delay, not 6h negative cache).
     if status == 200
-        && let Some(data) = parse_introdb_body(body, query)
+        && let Some((data, confirmed_all_null)) = parse_introdb_body(body, query)
     {
-        let has_data = data.has_any_data();
-        return IntroDbFetchOutcome {
-            ok: true,
-            found: has_data,
-            cache_negative: !has_data,
-            blocked_by_privacy: false,
-            data: if has_data {
-                data
-            } else {
-                SegmentsData::default()
-            },
-        };
+        if data.has_any_data() {
+            return IntroDbFetchOutcome {
+                ok: true,
+                found: true,
+                cache_negative: false,
+                blocked_by_privacy: false,
+                data,
+            };
+        }
+        if confirmed_all_null {
+            return IntroDbFetchOutcome {
+                ok: true,
+                found: false,
+                cache_negative: true,
+                blocked_by_privacy: false,
+                data: SegmentsData::default(),
+            };
+        }
     }
     IntroDbFetchOutcome::transient_error()
 }
@@ -1247,15 +1313,19 @@ impl SegmentsDiskCache {
     /// Reads a non-expired positive record (`has_any_data() == true`) encoded in canonical v1 wire format
     /// for P2P peer serving. Never serves negative or expired cache entries.
     pub fn get_positive_wire(&self, raw_key: &str) -> Option<Vec<u8>> {
-        let rec = self.get_by_key(raw_key)?;
+        let now = now_ms();
+        let rec = self.get_by_key_at(raw_key, now)?;
         if !rec.has_any_data() {
             return None;
         }
+        let clamped_exp = rec
+            .expires_at
+            .min(now.saturating_add(SEGMENTS_POSITIVE_TTL_MS));
         encode_segments_cache_record(
             &rec.query(),
             &rec.data(),
             Some(rec.cached_at),
-            Some(rec.expires_at),
+            Some(clamped_exp),
         )
         .ok()
     }
@@ -1331,6 +1401,15 @@ mod tests {
     use serde_json::json;
     use tempfile::TempDir;
 
+    fn pad_valid_json_to(base: &[u8], target_len: usize) -> Vec<u8> {
+        assert!(base.len() <= target_len);
+        let mut out = Vec::with_capacity(target_len);
+        out.extend_from_slice(base);
+        out.resize(target_len, b' ');
+        assert!(serde_json::from_slice::<Value>(&out).is_ok());
+        out
+    }
+
     #[test]
     fn validates_imdb_ids_and_segments_keys() {
         assert!(is_valid_imdb_id("tt0903747"));
@@ -1391,21 +1470,31 @@ mod tests {
     }
 
     #[test]
-    fn normalizes_introdb_json_and_drops_bad_windows() {
-        let query = parse_segments_query(Some("tt0903747"), Some("1"), Some("1"), None)
-            .expect("valid query");
-        let raw = json!({
+    fn upstream_parser_validates_identity_movie_sentinels_strict_types_and_all_null_shape() {
+        let tv_query = parse_segments_query(Some("tt0903747"), Some("1"), Some("1"), None)
+            .expect("valid TV query");
+        let movie_query =
+            parse_segments_query(Some("tt0133093"), None, None, Some("1")).expect("movie query");
+
+        // Valid TV response with documented fields
+        let valid_tv = serde_json::to_vec(&json!({
             "imdb_id": "tt0903747",
+            "media_type": "tv",
+            "is_movie": false,
+            "season": 1,
+            "episode": 1,
             "intro": { "start_ms": 2500, "end_ms": 58000, "confidence": 0.95 },
-            "recap": { "start_ms": 5000, "end_ms": 5000 },
-            "outro": { "start_ms": -10, "end_ms": 1000 },
+            "recap": null,
+            "outro": null,
             "post_credits": { "start_ms": 0, "end_ms": 12000 },
             "no_intro": false,
             "no_recap": true,
             "no_outro": false
-        });
-        let bytes = serde_json::to_vec(&raw).expect("serialize");
-        let data = parse_introdb_body(&bytes, &query).expect("valid IntroDB response");
+        }))
+        .expect("serialize");
+        let (data, confirmed_null) =
+            parse_introdb_body(&valid_tv, &tv_query).expect("valid TV response");
+        assert!(!confirmed_null);
         assert_eq!(
             data.intro,
             Some(SegmentWindow {
@@ -1413,8 +1502,6 @@ mod tests {
                 end_ms: 58000
             })
         );
-        assert_eq!(data.recap, None);
-        assert_eq!(data.outro, None);
         assert_eq!(
             data.post_credits,
             Some(SegmentWindow {
@@ -1422,33 +1509,100 @@ mod tests {
                 end_ms: 12000
             })
         );
-        assert!(!data.no_intro);
         assert!(data.no_recap);
-        assert!(!data.no_outro);
-        assert!(data.has_any_data());
 
-        // Mismatched imdb_id rejected
+        // Conforming IntroDB movie response with season: 0, episode: 0 sentinels
+        let valid_movie = serde_json::to_vec(&json!({
+            "imdb_id": "tt0133093",
+            "media_type": "movie",
+            "is_movie": true,
+            "season": 0,
+            "episode": 0,
+            "intro": null,
+            "recap": null,
+            "outro": null,
+            "post_credits": { "start_ms": 7800000, "end_ms": 7890000 },
+            "no_intro": true,
+            "no_recap": false,
+            "no_outro": false
+        }))
+        .expect("serialize");
+        let (mdata, mnull) =
+            parse_introdb_body(&valid_movie, &movie_query).expect("valid movie response");
+        assert!(!mnull);
+        assert_eq!(
+            mdata.post_credits,
+            Some(SegmentWindow {
+                start_ms: 7800000,
+                end_ms: 7890000
+            })
+        );
+        assert!(mdata.no_intro);
+
+        // Movie with non-zero season/episode rejected
+        let bad_movie_season = serde_json::to_vec(&json!({
+            "imdb_id": "tt0133093",
+            "media_type": "movie",
+            "is_movie": true,
+            "season": 1,
+            "episode": 0,
+            "post_credits": { "start_ms": 1000, "end_ms": 5000 }
+        }))
+        .expect("serialize");
+        assert!(parse_introdb_body(&bad_movie_season, &movie_query).is_none());
+
+        // Wrong-episode TV response rejected
+        let wrong_ep = serde_json::to_vec(&json!({
+            "imdb_id": "tt0903747",
+            "season": 1,
+            "episode": 2,
+            "intro": { "start_ms": 1000, "end_ms": 5000 }
+        }))
+        .expect("serialize");
+        assert!(parse_introdb_body(&wrong_ep, &tv_query).is_none());
+
+        // Mismatched imdb_id and media_type rejected
         let wrong_id = serde_json::to_vec(&json!({
             "imdb_id": "tt0000001",
             "intro": { "start_ms": 1000, "end_ms": 5000 }
         }))
         .expect("serialize");
-        assert!(parse_introdb_body(&wrong_id, &query).is_none());
-
-        // Over 24h span is dropped
-        assert_eq!(
-            normalize_segment_span(&json!({ "start_ms": 0, "end_ms": MAX_SEGMENT_MS + 1 })),
-            None
-        );
-        // String timestamps are dropped
-        assert_eq!(
-            normalize_segment_span(&json!({ "start_ms": "0", "end_ms": "5000" })),
-            None
-        );
-
-        // Empty 200 all-null payload parses cleanly with has_any_data() == false
-        let empty = serde_json::to_vec(&json!({
+        assert!(parse_introdb_body(&wrong_id, &tv_query).is_none());
+        let wrong_media_type = serde_json::to_vec(&json!({
             "imdb_id": "tt0903747",
+            "media_type": "movie",
+            "intro": { "start_ms": 1000, "end_ms": 5000 }
+        }))
+        .expect("serialize");
+        assert!(parse_introdb_body(&wrong_media_type, &tv_query).is_none());
+
+        // Malformed span rejected strictly (not silently dropped)
+        let bad_span = serde_json::to_vec(&json!({
+            "imdb_id": "tt0903747",
+            "season": 1,
+            "episode": 1,
+            "intro": { "start_ms": 2500, "end_ms": 58000 },
+            "recap": { "start_ms": 5000, "end_ms": 5000 }
+        }))
+        .expect("serialize");
+        assert!(parse_introdb_body(&bad_span, &tv_query).is_none());
+
+        // Null or non-boolean absence flag rejected strictly
+        let null_flag = serde_json::to_vec(&json!({
+            "imdb_id": "tt0903747",
+            "intro": null,
+            "recap": null,
+            "outro": null,
+            "no_intro": null
+        }))
+        .expect("serialize");
+        assert!(parse_introdb_body(&null_flag, &tv_query).is_none());
+
+        // Documented all-null 200 -> confirmed_all_null == true -> cache_negative == true
+        let all_null = serde_json::to_vec(&json!({
+            "imdb_id": "tt0903747",
+            "season": 1,
+            "episode": 1,
             "intro": null,
             "recap": null,
             "outro": null,
@@ -1458,12 +1612,24 @@ mod tests {
             "no_outro": false
         }))
         .expect("serialize");
-        let parsed_empty = parse_introdb_body(&empty, &query).expect("valid empty json object");
-        assert!(!parsed_empty.has_any_data());
+        let (empty_data, is_confirmed) =
+            parse_introdb_body(&all_null, &tv_query).expect("documented all-null 200");
+        assert!(!empty_data.has_any_data());
+        assert!(is_confirmed);
+
+        // Empty `{}` or unrelated JSON object is NOT confirmed all-null (treated as transient)
+        let bare_obj = classify_introdb_reply(200, br#"{}"#, &tv_query);
+        assert!(!bare_obj.ok && !bare_obj.found && !bare_obj.cache_negative);
+        let unrelated = classify_introdb_reply(200, br#"{"status":"ok"}"#, &tv_query);
+        assert!(!unrelated.ok && !unrelated.found && !unrelated.cache_negative);
+
+        // Unexpected 404 is treated as transient (NOT 6h negative)
+        let err_404 = classify_introdb_reply(404, br#"{"error":"not found"}"#, &tv_query);
+        assert!(!err_404.ok && !err_404.found && !err_404.cache_negative);
     }
 
     #[test]
-    fn wire_record_enforces_v1_identity_strict_types_and_7d_max_ttl() {
+    fn wire_record_enforces_strict_v1_fields_both_7d_bounds_and_valid_json_4096_cap() {
         let query = parse_segments_query(Some("tt0903747"), Some("1"), Some("1"), None)
             .expect("valid query");
         let data = SegmentsData {
@@ -1479,94 +1645,153 @@ mod tests {
             .expect("encode");
         assert!(encoded.len() <= MAX_SEGMENTS_CACHE_BYTES);
 
+        // Exact v1 wire fields
         let wire: Value = serde_json::from_slice(&encoded).expect("valid json");
         assert_eq!(wire["v"], json!(1));
         assert_eq!(wire["id"], json!("segments:tt0903747:s1e1"));
         assert_eq!(wire["imdbId"], json!("tt0903747"));
+        assert_eq!(wire["isMovie"], json!(false));
+        assert_eq!(wire["season"], json!(1));
+        assert_eq!(wire["episode"], json!(1));
         assert_eq!(wire["cachedAt"], json!(now));
         assert_eq!(wire["expiresAt"], json!(now + 60_000));
 
-        let decoded =
-            decode_segments_cache_record(&encoded, now, Some("segments:tt0903747:s1e1"), true)
-                .expect("decode");
-        assert_eq!(decoded.imdb_id, "tt0903747");
-        assert_eq!(decoded.intro, data.intro);
-        assert!(decoded.no_recap);
-
-        // Wrong expected key, expired, or oversized rejected
-        assert!(
-            decode_segments_cache_record(&encoded, now, Some("segments:tt0903747:s1e2"), true)
-                .is_none()
-        );
-        assert!(decode_segments_cache_record(&encoded, now + 60_000, None, false).is_none());
-        let huge = vec![b' '; MAX_SEGMENTS_CACHE_BYTES + 1];
-        assert!(decode_segments_cache_record(&huge, now, None, false).is_none());
-
-        // Expiry exceeding 7-day max TTL is rejected
-        let over_ttl = encode_segments_cache_record(
+        // Outgoing encoder clamps expiresAt to cachedAt + 7d
+        let clamped_raw = encode_segments_cache_record(
             &query,
             &data,
             Some(now),
-            Some(now + SEGMENTS_POSITIVE_TTL_MS + 1),
+            Some(now + SEGMENTS_POSITIVE_TTL_MS + 3_600_000),
         )
-        .expect("encode over ttl");
-        assert!(
-            decode_segments_cache_record(&over_ttl, now, Some(&query.cache_key()), true).is_none()
+        .expect("clamp outgoing ttl");
+        let clamped_val: Value = serde_json::from_slice(&clamped_raw).expect("valid json");
+        assert_eq!(
+            clamped_val["expiresAt"],
+            json!(now + SEGMENTS_POSITIVE_TTL_MS)
         );
 
-        // Mismatched imdbId inside valid id rejected
-        let bad_identity = serde_json::to_vec(&json!({
-            "v": 1,
-            "id": "segments:tt0903747:s1e1",
-            "imdbId": "tt0000001",
-            "season": 1,
-            "episode": 1,
-            "isMovie": false,
-            "intro": { "startMs": 1000, "endMs": 5000 },
-            "cachedAt": now,
-            "expiresAt": now + 60_000
-        }))
-        .expect("serialize");
+        // Valid JSON padded with spaces to exact 4096 bytes ACCEPTED; 4097 bytes REJECTED
+        let valid_4096 = pad_valid_json_to(&encoded, MAX_SEGMENTS_CACHE_BYTES);
+        let valid_4097 = pad_valid_json_to(&encoded, MAX_SEGMENTS_CACHE_BYTES + 1);
         assert!(
-            decode_segments_cache_record(&bad_identity, now, Some("segments:tt0903747:s1e1"), true)
-                .is_none()
+            decode_segments_cache_record(&valid_4096, now, Some("segments:tt0903747:s1e1"), true)
+                .is_some(),
+            "valid JSON at exact 4096 bytes must be accepted"
+        );
+        assert!(
+            decode_segments_cache_record(&valid_4097, now, Some("segments:tt0903747:s1e1"), true)
+                .is_none(),
+            "valid JSON at 4097 bytes must be rejected"
         );
 
-        // Non-boolean absence flag rejected
-        let bad_flag = serde_json::to_vec(&json!({
-            "v": 1,
-            "id": "segments:tt0903747:s1e1",
-            "imdbId": "tt0903747",
-            "season": 1,
-            "episode": 1,
-            "isMovie": false,
-            "intro": { "startMs": 1000, "endMs": 5000 },
-            "noIntro": "yes",
-            "cachedAt": now,
-            "expiresAt": now + 60_000
-        }))
-        .expect("serialize");
-        assert!(
-            decode_segments_cache_record(&bad_flag, now, Some("segments:tt0903747:s1e1"), true)
-                .is_none()
-        );
+        // Strict v1 rejection cases
+        let bad_cases = [
+            // Missing imdbId
+            json!({
+                "v": 1, "id": "segments:tt0903747:s1e1", "season": 1, "episode": 1,
+                "isMovie": false, "intro": { "startMs": 1000, "endMs": 5000 },
+                "cachedAt": now, "expiresAt": now + 60_000
+            }),
+            // Missing isMovie
+            json!({
+                "v": 1, "id": "segments:tt0903747:s1e1", "imdbId": "tt0903747",
+                "season": 1, "episode": 1, "intro": { "startMs": 1000, "endMs": 5000 },
+                "cachedAt": now, "expiresAt": now + 60_000
+            }),
+            // Missing TV season/episode
+            json!({
+                "v": 1, "id": "segments:tt0903747:s1e1", "imdbId": "tt0903747",
+                "isMovie": false, "intro": { "startMs": 1000, "endMs": 5000 },
+                "cachedAt": now, "expiresAt": now + 60_000
+            }),
+            // Missing cachedAt (must never synthesize from receiver clock)
+            json!({
+                "v": 1, "id": "segments:tt0903747:s1e1", "imdbId": "tt0903747",
+                "season": 1, "episode": 1, "isMovie": false,
+                "intro": { "startMs": 1000, "endMs": 5000 },
+                "expiresAt": now + 60_000
+            }),
+            // expiresAt <= cachedAt
+            json!({
+                "v": 1, "id": "segments:tt0903747:s1e1", "imdbId": "tt0903747",
+                "season": 1, "episode": 1, "isMovie": false,
+                "intro": { "startMs": 1000, "endMs": 5000 },
+                "cachedAt": now + 120_000, "expiresAt": now + 60_000
+            }),
+            // expiresAt - cachedAt > 7d (even though expiresAt <= now + 7d!)
+            json!({
+                "v": 1, "id": "segments:tt0903747:s1e1", "imdbId": "tt0903747",
+                "season": 1, "episode": 1, "isMovie": false,
+                "intro": { "startMs": 1000, "endMs": 5000 },
+                "cachedAt": now - SEGMENTS_POSITIVE_TTL_MS, "expiresAt": now + 60_000
+            }),
+            // expiresAt > now + 7d
+            json!({
+                "v": 1, "id": "segments:tt0903747:s1e1", "imdbId": "tt0903747",
+                "season": 1, "episode": 1, "isMovie": false,
+                "intro": { "startMs": 1000, "endMs": 5000 },
+                "cachedAt": now + 60_000, "expiresAt": now + SEGMENTS_POSITIVE_TTL_MS + 1
+            }),
+            // Non-canonical uppercase id
+            json!({
+                "v": 1, "id": "segments:TT0903747:s1e1", "imdbId": "tt0903747",
+                "season": 1, "episode": 1, "isMovie": false,
+                "intro": { "startMs": 1000, "endMs": 5000 },
+                "cachedAt": now, "expiresAt": now + 60_000
+            }),
+            // Null / non-boolean absence flag
+            json!({
+                "v": 1, "id": "segments:tt0903747:s1e1", "imdbId": "tt0903747",
+                "season": 1, "episode": 1, "isMovie": false,
+                "intro": { "startMs": 1000, "endMs": 5000 },
+                "noIntro": null, "cachedAt": now, "expiresAt": now + 60_000
+            }),
+        ];
+        for (idx, bad) in bad_cases.iter().enumerate() {
+            let bytes = serde_json::to_vec(bad).expect("serialize bad case");
+            assert!(
+                decode_segments_cache_record(&bytes, now, Some("segments:tt0903747:s1e1"), true)
+                    .is_none(),
+                "bad v1 wire case #{idx} must be rejected: {bad}"
+            );
+        }
+    }
 
-        // Negative record encodes with 6h TTL, decodes locally, rejected when require_data=true
-        let neg_bytes =
-            encode_segments_cache_record(&query, &SegmentsData::default(), Some(now), None)
-                .expect("encode negative");
-        let neg_dec =
-            decode_segments_cache_record(&neg_bytes, now, Some(&query.cache_key()), false)
-                .expect("decode negative");
-        assert!(!neg_dec.has_any_data());
-        assert_eq!(neg_dec.expires_at, now + SEGMENTS_NEGATIVE_TTL_MS);
+    #[test]
+    fn coordinator_leader_finish_and_drop_never_removes_successor_flight() {
+        let coord = SegmentsCoordinator::new();
+        let FlightSlot::Leader(leader1) = coord.begin_or_join("full:segments:tt0903747:s1e1")
+        else {
+            panic!("first caller must be leader");
+        };
+        leader1.finish(CoalescedSegments {
+            source: SegmentsSource::None,
+            data: SegmentsData::default(),
+        });
+
+        let FlightSlot::Leader(leader2) = coord.begin_or_join("full:segments:tt0903747:s1e1")
+        else {
+            panic!("second caller after finish must be new leader");
+        };
         assert!(
-            decode_segments_cache_record(&neg_bytes, now, Some(&query.cache_key()), true).is_none()
+            matches!(
+                coord.begin_or_join("full:segments:tt0903747:s1e1"),
+                FlightSlot::Waiter(_)
+            ),
+            "third caller while leader2 is active must attach as waiter"
+        );
+        drop(leader2);
+        assert!(
+            matches!(
+                coord.begin_or_join("full:segments:tt0903747:s1e1"),
+                FlightSlot::Leader(_)
+            ),
+            "after leader2 drops, key must be cleared"
         );
     }
 
     #[test]
-    fn disk_cache_roundtrip_persistence_negative_ttl_and_size_bound() {
+    fn disk_cache_roundtrip_persistence_negative_ttl_and_valid_json_4096_bound() {
         let dir = TempDir::new().expect("tempdir");
         let query = parse_segments_query(Some("tt0903747"), Some("1"), Some("1"), None)
             .expect("valid query");
@@ -1585,8 +1810,12 @@ mod tests {
         assert_eq!(cache.get(&query).map(|r| r.data()), Some(data.clone()));
         assert!(cache.get_positive_wire(&query.cache_key()).is_some());
 
-        let huge = vec![b' '; MAX_SEGMENTS_CACHE_BYTES + 1];
-        assert!(cache.put_encoded(&query.cache_key(), &huge).is_err());
+        // Valid JSON padded to 4096 accepted; 4097 rejected
+        let base = encode_segments_cache_record(&query, &data, None, None).expect("encode");
+        let valid_4096 = pad_valid_json_to(&base, MAX_SEGMENTS_CACHE_BYTES);
+        let valid_4097 = pad_valid_json_to(&base, MAX_SEGMENTS_CACHE_BYTES + 1);
+        assert!(cache.put_encoded(&query.cache_key(), &valid_4096).is_ok());
+        assert!(cache.put_encoded(&query.cache_key(), &valid_4097).is_err());
 
         // Negative record is cached locally but never served by get_positive_wire
         let miss_query =

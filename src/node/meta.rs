@@ -29,8 +29,7 @@ use protomux::Mux;
 use crate::meta_image::sniff_art_header;
 use crate::meta_peer::{LocalArt, MetaPeerHost, MetaPeerMesh, MetaPeerStats};
 use crate::meta_segments::{
-    CachedSegmentsRecord, SegmentsCoordinator, SegmentsData, SegmentsDiskCache, SegmentsQuery,
-    segments_cache_limits,
+    CachedSegmentsRecord, SegmentsData, SegmentsDiskCache, SegmentsQuery, segments_cache_limits,
 };
 use crate::meta_wire::{
     ART_BLOB_BLOCK_SIZE, META_KINDS, MetaCard, MetaDetail, MetaIndexBucket, MetaList, MetaOp,
@@ -269,7 +268,6 @@ pub struct MetaStore {
     art_cache: Arc<ArtDiskCache>,
     card_cache: Arc<CardDiskCache>,
     segments_cache: Arc<SegmentsDiskCache>,
-    segments_coordinator: Arc<SegmentsCoordinator>,
     p2p_only: AtomicBool,
     global_seed_full: AtomicBool,
     closed: AtomicBool,
@@ -310,7 +308,6 @@ impl MetaStore {
             seg_max_entries,
             seg_max_bytes,
         );
-        let segments_coordinator = SegmentsCoordinator::new();
 
         let meta = Arc::new_cyclic(|weak| Self {
             weak: weak.clone(),
@@ -319,7 +316,6 @@ impl MetaStore {
             art_cache,
             card_cache,
             segments_cache,
-            segments_coordinator,
             p2p_only: AtomicBool::new(p2p_only),
             global_seed_full: AtomicBool::new(seed_full),
             closed: AtomicBool::new(false),
@@ -376,10 +372,6 @@ impl MetaStore {
 
     pub fn segments_cache(&self) -> &Arc<SegmentsDiskCache> {
         &self.segments_cache
-    }
-
-    pub fn segments_coordinator(&self) -> &Arc<SegmentsCoordinator> {
-        &self.segments_coordinator
     }
 
     pub fn peer_mesh(&self) -> Option<&Arc<MetaPeerMesh>> {
