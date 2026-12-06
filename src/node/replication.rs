@@ -650,6 +650,16 @@ impl ScopedReplication {
         })
     }
 
+    /// True when the connection holds `scope_id`.
+    pub fn conn_has_scope(&self, mux: &Mux, scope_id: &str) -> bool {
+        let conn_id = mux_id(mux);
+        let st = lock(&self.state);
+        let resolved = st.resolve_scope(scope_id);
+        st.conns
+            .get(&conn_id)
+            .is_some_and(|conn| !conn.closed && conn.scopes.contains(&resolved))
+    }
+
     /// Grants `scope_id` on an already-attached connection.
     pub fn grant_scope(&self, mux: &Mux, scope_id: &str) {
         self.grant_scope_by_id(mux_id(mux), scope_id);
