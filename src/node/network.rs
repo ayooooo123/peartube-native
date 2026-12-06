@@ -2831,11 +2831,18 @@ mod tests {
     /// public API: the fallback must not name the left peer on the swarm again.
     #[tokio::test]
     async fn leave_peer_cancels_a_pending_lan_first_fallback() {
-        let storage = tempfile::tempdir().unwrap();
-        let blackhole = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let storage = tempfile::tempdir().expect("tempdir");
+        let blackhole = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("blackhole socket");
         let network = Network::open(
-            Corestore::open(storage.path()).unwrap(),
-            vec![blackhole.local_addr().unwrap().to_string()],
+            Corestore::open(storage.path()).expect("corestore"),
+            vec![
+                blackhole
+                    .local_addr()
+                    .expect("blackhole address")
+                    .to_string(),
+            ],
             None,
             0,
             None,
@@ -2845,11 +2852,11 @@ mod tests {
             Arc::new(AtomicBool::new(false)),
         )
         .await
-        .unwrap();
+        .expect("network");
         let lan: Arc<dyn LanBinding> = Arc::new(RecordingLan {
             events: Mutex::new(Vec::new()),
         });
-        network.set_lan(Some(lan)).await.unwrap();
+        network.set_lan(Some(lan)).await.expect("LAN binding");
         let peer = [55u8; 32];
 
         let left = network
@@ -2859,7 +2866,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(10), left)
             .await
             .expect("the fallback ends")
-            .unwrap();
+            .expect("the fallback task");
         assert!(
             !lock(&network.explicit_peers).contains(&peer),
             "the fallback of a left peer does not name it on the swarm"
@@ -2871,7 +2878,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(10), kept)
             .await
             .expect("the fallback ends")
-            .unwrap();
+            .expect("the fallback task");
         assert!(
             lock(&network.explicit_peers).contains(&peer),
             "with no leave and no LAN peer, the peer stays named through the fallback"
