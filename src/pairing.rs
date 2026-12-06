@@ -887,16 +887,17 @@ mod tests {
             inv.qr_payload,
             "peartube://pair/ERERERERERERERERERERESIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIi?m=c&pk=3333333333333333333333333333333333333333333333333333333333333333&lan=192.168.1.42%3A45123"
         );
-        let Ok(ParsedUri::Pair {
-            peer_key,
-            lan_host,
-            lan_port,
-            mode,
-            ..
-        }) = parse_uri(&inv.qr_payload)
-        else {
-            panic!("pair uri");
+        let pair = match parse_uri(&inv.qr_payload) {
+            Ok(ParsedUri::Pair {
+                peer_key,
+                lan_host,
+                lan_port,
+                mode,
+                ..
+            }) => Some((mode, peer_key, lan_host, lan_port)),
+            _ => None,
         };
+        let (mode, peer_key, lan_host, lan_port) = pair.expect("pair uri");
         assert_eq!(
             (
                 mode.as_str(),
