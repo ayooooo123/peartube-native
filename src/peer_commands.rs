@@ -184,6 +184,7 @@ impl PeerCommands {
                 | "meta.detail"
                 | "meta.list"
                 | "meta.cache"
+                | "meta.segments"
                 | "chromecast.devices"
                 | "chromecast.discover"
                 | "chromecast.status"
@@ -472,7 +473,8 @@ impl PeerCommands {
             | "meta.card"
             | "meta.detail"
             | "meta.list"
-            | "meta.cache" => dispatch_meta(&api, method, params).await,
+            | "meta.cache"
+            | "meta.segments" => dispatch_meta(&api, method, params).await,
 
             "chromecast.devices"
             | "chromecast.discover"
@@ -776,6 +778,57 @@ async fn dispatch_external(
     }
 }
 
+fn build_meta_segments_url(params: &Value) -> String {
+    let raw_imdb = params
+        .get("imdbId")
+        .or_else(|| params.get("imdb_id"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let imdb_id = encode_uri_component(raw_imdb);
+    let mut url = format!("/v1/meta/segments?imdbId={imdb_id}");
+    if let Some(is_movie) = params.get("isMovie").or_else(|| params.get("is_movie"))
+        && !is_movie.is_null()
+    {
+        let val = match is_movie {
+            Value::Bool(true) => "1".to_owned(),
+            Value::Bool(false) => "0".to_owned(),
+            Value::Number(n) if n.as_u64() == Some(1) || n.as_f64() == Some(1.0) => "1".to_owned(),
+            Value::String(s) => s.clone(),
+            _ => "0".to_owned(),
+        };
+        url.push_str("&isMovie=");
+        url.push_str(&encode_uri_component(&val));
+    }
+    for key in ["season", "episode"] {
+        if let Some(v) = params.get(key)
+            && !v.is_null()
+        {
+            let val = match v {
+                Value::Number(n) => {
+                    if let Some(u) = n.as_u64() {
+                        u.to_string()
+                    } else if let Some(f) = n.as_f64()
+                        && f.is_finite()
+                        && f.fract() == 0.0
+                        && (1.0..=9999.0).contains(&f)
+                    {
+                        format!("{}", f as u32)
+                    } else {
+                        "invalid".to_owned()
+                    }
+                }
+                Value::String(s) => s.clone(),
+                _ => "invalid".to_owned(),
+            };
+            url.push('&');
+            url.push_str(key);
+            url.push('=');
+            url.push_str(&encode_uri_component(&val));
+        }
+    }
+    url
+}
+
 async fn dispatch_meta(api: &Api<CoreNode>, method: &str, params: Value) -> Result<Value, String> {
     let (http_method, path_and_query, body) = match method {
         "meta.sources.list" => (Method::GET, "/v1/meta/sources".to_owned(), None),
@@ -821,6 +874,7 @@ async fn dispatch_meta(api: &Api<CoreNode>, method: &str, params: Value) -> Resu
             (Method::GET, format!("/v1/meta/list/{kind}/{slug}"), None)
         }
         "meta.cache" => (Method::POST, "/v1/meta/cache".to_owned(), Some(params)),
+        "meta.segments" => (Method::GET, build_meta_segments_url(&params), None),
         other => return Err(format!("Unknown meta method {other}")),
     };
     let url = Url::parse(&format!("http://ipc.local{path_and_query}"))
@@ -834,8 +888,10 @@ async fn dispatch_meta(api: &Api<CoreNode>, method: &str, params: Value) -> Resu
         has_node: node.is_some(),
         private_routing: node.as_ref().is_some_and(|n| n.private_routing()),
         meta: node.as_ref().map(|n| Arc::clone(n.meta())),
-        fallback_p2p_only: api.fallback_p2p_only_flag(),
+        p2p_only_fn: opts.p2p_only_metadata.as_ref(),
         settings: api.settings_handle(),
+        introdb: opts.introdb.as_ref(),
+        segments_coordinator: api.segments_coordinator(),
         on_meta_sources_changed: opts.on_meta_sources_changed.as_ref(),
         on_meta_source_removed: opts.on_meta_source_removed.as_ref(),
         notify_update: &notify,

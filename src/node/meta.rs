@@ -28,6 +28,9 @@ use protomux::Mux;
 
 use crate::meta_image::sniff_art_header;
 use crate::meta_peer::{LocalArt, MetaPeerHost, MetaPeerMesh, MetaPeerStats};
+use crate::meta_segments::{
+    CachedSegmentsRecord, SegmentsData, SegmentsDiskCache, SegmentsQuery, segments_cache_limits,
+};
 use crate::meta_wire::{
     ART_BLOB_BLOCK_SIZE, META_KINDS, MetaCard, MetaDetail, MetaIndexBucket, MetaList, MetaOp,
     MetaSearchSnapshot, MetaShardEntry, art_hash_hex, art_mime_from_code, canonical_meta_id,
@@ -201,6 +204,7 @@ struct PeerHostBridge {
     net: Arc<Network>,
     replication: Arc<ScopedReplication>,
     art_cache: Arc<ArtDiskCache>,
+    segments_cache: Arc<SegmentsDiskCache>,
 }
 
 impl MetaPeerHost for PeerHostBridge {
@@ -245,6 +249,15 @@ impl MetaPeerHost for PeerHostBridge {
     fn cache_art(&self, hash: &str, bytes: &[u8], mime_code: u8, width: u16, height: u16) {
         self.art_cache.put(hash, bytes, mime_code, width, height);
     }
+
+    fn local_get_segments(&self, key: String) -> BoxFuture<'static, Option<Vec<u8>>> {
+        let cache = Arc::clone(&self.segments_cache);
+        Box::pin(async move { cache.get_positive_wire(&key) })
+    }
+
+    fn cache_segments(&self, key: &str, payload: &[u8]) {
+        let _ = self.segments_cache.put_encoded(key, payload);
+    }
 }
 
 /// Manages Metadata Autobees, artwork Hyperblob shards, disk LRU cache, and the peer query mesh.
@@ -254,6 +267,7 @@ pub struct MetaStore {
     max_open_shards: usize,
     art_cache: Arc<ArtDiskCache>,
     card_cache: Arc<CardDiskCache>,
+    segments_cache: Arc<SegmentsDiskCache>,
     p2p_only: AtomicBool,
     global_seed_full: AtomicBool,
     closed: AtomicBool,
@@ -288,6 +302,12 @@ impl MetaStore {
         let max_open_shards = if deps.worklet { 4 } else { 16 };
         let p2p_only = deps.p2p_only_metadata;
         let seed_full = deps.seed_full_metadata;
+        let (seg_max_entries, seg_max_bytes) = segments_cache_limits(deps.worklet, seed_full);
+        let segments_cache = SegmentsDiskCache::open(
+            deps.storage_dir.join("meta-segments-cache"),
+            seg_max_entries,
+            seg_max_bytes,
+        );
 
         let meta = Arc::new_cyclic(|weak| Self {
             weak: weak.clone(),
@@ -295,6 +315,7 @@ impl MetaStore {
             max_open_shards,
             art_cache,
             card_cache,
+            segments_cache,
             p2p_only: AtomicBool::new(p2p_only),
             global_seed_full: AtomicBool::new(seed_full),
             closed: AtomicBool::new(false),
@@ -310,6 +331,7 @@ impl MetaStore {
             net: Arc::clone(&meta.deps.net),
             replication: Arc::clone(&meta.deps.replication),
             art_cache: Arc::clone(&meta.art_cache),
+            segments_cache: Arc::clone(&meta.segments_cache),
         });
         let mesh = MetaPeerMesh::new(bridge);
         let _ = meta.peer_mesh.set(Arc::clone(&mesh));
@@ -348,6 +370,10 @@ impl MetaStore {
         &self.art_cache
     }
 
+    pub fn segments_cache(&self) -> &Arc<SegmentsDiskCache> {
+        &self.segments_cache
+    }
+
     pub fn peer_mesh(&self) -> Option<&Arc<MetaPeerMesh>> {
         self.peer_mesh.get()
     }
@@ -367,6 +393,9 @@ impl MetaStore {
 
     pub fn set_seed_full(&self, on: bool) -> bool {
         self.global_seed_full.store(on, Ordering::Release);
+        let (seg_max_entries, seg_max_bytes) = segments_cache_limits(self.deps.worklet, on);
+        self.segments_cache
+            .set_limits(seg_max_entries, seg_max_bytes);
         for src in self.all_sources() {
             if src.is_seed_full(on) {
                 let Some(meta) = self.weak.upgrade() else {
@@ -1400,6 +1429,44 @@ impl MetaStore {
             cached: hit.cached,
             source: hit.source,
         })
+    }
+
+    /// Persists normalized IntroDB segments (positive 7d TTL or local-only negative 6h TTL)
+    /// into the local disk LRU cache (`<= 4096` bytes) and invalidates any stale peer-mesh entry.
+    pub fn put_segments(
+        &self,
+        query: &SegmentsQuery,
+        data: &SegmentsData,
+    ) -> Result<CachedSegmentsRecord, String> {
+        let stored = self.segments_cache.put(query, data)?;
+        if let Some(mesh) = self.peer_mesh.get() {
+            mesh.invalidate_segments(&stored.id);
+        }
+        Ok(stored)
+    }
+
+    /// Reads IntroDB segments from the local disk cache without querying peers
+    /// (returns positive or non-expired local negative records).
+    pub fn local_get_segments(&self, query: &SegmentsQuery) -> Option<CachedSegmentsRecord> {
+        self.segments_cache.get(query)
+    }
+
+    /// Queries the peer mesh (`KIND_SEGMENTS`) without reading the local disk cache.
+    pub async fn query_peer_segments(&self, query: &SegmentsQuery) -> Option<CachedSegmentsRecord> {
+        let mesh = self.peer_mesh.get()?;
+        let key = query.cache_key();
+        if let Some(cached) = mesh.get_cached_segments(&key) {
+            return Some(cached.record);
+        }
+        mesh.query_segments(query).await.map(|hit| hit.record)
+    }
+
+    /// 2-layer P2P segments resolution: local disk cache -> peer mesh (`KIND_SEGMENTS`).
+    pub async fn get_segments(&self, query: &SegmentsQuery) -> Option<CachedSegmentsRecord> {
+        if let Some(local) = self.local_get_segments(query) {
+            return Some(local);
+        }
+        self.query_peer_segments(query).await
     }
 
     /// Writes a `MetaCard` to a writable metadata channel.
