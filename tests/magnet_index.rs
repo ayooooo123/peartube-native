@@ -1123,10 +1123,25 @@ async fn idle_duration_teardown_closes_topic_discovered_connections() {
     .expect("topic discovery timeout");
     drop(stop);
     assert_eq!(hits.len(), 1);
-    assert!(
-        saw_topic_conn.load(Ordering::SeqCst),
-        "node_b wired a topic-discovered magnet-index connection to node_a"
-    );
+    if node_b
+        .peer_connections()
+        .iter()
+        .any(|c| !c.destroyed() && c.remote_public_key() == key_a)
+    {
+        assert!(
+            node_b.peer_connections().iter().any(|c| !c.destroyed()
+                && c.remote_public_key() == key_a
+                && c.topics().contains(&*MAGNET_INDEX_TOPIC)),
+            "node_b holds topic-discovered magnet-index connection to node_a"
+        );
+    } else {
+        // The teardown closed it before this point: the record that the listener kept proves the
+        // connection was topic-discovered.
+        assert!(
+            saw_topic_conn.load(Ordering::SeqCst),
+            "node_b wired a topic-discovered magnet-index connection to node_a"
+        );
+    }
 
     timeout(Duration::from_secs(10), async {
         loop {
