@@ -865,13 +865,20 @@ impl AccountSync {
         // The app also requires `!identity.isGuest()` here; a guest has no vault, so
         // `use_founder` is already false for it.
         let is_existing_founder = has_local && local_hex == target_acc_key;
+        let founded_vault_channel =
+            !founded.is_empty() && vault_channel_key.as_deref() == Some(founded.as_str());
+        // Port only: a device that founded its vault's channel opens the account as its founder
+        // even with a `tracker`, which the native apps pass when they found a channel. A device
+        // that pairing links (`join`) never does.
+        let is_channel_founder = !self.opts.join && !join && founded_vault_channel;
         let is_new_founder = !has_local
             && !self.opts.join
             && !join
             && !self.opts.has_tracker
-            && (founded.is_empty() || vault_channel_key.as_deref() == Some(founded.as_str()));
-        let use_founder =
-            !can_blind && id_vault.is_some() && (is_existing_founder || is_new_founder);
+            && (founded.is_empty() || founded_vault_channel);
+        let use_founder = !can_blind
+            && id_vault.is_some()
+            && (is_existing_founder || is_channel_founder || is_new_founder);
 
         let weak = self.weak.clone();
         let apply = AccountApply::new(target_acc_key.clone())

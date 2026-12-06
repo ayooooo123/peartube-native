@@ -1561,6 +1561,15 @@ impl Network {
             opts.server = server;
             opts.client = client;
             let _ = swarm.join(topic, opts).await;
+            // Hyperswarm keeps listening once a server join has run, but peeroxide stops serving
+            // the node's key when its last server topic goes unless `listen()` ran. So a TV
+            // stays reachable by key after its QR session ends, as in the app.
+            if server && let Err(error) = swarm.listen().await {
+                crate::relay::log(
+                    "session topic listen failed",
+                    serde_json::json!({ "error": error.to_string() }),
+                );
+            }
         });
         Some(TopicJoin::Public {
             swarm: Box::new(self.swarm.clone()),
