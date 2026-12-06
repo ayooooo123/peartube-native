@@ -1537,7 +1537,10 @@ async fn drop_mid_deliver(bootstrap: &Value, phone: &Arc<CoreNode>, verify_passe
                 if let Some(tv) = tv.upgrade() {
                     for conn in tv.net().connections() {
                         if conn.remote_public_key() == phone_key {
+                            // `close()` only takes a public connection off the list; destroying
+                            // its mux ends the stream, as the app's `sa.destroy()` does.
                             conn.close();
+                            conn.mux().destroy();
                             if tokio::time::timeout(Duration::from_secs(5), conn.mux().closed())
                                 .await
                                 .is_ok()
