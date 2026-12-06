@@ -10,14 +10,12 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use bytes::Bytes;
-use peeroxide::JoinOpts;
 use serde_json::json;
-use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use zeroize::{Zeroize, Zeroizing};
 
 use super::api::CodedError;
-use super::network::ConnectionHandle;
+use super::network::{ConnectionHandle, TopicJoin};
 use super::pair_candidate_host::OP_RESULT;
 use super::pair_transport::{
     PAIR_CANDIDATE_SPEC, PairDial, is_conn_closed_err, open_pair_proto_channel,
@@ -67,8 +65,8 @@ struct Accepting {
     invite_secret: [u8; 32],
     conn: ConnectionHandle,
     ctrl: Control,
-    /// The swarm join of the pair topic, when the dial joined one: its leave waits for it.
-    join: Option<JoinHandle<()>>,
+    /// The pair topic's join on the swarm that routes this node, when the dial joined one.
+    join: Option<TopicJoin>,
     state: &'static str,
 }
 
@@ -153,22 +151,15 @@ impl CandidateDialer {
             );
         }
         acc.ctrl.close();
-        let join = acc.join.take();
-        self.leave(acc.keys.pair_topic, join);
+        self.leave(acc.join.take());
     }
 
-    fn leave(&self, topic: [u8; 32], join: Option<JoinHandle<()>>) {
-        let net = self.ctx.network();
-        net.release_lan_topic(DIAL_LAN_TOPIC_ID);
+    fn leave(&self, join: Option<TopicJoin>) {
+        self.ctx.network().release_lan_topic(DIAL_LAN_TOPIC_ID);
         if let Some(join) = join
             && !self.ctx.closing()
         {
-            let swarm = net.swarm().clone();
-            tokio::spawn(async move {
-                // The join runs on a task of its own: the leave goes after it.
-                let _ = join.await;
-                let _ = swarm.leave(topic).await;
-            });
+            join.leave();
         }
     }
 
@@ -331,23 +322,14 @@ impl CandidateDialer {
             self.teardown(prev, "replaced");
         }
         let net = self.ctx.network();
-        let join = (!net.private_routing()).then(|| {
-            let swarm = net.swarm().clone();
-            let topic = keys.pair_topic;
-            tokio::spawn(async move {
-                let mut opts = JoinOpts::default();
-                opts.server = false;
-                opts.client = true;
-                let _ = swarm.join(topic, opts).await;
-            })
-        });
+        let join = net.join_session_topic(keys.pair_topic, false, true);
         net.join_lan_topic(DIAL_LAN_TOPIC_ID, keys.pair_topic);
         let dial = PairDial {
             target: Some(tv_pub),
             lan_host: invite.lan_host.clone(),
             lan_port: invite.lan_port,
             pair_topic: keys.pair_topic,
-            refresh_topic: join.is_some(),
+            refresh: join.as_ref().map(TopicJoin::refresher),
             lan_topic_id: DIAL_LAN_TOPIC_ID,
             deadline: Instant::now() + Duration::from_millis(opts.timeout_ms.unwrap_or(120_000)),
             spec: &PAIR_CANDIDATE_SPEC,
@@ -371,7 +353,7 @@ impl CandidateDialer {
                 if let Some(ctrl) = opened {
                     ctrl.close();
                 }
-                self.leave(keys.pair_topic, join);
+                self.leave(join);
                 invite.zeroize();
                 keys.zeroize();
                 return Err(error);

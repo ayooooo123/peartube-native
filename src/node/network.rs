@@ -224,6 +224,71 @@ struct HeldTopic {
     topic: [u8; 32],
 }
 
+/// A session's hold on one topic of the swarm that routes this node, from
+/// [`Network::join_session_topic`].
+pub enum TopicJoin {
+    /// The public swarm's join runs on a task of its own: the leave goes after it.
+    Public {
+        swarm: SwarmHandle,
+        topic: [u8; 32],
+        join: tokio::task::JoinHandle<()>,
+    },
+    #[cfg(feature = "peeroxide-dht")]
+    Private(crate::private_overlay::TopicSession),
+}
+
+impl TopicJoin {
+    /// What a dial runs while it waits for the topic's peers: `sess.refresh({ client: true })`.
+    pub fn refresher(&self) -> TopicRefresh {
+        match self {
+            Self::Public { swarm, topic, .. } => TopicRefresh::Public {
+                swarm: swarm.clone(),
+                topic: *topic,
+            },
+            #[cfg(feature = "peeroxide-dht")]
+            Self::Private(session) => TopicRefresh::Private(session.clone()),
+        }
+    }
+
+    /// `sess.destroy()`: gives the topic up.
+    pub fn leave(self) {
+        match self {
+            Self::Public { swarm, topic, join } => {
+                tokio::spawn(async move {
+                    let _ = join.await;
+                    let _ = swarm.leave(topic).await;
+                });
+            }
+            #[cfg(feature = "peeroxide-dht")]
+            Self::Private(session) => session.destroy(),
+        }
+    }
+}
+
+/// [`TopicJoin::refresher`].
+#[derive(Clone)]
+pub enum TopicRefresh {
+    Public {
+        swarm: SwarmHandle,
+        topic: [u8; 32],
+    },
+    #[cfg(feature = "peeroxide-dht")]
+    Private(crate::private_overlay::TopicSession),
+}
+
+impl TopicRefresh {
+    /// One more lookup of the topic's peers.
+    pub async fn refresh(&self) {
+        match self {
+            Self::Public { swarm, topic } => {
+                let _ = swarm.refresh(*topic).await;
+            }
+            #[cfg(feature = "peeroxide-dht")]
+            Self::Private(session) => session.refresh().await,
+        }
+    }
+}
+
 /// A video's DHT topic is its Hypercore discoveryKey, the one HiveRelays and every PearTube
 /// since v0.4.32 use. Announcing it tells the DHT and the LAN that this address holds the video,
 /// so a node announces only what it published (and, as a relay, its complete cached copies) and
@@ -604,7 +669,9 @@ async fn start_private(
             port,
             allow_loopback: None,
             resolve_address: None,
-            key_pair: None,
+            // The node's one identity, as in the app, where the private swarm is the node's
+            // swarm: the key that a QR or an invite names reaches this node through the overlay.
+            key_pair: Some(network.key_pair().clone()),
             firewall: None,
             on_connection: Some(hook),
             on_peer_topic: Some(topic_hook),
@@ -1267,10 +1334,9 @@ impl Network {
 
     /// Whether topics may be announced on the public swarm or the LAN.
     ///
-    /// A private-routed node's discovery belongs to the private overlay (`private_overlay::swarm`),
-    /// which this build does not ship. Joining the public DHT or the LAN instead would publish the
-    /// channel's discovery key, so it announces nothing: `status()` then shows no private route
-    /// bytes, because there is no private route to carry them.
+    /// A private-routed node's discovery belongs to the private overlay (`private_overlay::swarm`).
+    /// Joining the public DHT or the LAN as well would publish the channel's discovery key, so it
+    /// announces nothing there; when the overlay did not start, the node has no route at all.
     fn can_announce(&self) -> bool {
         !self.private_routing
     }
@@ -1470,6 +1536,37 @@ impl Network {
         if let Some(topic) = removed {
             self.leave_lan_topic(topic);
         }
+    }
+
+    /// `ctx.net.swarm.join(topic, { server, client })` for a session that holds the topic until
+    /// it leaves: the public swarm's join, or under `privateRouting` the private overlay's, which
+    /// finds the topic's peers through the rendezvous at its guards. A private-routed node whose
+    /// overlay did not start joins nothing: the public DHT is not its route.
+    pub fn join_session_topic(
+        &self,
+        topic: [u8; 32],
+        server: bool,
+        client: bool,
+    ) -> Option<TopicJoin> {
+        if !self.can_announce() {
+            #[cfg(feature = "peeroxide-dht")]
+            if let Some(private) = lock(&self.private).clone() {
+                return Some(TopicJoin::Private(private.join(topic, server, client)));
+            }
+            return None;
+        }
+        let swarm = self.swarm.clone();
+        let join = tokio::spawn(async move {
+            let mut opts = JoinOpts::default();
+            opts.server = server;
+            opts.client = client;
+            let _ = swarm.join(topic, opts).await;
+        });
+        Some(TopicJoin::Public {
+            swarm: self.swarm.clone(),
+            topic,
+            join,
+        })
     }
 
     pub async fn leave_overlay_topic(&self, id: &str) {
@@ -2040,8 +2137,8 @@ impl Network {
 
     /// `joinPeer`: dial a peer by key and wire the resulting stream into replication.
     ///
-    /// Returns whether a dial was started. A private-routed node dials nothing: the public DHT is
-    /// not its route, and the private overlay that would carry the dial is not in this build.
+    /// Returns whether a dial was started. A private-routed node dials through the private
+    /// overlay only, never the public DHT, and dials nothing when the overlay did not start.
     pub fn join_peer(&self, key_hex: &str, lan_first: bool) -> bool {
         let Some((started, _)) = self.join_peer_inner(key_hex, lan_first) else {
             return false;
@@ -2190,9 +2287,9 @@ impl Network {
     ///
     /// Bytes are counted where they cross the mux ([`metered_mux`]): peeroxide exposes no
     /// per-connection counters and its DHT counters never see established UDX streams. The
-    /// swarm's connections are the public route; a private-routed node has no overlay
-    /// connection to carry its bytes, so nothing is ever labelled private, and a LAN binding
-    /// hands over its connection's counters, so the LAN route counts exactly its peers.
+    /// swarm's connections are the public route; the private overlay's connections count their
+    /// own bytes and are the private route, and a LAN binding hands over its connection's
+    /// counters, so the LAN route counts exactly its peers.
     pub fn sample(&self) -> Sample {
         let mut traffic = lock(&self.traffic);
         let now = now_ms();

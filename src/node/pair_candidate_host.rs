@@ -9,13 +9,12 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
-use peeroxide::JoinOpts;
 use serde_json::json;
 use tokio::task::JoinHandle;
 use zeroize::Zeroize;
 
 use super::api::CodedError;
-use super::network::ConnectionHandle;
+use super::network::{ConnectionHandle, TopicJoin};
 use super::pair_transport::{
     DeliverKeys, DeliveredVault, PAIR_CANDIDATE_SPEC, decrypt_and_validate_deliver,
     verify_switched_identity,
@@ -113,8 +112,8 @@ struct HostSession {
     session_id_hex: String,
     candidate_secret: [u8; 32],
     keys: PairKeys,
-    /// The swarm join of the pair topic, when the session joined one: its leave waits for it.
-    join: Option<JoinHandle<()>>,
+    /// The pair topic's join on the swarm that routes this node, when the session joined one.
+    join: Option<TopicJoin>,
     qr_payload: String,
     expires_at: u64,
     reveal_timeout_ms: u64,
@@ -237,16 +236,7 @@ impl CandidateHost {
         )?;
         let keys = derive_pair_candidate_keys(&invite.candidate_secret);
         let expires_at = now_ms() + bounded_ttl;
-        let join = (!net.private_routing()).then(|| {
-            let swarm = net.swarm().clone();
-            let topic = keys.pair_topic;
-            tokio::spawn(async move {
-                let mut opts = JoinOpts::default();
-                opts.server = true;
-                opts.client = false;
-                let _ = swarm.join(topic, opts).await;
-            })
-        });
+        let join = net.join_session_topic(keys.pair_topic, true, false);
         net.join_lan_topic(HOST_LAN_TOPIC_ID, keys.pair_topic);
         let mut st = lock(&self.state);
         st.next_generation += 1;
@@ -724,7 +714,7 @@ impl CandidateHost {
         {
             // A rollback that fails says so (`rolledBack: false`) and still ends the session;
             // the app's rollback throws there and leaves the session delivering.
-            let rolled_back = self.ctx.rollback_seed_switch(snapshot).await.is_ok();
+            let rolled_back = self.roll_back(snapshot, "switch").await;
             let reason = switch_reason(&message);
             self.fail_active(generation, reason, "switch", false, rolled_back);
             return deliver_result(false, reason, rolled_back);
@@ -743,7 +733,7 @@ impl CandidateHost {
             other => other,
         };
         if let Err(message) = verified {
-            let rolled_back = self.ctx.rollback_seed_switch(snapshot).await.is_ok();
+            let rolled_back = self.roll_back(snapshot, "verifying").await;
             let reason = if message.is_empty() {
                 "verification_failed"
             } else {
@@ -783,6 +773,21 @@ impl CandidateHost {
             },
         );
         deliver_result(true, "", false)
+    }
+
+    /// `rollbackSeedSwitch(snapshot)`, and whether it rolled back. Only that flag reaches the
+    /// phone (`rolledBack`), so a failed rollback logs its error.
+    async fn roll_back(&self, snapshot: crate::identity::SeedSwitch, step: &str) -> bool {
+        match self.ctx.rollback_seed_switch(snapshot).await {
+            Ok(()) => true,
+            Err(error) => {
+                crate::relay::log(
+                    "pair-candidate rollback failed",
+                    json!({ "step": step, "error": error }),
+                );
+                false
+            }
+        }
     }
 
     fn emit_stage(&self, job: &DeliverJob, stage: &'static str) {
@@ -885,13 +890,7 @@ impl CandidateHost {
         if let Some(join) = cur.join.take()
             && !self.ctx.closing()
         {
-            let swarm = net.swarm().clone();
-            let topic = cur.keys.pair_topic;
-            tokio::spawn(async move {
-                // The join runs on a task of its own: the leave goes after it.
-                let _ = join.await;
-                let _ = swarm.leave(topic).await;
-            });
+            join.leave();
         }
         let session_id = cur.session_id_hex.clone();
         drop(cur);

@@ -1635,3 +1635,122 @@ async fn a_drop_mid_deliver_ends_with_one_event_and_a_matching_identity() {
     drop_mid_deliver(&bootstrap, &phone, false).await;
     phone.close().await.expect("close phone");
 }
+
+/// QR links under `privateRouting`, which the private overlay alone carries.
+#[cfg(feature = "peeroxide-dht")]
+mod private_routing {
+    use super::*;
+    use peartube_native::private_overlay::dht::DhtOptions;
+    use peartube_native::private_overlay::peeroxide::open_dht;
+    use peartube_native::private_overlay::{GuardOptions, PrivateGuard, create_private_guard};
+
+    /// One private guard on the test network, as a relay runs it.
+    async fn guard(bootstrap: &Value) -> PrivateGuard {
+        let bootstrap: Vec<String> =
+            serde_json::from_value(bootstrap.clone()).expect("bootstrap list");
+        let dht = open_dht(DhtOptions {
+            host: Some("127.0.0.1".to_owned()),
+            port: 0,
+            bootstrap: bootstrap.clone(),
+        })
+        .await
+        .expect("guard dht");
+        create_private_guard(
+            dht,
+            GuardOptions {
+                host: Some("127.0.0.1".to_owned()),
+                bootstrap,
+                allow_loopback: Some(true),
+                ..GuardOptions::default()
+            },
+        )
+        .await
+        .expect("private guard")
+    }
+
+    /// The app's QR link (#735) over the private overlay's topic sessions (#644): the TV's
+    /// session joins the pair topic there as a server and the phone's as a client, so the phone
+    /// finds the TV with no connection between them before, and neither node makes a public or
+    /// LAN connection.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_private_routed_qr_link_meets_through_the_overlay_alone() {
+        let udx = libudx::UdxRuntime::new().expect("udx");
+        let bootstrap = testnet(&udx).await;
+        let guards = [guard(&bootstrap).await, guard(&bootstrap).await];
+        let tv_dir = tempfile::tempdir().expect("tv dir");
+        let phone_dir = tempfile::tempdir().expect("phone dir");
+        let tv = open(json!({
+            "storage": storage(tv_dir.path()),
+            "guest": true,
+            "bootstrap": bootstrap,
+            "privateRouting": true,
+        }))
+        .await;
+        let phone = open(json!({
+            "storage": storage(phone_dir.path()),
+            "mnemonic": PHRASE_PHONE,
+            "bootstrap": bootstrap,
+            "privateRouting": true,
+        }))
+        .await;
+        wait_until!(
+            "a route at a guard for both nodes",
+            guards
+                .iter()
+                .map(|guard| guard.stats().registered_routes)
+                .sum::<usize>()
+                >= 2
+        );
+        assert!(
+            tv.net().connections().is_empty(),
+            "the TV starts unconnected"
+        );
+        assert!(
+            phone.net().connections().is_empty(),
+            "the phone starts unconnected"
+        );
+        let events = record_events(&tv);
+
+        let started = tv.pair_start(candidate("Private TV")).await.expect("start");
+        let accepted = within(
+            "the phone's accept over the overlay",
+            phone.pair_accept(PairAcceptOptions {
+                timeout_ms: Some(80_000),
+                ..accept(qr_of(&started))
+            }),
+        )
+        .await
+        .expect("accept");
+        assert_eq!(accepted.device_name, "Private TV");
+        assert_eq!(accepted.peer_key, tv.peer_key());
+        for node in [&tv, &phone] {
+            let connections = node.net().connections();
+            assert!(!connections.is_empty());
+            assert!(
+                connections.iter().all(ConnectionHandle::is_private),
+                "only overlay connections"
+            );
+            let routes = node.net().sample().routes;
+            assert_eq!((routes.public.peers, routes.lan.peers), (0, 0));
+            assert!(routes.private.peers > 0);
+        }
+
+        let approved = within(
+            "the phone's approve",
+            phone.pair_approve(&accepted.request_id),
+        )
+        .await
+        .expect("approve");
+        assert_eq!(approved.linked, Some(true), "{approved:?}");
+        wait_until!(
+            "the TV's linked event",
+            !events_of(&events, "linked").is_empty()
+        );
+
+        tv.close().await.expect("close TV");
+        phone.close().await.expect("close phone");
+        for guard in &guards {
+            guard.close().await.expect("close guard");
+        }
+    }
+}

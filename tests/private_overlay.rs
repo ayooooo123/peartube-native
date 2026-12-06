@@ -1488,6 +1488,93 @@ async fn guards_and_swarms_rendezvous_and_exchange_bytes() {
     assert_eq!(swarm_a.private_routing().status(), RoutingState::Destroyed);
 }
 
+/// The app's topic sessions (`swarm.join(topic, { server, client })`): a server session puts the
+/// node's card in the topic's rendezvous slot, and a client session finds it there and dials it,
+/// with no connection and no source between the two swarms before. A client session registers
+/// nothing, and the server session's destroy takes its slot back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn topic_sessions_meet_with_no_prior_connection() {
+    let net = FakeNet::new();
+    let guard_a = create_private_guard(net.node().as_dht(), guard_options(1))
+        .await
+        .expect("guard a");
+    let guard_b = create_private_guard(net.node().as_dht(), guard_options(2))
+        .await
+        .expect("guard b");
+    let rendezvous_topics =
+        || guard_a.stats().rendezvous_topics + guard_b.stats().rendezvous_topics;
+
+    let (tx_server, _rx_server) = mpsc::unbounded_channel();
+    let (tx_client, mut rx_client) = mpsc::unbounded_channel();
+    let server = create_private_swarm(
+        net.node().as_dht(),
+        SwarmOptions {
+            key_pair: Some(key(5)),
+            allow_loopback: Some(true),
+            on_connection: Some(Arc::new(move |connection: NoiseConnection| {
+                let _ = tx_server.send(connection);
+            })),
+            ..SwarmOptions::default()
+        },
+    );
+    let client = create_private_swarm(
+        net.node().as_dht(),
+        SwarmOptions {
+            key_pair: Some(key(6)),
+            allow_loopback: Some(true),
+            on_connection: Some(Arc::new(move |connection: NoiseConnection| {
+                let _ = tx_client.send(connection);
+            })),
+            ..SwarmOptions::default()
+        },
+    );
+    let topic = [0x42; 32];
+
+    let looking = client.join(topic, false, true);
+    assert!(looking.is_client() && !looking.is_server());
+    eventually("the client swarm ready", Duration::from_secs(15), || {
+        matches!(client.private_routing().status(), RoutingState::Ready)
+    })
+    .await;
+    looking.refresh().await;
+    assert_eq!(rendezvous_topics(), 0, "a client session registers nothing");
+    assert_eq!(client.connection_count() + server.connection_count(), 0);
+
+    let serving = server.join(topic, true, false);
+    let handle = server.status(topic).expect("the joined topic's handle");
+    assert!(handle.is_server && !handle.is_client);
+    eventually(
+        "the topic's slot at a guard",
+        Duration::from_secs(15),
+        || rendezvous_topics() == 1,
+    )
+    .await;
+    eventually(
+        "the client's connection to the server",
+        Duration::from_secs(20),
+        || client.connection_count() == 1 && server.connection_count() == 1,
+    )
+    .await;
+    let found = tokio::time::timeout(Duration::from_secs(5), rx_client.recv())
+        .await
+        .expect("the client's connection")
+        .expect("connection channel");
+    assert_eq!(found.remote_public_key, key(5).public_key);
+    assert!(found.is_initiator);
+    assert!(found.topics.contains(&topic), "{:?}", found.topics);
+
+    serving.destroy();
+    assert!(server.status(topic).is_none());
+    eventually("the slot taken back", Duration::from_secs(10), || {
+        rendezvous_topics() == 0
+    })
+    .await;
+    looking.destroy();
+    assert!(client.status(topic).is_none());
+    server.destroy().await;
+    client.destroy().await;
+}
+
 // ── the guard channel, typed, against the real serving guard ─────────────────────────────────
 
 static GUARD_SPEC: Spec = Spec {

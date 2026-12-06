@@ -12,7 +12,7 @@ use tokio::time::Instant;
 use zeroize::Zeroize;
 
 use super::api::{CodedError, LanEndpoint};
-use super::network::{ConnectionHandle, Network};
+use super::network::{ConnectionHandle, Network, TopicRefresh};
 use super::pairing::{PairHost, PairLinkCheck, VerifyLink, lock};
 use crate::control_channel::{Control, ControlError, ControlHandlers, Spec, open_channel};
 use crate::mnemonic::derive_identity_from_seed_hex;
@@ -36,8 +36,8 @@ pub(super) struct PairDial {
     pub lan_host: String,
     pub lan_port: u16,
     pub pair_topic: [u8; 32],
-    /// This dial joined `pair_topic` on the swarm, so it refreshes it while it waits.
-    pub refresh_topic: bool,
+    /// The pair topic's refresh, when this dial joined the topic: it runs while the dial waits.
+    pub refresh: Option<TopicRefresh>,
     pub lan_topic_id: &'static str,
     pub deadline: Instant,
     pub spec: &'static Spec,
@@ -110,15 +110,13 @@ async fn find_pair_conn(
         net.join_peer(&peer_key, false);
     }
     net.join_lan_topic(dial.lan_topic_id, dial.pair_topic);
-    let refresh = dial.refresh_topic.then(|| {
-        let swarm = net.swarm().clone();
-        let topic = dial.pair_topic;
+    let refresh = dial.refresh.clone().map(|topic| {
         tokio::spawn(async move {
             let mut every = tokio::time::interval(Duration::from_millis(1_500));
             every.tick().await;
             loop {
                 every.tick().await;
-                let _ = swarm.refresh(topic).await;
+                topic.refresh().await;
             }
         })
     });

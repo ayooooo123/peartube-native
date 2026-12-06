@@ -29,8 +29,8 @@ pub mod swarm;
 
 pub use guard::{ControlPeer, GuardOptions, GuardStats, PrivateGuard, create_private_guard};
 pub use swarm::{
-    ExposureReport, PrivateRouting, PrivateSwarm, SourceHandle, SwarmOptions, create_private_swarm,
-    publish_standalone_route_card,
+    ExposureReport, PrivateRouting, PrivateSwarm, SourceHandle, SwarmOptions, TopicSession,
+    create_private_swarm, publish_standalone_route_card,
 };
 
 /// The guard control channel, `peartube/private-guard/v2`, on the shared typed envelope; its
@@ -174,7 +174,7 @@ pub static GUARD_TOPICS: LazyLock<[[u8; 32]; 4]> = LazyLock::new(|| {
 pub static NS_MUTABLE_PUT: LazyLock<[u8; 32]> =
     LazyLock::new(|| peeroxide_dht::crypto::namespace("hyperswarm/dht", &[4, 5, 6, 0, 1, 10])[2]);
 
-/// Rendezvous topic for one source in one epoch.
+/// Rendezvous topic for one source key, or one joined topic, in one epoch.
 pub fn rv_topic(source_key: &[u8; 32], epoch: &str) -> [u8; 32] {
     sha256(&[b"peartube/private-rv/v1/", source_key, epoch.as_bytes()])
 }
@@ -184,7 +184,7 @@ pub fn peer_seal_key(public_key: &[u8; 32]) -> [u8; 32] {
     sha256(&[b"peartube/private-peer-seal/v1/", public_key])
 }
 
-/// Sealed card key derived from the source key.
+/// Sealed card key derived from the source key, or from the joined topic.
 pub fn rv_seal_key(source_key: &[u8; 32]) -> [u8; 32] {
     sha256(&[b"peartube/private-rv-seal/v1/", source_key])
 }

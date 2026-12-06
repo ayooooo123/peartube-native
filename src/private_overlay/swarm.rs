@@ -124,7 +124,8 @@ pub struct SwarmOptions {
     pub on_update: Option<UpdateHook>,
 }
 
-/// The handle `joinSource`/`join` returns.
+/// The handle `joinSource` returns, and the one `status(topic)` gives for a joined topic (no
+/// source id): its `destroy` then leaves the topic.
 #[derive(Clone)]
 pub struct SourceHandle {
     pub topic: [u8; 32],
@@ -142,8 +143,77 @@ impl SourceHandle {
 
     /// `handle.destroy()`.
     pub async fn destroy(&self) {
-        if let Some(id) = &self.id {
-            self.inner.leave_source(id).await;
+        match &self.id {
+            Some(id) => self.inner.leave_source(id).await,
+            None => self.inner.leave_topic(&self.topic),
+        }
+    }
+}
+
+/// The session `join(topic, ...)` returns (`sess`): its roles are fixed when it joins, and it
+/// leaves the topic once.
+#[derive(Clone)]
+pub struct TopicSession(Arc<TopicSessionState>);
+
+struct TopicSessionState {
+    swarm: Arc<SwarmInner>,
+    entry: Arc<TopicEntry>,
+    is_server: bool,
+    is_client: bool,
+    destroyed: AtomicBool,
+}
+
+impl TopicSession {
+    pub fn topic(&self) -> [u8; 32] {
+        self.0.entry.topic
+    }
+
+    pub fn is_server(&self) -> bool {
+        self.0.is_server
+    }
+
+    pub fn is_client(&self) -> bool {
+        self.0.is_client
+    }
+
+    /// `sess.refresh()`: one `pollAll()`; nothing once the session is destroyed.
+    pub async fn refresh(&self) {
+        if !self.0.destroyed.load(Ordering::Acquire) {
+            self.0.swarm.poll_all().await;
+        }
+    }
+
+    /// `sess.destroy()`: the last session on a topic removes the topic, and the topic's slot
+    /// goes back to its guard once no server session is left on it.
+    pub fn destroy(&self) {
+        let state = &self.0;
+        if state.destroyed.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let unregister = {
+            let mut topics = state.swarm.topics.lock().unwrap_or_else(|e| e.into_inner());
+            let mut roles = state.entry.roles.lock().unwrap_or_else(|e| e.into_inner());
+            roles.sessions = roles.sessions.saturating_sub(1);
+            if state.is_server {
+                roles.servers = roles.servers.saturating_sub(1);
+            }
+            if state.is_client {
+                roles.clients = roles.clients.saturating_sub(1);
+            }
+            if roles.sessions == 0 {
+                if topics
+                    .get(&state.entry.topic)
+                    .is_some_and(|current| Arc::ptr_eq(current, &state.entry))
+                {
+                    topics.remove(&state.entry.topic);
+                }
+                true
+            } else {
+                roles.servers == 0
+            }
+        };
+        if unregister {
+            state.swarm.unregister_topic_rv(&state.entry);
         }
     }
 }
@@ -249,6 +319,39 @@ impl Source {
     }
 }
 
+/// One topic that sessions joined (a `joinedTopics` entry). While a server session is on it,
+/// the node's card sits in the topic's rendezvous slot at the primary guard; while a client
+/// session is on it, each poll looks the topic up there and dials the cards it finds.
+struct TopicEntry {
+    topic: [u8; 32],
+    slot_id: [u8; 16],
+    /// Taken after the swarm's `topics` lock when both are held.
+    roles: Mutex<TopicRoles>,
+    last: Mutex<Option<SourceStamp>>,
+}
+
+/// How many live sessions are on one topic, and in which roles.
+#[derive(Clone, Copy, Default)]
+struct TopicRoles {
+    sessions: usize,
+    servers: usize,
+    clients: usize,
+}
+
+impl TopicEntry {
+    fn roles(&self) -> TopicRoles {
+        *self.roles.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn stamp(&self) -> Option<(String, [u8; 32], [u8; 32], u64)> {
+        self.last
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|s| (s.epoch.clone(), s.guard, s.token, s.next_renewal_at))
+    }
+}
+
 struct SwarmInner {
     dht: Arc<dyn Dht>,
     /// End-to-end Noise identity handed to the app.
@@ -268,6 +371,8 @@ struct SwarmInner {
     dialing: Mutex<HashSet<[u8; 32]>>,
     explicit_peers: Mutex<HashSet<[u8; 32]>>,
     joined: Mutex<HashMap<String, Arc<Source>>>,
+    /// `joinedTopics`: the topics that sessions joined.
+    topics: Mutex<HashMap<[u8; 32], Arc<TopicEntry>>>,
     highest_seq: Mutex<HashMap<[u8; 32], u64>>,
     route_token: Mutex<[u8; 32]>,
     card_seq: AtomicU64,
@@ -769,24 +874,14 @@ impl SwarmInner {
             {
                 continue;
             }
-            let topic = rv_topic(&source.source_key, &epoch);
-            let sealed_card = seal_box(&cached_card, &rv_seal_key(&source.source_key));
-            let register = GuardRvRegister {
-                topic,
-                slot_id: source.slot_id,
-                ttl_ms: ROUTE_TTL_MS,
-                sealed_card: sealed_card.into(),
-            };
-            let ok = matches!(
-                primary_rpc
-                    .call(
-                        op::RV_REGISTER,
-                        register.into(),
-                        Duration::from_millis(6000)
-                    )
-                    .await,
-                Ok(Body::GuardAck(GuardAck { status: 1 }))
-            );
+            let ok = rv_register(
+                &primary_rpc,
+                &source.source_key,
+                &epoch,
+                source.slot_id,
+                &cached_card,
+            )
+            .await;
             if ok {
                 let still_joined = self
                     .joined
@@ -796,14 +891,7 @@ impl SwarmInner {
                     .is_some_and(|cur| Arc::ptr_eq(cur, &source));
                 if !still_joined {
                     if !primary.rpc_closed() {
-                        primary_rpc.push(
-                            op::RV_UNREGISTER,
-                            GuardRvSlot {
-                                topic,
-                                slot_id: source.slot_id,
-                            }
-                            .into(),
-                        );
+                        rv_unregister(&primary_rpc, &source.source_key, &epoch, source.slot_id);
                     }
                     continue;
                 }
@@ -813,6 +901,52 @@ impl SwarmInner {
                     token,
                     next_renewal_at: now + ROUTE_TTL_MS / 2,
                 });
+            }
+        }
+        for entry in self.topic_list() {
+            if entry.roles().servers == 0 {
+                continue;
+            }
+            if !need_card_renewal
+                && let Some((last_epoch, last_guard, last_token, renewal)) = entry.stamp()
+                && last_guard == primary.public_key
+                && last_epoch == epoch
+                && last_token == token
+                && now < renewal
+            {
+                continue;
+            }
+            if !rv_register(
+                &primary_rpc,
+                &entry.topic,
+                &epoch,
+                entry.slot_id,
+                &cached_card,
+            )
+            .await
+            {
+                continue;
+            }
+            // The check and the stamp go under the lock that a session's destroy takes, so
+            // either this cycle or that destroy takes the slot back.
+            let kept = {
+                let topics = self.topics.lock().unwrap_or_else(|e| e.into_inner());
+                let current = topics
+                    .get(&entry.topic)
+                    .is_some_and(|current| Arc::ptr_eq(current, &entry))
+                    && entry.roles().servers > 0;
+                if current {
+                    *entry.last.lock().unwrap_or_else(|e| e.into_inner()) = Some(SourceStamp {
+                        epoch: epoch.clone(),
+                        guard: primary.public_key,
+                        token,
+                        next_renewal_at: now + ROUTE_TTL_MS / 2,
+                    });
+                }
+                current
+            };
+            if !kept && !primary.rpc_closed() {
+                rv_unregister(&primary_rpc, &entry.topic, &epoch, entry.slot_id);
             }
         }
         // A guard may have gone during the awaits above: READY only with two still usable;
@@ -1059,6 +1193,20 @@ impl SwarmInner {
 
     /// `refreshSourceDiscovery(src)`.
     async fn refresh_source_discovery(self: &Arc<Self>, source: Arc<Source>) {
+        let source_topic = hypercore::crypto::discovery_key(&source.source_key);
+        self.lookup_rendezvous(&source.source_key, source_topic)
+            .await;
+    }
+
+    /// `refreshTopicDiscovery(entry)`.
+    async fn refresh_topic_discovery(self: &Arc<Self>, entry: Arc<TopicEntry>) {
+        self.lookup_rendezvous(&entry.topic, entry.topic).await;
+    }
+
+    /// What both refreshes do: `rvLookup` of `key`'s rendezvous topic for this epoch and the
+    /// last at the first guard, then a dial of each valid card found, its connection tagged with
+    /// `topic`.
+    async fn lookup_rendezvous(self: &Arc<Self>, key: &[u8; 32], topic: [u8; 32]) {
         if self.closing() || self.suspended() {
             return;
         }
@@ -1073,13 +1221,12 @@ impl SwarmInner {
         };
         let now = now_ms();
         let epoch_now = now / RV_EPOCH_MS;
-        let seal_key = rv_seal_key(&source.source_key);
-        let source_topic = hypercore::crypto::discovery_key(&source.source_key);
+        let seal_key = rv_seal_key(key);
         for epoch in [epoch_now, epoch_now.saturating_sub(1)] {
-            let topic = rv_topic(&source.source_key, &epoch.to_string());
-            let key = GuardKey { key: topic };
+            let rv = rv_topic(key, &epoch.to_string());
+            let lookup = GuardKey { key: rv };
             let Ok(Body::GuardCards(GuardCards { cards })) = rpc
-                .call(op::RV_LOOKUP, key.into(), Duration::from_millis(6000))
+                .call(op::RV_LOOKUP, lookup.into(), Duration::from_millis(6000))
                 .await
             else {
                 continue;
@@ -1097,7 +1244,7 @@ impl SwarmInner {
                 }
                 let inner = Arc::clone(self);
                 tokio::spawn(async move {
-                    inner.dial_card(card, Some(source_topic)).await;
+                    inner.dial_card(card, Some(topic)).await;
                 });
             }
         }
@@ -1121,6 +1268,15 @@ impl SwarmInner {
             let inner = Arc::clone(self);
             work.push(Box::pin(async move {
                 inner.refresh_source_discovery(source).await;
+            }));
+        }
+        for entry in self.topic_list() {
+            if entry.roles().clients == 0 {
+                continue;
+            }
+            let inner = Arc::clone(self);
+            work.push(Box::pin(async move {
+                inner.refresh_topic_discovery(entry).await;
             }));
         }
         let peers: Vec<[u8; 32]> = self
@@ -1162,14 +1318,85 @@ impl SwarmInner {
         let Some(rpc) = guard.rpc() else {
             return;
         };
-        let topic = rv_topic(&source.source_key, &epoch);
-        let slot = GuardRvSlot {
-            topic,
-            slot_id: source.slot_id,
-        };
-        // One event, sent as it comes and never resent.
-        rpc.push(op::RV_UNREGISTER, slot.into());
+        rv_unregister(&rpc, &source.source_key, &epoch, source.slot_id);
     }
+
+    fn topic_list(&self) -> Vec<Arc<TopicEntry>> {
+        self.topics
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect()
+    }
+
+    /// `unregisterTopicRv(entry)`: takes the topic's slot back from the guard that holds it and
+    /// forgets the registration, so that the next server session registers anew.
+    fn unregister_topic_rv(&self, entry: &TopicEntry) {
+        let last = entry.last.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let Some(last) = last else {
+            return;
+        };
+        let guard = self
+            .guard_list()
+            .into_iter()
+            .find(|candidate| candidate.public_key == last.guard);
+        if let Some(guard) = guard.filter(|guard| !guard.rpc_closed())
+            && let Some(rpc) = guard.rpc()
+        {
+            rv_unregister(&rpc, &entry.topic, &last.epoch, entry.slot_id);
+        }
+    }
+
+    /// `leave(topic)`: ends every session on `topic` and takes its slot back.
+    fn leave_topic(&self, topic: &[u8; 32]) {
+        let entry = self
+            .topics
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(topic);
+        let Some(entry) = entry else {
+            return;
+        };
+        *entry.roles.lock().unwrap_or_else(|e| e.into_inner()) = TopicRoles::default();
+        self.unregister_topic_rv(&entry);
+    }
+}
+
+/// `rvRegister`: the node's card, sealed for `key`, in slot `slot_id` of `key`'s rendezvous
+/// topic for `epoch`; `true` once the guard acked it.
+async fn rv_register(
+    rpc: &Control,
+    key: &[u8; 32],
+    epoch: &str,
+    slot_id: [u8; 16],
+    card: &[u8],
+) -> bool {
+    let register = GuardRvRegister {
+        topic: rv_topic(key, epoch),
+        slot_id,
+        ttl_ms: ROUTE_TTL_MS,
+        sealed_card: seal_box(card, &rv_seal_key(key)).into(),
+    };
+    matches!(
+        rpc.call(
+            op::RV_REGISTER,
+            register.into(),
+            Duration::from_millis(6000)
+        )
+        .await,
+        Ok(Body::GuardAck(GuardAck { status: 1 }))
+    )
+}
+
+/// `rvUnregister` of slot `slot_id` of `key`'s rendezvous topic for `epoch`: one event, sent as
+/// it comes and never resent.
+fn rv_unregister(rpc: &Control, key: &[u8; 32], epoch: &str, slot_id: [u8; 16]) {
+    let slot = GuardRvSlot {
+        topic: rv_topic(key, epoch),
+        slot_id,
+    };
+    rpc.push(op::RV_UNREGISTER, slot.into());
 }
 
 /// A circuit that was not opened.
@@ -1261,6 +1488,7 @@ pub fn create_private_swarm(dht: Arc<dyn Dht>, opts: SwarmOptions) -> PrivateSwa
         dialing: Mutex::new(HashSet::new()),
         explicit_peers: Mutex::new(HashSet::new()),
         joined: Mutex::new(HashMap::new()),
+        topics: Mutex::new(HashMap::new()),
         highest_seq: Mutex::new(HashMap::new()),
         route_token: Mutex::new(rand_bytes()),
         card_seq: AtomicU64::new(1),
@@ -1376,19 +1604,49 @@ impl PrivateSwarm {
         self.inner.leave_source(id).await;
     }
 
-    /// `swarm.join(topic)`: a discovery-only handle.
-    pub fn join(&self, topic: [u8; 32]) -> SourceHandle {
-        SourceHandle {
-            topic,
-            is_server: false,
-            is_client: true,
-            inner: Arc::clone(&self.inner),
-            id: None,
-        }
+    /// `swarm.join(topic, { server, client })`: a session on `topic`. While a server session is
+    /// on it, the node's card sits in the topic's rendezvous slot at the primary guard; a client
+    /// session looks the topic up there on each poll and dials the cards it finds, so two nodes
+    /// meet on a topic with no connection between them before.
+    pub fn join(&self, topic: [u8; 32], server: bool, client: bool) -> TopicSession {
+        let entry = {
+            let mut topics = self.inner.topics.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = Arc::clone(topics.entry(topic).or_insert_with(|| {
+                Arc::new(TopicEntry {
+                    topic,
+                    slot_id: rand_bytes(),
+                    roles: Mutex::default(),
+                    last: Mutex::new(None),
+                })
+            }));
+            let mut roles = entry.roles.lock().unwrap_or_else(|e| e.into_inner());
+            roles.sessions += 1;
+            if server {
+                roles.servers += 1;
+            }
+            if client {
+                roles.clients += 1;
+            }
+            drop(roles);
+            entry
+        };
+        let inner = Arc::clone(&self.inner);
+        tokio::spawn(async move {
+            inner.poll_all().await;
+        });
+        TopicSession(Arc::new(TopicSessionState {
+            swarm: Arc::clone(&self.inner),
+            entry,
+            is_server: server,
+            is_client: client,
+            destroyed: AtomicBool::new(false),
+        }))
     }
 
-    /// `swarm.leave()`: a no-op in the app, kept for interface parity.
-    pub async fn leave(&self) {}
+    /// `swarm.leave(topic)`: ends every session on `topic` and takes its slot back.
+    pub fn leave(&self, topic: [u8; 32]) {
+        self.inner.leave_topic(&topic);
+    }
 
     /// `swarm.joinPeer(publicKey)`.
     pub fn join_peer(&self, public_key: [u8; 32]) {
@@ -1415,19 +1673,37 @@ impl PrivateSwarm {
             .remove(&public_key);
     }
 
-    /// `swarm.status(topic)`.
+    /// `swarm.status(topic)`: a joined source's handle, else a joined topic's.
     pub fn status(&self, topic: [u8; 32]) -> Option<SourceHandle> {
-        self.inner
+        let source = self
+            .inner
             .joined_list()
             .into_iter()
-            .find(|source| source.topic == topic)
-            .map(|source| SourceHandle {
+            .find(|source| source.topic == topic);
+        if let Some(source) = source {
+            return Some(SourceHandle {
                 topic: source.topic,
                 is_server: false,
                 is_client: true,
                 inner: Arc::clone(&self.inner),
                 id: Some(source.id.clone()),
-            })
+            });
+        }
+        let entry = self
+            .inner
+            .topics
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&topic)
+            .cloned()?;
+        let roles = entry.roles();
+        Some(SourceHandle {
+            topic,
+            is_server: roles.servers > 0,
+            is_client: roles.clients > 0,
+            inner: Arc::clone(&self.inner),
+            id: None,
+        })
     }
 
     /// `swarm.topics()`.
@@ -1505,7 +1781,7 @@ impl PrivateSwarm {
         self.inner.poll_all().await;
     }
 
-    /// `swarm.clear()`: leaves every source and forgets explicit peers.
+    /// `swarm.clear()`: leaves every source and topic and forgets explicit peers.
     pub async fn clear(&self) {
         let ids: Vec<String> = self
             .inner
@@ -1517,6 +1793,17 @@ impl PrivateSwarm {
             .collect();
         for id in ids {
             self.inner.leave_source(&id).await;
+        }
+        let topics: Vec<[u8; 32]> = self
+            .inner
+            .topics
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .copied()
+            .collect();
+        for topic in topics {
+            self.inner.leave_topic(&topic);
         }
         self.inner
             .explicit_peers
