@@ -254,16 +254,19 @@ async fn existing_connection(node: &CoreNode, peer: &str) -> ConnectionHandle {
     )
 }
 
-/// Each connection of `node`: the remote key, the address, and whether it is private and destroyed.
+/// Each connection of `node`: its id, the remote key, the address, the bytes it sent, and whether
+/// it is private and destroyed.
 fn connections_of(node: &CoreNode) -> Vec<String> {
     node.net()
         .connections()
         .iter()
         .map(|conn| {
             format!(
-                "{} {:?} private={} destroyed={}",
+                "#{:x} {} {:?} sent={} private={} destroyed={}",
+                peartube_native::traffic::Connection::id(conn),
                 conn.remote_public_key(),
                 conn.remote_addr(),
+                peartube_native::traffic::Connection::raw_bytes_written(conn),
                 conn.is_private(),
                 conn.destroyed()
             )
@@ -1157,6 +1160,7 @@ async fn a_cancelled_qr_stops_working_at_once() {
         tv.pair_status().await.sas_code,
         Some(accepted.sas_code.clone())
     );
+    let before = (connections_of(&phone), connections_of(&tv));
     let linked = match within(
         "the phone's approve",
         phone.pair_approve(&accepted.request_id),
@@ -1164,17 +1168,21 @@ async fn a_cancelled_qr_stops_working_at_once() {
     .await
     {
         Ok(linked) => linked,
-        // The message shows both nodes' connections, the TV's session and both nodes' pair
-        // events, so one CI log tells a second connection from a closed channel or ended session.
+        // The message shows both nodes' connections before the approve, at the error and 2 s
+        // later, the TV's session and both nodes' pair events. So one CI log tells a replaced
+        // connection from a dropped one, a closed channel or an ended session.
         Err(err) => {
             let session = tv.pair_status().await;
+            let at_error = (connections_of(&phone), connections_of(&tv));
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let later = (connections_of(&phone), connections_of(&tv));
+            // Copies, so that the panic does not poison the recorders' locks.
+            let tv_seen = tv_events.lock().expect("events").clone();
+            let phone_seen = phone_events.lock().expect("events").clone();
             panic!(
-                "approve: {err:?}\nphone connections: {:?}\nTV connections: {:?}\n\
-                 TV session: {session:?}\nTV events: {:?}\nphone events: {:?}",
-                connections_of(&phone),
-                connections_of(&tv),
-                tv_events.lock().expect("events"),
-                phone_events.lock().expect("events"),
+                "approve: {err:?}\nconnections (phone, TV) before the approve: {before:?}\n\
+                 at the error: {at_error:?}\n2 s later: {later:?}\nTV session: {session:?}\n\
+                 TV events: {tv_seen:?}\nphone events: {phone_seen:?}",
             );
         }
     };
@@ -1705,10 +1713,11 @@ mod private_routing {
         .expect("private guard")
     }
 
-    /// The app's QR link (#735) over the private overlay (#644): the TV's session joins the pair
-    /// topic there as a server, which puts the TV's card in the topic's slot at a guard, and the
-    /// phone's session joins it as a client and dials the TV's key. The nodes had no connection
-    /// before, and neither makes a public or LAN connection.
+    /// The app's QR link (#735) with private routing (#644): the phone links to the TV with no
+    /// connection between them before, and neither node makes a public or LAN connection. The
+    /// phone's session also dials the TV's key, so this test does not show that the phone found
+    /// the TV through the pair topic; `topic_sessions_meet_with_no_prior_connection` in
+    /// `tests/private_overlay.rs` covers the topic sessions.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_private_routed_qr_link_meets_through_the_overlay_alone() {
         let udx = libudx::UdxRuntime::new().expect("udx");
@@ -1746,17 +1755,9 @@ mod private_routing {
             phone.net().connections().is_empty(),
             "the phone starts unconnected"
         );
-        let rendezvous_topics = || {
-            guards
-                .iter()
-                .map(|guard| guard.stats().rendezvous_topics)
-                .sum::<usize>()
-        };
-        assert_eq!(rendezvous_topics(), 0, "no topic before the QR");
         let events = record_events(&tv);
 
         let started = tv.pair_start(candidate("Private TV")).await.expect("start");
-        wait_until!("the TV's pair topic at a guard", rendezvous_topics() >= 1);
         let accepted = within(
             "the phone's accept over the overlay",
             phone.pair_accept(PairAcceptOptions {
