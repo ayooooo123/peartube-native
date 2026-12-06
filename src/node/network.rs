@@ -701,6 +701,9 @@ struct ConnectionState {
     /// The topics the swarm dialed this peer for (`peerInfo.topics`); empty for LAN, private
     /// and accepted connections.
     topics: Vec<[u8; 32]>,
+    /// Set once the topics this node looks up were checked against this connection's peer,
+    /// which `join_peer` named.
+    explicit_topics_checked: AtomicBool,
     /// The transport pieces the mux does not own (the socket handle).
     _keepalive: Vec<Box<dyn Any + Send + Sync>>,
 }
@@ -754,6 +757,7 @@ impl ConnectionHandle {
             transport: None,
             bytes: None,
             topics: Vec::new(),
+            explicit_topics_checked: AtomicBool::new(false),
             _keepalive: Vec::new(),
         }))
     }
@@ -770,6 +774,7 @@ impl ConnectionHandle {
             transport: None,
             bytes: None,
             topics,
+            explicit_topics_checked: AtomicBool::new(false),
             _keepalive: Vec::new(),
         }))
     }
@@ -886,6 +891,8 @@ pub struct Network {
     ephemeral_sources: Mutex<Vec<[u8; 32]>>,
     /// Opt-in coarse 256-bucket content discovery topics, oldest first.
     content_buckets: Mutex<Vec<BucketEntry>>,
+    /// The peers that `join_peer` named on the public swarm, until `leave_peer`.
+    explicit_peers: Mutex<HashSet<[u8; 32]>>,
     /// LAN-only topics (`joinLanTopic`): never announced on the DHT, joined by mDNS peers.
     lan_topics: Mutex<HashMap<String, [u8; 32]>>,
     allowed: Mutex<Option<HashSet<String>>>,
@@ -1057,6 +1064,7 @@ impl Network {
             overlay_disc_keys: Mutex::new(HashMap::new()),
             ephemeral_sources: Mutex::new(Vec::new()),
             content_buckets: Mutex::new(Vec::new()),
+            explicit_peers: Mutex::new(HashSet::new()),
             lan_topics: Mutex::new(HashMap::new()),
             allowed: Mutex::new(allowed),
             lan: Mutex::new(None),
@@ -1208,7 +1216,7 @@ impl Network {
             ..WireBytes::default()
         };
         let mux = metered_mux(connection.peer.stream, &bytes);
-        self.wire(
+        let handle = self.wire(
             mux,
             peer,
             false,
@@ -1218,6 +1226,9 @@ impl Network {
             Some(bytes),
             connection.topics.clone(),
         );
+        if lock(&self.explicit_peers).contains(&peer) {
+            self.grant_looked_up_topics(&handle);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1249,6 +1260,7 @@ impl Network {
             transport,
             bytes,
             topics,
+            explicit_topics_checked: AtomicBool::new(false),
         }));
         {
             let mut connections = lock(&self.connections);
@@ -1457,25 +1469,17 @@ impl Network {
             // already-open connection when a new topic matches it. Query the DHT for peers
             // announcing `topic` and grant the topic on matching existing connections (e.g.
             // upgrading a strict search-only connection when the user later follows that relay).
-            if let Ok(Ok(results)) =
-                tokio::time::timeout(Duration::from_secs(5), net.dht.lookup(topic)).await
-            {
-                let announced: HashSet<[u8; 32]> = results
-                    .into_iter()
-                    .flat_map(|res| res.peers.into_iter().map(|peer| peer.public_key))
+            let announced = net.announcers(topic).await;
+            if !announced.is_empty() {
+                let matched: Vec<Mux> = lock(&net.connections)
+                    .iter()
+                    .filter(|conn| {
+                        !conn.0.closed.load(Ordering::Acquire) && announced.contains(&conn.0.peer)
+                    })
+                    .map(|conn| conn.mux().clone())
                     .collect();
-                if !announced.is_empty() {
-                    let matched: Vec<Mux> = lock(&net.connections)
-                        .iter()
-                        .filter(|conn| {
-                            !conn.0.closed.load(Ordering::Acquire)
-                                && announced.contains(&conn.0.peer)
-                        })
-                        .map(|conn| conn.mux().clone())
-                        .collect();
-                    for mux in matched {
-                        net.replication.grant_topics_on_conn(&mux, &[topic]);
-                    }
+                for mux in matched {
+                    net.replication.grant_topics_on_conn(&mux, &[topic]);
                 }
             }
         });
@@ -2221,6 +2225,7 @@ impl Network {
             }
             return;
         }
+        lock(&self.explicit_peers).remove(&key);
         let _ = self.topic_commands.send(TopicCommand::LeavePeer { key });
     }
 
@@ -2236,7 +2241,81 @@ impl Network {
     /// with every channel on it. The swarm also dials again after a failed dial, until
     /// `leave_peer`.
     fn dial_public(&self, key: [u8; 32]) {
+        lock(&self.explicit_peers).insert(key);
         let _ = self.topic_commands.send(TopicCommand::JoinPeer { key });
+        // The swarm dials nothing new for a peer that it is already connected to.
+        for connection in self.connections() {
+            if connection.0.peer == key && !connection.is_lan() && !connection.is_private() {
+                self.grant_looked_up_topics(&connection);
+            }
+        }
+    }
+
+    /// peeroxide records a topic for a peer only when its lookup finds the peer before any
+    /// connection to it exists, and it does not report a later match. A `join_peer` dial that
+    /// connects first carries no topics, so neither side would open the channels that they share.
+    /// Each topic that this node looks up is looked up again here, once for each connection to
+    /// an explicit peer, and its scope is granted when the peer announces it, as hyperswarm's
+    /// `peerInfo.topics` would grant it.
+    fn grant_looked_up_topics(&self, connection: &ConnectionHandle) {
+        if connection
+            .0
+            .explicit_topics_checked
+            .swap(true, Ordering::AcqRel)
+        {
+            return;
+        }
+        let topics: Vec<[u8; 32]> = self
+            .looked_up_topics()
+            .into_iter()
+            .filter(|topic| !connection.topics().contains(topic))
+            .collect();
+        if topics.is_empty() {
+            return;
+        }
+        let peer = connection.0.peer;
+        let mux = connection.mux().clone();
+        let weak = self.weak.clone();
+        tokio::spawn(async move {
+            for topic in topics {
+                let Some(net) = weak.upgrade() else {
+                    return;
+                };
+                if net.closing.load(Ordering::Acquire) || mux.is_destroyed() {
+                    return;
+                }
+                if net.announcers(topic).await.contains(&peer) {
+                    net.replication.grant_topics_on_conn(&mux, &[topic]);
+                }
+            }
+        });
+    }
+
+    /// The public topics that this node looks up: its overlays, the titles that it looks up and
+    /// its client content buckets.
+    fn looked_up_topics(&self) -> Vec<[u8; 32]> {
+        let mut topics: Vec<[u8; 32]> = lock(&self.overlay_disc_keys).values().copied().collect();
+        topics.extend(lock(&self.content).lookups.iter().map(|held| held.topic));
+        topics.extend(
+            lock(&self.content_buckets)
+                .iter()
+                .filter(|bucket| bucket.client)
+                .map(|bucket| bucket.topic),
+        );
+        topics.sort_unstable();
+        topics.dedup();
+        topics
+    }
+
+    /// The peers that announce `topic`, from one DHT lookup; none when it fails or takes over 5 s.
+    async fn announcers(&self, topic: [u8; 32]) -> HashSet<[u8; 32]> {
+        match tokio::time::timeout(Duration::from_secs(5), self.dht.lookup(topic)).await {
+            Ok(Ok(results)) => results
+                .into_iter()
+                .flat_map(|res| res.peers.into_iter().map(|peer| peer.public_key))
+                .collect(),
+            _ => HashSet::new(),
+        }
     }
 
     pub fn inflight_range(&self) -> Option<(u32, u32)> {
