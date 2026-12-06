@@ -495,7 +495,7 @@ impl GlobalSearch {
             let mut state = lock(&self.inner.state);
             let now = Instant::now();
             prune_refused(&mut state.refused_conns, now);
-            let from_topic = conn.topics().contains(&*SEARCH_TOPIC);
+            let from_topic = conn.has_topic(&SEARCH_TOPIC);
             if state.closed
                 || !state.session
                 || (!from_topic && !conn.is_lan())
@@ -853,8 +853,7 @@ impl Inner {
             .connections()
             .into_iter()
             .filter(|conn| {
-                conn.topics().contains(&*SEARCH_TOPIC)
-                    && !is_refused(&state.refused_conns, conn.id(), now)
+                conn.has_topic(&SEARCH_TOPIC) && !is_refused(&state.refused_conns, conn.id(), now)
             })
             .collect()
     }
@@ -1767,6 +1766,34 @@ mod tests {
         assert_eq!(lock(&run).pending, 0);
         assert!(*wake_rx.borrow_and_update() >= 2);
 
+        gs.close();
+    }
+
+    /// The app's cleanup reads the live `peerInfo.topics`: ending a search closes a connection
+    /// that only the search topic found, and keeps one that a later lookup also found on a
+    /// topic that it shares.
+    #[tokio::test]
+    async fn ending_a_search_keeps_a_connection_that_gained_a_topic() {
+        let host = FakeHost::new().await;
+        let gs = GlobalSearch::new(host.clone());
+        let (only_search_mux, _only_search_remote) = mux_pair();
+        let (shared_mux, _shared_remote) = mux_pair();
+        let only_search =
+            ConnectionHandle::for_test([1u8; 32], only_search_mux, false, vec![*SEARCH_TOPIC]);
+        let shared = ConnectionHandle::for_test([2u8; 32], shared_mux, false, vec![*SEARCH_TOPIC]);
+        assert!(shared.add_topic([7u8; 32]));
+        *lock(&host.conns) = vec![only_search.clone(), shared.clone()];
+
+        gs.inner.close_topic_only_conns();
+
+        assert!(
+            only_search.destroyed(),
+            "a connection that only the search topic found closes"
+        );
+        assert!(
+            !shared.destroyed(),
+            "a connection that gained a shared topic stays open"
+        );
         gs.close();
     }
 

@@ -47,6 +47,8 @@ pub const MAX_LOOKUPS: usize = 4;
 pub const MAX_EPHEMERAL_SOURCES: usize = 4;
 /// Opt-in coarse 256-bucket content discovery topics.
 pub const MAX_CONTENT_BUCKETS: usize = 16;
+/// Seconds before each new try of the topic lookups for an explicit peer that failed.
+const EXPLICIT_LOOKUP_RETRY_SECS: [u64; 2] = [10, 30];
 
 /// Coarse 256-bucket content discovery topic (`00`..`ff`), keyed by the first byte of a file's SHA-256.
 pub fn content_bucket_topic(sha256_hex: &str) -> Result<[u8; 32], String> {
@@ -663,9 +665,7 @@ async fn start_private(
         };
         for conn in network.connections() {
             if conn.0.peer == peer {
-                network
-                    .replication
-                    .grant_topics_on_conn(conn.mux(), &[topic]);
+                network.grant_late_topic(&conn, topic);
             }
         }
     });
@@ -698,9 +698,9 @@ struct ConnectionState {
     transport: Option<libudx::UdxStreamAbort>,
     /// Raw bytes through this connection, as the route counters see them.
     bytes: Option<WireBytes>,
-    /// The topics the swarm dialed this peer for (`peerInfo.topics`); empty for LAN, private
-    /// and accepted connections.
-    topics: Vec<[u8; 32]>,
+    /// The topics that lookups found this peer on (`peerInfo.topics`): those known when the
+    /// connection opened, then each later match.
+    topics: Mutex<Vec<[u8; 32]>>,
     /// Set once the topics this node looks up were checked against this connection's peer,
     /// which `join_peer` named.
     explicit_topics_checked: AtomicBool,
@@ -728,9 +728,22 @@ impl ConnectionHandle {
     pub fn mux(&self) -> &Mux {
         &self.0.mux
     }
-    /// `peerInfo.topics`: what the swarm found this peer on, when it dialed it.
-    pub fn topics(&self) -> &[[u8; 32]] {
-        &self.0.topics
+    /// `peerInfo.topics`: what lookups found this peer on, when the connection opened and later.
+    pub fn topics(&self) -> Vec<[u8; 32]> {
+        lock(&self.0.topics).clone()
+    }
+    pub fn has_topic(&self, topic: &[u8; 32]) -> bool {
+        lock(&self.0.topics).contains(topic)
+    }
+    /// Records a later match, as hyperswarm's `peerInfo._topic` does. Returns whether the topic
+    /// is new.
+    pub(crate) fn add_topic(&self, topic: [u8; 32]) -> bool {
+        let mut topics = lock(&self.0.topics);
+        if topics.contains(&topic) {
+            return false;
+        }
+        topics.push(topic);
+        true
     }
     /// The peer's UDP address, when the transport knows it (the `/24` diversity check).
     pub fn remote_addr(&self) -> Option<std::net::SocketAddr> {
@@ -756,7 +769,7 @@ impl ConnectionHandle {
             private: false,
             transport: None,
             bytes: None,
-            topics: Vec::new(),
+            topics: Mutex::new(Vec::new()),
             explicit_topics_checked: AtomicBool::new(false),
             _keepalive: Vec::new(),
         }))
@@ -773,7 +786,7 @@ impl ConnectionHandle {
             private: false,
             transport: None,
             bytes: None,
-            topics,
+            topics: Mutex::new(topics),
             explicit_topics_checked: AtomicBool::new(false),
             _keepalive: Vec::new(),
         }))
@@ -891,7 +904,8 @@ pub struct Network {
     ephemeral_sources: Mutex<Vec<[u8; 32]>>,
     /// Opt-in coarse 256-bucket content discovery topics, oldest first.
     content_buckets: Mutex<Vec<BucketEntry>>,
-    /// The peers that `join_peer` named on the public swarm, until `leave_peer`.
+    /// The peers that `join_peer` named on the public swarm, until `leave_peer`. A LAN-first join
+    /// names its peer before the deferred dial, so that a `leave_peer` cancels that dial.
     explicit_peers: Mutex<HashSet<[u8; 32]>>,
     /// LAN-only topics (`joinLanTopic`): never announced on the DHT, joined by mDNS peers.
     lan_topics: Mutex<HashMap<String, [u8; 32]>>,
@@ -1259,7 +1273,7 @@ impl Network {
             _keepalive: keepalive,
             transport,
             bytes,
-            topics,
+            topics: Mutex::new(topics),
             explicit_topics_checked: AtomicBool::new(false),
         }));
         {
@@ -1469,18 +1483,18 @@ impl Network {
             // already-open connection when a new topic matches it. Query the DHT for peers
             // announcing `topic` and grant the topic on matching existing connections (e.g.
             // upgrading a strict search-only connection when the user later follows that relay).
-            let announced = net.announcers(topic).await;
-            if !announced.is_empty() {
-                let matched: Vec<Mux> = lock(&net.connections)
-                    .iter()
-                    .filter(|conn| {
-                        !conn.0.closed.load(Ordering::Acquire) && announced.contains(&conn.0.peer)
-                    })
-                    .map(|conn| conn.mux().clone())
-                    .collect();
-                for mux in matched {
-                    net.replication.grant_topics_on_conn(&mux, &[topic]);
-                }
+            let Some(announced) = net.announcers(topic).await else {
+                return;
+            };
+            let matched: Vec<ConnectionHandle> = lock(&net.connections)
+                .iter()
+                .filter(|conn| {
+                    !conn.0.closed.load(Ordering::Acquire) && announced.contains(&conn.0.peer)
+                })
+                .cloned()
+                .collect();
+            for conn in matched {
+                net.grant_late_topic(&conn, topic);
             }
         });
     }
@@ -2196,6 +2210,8 @@ impl Network {
             return Some((true, None));
         }
         if lan_first && self.has_lan() {
+            // Named now, so that a `leave_peer` before the fallback cancels it.
+            lock(&self.explicit_peers).insert(key);
             let weak = self.weak.clone();
             let handle = tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_millis(1500)).await;
@@ -2203,12 +2219,12 @@ impl Network {
                     && !network.closing.load(Ordering::Acquire)
                     && !network.has_lan_peer(&key)
                 {
-                    network.dial_public(key);
+                    network.dial_public(key, true);
                 }
             });
             return Some((true, Some(handle)));
         }
-        self.dial_public(key);
+        self.dial_public(key, false);
         Some((true, None))
     }
 
@@ -2225,7 +2241,8 @@ impl Network {
             }
             return;
         }
-        lock(&self.explicit_peers).remove(&key);
+        let mut named = lock(&self.explicit_peers);
+        named.remove(&key);
         let _ = self.topic_commands.send(TopicCommand::LeavePeer { key });
     }
 
@@ -2239,10 +2256,19 @@ impl Network {
     /// A swarm that does not know of a connection dials the peer again when a topic finds it. The
     /// peer's swarm then takes the second connection as a reconnect and aborts the first one,
     /// with every channel on it. The swarm also dials again after a failed dial, until
-    /// `leave_peer`.
-    fn dial_public(&self, key: [u8; 32]) {
-        lock(&self.explicit_peers).insert(key);
-        let _ = self.topic_commands.send(TopicCommand::JoinPeer { key });
+    /// `leave_peer`. A LAN-first fallback passes `only_if_named`: it dials only a peer that no
+    /// `leave_peer` has dropped since the join.
+    fn dial_public(&self, key: [u8; 32], only_if_named: bool) {
+        {
+            // The set and the worker's queue change under one lock, so the worker gets the
+            // commands for a peer in the order of the set's changes.
+            let mut named = lock(&self.explicit_peers);
+            if only_if_named && !named.contains(&key) {
+                return;
+            }
+            named.insert(key);
+            let _ = self.topic_commands.send(TopicCommand::JoinPeer { key });
+        }
         // The swarm dials nothing new for a peer that it is already connected to.
         for connection in self.connections() {
             if connection.0.peer == key && !connection.is_lan() && !connection.is_private() {
@@ -2255,8 +2281,8 @@ impl Network {
     /// connection to it exists, and it does not report a later match. A `join_peer` dial that
     /// connects first carries no topics, so neither side would open the channels that they share.
     /// Each topic that this node looks up is looked up again here, once for each connection to
-    /// an explicit peer, and its scope is granted when the peer announces it, as hyperswarm's
-    /// `peerInfo.topics` would grant it.
+    /// an explicit peer, and the topic is recorded and its scope granted when the peer announces
+    /// it, as hyperswarm's `peerInfo.topics` would. A failed lookup is tried again later.
     fn grant_looked_up_topics(&self, connection: &ConnectionHandle) {
         if connection
             .0
@@ -2265,30 +2291,52 @@ impl Network {
         {
             return;
         }
-        let topics: Vec<[u8; 32]> = self
-            .looked_up_topics()
-            .into_iter()
-            .filter(|topic| !connection.topics().contains(topic))
-            .collect();
-        if topics.is_empty() {
+        let mut pending = self.looked_up_topics();
+        pending.retain(|topic| !connection.has_topic(topic));
+        if pending.is_empty() {
             return;
         }
         let peer = connection.0.peer;
-        let mux = connection.mux().clone();
+        let state = Arc::downgrade(&connection.0);
         let weak = self.weak.clone();
         tokio::spawn(async move {
-            for topic in topics {
-                let Some(net) = weak.upgrade() else {
+            let mut retries = EXPLICIT_LOOKUP_RETRY_SECS.into_iter();
+            loop {
+                let mut failed = Vec::new();
+                for topic in pending {
+                    let (Some(net), Some(connection)) =
+                        (weak.upgrade(), state.upgrade().map(ConnectionHandle))
+                    else {
+                        return;
+                    };
+                    if net.closing.load(Ordering::Acquire) || connection.destroyed() {
+                        return;
+                    }
+                    match net.announcers(topic).await {
+                        Some(announcers) if announcers.contains(&peer) => {
+                            net.grant_late_topic(&connection, topic);
+                        }
+                        Some(_) => {}
+                        None => failed.push(topic),
+                    }
+                }
+                let Some(secs) = retries.next().filter(|_| !failed.is_empty()) else {
                     return;
                 };
-                if net.closing.load(Ordering::Acquire) || mux.is_destroyed() {
-                    return;
-                }
-                if net.announcers(topic).await.contains(&peer) {
-                    net.replication.grant_topics_on_conn(&mux, &[topic]);
-                }
+                pending = failed;
+                tokio::time::sleep(Duration::from_secs(secs)).await;
             }
         });
+    }
+
+    /// A lookup found `connection`'s peer on `topic` after the connection opened. Record the
+    /// topic, as hyperswarm's `peerInfo._topic` does, so that the search and index cleanups see
+    /// it, and open its scope on the connection.
+    fn grant_late_topic(&self, connection: &ConnectionHandle, topic: [u8; 32]) {
+        if connection.add_topic(topic) {
+            self.replication
+                .grant_topics_on_conn(connection.mux(), &[topic]);
+        }
     }
 
     /// The public topics that this node looks up: its overlays, the titles that it looks up and
@@ -2307,14 +2355,17 @@ impl Network {
         topics
     }
 
-    /// The peers that announce `topic`, from one DHT lookup; none when it fails or takes over 5 s.
-    async fn announcers(&self, topic: [u8; 32]) -> HashSet<[u8; 32]> {
+    /// The peers that announce `topic`, from one DHT lookup; `None` when the lookup fails or
+    /// takes over 5 s.
+    async fn announcers(&self, topic: [u8; 32]) -> Option<HashSet<[u8; 32]>> {
         match tokio::time::timeout(Duration::from_secs(5), self.dht.lookup(topic)).await {
-            Ok(Ok(results)) => results
-                .into_iter()
-                .flat_map(|res| res.peers.into_iter().map(|peer| peer.public_key))
-                .collect(),
-            _ => HashSet::new(),
+            Ok(Ok(results)) => Some(
+                results
+                    .into_iter()
+                    .flat_map(|res| res.peers.into_iter().map(|peer| peer.public_key))
+                    .collect(),
+            ),
+            _ => None,
         }
     }
 
@@ -2771,6 +2822,59 @@ mod tests {
         assert!(
             lock(&lan.events).ends_with(&[(unrelated_topic, false), (unrelated_topic, true)]),
             "the announce joins the LAN topic after the release left it"
+        );
+
+        network.close().await;
+    }
+
+    /// A `leave_peer` before a LAN-first join's public fallback cancels the fallback, through the
+    /// public API: the fallback must not name the left peer on the swarm again.
+    #[tokio::test]
+    async fn leave_peer_cancels_a_pending_lan_first_fallback() {
+        let storage = tempfile::tempdir().unwrap();
+        let blackhole = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let network = Network::open(
+            Corestore::open(storage.path()).unwrap(),
+            vec![blackhole.local_addr().unwrap().to_string()],
+            None,
+            0,
+            None,
+            None,
+            false,
+            false,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+        let lan: Arc<dyn LanBinding> = Arc::new(RecordingLan {
+            events: Mutex::new(Vec::new()),
+        });
+        network.set_lan(Some(lan)).await.unwrap();
+        let peer = [55u8; 32];
+
+        let left = network
+            .join_peer_with_handle(&hex(&peer), true)
+            .expect("a LAN-first join defers its public dial");
+        network.leave_peer(&hex(&peer));
+        tokio::time::timeout(Duration::from_secs(10), left)
+            .await
+            .expect("the fallback ends")
+            .unwrap();
+        assert!(
+            !lock(&network.explicit_peers).contains(&peer),
+            "the fallback of a left peer does not name it on the swarm"
+        );
+
+        let kept = network
+            .join_peer_with_handle(&hex(&peer), true)
+            .expect("a LAN-first join defers its public dial");
+        tokio::time::timeout(Duration::from_secs(10), kept)
+            .await
+            .expect("the fallback ends")
+            .unwrap();
+        assert!(
+            lock(&network.explicit_peers).contains(&peer),
+            "with no leave and no LAN peer, the peer stays named through the fallback"
         );
 
         network.close().await;

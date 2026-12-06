@@ -47,6 +47,7 @@ use peartube_native::wire::peartube::{
     PairCandidateDeliver, PairCandidateOffer, PairCandidateOfferAck, PairCandidateResult,
     PairCandidateReveal, PairCandidateRevealAck,
 };
+use peeroxide::JoinOpts;
 use serde_json::{Value, json};
 
 const PHRASE_PHONE: &str =
@@ -258,6 +259,17 @@ async fn existing_connection(node: &CoreNode, peer: &str) -> ConnectionHandle {
 async fn connection(node: &CoreNode, peer: &str) -> ConnectionHandle {
     node.join_peer(peer, false).await;
     existing_connection(node, peer).await
+}
+
+/// Whether a DHT lookup from `node` finds `peer` announcing `topic`. The lookup is the DHT's, not
+/// the swarm's, so the swarm never dials what it finds.
+async fn announces(node: &CoreNode, topic: [u8; 32], peer: [u8; 32]) -> bool {
+    let Ok(Ok(found)) = tokio::time::timeout(CALL, node.net().dht().lookup(topic)).await else {
+        return false;
+    };
+    found
+        .iter()
+        .any(|result| result.peers.iter().any(|record| record.public_key == peer))
 }
 
 async fn open_candidate(conn: &ConnectionHandle) -> Control {
@@ -1138,9 +1150,30 @@ async fn a_cancelled_qr_stops_working_at_once() {
         tv.pair_status().await.sas_code,
         Some(accepted.sas_code.clone())
     );
-    // The accept joined the pair topic. Wait until the phone's swarm has looked the topic up,
-    // which finds the TV. The phone must keep its connection to the TV: a second dial would make
-    // the TV's swarm close the first connection, and the session with it.
+    // The accept joined the pair topic as a client. Once the DHT shows the TV's announcement, the
+    // phone's swarm looks the topic up and finds the TV. The phone must keep its connection to
+    // the TV: a second dial would make the TV's swarm close the first connection, and the session
+    // with it. The test joins the topic too, so that the lookup runs before the flush returns.
+    let pair_topic = derive_pair_candidate_keys(
+        &parse_pair_candidate_invite(&qr_of(&fresh))
+            .expect("candidate QR")
+            .candidate_secret,
+    )
+    .pair_topic;
+    let tv_pub = parse_hex32(&tv.peer_key()).expect("TV key");
+    wait_until!(
+        "the TV's announcement of the pair topic",
+        announces(&phone, pair_topic, tv_pub).await
+    );
+    let mut client = JoinOpts::default();
+    client.server = false;
+    client.client = true;
+    within(
+        "the phone's join",
+        phone.net().swarm().join(pair_topic, client),
+    )
+    .await
+    .expect("join");
     within("the phone's lookup", phone.net().swarm().flush())
         .await
         .expect("flush");

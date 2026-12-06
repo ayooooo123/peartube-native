@@ -13,7 +13,6 @@ use peartube_native::node::api::{OpenUri, PutMeta, SearchOptions, SourceSpec};
 use peartube_native::node::core::{CoreNode, NodeSource, create_node};
 use peartube_native::node::network::content_bucket_topic;
 use peartube_native::node::replication::ScopedReplication;
-use peeroxide::JoinOpts;
 use protomux::{ChannelOptions, Mux, StreamInfo};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -616,8 +615,8 @@ async fn global_search_connection_is_strictly_isolated_and_upgrades_on_follow() 
 }
 
 /// The swarm keeps a topic for a peer only when its lookup finds the peer before any connection
-/// to it exists. Here the viewer looks the bucket up before the seeder announces it, and only the
-/// viewer's explicit dial connects them, so no swarm match ever names the bucket.
+/// to it exists. Here the viewer's one lookup of the bucket ends before the seeder announces it,
+/// and only the viewer's explicit dial connects them, so no swarm match names the bucket.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_explicit_peer_gets_the_scope_of_a_topic_that_it_announced_after_the_lookup() {
     let testnet = LocalTestnet::start().await;
@@ -635,36 +634,34 @@ async fn an_explicit_peer_gets_the_scope_of_a_topic_that_it_announced_after_the_
     .expect("seeder");
     let sha = "ab".repeat(32);
     let topic = content_bucket_topic(&sha).expect("bucket topic");
-
-    // The viewer only looks the bucket up, while nobody announces it. The direct join returns
-    // once the swarm holds the topic, so the flush waits for that empty lookup.
-    assert!(viewer.net().join_content_bucket(&sha, false, true));
-    let mut client = JoinOpts::default();
-    client.server = false;
-    client.client = true;
-    viewer
-        .net()
-        .swarm()
-        .join(topic, client)
-        .await
-        .expect("viewer join");
-    viewer.net().swarm().flush().await.expect("viewer lookup");
-    // The seeder only announces the bucket, so it never finds the viewer.
-    assert!(seeder.net().join_content_bucket(&sha, true, false));
-    let mut server = JoinOpts::default();
-    server.server = true;
-    server.client = false;
-    seeder
-        .net()
-        .swarm()
-        .join(topic, server)
-        .await
-        .expect("seeder join");
-    seeder.net().swarm().flush().await.expect("seeder announce");
-
     let seeder_key = seeder.peer_key();
-    viewer.join_peer(&seeder_key, false).await;
+
+    // The viewer looks the bucket up and also announces it, so that the DHT shows when its join
+    // ran. The flush then waits for that lookup, which finds nobody.
+    assert!(viewer.net().join_content_bucket(&sha, true, true));
+    let viewer_pub = parse_hex32(&viewer.peer_key());
     until(
+        Duration::from_secs(20),
+        "the viewer's announcement of the bucket",
+        || announces(&seeder, topic, viewer_pub),
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(20), viewer.net().swarm().flush())
+        .await
+        .expect("the viewer's lookup ends")
+        .expect("viewer flush");
+    // The seeder only announces the bucket, so it never looks it up and never finds the viewer.
+    assert!(seeder.net().join_content_bucket(&sha, true, false));
+    let seeder_pub = parse_hex32(&seeder_key);
+    until(
+        Duration::from_secs(20),
+        "the seeder's announcement of the bucket",
+        || announces(&viewer, topic, seeder_pub),
+    )
+    .await;
+
+    viewer.join_peer(&seeder_key, false).await;
+    let conn = until(
         Duration::from_secs(20),
         "the bucket scope on the viewer's explicit connection",
         || async {
@@ -676,13 +673,30 @@ async fn an_explicit_peer_gets_the_scope_of_a_topic_that_it_announced_after_the_
             viewer
                 .replication()
                 .conn_has_scope(conn.mux(), "bucket:ab")
-                .then_some(())
+                .then_some(conn)
         },
     )
     .await;
+    assert!(
+        conn.has_topic(&topic),
+        "the explicit connection records the bucket topic, as `peerInfo.topics` would"
+    );
 
     viewer.close().await.expect("close viewer");
     seeder.close().await.expect("close seeder");
+}
+
+/// Whether a DHT lookup from `node` finds `peer` announcing `topic`. The lookup is the DHT's, not
+/// the swarm's, so the swarm never dials what it finds.
+async fn announces(node: &CoreNode, topic: [u8; 32], peer: [u8; 32]) -> Option<()> {
+    let found = tokio::time::timeout(Duration::from_secs(5), node.net().dht().lookup(topic))
+        .await
+        .ok()?
+        .ok()?;
+    found
+        .iter()
+        .any(|result| result.peers.iter().any(|record| record.public_key == peer))
+        .then_some(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
