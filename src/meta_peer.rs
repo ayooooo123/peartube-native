@@ -386,12 +386,6 @@ impl NegCache {
         }
     }
 
-    fn remove(&mut self, key: &str) {
-        if let Some(pos) = self.entries.iter().position(|e| e.key == key) {
-            let _ = self.entries.remove(pos);
-        }
-    }
-
     fn clear(&mut self) {
         self.entries.clear();
     }
