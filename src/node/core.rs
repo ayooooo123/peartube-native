@@ -2242,17 +2242,23 @@ impl PairHost for PairHostImpl {
     fn rollback_seed_switch(
         &self,
         snapshot: crate::identity::SeedSwitch,
-    ) -> futures_util::future::BoxFuture<'static, ()> {
+    ) -> futures_util::future::BoxFuture<'static, Result<(), String>> {
         let weak = self.0.clone();
         Box::pin(async move {
+            // A node that closed while the switch ran has no identity to restore in RAM; its
+            // files still go back, so that it starts on the old vault.
             let Some(shared) = weak.upgrade() else {
-                return;
+                return snapshot.restore_files().map_err(|e| e.to_string());
             };
             let mut guard = shared.identity.lock().await;
-            if let Some(identity) = guard.as_mut() {
-                let _ = identity.rollback_seed_switch(snapshot);
-                shared.refresh_from(identity);
-            }
+            let Some(identity) = guard.as_mut() else {
+                return snapshot.restore_files().map_err(|e| e.to_string());
+            };
+            let restored = identity
+                .rollback_seed_switch(snapshot)
+                .map_err(|e| e.to_string());
+            shared.refresh_from(identity);
+            restored
         })
     }
 
@@ -3344,6 +3350,10 @@ impl Node for CoreNode {
             self.inner.refresh_from(identity);
             st
         };
+        // The app's `lockVault` returns before its lock listeners when no vault is configured.
+        if !st.configured {
+            return st;
+        }
         if let Some(account) = self.inner.account.get() {
             account.on_vault_lock().await;
         }

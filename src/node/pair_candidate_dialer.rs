@@ -12,6 +12,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use peeroxide::JoinOpts;
 use serde_json::json;
+use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -66,7 +67,8 @@ struct Accepting {
     invite_secret: [u8; 32],
     conn: ConnectionHandle,
     ctrl: Control,
-    joined_swarm: bool,
+    /// The swarm join of the pair topic, when the dial joined one: its leave waits for it.
+    join: Option<JoinHandle<()>>,
     state: &'static str,
 }
 
@@ -138,7 +140,7 @@ impl CandidateDialer {
 
     /// `cleanup(cur, { notifyPeerReason })` of a session already taken out of the state: no
     /// lock is held while its channel closes, since the close hook takes the lock again.
-    fn teardown(&self, acc: Accepting, notify_peer_reason: &str) {
+    fn teardown(&self, mut acc: Accepting, notify_peer_reason: &str) {
         if !notify_peer_reason.is_empty() && !acc.ctrl.is_closed() {
             let _ = acc.ctrl.push(
                 OP_RESULT,
@@ -151,15 +153,20 @@ impl CandidateDialer {
             );
         }
         acc.ctrl.close();
-        self.leave(acc.keys.pair_topic, acc.joined_swarm);
+        let join = acc.join.take();
+        self.leave(acc.keys.pair_topic, join);
     }
 
-    fn leave(&self, topic: [u8; 32], joined_swarm: bool) {
+    fn leave(&self, topic: [u8; 32], join: Option<JoinHandle<()>>) {
         let net = self.ctx.network();
         net.release_lan_topic(DIAL_LAN_TOPIC_ID);
-        if joined_swarm && !self.ctx.closing() {
+        if let Some(join) = join
+            && !self.ctx.closing()
+        {
             let swarm = net.swarm().clone();
             tokio::spawn(async move {
+                // The join runs on a task of its own: the leave goes after it.
+                let _ = join.await;
                 let _ = swarm.leave(topic).await;
             });
         }
@@ -324,8 +331,7 @@ impl CandidateDialer {
             self.teardown(prev, "replaced");
         }
         let net = self.ctx.network();
-        let joined_swarm = !net.private_routing();
-        if joined_swarm {
+        let join = (!net.private_routing()).then(|| {
             let swarm = net.swarm().clone();
             let topic = keys.pair_topic;
             tokio::spawn(async move {
@@ -333,15 +339,15 @@ impl CandidateDialer {
                 opts.server = false;
                 opts.client = true;
                 let _ = swarm.join(topic, opts).await;
-            });
-        }
+            })
+        });
         net.join_lan_topic(DIAL_LAN_TOPIC_ID, keys.pair_topic);
         let dial = PairDial {
             target: Some(tv_pub),
             lan_host: invite.lan_host.clone(),
             lan_port: invite.lan_port,
             pair_topic: keys.pair_topic,
-            refresh_topic: joined_swarm,
+            refresh_topic: join.is_some(),
             lan_topic_id: DIAL_LAN_TOPIC_ID,
             deadline: Instant::now() + Duration::from_millis(opts.timeout_ms.unwrap_or(120_000)),
             spec: &PAIR_CANDIDATE_SPEC,
@@ -365,7 +371,7 @@ impl CandidateDialer {
                 if let Some(ctrl) = opened {
                     ctrl.close();
                 }
-                self.leave(keys.pair_topic, joined_swarm);
+                self.leave(keys.pair_topic, join);
                 invite.zeroize();
                 keys.zeroize();
                 return Err(error);
@@ -399,7 +405,7 @@ impl CandidateDialer {
             invite_secret: invite.candidate_secret,
             conn: done.conn,
             ctrl: done.ctrl,
-            joined_swarm,
+            join,
             state: "sas",
         };
         invite.zeroize();

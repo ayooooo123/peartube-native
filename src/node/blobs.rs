@@ -1466,21 +1466,20 @@ where
 
     /// `adoptOwned(op)`: an announce of another channel in this store whose blob core this device
     /// wrote becomes owned here, so it plays with no byte copied. `false` when the core is not a
-    /// written core of this store.
-    pub async fn adopt_owned(&self, entry: &Announce) -> bool {
+    /// written core of this store; an error when the core does not open, as the app's `ready()`
+    /// throws.
+    pub async fn adopt_owned(&self, entry: &Announce) -> Result<bool, BlobsError> {
         let Some(key) = parse_hex32(&entry.blobs) else {
-            return false;
+            return Ok(false);
         };
         self.inner.host.register_channel_blob_key(key);
         if entry.wrapped_key.is_some() {
             self.resolve_video_key(entry);
         }
         if self.is_owned_blob(&key) {
-            return true;
+            return Ok(true);
         }
-        let Ok(session) = self.open_key(key, true).await else {
-            return false;
-        };
+        let session = self.open_key(key, true).await?;
         let owned = session.writable() && session.length() > 0;
         if owned {
             self.register_owned(
@@ -1493,7 +1492,7 @@ where
             self.inner.swarm.announce(key);
         }
         session.close();
-        owned
+        Ok(owned)
     }
 
     /// `onCoreWake`: remembers a core without keeping a session alive.

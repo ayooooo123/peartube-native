@@ -1395,6 +1395,33 @@ async fn the_tv_refuses_bad_offers_reveals_and_delivers_before_any_switch() {
     ctrl.close();
     tokio::time::sleep(SETTLE).await;
 
+    // Test 4's limit: four bad MACs leave the session up, and the fifth ends it.
+    let started = tv
+        .pair_start(candidate("MAC Limit TV"))
+        .await
+        .expect("start");
+    let session = RawSession::new(&qr_of(&started), owner_pub);
+    let ctrl = open_candidate(&conn).await;
+    for attempt in 1..=5 {
+        let mut tampered = session.offer(&rand::random(), "Tampered");
+        tampered.mac[0] ^= 0x01;
+        let ack = offer(&ctrl, tampered).await.expect("offer");
+        assert_eq!(rejected(ack), "auth_failed", "bad MAC {attempt}");
+        assert_eq!(
+            tv.pair_status().await.active,
+            attempt < 5,
+            "after bad MAC {attempt}"
+        );
+    }
+    wait_until!(
+        "the TV's auth_failed event",
+        events_of(&events, "failed")
+            .iter()
+            .any(|event| event["reason"] == "auth_failed" && event["step"] == "offer")
+    );
+    ctrl.close();
+    tokio::time::sleep(SETTLE).await;
+
     // Test 7a: a vault for another channel fails before the TV switches its seed.
     let started = tv
         .pair_start(candidate("Mismatch TV"))
@@ -1494,28 +1521,34 @@ async fn drop_mid_deliver(bootstrap: &Value, phone: &Arc<CoreNode>, verify_passe
     let tv_dir = tempfile::tempdir().expect("tv dir");
     let tv = guest(tv_dir.path(), bootstrap).await;
     let events = record_events(&tv);
+    let verified = Arc::new(AtomicBool::new(false));
     let dropped = Arc::new(AtomicBool::new(false));
     let check = {
         let tv = Arc::downgrade(&tv);
         let phone_key = phone.peer_key();
+        let verified = Arc::clone(&verified);
         let dropped = Arc::clone(&dropped);
         verify_link(move || {
             let tv = tv.clone();
             let phone_key = phone_key.clone();
+            let verified = Arc::clone(&verified);
             let dropped = Arc::clone(&dropped);
             async move {
                 if let Some(tv) = tv.upgrade() {
                     for conn in tv.net().connections() {
                         if conn.remote_public_key() == phone_key {
                             conn.close();
-                            let _ =
-                                tokio::time::timeout(Duration::from_secs(5), conn.mux().closed())
-                                    .await;
+                            if tokio::time::timeout(Duration::from_secs(5), conn.mux().closed())
+                                .await
+                                .is_ok()
+                            {
+                                dropped.store(true, Ordering::Release);
+                            }
                         }
                     }
                 }
                 tokio::time::sleep(POLL).await;
-                dropped.store(true, Ordering::Release);
+                verified.store(true, Ordering::Release);
                 if verify_passes {
                     Ok(())
                 } else {
@@ -1549,7 +1582,11 @@ async fn drop_mid_deliver(bootstrap: &Value, phone: &Arc<CoreNode>, verify_passe
     };
     wait_until!(
         "the TV to finish the deliver after the drop",
-        !tv.pair_status().await.active && dropped.load(Ordering::Acquire)
+        !tv.pair_status().await.active && verified.load(Ordering::Acquire)
+    );
+    assert!(
+        dropped.load(Ordering::Acquire),
+        "the TV's connection to the phone closed mid-deliver"
     );
     tokio::time::sleep(POLL).await;
     approving.abort();

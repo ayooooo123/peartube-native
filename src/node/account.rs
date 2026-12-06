@@ -1387,6 +1387,56 @@ impl AccountSync {
 mod tests {
     use super::*;
 
+    /// `openUnlocked`'s namespace (app #735): an empty legacy `account` namespace takes the
+    /// account; one that another account's writer holds, or one on a device that founded a
+    /// channel other than its vault's, is left alone for `account:<target>`.
+    #[tokio::test]
+    async fn select_namespace_leaves_a_held_legacy_namespace_alone() {
+        let target = "ab".repeat(32);
+        let own_namespace = |store: &Corestore| store.namespace(format!("account:{target}"));
+
+        let dir = tempfile::tempdir().expect("dir");
+        let store = Corestore::open(dir.path()).expect("store");
+        let (legacy_local, _, _) = probe_local(&store.namespace("account"))
+            .await
+            .expect("probe");
+        let (_, local, has_local) = select_namespace(&store, "", None, &target)
+            .await
+            .expect("empty store");
+        assert_eq!(local, legacy_local, "an empty legacy namespace takes it");
+        assert!(!has_local);
+
+        let other = store
+            .namespace("account")
+            .get(StoreGetOptions::name("local"))
+            .await
+            .expect("legacy local core");
+        other
+            .append(&[b"another account's op"])
+            .await
+            .expect("append");
+        other.close();
+        let (own_local, _, _) = probe_local(&own_namespace(&store)).await.expect("probe");
+        let (_, local, has_local) = select_namespace(&store, "", None, &target)
+            .await
+            .expect("held legacy namespace");
+        assert_eq!(local, own_local, "a held legacy namespace is left alone");
+        assert!(!has_local);
+
+        let dir = tempfile::tempdir().expect("dir");
+        let store = Corestore::open(dir.path()).expect("store");
+        let (own_local, _, _) = probe_local(&own_namespace(&store)).await.expect("probe");
+        let (founded, vault_channel) = ("cd".repeat(32), "ef".repeat(32));
+        let (_, local, _) =
+            select_namespace(&store, &founded, Some(vault_channel.as_str()), &target)
+                .await
+                .expect("other founder");
+        assert_eq!(
+            local, own_local,
+            "another founder's legacy namespace is left alone"
+        );
+    }
+
     #[test]
     fn group_account_records_separates_meta_sources() {
         let state = group_account_records(vec![

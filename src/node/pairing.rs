@@ -23,6 +23,7 @@ use super::api::{CodedError, LanEndpoint, present_nullable};
 use super::network::{ConnectionHandle, Network};
 use super::pair_candidate_dialer::CandidateDialer;
 use super::pair_candidate_host::CandidateHost;
+use crate::app_settings::js_string_or_empty;
 use crate::control_channel::{
     Control, ControlHandlers, RequestHandler, ServeHandle, Spec, open_channel, serve_channel,
 };
@@ -55,6 +56,17 @@ static PAIR_SPEC: Spec = Spec {
 
 pub(super) fn lock<T>(cell: &Mutex<T>) -> MutexGuard<'_, T> {
     cell.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+/// Runs a phone-side pairing step on a task of its own. A caller that goes away (an HTTP client
+/// that hangs up) then does not stop the step halfway: the step ends and cleans up after
+/// itself, as the app's promise does.
+async fn run_detached<T: Send + 'static>(
+    step: impl Future<Output = Result<T, CodedError>> + Send + 'static,
+) -> Result<T, CodedError> {
+    tokio::spawn(step)
+        .await
+        .unwrap_or_else(|error| Err(CodedError::new(format!("Pairing stopped: {error}"))))
 }
 
 pub(super) fn now_ms() -> u64 {
@@ -233,10 +245,8 @@ impl PairStartOptions {
     pub fn from_value(body: &Value) -> Self {
         Self {
             ttl_ms: body.get("ttlMs").and_then(Value::as_u64),
-            device_name: body
-                .get("deviceName")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
+            device_name: Some(js_string_or_empty(body.get("deviceName")))
+                .filter(|name| !name.is_empty()),
             mode: body.get("mode").and_then(Value::as_str).map(str::to_owned),
             reveal_timeout_ms: body.get("revealTimeoutMs").and_then(Value::as_u64),
             verify_link: None,
@@ -273,14 +283,10 @@ pub struct PairAcceptOptions {
 }
 
 impl PairAcceptOptions {
-    /// The options of a JSON request body; fields of the wrong type count as missing.
+    /// The options of a JSON request body. The names and the link read as the app's
+    /// `String(value || '')`; a `timeoutMs` of the wrong type counts as missing.
     pub fn from_value(body: &Value) -> Self {
-        let text = |key: &str| {
-            body.get(key)
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned()
-        };
+        let text = |key: &str| js_string_or_empty(body.get(key));
         Self {
             uri: text("uri"),
             phone_name: text("phoneName"),
@@ -361,8 +367,9 @@ pub trait PairHost: Send + Sync + 'static {
     fn begin_seed_switch(&self) -> BoxFuture<'static, Result<SeedSwitch, String>>;
     /// `switchMasterSeed(seed)`: keeps the delivered seed as this device's vault.
     fn switch_master_seed(&self, seed_hex: String) -> BoxFuture<'static, Result<(), String>>;
-    /// `rollbackSeedSwitch(tx)`: restores the snapshot.
-    fn rollback_seed_switch(&self, snapshot: SeedSwitch) -> BoxFuture<'static, ()>;
+    /// `rollbackSeedSwitch(tx)`: restores the snapshot; an error says the old vault did not come
+    /// back.
+    fn rollback_seed_switch(&self, snapshot: SeedSwitch) -> BoxFuture<'static, Result<(), String>>;
     /// Opens and joins the vault's account; the joined account key, `None` without an account.
     fn open_account_join(&self) -> BoxFuture<'static, Result<Option<String>, String>>;
     fn network(&self) -> Arc<Network>;
@@ -845,7 +852,8 @@ impl DevicePairing {
 
     /// `pairAccept(opts)`: this phone read a TV's candidate QR.
     pub async fn accept(&self, opts: PairAcceptOptions) -> Result<PairAcceptResult, CodedError> {
-        self.cand_dialer.accept(opts).await
+        let dialer = Arc::clone(&self.cand_dialer);
+        run_detached(async move { dialer.accept(opts).await }).await
     }
 
     /// The vault locked: a TV session that no phone reached, the phone's session and the v1
@@ -867,7 +875,9 @@ impl DevicePairing {
     /// whose check code this phone shows.
     pub async fn approve(&self, request_id: &str) -> Result<PairApproveResult, CodedError> {
         if !self.v1_pending() && self.cand_dialer.has_accepting() {
-            return self.cand_dialer.approve(request_id).await;
+            let dialer = Arc::clone(&self.cand_dialer);
+            let request_id = request_id.to_owned();
+            return run_detached(async move { dialer.approve(&request_id).await }).await;
         }
         self.approve_v1(request_id).await.map_err(CodedError::new)
     }
@@ -1387,8 +1397,11 @@ mod tests {
         fn switch_master_seed(&self, _seed_hex: String) -> BoxFuture<'static, Result<(), String>> {
             Box::pin(async { Err("not supported by FakeHost".to_owned()) })
         }
-        fn rollback_seed_switch(&self, _snapshot: SeedSwitch) -> BoxFuture<'static, ()> {
-            Box::pin(async {})
+        fn rollback_seed_switch(
+            &self,
+            _snapshot: SeedSwitch,
+        ) -> BoxFuture<'static, Result<(), String>> {
+            Box::pin(async { Ok(()) })
         }
         fn open_account_join(&self) -> BoxFuture<'static, Result<Option<String>, String>> {
             Box::pin(async { Ok(None) })

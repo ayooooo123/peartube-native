@@ -113,7 +113,8 @@ struct HostSession {
     session_id_hex: String,
     candidate_secret: [u8; 32],
     keys: PairKeys,
-    joined_swarm: bool,
+    /// The swarm join of the pair topic, when the session joined one: its leave waits for it.
+    join: Option<JoinHandle<()>>,
     qr_payload: String,
     expires_at: u64,
     reveal_timeout_ms: u64,
@@ -236,8 +237,7 @@ impl CandidateHost {
         )?;
         let keys = derive_pair_candidate_keys(&invite.candidate_secret);
         let expires_at = now_ms() + bounded_ttl;
-        let joined_swarm = !net.private_routing();
-        if joined_swarm {
+        let join = (!net.private_routing()).then(|| {
             let swarm = net.swarm().clone();
             let topic = keys.pair_topic;
             tokio::spawn(async move {
@@ -245,8 +245,8 @@ impl CandidateHost {
                 opts.server = true;
                 opts.client = false;
                 let _ = swarm.join(topic, opts).await;
-            });
-        }
+            })
+        });
         net.join_lan_topic(HOST_LAN_TOPIC_ID, keys.pair_topic);
         let mut st = lock(&self.state);
         st.next_generation += 1;
@@ -255,7 +255,7 @@ impl CandidateHost {
         let timer = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(bounded_ttl)).await;
             if let Some(host) = weak.upgrade() {
-                host.fail_active(generation, "expired", "timeout", true, false);
+                host.fail_if(generation, |cur| !cur.delivering, "expired", "timeout");
             }
         });
         st.active = Some(HostSession {
@@ -264,7 +264,7 @@ impl CandidateHost {
             session_id_hex: std::mem::take(&mut invite.session_id_hex),
             candidate_secret: invite.candidate_secret,
             keys,
-            joined_swarm,
+            join,
             qr_payload: std::mem::take(&mut invite.qr_payload),
             expires_at,
             reveal_timeout_ms,
@@ -574,12 +574,12 @@ impl CandidateHost {
     }
 
     fn on_reveal_timeout(&self, generation: u64) {
-        let due = lock(&self.state).active.as_ref().is_some_and(|cur| {
-            cur.generation == generation && cur.peer.as_ref().is_some_and(|p| !p.revealed)
-        });
-        if due {
-            self.fail_active(generation, "reveal_timeout", "reveal", true, false);
-        }
+        self.fail_if(
+            generation,
+            |cur| cur.peer.as_ref().is_some_and(|peer| !peer.revealed),
+            "reveal_timeout",
+            "reveal",
+        );
     }
 
     fn handle_reveal(&self, conn_id: u64, req: PairCandidateReveal) -> PairCandidateRevealAck {
@@ -722,10 +722,12 @@ impl CandidateHost {
             .switch_master_seed(job.info.master_seed_hex.clone())
             .await
         {
-            self.ctx.rollback_seed_switch(snapshot).await;
+            // A rollback that fails says so (`rolledBack: false`) and still ends the session;
+            // the app's rollback throws there and leaves the session delivering.
+            let rolled_back = self.ctx.rollback_seed_switch(snapshot).await.is_ok();
             let reason = switch_reason(&message);
-            self.fail_active(generation, reason, "switch", false, true);
-            return deliver_result(false, reason, true);
+            self.fail_active(generation, reason, "switch", false, rolled_back);
+            return deliver_result(false, reason, rolled_back);
         }
         self.emit_stage(&job, "reopening");
         self.emit_stage(&job, "verifying");
@@ -741,15 +743,15 @@ impl CandidateHost {
             other => other,
         };
         if let Err(message) = verified {
-            self.ctx.rollback_seed_switch(snapshot).await;
+            let rolled_back = self.ctx.rollback_seed_switch(snapshot).await.is_ok();
             let reason = if message.is_empty() {
                 "verification_failed"
             } else {
                 message.as_str()
             };
             let reason = cap_pair_candidate_reason(reason);
-            self.fail_active(generation, &reason, "verifying", false, true);
-            return deliver_result(false, &reason, true);
+            self.fail_active(generation, &reason, "verifying", false, rolled_back);
+            return deliver_result(false, &reason, rolled_back);
         }
         self.emit_stage(&job, "refreshing");
         snapshot.commit();
@@ -821,15 +823,43 @@ impl CandidateHost {
         );
     }
 
-    /// `endActive(reason, opts)`: with a `target`, only that session ends. No lock is held while
-    /// the peer's channel closes, since its close hook takes the lock again.
+    /// `failActive` from a timer: the session of `generation` ends only while `due` holds under
+    /// the lock that ends it. A timer that already woke cannot be stopped, so a deliver or a
+    /// reveal that took the lock first wins.
+    fn fail_if(
+        &self,
+        generation: u64,
+        due: impl FnOnce(&HostSession) -> bool,
+        reason: &str,
+        step: &'static str,
+    ) {
+        self.end_active_if(
+            |cur| cur.generation == generation && due(cur),
+            reason,
+            End {
+                close_peer: true,
+                emit_failed: true,
+                step,
+                rolled_back: false,
+            },
+        );
+    }
+
+    /// `endActive(reason, opts)`: with a `target`, only that session ends.
     fn end_active(&self, target: Option<u64>, reason: &str, end: End) {
-        let (cur, served) = {
+        self.end_active_if(
+            |cur| target.is_none_or(|generation| cur.generation == generation),
+            reason,
+            end,
+        );
+    }
+
+    /// Ends the active session when `due` holds for it. No lock is held while the peer's channel
+    /// closes, since its close hook takes the lock again.
+    fn end_active_if(&self, due: impl FnOnce(&mut HostSession) -> bool, reason: &str, end: End) {
+        let (mut cur, served) = {
             let mut st = lock(&self.state);
-            let Some(cur) = st
-                .active
-                .take_if(|cur| target.is_none_or(|generation| cur.generation == generation))
-            else {
+            let Some(cur) = st.active.take_if(due) else {
                 return;
             };
             (cur, std::mem::take(&mut st.served))
@@ -852,10 +882,14 @@ impl CandidateHost {
         }
         let net = self.ctx.network();
         net.release_lan_topic(HOST_LAN_TOPIC_ID);
-        if cur.joined_swarm && !self.ctx.closing() {
+        if let Some(join) = cur.join.take()
+            && !self.ctx.closing()
+        {
             let swarm = net.swarm().clone();
             let topic = cur.keys.pair_topic;
             tokio::spawn(async move {
+                // The join runs on a task of its own: the leave goes after it.
+                let _ = join.await;
                 let _ = swarm.leave(topic).await;
             });
         }

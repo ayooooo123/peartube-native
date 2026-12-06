@@ -262,7 +262,10 @@ async fn migrate_same_store(
                 continue;
             }
             let adopted = match announce_from_op(&op) {
-                Some(entry) => blobs.adopt_owned(&entry).await,
+                Some(entry) => blobs
+                    .adopt_owned(&entry)
+                    .await
+                    .map_err(|error| error.to_string())?,
                 None => false,
             };
             let Some(blob_key) = op
@@ -275,10 +278,17 @@ async fn migrate_same_store(
                 continue;
             };
             net.announce_content(blob_key);
+            let before = channel.local_length();
             channel
                 .append(Value::Object(next_announce(&op)))
                 .await
                 .map_err(|error| error.to_string())?;
+            // `append` stops waiting on a writer that is not writable yet; the app's waits until
+            // the write lands. A copy that did not land must not cost the old channel its ghost
+            // source, so the call fails here, before the cleanup runs.
+            if channel.local_length() <= before {
+                return Err("Library migration stopped: a copied entry did not land".to_owned());
+            }
             existing.insert(fingerprint);
             zero_copy += 1;
         }

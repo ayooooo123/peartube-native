@@ -139,6 +139,8 @@ impl<C: Channel> Drop for Identity<C> {
 /// [`Identity::rollback_seed_switch`] restores it or [`SeedSwitch::commit`] drops it. Every
 /// secret in it is zeroized when it is dropped.
 pub struct SeedSwitch {
+    identity_path: PathBuf,
+    vault_path: PathBuf,
     identity_file: Option<Vec<u8>>,
     vault_file: Option<Vec<u8>>,
     seed_hex: String,
@@ -148,6 +150,13 @@ pub struct SeedSwitch {
 impl SeedSwitch {
     /// `commit()`: keep the new seed and wipe the snapshot.
     pub fn commit(self) {}
+
+    /// Puts `vault.enc`, then `identity.json`, back with no identity loaded: the rollback on
+    /// disk for a node that closed while its switch ran, so that it starts on the old vault.
+    pub fn restore_files(self) -> Result<(), IdentityError> {
+        restore_file(&self.vault_path, self.vault_file.as_deref())?;
+        restore_file(&self.identity_path, self.identity_file.as_deref())
+    }
 }
 
 impl Drop for SeedSwitch {
@@ -857,12 +866,19 @@ impl<C: Channel> Identity<C> {
         if self.vault_mgr.is_locked() {
             return Err(locked_error());
         }
-        Ok(SeedSwitch {
-            identity_file: read_if_present(&self.file)?,
-            vault_file: read_if_present(self.vault_mgr.vault_file())?,
+        // The snapshot exists before the reads, so that its drop wipes a file read in before a
+        // later read fails.
+        let mut snapshot = SeedSwitch {
+            identity_path: self.file.clone(),
+            vault_path: self.vault_mgr.vault_file().to_path_buf(),
+            identity_file: None,
+            vault_file: None,
             seed_hex: self.current_seed_hex.clone(),
             founded: self.founded_key.clone(),
-        })
+        };
+        snapshot.identity_file = read_if_present(&snapshot.identity_path)?;
+        snapshot.vault_file = read_if_present(&snapshot.vault_path)?;
+        Ok(snapshot)
     }
 
     /// `rollback()` of a [`SeedSwitch`]. When the vault is locked now, it puts the sealed
