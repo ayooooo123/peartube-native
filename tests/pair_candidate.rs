@@ -254,6 +254,23 @@ async fn existing_connection(node: &CoreNode, peer: &str) -> ConnectionHandle {
     )
 }
 
+/// Each connection of `node`: the remote key, the address, and whether it is private and destroyed.
+fn connections_of(node: &CoreNode) -> Vec<String> {
+    node.net()
+        .connections()
+        .iter()
+        .map(|conn| {
+            format!(
+                "{} {:?} private={} destroyed={}",
+                conn.remote_public_key(),
+                conn.remote_addr(),
+                conn.is_private(),
+                conn.destroyed()
+            )
+        })
+        .collect()
+}
+
 /// `connectPeer(peer)`: dials `peer` and waits for the connection.
 async fn connection(node: &CoreNode, peer: &str) -> ConnectionHandle {
     node.join_peer(peer, false).await;
@@ -1094,6 +1111,8 @@ async fn a_cancelled_qr_stops_working_at_once() {
     let phone_dir = tempfile::tempdir().expect("phone dir");
     let tv = guest(tv_dir.path(), &bootstrap).await;
     let phone = seeded(phone_dir.path(), PHRASE_PHONE, &bootstrap).await;
+    let tv_events = record_events(&tv);
+    let phone_events = record_events(&phone);
     let quick = |status: &PairStatus| PairAcceptOptions {
         timeout_ms: Some(5_000),
         ..accept(qr_of(status))
@@ -1138,12 +1157,27 @@ async fn a_cancelled_qr_stops_working_at_once() {
         tv.pair_status().await.sas_code,
         Some(accepted.sas_code.clone())
     );
-    let linked = within(
+    let linked = match within(
         "the phone's approve",
         phone.pair_approve(&accepted.request_id),
     )
     .await
-    .expect("approve");
+    {
+        Ok(linked) => linked,
+        // The message shows both nodes' connections, the TV's session and both nodes' pair
+        // events, so one CI log tells a second connection from a closed channel or ended session.
+        Err(err) => {
+            let session = tv.pair_status().await;
+            panic!(
+                "approve: {err:?}\nphone connections: {:?}\nTV connections: {:?}\n\
+                 TV session: {session:?}\nTV events: {:?}\nphone events: {:?}",
+                connections_of(&phone),
+                connections_of(&tv),
+                tv_events.lock().expect("events"),
+                phone_events.lock().expect("events"),
+            );
+        }
+    };
     assert_eq!(linked.linked, Some(true));
 
     tv.close().await.expect("close TV");
@@ -1671,10 +1705,10 @@ mod private_routing {
         .expect("private guard")
     }
 
-    /// The app's QR link (#735) over the private overlay's topic sessions (#644): the TV's
-    /// session joins the pair topic there as a server and the phone's as a client, so the phone
-    /// finds the TV with no connection between them before, and neither node makes a public or
-    /// LAN connection.
+    /// The app's QR link (#735) over the private overlay (#644): the TV's session joins the pair
+    /// topic there as a server, which puts the TV's card in the topic's slot at a guard, and the
+    /// phone's session joins it as a client and dials the TV's key. The nodes had no connection
+    /// before, and neither makes a public or LAN connection.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_private_routed_qr_link_meets_through_the_overlay_alone() {
         let udx = libudx::UdxRuntime::new().expect("udx");
@@ -1712,9 +1746,17 @@ mod private_routing {
             phone.net().connections().is_empty(),
             "the phone starts unconnected"
         );
+        let rendezvous_topics = || {
+            guards
+                .iter()
+                .map(|guard| guard.stats().rendezvous_topics)
+                .sum::<usize>()
+        };
+        assert_eq!(rendezvous_topics(), 0, "no topic before the QR");
         let events = record_events(&tv);
 
         let started = tv.pair_start(candidate("Private TV")).await.expect("start");
+        wait_until!("the TV's pair topic at a guard", rendezvous_topics() >= 1);
         let accepted = within(
             "the phone's accept over the overlay",
             phone.pair_accept(PairAcceptOptions {
