@@ -916,10 +916,8 @@ impl Inner {
 
     fn close_topic_only_conns(&self) {
         for conn in self.host.connections() {
-            let topics = conn.topics();
-            let only_search = !topics.is_empty() && topics.iter().all(|t| t == &*SEARCH_TOPIC);
-            if only_search && !conn.is_lan() && !self.host.is_source_peer(&hex_key(&conn)) {
-                conn.close();
+            if !conn.is_lan() && !self.host.is_source_peer(&hex_key(&conn)) {
+                conn.close_if_only_topic(&SEARCH_TOPIC);
             }
         }
     }
@@ -1781,7 +1779,7 @@ mod tests {
         let only_search =
             ConnectionHandle::for_test([1u8; 32], only_search_mux, false, vec![*SEARCH_TOPIC]);
         let shared = ConnectionHandle::for_test([2u8; 32], shared_mux, false, vec![*SEARCH_TOPIC]);
-        assert!(shared.add_topic([7u8; 32]));
+        shared.add_topic([7u8; 32]);
         *lock(&host.conns) = vec![only_search.clone(), shared.clone()];
 
         gs.inner.close_topic_only_conns();

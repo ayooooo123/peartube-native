@@ -1402,10 +1402,8 @@ impl Inner {
 
     fn close_topic_only_conns(&self) {
         for conn in self.host.connections() {
-            let topics = conn.topics();
-            let only_index = !topics.is_empty() && topics.iter().all(|t| t == &*MAGNET_INDEX_TOPIC);
-            if only_index && !conn.is_lan() && !self.host.is_source_peer(&hex_key(&conn)) {
-                conn.close();
+            if !conn.is_lan() && !self.host.is_source_peer(&hex_key(&conn)) {
+                conn.close_if_only_topic(&MAGNET_INDEX_TOPIC);
             }
         }
     }

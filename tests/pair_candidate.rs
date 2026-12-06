@@ -1150,10 +1150,12 @@ async fn a_cancelled_qr_stops_working_at_once() {
         tv.pair_status().await.sas_code,
         Some(accepted.sas_code.clone())
     );
-    // The accept joined the pair topic as a client. Once the DHT shows the TV's announcement, the
-    // phone's swarm looks the topic up and finds the TV. The phone must keep its connection to
-    // the TV: a second dial would make the TV's swarm close the first connection, and the session
-    // with it. The test joins the topic too, so that the lookup runs before the flush returns.
+    // The accept joined the pair topic as a client. Once the DHT shows the TV's announcement, a
+    // lookup of the topic finds the TV. The phone must keep its connection to the TV: a second
+    // dial would make the TV's swarm close the first connection, and the session with it. The
+    // test joins the topic too, so that the swarm holds it, lets the first lookup end, and then
+    // starts a new one, which runs after the announcement and whose dials the second flush
+    // waits for.
     let pair_topic = derive_pair_candidate_keys(
         &parse_pair_candidate_invite(&qr_of(&fresh))
             .expect("candidate QR")
@@ -1174,7 +1176,16 @@ async fn a_cancelled_qr_stops_working_at_once() {
     )
     .await
     .expect("join");
-    within("the phone's lookup", phone.net().swarm().flush())
+    within("the phone's first lookup", phone.net().swarm().flush())
+        .await
+        .expect("flush");
+    within(
+        "the phone's new lookup",
+        phone.net().swarm().refresh(pair_topic),
+    )
+    .await
+    .expect("refresh");
+    within("the phone's dials", phone.net().swarm().flush())
         .await
         .expect("flush");
     let linked = within(
