@@ -23,7 +23,6 @@ use crate::private_overlay::peeroxide::open_dht;
 use crate::private_overlay::{PrivateSwarm, SwarmOptions, create_private_swarm};
 use corestore::Corestore;
 use futures_util::future::BoxFuture;
-use libudx::UdxRuntime;
 use peeroxide::{JoinOpts, SwarmConfig, SwarmHandle};
 use peeroxide_dht::hyperdht::{HyperDhtConfig, HyperDhtHandle};
 use peeroxide_dht::rpc::DhtConfig;
@@ -308,10 +307,11 @@ struct BucketEntry {
     client: bool,
 }
 
-/// One DHT topic operation for the ordered worker. The swarm actor handles its own command
-/// channel in send order, but two detached tasks would be polled in any order; this queue sends
-/// in the order `Network` committed the state change, so a release's leave reaches the actor
-/// before the next announce's join of the same topic.
+/// One swarm operation for the ordered worker: a DHT topic, or a peer named by its key. The swarm
+/// actor handles its own command channel in send order, but two detached tasks would be polled in
+/// any order; this queue sends in the order `Network` committed the state change. So a release's
+/// leave reaches the actor before the next announce's join of the same topic, and a `leavePeer`
+/// reaches it after the `joinPeer` that it undoes.
 enum TopicCommand {
     Join {
         topic: [u8; 32],
@@ -323,6 +323,14 @@ enum TopicCommand {
     },
     Leave {
         topic: [u8; 32],
+    },
+    /// `swarm.joinPeer(key)`.
+    JoinPeer {
+        key: [u8; 32],
+    },
+    /// `swarm.leavePeer(key)`.
+    LeavePeer {
+        key: [u8; 32],
     },
 }
 
@@ -693,7 +701,7 @@ struct ConnectionState {
     /// The topics the swarm dialed this peer for (`peerInfo.topics`); empty for LAN, private
     /// and accepted connections.
     topics: Vec<[u8; 32]>,
-    /// The transport pieces the mux does not own (socket handle, direct-dial runtime).
+    /// The transport pieces the mux does not own (the socket handle).
     _keepalive: Vec<Box<dyn Any + Send + Sync>>,
 }
 
@@ -848,7 +856,6 @@ pub struct Network {
     weak: Weak<Network>,
     swarm: SwarmHandle,
     dht: HyperDhtHandle,
-    runtime: Arc<UdxRuntime>,
     store: Corestore,
     replication: Arc<ScopedReplication>,
     private_routing: bool,
@@ -1013,8 +1020,6 @@ impl Network {
         let (_task, swarm, mut incoming) = peeroxide::spawn(config)
             .await
             .map_err(|error| std::io::Error::other(error.to_string()))?;
-        let runtime =
-            Arc::new(UdxRuntime::new().map_err(|error| std::io::Error::other(error.to_string()))?);
         let allowed = allowed_peers
             .filter(|peers| !peers.is_empty())
             .map(|peers| {
@@ -1030,7 +1035,6 @@ impl Network {
             weak: weak.clone(),
             swarm,
             dht,
-            runtime,
             store,
             replication,
             private_routing,
@@ -1116,6 +1120,15 @@ impl Network {
                     }
                     TopicCommand::Leave { topic } => {
                         let _ = worker_swarm.leave(topic).await;
+                    }
+                    TopicCommand::JoinPeer { key } => {
+                        if worker_closing.load(Ordering::Acquire) {
+                            continue;
+                        }
+                        let _ = worker_swarm.join_peer(key).await;
+                    }
+                    TopicCommand::LeavePeer { key } => {
+                        let _ = worker_swarm.leave_peer(key).await;
                     }
                 }
             }
@@ -2195,6 +2208,8 @@ impl Network {
         Some((true, None))
     }
 
+    /// `leavePeer`: the swarm stops dialing a peer that `join_peer` named. An open connection
+    /// stays.
     pub fn leave_peer(&self, key_hex: &str) {
         let Some(key) = parse_hex32(key_hex) else {
             return;
@@ -2204,7 +2219,9 @@ impl Network {
             if let Some(private) = private {
                 private.leave_peer(key);
             }
+            return;
         }
+        let _ = self.topic_commands.send(TopicCommand::LeavePeer { key });
     }
 
     pub fn has_lan_peer(&self, peer: &[u8; 32]) -> bool {
@@ -2213,47 +2230,13 @@ impl Network {
             .any(|c| c.is_lan() && &c.0.peer == peer)
     }
 
-    /// The DHT half of `joinPeer`: connect by key and wire the stream into replication.
+    /// The DHT half of `joinPeer`: `swarm.joinPeer(key)`, so that the swarm owns the connection.
+    /// A swarm that does not know of a connection dials the peer again when a topic finds it. The
+    /// peer's swarm then takes the second connection as a reconnect and aborts the first one,
+    /// with every channel on it. The swarm also dials again after a failed dial, until
+    /// `leave_peer`.
     fn dial_public(&self, key: [u8; 32]) {
-        let weak = self.weak.clone();
-        let key_pair = self.swarm.key_pair().clone();
-        let dht = self.dht.clone();
-        let runtime = Arc::clone(&self.runtime);
-        let closing = self.closing.clone();
-        tokio::spawn(async move {
-            if closing.load(Ordering::Acquire) {
-                return;
-            }
-            let connection = match dht.connect(&key_pair, key, &runtime).await {
-                Ok(connection) => connection,
-                Err(_) => return,
-            };
-            let Some(network) = weak.upgrade() else {
-                return;
-            };
-            if network.blocked(&key) {
-                return;
-            }
-            let socket = connection.socket.clone();
-            let bytes = WireBytes {
-                rx: Arc::clone(&network.wire_rx),
-                tx: Arc::clone(&network.wire_tx),
-                sent: Arc::default(),
-                transport: Some(connection.stream.abort_handle()),
-                ..WireBytes::default()
-            };
-            let mux = metered_mux(connection.stream, &bytes);
-            network.wire(
-                mux,
-                key,
-                false,
-                false,
-                Box::new(|| {}),
-                vec![Box::new(socket)],
-                Some(bytes),
-                Vec::new(),
-            );
-        });
+        let _ = self.topic_commands.send(TopicCommand::JoinPeer { key });
     }
 
     pub fn inflight_range(&self) -> Option<(u32, u32)> {

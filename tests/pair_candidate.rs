@@ -254,26 +254,6 @@ async fn existing_connection(node: &CoreNode, peer: &str) -> ConnectionHandle {
     )
 }
 
-/// Each connection of `node`: its id, the remote key, the address, the bytes it sent, and whether
-/// it is private and destroyed.
-fn connections_of(node: &CoreNode) -> Vec<String> {
-    node.net()
-        .connections()
-        .iter()
-        .map(|conn| {
-            format!(
-                "#{:x} {} {:?} sent={} private={} destroyed={}",
-                peartube_native::traffic::Connection::id(conn),
-                conn.remote_public_key(),
-                conn.remote_addr(),
-                peartube_native::traffic::Connection::raw_bytes_written(conn),
-                conn.is_private(),
-                conn.destroyed()
-            )
-        })
-        .collect()
-}
-
 /// `connectPeer(peer)`: dials `peer` and waits for the connection.
 async fn connection(node: &CoreNode, peer: &str) -> ConnectionHandle {
     node.join_peer(peer, false).await;
@@ -1114,8 +1094,6 @@ async fn a_cancelled_qr_stops_working_at_once() {
     let phone_dir = tempfile::tempdir().expect("phone dir");
     let tv = guest(tv_dir.path(), &bootstrap).await;
     let phone = seeded(phone_dir.path(), PHRASE_PHONE, &bootstrap).await;
-    let tv_events = record_events(&tv);
-    let phone_events = record_events(&phone);
     let quick = |status: &PairStatus| PairAcceptOptions {
         timeout_ms: Some(5_000),
         ..accept(qr_of(status))
@@ -1166,32 +1144,12 @@ async fn a_cancelled_qr_stops_working_at_once() {
     within("the phone's lookup", phone.net().swarm().flush())
         .await
         .expect("flush");
-    let before = (connections_of(&phone), connections_of(&tv));
-    let linked = match within(
+    let linked = within(
         "the phone's approve",
         phone.pair_approve(&accepted.request_id),
     )
     .await
-    {
-        Ok(linked) => linked,
-        // The message shows both nodes' connections before the approve, at the error and 2 s
-        // later, the TV's session and both nodes' pair events. So one CI log tells a replaced
-        // connection from a dropped one, a closed channel or an ended session.
-        Err(err) => {
-            let session = tv.pair_status().await;
-            let at_error = (connections_of(&phone), connections_of(&tv));
-            tokio::time::sleep(Duration::from_secs(2)).await;
-            let later = (connections_of(&phone), connections_of(&tv));
-            // Copies, so that the panic does not poison the recorders' locks.
-            let tv_seen = tv_events.lock().expect("events").clone();
-            let phone_seen = phone_events.lock().expect("events").clone();
-            panic!(
-                "approve: {err:?}\nconnections (phone, TV) before the approve: {before:?}\n\
-                 at the error: {at_error:?}\n2 s later: {later:?}\nTV session: {session:?}\n\
-                 TV events: {tv_seen:?}\nphone events: {phone_seen:?}",
-            );
-        }
-    };
+    .expect("approve");
     assert_eq!(linked.linked, Some(true));
 
     tv.close().await.expect("close TV");
