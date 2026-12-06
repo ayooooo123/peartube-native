@@ -20,7 +20,7 @@
             "access-control-expose-headers": "content-length, content-range, accept-ranges, content-disposition",
             "cross-origin-resource-policy": "cross-origin"
           },
-          "body": "{\"tracker\":\"trk\",\"channel\":\"chan\",\"writer\":\"wr\",\"writable\":true,\"blobs\":\"bl\",\"blobBytes\":3,\"cachedBytes\":4,\"cacheMaxBytes\":5,\"peers\":1,\"lanPeers\":0,\"downBps\":0,\"upBps\":0,\"rxBytes\":6,\"txBytes\":7,\"routes\":{\"private\":{\"peers\":1,\"rxBytes\":6,\"txBytes\":7,\"downBps\":0,\"upBps\":0},\"public\":{\"peers\":0,\"rxBytes\":0,\"txBytes\":0,\"downBps\":0,\"upBps\":0},\"lan\":{\"peers\":0,\"rxBytes\":0,\"txBytes\":0,\"downBps\":0,\"upBps\":0}},\"inflightBlocks\":0,\"rtt\":0,\"retransmits\":0,\"sources\":[],\"reciprocity\":{\"tier\":\"leecher\",\"seededBytes\":0,\"contributingPeers\":0,\"ratio\":0,\"inflightMax\":0},\"lan\":null,\"apiUrl\":\"http://relay.local:8174\",\"tokenRequired\":false,\"settingsOpen\":true}"
+          "body": "{\"guest\":false,\"tracker\":\"trk\",\"channel\":\"chan\",\"writer\":\"wr\",\"writable\":true,\"blobs\":\"bl\",\"blobBytes\":3,\"cachedBytes\":4,\"cacheMaxBytes\":5,\"peers\":1,\"lanPeers\":0,\"downBps\":0,\"upBps\":0,\"rxBytes\":6,\"txBytes\":7,\"routes\":{\"private\":{\"peers\":1,\"rxBytes\":6,\"txBytes\":7,\"downBps\":0,\"upBps\":0},\"public\":{\"peers\":0,\"rxBytes\":0,\"txBytes\":0,\"downBps\":0,\"upBps\":0},\"lan\":{\"peers\":0,\"rxBytes\":0,\"txBytes\":0,\"downBps\":0,\"upBps\":0}},\"inflightBlocks\":0,\"rtt\":0,\"retransmits\":0,\"sources\":[],\"reciprocity\":{\"tier\":\"leecher\",\"seededBytes\":0,\"contributingPeers\":0,\"ratio\":0,\"inflightMax\":0},\"lan\":null,\"apiUrl\":\"http://relay.local:8174\",\"tokenRequired\":false,\"settingsOpen\":true}"
         },
         {
           "method": "GET",
@@ -637,7 +637,7 @@
             "content-type": "application/json",
             "cross-origin-resource-policy": "cross-origin"
           },
-          "body": "{\"channel\":\"chan\",\"writer\":\"wr\",\"role\":\"owner\",\"writable\":true,\"mnemonicSet\":true,\"writers\":[{\"key\":\"wr\",\"role\":\"owner\",\"alias\":\"main\",\"self\":true}],\"epoch\":1}"
+          "body": "{\"channel\":\"chan\",\"founded\":\"chan\",\"writer\":\"wr\",\"role\":\"owner\",\"writable\":true,\"guest\":false,\"mnemonicSet\":true,\"writers\":[{\"key\":\"wr\",\"role\":\"owner\",\"alias\":\"main\",\"self\":true}],\"epoch\":1}"
         },
         {
           "method": "POST",
@@ -651,7 +651,7 @@
             "content-type": "application/json",
             "cross-origin-resource-policy": "cross-origin"
           },
-          "body": "{\"granted\":true,\"writer\":\"wr\",\"role\":\"owner\",\"alias\":\"\",\"channel\":\"chan\",\"writable\":true,\"mnemonicSet\":true,\"writers\":[{\"key\":\"wr\",\"role\":\"owner\",\"alias\":\"main\",\"self\":true}],\"epoch\":1}"
+          "body": "{\"granted\":true,\"writer\":\"wr\",\"role\":\"owner\",\"alias\":\"\",\"channel\":\"chan\",\"founded\":\"chan\",\"writable\":true,\"guest\":false,\"mnemonicSet\":true,\"writers\":[{\"key\":\"wr\",\"role\":\"owner\",\"alias\":\"main\",\"self\":true}],\"epoch\":1}"
         },
         {
           "method": "DELETE",
@@ -665,7 +665,7 @@
             "content-type": "application/json",
             "cross-origin-resource-policy": "cross-origin"
           },
-          "body": "{\"revoked\":true,\"writer\":\"wr\",\"purgeEntries\":true,\"channel\":\"chan\",\"role\":\"owner\",\"writable\":true,\"mnemonicSet\":true,\"writers\":[{\"key\":\"wr\",\"role\":\"owner\",\"alias\":\"main\",\"self\":true}],\"epoch\":1}"
+          "body": "{\"revoked\":true,\"writer\":\"wr\",\"purgeEntries\":true,\"channel\":\"chan\",\"founded\":\"chan\",\"role\":\"owner\",\"writable\":true,\"guest\":false,\"mnemonicSet\":true,\"writers\":[{\"key\":\"wr\",\"role\":\"owner\",\"alias\":\"main\",\"self\":true}],\"epoch\":1}"
         },
         {
           "method": "POST",
@@ -679,7 +679,7 @@
             "content-type": "application/json",
             "cross-origin-resource-policy": "cross-origin"
           },
-          "body": "{\"epoch\":1,\"epochKey\":\"ek\",\"accessUri\":\"pear://access\",\"channel\":\"chan\",\"writer\":\"wr\",\"role\":\"owner\",\"writable\":true,\"mnemonicSet\":true,\"writers\":[{\"key\":\"wr\",\"role\":\"owner\",\"alias\":\"main\",\"self\":true}]}"
+          "body": "{\"epoch\":1,\"epochKey\":\"ek\",\"accessUri\":\"pear://access\",\"channel\":\"chan\",\"founded\":\"chan\",\"writer\":\"wr\",\"role\":\"owner\",\"writable\":true,\"guest\":false,\"mnemonicSet\":true,\"writers\":[{\"key\":\"wr\",\"role\":\"owner\",\"alias\":\"main\",\"self\":true}]}"
         },
         {
           "method": "POST",
@@ -693,7 +693,7 @@
             "content-type": "application/json",
             "cross-origin-resource-policy": "cross-origin"
           },
-          "body": "{\"claimed\":true,\"reopenNeeded\":false,\"channel\":\"chan\",\"writer\":\"wr\",\"role\":\"owner\",\"writable\":true,\"mnemonicSet\":true,\"writers\":[{\"key\":\"wr\",\"role\":\"owner\",\"alias\":\"main\",\"self\":true}],\"epoch\":1}"
+          "body": "{\"claimed\":true,\"reopenNeeded\":false,\"channel\":\"chan\",\"founded\":\"chan\",\"writer\":\"wr\",\"role\":\"owner\",\"writable\":true,\"guest\":false,\"mnemonicSet\":true,\"writers\":[{\"key\":\"wr\",\"role\":\"owner\",\"alias\":\"main\",\"self\":true}],\"epoch\":1}"
         },
         {
           "method": "GET",
@@ -740,7 +740,7 @@
             "access-control-expose-headers": "content-length, content-range, accept-ranges, content-disposition",
             "cross-origin-resource-policy": "cross-origin"
           },
-          "body": "{\"tracker\":\"trk\",\"channel\":\"chan\",\"writer\":\"wr\",\"writable\":true,\"blobs\":\"bl\",\"blobBytes\":3,\"cachedBytes\":4,\"cacheMaxBytes\":5,\"peers\":1,\"lanPeers\":0,\"downBps\":0,\"upBps\":0,\"rxBytes\":6,\"txBytes\":7,\"routes\":{\"private\":{\"peers\":1,\"rxBytes\":6,\"txBytes\":7,\"downBps\":0,\"upBps\":0},\"public\":{\"peers\":0,\"rxBytes\":0,\"txBytes\":0,\"downBps\":0,\"upBps\":0},\"lan\":{\"peers\":0,\"rxBytes\":0,\"txBytes\":0,\"downBps\":0,\"upBps\":0}},\"inflightBlocks\":0,\"rtt\":0,\"retransmits\":0,\"sources\":[],\"reciprocity\":{\"tier\":\"leecher\",\"seededBytes\":0,\"contributingPeers\":0,\"ratio\":0,\"inflightMax\":0},\"lan\":null,\"apiUrl\":\"http://relay.local:8174\",\"tokenRequired\":false,\"settingsOpen\":false}"
+          "body": "{\"guest\":false,\"tracker\":\"trk\",\"channel\":\"chan\",\"writer\":\"wr\",\"writable\":true,\"blobs\":\"bl\",\"blobBytes\":3,\"cachedBytes\":4,\"cacheMaxBytes\":5,\"peers\":1,\"lanPeers\":0,\"downBps\":0,\"upBps\":0,\"rxBytes\":6,\"txBytes\":7,\"routes\":{\"private\":{\"peers\":1,\"rxBytes\":6,\"txBytes\":7,\"downBps\":0,\"upBps\":0},\"public\":{\"peers\":0,\"rxBytes\":0,\"txBytes\":0,\"downBps\":0,\"upBps\":0},\"lan\":{\"peers\":0,\"rxBytes\":0,\"txBytes\":0,\"downBps\":0,\"upBps\":0}},\"inflightBlocks\":0,\"rtt\":0,\"retransmits\":0,\"sources\":[],\"reciprocity\":{\"tier\":\"leecher\",\"seededBytes\":0,\"contributingPeers\":0,\"ratio\":0,\"inflightMax\":0},\"lan\":null,\"apiUrl\":\"http://relay.local:8174\",\"tokenRequired\":false,\"settingsOpen\":false}"
         },
         {
           "method": "POST",
@@ -808,7 +808,7 @@
             "access-control-expose-headers": "content-length, content-range, accept-ranges, content-disposition",
             "cross-origin-resource-policy": "cross-origin"
           },
-          "body": "{\"tracker\":\"trk\",\"channel\":\"chan\",\"writer\":\"wr\",\"writable\":true,\"blobs\":\"bl\",\"blobBytes\":3,\"cachedBytes\":4,\"cacheMaxBytes\":5,\"peers\":1,\"lanPeers\":0,\"downBps\":0,\"upBps\":0,\"rxBytes\":6,\"txBytes\":7,\"routes\":{\"private\":{\"peers\":1,\"rxBytes\":6,\"txBytes\":7,\"downBps\":0,\"upBps\":0},\"public\":{\"peers\":0,\"rxBytes\":0,\"txBytes\":0,\"downBps\":0,\"upBps\":0},\"lan\":{\"peers\":0,\"rxBytes\":0,\"txBytes\":0,\"downBps\":0,\"upBps\":0}},\"inflightBlocks\":0,\"rtt\":0,\"retransmits\":0,\"sources\":[],\"reciprocity\":{\"tier\":\"leecher\",\"seededBytes\":0,\"contributingPeers\":0,\"ratio\":0,\"inflightMax\":0},\"lan\":null,\"apiUrl\":\"http://relay.local:8174\",\"tokenRequired\":true,\"settingsOpen\":true}"
+          "body": "{\"guest\":false,\"tracker\":\"trk\",\"channel\":\"chan\",\"writer\":\"wr\",\"writable\":true,\"blobs\":\"bl\",\"blobBytes\":3,\"cachedBytes\":4,\"cacheMaxBytes\":5,\"peers\":1,\"lanPeers\":0,\"downBps\":0,\"upBps\":0,\"rxBytes\":6,\"txBytes\":7,\"routes\":{\"private\":{\"peers\":1,\"rxBytes\":6,\"txBytes\":7,\"downBps\":0,\"upBps\":0},\"public\":{\"peers\":0,\"rxBytes\":0,\"txBytes\":0,\"downBps\":0,\"upBps\":0},\"lan\":{\"peers\":0,\"rxBytes\":0,\"txBytes\":0,\"downBps\":0,\"upBps\":0}},\"inflightBlocks\":0,\"rtt\":0,\"retransmits\":0,\"sources\":[],\"reciprocity\":{\"tier\":\"leecher\",\"seededBytes\":0,\"contributingPeers\":0,\"ratio\":0,\"inflightMax\":0},\"lan\":null,\"apiUrl\":\"http://relay.local:8174\",\"tokenRequired\":true,\"settingsOpen\":true}"
         },
         {
           "method": "POST",

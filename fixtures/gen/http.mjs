@@ -11,7 +11,7 @@ const STREAM = 'http://127.0.0.1:9/?key=aaa&blob=bbb&type=video%2Fmp4'
 const KEY = 'a'.repeat(64)
 
 const STATUS = {
-  tracker: 'trk', channel: 'chan', writer: 'wr', writable: true, blobs: 'bl', blobBytes: 3,
+  guest: false, tracker: 'trk', channel: 'chan', writer: 'wr', writable: true, blobs: 'bl', blobBytes: 3,
   cachedBytes: 4, cacheMaxBytes: 5, peers: 1, lanPeers: 0, downBps: 0, upBps: 0, rxBytes: 6, txBytes: 7,
   routes: {
     private: { peers: 1, rxBytes: 6, txBytes: 7, downBps: 0, upBps: 0 },
@@ -33,7 +33,7 @@ const EPISODE = {
   sourceKind: 'followed', season: 1, episode: 2, seriesKey: 'show', baseTitle: 'Show', year: null
 }
 const IDENTITY = {
-  channel: 'chan', writer: 'wr', role: 'owner', writable: true, mnemonicSet: true,
+  channel: 'chan', founded: 'chan', writer: 'wr', role: 'owner', writable: true, guest: false, mnemonicSet: true,
   writers: [{ key: 'wr', role: 'owner', alias: 'main', self: true }], epoch: 1
 }
 
