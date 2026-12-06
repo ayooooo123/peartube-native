@@ -21,8 +21,8 @@ use tokio::task::JoinHandle;
 
 use crate::meta_image::sniff_art_header;
 use crate::meta_segments::{
-    MAX_SEGMENTS_CACHE_BYTES, SegmentsData, SegmentsQuery, decode_cached_segments_for_query,
-    encode_cached_segments, is_valid_segments_key,
+    CachedSegmentsRecord, MAX_SEGMENTS_CACHE_BYTES, SegmentsQuery, decode_segments_cache_record,
+    encode_segments_cache_record, now_ms, parse_segments_key,
 };
 use crate::meta_wire::{
     MAX_ART_BYTES, MetaCard, MetaDetail, art_hash_hex, art_mime_code, art_mime_from_code,
@@ -255,7 +255,7 @@ pub struct PeerArtResult {
 /// Validated IntroDB segments returned from the peer mesh.
 #[derive(Debug, Clone)]
 pub struct PeerSegmentsResult {
-    pub data: SegmentsData,
+    pub record: CachedSegmentsRecord,
     pub source: String,
 }
 
@@ -894,16 +894,17 @@ impl MetaPeerMesh {
     }
 
     fn spawn_serve_segments(&self, state: Arc<ChannelState>, req: MetaReq) {
-        if !is_valid_segments_key(&req.key) {
+        let Some(key_info) = parse_segments_key(&req.key) else {
             state.send_res(&MetaRes::empty(req.req_id, STATUS_BAD));
             return;
-        }
+        };
+        let canonical_key = key_info.cache_key();
         let weak = self.weak.clone();
         tokio::spawn(async move {
             let Some(mesh) = weak.upgrade() else {
                 return;
             };
-            let Some(payload) = mesh.host.local_get_segments(req.key).await else {
+            let Some(payload) = mesh.host.local_get_segments(canonical_key).await else {
                 state.send_res(&MetaRes::empty(req.req_id, STATUS_NOT_FOUND));
                 return;
             };
@@ -1243,44 +1244,59 @@ impl MetaPeerMesh {
         found
     }
 
-    /// Queries connected peers for cached IntroDB segments (`KIND_SEGMENTS`, `<= 4096` bytes),
-    /// validating strictly against `query` and writing hits through to the host disk cache.
-    pub async fn query_segments(&self, query: &SegmentsQuery) -> Option<PeerSegmentsResult> {
-        let seg_key = query.cache_key();
-        if !is_valid_segments_key(&seg_key) {
+    /// Reads a non-expired peer-cached segments record from the in-memory LRU.
+    pub fn get_cached_segments(&self, raw_key: &str) -> Option<PeerSegmentsResult> {
+        let seg_key = parse_segments_key(raw_key)?.cache_key();
+        let cache_key = format!("segments/{seg_key}");
+        let mut st = lock(&self.state);
+        let Some(CachedRecord::Segments(hit)) = st.lru.get(&cache_key) else {
+            return None;
+        };
+        if hit.record.expires_at <= now_ms() {
+            st.lru.remove(&cache_key);
             return None;
         }
-        let cache_key = format!("segments/{seg_key}");
-        {
-            let mut st = lock(&self.state);
-            if let Some(CachedRecord::Segments(hit)) = st.lru.get(&cache_key) {
-                self.cache_hits.fetch_add(1, Ordering::Relaxed);
-                return Some(hit);
-            }
-            if st.neg_cache.is_negative(&cache_key) {
-                return None;
-            }
+        drop(st);
+        self.cache_hits.fetch_add(1, Ordering::Relaxed);
+        Some(hit)
+    }
+
+    /// Queries connected peers for cached IntroDB segments (`KIND_SEGMENTS`, `<= 4096` bytes),
+    /// validating strictly against the v1 envelope and writing hits through to the host disk
+    /// cache while preserving the peer's original `expiresAt` without renewing TTL.
+    pub async fn query_segments(&self, query: &SegmentsQuery) -> Option<PeerSegmentsResult> {
+        let seg_key = query.cache_key();
+        let _ = parse_segments_key(&seg_key)?;
+        if let Some(hit) = self.get_cached_segments(&seg_key) {
+            return Some(hit);
         }
-        let (found, queried_any) = self
+        let cache_key = format!("segments/{seg_key}");
+        let (found, _) = self
             .query_peers(
                 KIND_SEGMENTS,
                 &seg_key,
                 CARD_TIMEOUT,
                 MAX_QUERY_PEERS,
                 |res, peer_hex| {
-                    let Some(data) = decode_cached_segments_for_query(&res.payload, query) else {
+                    let Some(rec) =
+                        decode_segments_cache_record(&res.payload, now_ms(), Some(&seg_key), true)
+                    else {
                         self.rejected_corrupt.fetch_add(1, Ordering::Relaxed);
                         return None;
                     };
-                    if let Ok(canonical) = encode_cached_segments(query, &data) {
+                    if let Ok(canonical) = encode_segments_cache_record(
+                        query,
+                        &rec.data(),
+                        Some(rec.cached_at),
+                        Some(rec.expires_at),
+                    ) {
                         self.host.cache_segments(&seg_key, &canonical);
                     }
                     let out = PeerSegmentsResult {
-                        data,
+                        record: rec,
                         source: peer_tag(peer_hex),
                     };
                     let mut st = lock(&self.state);
-                    st.neg_cache.remove(&cache_key);
                     st.lru
                         .set(cache_key.clone(), CachedRecord::Segments(out.clone()));
                     drop(st);
@@ -1289,18 +1305,16 @@ impl MetaPeerMesh {
                 },
             )
             .await;
-        if found.is_none() && queried_any {
-            lock(&self.state).neg_cache.insert(cache_key);
-        }
         found
     }
 
-    /// Clears any cached peer-mesh lookup state for `seg_key` after a local write-through.
-    pub fn invalidate_segments(&self, seg_key: &str) {
-        let cache_key = format!("segments/{seg_key}");
-        let mut st = lock(&self.state);
-        st.lru.remove(&cache_key);
-        st.neg_cache.remove(&cache_key);
+    /// Clears any cached peer-mesh lookup state for `raw_key` after a local write-through.
+    pub fn invalidate_segments(&self, raw_key: &str) {
+        let Some(key_info) = parse_segments_key(raw_key) else {
+            return;
+        };
+        let cache_key = format!("segments/{}", key_info.cache_key());
+        lock(&self.state).lru.remove(&cache_key);
     }
 
     pub fn stats(&self) -> MetaPeerStats {

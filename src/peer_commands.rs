@@ -779,17 +779,22 @@ async fn dispatch_external(
 }
 
 fn build_meta_segments_url(params: &Value) -> String {
-    let imdb_id = encode_uri_component(str_field(params, "imdbId"));
+    let raw_imdb = params
+        .get("imdbId")
+        .or_else(|| params.get("imdb_id"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let imdb_id = encode_uri_component(raw_imdb);
     let mut url = format!("/v1/meta/segments?imdbId={imdb_id}");
-    if let Some(is_movie) = params.get("isMovie")
+    if let Some(is_movie) = params.get("isMovie").or_else(|| params.get("is_movie"))
         && !is_movie.is_null()
     {
         let val = match is_movie {
             Value::Bool(true) => "1".to_owned(),
             Value::Bool(false) => "0".to_owned(),
-            Value::Number(n) => n.to_string(),
+            Value::Number(n) if n.as_u64() == Some(1) || n.as_f64() == Some(1.0) => "1".to_owned(),
             Value::String(s) => s.clone(),
-            _ => "invalid".to_owned(),
+            _ => "0".to_owned(),
         };
         url.push_str("&isMovie=");
         url.push_str(&encode_uri_component(&val));
@@ -799,7 +804,19 @@ fn build_meta_segments_url(params: &Value) -> String {
             && !v.is_null()
         {
             let val = match v {
-                Value::Number(n) => n.to_string(),
+                Value::Number(n) => {
+                    if let Some(u) = n.as_u64() {
+                        u.to_string()
+                    } else if let Some(f) = n.as_f64()
+                        && f.is_finite()
+                        && f.fract() == 0.0
+                        && (1.0..=9999.0).contains(&f)
+                    {
+                        format!("{}", f as u32)
+                    } else {
+                        "invalid".to_owned()
+                    }
+                }
                 Value::String(s) => s.clone(),
                 _ => "invalid".to_owned(),
             };

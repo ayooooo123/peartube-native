@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
-use futures_util::future::BoxFuture;
+use futures_util::future::{BoxFuture, join_all};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
@@ -25,7 +25,8 @@ use peartube_native::meta_peer::{
     encode_meta_res,
 };
 use peartube_native::meta_segments::{
-    IntroDbConfig, MAX_SEGMENTS_CACHE_BYTES, SegmentWindow, SegmentsData, SegmentsDiskCache,
+    IntroDbConfig, MAX_INTRODB_RESPONSE_BYTES, MAX_SEGMENTS_CACHE_BYTES, SEGMENTS_POSITIVE_TTL_MS,
+    SegmentWindow, SegmentsData, SegmentsDiskCache, encode_segments_cache_record, now_ms,
     parse_segments_query,
 };
 use peartube_native::meta_wire::{MetaCard, MetaDetail};
@@ -39,6 +40,7 @@ const LIMIT: Duration = Duration::from_secs(15);
 struct MockReply {
     status: StatusCode,
     body: Bytes,
+    location: Option<String>,
     delay: Duration,
 }
 
@@ -47,6 +49,7 @@ impl MockReply {
         Self {
             status: StatusCode::OK,
             body: Bytes::from(serde_json::to_vec(&value).expect("serialize mock json")),
+            location: None,
             delay: Duration::ZERO,
         }
     }
@@ -55,10 +58,22 @@ impl MockReply {
         Self {
             status,
             body: Bytes::from_static(body.as_bytes()),
+            location: None,
+            delay: Duration::ZERO,
+        }
+    }
+
+    fn redirect(location: &str) -> Self {
+        Self {
+            status: StatusCode::FOUND,
+            body: Bytes::new(),
+            location: Some(location.to_owned()),
             delay: Duration::ZERO,
         }
     }
 }
+
+type RouteHandler = Arc<dyn Fn(&str, usize) -> MockReply + Send + Sync>;
 
 struct MockIntroDbServer {
     base_url: String,
@@ -70,17 +85,25 @@ struct MockIntroDbServer {
 
 impl MockIntroDbServer {
     async fn start(routes: HashMap<String, MockReply>) -> Self {
+        let routes = Arc::new(routes);
+        Self::start_with_handler(Arc::new(move |path, _| {
+            routes.get(path).cloned().unwrap_or_else(|| {
+                MockReply::status(StatusCode::NOT_FOUND, r#"{"error":"not found"}"#)
+            })
+        }))
+        .await
+    }
+
+    async fn start_with_handler(handler: RouteHandler) -> Self {
         let listener = tokio::time::timeout(LIMIT, TcpListener::bind("127.0.0.1:0"))
             .await
             .expect("bind mock listener timeout")
             .expect("bind mock listener");
         let addr = listener.local_addr().expect("mock local_addr");
-        let routes = Arc::new(routes);
         let hits = Arc::new(AtomicUsize::new(0));
         let seen_paths = Arc::new(Mutex::new(Vec::new()));
         let (tx, mut rx) = oneshot::channel();
 
-        let task_routes = Arc::clone(&routes);
         let task_hits = Arc::clone(&hits);
         let task_seen = Arc::clone(&seen_paths);
         let task = tokio::spawn(async move {
@@ -89,12 +112,12 @@ impl MockIntroDbServer {
                     _ = &mut rx => break,
                     accepted = listener.accept() => {
                         let Ok((stream, _)) = accepted else { break };
-                        let routes = Arc::clone(&task_routes);
+                        let handler = Arc::clone(&handler);
                         let hits = Arc::clone(&task_hits);
                         let seen = Arc::clone(&task_seen);
                         tokio::spawn(async move {
                             let service = service_fn(move |req: Request<Incoming>| {
-                                let routes = Arc::clone(&routes);
+                                let handler = Arc::clone(&handler);
                                 let hits = Arc::clone(&hits);
                                 let seen = Arc::clone(&seen);
                                 async move {
@@ -103,19 +126,21 @@ impl MockIntroDbServer {
                                         .path_and_query()
                                         .map(|pq| pq.as_str().to_owned())
                                         .unwrap_or_default();
-                                    hits.fetch_add(1, Ordering::SeqCst);
+                                    let seq = hits.fetch_add(1, Ordering::SeqCst) + 1;
                                     seen.lock()
                                         .unwrap_or_else(|e| e.into_inner())
                                         .push(path_and_query.clone());
-                                    let reply = routes.get(&path_and_query).cloned().unwrap_or_else(
-                                        || MockReply::status(StatusCode::NOT_FOUND, r#"{"error":"not found"}"#),
-                                    );
+                                    let reply = handler(&path_and_query, seq);
                                     if !reply.delay.is_zero() {
                                         tokio::time::sleep(reply.delay).await;
                                     }
-                                    let res = Response::builder()
+                                    let mut builder = Response::builder()
                                         .status(reply.status)
-                                        .header(header::CONTENT_TYPE, "application/json")
+                                        .header(header::CONTENT_TYPE, "application/json");
+                                    if let Some(loc) = reply.location {
+                                        builder = builder.header(header::LOCATION, loc);
+                                    }
+                                    let res = builder
                                         .body(Full::new(reply.body))
                                         .expect("build mock response");
                                     Ok::<_, std::convert::Infallible>(res)
@@ -144,6 +169,16 @@ impl MockIntroDbServer {
             base_url: self.base_url.clone(),
             timeout,
             allow_private: true,
+            transient_retry_delay: Duration::from_secs(30),
+        }
+    }
+
+    fn config_with_backoff(&self, timeout: Duration, retry_delay: Duration) -> IntroDbConfig {
+        IntroDbConfig {
+            base_url: self.base_url.clone(),
+            timeout,
+            allow_private: true,
+            transient_retry_delay: retry_delay,
         }
     }
 
@@ -254,9 +289,10 @@ async fn http_param_validation_rejects_bad_queries_with_400() {
         "/v1/meta/segments?imdbId=tt1234&season=1&episode=1",
         "/v1/meta/segments?imdbId=tt1234567890123&season=1&episode=1",
         "/v1/meta/segments?imdbId=nm0903747&season=1&episode=1",
-        "/v1/meta/segments?imdbId=TT0903747&season=1&episode=1",
         "/v1/meta/segments?imdbId=tt0903747",
         "/v1/meta/segments?imdbId=tt0903747&season=0&episode=1",
+        "/v1/meta/segments?imdbId=tt0903747&season=01&episode=1",
+        "/v1/meta/segments?imdbId=tt0903747&season=10000&episode=1",
         "/v1/meta/segments?imdbId=tt0903747&season=-1&episode=1",
         "/v1/meta/segments?imdbId=tt0903747&season=1.5&episode=1",
         "/v1/meta/segments?imdbId=tt0903747&season=1&episode=0",
@@ -283,7 +319,7 @@ async fn http_param_validation_rejects_bad_queries_with_400() {
 }
 
 #[tokio::test]
-async fn introdb_fetch_normalizes_writes_through_and_reuses_disk_cache() {
+async fn introdb_fetch_normalizes_writes_through_and_caches_200_all_null_locally_only() {
     let mut routes = HashMap::new();
     routes.insert(
         "/segments?imdb_id=tt0903747&season=1&episode=1".to_owned(),
@@ -319,6 +355,20 @@ async fn introdb_fetch_normalizes_writes_through_and_reuses_disk_cache() {
             "no_outro": false
         })),
     );
+    // IntroDB returns 200 with all-null fields for a normal miss
+    routes.insert(
+        "/segments?imdb_id=tt8888888&season=1&episode=1".to_owned(),
+        MockReply::json(json!({
+            "imdb_id": "tt8888888",
+            "intro": null,
+            "recap": null,
+            "outro": null,
+            "post_credits": null,
+            "no_intro": false,
+            "no_recap": false,
+            "no_outro": false
+        })),
+    );
     let mock = MockIntroDbServer::start(routes).await;
 
     let dir = TempDir::new().expect("tempdir");
@@ -333,10 +383,10 @@ async fn introdb_fetch_normalizes_writes_through_and_reuses_disk_cache() {
     .await;
     let addr = server.addr();
 
-    // First TV request fetches clearnet IntroDB and normalizes exact schema
+    // First TV request (with uppercase TT) normalizes to lowercase and fetches clearnet IntroDB
     let first = send_get(
         addr,
-        "/v1/meta/segments?imdbId=tt0903747&season=1&episode=1",
+        "/v1/meta/segments?imdbId=TT0903747&season=1&episode=1",
     )
     .await;
     assert_eq!(first.status, StatusCode::OK);
@@ -373,8 +423,8 @@ async fn introdb_fetch_normalizes_writes_through_and_reuses_disk_cache() {
     );
     assert_eq!(mock.hit_count(), 1);
 
-    // Movie lookup uses is_movie=true upstream and normalizes season/episode to null
-    let movie = send_get(addr, "/v1/meta/segments?imdbId=tt0133093&isMovie=1").await;
+    // Movie lookup accepts snake_case params and normalizes season/episode to null
+    let movie = send_get(addr, "/v1/meta/segments?imdb_id=tt0133093&is_movie=1").await;
     assert_eq!(movie.status, StatusCode::OK);
     assert_eq!(
         movie.json(),
@@ -395,35 +445,58 @@ async fn introdb_fetch_normalizes_writes_through_and_reuses_disk_cache() {
     );
     assert_eq!(mock.hit_count(), 2);
 
-    // 404 miss returns source: "none" and does not cache empty data
-    let miss = send_get(
+    // Normal 200 all-null miss caches locally only (suppresses repeat upstream fetch, never served to peers)
+    let all_null_1 = send_get(
+        addr,
+        "/v1/meta/segments?imdbId=tt8888888&season=1&episode=1",
+    )
+    .await;
+    assert_eq!(all_null_1.status, StatusCode::OK);
+    assert_eq!(all_null_1.json()["source"], json!("none"));
+    assert_eq!(mock.hit_count(), 3);
+
+    let all_null_2 = send_get(
+        addr,
+        "/v1/meta/segments?imdbId=tt8888888&season=1&episode=1",
+    )
+    .await;
+    assert_eq!(all_null_2.status, StatusCode::OK);
+    assert_eq!(all_null_2.json()["source"], json!("none"));
+    assert_eq!(
+        mock.hit_count(),
+        3,
+        "200 all-null miss must cache locally so repeated lookups do not hammer IntroDB"
+    );
+    assert!(
+        node.meta()
+            .segments_cache()
+            .get_positive_wire("segments:tt8888888:s1e1")
+            .is_none(),
+        "local-only negative cache record must never be exposed for P2P serving"
+    );
+
+    // 404 miss also caches locally only
+    let miss404_1 = send_get(
         addr,
         "/v1/meta/segments?imdbId=tt9999999&season=1&episode=1",
     )
     .await;
-    assert_eq!(miss.status, StatusCode::OK);
-    assert_eq!(
-        miss.json(),
-        json!({
-            "imdbId": "tt9999999",
-            "season": 1,
-            "episode": 1,
-            "isMovie": false,
-            "source": "none",
-            "intro": null,
-            "recap": null,
-            "outro": null,
-            "postCredits": null,
-            "noIntro": false,
-            "noRecap": false,
-            "noOutro": false
-        })
-    );
-    assert_eq!(mock.hit_count(), 3);
+    assert_eq!(miss404_1.status, StatusCode::OK);
+    assert_eq!(miss404_1.json()["source"], json!("none"));
+    assert_eq!(mock.hit_count(), 4);
+
+    let miss404_2 = send_get(
+        addr,
+        "/v1/meta/segments?imdbId=tt9999999&season=1&episode=1",
+    )
+    .await;
+    assert_eq!(miss404_2.status, StatusCode::OK);
+    assert_eq!(miss404_2.json()["source"], json!("none"));
+    assert_eq!(mock.hit_count(), 4);
 
     close_all(server, node).await;
 
-    // Reopen node on the same storage dir: cached TV record persists and serves without clearnet hit
+    // Reopen node on the same storage dir: positive & local negative records persist across restart
     let node2 = open_test_node(&dir, false, false).await;
     let server2 = bind_api(
         Options {
@@ -444,14 +517,154 @@ async fn introdb_fetch_normalizes_writes_through_and_reuses_disk_cache() {
         persisted.json()["intro"],
         json!({ "startMs": 2500, "endMs": 58000 })
     );
-    assert_eq!(mock.hit_count(), 3);
+    let persisted_neg = send_get(
+        server2.addr(),
+        "/v1/meta/segments?imdbId=tt8888888&season=1&episode=1",
+    )
+    .await;
+    assert_eq!(persisted_neg.status, StatusCode::OK);
+    assert_eq!(persisted_neg.json()["source"], json!("none"));
+    assert_eq!(mock.hit_count(), 4);
 
     close_all(server2, node2).await;
     mock.close().await;
 }
 
 #[tokio::test]
-async fn privacy_p2p_only_blocks_clearnet_while_private_routing_allows_it() {
+async fn transient_upstream_errors_use_short_retry_delay_without_6h_disk_cache() {
+    let mock = MockIntroDbServer::start_with_handler(Arc::new(|path, seq| {
+        if path == "/segments?imdb_id=tt0903747&season=6&episode=1" {
+            if seq == 1 {
+                return MockReply::status(StatusCode::SERVICE_UNAVAILABLE, r#"{"error":"busy"}"#);
+            }
+            return MockReply::json(json!({
+                "imdb_id": "tt0903747",
+                "intro": { "start_ms": 4000, "end_ms": 50000 }
+            }));
+        }
+        MockReply::status(StatusCode::NOT_FOUND, r#"{"error":"not found"}"#)
+    }))
+    .await;
+
+    let dir = TempDir::new().expect("tempdir");
+    let node = open_test_node(&dir, false, false).await;
+    let server = bind_api(
+        Options {
+            introdb: Some(
+                mock.config_with_backoff(Duration::from_secs(2), Duration::from_millis(200)),
+            ),
+            ..Options::default()
+        },
+        node.clone(),
+    )
+    .await;
+
+    let q = parse_segments_query(Some("tt0903747"), Some("6"), Some("1"), None).expect("query");
+
+    // 1. 503 transient failure returns source: "none" and does NOT persist a 6h disk record
+    let first = send_get(
+        server.addr(),
+        "/v1/meta/segments?imdbId=tt0903747&season=6&episode=1",
+    )
+    .await;
+    assert_eq!(first.status, StatusCode::OK);
+    assert_eq!(first.json()["source"], json!("none"));
+    assert_eq!(mock.hit_count(), 1);
+    assert!(
+        node.meta().local_get_segments(&q).is_none(),
+        "5xx failure must not be persisted as 6h confirmed absence"
+    );
+
+    // 2. Immediate retry inside short retry delay does not hammer upstream
+    let suppressed = send_get(
+        server.addr(),
+        "/v1/meta/segments?imdbId=tt0903747&season=6&episode=1",
+    )
+    .await;
+    assert_eq!(suppressed.status, StatusCode::OK);
+    assert_eq!(suppressed.json()["source"], json!("none"));
+    assert_eq!(mock.hit_count(), 1);
+
+    // 3. After the short retry delay expires, next request retries upstream and succeeds
+    tokio::time::sleep(Duration::from_millis(260)).await;
+    let recovered = send_get(
+        server.addr(),
+        "/v1/meta/segments?imdbId=tt0903747&season=6&episode=1",
+    )
+    .await;
+    assert_eq!(recovered.status, StatusCode::OK);
+    assert_eq!(recovered.json()["source"], json!("introdb"));
+    assert_eq!(
+        recovered.json()["intro"],
+        json!({ "startMs": 4000, "endMs": 50000 })
+    );
+    assert_eq!(mock.hit_count(), 2);
+
+    close_all(server, node).await;
+    mock.close().await;
+}
+
+#[tokio::test]
+async fn concurrent_cold_requests_coalesce_to_single_upstream_fetch() {
+    let mut routes = HashMap::new();
+    routes.insert(
+        "/segments?imdb_id=tt0903747&season=7&episode=1".to_owned(),
+        MockReply {
+            status: StatusCode::OK,
+            body: Bytes::from(
+                serde_json::to_vec(&json!({
+                    "imdb_id": "tt0903747",
+                    "intro": { "start_ms": 1500, "end_ms": 45000 }
+                }))
+                .expect("serialize"),
+            ),
+            location: None,
+            delay: Duration::from_millis(120),
+        },
+    );
+    let mock = MockIntroDbServer::start(routes).await;
+
+    let dir = TempDir::new().expect("tempdir");
+    let node = open_test_node(&dir, false, false).await;
+    let server = bind_api(
+        Options {
+            introdb: Some(mock.config(Duration::from_secs(3))),
+            ..Options::default()
+        },
+        node.clone(),
+    )
+    .await;
+    let addr = server.addr();
+
+    let futs = (0..6).map(|_| {
+        send_get(
+            addr,
+            "/v1/meta/segments?imdbId=tt0903747&season=7&episode=1",
+        )
+    });
+    let replies = tokio::time::timeout(LIMIT, join_all(futs))
+        .await
+        .expect("coalesced batch timeout");
+
+    assert_eq!(
+        mock.hit_count(),
+        1,
+        "concurrent cold lookups for the same key must coalesce into one upstream request"
+    );
+    for resp in replies {
+        assert_eq!(resp.status, StatusCode::OK);
+        assert_eq!(
+            resp.json()["intro"],
+            json!({ "startMs": 1500, "endMs": 45000 })
+        );
+    }
+
+    close_all(server, node).await;
+    mock.close().await;
+}
+
+#[tokio::test]
+async fn privacy_p2p_only_blocks_clearnet_and_redirects_while_private_routing_allows_it() {
     let mut routes = HashMap::new();
     routes.insert(
         "/segments?imdb_id=tt0903747&season=2&episode=3".to_owned(),
@@ -465,7 +678,7 @@ async fn privacy_p2p_only_blocks_clearnet_while_private_routing_allows_it() {
     );
     let mock = MockIntroDbServer::start(routes).await;
 
-    // Case 1: p2pOnlyMetadata = true -> blocks clearnet fetch on miss, returns cached hit on p2p
+    // Case 1: p2pOnlyMetadata = true -> blocks clearnet fetch on miss, serves cached hit on p2p
     let dir_p2p = TempDir::new().expect("tempdir p2p");
     let node_p2p = open_test_node(&dir_p2p, false, true).await;
     let server_p2p = bind_api(
@@ -491,11 +704,10 @@ async fn privacy_p2p_only_blocks_clearnet_while_private_routing_allows_it() {
         "p2pOnlyMetadata must skip clearnet IntroDB fetch"
     );
 
-    // Pre-populate local cache under p2pOnlyMetadata = true: cache hit still serves source: "p2p"
     let q = parse_segments_query(Some("tt0903747"), Some("2"), Some("3"), None).expect("query");
     node_p2p
         .meta()
-        .cache_segments(
+        .put_segments(
             &q,
             &SegmentsData {
                 intro: Some(SegmentWindow {
@@ -549,7 +761,6 @@ async fn privacy_p2p_only_blocks_clearnet_while_private_routing_allows_it() {
         "privateRouting alone must NOT block clearnet IntroDB fetch"
     );
 
-    // Subsequent read hits local write-through cache
     let cached_priv = send_get(
         server_priv.addr(),
         "/v1/meta/segments?imdbId=tt0903747&season=2&episode=3",
@@ -561,6 +772,76 @@ async fn privacy_p2p_only_blocks_clearnet_while_private_routing_allows_it() {
 
     close_all(server_priv, node_priv).await;
     mock.close().await;
+
+    // Case 3: redirect check (positive control vs live p2pOnlyMetadata toggle before redirect hop)
+    let dir_redir = TempDir::new().expect("tempdir redir");
+    let node_redir = open_test_node(&dir_redir, false, false).await;
+    let flip_node = Arc::clone(&node_redir);
+    let blocked_target_hits = Arc::new(AtomicUsize::new(0));
+    let blocked_target_hits_srv = Arc::clone(&blocked_target_hits);
+
+    let redir_mock = MockIntroDbServer::start_with_handler(Arc::new(move |path, _| match path {
+        "/segments?imdb_id=tt0903747&season=5&episode=1" => {
+            MockReply::redirect("/redirect-allowed-target")
+        }
+        "/redirect-allowed-target" => MockReply::json(json!({
+            "imdb_id": "tt0903747",
+            "intro": { "start_ms": 2000, "end_ms": 30000 }
+        })),
+        "/segments?imdb_id=tt0903747&season=5&episode=2" => {
+            // Flip effective p2pOnlyMetadata on before redirect hop is followed
+            flip_node.meta().set_p2p_only(true);
+            MockReply::redirect("/redirect-blocked-target")
+        }
+        "/redirect-blocked-target" => {
+            blocked_target_hits_srv.fetch_add(1, Ordering::SeqCst);
+            MockReply::json(json!({
+                "imdb_id": "tt0903747",
+                "intro": { "start_ms": 3000, "end_ms": 40000 }
+            }))
+        }
+        _ => MockReply::status(StatusCode::NOT_FOUND, r#"{"error":"not found"}"#),
+    }))
+    .await;
+
+    let server_redir = bind_api(
+        Options {
+            introdb: Some(redir_mock.config(Duration::from_secs(2))),
+            ..Options::default()
+        },
+        node_redir.clone(),
+    )
+    .await;
+
+    // Positive control: redirect succeeds when p2pOnlyMetadata remains false
+    let redir_ok = send_get(
+        server_redir.addr(),
+        "/v1/meta/segments?imdbId=tt0903747&season=5&episode=1",
+    )
+    .await;
+    assert_eq!(redir_ok.status, StatusCode::OK);
+    assert_eq!(redir_ok.json()["source"], json!("introdb"));
+    assert_eq!(
+        redir_ok.json()["intro"],
+        json!({ "startMs": 2000, "endMs": 30000 })
+    );
+
+    // Denial probe: enabling p2pOnlyMetadata before redirect hop aborts following Location
+    let redir_blocked = send_get(
+        server_redir.addr(),
+        "/v1/meta/segments?imdbId=tt0903747&season=5&episode=2",
+    )
+    .await;
+    assert_eq!(redir_blocked.status, StatusCode::OK);
+    assert_eq!(redir_blocked.json()["source"], json!("none"));
+    assert_eq!(
+        blocked_target_hits.load(Ordering::SeqCst),
+        0,
+        "redirect hop must not be followed once p2pOnlyMetadata is active"
+    );
+
+    close_all(server_redir, node_redir).await;
+    redir_mock.close().await;
 }
 
 #[tokio::test]
@@ -571,18 +852,20 @@ async fn upstream_timeout_and_oversized_body_return_source_none() {
         MockReply {
             status: StatusCode::OK,
             body: Bytes::from_static(br#"{"intro":{"start_ms":1000,"end_ms":5000}}"#),
+            location: None,
             delay: Duration::from_millis(600),
         },
     );
     let huge = format!(
         r#"{{"imdb_id":"tt0903747","intro":{{"start_ms":1000,"end_ms":5000}},"pad":"{}"}}"#,
-        "a".repeat(40_000)
+        "a".repeat(MAX_INTRODB_RESPONSE_BYTES as usize + 1024)
     );
     routes.insert(
         "/segments?imdb_id=tt0903747&season=3&episode=2".to_owned(),
         MockReply {
             status: StatusCode::OK,
             body: Bytes::from(huge),
+            location: None,
             delay: Duration::ZERO,
         },
     );
@@ -682,12 +965,13 @@ async fn ipc_peer_command_meta_segments_dispatches_tv_movie_and_errors() {
         LIMIT,
         peer.dispatch_control(
             "meta.segments",
-            json!({ "imdbId": "tt0133093", "isMovie": true }),
+            json!({ "imdb_id": "TT0133093", "is_movie": true }),
         ),
     )
     .await
     .expect("ipc movie timeout")
     .expect("valid movie ipc");
+    assert_eq!(movie["imdbId"], json!("tt0133093"));
     assert_eq!(movie["isMovie"], json!(true));
     assert_eq!(movie["season"], Value::Null);
     assert_eq!(movie["episode"], Value::Null);
@@ -782,20 +1066,20 @@ impl MetaPeerHost for SegmentPeerHost {
 
     fn local_get_segments(&self, key: String) -> BoxFuture<'static, Option<Vec<u8>>> {
         let cache = Arc::clone(&self.cache);
-        Box::pin(async move { cache.get_raw(&key) })
+        Box::pin(async move { cache.get_positive_wire(&key) })
     }
 
     fn cache_segments(&self, key: &str, payload: &[u8]) {
-        let _ = self.cache.put_raw(key, payload);
+        let _ = self.cache.put_encoded(key, payload);
     }
 }
 
 #[tokio::test]
-async fn p2p_peer_mesh_serves_and_writes_through_segments_and_rejects_corrupt() {
+async fn p2p_peer_mesh_preserves_v1_expiry_across_hops_and_never_broadcasts_negative_cache() {
     let dir_a = TempDir::new().expect("dir_a");
     let dir_b = TempDir::new().expect("dir_b");
-    let cache_a = SegmentsDiskCache::open(dir_a.path().to_path_buf(), 64);
-    let cache_b = SegmentsDiskCache::open(dir_b.path().to_path_buf(), 64);
+    let cache_a = SegmentsDiskCache::open(dir_a.path().to_path_buf(), 64, 1024 * 1024);
+    let cache_b = SegmentsDiskCache::open(dir_b.path().to_path_buf(), 64, 1024 * 1024);
 
     let query = parse_segments_query(Some("tt0903747"), Some("1"), Some("1"), None).expect("query");
     let expected = SegmentsData {
@@ -813,7 +1097,25 @@ async fn p2p_peer_mesh_serves_and_writes_through_segments_and_rejects_corrupt() 
         no_recap: true,
         no_outro: false,
     };
-    cache_a.put(&query, &expected).expect("seed peer A cache");
+    let now = now_ms();
+    let original_expires_at = now + 3_600_000; // 1 hour remaining (< 7d)
+    let raw_v1 = encode_segments_cache_record(
+        &query,
+        &expected,
+        Some(now.saturating_sub(1_000)),
+        Some(original_expires_at),
+    )
+    .expect("encode v1");
+    cache_a
+        .put_encoded(&query.cache_key(), &raw_v1)
+        .expect("seed peer A cache");
+
+    // Seed a local-only negative record on Peer A
+    let neg_query =
+        parse_segments_query(Some("tt0133093"), None, None, Some("1")).expect("movie query");
+    cache_a
+        .put(&neg_query, &SegmentsData::default())
+        .expect("seed negative record on peer A");
 
     let (mux_b, mux_a) = memory_mux_pair([0xau8; 32], [0xbu8; 32]);
     mux_b.ready();
@@ -834,13 +1136,31 @@ async fn p2p_peer_mesh_serves_and_writes_through_segments_and_rejects_corrupt() 
         .await
         .expect("peer query timeout")
         .expect("peer B should receive segments from peer A");
-    assert_eq!(hit.data, expected);
+    assert_eq!(hit.record.v, 1);
+    assert_eq!(hit.record.id, "segments:tt0903747:s1e1");
+    assert_eq!(hit.record.data(), expected);
+    assert_eq!(
+        hit.record.expires_at, original_expires_at,
+        "peer hop must preserve original expiresAt without renewing TTL"
+    );
     assert!(hit.source.starts_with("peer:"));
     assert_eq!(mesh_a.stats().requests_served, 1);
     assert_eq!(mesh_b.stats().peer_hits, 1);
 
-    // Peer B wrote the validated record through into its own local disk cache
-    assert_eq!(cache_b.get(&query), Some(expected));
+    // Peer B wrote the validated record through into its local disk cache preserving original expiresAt
+    let stored_b = cache_b
+        .get(&query)
+        .expect("peer B disk cache must hold written-through record");
+    assert_eq!(stored_b.data(), expected);
+    assert_eq!(stored_b.expires_at, original_expires_at);
+
+    // Peer A must NOT serve its local negative cache entry to Peer B
+    let neg_hit = tokio::time::timeout(LIMIT, mesh_b.query_segments(&neg_query))
+        .await
+        .expect("negative peer query timeout");
+    assert!(neg_hit.is_none());
+    assert!(cache_b.get(&neg_query).is_none());
+    assert_eq!(mesh_b.stats().rejected_corrupt, 0);
 
     mesh_a.close();
     mesh_b.close();
@@ -849,14 +1169,22 @@ async fn p2p_peer_mesh_serves_and_writes_through_segments_and_rejects_corrupt() 
 }
 
 #[tokio::test]
-async fn p2p_peer_mesh_rejects_oversized_and_mismatched_segments() {
-    let query_oversized =
-        parse_segments_query(Some("tt0903747"), Some("1"), Some("1"), None).expect("query");
-    let query_mismatch =
-        parse_segments_query(Some("tt0903747"), Some("1"), Some("2"), None).expect("query");
+async fn p2p_peer_mesh_rejects_oversized_mismatched_bad_types_and_over_ttl() {
+    let q_oversized =
+        parse_segments_query(Some("tt0903747"), Some("1"), Some("1"), None).expect("q1");
+    let q_mismatch =
+        parse_segments_query(Some("tt0903747"), Some("1"), Some("2"), None).expect("q2");
+    let q_bad_flag =
+        parse_segments_query(Some("tt0903747"), Some("1"), Some("3"), None).expect("q3");
+    let q_over_ttl =
+        parse_segments_query(Some("tt0903747"), Some("1"), Some("4"), None).expect("q4");
+    let q_missing_v =
+        parse_segments_query(Some("tt0903747"), Some("1"), Some("5"), None).expect("q5");
+    let q_empty_neg =
+        parse_segments_query(Some("tt0903747"), Some("1"), Some("6"), None).expect("q6");
 
     let dir_c = TempDir::new().expect("dir_c");
-    let cache_c = SegmentsDiskCache::open(dir_c.path().to_path_buf(), 64);
+    let cache_c = SegmentsDiskCache::open(dir_c.path().to_path_buf(), 64, 1024 * 1024);
     let (cli_mux, bad_srv_mux) = memory_mux_pair([0xcu8; 32], [0xdu8; 32]);
     let srv_task = tokio::spawn(async move {
         let mut pairs = bad_srv_mux.pair(META_QUERY_PROTOCOL, None);
@@ -874,17 +1202,80 @@ async fn p2p_peer_mesh_rejects_oversized_and_mismatched_segments() {
                     if let Ok(inner) = r.buffer()
                         && let Some(decoded) = decode_meta_req(&inner)
                     {
+                        let now = now_ms();
                         let bad_payload = if decoded.key.ends_with("s1e1") {
                             vec![b'x'; MAX_SEGMENTS_CACHE_BYTES + 16]
-                        } else {
+                        } else if decoded.key.ends_with("s1e2") {
                             serde_json::to_vec(&json!({
+                                "v": 1,
+                                "id": "segments:tt0903747:s1e2",
                                 "imdbId": "tt0000001",
                                 "season": 1,
                                 "episode": 2,
                                 "isMovie": false,
-                                "intro": { "startMs": 1000, "endMs": 5000 }
+                                "intro": { "startMs": 1000, "endMs": 5000 },
+                                "cachedAt": now,
+                                "expiresAt": now + 60_000
                             }))
-                            .expect("serialize mismatched json")
+                            .expect("serialize mismatch")
+                        } else if decoded.key.ends_with("s1e3") {
+                            serde_json::to_vec(&json!({
+                                "v": 1,
+                                "id": "segments:tt0903747:s1e3",
+                                "imdbId": "tt0903747",
+                                "season": 1,
+                                "episode": 3,
+                                "isMovie": false,
+                                "intro": { "startMs": 1000, "endMs": 5000 },
+                                "noIntro": "yes",
+                                "cachedAt": now,
+                                "expiresAt": now + 60_000
+                            }))
+                            .expect("serialize bad flag")
+                        } else if decoded.key.ends_with("s1e4") {
+                            serde_json::to_vec(&json!({
+                                "v": 1,
+                                "id": "segments:tt0903747:s1e4",
+                                "imdbId": "tt0903747",
+                                "season": 1,
+                                "episode": 4,
+                                "isMovie": false,
+                                "intro": { "startMs": 1000, "endMs": 5000 },
+                                "cachedAt": now,
+                                "expiresAt": now + SEGMENTS_POSITIVE_TTL_MS + 60_000
+                            }))
+                            .expect("serialize over ttl")
+                        } else if decoded.key.ends_with("s1e5") {
+                            serde_json::to_vec(&json!({
+                                "id": "segments:tt0903747:s1e5",
+                                "imdbId": "tt0903747",
+                                "season": 1,
+                                "episode": 5,
+                                "isMovie": false,
+                                "intro": { "startMs": 1000, "endMs": 5000 },
+                                "cachedAt": now,
+                                "expiresAt": now + 60_000
+                            }))
+                            .expect("serialize missing v")
+                        } else {
+                            serde_json::to_vec(&json!({
+                                "v": 1,
+                                "id": "segments:tt0903747:s1e6",
+                                "imdbId": "tt0903747",
+                                "season": 1,
+                                "episode": 6,
+                                "isMovie": false,
+                                "intro": null,
+                                "recap": null,
+                                "outro": null,
+                                "postCredits": null,
+                                "noIntro": false,
+                                "noRecap": false,
+                                "noOutro": false,
+                                "cachedAt": now,
+                                "expiresAt": now + 60_000
+                            }))
+                            .expect("serialize empty negative")
                         };
                         let res_bytes = encode_meta_res(&MetaRes {
                             ver: 1,
@@ -910,18 +1301,25 @@ async fn p2p_peer_mesh_rejects_oversized_and_mismatched_segments() {
         cache: Arc::clone(&cache_c),
     }));
 
-    let bad_oversized = tokio::time::timeout(LIMIT, mesh_c.query_segments(&query_oversized))
-        .await
-        .expect("oversized peer query timeout");
-    assert!(bad_oversized.is_none());
-    assert!(cache_c.get(&query_oversized).is_none());
-
-    let bad_mismatch = tokio::time::timeout(LIMIT, mesh_c.query_segments(&query_mismatch))
-        .await
-        .expect("mismatch peer query timeout");
-    assert!(bad_mismatch.is_none());
-    assert!(cache_c.get(&query_mismatch).is_none());
-    assert_eq!(mesh_c.stats().rejected_corrupt, 2);
+    for q in [
+        &q_oversized,
+        &q_mismatch,
+        &q_bad_flag,
+        &q_over_ttl,
+        &q_missing_v,
+        &q_empty_neg,
+    ] {
+        let res = tokio::time::timeout(LIMIT, mesh_c.query_segments(q))
+            .await
+            .expect("bad peer query timeout");
+        assert!(
+            res.is_none(),
+            "corrupt payload for {} must be rejected",
+            q.cache_key()
+        );
+        assert!(cache_c.get(q).is_none());
+    }
+    assert_eq!(mesh_c.stats().rejected_corrupt, 6);
 
     mesh_c.close();
     srv_task.abort();

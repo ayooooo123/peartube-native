@@ -2,26 +2,27 @@
 
 ## Scope and contract
 
-`meta_segments`, `meta_http`, `meta_peer`, `node/meta`, and `peer_commands` implement skip-segment lookup and P2P caching in parallel with the JS app contract (ahead of the pinned `JS_REF`).
+`meta_segments`, `meta_http`, `meta_peer`, `node/meta`, and `peer_commands` implement skip-segment lookup and P2P caching matching PearTube PR #742 (`1fb2af79b915968c39dc450026534c1ed259eb24`), ahead of the pinned `JS_REF`.
 
-- **HTTP route:** `GET /v1/meta/segments?imdbId=<tt...>&season=<n>&episode=<n>` (or `&isMovie=1` / `&isMovie=true` for movies). `imdbId` must match `^tt[0-9]{5,12}$`. TV requests require positive integers for `season` and `episode`. Invalid parameters return HTTP 400.
-- **IPC / peer command:** `meta.segments` accepts `{ imdbId, season?, episode?, isMovie? }` and routes through the same handler.
-- **Normalized response (HTTP 200):** returns `{ imdbId, season, episode, isMovie, source, intro, recap, outro, postCredits, noIntro, noRecap, noOutro }` where `source` is `"p2p"`, `"introdb"`, or `"none"`, and each present segment is `{ startMs, endMs }` with `0 <= startMs < endMs`.
-- **Upstream lookup:** keyless `GET https://api.introdb.app/segments?imdb_id=<imdbId>&season=<season>&episode=<episode>` (or `&is_movie=true` for movies) with a 5-second timeout, a 32 KiB response cap, and strict JSON validation. `http::Options::introdb` overrides the base URL and private-address allowlist for offline mock-server tests.
+- **HTTP route:** `GET /v1/meta/segments?imdbId=<tt...>&season=<n>&episode=<n>` (or `&isMovie=1` / `&isMovie=true` for movies; `imdb_id` and `is_movie` aliases are accepted). `imdbId` is trimmed, lowercased, and validated against `^tt[0-9]{5,12}$`. TV requests require positive integers (`1..=9999`) for `season` and `episode`. Invalid parameters return HTTP 400.
+- **IPC / peer command:** `meta.segments` accepts `{ imdbId, season?, episode?, isMovie? }` (and snake_case aliases) and routes through the same handler.
+- **Normalized response (HTTP 200):** returns `{ imdbId, season, episode, isMovie, source, intro, recap, outro, postCredits, noIntro, noRecap, noOutro }` where `source` is `"p2p"`, `"introdb"`, or `"none"`, and each present segment is `{ startMs, endMs }` with `0 <= startMs < endMs <= 86400000`.
+- **Upstream lookup:** keyless `GET https://api.introdb.app/segments?imdb_id=<imdbId>&season=<season>&episode=<episode>` (or `&is_movie=true` for movies) with a 5-second total timeout, a 64 KiB response cap, concurrent cold-request coalescing per canonical key, and SSRF validation. `PEARTUBE_INTRODB_URL` or `http::Options::introdb` overrides the base URL for offline mock-server tests.
 
 ## Privacy rule
 
-Clearnet IntroDB fetches skip only when `p2pOnlyMetadata` is active (returning a P2P cache hit or `source: "none"`). `privateRouting` does not block clearnet IntroDB fetches, because `privateRouting` governs sharing stored video blocks to peers.
+Clearnet IntroDB fetches skip only when `p2pOnlyMetadata` is active (returning a local/P2P cache hit or `source: "none"`). Effective `p2pOnlyMetadata` is checked before the initial upstream request and before every HTTP redirect hop. `privateRouting` does not block clearnet IntroDB fetches, because `privateRouting` governs sharing stored video blocks to peers.
 
-## P2P caching and rebase note for PR #86
+## P2P caching, v1 wire envelope, and rebase note for PR #86
 
 - **Cache key:** `segments:<imdbId>:s<season>e<episode>` for TV episodes, or `segments:<imdbId>:movie` for movies.
-- **Lookup order:**
-  1. Local disk LRU cache (`<storage>/meta-segments-cache/<blake2b(key)>.json`, bounded to `<= 4096` bytes per entry).
-  2. Connected peer mesh over `peartube/meta-query/v1` using `KIND_SEGMENTS = 4` (older peers without `KIND_SEGMENTS` reply with `STATUS_BAD` and fall through cleanly). Valid peer answers write through into the local disk cache.
-  3. Clearnet `api.introdb.app` on cache miss when `p2pOnlyMetadata` is false, writing valid responses through into the local disk cache (`<= 4096` bytes).
-- **Rebase seam with PR #86 (`sync/js-ref-0e9ce63c5`):** all IntroDB parsing, validation, HTTP fetch, and disk LRU logic live in `src/meta_segments.rs`. When rebasing onto PR #86, keep `TtlLru::delete` / `TtlLru::remove` merged to one helper in `src/meta_peer.rs`, keep `MetaRouteCtx.introdb` in `src/meta_http.rs`, and keep `"meta.segments"` in `src/peer_commands.rs` alongside `"catalog.similar"`.
+- **Wire & disk envelope (`v: 1`, `<= 4096` bytes):** `{ v: 1, id, imdbId, season, episode, isMovie, intro, recap, outro, postCredits, noIntro, noRecap, noOutro, cachedAt, expiresAt }` stored as `<storage>/meta-segments-cache/<blake2b(key)>.seg`.
+- **TTL & negative caching:**
+  - Positive results cache for 7 days (`SEGMENTS_POSITIVE_TTL_MS = 604_800_000` ms) and are shared over `peartube/meta-query/v1` (`KIND_SEGMENTS = 4`). Peer write-through preserves the peer's original `expiresAt` without extending it, and rejects records whose `expiresAt` is expired or exceeds the 7-day max TTL, whose `id`/identity mismatches, whose absence flags are non-boolean, or whose payload has no data.
+  - Normal IntroDB misses (`200` with all-null fields or `404`) cache **locally only** for 6 hours (`SEGMENTS_NEGATIVE_TTL_MS = 21_600_000` ms) and are never served to peers.
+  - Transient upstream failures (`5xx`, timeout, malformed JSON, oversized body) are never persisted as 6-hour absence; they apply a short bounded in-memory retry delay (default 30 seconds).
+- **Rebase seam with PR #86 (`sync/js-ref-0e9ce63c5`):** all IntroDB parsing, validation, HTTP fetch, coalescing, and disk LRU logic live in `src/meta_segments.rs`. When rebasing onto PR #86, keep `TtlLru::delete` / `TtlLru::remove` merged to one helper in `src/meta_peer.rs`, keep `MetaRouteCtx.introdb` in `src/meta_http.rs`, keep `segments_cache_limits` synced with `set_seed_full` in `src/node/meta.rs`, and keep `"meta.segments"` in `src/peer_commands.rs` alongside `"catalog.similar"`.
 
 ## Data attribution (ODbL)
 
-Segment timestamps returned by `api.introdb.app` come from IntroDB community data, which is licensed under the Open Database License (ODbL) 1.0 (<https://opendatacommons.org/licenses/odbl/1-0/>). Keep IntroDB attribution intact in user-facing credits and documentation when shipping this feature.
+Segment timestamps returned by `api.introdb.app` come from [IntroDB](https://introdb.app) community data, which is licensed under the [Open Database License (ODbL) 1.0](https://opendatacommons.org/licenses/odbl/1-0/). Keep IntroDB attribution intact in user-facing credits and documentation when shipping this feature.

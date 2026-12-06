@@ -29,8 +29,8 @@ use protomux::Mux;
 use crate::meta_image::sniff_art_header;
 use crate::meta_peer::{LocalArt, MetaPeerHost, MetaPeerMesh, MetaPeerStats};
 use crate::meta_segments::{
-    DEFAULT_RELAY_SEGMENTS_CACHE_MAX, DEFAULT_WORKLET_SEGMENTS_CACHE_MAX, SegmentsData,
-    SegmentsDiskCache, SegmentsQuery,
+    CachedSegmentsRecord, SegmentsCoordinator, SegmentsData, SegmentsDiskCache, SegmentsQuery,
+    segments_cache_limits,
 };
 use crate::meta_wire::{
     ART_BLOB_BLOCK_SIZE, META_KINDS, MetaCard, MetaDetail, MetaIndexBucket, MetaList, MetaOp,
@@ -253,11 +253,11 @@ impl MetaPeerHost for PeerHostBridge {
 
     fn local_get_segments(&self, key: String) -> BoxFuture<'static, Option<Vec<u8>>> {
         let cache = Arc::clone(&self.segments_cache);
-        Box::pin(async move { cache.get_raw(&key) })
+        Box::pin(async move { cache.get_positive_wire(&key) })
     }
 
     fn cache_segments(&self, key: &str, payload: &[u8]) {
-        let _ = self.segments_cache.put_raw(key, payload);
+        let _ = self.segments_cache.put_encoded(key, payload);
     }
 }
 
@@ -269,6 +269,7 @@ pub struct MetaStore {
     art_cache: Arc<ArtDiskCache>,
     card_cache: Arc<CardDiskCache>,
     segments_cache: Arc<SegmentsDiskCache>,
+    segments_coordinator: Arc<SegmentsCoordinator>,
     p2p_only: AtomicBool,
     global_seed_full: AtomicBool,
     closed: AtomicBool,
@@ -300,18 +301,16 @@ impl MetaStore {
         };
         let card_cache =
             CardDiskCache::open(deps.storage_dir.join("meta-card-cache"), card_cache_max);
-        let segments_cache_max = if deps.worklet {
-            DEFAULT_WORKLET_SEGMENTS_CACHE_MAX
-        } else {
-            DEFAULT_RELAY_SEGMENTS_CACHE_MAX
-        };
-        let segments_cache = SegmentsDiskCache::open(
-            deps.storage_dir.join("meta-segments-cache"),
-            segments_cache_max,
-        );
         let max_open_shards = if deps.worklet { 4 } else { 16 };
         let p2p_only = deps.p2p_only_metadata;
         let seed_full = deps.seed_full_metadata;
+        let (seg_max_entries, seg_max_bytes) = segments_cache_limits(deps.worklet, seed_full);
+        let segments_cache = SegmentsDiskCache::open(
+            deps.storage_dir.join("meta-segments-cache"),
+            seg_max_entries,
+            seg_max_bytes,
+        );
+        let segments_coordinator = SegmentsCoordinator::new();
 
         let meta = Arc::new_cyclic(|weak| Self {
             weak: weak.clone(),
@@ -320,6 +319,7 @@ impl MetaStore {
             art_cache,
             card_cache,
             segments_cache,
+            segments_coordinator,
             p2p_only: AtomicBool::new(p2p_only),
             global_seed_full: AtomicBool::new(seed_full),
             closed: AtomicBool::new(false),
@@ -378,6 +378,10 @@ impl MetaStore {
         &self.segments_cache
     }
 
+    pub fn segments_coordinator(&self) -> &Arc<SegmentsCoordinator> {
+        &self.segments_coordinator
+    }
+
     pub fn peer_mesh(&self) -> Option<&Arc<MetaPeerMesh>> {
         self.peer_mesh.get()
     }
@@ -397,6 +401,9 @@ impl MetaStore {
 
     pub fn set_seed_full(&self, on: bool) -> bool {
         self.global_seed_full.store(on, Ordering::Release);
+        let (seg_max_entries, seg_max_bytes) = segments_cache_limits(self.deps.worklet, on);
+        self.segments_cache
+            .set_limits(seg_max_entries, seg_max_bytes);
         for src in self.all_sources() {
             if src.is_seed_full(on) {
                 let Some(meta) = self.weak.upgrade() else {
@@ -1432,35 +1439,42 @@ impl MetaStore {
         })
     }
 
-    /// Persists normalized IntroDB segments into the local disk LRU cache (`<= 4096` bytes)
-    /// so both local reads and connected P2P peers (`peartube/meta-query/v1`) can serve them.
-    pub fn cache_segments(
+    /// Persists normalized IntroDB segments (positive 7d TTL or local-only negative 6h TTL)
+    /// into the local disk LRU cache (`<= 4096` bytes) and invalidates any stale peer-mesh entry.
+    pub fn put_segments(
         &self,
         query: &SegmentsQuery,
         data: &SegmentsData,
-    ) -> Result<bool, String> {
-        let _ = self.segments_cache.put(query, data)?;
+    ) -> Result<CachedSegmentsRecord, String> {
+        let stored = self.segments_cache.put(query, data)?;
         if let Some(mesh) = self.peer_mesh.get() {
-            mesh.invalidate_segments(&query.cache_key());
+            mesh.invalidate_segments(&stored.id);
         }
-        Ok(true)
+        Ok(stored)
     }
 
-    /// Reads IntroDB segments from the local disk cache without querying peers.
-    pub fn local_get_segments(&self, query: &SegmentsQuery) -> Option<SegmentsData> {
+    /// Reads IntroDB segments from the local disk cache without querying peers
+    /// (returns positive or non-expired local negative records).
+    pub fn local_get_segments(&self, query: &SegmentsQuery) -> Option<CachedSegmentsRecord> {
         self.segments_cache.get(query)
     }
 
+    /// Queries the peer mesh (`KIND_SEGMENTS`) without reading the local disk cache.
+    pub async fn query_peer_segments(&self, query: &SegmentsQuery) -> Option<CachedSegmentsRecord> {
+        let mesh = self.peer_mesh.get()?;
+        let key = query.cache_key();
+        if let Some(cached) = mesh.get_cached_segments(&key) {
+            return Some(cached.record);
+        }
+        mesh.query_segments(query).await.map(|hit| hit.record)
+    }
+
     /// 2-layer P2P segments resolution: local disk cache -> peer mesh (`KIND_SEGMENTS`).
-    pub async fn get_segments(&self, query: &SegmentsQuery) -> Option<SegmentsData> {
+    pub async fn get_segments(&self, query: &SegmentsQuery) -> Option<CachedSegmentsRecord> {
         if let Some(local) = self.local_get_segments(query) {
             return Some(local);
         }
-        if self.is_bootstrapping_source() {
-            return None;
-        }
-        let mesh = self.peer_mesh.get()?;
-        mesh.query_segments(query).await.map(|hit| hit.data)
+        self.query_peer_segments(query).await
     }
 
     /// Writes a `MetaCard` to a writable metadata channel.

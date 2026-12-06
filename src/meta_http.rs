@@ -19,9 +19,12 @@ use hyper::{Method, Response, StatusCode};
 use serde_json::{Map, Value, json};
 use url::Url;
 
+use std::time::Duration;
+
 use crate::http::{Body, HttpError};
 use crate::meta_segments::{
-    IntroDbConfig, SegmentsResponse, SegmentsSource, fetch_introdb_segments, parse_segments_query,
+    CoalescedSegments, FlightSlot, IntroDbConfig, SegmentsData, SegmentsQuery, SegmentsResponse,
+    SegmentsSource, await_coalesced, fetch_introdb_segments, parse_segments_query,
 };
 use crate::meta_wire::{MetaCard, MetaDetail, canonical_meta_id};
 use crate::node::hash_state::base64_decode;
@@ -545,11 +548,84 @@ async fn delete_meta_source(ctx: &MetaRouteCtx<'_>, raw_key: &str) -> Result<Val
     Ok(Value::Object(out))
 }
 
+fn serialize_segments(resp: SegmentsResponse) -> Result<Value, HttpError> {
+    serde_json::to_value(resp)
+        .map_err(|e| HttpError::new(500, format!("Serialize segments response: {e}")))
+}
+
+async fn resolve_fallback_p2p_only(ctx: &MetaRouteCtx<'_>) -> bool {
+    if ctx.fallback_p2p_only {
+        return true;
+    }
+    if ctx.meta.is_none()
+        && let Some(settings) = ctx.settings
+    {
+        return settings
+            .lock()
+            .await
+            .get("p2pOnlyMetadata")
+            .as_bool()
+            .unwrap_or(false);
+    }
+    false
+}
+
+async fn fetch_and_cache_segments_leader(
+    meta: &MetaStore,
+    query: &SegmentsQuery,
+    cfg: &IntroDbConfig,
+    is_blocked: &(dyn Fn() -> bool + Send + Sync),
+) -> CoalescedSegments {
+    if let Some(local) = meta.local_get_segments(query) {
+        let source = if local.has_any_data() {
+            SegmentsSource::P2p
+        } else {
+            SegmentsSource::None
+        };
+        return CoalescedSegments {
+            source,
+            data: local.data(),
+        };
+    }
+    if is_blocked() {
+        return CoalescedSegments {
+            source: SegmentsSource::None,
+            data: SegmentsData::default(),
+        };
+    }
+    let key = query.cache_key();
+    let coord = meta.segments_coordinator();
+    let upstream = fetch_introdb_segments(query, cfg, is_blocked).await;
+    if upstream.found {
+        coord.clear_transient_failure(&key);
+        let _ = meta.put_segments(query, &upstream.data);
+        return CoalescedSegments {
+            source: SegmentsSource::Introdb,
+            data: upstream.data,
+        };
+    }
+    if upstream.cache_negative {
+        coord.clear_transient_failure(&key);
+        let _ = meta.put_segments(query, &SegmentsData::default());
+        return CoalescedSegments {
+            source: SegmentsSource::None,
+            data: SegmentsData::default(),
+        };
+    }
+    if !upstream.blocked_by_privacy {
+        coord.record_transient_failure(&key, cfg.transient_retry_delay);
+    }
+    CoalescedSegments {
+        source: SegmentsSource::None,
+        data: SegmentsData::default(),
+    }
+}
+
 async fn handle_meta_segments(ctx: &MetaRouteCtx<'_>) -> Result<Value, HttpError> {
-    let imdb_id = query_param(ctx.url, "imdbId");
+    let imdb_id = query_param(ctx.url, "imdbId").or_else(|| query_param(ctx.url, "imdb_id"));
     let season = query_param(ctx.url, "season");
     let episode = query_param(ctx.url, "episode");
-    let is_movie = query_param(ctx.url, "isMovie");
+    let is_movie = query_param(ctx.url, "isMovie").or_else(|| query_param(ctx.url, "is_movie"));
     let query = parse_segments_query(
         imdb_id.as_deref(),
         season.as_deref(),
@@ -558,32 +634,74 @@ async fn handle_meta_segments(ctx: &MetaRouteCtx<'_>) -> Result<Value, HttpError
     )
     .map_err(|msg| HttpError::new(400, msg))?;
 
-    if let Some(meta) = &ctx.meta
-        && let Some(data) = meta.get_segments(&query).await
-    {
-        let resp = SegmentsResponse::from_data(&query, SegmentsSource::P2p, data);
-        return serde_json::to_value(resp)
-            .map_err(|e| HttpError::new(500, format!("Serialize segments response: {e}")));
+    if let Some(meta) = &ctx.meta {
+        if let Some(local) = meta.local_get_segments(&query) {
+            let source = if local.has_any_data() {
+                SegmentsSource::P2p
+            } else {
+                SegmentsSource::None
+            };
+            return serialize_segments(SegmentsResponse::from_data(&query, source, local.data()));
+        }
+        if let Some(peer) = meta.query_peer_segments(&query).await
+            && peer.has_any_data()
+        {
+            return serialize_segments(SegmentsResponse::from_data(
+                &query,
+                SegmentsSource::P2p,
+                peer.data(),
+            ));
+        }
     }
 
-    if is_p2p_only_metadata(ctx.meta.as_deref(), ctx.fallback_p2p_only) {
-        return serde_json::to_value(SegmentsResponse::empty(&query))
-            .map_err(|e| HttpError::new(500, format!("Serialize segments response: {e}")));
+    let fallback_blocked = resolve_fallback_p2p_only(ctx).await;
+    let meta_ref = ctx.meta.as_deref();
+    let is_blocked = || is_p2p_only_metadata(meta_ref, fallback_blocked);
+    if is_blocked() {
+        return serialize_segments(SegmentsResponse::empty(&query));
     }
 
     let default_cfg = IntroDbConfig::default();
     let cfg = ctx.introdb.unwrap_or(&default_cfg);
-    if let Some(data) = fetch_introdb_segments(&query, cfg).await {
-        if let Some(meta) = &ctx.meta {
-            let _ = meta.cache_segments(&query, &data);
+
+    if let Some(meta) = &ctx.meta {
+        let key = query.cache_key();
+        let coord = meta.segments_coordinator();
+        if coord.is_in_transient_backoff(&key) {
+            return serialize_segments(SegmentsResponse::empty(&query));
         }
-        let resp = SegmentsResponse::from_data(&query, SegmentsSource::Introdb, data);
-        return serde_json::to_value(resp)
-            .map_err(|e| HttpError::new(500, format!("Serialize segments response: {e}")));
+        let outcome = match coord.begin_or_join(&key) {
+            FlightSlot::Waiter(rx) => {
+                let wait_limit = cfg.timeout.saturating_add(Duration::from_secs(2));
+                await_coalesced(rx, wait_limit)
+                    .await
+                    .unwrap_or(CoalescedSegments {
+                        source: SegmentsSource::None,
+                        data: SegmentsData::default(),
+                    })
+            }
+            FlightSlot::Leader(leader) => {
+                let res = fetch_and_cache_segments_leader(meta, &query, cfg, &is_blocked).await;
+                leader.finish(res.clone());
+                res
+            }
+        };
+        return serialize_segments(SegmentsResponse::from_data(
+            &query,
+            outcome.source,
+            outcome.data,
+        ));
     }
 
-    serde_json::to_value(SegmentsResponse::empty(&query))
-        .map_err(|e| HttpError::new(500, format!("Serialize segments response: {e}")))
+    let upstream = fetch_introdb_segments(&query, cfg, &is_blocked).await;
+    if upstream.found {
+        return serialize_segments(SegmentsResponse::from_data(
+            &query,
+            SegmentsSource::Introdb,
+            upstream.data,
+        ));
+    }
+    serialize_segments(SegmentsResponse::empty(&query))
 }
 
 async fn handle_meta_read(ctx: &MetaRouteCtx<'_>, path: &str) -> Result<Option<Value>, HttpError> {
