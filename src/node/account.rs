@@ -867,18 +867,17 @@ impl AccountSync {
         let is_existing_founder = has_local && local_hex == target_acc_key;
         let founded_vault_channel =
             !founded.is_empty() && vault_channel_key.as_deref() == Some(founded.as_str());
-        // Port only: a device that founded its vault's channel opens the account as its founder
-        // even with a `tracker`, which the native apps pass when they found a channel. A device
-        // that pairing links (`join`) never does.
-        let is_channel_founder = !self.opts.join && !join && founded_vault_channel;
+        // `isNewFounder`: no `local` core yet, and not a device that pairing links (`join`).
+        // Port only: a device that founded its vault's channel is a new founder even with a
+        // `tracker`, which the native apps pass when they found a channel. The `local` check also
+        // holds for this rule, because the port marks a channel founded on any device that can
+        // write to it: a linked device that writes to the account as a joiner keeps its own core.
         let is_new_founder = !has_local
             && !self.opts.join
             && !join
-            && !self.opts.has_tracker
-            && (founded.is_empty() || founded_vault_channel);
-        let use_founder = !can_blind
-            && id_vault.is_some()
-            && (is_existing_founder || is_channel_founder || is_new_founder);
+            && (founded_vault_channel || (!self.opts.has_tracker && founded.is_empty()));
+        let use_founder =
+            !can_blind && id_vault.is_some() && (is_existing_founder || is_new_founder);
 
         let weak = self.weak.clone();
         let apply = AccountApply::new(target_acc_key.clone())
