@@ -216,8 +216,10 @@ async fn meta_read_endpoints_card_detail_list_search_and_art() {
     .await;
     assert_eq!(missing_card.status, StatusCode::NOT_FOUND);
 
+    // A text that is no metadata id names no card: the app answers its route miss, not a 400.
     let bad_card = send_req(addr, Method::GET, "/v1/meta/card/not-valid-id", &[], None).await;
-    assert_eq!(bad_card.status, StatusCode::BAD_REQUEST);
+    assert_eq!(bad_card.status, StatusCode::NOT_FOUND);
+    assert_eq!(bad_card.json(), json!({ "error": "not found" }));
 
     // Detail: valid & invalid
     let res = send_req(
@@ -239,6 +241,8 @@ async fn meta_read_endpoints_card_detail_list_search_and_art() {
 
     let bad_detail = send_req(addr, Method::GET, "/v1/meta/detail/bad%ZZ", &[], None).await;
     assert_eq!(bad_detail.status, StatusCode::BAD_REQUEST);
+    let no_detail = send_req(addr, Method::GET, "/v1/meta/detail/not-valid-id", &[], None).await;
+    assert_eq!(no_detail.status, StatusCode::NOT_FOUND);
 
     // List
     let res = send_req(addr, Method::GET, "/v1/meta/list/movie/popular", &[], None).await;
