@@ -5,7 +5,7 @@
 //! - `try_serve_p2p_art`: P2P-first resolver for `/v1/poster/:tt` and `/v1/backdrop/:tt` that
 //!   fails closed (no clearnet redirect) when `privateRouting` or `p2pOnlyMetadata` is active.
 //! - Public read endpoints: `/v1/meta/card/<id>`, `/v1/meta/detail/<id>`,
-//!   `/v1/meta/list/<kind>/<slug>`, `/v1/meta/search`.
+//!   `/v1/meta/list/<kind>/<slug>`, `/v1/meta/search`, `/v1/meta/segments`.
 //! - Owner-guarded management endpoints: `GET`/`POST /v1/meta/sources`,
 //!   `DELETE /v1/meta/sources/<64hex>`.
 
@@ -20,6 +20,9 @@ use serde_json::{Map, Value, json};
 use url::Url;
 
 use crate::http::{Body, HttpError};
+use crate::meta_segments::{
+    IntroDbConfig, SegmentsResponse, SegmentsSource, fetch_introdb_segments, parse_segments_query,
+};
 use crate::meta_wire::{MetaCard, MetaDetail, canonical_meta_id};
 use crate::node::hash_state::base64_decode;
 use crate::node::meta::MetaStore;
@@ -48,6 +51,7 @@ pub struct MetaRouteCtx<'a> {
     pub meta: Option<Arc<MetaStore>>,
     pub fallback_p2p_only: bool,
     pub settings: Option<&'a Arc<tokio::sync::Mutex<Settings>>>,
+    pub introdb: Option<&'a IntroDbConfig>,
     pub on_meta_sources_changed: Option<&'a OnMetaSourcesChanged>,
     pub on_meta_source_removed: Option<&'a OnMetaSourceRemoved>,
     pub notify_update: &'a (dyn Fn() + Send + Sync),
@@ -212,6 +216,17 @@ pub fn is_clearnet_meta_blocked(
     if private_routing {
         return true;
     }
+    if let Some(meta) = meta {
+        return meta.p2p_only();
+    }
+    fallback_p2p_only
+}
+
+/// Returns `true` when `p2pOnlyMetadata` is enabled (used for clearnet IntroDB gating).
+///
+/// Does NOT gate on `privateRouting`: `privateRouting` applies only when sharing stored
+/// video blocks to peers.
+pub fn is_p2p_only_metadata(meta: Option<&MetaStore>, fallback_p2p_only: bool) -> bool {
     if let Some(meta) = meta {
         return meta.p2p_only();
     }
@@ -530,7 +545,51 @@ async fn delete_meta_source(ctx: &MetaRouteCtx<'_>, raw_key: &str) -> Result<Val
     Ok(Value::Object(out))
 }
 
+async fn handle_meta_segments(ctx: &MetaRouteCtx<'_>) -> Result<Value, HttpError> {
+    let imdb_id = query_param(ctx.url, "imdbId");
+    let season = query_param(ctx.url, "season");
+    let episode = query_param(ctx.url, "episode");
+    let is_movie = query_param(ctx.url, "isMovie");
+    let query = parse_segments_query(
+        imdb_id.as_deref(),
+        season.as_deref(),
+        episode.as_deref(),
+        is_movie.as_deref(),
+    )
+    .map_err(|msg| HttpError::new(400, msg))?;
+
+    if let Some(meta) = &ctx.meta
+        && let Some(data) = meta.get_segments(&query).await
+    {
+        let resp = SegmentsResponse::from_data(&query, SegmentsSource::P2p, data);
+        return serde_json::to_value(resp)
+            .map_err(|e| HttpError::new(500, format!("Serialize segments response: {e}")));
+    }
+
+    if is_p2p_only_metadata(ctx.meta.as_deref(), ctx.fallback_p2p_only) {
+        return serde_json::to_value(SegmentsResponse::empty(&query))
+            .map_err(|e| HttpError::new(500, format!("Serialize segments response: {e}")));
+    }
+
+    let default_cfg = IntroDbConfig::default();
+    let cfg = ctx.introdb.unwrap_or(&default_cfg);
+    if let Some(data) = fetch_introdb_segments(&query, cfg).await {
+        if let Some(meta) = &ctx.meta {
+            let _ = meta.cache_segments(&query, &data);
+        }
+        let resp = SegmentsResponse::from_data(&query, SegmentsSource::Introdb, data);
+        return serde_json::to_value(resp)
+            .map_err(|e| HttpError::new(500, format!("Serialize segments response: {e}")));
+    }
+
+    serde_json::to_value(SegmentsResponse::empty(&query))
+        .map_err(|e| HttpError::new(500, format!("Serialize segments response: {e}")))
+}
+
 async fn handle_meta_read(ctx: &MetaRouteCtx<'_>, path: &str) -> Result<Option<Value>, HttpError> {
+    if path == "/v1/meta/segments" {
+        return handle_meta_segments(ctx).await.map(Some);
+    }
     if path == "/v1/meta/search" {
         let kind = query_param(ctx.url, "kind")
             .unwrap_or_default()

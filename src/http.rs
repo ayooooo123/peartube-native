@@ -374,6 +374,8 @@ pub struct Options {
     pub on_meta_sources_changed: Option<crate::meta_http::OnMetaSourcesChanged>,
     /// Optional hook invoked after `DELETE /v1/meta/sources/<key>` with the removed key.
     pub on_meta_source_removed: Option<crate::meta_http::OnMetaSourceRemoved>,
+    /// Optional IntroDB lookup override (base URL, timeout, private-URL allowlist for host tests).
+    pub introdb: Option<crate::meta_segments::IntroDbConfig>,
     /// `state.posterUrl` and `state.backdropUrl`.
     pub poster: Option<ArtLookup>,
     pub backdrop: Option<ArtLookup>,
@@ -2347,6 +2349,7 @@ impl<N: Node> Api<N> {
             meta: node.and_then(|n| n.meta()),
             fallback_p2p_only: self.fallback_p2p_only(),
             settings: self.settings.as_ref(),
+            introdb: self.options.introdb.as_ref(),
             on_meta_sources_changed: self.options.on_meta_sources_changed.as_ref(),
             on_meta_source_removed: self.options.on_meta_source_removed.as_ref(),
             notify_update: &notify,
