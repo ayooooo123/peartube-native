@@ -1,10 +1,13 @@
-//! Ephemeral Range-capable HTTP and NNTP/yEnc stream proxy (`src/external/proxy.js`).
+//! Ephemeral Range-capable HTTP, HLS, embedded BitTorrent, and NNTP/yEnc stream proxy
+//! (`src/external/proxy.js`).
 //!
 //! Keeps upstream debrid tokens and raw URLs private from players while supporting full HTTP
 //! `Range`, `HEAD`, and clean upstream teardown on client disconnect.
 
+use std::fmt;
 use std::io;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -14,21 +17,62 @@ use hyper::Method;
 use hyper::body::Frame;
 use serde_json::json;
 use tokio::io::AsyncReadExt;
+use url::Url;
 
+use crate::discover_video::HlsTsSession;
 use crate::protocol::js_trim;
 
-use super::http_client::open_upstream_stream;
+use super::http_client::{open_upstream_stream, sanitize_proxy_header_pairs};
+use super::release_parser::Candidate;
 use super::store::UsenetServerConfig;
 use super::torrent::NativeTorrentResolver;
 use super::usenet::{NzbFile, ResolvedUsenet, read_nntp_stream_range};
+use super::{ExternalError, INTERNAL_STREAM_PREFIX};
+
+/// The lazily created HLS session of one resolved stream. Every clone of the resolved stream shares it, as the
+/// reference keys its sessions by the resolved object.
+#[derive(Default)]
+pub struct HlsSessionSlot {
+    /// `release` adds one. A session whose creation started before that is not kept.
+    epoch: AtomicU64,
+    session: tokio::sync::Mutex<Option<Arc<HlsTsSession>>>,
+}
+
+impl fmt::Debug for HlsSessionSlot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HlsSessionSlot").finish_non_exhaustive()
+    }
+}
+
+impl HlsSessionSlot {
+    /// Drops the session. A creation in progress then answers `Stream session expired`, and a response that
+    /// is already streaming keeps its own handle until it ends.
+    fn release(&self) {
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut session) = self.session.try_lock() {
+            session.take();
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub enum ResolvedStream {
     Http {
         url: String,
+        /// Sanitized request headers that the upstream needs.
+        headers: Vec<(String, String)>,
         filename: String,
         size_bytes: u64,
         provider: String,
+    },
+    /// An HLS playlist served as one virtual MPEG-TS file.
+    HlsTs {
+        playlist_url: String,
+        headers: Vec<(String, String)>,
+        filename: String,
+        size_bytes: u64,
+        provider: String,
+        session: Arc<HlsSessionSlot>,
     },
     Nntp {
         server: UsenetServerConfig,
@@ -55,6 +99,7 @@ impl ResolvedStream {
                 provider,
             } => Self::Http {
                 url,
+                headers: Vec::new(),
                 filename,
                 size_bytes,
                 provider,
@@ -78,6 +123,7 @@ impl ResolvedStream {
     pub fn filename(&self) -> &str {
         match self {
             Self::Http { filename, .. }
+            | Self::HlsTs { filename, .. }
             | Self::Nntp { filename, .. }
             | Self::Torrent { filename, .. } => filename,
         }
@@ -86,6 +132,7 @@ impl ResolvedStream {
     pub fn size_bytes(&self) -> u64 {
         match self {
             Self::Http { size_bytes, .. }
+            | Self::HlsTs { size_bytes, .. }
             | Self::Nntp { size_bytes, .. }
             | Self::Torrent { size_bytes, .. } => *size_bytes,
         }
@@ -94,6 +141,7 @@ impl ResolvedStream {
     pub fn provider(&self) -> &str {
         match self {
             Self::Http { provider, .. }
+            | Self::HlsTs { provider, .. }
             | Self::Nntp { provider, .. }
             | Self::Torrent { provider, .. } => provider,
         }
@@ -112,6 +160,193 @@ impl ResolvedStream {
             _ => None,
         }
     }
+}
+
+/// `/\.m3u8(?:$|[<stops>])/i`: `.m3u8` at the end of `text` or directly before one of `stops`.
+fn has_m3u8_token(text: &str, stops: &[u8]) -> bool {
+    let bytes = text.as_bytes();
+    bytes.windows(5).enumerate().any(|(at, window)| {
+        window.eq_ignore_ascii_case(b".m3u8")
+            && bytes.get(at + 5).is_none_or(|next| stops.contains(next))
+    })
+}
+
+/// `text` without `suffix` when it ends with it. ASCII letters match without regard to case.
+fn strip_ascii_suffix<'a>(text: &'a str, suffix: &str) -> Option<&'a str> {
+    let cut = text.len().checked_sub(suffix.len())?;
+    let head = text.get(..cut)?;
+    text.get(cut..)?.eq_ignore_ascii_case(suffix).then_some(head)
+}
+
+/// `isHlsPlaylistUrl(rawUrl)`: the path, or the path and query, of the URL names an `.m3u8` playlist.
+pub fn is_hls_playlist_url(raw_url: &str) -> bool {
+    if raw_url.is_empty() {
+        return false;
+    }
+    if let Ok(url) = Url::parse(raw_url) {
+        let mut target = url.path().to_owned();
+        if let Some(query) = url.query().filter(|q| !q.is_empty()) {
+            target.push('?');
+            target.push_str(query);
+        }
+        if has_m3u8_token(&target, b"/?#&") {
+            return true;
+        }
+    }
+    has_m3u8_token(raw_url, b"?#&")
+}
+
+/// `sanitizeProxyHeaders` over a stored header list.
+fn sanitized(headers: &[(String, String)]) -> Vec<(String, String)> {
+    sanitize_proxy_header_pairs(
+        headers
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str())),
+    )
+}
+
+/// `resolveDirectCandidate(candidate)`: a direct candidate plays as it is, and an HLS playlist plays as one
+/// MPEG-TS file.
+pub fn resolve_direct_candidate(candidate: &Candidate) -> ResolvedStream {
+    let headers = sanitized(&candidate.headers);
+    let provider = candidate
+        .indexers
+        .first()
+        .filter(|name| !name.is_empty())
+        .cloned()
+        .unwrap_or_else(|| "direct".to_owned());
+    let title = if candidate.title.is_empty() {
+        "stream"
+    } else {
+        &candidate.title
+    };
+    if is_hls_playlist_url(&candidate.direct_url) {
+        let name = if candidate.filename.is_empty() {
+            title
+        } else {
+            &candidate.filename
+        };
+        let base = strip_ascii_suffix(name, ".m3u8").unwrap_or(name);
+        return ResolvedStream::HlsTs {
+            playlist_url: candidate.direct_url.clone(),
+            headers,
+            filename: if strip_ascii_suffix(base, ".ts").is_some() {
+                base.to_owned()
+            } else {
+                format!("{base}.ts")
+            },
+            size_bytes: candidate.size_bytes,
+            provider,
+            session: Arc::default(),
+        };
+    }
+    ResolvedStream::Http {
+        url: candidate.direct_url.clone(),
+        headers,
+        filename: if candidate.filename.is_empty() {
+            format!("{title}.mkv")
+        } else {
+            candidate.filename.clone()
+        },
+        size_bytes: candidate.size_bytes,
+        provider,
+    }
+}
+
+/// `directPlayUrlFor(resolved)`: the upstream URL that a player can open itself. It is empty when the stream
+/// is not plain HTTP, or when the upstream needs request headers that only the proxy sends.
+pub fn direct_play_url_for(resolved: &ResolvedStream) -> &str {
+    match resolved {
+        ResolvedStream::Http { url, headers, .. } if headers.is_empty() => url,
+        _ => "",
+    }
+}
+
+/// `resolveSaveUpstreamUrl({ resolved, target, requestOrigin, token })`: the URL that an ingest job reads the
+/// stream from.
+pub fn resolve_save_upstream_url(
+    resolved: &ResolvedStream,
+    target: &str,
+    request_origin: &str,
+    token: &str,
+) -> Result<String, ExternalError> {
+    match resolved {
+        ResolvedStream::HlsTs { .. } => Err(hls_save_error()),
+        ResolvedStream::Http { url, .. } if is_hls_playlist_url(url) => Err(hls_save_error()),
+        ResolvedStream::Torrent { session_id, .. } if !session_id.is_empty() => {
+            if target != "relay" {
+                return Ok(format!("{INTERNAL_STREAM_PREFIX}{token}"));
+            }
+            if request_origin.is_empty() {
+                return Err(ExternalError::bad_request(
+                    "Local torrent streams cannot be forwarded by URL to a remote home relay; save locally instead",
+                ));
+            }
+            Ok(format!(
+                "{}/v1/external/stream/{token}",
+                request_origin.trim_end_matches('/')
+            ))
+        }
+        ResolvedStream::Http { url, .. } if !url.is_empty() => Ok(url.clone()),
+        _ => Err(ExternalError::bad_request(
+            "Only HTTP or embedded BitTorrent streams can be ingested directly right now",
+        )),
+    }
+}
+
+fn hls_save_error() -> ExternalError {
+    ExternalError::bad_request("HLS playlist streams cannot be saved directly to PearTube")
+}
+
+/// `releaseProxiedStreamSession(resolved)`: closes the HLS session of a stream whose token went away.
+pub fn release_proxied_stream_session(resolved: &ResolvedStream) {
+    if let ResolvedStream::HlsTs { session, .. } = resolved {
+        session.release();
+    }
+}
+
+/// `serveHlsTsStream`: serves the playlist as one MPEG-TS file through the session of the resolved stream.
+/// The first request makes the session, and requests that arrive meanwhile wait for it.
+async fn serve_hls_ts_stream(
+    playlist_url: &str,
+    headers: &[(String, String)],
+    slot: &HlsSessionSlot,
+    method: &Method,
+    range_header: Option<&str>,
+    allow_private_urls: bool,
+) -> StreamProxyResponse {
+    if playlist_url.is_empty() {
+        return StreamProxyResponse::json_error(400, "Missing HLS playlist URL");
+    }
+    let session = {
+        let mut stored = slot.session.lock().await;
+        if let Some(existing) = stored.as_ref() {
+            Arc::clone(existing)
+        } else {
+            let epoch = slot.epoch.load(Ordering::Acquire);
+            let created = HlsTsSession::create(
+                playlist_url.to_owned(),
+                None,
+                sanitized(headers),
+                allow_private_urls,
+            )
+            .await;
+            match created {
+                Ok(_) if slot.epoch.load(Ordering::Acquire) != epoch => {
+                    return StreamProxyResponse::json_error(404, "Stream session expired");
+                }
+                Ok(session) => {
+                    *stored = Some(Arc::clone(&session));
+                    session
+                }
+                Err(err) => {
+                    let status = if err.status() > 0 { err.status() } else { 502 };
+                    return StreamProxyResponse::json_error(status, err.message());
+                }
+            }
+        }
+    };
+    session.serve(method, range_header)
 }
 
 pub enum ProxyBody {
@@ -430,8 +665,24 @@ pub async fn serve_proxied_stream_with_torrent(
             )
             .await
         }
-        ResolvedStream::Http { url, .. } => {
-            let mut up_headers = Vec::new();
+        ResolvedStream::HlsTs {
+            playlist_url,
+            headers,
+            session,
+            ..
+        } => {
+            serve_hls_ts_stream(
+                playlist_url,
+                headers,
+                session,
+                method,
+                range_header,
+                allow_private_urls,
+            )
+            .await
+        }
+        ResolvedStream::Http { url, headers, .. } => {
+            let mut up_headers = sanitized(headers);
             if let Some(r) = range_header {
                 up_headers.push(("range".to_owned(), r.to_owned()));
             }
@@ -651,6 +902,7 @@ mod tests {
 
         let stream_res = ResolvedStream::Http {
             url: format!("http://127.0.0.1:{port}/video.mp4"),
+            headers: Vec::new(),
             filename: "video.mp4".to_owned(),
             size_bytes: payload.len() as u64,
             provider: "mock-cdn".to_owned(),
@@ -931,6 +1183,7 @@ mod tests {
             serve_proxied_stream(
                 &ResolvedStream::Http {
                     url: format!("http://127.0.0.1:{port}/no-head.mkv"),
+                    headers: Vec::new(),
                     filename: "no-head.mkv".to_owned(),
                     size_bytes: 4096,
                     provider: "torbox".to_owned(),
@@ -951,6 +1204,7 @@ mod tests {
             serve_proxied_stream(
                 &ResolvedStream::Http {
                     url: format!("http://127.0.0.1:{port}/broken.mkv"),
+                    headers: Vec::new(),
                     filename: "broken.mkv".to_owned(),
                     size_bytes: 4096,
                     provider: "torbox".to_owned(),

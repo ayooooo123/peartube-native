@@ -111,6 +111,55 @@ pub struct Candidate {
     pub indexers: Vec<String>,
     #[serde(default)]
     pub provider_hint: String,
+    /// The sanitized request headers that the upstream of `direct_url` needs (`headers`). A public candidate
+    /// never carries them.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        with = "proxy_headers_object"
+    )]
+    pub headers: Vec<(String, String)>,
+}
+
+/// A header list as the reference's JSON shape: an object from name to value, in the list's order.
+mod proxy_headers_object {
+    use std::fmt;
+
+    use serde::de::{Deserializer, MapAccess, Visitor};
+    use serde::ser::{SerializeMap, Serializer};
+
+    pub fn serialize<S: Serializer>(
+        headers: &[(String, String)],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(headers.len()))?;
+        for (name, value) in headers {
+            map.serialize_entry(name, value)?;
+        }
+        map.end()
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<(String, String)>, D::Error> {
+        struct Headers;
+        impl<'de> Visitor<'de> for Headers {
+            type Value = Vec<(String, String)>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an object from header name to header value")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut out = Vec::new();
+                while let Some(entry) = map.next_entry::<String, String>()? {
+                    out.push(entry);
+                }
+                Ok(out)
+            }
+        }
+        deserializer.deserialize_map(Headers)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -133,6 +182,12 @@ pub struct RankedCandidate {
     pub cached_providers: Vec<String>,
     pub indexers: Vec<String>,
     pub provider_hint: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        with = "proxy_headers_object"
+    )]
+    pub headers: Vec<(String, String)>,
     pub parsed: ParsedRelease,
     pub badges: Vec<String>,
     pub score: i64,
@@ -953,6 +1008,7 @@ pub fn rank_candidates(
                 cached_providers: c.cached_providers,
                 indexers: c.indexers,
                 provider_hint: c.provider_hint,
+                headers: c.headers,
                 parsed: s.parsed,
                 badges,
                 score: s.score,

@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::art::{CINEMETA_URL, SendOptions, send_bytes};
+use crate::external::http_client::BROWSER_UA;
 use crate::meta_image::sniff_art_header;
 use crate::meta_transcode::transcode_art_and_thumbhash;
 use crate::meta_tsv::{ImdbTsvOptions, stream_imdb_tsv_records};
@@ -33,7 +34,7 @@ use crate::protocol::{clean_text, is_hex64};
 
 pub const DEFAULT_MB_URL: &str = "https://musicbrainz.org";
 pub const DEFAULT_CAA_URL: &str = "https://coverartarchive.org";
-const MB_USER_AGENT: &str = "PearTube/0.5 (https://github.com/ayooooo123/peartube)";
+const MB_USER_AGENT: &str = BROWSER_UA;
 const MAX_JSON_BYTES: u64 = 8 * 1024 * 1024;
 const CLEARNET_BLOCKED_ERR: &str =
     "Clearnet metadata fetch refused in P2P-only or private routing mode";

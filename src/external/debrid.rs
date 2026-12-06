@@ -2,6 +2,8 @@
 //! and Torrin (`src/external/debrid.js`).
 
 use std::collections::HashSet;
+use std::sync::{Arc, LazyLock};
+use std::time::Duration;
 
 use futures_util::future::join_all;
 use hyper::Method;
@@ -9,11 +11,36 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::protocol::encode_uri_component;
+use crate::virtual_webm::GuardedHttpPool;
 
-use super::http_client::{HttpFetchOptions, HttpJsonResponse, RequestBody, http_json};
+use super::http_client::{
+    FetchExtras, HttpFetchOptions, HttpJsonResponse, RequestBody, http_json_with,
+};
 use super::release_parser::{Candidate, build_magnet, extract_info_hash};
 use super::store::DebridProviderConfig;
 use super::{ExternalError, TestResult};
+
+/// `DEBRID_AGENT_OPTS`: the idle sockets kept per host, and how long an idle socket stays usable.
+const DEBRID_POOL_MAX_IDLE_PER_HOST: usize = 4;
+const DEBRID_POOL_IDLE_TTL: Duration = Duration::from_secs(30);
+/// AllDebrid requires an `agent` parameter on every call; a browser-style one is sent.
+const ALLDEBRID_AGENT: &str = "Mozilla/5.0";
+
+/// `getDebridAgentPool`: one guarded keep-alive pool per `allowPrivate` value, so that the many small calls of one
+/// resolve share a TLS session with the provider.
+static DEBRID_POOLS: LazyLock<[Arc<GuardedHttpPool>; 2]> = LazyLock::new(|| {
+    [false, true].map(|allow_private| {
+        GuardedHttpPool::with_limits(
+            allow_private,
+            DEBRID_POOL_MAX_IDLE_PER_HOST,
+            DEBRID_POOL_IDLE_TTL,
+        )
+    })
+});
+
+fn debrid_pool(allow_private: bool) -> Arc<GuardedHttpPool> {
+    Arc::clone(&DEBRID_POOLS[usize::from(allow_private)])
+}
 
 const VIDEO_EXTS: [&str; 12] = [
     ".mkv", ".mp4", ".m4v", ".mov", ".avi", ".webm", ".ts", ".m2ts", ".wmv", ".flv", ".mpg",
@@ -251,7 +278,7 @@ async fn debrid_req(
     allow_private: bool,
 ) -> Result<HttpJsonResponse, ExternalError> {
     let url = format!("{}{path}", base.trim_end_matches('/'));
-    http_json(
+    http_json_with(
         &url,
         HttpFetchOptions {
             method,
@@ -260,6 +287,10 @@ async fn debrid_req(
             timeout_ms: if timeout_ms == 0 { 15_000 } else { timeout_ms },
             allow_private,
             ..Default::default()
+        },
+        &FetchExtras {
+            allow_hop: None,
+            pool: Some(debrid_pool(allow_private)),
         },
     )
     .await
@@ -394,7 +425,7 @@ pub async fn test_debrid_account(
         "alldebrid" => {
             let res = debrid_req(
                 &base,
-                "/user?agent=PearTube",
+                &format!("/user?agent={ALLDEBRID_AGENT}"),
                 &cfg.api_key,
                 Method::GET,
                 RequestBody::None,
@@ -1147,7 +1178,7 @@ async fn resolve_with_provider(
                 &cfg.api_key,
                 Method::POST,
                 RequestBody::Form(vec![
-                    ("agent".to_owned(), "PearTube".to_owned()),
+                    ("agent".to_owned(), ALLDEBRID_AGENT.to_owned()),
                     ("magnets[]".to_owned(), magnet.to_owned()),
                 ]),
                 tmo,
@@ -1174,7 +1205,7 @@ async fn resolve_with_provider(
             let st = debrid_req(
                 &base,
                 &format!(
-                    "/magnet/status?agent=PearTube&id={}",
+                    "/magnet/status?agent={ALLDEBRID_AGENT}&id={}",
                     encode_uri_component(&mid)
                 ),
                 &cfg.api_key,
@@ -1233,7 +1264,7 @@ async fn resolve_with_provider(
                 &cfg.api_key,
                 Method::POST,
                 RequestBody::Form(vec![
-                    ("agent".to_owned(), "PearTube".to_owned()),
+                    ("agent".to_owned(), ALLDEBRID_AGENT.to_owned()),
                     ("link".to_owned(), picked.link.clone()),
                 ]),
                 tmo,

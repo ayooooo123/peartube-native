@@ -11,12 +11,12 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use url::Url;
 
-use crate::external::http_client::{HttpFetchOptions, RequestBody, http_fetch_bytes};
+use crate::external::http_client::{BROWSER_UA, HttpFetchOptions, RequestBody, http_fetch_bytes};
 use crate::http::HttpError;
 use crate::virtual_webm::Chapter;
 
 pub const YT_ANDROID_UA: &str = "com.google.android.youtube/20.10.38 (Linux; U; Android 15) gzip";
-const YT_WEB_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const YT_WEB_UA: &str = BROWSER_UA;
 const TIMEOUT_MS: u64 = 12_000;
 
 pub const DEFAULT_YT_API_BASE: &str = "https://www.youtube.com";

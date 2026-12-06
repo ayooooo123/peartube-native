@@ -274,7 +274,8 @@ for (const test of sendCases) {
     url: test.call.url,
     routes: test.routes || (test.route ? [test.route] : []),
     method: opts.method || 'GET',
-    userAgent: test.userAgent || 'PearTube',
+    // The caller's own agent; null leaves the default one of each engine, which `requests` records.
+    userAgent: test.userAgent || null,
     maxBytes: opts.maxBytes ?? null,
     binary: opts.binary === true,
     timeoutMs: opts.timeoutMs ?? null,

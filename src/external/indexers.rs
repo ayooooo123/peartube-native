@@ -13,7 +13,7 @@ use url::Url;
 
 use crate::protocol::{encode_uri_component, hex_encode, js_trim};
 
-use super::http_client::{HttpFetchOptions, http_fetch, http_json};
+use super::http_client::{HttpFetchOptions, http_fetch, http_json, sanitize_proxy_headers};
 use super::release_parser::{Candidate, build_magnet, extract_info_hash, parse_size_bytes};
 use super::store::IndexerConfig;
 use super::{ExternalError, TestResult};
@@ -572,6 +572,7 @@ async fn query_stremio(
             cached_providers: Vec::new(),
             indexers: vec![indexer.name.clone()],
             provider_hint: String::new(),
+            headers: sanitize_proxy_headers(s.pointer("/behaviorHints/proxyHeaders/request")),
         });
     }
     Ok(out)
@@ -772,6 +773,7 @@ async fn query_torznab(
             cached_providers: Vec::new(),
             indexers: vec![indexer.name.clone()],
             provider_hint: String::new(),
+            headers: Vec::new(),
         });
     }
     Ok(out)
@@ -863,6 +865,7 @@ async fn query_newznab(
             cached_providers: Vec::new(),
             indexers: vec![indexer.name.clone()],
             provider_hint: String::new(),
+            headers: Vec::new(),
         });
     }
     Ok(out)
@@ -953,6 +956,7 @@ async fn query_zilean(
             cached_providers: Vec::new(),
             indexers: vec![indexer.name.clone()],
             provider_hint: String::new(),
+            headers: Vec::new(),
         });
     }
     Ok(out)
@@ -1039,6 +1043,7 @@ async fn query_nyaa(
             cached_providers: Vec::new(),
             indexers: vec![indexer.name.clone()],
             provider_hint: String::new(),
+            headers: Vec::new(),
         });
     }
     Ok(out)
@@ -1090,6 +1095,9 @@ fn dedupe_candidates(list: Vec<Candidate>) -> Vec<Candidate> {
             }
             if prev.direct_url.is_empty() && !item.direct_url.is_empty() {
                 prev.direct_url = item.direct_url;
+            }
+            if prev.headers.is_empty() && !item.headers.is_empty() {
+                prev.headers = item.headers;
             }
         } else {
             order.push(key.clone());

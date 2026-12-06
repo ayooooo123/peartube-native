@@ -38,6 +38,7 @@ use tokio::sync::{broadcast, mpsc};
 use tokio_rustls::TlsConnector;
 use url::Url;
 
+use crate::external::http_client::{DEFAULT_UA, is_redirect_code};
 use crate::external::proxy::{ProxyBody, StreamProxyResponse};
 use crate::ssrf::{SsrfError, check_url_host, refused_ip, resolve_guarded};
 
@@ -87,7 +88,6 @@ const POOL_IDLE_TTL: Duration = Duration::from_secs(90);
 const DNS_CACHE_TTL: Duration = Duration::from_secs(60);
 const DNS_CACHE_MAX: usize = 64;
 const MAX_REDIRECTS: u8 = 6;
-const DEFAULT_UA: &str = "PearTube/1.0";
 
 static POOL_TLS_CONFIG: LazyLock<Arc<tokio_rustls::rustls::ClientConfig>> = LazyLock::new(|| {
     let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
@@ -904,8 +904,49 @@ type DnsCacheEntry = (Vec<SocketAddr>, Instant);
 
 pub(crate) struct GuardedHttpPool {
     allow_private: bool,
+    /// Idle sockets kept per host (`maxFreeSockets`).
+    max_idle_per_host: usize,
+    /// How long an idle socket stays usable (the agent's socket `timeout`).
+    idle_ttl: Duration,
     idle: Mutex<HashMap<PoolKey, VecDeque<PooledConn>>>,
     dns_cache: Mutex<HashMap<DnsCacheKey, DnsCacheEntry>>,
+}
+
+/// Why a request on the pool failed before a response arrived.
+pub(crate) enum PoolSendError {
+    /// A kept-alive socket was already dead (`isStaleSocketError` on a reused socket). Nothing came back, so the
+    /// caller decides whether the request may be sent again.
+    Stale(VirtualWebmError),
+    Failed(VirtualWebmError),
+}
+
+/// `isStaleSocketError`: the peer closed the kept-alive socket before any response.
+fn is_stale_socket_error(err: &hyper::Error) -> bool {
+    if err.is_canceled() || err.is_closed() || err.is_incomplete_message() {
+        return true;
+    }
+    let mut source = std::error::Error::source(err);
+    while let Some(cause) = source {
+        if let Some(io) = cause.downcast_ref::<io::Error>() {
+            return matches!(
+                io.kind(),
+                io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::ConnectionAborted
+                    | io::ErrorKind::NotConnected
+                    | io::ErrorKind::UnexpectedEof
+            );
+        }
+        source = cause.source();
+    }
+    false
+}
+
+fn pool_key(url: &Url) -> PoolKey {
+    let https = url.scheme() == "https";
+    let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+    let port = url.port().unwrap_or(if https { 443 } else { 80 });
+    (url.scheme().to_owned(), host, port)
 }
 
 pub(crate) struct PoolRecycle {
@@ -1053,6 +1094,7 @@ fn build_http1_request(
     method: &Method,
     url: &Url,
     headers: &[(String, String)],
+    payload: Bytes,
 ) -> Result<Request<Full<Bytes>>, VirtualWebmError> {
     let target = match url.query() {
         Some(q) => format!("{}?{q}", url.path()),
@@ -1064,7 +1106,7 @@ fn build_http1_request(
     let mut req = Request::builder()
         .method(method.clone())
         .uri(uri)
-        .body(Full::new(Bytes::new()))
+        .body(Full::new(payload))
         .map_err(|e| VirtualWebmError::new(400, e.to_string()))?;
     let map = req.headers_mut();
     for (name, value) in headers {
@@ -1096,8 +1138,19 @@ fn build_http1_request(
 
 impl GuardedHttpPool {
     pub(crate) fn new(allow_private: bool) -> Arc<Self> {
+        Self::with_limits(allow_private, POOL_MAX_IDLE_PER_HOST, POOL_IDLE_TTL)
+    }
+
+    /// A pool with the caller's own idle limits (the agent options `maxFreeSockets` and `timeout`).
+    pub(crate) fn with_limits(
+        allow_private: bool,
+        max_idle_per_host: usize,
+        idle_ttl: Duration,
+    ) -> Arc<Self> {
         Arc::new(Self {
             allow_private,
+            max_idle_per_host,
+            idle_ttl,
             idle: Mutex::new(HashMap::new()),
             dns_cache: Mutex::new(HashMap::new()),
         })
@@ -1107,7 +1160,7 @@ impl GuardedHttpPool {
         let mut map = self.idle.lock().unwrap_or_else(|e| e.into_inner());
         let queue = map.get_mut(key)?;
         while let Some(conn) = queue.pop_back() {
-            if conn.idle_since.elapsed() <= POOL_IDLE_TTL && !conn.sender.is_closed() {
+            if conn.idle_since.elapsed() <= self.idle_ttl && !conn.sender.is_closed() {
                 return Some(conn.sender);
             }
         }
@@ -1121,12 +1174,13 @@ impl GuardedHttpPool {
         }
         let mut map = self.idle.lock().unwrap_or_else(|e| e.into_inner());
         let queue = map.entry(key).or_default();
-        queue.retain(|c| c.idle_since.elapsed() <= POOL_IDLE_TTL && !c.sender.is_closed());
+        let idle_ttl = self.idle_ttl;
+        queue.retain(|c| c.idle_since.elapsed() <= idle_ttl && !c.sender.is_closed());
         queue.push_back(PooledConn {
             sender,
             idle_since: Instant::now(),
         });
-        while queue.len() > POOL_MAX_IDLE_PER_HOST {
+        while queue.len() > self.max_idle_per_host {
             queue.pop_front();
         }
     }
@@ -1258,16 +1312,13 @@ impl GuardedHttpPool {
     ) -> Result<PooledUpstream, VirtualWebmError> {
         check_url_host(url, self.allow_private)
             .map_err(|e| VirtualWebmError::new(e.status, e.message))?;
-        let https = url.scheme() == "https";
-        let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
-        let port = url.port().unwrap_or(if https { 443 } else { 80 });
-        let key: PoolKey = (url.scheme().to_owned(), host, port);
+        let key = pool_key(url);
 
         while let Some(mut sender) = self.checkout(&key) {
             if sender.ready().await.is_err() {
                 continue;
             }
-            let req = build_http1_request(method, url, headers)?;
+            let req = build_http1_request(method, url, headers, Bytes::new())?;
             if let Ok(resp) = sender.send_request(req).await {
                 return Ok(PooledUpstream::from_response(
                     Arc::clone(self),
@@ -1279,11 +1330,62 @@ impl GuardedHttpPool {
         }
 
         let mut sender = self.connect_fresh(url).await?;
-        let req = build_http1_request(method, url, headers)?;
+        let req = build_http1_request(method, url, headers, Bytes::new())?;
         let resp = sender
             .send_request(req)
             .await
             .map_err(|e| VirtualWebmError::new(502, e.to_string()))?;
+        Ok(PooledUpstream::from_response(
+            Arc::clone(self),
+            key,
+            sender,
+            resp,
+        ))
+    }
+
+    /// One request that may carry a body, on a kept-alive socket when one is idle, else on a fresh guarded socket.
+    /// A dead kept-alive socket is `Stale`: the request is not sent again here, because only the caller knows
+    /// whether its method may be repeated.
+    pub(crate) async fn send_with_body(
+        self: &Arc<Self>,
+        method: &Method,
+        url: &Url,
+        headers: &[(String, String)],
+        payload: Bytes,
+    ) -> Result<PooledUpstream, PoolSendError> {
+        check_url_host(url, self.allow_private)
+            .map_err(|e| PoolSendError::Failed(VirtualWebmError::new(e.status, e.message)))?;
+        let key = pool_key(url);
+        let failed = |e: hyper::Error| VirtualWebmError::new(502, e.to_string());
+
+        while let Some(mut sender) = self.checkout(&key) {
+            if sender.ready().await.is_err() {
+                continue;
+            }
+            let req = build_http1_request(method, url, headers, payload.clone())
+                .map_err(PoolSendError::Failed)?;
+            return match sender.send_request(req).await {
+                Ok(resp) => Ok(PooledUpstream::from_response(
+                    Arc::clone(self),
+                    key,
+                    sender,
+                    resp,
+                )),
+                Err(err) if is_stale_socket_error(&err) => Err(PoolSendError::Stale(failed(err))),
+                Err(err) => Err(PoolSendError::Failed(failed(err))),
+            };
+        }
+
+        let mut sender = self
+            .connect_fresh(url)
+            .await
+            .map_err(PoolSendError::Failed)?;
+        let req =
+            build_http1_request(method, url, headers, payload).map_err(PoolSendError::Failed)?;
+        let resp = sender
+            .send_request(req)
+            .await
+            .map_err(|e| PoolSendError::Failed(failed(e)))?;
         Ok(PooledUpstream::from_response(
             Arc::clone(self),
             key,
@@ -1324,9 +1426,12 @@ impl GuardedHttpPool {
                     upsert_header(&mut merged_headers, k, v.clone());
                 }
                 let up = self.send_hop(&method, &current, &merged_headers).await?;
-                if (300..400).contains(&up.status)
+                if is_redirect_code(up.status)
                     && redirects < MAX_REDIRECTS
-                    && let Some(location) = up.header("location").map(str::to_owned)
+                    && let Some(location) = up
+                        .header("location")
+                        .filter(|location| !location.is_empty())
+                        .map(str::to_owned)
                 {
                     drop(up);
                     let next_url = current

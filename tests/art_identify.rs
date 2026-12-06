@@ -494,10 +494,11 @@ async fn sends_match() {
                 .unwrap_or("GET")
                 .parse()
                 .expect("method"),
-            headers: vec![(
-                "user-agent".to_owned(),
-                case["userAgent"].as_str().unwrap_or("PearTube").to_owned(),
-            )],
+            // Only a caller's own agent is passed, so that the default one is the port's.
+            headers: case["userAgent"]
+                .as_str()
+                .map(|agent| vec![("user-agent".to_owned(), agent.to_owned())])
+                .unwrap_or_default(),
             timeout: Duration::from_millis(timeout),
             max_bytes: case["maxBytes"].as_u64(),
             redirects: 0,
