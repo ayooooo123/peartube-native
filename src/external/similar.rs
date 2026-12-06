@@ -379,14 +379,17 @@ fn current_year() -> u32 {
     u32::try_from(year).unwrap_or(0)
 }
 
+/// Shared values by key, each with the time it was stored.
+type TimedCache<T> = Mutex<HashMap<String, (Arc<T>, Instant)>>;
+
 /// Similar titles for a seed. One engine keeps the caches of every request.
 pub struct SimilarEngine {
     net: Arc<SimilarNet>,
     series: Arc<SeriesLookup>,
     /// Full records by `<type>:<id>` and `any:<id>`.
-    meta_cache: Mutex<HashMap<String, (Arc<SimilarMeta>, Instant)>>,
+    meta_cache: TimedCache<SimilarMeta>,
     /// Genre catalogs by URL.
-    genre_cache: Mutex<HashMap<String, (Arc<Vec<SimilarMeta>>, Instant)>>,
+    genre_cache: TimedCache<Vec<SimilarMeta>>,
     /// Ranked lists by `<type or any>:<id>`.
     similar_cache: Mutex<HashMap<String, Arc<CachedSimilar>>>,
     /// IMDb ids by `<tmdb type>:<tmdb id>`.
