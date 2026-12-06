@@ -104,7 +104,8 @@ The port recorded these while the code was written. No test compares them with t
 
 - `repairUnannounced()` (`src/acquire.js`). At startup and on each `kick()`, the app looks at each finished job
   whose announce is not verified. It searches the channel for the entry, and announces the job again when the
-  entry is absent. The function uses `node.adoptOwned`, which the Rust node does not have. Effect: a finished
+  entry is absent. The function uses `node.adoptOwned`; the Rust node has it (`adopt_owned` in `node/blobs`, for
+  the library migration), but the acquirer does not call it. Effect: a finished
   download whose announce did not reach the channel is not announced again. A job that is still in the state
   `announcing` tries its announce again, as in the app.
 - The limit of open sockets for each host (`maxSockets`): 6 for a debrid host, 10 for the other guarded agents.
