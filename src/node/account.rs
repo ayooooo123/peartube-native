@@ -91,6 +91,64 @@ fn json_u64(value: Option<&Value>) -> Option<u64> {
     }
 }
 
+/// `openUnlocked`'s namespace: the legacy `account` namespace while its `local` core belongs to
+/// `target` (or is still empty and no other channel was founded here), else `account:<target>`.
+/// Returns the namespace, its `local` core's key and whether that core has blocks.
+async fn select_namespace(
+    store: &Corestore,
+    founded: &str,
+    vault_channel_key: Option<&str>,
+    target: &str,
+) -> Result<(Corestore, String, bool), String> {
+    let legacy = store.namespace("account");
+    let (local_hex, has_local, ref_hex) = probe_local(&legacy).await?;
+    let legacy_has_other_founder =
+        !founded.is_empty() && vault_channel_key.is_some_and(|key| key != founded);
+    let mut matches_legacy = (!has_local && ref_hex.is_empty() && !legacy_has_other_founder)
+        || ref_hex == target
+        || local_hex == target;
+    if !matches_legacy
+        && has_local
+        && ref_hex.is_empty()
+        && let Some(key) = parse_hex32(target)
+    {
+        let mut opts = StoreGetOptions::key(key);
+        opts.inactive = true;
+        let tb = legacy.get(opts).await.map_err(|e| e.to_string())?;
+        let marked = match tb.user_data("autobee/local") {
+            Ok(Some(_)) => Ok(true),
+            Ok(None) => tb.user_data("autobase/local").map(|data| data.is_some()),
+            Err(err) => Err(err),
+        };
+        tb.close();
+        matches_legacy = marked.map_err(|e| e.to_string())?;
+    }
+    if matches_legacy {
+        return Ok((legacy, local_hex, has_local));
+    }
+    legacy.close().await;
+    let ns = store.namespace(format!("account:{target}"));
+    let (local_hex, has_local, _) = probe_local(&ns).await?;
+    Ok((ns, local_hex, has_local))
+}
+
+/// The namespace's `local` core: its key, whether it has blocks, and its `referrer` (hex, or
+/// empty).
+pub(super) async fn probe_local(ns: &Corestore) -> Result<(String, bool, String), String> {
+    let mut opts = StoreGetOptions::name("local");
+    opts.inactive = true;
+    let probe = ns.get(opts).await.map_err(|e| e.to_string())?;
+    let local_hex = hex_encode(probe.key());
+    let has_local = probe.length() > 0;
+    let referrer = probe.user_data("referrer");
+    probe.close();
+    let ref_hex = referrer
+        .map_err(|e| e.to_string())?
+        .map(|bytes| hex_encode(&bytes))
+        .unwrap_or_default();
+    Ok((local_hex, has_local, ref_hex))
+}
+
 /// `accountSyncStatus()` reply shape.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -726,7 +784,7 @@ impl AccountSync {
         }
     }
 
-    async fn open_unlocked(&self) -> Result<(), String> {
+    async fn open_unlocked(&self, join: bool) -> Result<(), String> {
         if self.host.closing() {
             return Ok(());
         }
@@ -784,40 +842,36 @@ impl AccountSync {
         };
         let account_wakeup = Arc::new(WakeupSwarm::new(|_, _| {}));
 
-        let ns = store.namespace("account");
-        let (local_hex, has_local) = {
-            let mut probe_opts = StoreGetOptions::name("local");
-            probe_opts.inactive = true;
-            match ns.get(probe_opts).await {
-                Ok(probe) => {
-                    let lh = hex_encode(probe.key());
-                    let hl = probe.length() > 0;
-                    probe.close();
-                    (lh, hl)
+        let vault_channel_key = id_vault.as_ref().map(|v| v.channel_key.clone());
+        let (ns, local_hex, has_local) = match select_namespace(
+            &store,
+            &founded,
+            vault_channel_key.as_deref(),
+            &target_acc_key,
+        )
+        .await
+        {
+            Ok(found) => found,
+            Err(err) => {
+                account_wakeup.destroy();
+                store.close().await;
+                if let Some(mut v) = id_vault.take() {
+                    v.zeroize();
                 }
-                Err(err) => {
-                    account_wakeup.destroy();
-                    store.close().await;
-                    if let Some(mut v) = id_vault.take() {
-                        v.zeroize();
-                    }
-                    return Err(err.to_string());
-                }
+                return Err(err);
             }
         };
 
+        // The app also requires `!identity.isGuest()` here; a guest has no vault, so
+        // `use_founder` is already false for it.
         let is_existing_founder = has_local && local_hex == target_acc_key;
-        let is_channel_founder = !self.opts.join
-            && id_vault
-                .as_ref()
-                .is_some_and(|v| !founded.is_empty() && founded == v.channel_key);
         let is_new_founder = !has_local
             && !self.opts.join
+            && !join
             && !self.opts.has_tracker
-            && (founded.is_empty() || is_channel_founder);
-        let use_founder = !can_blind
-            && id_vault.is_some()
-            && (is_existing_founder || is_channel_founder || is_new_founder);
+            && (founded.is_empty() || vault_channel_key.as_deref() == Some(founded.as_str()));
+        let use_founder =
+            !can_blind && id_vault.is_some() && (is_existing_founder || is_new_founder);
 
         let weak = self.weak.clone();
         let apply = AccountApply::new(target_acc_key.clone())
@@ -914,8 +968,14 @@ impl AccountSync {
 
     /// Serialized open.
     pub async fn open(&self) -> Result<(), String> {
+        self.open_with(false).await
+    }
+
+    /// Serialized `open({ join })`: a device that pairing has just linked opens the account as a
+    /// joiner, never as its founder.
+    pub async fn open_with(&self, join: bool) -> Result<(), String> {
         let _guard = self.lifecycle.lock().await;
-        self.open_unlocked().await
+        self.open_unlocked(join).await
     }
 
     /// Called when the vault locks: closes the Account Sync store & Autobee immediately.

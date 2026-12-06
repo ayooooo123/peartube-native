@@ -519,6 +519,8 @@ pub enum ParsedUri {
         lan_host: String,
         #[serde(rename = "lanPort")]
         lan_port: u16,
+        /// `candidate` for a `?m=c` (or `?mode=candidate`) QR link, else `inviter`.
+        mode: String,
     },
 }
 
@@ -762,11 +764,15 @@ fn parse_pair(body: &str, q: &Query) -> Result<ParsedUri, UriError> {
             lan_port = port_num as u16;
         }
     }
+    let candidate =
+        q.get("m").is_some_and(|m| m == "c") || q.get("mode").is_some_and(|m| m == "candidate");
+    let mode = if candidate { "candidate" } else { "inviter" };
     Ok(ParsedUri::Pair {
         token: token.to_owned(),
         peer_key,
         lan_host,
         lan_port,
+        mode: mode.to_owned(),
     })
 }
 

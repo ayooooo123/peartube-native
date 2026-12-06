@@ -501,7 +501,7 @@ pub(crate) fn js_number(text: &str) -> f64 {
 }
 
 /// `path.join` for a trackers folder: dot segments and duplicate slashes collapse.
-fn join(base: &str, name: &str) -> String {
+pub(crate) fn join(base: &str, name: &str) -> String {
     let raw = match (base.is_empty(), name.is_empty()) {
         (true, true) => return ".".to_owned(),
         (true, false) => name.to_owned(),

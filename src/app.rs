@@ -26,7 +26,8 @@ use crate::node::Node;
 use crate::node::api::{
     AccountDeleteResult, AccountPutResult, AccountState, AccountSyncStatus, ApiServer,
     CacheCleared, Cast, CastFactory, CastOptions, CastStatus, Claim, Clock, DiscoveredSource,
-    Epoch, FollowedSource, Identity, LanFactory, NodeFactory, OkResult, OpenUri, PairApproveResult,
+    EnsuredVault, Epoch, FollowedSource, Identity, LanFactory, MigrateOptions, MigrateResult,
+    NodeFactory, OkResult, OpenUri, PairAcceptOptions, PairAcceptResult, PairApproveResult,
     PairDenyResult, PairJoinOptions, PairJoinResult, PairStartOptions, PairStatus, PublicVaultSlot,
     ReceiverStart, Reciprocity, RecoveryPhrase, Rename, Revoke, Route, Routes, Source, SourceSpec,
     Status, Swarm, VaultRemoveSlotResult, VaultSealPendingResult, VaultSetupResult, VaultStatus,
@@ -50,6 +51,25 @@ const UPDATE_SLOW_MS: u64 = 1_500;
 const UPDATE_FAST_MS: u64 = 200;
 /// A change this soon after the last event was part of the same burst.
 const UPDATE_QUIET_MS: u64 = 3_000;
+
+/// `resolveSingleStore(opts, trackersDir, defaultFolder)`: a node folder with no store of its own
+/// opens the platform's default folder when that folder has a store, so a device that links keeps
+/// the store its guest channel wrote.
+fn resolve_single_store(storage: &str, trackers_dir: &str, default_folder: &str) -> String {
+    if trackers_dir.is_empty() || default_folder.is_empty() || default_folder == "." {
+        return storage.to_owned();
+    }
+    if std::path::Path::new(storage).join("corestore").exists() {
+        return storage.to_owned();
+    }
+    let primary = app_settings::join(trackers_dir, default_folder);
+    if std::path::Path::new(&primary).join("corestore").exists() {
+        primary
+    } else {
+        storage.to_owned()
+    }
+}
+
 /// Leave room for memtables, metadata and simultaneous old/new blobs during GC.
 fn receiver_memory_bytes(meminfo: &str) -> u64 {
     let kib = |key: &str| {
@@ -110,6 +130,8 @@ pub struct StartRequest {
     pub vault_key: Option<String>,
     pub master_seed: Option<String>,
     pub use_receiver_key: Option<Value>,
+    /// A throwaway channel that saves no seed (a TV before it links).
+    pub guest: Option<Value>,
 }
 
 /// `normalizeSettings`: the settings form, and whether it must name a channel.
@@ -191,11 +213,39 @@ pub struct AccountDeleteRequest {
     pub key: String,
 }
 
-/// `pairApprove` and `pairDeny`.
+/// `pairApprove` and `pairDeny`; `reason` is the deny reason (`denied`).
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct PairRequestIdRequest {
     pub request_id: String,
+    pub reason: Option<String>,
+}
+
+/// `pairCancel`: the reason both screens show (`cancelled`).
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PairCancelRequest {
+    pub reason: Option<String>,
+}
+
+/// `migrateLocalLibrary`: extra legacy folders; `cleanupGhosts` and `force` are read as JS
+/// truthiness, and an absent `cleanupGhosts` is `true`.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct MigrateLocalLibraryRequest {
+    pub legacy_dirs: Vec<String>,
+    pub cleanup_ghosts: Value,
+    pub force: Value,
+}
+
+impl Default for MigrateLocalLibraryRequest {
+    fn default() -> Self {
+        Self {
+            legacy_dirs: Vec::new(),
+            cleanup_ghosts: Value::Bool(true),
+            force: Value::Bool(false),
+        }
+    }
 }
 
 /// `generateRecoveryPhrase`.
@@ -261,6 +311,7 @@ pub struct ReceiverStartRequest {
     pub settings: Option<Value>,
     pub vault_key: Option<String>,
     pub master_seed: Option<String>,
+    pub guest: Option<Value>,
 }
 
 /// `openUri`: every link an app can paste.
@@ -417,6 +468,10 @@ where
     stream_server: bool,
     /// Parks the node's store on the suspension thread, in order with the host's resume.
     parker: Parker,
+    /// `lastTrackersDir` and `lastDefaultFolder`: where the last `start` looked, for the legacy
+    /// folders that `migrateLocalLibrary` checks.
+    last_trackers_dir: Option<String>,
+    last_default_folder: Option<String>,
 }
 
 impl<N, F, C, L, A, K> App<N, F, C, L, A, K>
@@ -474,6 +529,8 @@ where
             was_transferring: false,
             stream_server: true,
             parker,
+            last_trackers_dir: None,
+            last_default_folder: None,
         };
         app.schedule(LAN_POLL_MS, Timer::LanPoll);
         app.schedule(TRAFFIC_POLL_MS, Timer::TrafficPoll);
@@ -852,6 +909,24 @@ where
                 }
             }
         });
+        let pair_event_events = self.events.clone();
+        let mut on_pair_event = node.on_pair_event();
+        tokio::spawn(async move {
+            loop {
+                match on_pair_event.recv().await {
+                    Ok(pair_event) => {
+                        if pair_event_events
+                            .send(AppEvent::PairEvent { pair_event })
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                }
+            }
+        });
         // `attachNode`: a suspend that came while the node was opening suspends it too.
         if self.is_suspended() {
             self.suspend_node(&node).await;
@@ -955,12 +1030,16 @@ where
         // on a 4K film against a 1.5 GB budget, while the disk store held 323–325 MB and played the
         // same (2026-11-21). `memoryCacheBytes` still caps each cast's read-ahead window from the
         // memory budget.
+        let guest = request
+            .and_then(|req| req.guest.as_ref())
+            .is_some_and(app_settings::js_truthy);
         let mut options = json!({
             "storage": peer_dir, "worklet": true, "storageWal": false,
             "streamServer": self.stream_server,
             "memoryCacheBytes": live_bytes,
             "masterSeed": master_seed,
             "vaultKey": vault_key,
+            "guest": guest,
         });
         if let Some(obj) = options.as_object_mut() {
             if let Some(key_pair) = key_pair {
@@ -1117,6 +1196,10 @@ where
             };
             options.join = true;
         }
+        let storage = resolve_single_store(&options.storage, trackers_dir, default_folder);
+        self.last_trackers_dir = Some(trackers_dir.to_owned()).filter(|dir| !dir.is_empty());
+        self.last_default_folder = Some(default_folder.to_owned()).filter(|dir| !dir.is_empty());
+        let guest = request.guest.as_ref().is_some_and(app_settings::js_truthy);
         let vault_key = request.vault_key.filter(|k| !k.is_empty());
         let use_receiver_key = request
             .use_receiver_key
@@ -1132,13 +1215,14 @@ where
         };
         self.last_settings = Some(settings);
         let mut node_cfg = json!({
-            "storage": options.storage,
+            "storage": storage,
             "tracker": options.tracker,
             "mnemonic": options.mnemonic,
             "masterSeed": master_seed,
             "vaultKey": vault_key,
             "join": options.join,
             "found": found,
+            "guest": guest,
             "sources": options.sources,
             "relayThrough": options.relay_through,
             "bootstrap": options.bootstrap,
@@ -1333,6 +1417,14 @@ where
             .map_err(|error| error.to_string())
     }
 
+    /// `ensureVault`: an identity with no vault on disk (a guest) gets one.
+    pub async fn ensure_vault(&mut self) -> Result<EnsuredVault, String> {
+        let node = self.current()?;
+        let res = node.ensure_vault().await.map_err(String::from)?;
+        self.update();
+        Ok(res)
+    }
+
     /// `vaultStatus`.
     pub async fn vault_status(&mut self) -> Result<VaultStatus, String> {
         let node = self.current()?;
@@ -1442,13 +1534,14 @@ where
     /// `pairStart`.
     pub async fn pair_start(&mut self, request: PairStartOptions) -> Result<PairStatus, String> {
         let node = self.current()?;
-        node.pair_start(request).await
+        node.pair_start(request).await.map_err(String::from)
     }
 
     /// `pairCancel`.
-    pub async fn pair_cancel(&mut self) -> Result<PairStatus, String> {
+    pub async fn pair_cancel(&mut self, request: PairCancelRequest) -> Result<PairStatus, String> {
         let node = self.current()?;
-        Ok(node.pair_cancel().await)
+        let reason = request.reason.as_deref().unwrap_or("cancelled");
+        Ok(node.pair_cancel(reason).await)
     }
 
     /// `pairStatus`.
@@ -1463,7 +1556,9 @@ where
         request: PairRequestIdRequest,
     ) -> Result<PairApproveResult, String> {
         let node = self.current()?;
-        node.pair_approve(&request.request_id).await
+        node.pair_approve(&request.request_id)
+            .await
+            .map_err(String::from)
     }
 
     /// `pairDeny`.
@@ -1472,13 +1567,57 @@ where
         request: PairRequestIdRequest,
     ) -> Result<PairDenyResult, String> {
         let node = self.current()?;
-        node.pair_deny(&request.request_id).await
+        let reason = request.reason.as_deref().unwrap_or("denied");
+        node.pair_deny(&request.request_id, reason)
+            .await
+            .map_err(String::from)
     }
 
     /// `pairJoin`.
     pub async fn pair_join(&mut self, request: PairJoinOptions) -> Result<PairJoinResult, String> {
         let node = self.current()?;
         node.pair_join(request).await
+    }
+
+    /// `pairAccept`: the phone read the TV's candidate QR.
+    pub async fn pair_accept(
+        &mut self,
+        request: PairAcceptOptions,
+    ) -> Result<PairAcceptResult, String> {
+        let node = self.current()?;
+        node.pair_accept(request).await.map_err(String::from)
+    }
+
+    /// `migrateLocalLibrary`, with `defaultLegacyDirs(lastTrackersDir, lastDefaultFolder, legacyDirs)`.
+    pub async fn migrate_local_library(
+        &mut self,
+        request: MigrateLocalLibraryRequest,
+    ) -> Result<MigrateResult, String> {
+        let node = self.current()?;
+        let mut legacy_dirs = request.legacy_dirs;
+        if let Some(trackers_dir) = self.last_trackers_dir.as_deref() {
+            if let Some(folder) = self
+                .last_default_folder
+                .as_deref()
+                .filter(|folder| *folder != ".")
+            {
+                legacy_dirs.push(app_settings::join(trackers_dir, folder));
+            }
+            for folder in ["default", "channels-v2", "linked"] {
+                legacy_dirs.push(app_settings::join(trackers_dir, folder));
+            }
+        }
+        let res = node
+            .migrate_local_library(MigrateOptions {
+                legacy_dirs,
+                cleanup_ghosts: app_settings::js_truthy(&request.cleanup_ghosts),
+                force: app_settings::js_truthy(&request.force),
+            })
+            .await?;
+        if res.migrated > 0 || !res.cleaned_sources.is_empty() {
+            self.update();
+        }
+        Ok(res)
     }
 
     /// `generateRecoveryPhrase`: generates a show-once 12/24-word recovery phrase without storing it.
@@ -1789,6 +1928,7 @@ pub(crate) fn idle_status() -> Status {
         up_bps: zero(),
     };
     Status {
+        guest: false,
         tracker: String::new(),
         channel: String::new(),
         writer: String::new(),
@@ -2666,6 +2806,7 @@ mod suspend_tests {
                             settings: Some(json!({ "lanDiscovery": false })),
                             vault_key: None,
                             master_seed: None,
+                            guest: None,
                         })
                         .await?;
                     let st = app.status().await?;

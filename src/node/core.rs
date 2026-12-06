@@ -321,6 +321,10 @@ impl IdentityChannel for ChannelHandle {
         self.require().list_writers().await
     }
 
+    fn is_guest(&self) -> bool {
+        self.get().is_some_and(|channel| channel.is_guest())
+    }
+
     fn update(&mut self) {
         if let Some(channel) = self.get() {
             channel.changed();
@@ -554,6 +558,8 @@ pub struct Shared {
     pub blob_server_init: tokio::sync::Mutex<()>,
     pub stream_addr: std::net::SocketAddr,
     pub stream_window: u64,
+    /// `migrateLocalLibrary`'s `inflight` run.
+    pub migrate_inflight: Mutex<Option<super::migrate::MigrateRun>>,
 }
 
 impl Shared {
@@ -566,7 +572,16 @@ impl Shared {
         *slot = identity.id_vault().cloned();
         self.vault_locked
             .store(identity.is_vault_locked(), Ordering::Release);
-        *lock(&self.founded_key) = identity.founded_key().to_owned();
+        // What Account Sync reads: `foundedKey() || vaultMetadata()?.founded || ''`.
+        let founded = identity.founded_key();
+        *lock(&self.founded_key) = if founded.is_empty() {
+            identity
+                .vault_metadata()
+                .map(|meta| meta.founded)
+                .unwrap_or_default()
+        } else {
+            founded.to_owned()
+        };
         *lock(&self.access_keys) = identity.access_keys().clone();
     }
 
@@ -872,17 +887,29 @@ impl CoreNode {
         let vault_channel = lock(&self.inner.vault)
             .as_ref()
             .map(|vault| vault.channel_key.clone());
+        // A guest shows no channel and no primary source, and is never writable.
+        let guest = channel.is_guest();
+        let mut sources = self.list_sources_value();
+        if guest {
+            sources.retain(|source| !source.primary);
+        }
         Status {
-            tracker: if channel.use_primary() || channel.has_entries() {
+            guest,
+            tracker: if !guest && (channel.use_primary() || channel.has_entries()) {
                 channel.primary_key()
             } else {
                 String::new()
             },
-            channel: channel.primary_key(),
+            channel: if guest {
+                String::new()
+            } else {
+                channel.primary_key()
+            },
             writer: writer_hex.clone(),
-            writable: channel.writable()
-                || writer_hex == channel.primary_key()
-                || vault_channel.as_deref() == Some(channel.primary_key().as_str()),
+            writable: !guest
+                && (channel.writable()
+                    || writer_hex == channel.primary_key()
+                    || vault_channel.as_deref() == Some(channel.primary_key().as_str())),
             blobs: hex(&blobs.blobs_key()),
             blob_bytes,
             cached_bytes,
@@ -900,7 +927,7 @@ impl CoreNode {
             inflight_blocks: blobs.inflight_blocks().await,
             rtt: serde_json::Number::from(sample.rtt),
             retransmits: sample.retransmits,
-            sources: self.list_sources_value(),
+            sources,
             reciprocity: Reciprocity {
                 tier,
                 seeded_bytes: blob_bytes + cached_bytes,
@@ -1290,6 +1317,7 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
         blob_server_init: tokio::sync::Mutex::new(()),
         stream_addr,
         stream_window,
+        migrate_inflight: Mutex::new(None),
     });
     let node = Arc::new(CoreNode {
         inner: shared.clone(),
@@ -1301,6 +1329,7 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
         *lock(&shared.changes) = Some(sender);
     }
 
+    let guest_opt = options.get("guest").is_some_and(js_truthy);
     let identity = IdentityStore::new(IdentityContext {
         storage: PathBuf::from(&storage_path),
         mnemonic: options
@@ -1315,6 +1344,7 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
             .get("vaultKey")
             .and_then(Value::as_str)
             .map(|text| text.to_owned()),
+        guest: guest_opt,
         channel: handle.clone(),
     })?;
     {
@@ -1348,7 +1378,22 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
         })
         .unwrap_or_default();
 
-    let legacy_ns = shared.storage.store().namespace("tracker");
+    // `isGuest`: a TV booted with no account opens a throwaway local Autobee in `channel:guest`.
+    // It never mints a seed or a founder and never reads the legacy `tracker` namespace.
+    let is_guest = guest_opt
+        && tracker_opt.is_none()
+        && shared
+            .identity
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(IdentityStore::is_guest);
+
+    let legacy_ns = if is_guest {
+        shared.storage.store().namespace("channel:guest")
+    } else {
+        shared.storage.store().namespace("tracker")
+    };
     let (has_pre_mnemonic_local, ref_hex, legacy_local_hex) = {
         let mut opts = corestore::GetOptions::name("local".as_bytes());
         opts.inactive = true;
@@ -1367,7 +1412,7 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
     let mut founder = None;
     let mut founder_channel: Option<[u8; 32]> = None;
     let mut target_key: Option<[u8; 32]> = tracker_opt.as_deref().and_then(parse_hex32);
-    {
+    if !is_guest {
         let mut guard = shared.identity.lock().await;
         let identity = guard.as_mut().expect("identity constructed");
         if !join_opt
@@ -1574,6 +1619,7 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
         Some(replication.clone()),
     )
     .await?;
+    channel.set_guest(is_guest);
     replication.register_topic(
         hypercore::crypto::discovery_key(&channel.auto().key),
         &primary_scope,
@@ -1584,10 +1630,10 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
     {
         let mut guard = shared.identity.lock().await;
         let identity = guard.as_mut().expect("identity constructed");
-        if channel.writable() && identity.founded_key().is_empty() {
+        if !is_guest && channel.writable() && identity.founded_key().is_empty() {
             identity.mark_founded(&primary_hex);
         }
-        if identity.is_dirty() {
+        if !is_guest && identity.is_dirty() {
             let _ = identity.save_identity();
         }
         shared.refresh_from(identity);
@@ -1596,10 +1642,10 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
     *lock(&channel_slot) = Some(channel.clone());
     let _ = shared.channel.set(channel.clone());
     channel.set_authority(Arc::new(Authority(weak.clone())));
-    // `usePrimaryChannel = Boolean(targetKey) || initialSources.length === 0`
-    channel.set_use_primary(target_key.is_some() || initial_sources.is_empty());
+    // `usePrimaryChannel = !isGuest && (Boolean(targetKey) || initialSources.length === 0)`
+    channel.set_use_primary(!is_guest && (target_key.is_some() || initial_sources.is_empty()));
 
-    if target_key.is_none() && channel.local_length() == 0 && channel.writable() {
+    if !is_guest && target_key.is_none() && channel.local_length() == 0 && channel.writable() {
         let owner = lock(&shared.vault)
             .as_ref()
             .map(|vault| vault.owner_public_key.clone());
@@ -1619,7 +1665,10 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
             .as_ref()
             .is_some_and(|identity| identity.founded_key() == primary_hex)
     };
-    if channel.writable() && founded_here && channel.view_get_timeout(b"meta/owner").await.is_none()
+    if !is_guest
+        && channel.writable()
+        && founded_here
+        && channel.view_get_timeout(b"meta/owner").await.is_none()
     {
         let owner = lock(&shared.vault)
             .as_ref()
@@ -2077,6 +2126,12 @@ impl PairHost for PairHostImpl {
             .unwrap_or([0u8; 32])
     }
 
+    fn is_guest(&self) -> bool {
+        self.0
+            .upgrade()
+            .is_some_and(|shared| shared.channel.get().is_some_and(|ch| ch.is_guest()))
+    }
+
     fn grant_writer(
         &self,
         writer: String,
@@ -2143,6 +2198,77 @@ impl PairHost for PairHostImpl {
             let _ = account.open().await;
             let _ = account.claim_device(&alias).await;
             shared.record_self_device_link(&alias).await;
+        })
+    }
+
+    fn begin_seed_switch(
+        &self,
+    ) -> futures_util::future::BoxFuture<'static, Result<crate::identity::SeedSwitch, String>> {
+        let weak = self.0.clone();
+        Box::pin(async move {
+            let shared = weak.upgrade().ok_or_else(|| "Node closed".to_owned())?;
+            let guard = shared.identity.lock().await;
+            let identity = guard
+                .as_ref()
+                .ok_or_else(|| "Identity unavailable".to_owned())?;
+            identity.begin_seed_switch().map_err(|e| e.to_string())
+        })
+    }
+
+    fn switch_master_seed(
+        &self,
+        mut seed_hex: String,
+    ) -> futures_util::future::BoxFuture<'static, Result<(), String>> {
+        let weak = self.0.clone();
+        Box::pin(async move {
+            let res = async {
+                let shared = weak.upgrade().ok_or_else(|| "Node closed".to_owned())?;
+                let mut guard = shared.identity.lock().await;
+                let identity = guard
+                    .as_mut()
+                    .ok_or_else(|| "Identity unavailable".to_owned())?;
+                identity
+                    .switch_master_seed(&seed_hex)
+                    .map_err(|e| e.to_string())?;
+                shared.refresh_from(identity);
+                Ok::<(), String>(())
+            }
+            .await;
+            zeroize::Zeroize::zeroize(&mut seed_hex);
+            res
+        })
+    }
+
+    fn rollback_seed_switch(
+        &self,
+        snapshot: crate::identity::SeedSwitch,
+    ) -> futures_util::future::BoxFuture<'static, ()> {
+        let weak = self.0.clone();
+        Box::pin(async move {
+            let Some(shared) = weak.upgrade() else {
+                return;
+            };
+            let mut guard = shared.identity.lock().await;
+            if let Some(identity) = guard.as_mut() {
+                let _ = identity.rollback_seed_switch(snapshot);
+                shared.refresh_from(identity);
+            }
+        })
+    }
+
+    fn open_account_join(
+        &self,
+    ) -> futures_util::future::BoxFuture<'static, Result<Option<String>, String>> {
+        let weak = self.0.clone();
+        Box::pin(async move {
+            let Some(account) = weak
+                .upgrade()
+                .and_then(|shared| shared.account.get().cloned())
+            else {
+                return Ok(None);
+            };
+            account.open_with(true).await?;
+            Ok(Some(account.status().await.account_key))
         })
     }
 
@@ -3134,6 +3260,36 @@ impl Node for CoreNode {
         serde_json::from_value(value).map_err(|error| NodeError(error.to_string()))
     }
 
+    async fn ensure_vault(&self) -> Result<EnsuredVault, CodedError> {
+        let (channel_key, account_key, owner_public_key) = {
+            let mut guard = self.inner.identity.lock().await;
+            let identity = guard
+                .as_mut()
+                .ok_or_else(|| CodedError::new("Identity unavailable"))?;
+            let keys = match identity.ensure_vault_persisted() {
+                Ok(vault) => (
+                    vault.channel_key.clone(),
+                    vault.account_key.clone(),
+                    vault.owner_public_key.clone(),
+                ),
+                Err(error) if error.message() == "vault_locked" => {
+                    return Err(CodedError::vault_locked());
+                }
+                Err(error) => return Err(CodedError::new(error.message())),
+            };
+            self.inner.refresh_from(identity);
+            keys
+        };
+        let channel = self.channel();
+        let reopen_needed = channel.is_guest() || channel.primary_key() != channel_key;
+        Ok(EnsuredVault {
+            channel_key,
+            account_key,
+            owner_public_key,
+            reopen_needed,
+        })
+    }
+
     async fn vault_status(&self) -> VaultStatus {
         let guard = self.inner.identity.lock().await;
         guard.as_ref().expect("identity constructed").vault_status()
@@ -3190,6 +3346,9 @@ impl Node for CoreNode {
         };
         if let Some(account) = self.inner.account.get() {
             account.on_vault_lock().await;
+        }
+        if let Some(pairing) = self.inner.pairing.get() {
+            pairing.on_vault_lock();
         }
         st
     }
@@ -3267,16 +3426,16 @@ impl Node for CoreNode {
         self.inner.vault_unlocks.subscribe()
     }
 
-    async fn pair_start(&self, opts: PairStartOptions) -> Result<PairStatus, String> {
+    async fn pair_start(&self, opts: PairStartOptions) -> Result<PairStatus, CodedError> {
         match self.inner.pairing.get() {
             Some(pairing) => pairing.start(opts),
-            None => Err("Device pairing is not available".to_owned()),
+            None => Err(CodedError::new("Device pairing is not available")),
         }
     }
 
-    async fn pair_cancel(&self) -> PairStatus {
+    async fn pair_cancel(&self, reason: &str) -> PairStatus {
         match self.inner.pairing.get() {
-            Some(pairing) => pairing.cancel(),
+            Some(pairing) => pairing.cancel(reason),
             None => PairStatus::default(),
         }
     }
@@ -3288,17 +3447,28 @@ impl Node for CoreNode {
         }
     }
 
-    async fn pair_approve(&self, request_id: &str) -> Result<PairApproveResult, String> {
+    async fn pair_approve(&self, request_id: &str) -> Result<PairApproveResult, CodedError> {
         match self.inner.pairing.get() {
             Some(pairing) => pairing.approve(request_id).await,
-            None => Err("Device pairing is not available".to_owned()),
+            None => Err(CodedError::new("Device pairing is not available")),
         }
     }
 
-    async fn pair_deny(&self, request_id: &str) -> Result<PairDenyResult, String> {
+    async fn pair_deny(
+        &self,
+        request_id: &str,
+        reason: &str,
+    ) -> Result<PairDenyResult, CodedError> {
         match self.inner.pairing.get() {
-            Some(pairing) => pairing.deny(request_id),
-            None => Err("Device pairing is not available".to_owned()),
+            Some(pairing) => pairing.deny(request_id, reason),
+            None => Err(CodedError::new("Device pairing is not available")),
+        }
+    }
+
+    async fn pair_accept(&self, opts: PairAcceptOptions) -> Result<PairAcceptResult, CodedError> {
+        match self.inner.pairing.get() {
+            Some(pairing) => pairing.accept(opts).await,
+            None => Err(CodedError::new("Device pairing is not available")),
         }
     }
 
@@ -3315,6 +3485,18 @@ impl Node for CoreNode {
             .get()
             .map(|pairing| pairing.onchange())
             .unwrap_or_else(|| watch::channel(0u64).1)
+    }
+
+    fn on_pair_event(&self) -> tokio::sync::broadcast::Receiver<Value> {
+        self.inner
+            .pairing
+            .get()
+            .map(|pairing| pairing.on_event())
+            .unwrap_or_else(|| tokio::sync::broadcast::channel(1).1)
+    }
+
+    async fn migrate_local_library(&self, opts: MigrateOptions) -> Result<MigrateResult, String> {
+        super::migrate::migrate_local_library(Arc::clone(&self.inner), opts).await
     }
 
     async fn grant_writer(

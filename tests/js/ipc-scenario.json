@@ -9,6 +9,7 @@
     "apiPort": 45001,
     "lanKey": { "publicKey": "pk", "secretKey": "sk" },
     "status": {
+      "guest": false,
       "tracker": "trk:one",
       "channel": "chan:one",
       "writer": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -70,9 +71,11 @@
     "focus": true,
     "identity": {
       "channel": "chan:one",
+      "founded": "chan:one",
       "writer": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       "role": "owner",
       "writable": true,
+      "guest": false,
       "mnemonicSet": true,
       "writers": [
         { "key": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "role": "owner", "alias": "Mine", "self": true }

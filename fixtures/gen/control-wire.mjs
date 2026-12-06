@@ -3,7 +3,8 @@ import assert from 'node:assert/strict'
 import { load } from './app.mjs'
 
 const { encode, decode } = await load('spec/hyperschema/index.js')
-const { SEARCH, CAST, GUARD } = await load('spec/protocols.js')
+const { SEARCH, CAST, GUARD, PAIR_CANDIDATE } = await load('spec/protocols.js')
+const pairing = await load('src/pairing.js')
 const max = Number.MAX_SAFE_INTEGER
 const zero = n => Buffer.alloc(n)
 const fixed = n => Buffer.from(Array.from({ length: n }, (_, i) => i))
@@ -51,4 +52,37 @@ add('guard-open', { routeToken: fixed(32), udxId: 0 })
 add('guard-ready', { status: 2, udxId: 0 })
 const dead = add('guard-circuit-dead', { udxId: 42 })
 for (const [kind, op, id, value] of [[0, 0, 7, hello], [1, 0, 7, ack], [2, 0, 7, err], [3, 11, 0, dead]]) add('frame', { kind, op, id, value })
-console.log(JSON.stringify({ cases, protocols: [SEARCH, CAST, GUARD] }, null, 2))
+// peartube/pair-candidate/v1: every message, the refusals (flags word 0), and each field cap at its
+// limit and one byte over. The caps are handler checks, so values over them still encode.
+const name = bytes => 'n'.repeat(bytes & 1) + 'é'.repeat(bytes >> 1)
+const sid = fixed(16)
+const offer = { sessionId: sid, ownerPub: fixed(32), nonceOCommit: zero(32), mac: fixed(32), phoneName: 'Owner Phone' }
+add('pair-candidate-offer', offer)
+add('pair-candidate-offer', { ...offer, phoneName: name(128) })
+add('pair-candidate-offer', { ...offer, phoneName: name(129) })
+const offerAck = { accepted: true, nonceC: fixed(32), mac: zero(32), deviceName: 'Living Room TV', error: '' }
+const refused = { accepted: false, nonceC: zero(32), mac: zero(32), deviceName: '', error: 'offer_limit_exceeded' }
+add('pair-candidate-offer-ack', offerAck)
+add('pair-candidate-offer-ack', refused)
+add('pair-candidate-offer-ack', { ...offerAck, deviceName: name(128) })
+add('pair-candidate-offer-ack', { ...offerAck, deviceName: name(129) })
+add('pair-candidate-offer-ack', { ...refused, error: name(256) })
+add('pair-candidate-offer-ack', { ...refused, error: name(257) })
+add('pair-candidate-reveal', { sessionId: sid, nonceO: fixed(32) })
+add('pair-candidate-reveal-ack', { ok: true, error: '' })
+add('pair-candidate-reveal-ack', { ok: false, error: 'commit_mismatch' })
+add('pair-candidate-reveal-ack', { ok: false, error: name(257) })
+add('pair-candidate-deliver', { sessionId: sid, nonce: fixed(24), ciphertext: x })
+add('pair-candidate-deliver', { sessionId: sid, nonce: fixed(24), ciphertext: zero(4096) })
+add('pair-candidate-deliver', { sessionId: sid, nonce: fixed(24), ciphertext: zero(4097) })
+add('pair-candidate-result', { linked: true, reason: '', rolledBack: false })
+add('pair-candidate-result', { linked: false, reason: 'channel_mismatch', rolledBack: true })
+add('pair-candidate-result', { linked: false, reason: name(257), rolledBack: false })
+// The app cuts a long result reason with capUtf8Bytes instead of refusing it.
+const pairCandidateCaps = {
+  maxNameBytes: pairing.PAIR_CANDIDATE_MAX_NAME_BYTES,
+  maxErrorBytes: pairing.PAIR_CANDIDATE_MAX_ERROR_BYTES,
+  maxCiphertextBytes: pairing.PAIR_CANDIDATE_MAX_CIPHERTEXT_BYTES,
+  cappedReason: pairing.capUtf8Bytes(name(257), pairing.PAIR_CANDIDATE_MAX_ERROR_BYTES)
+}
+console.log(JSON.stringify({ cases, protocols: [SEARCH, CAST, GUARD, PAIR_CANDIDATE], pairCandidateCaps }, null, 2))

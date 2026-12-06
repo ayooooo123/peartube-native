@@ -11,7 +11,9 @@ use serde_json::Value;
 use crate::app::{App, AppEvent};
 use crate::ipc::{self, Incoming};
 use crate::node::Node;
-use crate::node::api::{ApiServer, CastFactory, Clock, LanFactory, NodeFactory, SourceSpec};
+use crate::node::api::{
+    ApiServer, CastFactory, Clock, LanFactory, NodeFactory, PairAcceptOptions, SourceSpec,
+};
 
 /// Handle one input line; answers with the response line when the input was a request.
 ///
@@ -76,6 +78,7 @@ where
         "removeSource" => value(app.remove_source(decode(params)?).await),
         "remove" => value(app.remove_entry(decode(params)?).await),
         "identity" => value(app.identity(decode(params)?).await),
+        "ensureVault" => value(app.ensure_vault().await),
         "vaultStatus" => value(app.vault_status().await),
         "vaultSetup" => value(app.vault_setup(params).await),
         "vaultUnlock" => value(app.vault_unlock(params).await),
@@ -88,11 +91,16 @@ where
         "accountPut" => value(app.account_put(decode(params)?).await),
         "accountDelete" => value(app.account_delete(decode(params)?).await),
         "pairStart" => value(app.pair_start(decode(params)?).await),
-        "pairCancel" => value(app.pair_cancel().await),
+        "pairCancel" => value(app.pair_cancel(decode(params)?).await),
         "pairStatus" => value(app.pair_status().await),
         "pairApprove" => value(app.pair_approve(decode(params)?).await),
         "pairDeny" => value(app.pair_deny(decode(params)?).await),
         "pairJoin" => value(app.pair_join(decode(params)?).await),
+        "pairAccept" => value(
+            app.pair_accept(PairAcceptOptions::from_value(&params))
+                .await,
+        ),
+        "migrateLocalLibrary" => value(app.migrate_local_library(decode(params)?).await),
         "generateRecoveryPhrase" => value(app.generate_recovery_phrase(decode(params)?).await),
         "claimDevice" => value(app.claim_device(decode(params)?).await),
         "revokeWriter" => value(app.revoke_writer(decode(params)?).await),
