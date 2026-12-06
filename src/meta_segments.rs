@@ -679,142 +679,247 @@ fn parse_strict_safe_uint(val: &Value) -> Option<u64> {
     Some(f as u64)
 }
 
-fn parse_optional_strict_bool(
+fn parse_non_contradictory_alias<T, F>(
     obj: &Map<String, Value>,
-    camel: &str,
-    snake: &str,
-) -> Result<bool, ()> {
-    let Some(val) = obj.get(camel).or_else(|| obj.get(snake)) else {
-        return Ok(false);
-    };
-    val.as_bool().ok_or(())
+    primary: &str,
+    alias: &str,
+    parse: F,
+) -> Result<Option<T>, ()>
+where
+    T: PartialEq,
+    F: Fn(&Value) -> Result<T, ()>,
+{
+    match (obj.get(primary), obj.get(alias)) {
+        (None, None) => Ok(None),
+        (Some(v), None) | (None, Some(v)) => parse(v).map(Some),
+        (Some(v1), Some(v2)) => {
+            let a = parse(v1)?;
+            let b = parse(v2)?;
+            if a == b { Ok(Some(a)) } else { Err(()) }
+        }
+    }
 }
 
-fn parse_optional_strict_span(
-    obj: &Map<String, Value>,
-    camel: &str,
-    snake: &str,
-) -> Result<Option<SegmentWindow>, ()> {
-    let Some(val) = obj.get(camel).or_else(|| obj.get(snake)) else {
-        return Ok(None);
-    };
+fn parse_upstream_span_value(val: &Value) -> Result<Option<SegmentWindow>, ()> {
     if val.is_null() {
         return Ok(None);
     }
     normalize_segment_span(val).map(Some).ok_or(())
 }
 
-/// Normalizes a single `{ startMs/start_ms, endMs/end_ms }` span matching JS `normalizeSegmentSpan`.
+fn parse_strict_wire_span_field(
+    obj: &Map<String, Value>,
+    key: &str,
+) -> Result<Option<SegmentWindow>, ()> {
+    let val = obj.get(key).ok_or(())?;
+    if val.is_null() {
+        return Ok(None);
+    }
+    let span = val.as_object().ok_or(())?;
+    let start_ms = span
+        .get("startMs")
+        .and_then(parse_strict_safe_uint)
+        .ok_or(())?;
+    let end_ms = span
+        .get("endMs")
+        .and_then(parse_strict_safe_uint)
+        .ok_or(())?;
+    if start_ms >= end_ms || end_ms > MAX_SEGMENT_MS {
+        return Err(());
+    }
+    Ok(Some(SegmentWindow { start_ms, end_ms }))
+}
+
+fn parse_required_wire_bool(obj: &Map<String, Value>, key: &str) -> Result<bool, ()> {
+    obj.get(key).and_then(Value::as_bool).ok_or(())
+}
+
+fn parse_upstream_ms_bound(val: &Value) -> Result<u64, ()> {
+    let f = val.as_f64().ok_or(())?;
+    if !f.is_finite() || f < 0.0 || f > MAX_SEGMENT_MS as f64 {
+        return Err(());
+    }
+    let rounded = f.round() as u64;
+    if rounded > MAX_SEGMENT_MS {
+        return Err(());
+    }
+    Ok(rounded)
+}
+
+/// Normalizes a single `{ startMs/start_ms, endMs/end_ms }` upstream span matching JS `normalizeSegmentSpan`.
 pub fn normalize_segment_span(raw: &Value) -> Option<SegmentWindow> {
     let obj = raw.as_object()?;
-    let start_val = obj.get("startMs").or_else(|| obj.get("start_ms"))?;
-    let end_val = obj.get("endMs").or_else(|| obj.get("end_ms"))?;
-    let raw_start = start_val.as_f64()?;
-    let raw_end = end_val.as_f64()?;
-    if !raw_start.is_finite() || !raw_end.is_finite() {
-        return None;
-    }
-    if raw_start < 0.0 || raw_end > MAX_SEGMENT_MS as f64 {
-        return None;
-    }
-    let start_ms = raw_start.round() as u64;
-    let end_ms = raw_end.round() as u64;
+    let start_ms =
+        parse_non_contradictory_alias(obj, "startMs", "start_ms", parse_upstream_ms_bound)
+            .ok()??;
+    let end_ms =
+        parse_non_contradictory_alias(obj, "endMs", "end_ms", parse_upstream_ms_bound).ok()??;
     if start_ms >= end_ms || end_ms > MAX_SEGMENT_MS {
         return None;
     }
     Some(SegmentWindow { start_ms, end_ms })
 }
 
-fn check_upstream_identity(obj: &Map<String, Value>, query: &SegmentsQuery) -> bool {
-    if let Some(id_val) = obj.get("imdb_id").or_else(|| obj.get("imdbId"))
-        && !id_val.is_null()
-    {
-        let Some(resp_id) = id_val.as_str() else {
-            return false;
-        };
-        let clean = resp_id.trim();
-        if clean.is_empty() || !clean.eq_ignore_ascii_case(&query.imdb_id) {
-            return false;
+struct UpstreamIdentityPresence {
+    has_imdb: bool,
+    has_media_type: bool,
+    has_is_movie: bool,
+    has_int_coords: bool,
+}
+
+fn check_upstream_identity(
+    obj: &Map<String, Value>,
+    query: &SegmentsQuery,
+) -> Option<UpstreamIdentityPresence> {
+    let imdb = parse_non_contradictory_alias(obj, "imdb_id", "imdbId", |v| {
+        let s = v.as_str().ok_or(())?;
+        let clean = s.trim().to_ascii_lowercase();
+        if clean.is_empty() || clean != query.imdb_id {
+            return Err(());
         }
-    }
-    if let Some(mt_val) = obj.get("media_type").or_else(|| obj.get("mediaType"))
-        && !mt_val.is_null()
-    {
-        let Some(mt) = mt_val.as_str() else {
-            return false;
-        };
-        let clean = mt.trim().to_ascii_lowercase();
-        let valid_type = if query.is_movie {
+        Ok(clean)
+    })
+    .ok()?;
+
+    let media_type = parse_non_contradictory_alias(obj, "media_type", "mediaType", |v| {
+        let s = v.as_str().ok_or(())?;
+        let clean = s.trim().to_ascii_lowercase();
+        let valid = if query.is_movie {
             clean == "movie"
         } else {
             matches!(clean.as_str(), "tv" | "series" | "episode")
         };
-        if !valid_type {
-            return false;
+        if !valid {
+            return Err(());
         }
-    }
-    if let Some(movie_val) = obj.get("is_movie").or_else(|| obj.get("isMovie"))
-        && !movie_val.is_null()
-        && movie_val.as_bool() != Some(query.is_movie)
-    {
-        return false;
-    }
-    check_upstream_season_episode(obj, query)
+        Ok(clean)
+    })
+    .ok()?;
+
+    let is_movie = parse_non_contradictory_alias(obj, "is_movie", "isMovie", |v| {
+        let b = v.as_bool().ok_or(())?;
+        if b != query.is_movie {
+            return Err(());
+        }
+        Ok(b)
+    })
+    .ok()?;
+
+    let has_int_coords = check_upstream_season_episode(obj, query)?;
+    Some(UpstreamIdentityPresence {
+        has_imdb: imdb.is_some(),
+        has_media_type: media_type.is_some(),
+        has_is_movie: is_movie.is_some(),
+        has_int_coords,
+    })
 }
 
-fn check_upstream_season_episode(obj: &Map<String, Value>, query: &SegmentsQuery) -> bool {
+fn check_upstream_season_episode(obj: &Map<String, Value>, query: &SegmentsQuery) -> Option<bool> {
     if query.is_movie {
-        // IntroDB's documented GET /segments response emits season: 0, episode: 0 for movies;
+        // IntroDB's documented GET /segments response emits integer season: 0, episode: 0 for movies;
         // accept null or 0 (normalized to None in our internal envelope) and reject non-zero values.
-        let season_ok = obj
-            .get("season")
-            .is_none_or(|v| v.is_null() || parse_strict_safe_uint(v) == Some(0));
-        let ep_ok = obj
-            .get("episode")
-            .is_none_or(|v| v.is_null() || parse_strict_safe_uint(v) == Some(0));
-        return season_ok && ep_ok;
+        let season_int = match obj.get("season") {
+            None => false,
+            Some(v) if v.is_null() => false,
+            Some(v) if parse_strict_safe_uint(v) == Some(0) => true,
+            Some(_) => return None,
+        };
+        let ep_int = match obj.get("episode") {
+            None => false,
+            Some(v) if v.is_null() => false,
+            Some(v) if parse_strict_safe_uint(v) == Some(0) => true,
+            Some(_) => return None,
+        };
+        return Some(season_int && ep_int);
     }
-    let season_ok = obj
-        .get("season")
-        .is_none_or(|v| v.is_null() || parse_strict_safe_uint(v) == query.season.map(u64::from));
-    let ep_ok = obj
-        .get("episode")
-        .is_none_or(|v| v.is_null() || parse_strict_safe_uint(v) == query.episode.map(u64::from));
-    season_ok && ep_ok
-}
-
-fn has_recognizable_all_null_shape(obj: &Map<String, Value>) -> bool {
-    // Require explicit null values for IntroDB's documented core segment fields so `{}`
-    // or unrelated JSON objects are never cached for 6 hours as confirmed absence.
-    obj.get("intro").is_some_and(Value::is_null)
-        && obj.get("recap").is_some_and(Value::is_null)
-        && obj.get("outro").is_some_and(Value::is_null)
+    // TV coordinates, when supplied, must be strict integers matching query (never null or strings).
+    let expected_s = query.season.map(u64::from);
+    let expected_e = query.episode.map(u64::from);
+    let season_present = match obj.get("season") {
+        None => false,
+        Some(v) if parse_strict_safe_uint(v) == expected_s => true,
+        Some(_) => return None,
+    };
+    let ep_present = match obj.get("episode") {
+        None => false,
+        Some(v) if parse_strict_safe_uint(v) == expected_e => true,
+        Some(_) => return None,
+    };
+    Some(season_present && ep_present)
 }
 
 /// Strictly parses an upstream IntroDB HTTP 200 JSON body into `(SegmentsData, is_confirmed_all_null)`.
 ///
-/// Rejects oversized bodies, non-objects, mismatched `imdb_id`/`media_type`/`is_movie`/`season`/`episode`,
-/// malformed segment spans, and non-boolean (including `null`) absence flags. Accepts IntroDB's
-/// documented movie zero sentinels (`season: 0, episode: 0`) and normalizes them to `None`.
+/// Rejects oversized bodies, non-objects, null/mismatched identity fields, non-integer/null TV
+/// coordinates, contradictory aliases, malformed spans, and non-boolean (including `null`) absence
+/// flags. Accepts IntroDB's documented movie zero sentinels (`season: 0, episode: 0`) normalized to
+/// `None`. Sets `is_confirmed_all_null = true` ONLY when the full documented IntroDB schema is present.
 pub fn parse_introdb_body(body: &[u8], query: &SegmentsQuery) -> Option<(SegmentsData, bool)> {
     if body.is_empty() || (body.len() as u64) > MAX_INTRODB_RESPONSE_BYTES {
         return None;
     }
     let root: Value = serde_json::from_slice(body).ok()?;
     let obj = root.as_object()?;
-    if !check_upstream_identity(obj, query) {
-        return None;
-    }
+    let identity = check_upstream_identity(obj, query)?;
+
+    let intro = obj
+        .get("intro")
+        .map(parse_upstream_span_value)
+        .transpose()
+        .ok()?
+        .flatten();
+    let recap = obj
+        .get("recap")
+        .map(parse_upstream_span_value)
+        .transpose()
+        .ok()?
+        .flatten();
+    let outro = obj
+        .get("outro")
+        .map(parse_upstream_span_value)
+        .transpose()
+        .ok()?
+        .flatten();
+    let post_credits_opt = parse_non_contradictory_alias(
+        obj,
+        "postCredits",
+        "post_credits",
+        parse_upstream_span_value,
+    )
+    .ok()?;
+    let no_intro_opt =
+        parse_non_contradictory_alias(obj, "noIntro", "no_intro", |v| v.as_bool().ok_or(()))
+            .ok()?;
+    let no_recap_opt =
+        parse_non_contradictory_alias(obj, "noRecap", "no_recap", |v| v.as_bool().ok_or(()))
+            .ok()?;
+    let no_outro_opt =
+        parse_non_contradictory_alias(obj, "noOutro", "no_outro", |v| v.as_bool().ok_or(()))
+            .ok()?;
+
     let data = SegmentsData {
-        intro: parse_optional_strict_span(obj, "intro", "intro").ok()?,
-        recap: parse_optional_strict_span(obj, "recap", "recap").ok()?,
-        outro: parse_optional_strict_span(obj, "outro", "outro").ok()?,
-        post_credits: parse_optional_strict_span(obj, "postCredits", "post_credits").ok()?,
-        no_intro: parse_optional_strict_bool(obj, "noIntro", "no_intro").ok()?,
-        no_recap: parse_optional_strict_bool(obj, "noRecap", "no_recap").ok()?,
-        no_outro: parse_optional_strict_bool(obj, "noOutro", "no_outro").ok()?,
+        intro,
+        recap,
+        outro,
+        post_credits: post_credits_opt.flatten(),
+        no_intro: no_intro_opt.unwrap_or(false),
+        no_recap: no_recap_opt.unwrap_or(false),
+        no_outro: no_outro_opt.unwrap_or(false),
     };
-    let confirmed_all_null = !data.has_any_data() && has_recognizable_all_null_shape(obj);
+
+    let full_documented_schema = identity.has_imdb
+        && identity.has_media_type
+        && identity.has_is_movie
+        && identity.has_int_coords
+        && obj.get("intro").is_some_and(Value::is_null)
+        && obj.get("recap").is_some_and(Value::is_null)
+        && obj.get("outro").is_some_and(Value::is_null)
+        && post_credits_opt == Some(None)
+        && no_intro_opt == Some(false)
+        && no_recap_opt == Some(false)
+        && no_outro_opt == Some(false);
+
+    let confirmed_all_null = !data.has_any_data() && full_documented_schema;
     Some((data, confirmed_all_null))
 }
 
@@ -903,8 +1008,9 @@ fn check_strict_v1_identity(obj: &Map<String, Value>, key_info: &SegmentsQuery) 
         return false;
     }
     if key_info.is_movie {
-        let season_ok = obj.get("season").is_none_or(Value::is_null);
-        let ep_ok = obj.get("episode").is_none_or(Value::is_null);
+        // v1 wire contract requires explicit `season: null, episode: null` for movies (reject omitted).
+        let season_ok = obj.get("season").is_some_and(Value::is_null);
+        let ep_ok = obj.get("episode").is_some_and(Value::is_null);
         return season_ok && ep_ok;
     }
     let season_ok = obj
@@ -919,12 +1025,15 @@ fn check_strict_v1_identity(obj: &Map<String, Value>, key_info: &SegmentsQuery) 
 }
 
 /// Strictly decodes and validates a cached or peer-supplied v1 segments JSON record
-/// (`<= 4096` bytes), enforcing:
+/// (`<= 4096` bytes) matching JS `decodeSegmentsCacheRecord` byte-for-byte:
 /// - `v == 1` and exact canonical `id` matching `expected_key`
-/// - explicit exact canonical `imdbId`, explicit `isMovie`, explicit TV `season`/`episode`
-/// - explicit `cachedAt` and `expiresAt` with BOTH 7-day bounds:
+/// - explicit exact canonical `imdbId`, explicit `isMovie`, explicit `season: null, episode: null`
+///   for movies and explicit integer `season`/`episode` for TV
+/// - all four canonical camelCase span fields (`intro`, `recap`, `outro`, `postCredits`) present as
+///   object or `null`, with strict integer `startMs`/`endMs` (no fractional rounding, no snake_case)
+/// - all three required canonical camelCase boolean flags (`noIntro`, `noRecap`, `noOutro`)
+/// - explicit integer `cachedAt` and `expiresAt` satisfying both 7-day bounds:
 ///   `expiresAt > cachedAt`, `expiresAt - cachedAt <= 7d`, `expiresAt > now`, `expiresAt <= now + 7d`
-/// - valid spans and strict boolean absence flags (rejecting non-boolean/null flags)
 /// - non-empty data when `require_data` is `true` (P2P peer answers)
 pub fn decode_segments_cache_record(
     raw: &[u8],
@@ -963,13 +1072,13 @@ pub fn decode_segments_cache_record(
         return None;
     }
     let data = SegmentsData {
-        intro: parse_optional_strict_span(obj, "intro", "intro").ok()?,
-        recap: parse_optional_strict_span(obj, "recap", "recap").ok()?,
-        outro: parse_optional_strict_span(obj, "outro", "outro").ok()?,
-        post_credits: parse_optional_strict_span(obj, "postCredits", "post_credits").ok()?,
-        no_intro: parse_optional_strict_bool(obj, "noIntro", "no_intro").ok()?,
-        no_recap: parse_optional_strict_bool(obj, "noRecap", "no_recap").ok()?,
-        no_outro: parse_optional_strict_bool(obj, "noOutro", "no_outro").ok()?,
+        intro: parse_strict_wire_span_field(obj, "intro").ok()?,
+        recap: parse_strict_wire_span_field(obj, "recap").ok()?,
+        outro: parse_strict_wire_span_field(obj, "outro").ok()?,
+        post_credits: parse_strict_wire_span_field(obj, "postCredits").ok()?,
+        no_intro: parse_required_wire_bool(obj, "noIntro").ok()?,
+        no_recap: parse_required_wire_bool(obj, "noRecap").ok()?,
+        no_outro: parse_required_wire_bool(obj, "noOutro").ok()?,
     };
     if require_data && !data.has_any_data() {
         return None;
@@ -1598,9 +1707,11 @@ mod tests {
         .expect("serialize");
         assert!(parse_introdb_body(&null_flag, &tv_query).is_none());
 
-        // Documented all-null 200 -> confirmed_all_null == true -> cache_negative == true
-        let all_null = serde_json::to_vec(&json!({
+        // Full documented all-null TV 200 -> confirmed_all_null == true -> cache_negative == true
+        let all_null_tv = serde_json::to_vec(&json!({
             "imdb_id": "tt0903747",
+            "media_type": "tv",
+            "is_movie": false,
             "season": 1,
             "episode": 1,
             "intro": null,
@@ -1612,10 +1723,86 @@ mod tests {
             "no_outro": false
         }))
         .expect("serialize");
-        let (empty_data, is_confirmed) =
-            parse_introdb_body(&all_null, &tv_query).expect("documented all-null 200");
-        assert!(!empty_data.has_any_data());
-        assert!(is_confirmed);
+        let (empty_tv, tv_confirmed) =
+            parse_introdb_body(&all_null_tv, &tv_query).expect("documented all-null TV 200");
+        assert!(!empty_tv.has_any_data());
+        assert!(tv_confirmed);
+        let tv_miss_reply = classify_introdb_reply(200, &all_null_tv, &tv_query);
+        assert!(tv_miss_reply.ok && !tv_miss_reply.found && tv_miss_reply.cache_negative);
+
+        // Full documented all-null movie 200 (season: 0, episode: 0) -> cache_negative == true
+        let all_null_movie = serde_json::to_vec(&json!({
+            "imdb_id": "tt0133093",
+            "media_type": "movie",
+            "is_movie": true,
+            "season": 0,
+            "episode": 0,
+            "intro": null,
+            "recap": null,
+            "outro": null,
+            "post_credits": null,
+            "no_intro": false,
+            "no_recap": false,
+            "no_outro": false
+        }))
+        .expect("serialize");
+        let movie_miss_reply = classify_introdb_reply(200, &all_null_movie, &movie_query);
+        assert!(movie_miss_reply.ok && !movie_miss_reply.found && movie_miss_reply.cache_negative);
+
+        // Incomplete 3-null-only body must NOT be cached as 6h negative (transient instead)
+        let three_null_only = br#"{"intro":null,"recap":null,"outro":null}"#;
+        let three_null_reply = classify_introdb_reply(200, three_null_only, &tv_query);
+        assert!(
+            !three_null_reply.ok && !three_null_reply.found && !three_null_reply.cache_negative
+        );
+
+        // Null identity fields (imdb_id: null, media_type: null, is_movie: null), null/string TV
+        // coordinates, and contradictory aliases are rejected strictly (transient)
+        for bad_upstream in [
+            json!({
+                "imdb_id": null, "media_type": "tv", "is_movie": false, "season": 1, "episode": 1,
+                "intro": null, "recap": null, "outro": null, "post_credits": null,
+                "no_intro": false, "no_recap": false, "no_outro": false
+            }),
+            json!({
+                "imdb_id": "tt0903747", "media_type": null, "is_movie": false, "season": 1, "episode": 1,
+                "intro": null, "recap": null, "outro": null, "post_credits": null,
+                "no_intro": false, "no_recap": false, "no_outro": false
+            }),
+            json!({
+                "imdb_id": "tt0903747", "media_type": "tv", "is_movie": null, "season": 1, "episode": 1,
+                "intro": null, "recap": null, "outro": null, "post_credits": null,
+                "no_intro": false, "no_recap": false, "no_outro": false
+            }),
+            json!({
+                "imdb_id": "tt0903747", "media_type": "tv", "is_movie": false, "season": null, "episode": 1,
+                "intro": { "start_ms": 1000, "end_ms": 5000 }
+            }),
+            json!({
+                "imdb_id": "tt0903747", "media_type": "tv", "is_movie": false, "season": "1", "episode": 1,
+                "intro": { "start_ms": 1000, "end_ms": 5000 }
+            }),
+            json!({
+                "imdb_id": "tt0903747", "imdbId": "tt0000001", "season": 1, "episode": 1,
+                "intro": { "start_ms": 1000, "end_ms": 5000 }
+            }),
+            json!({
+                "imdb_id": "tt0903747", "season": 1, "episode": 1,
+                "no_intro": false, "noIntro": true
+            }),
+            json!({
+                "imdb_id": "tt0903747", "season": 1, "episode": 1,
+                "intro": { "start_ms": 1000, "startMs": 2000, "end_ms": 5000 }
+            }),
+        ] {
+            let bytes = serde_json::to_vec(&bad_upstream).expect("serialize bad upstream");
+            assert!(
+                parse_introdb_body(&bytes, &tv_query).is_none(),
+                "invalid upstream body must be rejected: {bad_upstream}"
+            );
+            let out = classify_introdb_reply(200, &bytes, &tv_query);
+            assert!(!out.ok && !out.found && !out.cache_negative);
+        }
 
         // Empty `{}` or unrelated JSON object is NOT confirmed all-null (treated as transient)
         let bare_obj = classify_introdb_reply(200, br#"{}"#, &tv_query);
@@ -1632,6 +1819,8 @@ mod tests {
     fn wire_record_enforces_strict_v1_fields_both_7d_bounds_and_valid_json_4096_cap() {
         let query = parse_segments_query(Some("tt0903747"), Some("1"), Some("1"), None)
             .expect("valid query");
+        let movie_query =
+            parse_segments_query(Some("tt0133093"), None, None, Some("1")).expect("movie query");
         let data = SegmentsData {
             intro: Some(SegmentWindow {
                 start_ms: 2500,
@@ -1645,16 +1834,38 @@ mod tests {
             .expect("encode");
         assert!(encoded.len() <= MAX_SEGMENTS_CACHE_BYTES);
 
-        // Exact v1 wire fields
-        let wire: Value = serde_json::from_slice(&encoded).expect("valid json");
-        assert_eq!(wire["v"], json!(1));
-        assert_eq!(wire["id"], json!("segments:tt0903747:s1e1"));
-        assert_eq!(wire["imdbId"], json!("tt0903747"));
-        assert_eq!(wire["isMovie"], json!(false));
-        assert_eq!(wire["season"], json!(1));
-        assert_eq!(wire["episode"], json!(1));
-        assert_eq!(wire["cachedAt"], json!(now));
-        assert_eq!(wire["expiresAt"], json!(now + 60_000));
+        // Exact byte-for-byte comparison with JS PR #742 `encodeSegmentsCacheRecord` canonical JSON
+        let expected_tv_bytes = br#"{"v":1,"id":"segments:tt0903747:s1e1","imdbId":"tt0903747","season":1,"episode":1,"isMovie":false,"intro":{"startMs":2500,"endMs":58000},"recap":null,"outro":null,"postCredits":null,"noIntro":false,"noRecap":true,"noOutro":false,"cachedAt":1700000000000,"expiresAt":1700000060000}"#;
+        assert_eq!(encoded.as_slice(), expected_tv_bytes);
+
+        let movie_data = SegmentsData {
+            post_credits: Some(SegmentWindow {
+                start_ms: 7_800_000,
+                end_ms: 7_890_000,
+            }),
+            no_intro: true,
+            ..SegmentsData::default()
+        };
+        let encoded_movie =
+            encode_segments_cache_record(&movie_query, &movie_data, Some(now), None)
+                .expect("encode movie");
+        let expected_movie_bytes = br#"{"v":1,"id":"segments:tt0133093:movie","imdbId":"tt0133093","season":null,"episode":null,"isMovie":true,"intro":null,"recap":null,"outro":null,"postCredits":{"startMs":7800000,"endMs":7890000},"noIntro":true,"noRecap":false,"noOutro":false,"cachedAt":1700000000000,"expiresAt":1700604800000}"#;
+        assert_eq!(encoded_movie.as_slice(), expected_movie_bytes);
+        assert!(
+            decode_segments_cache_record(
+                &encoded_movie,
+                now,
+                Some("segments:tt0133093:movie"),
+                true
+            )
+            .is_some()
+        );
+
+        let encoded_neg =
+            encode_segments_cache_record(&query, &SegmentsData::default(), Some(now), None)
+                .expect("encode negative");
+        let expected_neg_bytes = br#"{"v":1,"id":"segments:tt0903747:s1e1","imdbId":"tt0903747","season":1,"episode":1,"isMovie":false,"intro":null,"recap":null,"outro":null,"postCredits":null,"noIntro":false,"noRecap":false,"noOutro":false,"cachedAt":1700000000000,"expiresAt":1700021600000}"#;
+        assert_eq!(encoded_neg.as_slice(), expected_neg_bytes);
 
         // Outgoing encoder clamps expiresAt to cachedAt + 7d
         let clamped_raw = encode_segments_cache_record(
@@ -1684,24 +1895,82 @@ mod tests {
             "valid JSON at 4097 bytes must be rejected"
         );
 
-        // Strict v1 rejection cases
-        let bad_cases = [
+        // Strict v1 rejection cases (each isolates one invalid wire condition against canonical base)
+        let bad_tv_cases = [
+            // Fractional startMs (2500.5) must be rejected — NO rounding on v1 wire
+            json!({
+                "v": 1, "id": "segments:tt0903747:s1e1", "imdbId": "tt0903747",
+                "season": 1, "episode": 1, "isMovie": false,
+                "intro": { "startMs": 2500.5, "endMs": 58000 },
+                "recap": null, "outro": null, "postCredits": null,
+                "noIntro": false, "noRecap": false, "noOutro": false,
+                "cachedAt": now, "expiresAt": now + 60_000
+            }),
+            // snake_case wire keys rejected (`post_credits`, `no_intro`, `start_ms`/`end_ms`)
+            json!({
+                "v": 1, "id": "segments:tt0903747:s1e1", "imdbId": "tt0903747",
+                "season": 1, "episode": 1, "isMovie": false,
+                "intro": { "start_ms": 2500, "end_ms": 58000 },
+                "recap": null, "outro": null, "postCredits": null,
+                "noIntro": false, "noRecap": false, "noOutro": false,
+                "cachedAt": now, "expiresAt": now + 60_000
+            }),
+            json!({
+                "v": 1, "id": "segments:tt0903747:s1e1", "imdbId": "tt0903747",
+                "season": 1, "episode": 1, "isMovie": false,
+                "intro": { "startMs": 2500, "endMs": 58000 },
+                "recap": null, "outro": null, "post_credits": null,
+                "noIntro": false, "noRecap": false, "noOutro": false,
+                "cachedAt": now, "expiresAt": now + 60_000
+            }),
+            json!({
+                "v": 1, "id": "segments:tt0903747:s1e1", "imdbId": "tt0903747",
+                "season": 1, "episode": 1, "isMovie": false,
+                "intro": { "startMs": 2500, "endMs": 58000 },
+                "recap": null, "outro": null, "postCredits": null,
+                "no_intro": false, "noRecap": false, "noOutro": false,
+                "cachedAt": now, "expiresAt": now + 60_000
+            }),
+            // Omitted span field (`postCredits`)
+            json!({
+                "v": 1, "id": "segments:tt0903747:s1e1", "imdbId": "tt0903747",
+                "season": 1, "episode": 1, "isMovie": false,
+                "intro": { "startMs": 2500, "endMs": 58000 },
+                "recap": null, "outro": null,
+                "noIntro": false, "noRecap": false, "noOutro": false,
+                "cachedAt": now, "expiresAt": now + 60_000
+            }),
+            // Omitted boolean flag (`noOutro`)
+            json!({
+                "v": 1, "id": "segments:tt0903747:s1e1", "imdbId": "tt0903747",
+                "season": 1, "episode": 1, "isMovie": false,
+                "intro": { "startMs": 2500, "endMs": 58000 },
+                "recap": null, "outro": null, "postCredits": null,
+                "noIntro": false, "noRecap": false,
+                "cachedAt": now, "expiresAt": now + 60_000
+            }),
             // Missing imdbId
             json!({
                 "v": 1, "id": "segments:tt0903747:s1e1", "season": 1, "episode": 1,
                 "isMovie": false, "intro": { "startMs": 1000, "endMs": 5000 },
+                "recap": null, "outro": null, "postCredits": null,
+                "noIntro": false, "noRecap": false, "noOutro": false,
                 "cachedAt": now, "expiresAt": now + 60_000
             }),
             // Missing isMovie
             json!({
                 "v": 1, "id": "segments:tt0903747:s1e1", "imdbId": "tt0903747",
                 "season": 1, "episode": 1, "intro": { "startMs": 1000, "endMs": 5000 },
+                "recap": null, "outro": null, "postCredits": null,
+                "noIntro": false, "noRecap": false, "noOutro": false,
                 "cachedAt": now, "expiresAt": now + 60_000
             }),
             // Missing TV season/episode
             json!({
                 "v": 1, "id": "segments:tt0903747:s1e1", "imdbId": "tt0903747",
                 "isMovie": false, "intro": { "startMs": 1000, "endMs": 5000 },
+                "recap": null, "outro": null, "postCredits": null,
+                "noIntro": false, "noRecap": false, "noOutro": false,
                 "cachedAt": now, "expiresAt": now + 60_000
             }),
             // Missing cachedAt (must never synthesize from receiver clock)
@@ -1709,6 +1978,8 @@ mod tests {
                 "v": 1, "id": "segments:tt0903747:s1e1", "imdbId": "tt0903747",
                 "season": 1, "episode": 1, "isMovie": false,
                 "intro": { "startMs": 1000, "endMs": 5000 },
+                "recap": null, "outro": null, "postCredits": null,
+                "noIntro": false, "noRecap": false, "noOutro": false,
                 "expiresAt": now + 60_000
             }),
             // expiresAt <= cachedAt
@@ -1716,6 +1987,8 @@ mod tests {
                 "v": 1, "id": "segments:tt0903747:s1e1", "imdbId": "tt0903747",
                 "season": 1, "episode": 1, "isMovie": false,
                 "intro": { "startMs": 1000, "endMs": 5000 },
+                "recap": null, "outro": null, "postCredits": null,
+                "noIntro": false, "noRecap": false, "noOutro": false,
                 "cachedAt": now + 120_000, "expiresAt": now + 60_000
             }),
             // expiresAt - cachedAt > 7d (even though expiresAt <= now + 7d!)
@@ -1723,6 +1996,8 @@ mod tests {
                 "v": 1, "id": "segments:tt0903747:s1e1", "imdbId": "tt0903747",
                 "season": 1, "episode": 1, "isMovie": false,
                 "intro": { "startMs": 1000, "endMs": 5000 },
+                "recap": null, "outro": null, "postCredits": null,
+                "noIntro": false, "noRecap": false, "noOutro": false,
                 "cachedAt": now - SEGMENTS_POSITIVE_TTL_MS, "expiresAt": now + 60_000
             }),
             // expiresAt > now + 7d
@@ -1730,6 +2005,8 @@ mod tests {
                 "v": 1, "id": "segments:tt0903747:s1e1", "imdbId": "tt0903747",
                 "season": 1, "episode": 1, "isMovie": false,
                 "intro": { "startMs": 1000, "endMs": 5000 },
+                "recap": null, "outro": null, "postCredits": null,
+                "noIntro": false, "noRecap": false, "noOutro": false,
                 "cachedAt": now + 60_000, "expiresAt": now + SEGMENTS_POSITIVE_TTL_MS + 1
             }),
             // Non-canonical uppercase id
@@ -1737,24 +2014,56 @@ mod tests {
                 "v": 1, "id": "segments:TT0903747:s1e1", "imdbId": "tt0903747",
                 "season": 1, "episode": 1, "isMovie": false,
                 "intro": { "startMs": 1000, "endMs": 5000 },
+                "recap": null, "outro": null, "postCredits": null,
+                "noIntro": false, "noRecap": false, "noOutro": false,
                 "cachedAt": now, "expiresAt": now + 60_000
             }),
-            // Null / non-boolean absence flag
+            // Null absence flag
             json!({
                 "v": 1, "id": "segments:tt0903747:s1e1", "imdbId": "tt0903747",
                 "season": 1, "episode": 1, "isMovie": false,
                 "intro": { "startMs": 1000, "endMs": 5000 },
-                "noIntro": null, "cachedAt": now, "expiresAt": now + 60_000
+                "recap": null, "outro": null, "postCredits": null,
+                "noIntro": null, "noRecap": false, "noOutro": false,
+                "cachedAt": now, "expiresAt": now + 60_000
             }),
         ];
-        for (idx, bad) in bad_cases.iter().enumerate() {
+        for (idx, bad) in bad_tv_cases.iter().enumerate() {
             let bytes = serde_json::to_vec(bad).expect("serialize bad case");
             assert!(
                 decode_segments_cache_record(&bytes, now, Some("segments:tt0903747:s1e1"), true)
                     .is_none(),
-                "bad v1 wire case #{idx} must be rejected: {bad}"
+                "bad v1 TV wire case #{idx} must be rejected: {bad}"
             );
         }
+
+        // Omitted movie coordinates (season/episode omitted instead of explicit null) must be rejected
+        let omitted_movie_coords = serde_json::to_vec(&json!({
+            "v": 1,
+            "id": "segments:tt0133093:movie",
+            "imdbId": "tt0133093",
+            "isMovie": true,
+            "intro": null,
+            "recap": null,
+            "outro": null,
+            "postCredits": { "startMs": 7800000, "endMs": 7890000 },
+            "noIntro": true,
+            "noRecap": false,
+            "noOutro": false,
+            "cachedAt": now,
+            "expiresAt": now + 60_000
+        }))
+        .expect("serialize omitted movie coords");
+        assert!(
+            decode_segments_cache_record(
+                &omitted_movie_coords,
+                now,
+                Some("segments:tt0133093:movie"),
+                true
+            )
+            .is_none(),
+            "v1 movie wire record with omitted season/episode must be rejected"
+        );
     }
 
     #[test]

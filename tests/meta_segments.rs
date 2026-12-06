@@ -508,6 +508,33 @@ async fn introdb_fetch_normalizes_movie_sentinels_caches_all_null_locally_and_tr
         "/segments?imdb_id=tt5555555&season=1&episode=1".to_owned(),
         MockReply::json(json!({})),
     );
+    // Incomplete 3-null-only 200 (must NOT write 6h negative)
+    routes.insert(
+        "/segments?imdb_id=tt4444444&season=1&episode=1".to_owned(),
+        MockReply::json(json!({
+            "intro": null,
+            "recap": null,
+            "outro": null
+        })),
+    );
+    // Null-identity 200 (must NOT write 6h negative)
+    routes.insert(
+        "/segments?imdb_id=tt3333333&season=1&episode=1".to_owned(),
+        MockReply::json(json!({
+            "imdb_id": null,
+            "media_type": "tv",
+            "is_movie": false,
+            "season": 1,
+            "episode": 1,
+            "intro": null,
+            "recap": null,
+            "outro": null,
+            "post_credits": null,
+            "no_intro": false,
+            "no_recap": false,
+            "no_outro": false
+        })),
+    );
     let mock = MockIntroDbServer::start(routes).await;
 
     let dir = TempDir::new().expect("tempdir");
@@ -608,8 +635,15 @@ async fn introdb_fetch_normalizes_movie_sentinels_caches_all_null_locally_and_tr
     assert_eq!(all_null_2.json()["source"], json!("none"));
     assert_eq!(mock.hit_count(), 3);
 
-    // 4. Malformed 200, wrong-episode 200, bare `{}` 200, and unexpected 404 do NOT persist 6h negative
-    for id in ["tt7777777", "tt6666666", "tt5555555", "tt9999999"] {
+    // 4. Malformed 200, wrong-episode 200, bare `{}`, 3-null-only, null-identity, and 404 do NOT persist 6h negative
+    for id in [
+        "tt7777777",
+        "tt6666666",
+        "tt5555555",
+        "tt4444444",
+        "tt3333333",
+        "tt9999999",
+    ] {
         let resp = send_get(
             addr,
             &format!("/v1/meta/segments?imdbId={id}&season=1&episode=1"),
@@ -620,7 +654,7 @@ async fn introdb_fetch_normalizes_movie_sentinels_caches_all_null_locally_and_tr
         let q = parse_segments_query(Some(id), Some("1"), Some("1"), None).expect("q");
         assert!(
             node.meta().local_get_segments(&q).is_none(),
-            "{id} unexpected/malformed response must not write 6h disk negative cache"
+            "{id} unexpected/incomplete/malformed response must not write 6h disk negative cache"
         );
     }
 
@@ -1598,6 +1632,12 @@ async fn p2p_peer_mesh_enforces_strict_v1_wire_contract_and_valid_json_4096_cap(
         parse_segments_query(Some("tt0903747"), Some("1"), Some("7"), None).expect("q7");
     let q_empty_neg =
         parse_segments_query(Some("tt0903747"), Some("1"), Some("8"), None).expect("q8");
+    let q_fractional_span =
+        parse_segments_query(Some("tt0903747"), Some("1"), Some("9"), None).expect("q9");
+    let q_snake_case_wire =
+        parse_segments_query(Some("tt0903747"), Some("1"), Some("10"), None).expect("q10");
+    let q_omitted_movie_coords =
+        parse_segments_query(Some("tt0133093"), None, None, Some("1")).expect("q11");
 
     let dir_c = TempDir::new().expect("dir_c");
     let cache_c = SegmentsDiskCache::open(dir_c.path().to_path_buf(), 64, 1024 * 1024);
@@ -1619,7 +1659,7 @@ async fn p2p_peer_mesh_enforces_strict_v1_wire_contract_and_valid_json_4096_cap(
                         && let Some(decoded) = decode_meta_req(&inner)
                     {
                         let now = now_ms();
-                        let payload = if decoded.key.ends_with("s1e1") {
+                        let payload = if decoded.key.ends_with(":s1e1") {
                             let base = serde_json::to_vec(&json!({
                                 "v": 1,
                                 "id": "segments:tt0903747:s1e1",
@@ -1628,12 +1668,18 @@ async fn p2p_peer_mesh_enforces_strict_v1_wire_contract_and_valid_json_4096_cap(
                                 "episode": 1,
                                 "isMovie": false,
                                 "intro": { "startMs": 1000, "endMs": 5000 },
+                                "recap": null,
+                                "outro": null,
+                                "postCredits": null,
+                                "noIntro": false,
+                                "noRecap": false,
+                                "noOutro": false,
                                 "cachedAt": now,
                                 "expiresAt": now + 60_000
                             }))
                             .expect("serialize 4096 base");
                             pad_valid_json_to(&base, MAX_SEGMENTS_CACHE_BYTES)
-                        } else if decoded.key.ends_with("s1e2") {
+                        } else if decoded.key.ends_with(":s1e2") {
                             let base = serde_json::to_vec(&json!({
                                 "v": 1,
                                 "id": "segments:tt0903747:s1e2",
@@ -1642,12 +1688,18 @@ async fn p2p_peer_mesh_enforces_strict_v1_wire_contract_and_valid_json_4096_cap(
                                 "episode": 2,
                                 "isMovie": false,
                                 "intro": { "startMs": 1000, "endMs": 5000 },
+                                "recap": null,
+                                "outro": null,
+                                "postCredits": null,
+                                "noIntro": false,
+                                "noRecap": false,
+                                "noOutro": false,
                                 "cachedAt": now,
                                 "expiresAt": now + 60_000
                             }))
                             .expect("serialize 4097 base");
                             pad_valid_json_to(&base, MAX_SEGMENTS_CACHE_BYTES + 1)
-                        } else if decoded.key.ends_with("s1e3") {
+                        } else if decoded.key.ends_with(":s1e3") {
                             serde_json::to_vec(&json!({
                                 "v": 1,
                                 "id": "segments:tt0903747:s1e3",
@@ -1656,10 +1708,16 @@ async fn p2p_peer_mesh_enforces_strict_v1_wire_contract_and_valid_json_4096_cap(
                                 "episode": 3,
                                 "isMovie": false,
                                 "intro": { "startMs": 1000, "endMs": 5000 },
+                                "recap": null,
+                                "outro": null,
+                                "postCredits": null,
+                                "noIntro": false,
+                                "noRecap": false,
+                                "noOutro": false,
                                 "expiresAt": now + 60_000
                             }))
                             .expect("serialize missing cachedAt")
-                        } else if decoded.key.ends_with("s1e4") {
+                        } else if decoded.key.ends_with(":s1e4") {
                             serde_json::to_vec(&json!({
                                 "v": 1,
                                 "id": "segments:tt0903747:s1e4",
@@ -1668,11 +1726,17 @@ async fn p2p_peer_mesh_enforces_strict_v1_wire_contract_and_valid_json_4096_cap(
                                 "episode": 4,
                                 "isMovie": false,
                                 "intro": { "startMs": 1000, "endMs": 5000 },
+                                "recap": null,
+                                "outro": null,
+                                "postCredits": null,
+                                "noIntro": false,
+                                "noRecap": false,
+                                "noOutro": false,
                                 "cachedAt": now - SEGMENTS_POSITIVE_TTL_MS,
                                 "expiresAt": now + 60_000
                             }))
                             .expect("serialize over cachedAt+7d")
-                        } else if decoded.key.ends_with("s1e5") {
+                        } else if decoded.key.ends_with(":s1e5") {
                             serde_json::to_vec(&json!({
                                 "v": 1,
                                 "id": "segments:tt0903747:s1e5",
@@ -1681,11 +1745,17 @@ async fn p2p_peer_mesh_enforces_strict_v1_wire_contract_and_valid_json_4096_cap(
                                 "episode": 5,
                                 "isMovie": false,
                                 "intro": { "startMs": 1000, "endMs": 5000 },
+                                "recap": null,
+                                "outro": null,
+                                "postCredits": null,
+                                "noIntro": false,
+                                "noRecap": false,
+                                "noOutro": false,
                                 "cachedAt": now + 60_000,
                                 "expiresAt": now + SEGMENTS_POSITIVE_TTL_MS + 60_000
                             }))
                             .expect("serialize over now+7d")
-                        } else if decoded.key.ends_with("s1e6") {
+                        } else if decoded.key.ends_with(":s1e6") {
                             serde_json::to_vec(&json!({
                                 "v": 1,
                                 "id": "segments:tt0903747:s1e6",
@@ -1694,22 +1764,33 @@ async fn p2p_peer_mesh_enforces_strict_v1_wire_contract_and_valid_json_4096_cap(
                                 "episode": 6,
                                 "isMovie": false,
                                 "intro": { "startMs": 1000, "endMs": 5000 },
+                                "recap": null,
+                                "outro": null,
+                                "postCredits": null,
                                 "noIntro": "yes",
+                                "noRecap": false,
+                                "noOutro": false,
                                 "cachedAt": now,
                                 "expiresAt": now + 60_000
                             }))
                             .expect("serialize bad flag")
-                        } else if decoded.key.ends_with("s1e7") {
+                        } else if decoded.key.ends_with(":s1e7") {
                             serde_json::to_vec(&json!({
                                 "v": 1,
                                 "id": "segments:tt0903747:s1e7",
                                 "isMovie": false,
                                 "intro": { "startMs": 1000, "endMs": 5000 },
+                                "recap": null,
+                                "outro": null,
+                                "postCredits": null,
+                                "noIntro": false,
+                                "noRecap": false,
+                                "noOutro": false,
                                 "cachedAt": now,
                                 "expiresAt": now + 60_000
                             }))
                             .expect("serialize missing imdbId/season/episode")
-                        } else {
+                        } else if decoded.key.ends_with(":s1e8") {
                             serde_json::to_vec(&json!({
                                 "v": 1,
                                 "id": "segments:tt0903747:s1e8",
@@ -1728,6 +1809,61 @@ async fn p2p_peer_mesh_enforces_strict_v1_wire_contract_and_valid_json_4096_cap(
                                 "expiresAt": now + 60_000
                             }))
                             .expect("serialize empty negative")
+                        } else if decoded.key.ends_with(":s1e9") {
+                            serde_json::to_vec(&json!({
+                                "v": 1,
+                                "id": "segments:tt0903747:s1e9",
+                                "imdbId": "tt0903747",
+                                "season": 1,
+                                "episode": 9,
+                                "isMovie": false,
+                                "intro": { "startMs": 2500.5, "endMs": 58000 },
+                                "recap": null,
+                                "outro": null,
+                                "postCredits": null,
+                                "noIntro": false,
+                                "noRecap": false,
+                                "noOutro": false,
+                                "cachedAt": now,
+                                "expiresAt": now + 60_000
+                            }))
+                            .expect("serialize fractional span")
+                        } else if decoded.key.ends_with(":s1e10") {
+                            serde_json::to_vec(&json!({
+                                "v": 1,
+                                "id": "segments:tt0903747:s1e10",
+                                "imdbId": "tt0903747",
+                                "season": 1,
+                                "episode": 10,
+                                "isMovie": false,
+                                "intro": { "start_ms": 1000, "end_ms": 5000 },
+                                "recap": null,
+                                "outro": null,
+                                "post_credits": null,
+                                "no_intro": false,
+                                "noRecap": false,
+                                "noOutro": false,
+                                "cachedAt": now,
+                                "expiresAt": now + 60_000
+                            }))
+                            .expect("serialize snake_case wire")
+                        } else {
+                            serde_json::to_vec(&json!({
+                                "v": 1,
+                                "id": "segments:tt0133093:movie",
+                                "imdbId": "tt0133093",
+                                "isMovie": true,
+                                "intro": null,
+                                "recap": null,
+                                "outro": null,
+                                "postCredits": { "startMs": 7800000, "endMs": 7890000 },
+                                "noIntro": true,
+                                "noRecap": false,
+                                "noOutro": false,
+                                "cachedAt": now,
+                                "expiresAt": now + 60_000
+                            }))
+                            .expect("serialize omitted movie coords")
                         };
                         let res_bytes = encode_meta_res(&MetaRes {
                             ver: 1,
@@ -1753,7 +1889,7 @@ async fn p2p_peer_mesh_enforces_strict_v1_wire_contract_and_valid_json_4096_cap(
         cache: Arc::clone(&cache_c),
     }));
 
-    // Positive control: valid JSON padded to exact 4096 bytes ACCEPTED and written through
+    // Positive control: valid canonical JSON padded to exact 4096 bytes ACCEPTED and written through
     let ok_4096 = tokio::time::timeout(LIMIT, mesh_c.query_segments(&q_exact_4096))
         .await
         .expect("4096 query timeout")
@@ -1767,7 +1903,7 @@ async fn p2p_peer_mesh_enforces_strict_v1_wire_contract_and_valid_json_4096_cap(
     );
     assert!(cache_c.get(&q_exact_4096).is_some());
 
-    // All 7 invalid wire cases (including valid JSON at 4097 bytes) REJECTED before disk or RAM
+    // All 10 invalid wire cases REJECTED before disk or RAM
     for q in [
         &q_over_4097,
         &q_missing_cached_at,
@@ -1776,6 +1912,9 @@ async fn p2p_peer_mesh_enforces_strict_v1_wire_contract_and_valid_json_4096_cap(
         &q_bad_flag,
         &q_missing_identity,
         &q_empty_neg,
+        &q_fractional_span,
+        &q_snake_case_wire,
+        &q_omitted_movie_coords,
     ] {
         let res = tokio::time::timeout(LIMIT, mesh_c.query_segments(q))
             .await
@@ -1787,7 +1926,7 @@ async fn p2p_peer_mesh_enforces_strict_v1_wire_contract_and_valid_json_4096_cap(
         );
         assert!(cache_c.get(q).is_none());
     }
-    assert_eq!(mesh_c.stats().rejected_corrupt, 7);
+    assert_eq!(mesh_c.stats().rejected_corrupt, 10);
 
     mesh_c.close();
     srv_task.abort();
