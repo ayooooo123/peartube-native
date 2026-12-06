@@ -990,6 +990,20 @@ impl ExternalHost {
         changed
     }
 
+    pub async fn recover_from_legacy_storage(
+        &self,
+        dirs: &[PathBuf],
+    ) -> Result<bool, ExternalError> {
+        let recovered = self.store.recover_legacy_storage(dirs)?;
+        if recovered {
+            lock(&self.prewarm_cache).clear();
+            self.apply_torrent_config().await;
+            self.push_config_to_account_sync().await;
+            self.notify_change();
+        }
+        Ok(recovered)
+    }
+
     pub fn capabilities(&self) -> ExternalCapabilities {
         let cfg = self.store.get();
         let active_debrid = cfg
@@ -3204,6 +3218,118 @@ mod tests {
         assert_eq!(host2.store().get().tmdb_api_key, "synced-tmdb-key");
         let reopened = ExternalStore::open(dir2.path());
         assert_eq!(reopened.get().tmdb_api_key, "synced-tmdb-key");
+    }
+
+    #[tokio::test]
+    async fn account_sync_deletion_intent_and_late_legacy_recovery_roundtrip() {
+        let dir1 = tempfile::tempdir().expect("dir1");
+        let dir2 = tempfile::tempdir().expect("dir2");
+        let usb_legacy = tempfile::tempdir().expect("usb_legacy");
+        let node1 = Arc::new(MockNodeState::default());
+        let node2 = Arc::new(MockNodeState::default());
+
+        let mk_host = |dir: &std::path::Path, node: &Arc<MockNodeState>| {
+            ExternalHost::open(ExternalOptions {
+                storage: dir.to_path_buf(),
+                node: {
+                    let n = Arc::clone(node);
+                    Arc::new(move || Some(Arc::clone(&n) as Arc<dyn ExternalNode>))
+                },
+                acquirer: Arc::new(|| None),
+                settings: Arc::new(DefaultExternalSettings),
+                native_torrent_resolver: None,
+                allow_private_urls: true,
+                onchange: None,
+            })
+        };
+        let deliver_latest = |from: &Arc<MockNodeState>, to: &Arc<MockNodeState>, rev: u64| {
+            let puts = lock(&from.account_puts).clone();
+            let last = puts.last().expect("expected pushed external:config");
+            assert_eq!(last.0, "external:config");
+            let mut acc = AccountState::default();
+            acc.raw.insert(
+                "external:config".to_owned(),
+                json!({ "value": last.1, "rev": rev, "ts": rev * 1000, "writer": "w" }),
+            );
+            *lock(&to.remote_account_state) = acc;
+        };
+
+        let host1 = mk_host(dir1.path(), &node1);
+        let host2 = mk_host(dir2.path(), &node2);
+
+        // Host 1 adds TorBox + indexer and pushes to Account Sync; Host 2 pulls both.
+        host1
+            .update_config(json!({
+                "debrid": [{ "id": "tb1", "type": "torbox", "apiKey": "tb-host1" }],
+                "indexers": [{
+                    "id": "ix1",
+                    "type": "torznab",
+                    "url": "https://ix.host1.test",
+                    "apiKey": "ix-host1"
+                }],
+                "updatedAt": 1000
+            }))
+            .await
+            .expect("host1 seed");
+        deliver_latest(&node1, &node2, 1);
+        assert!(host2.sync_from_account().await);
+        assert_eq!(host2.store().get().debrid[0].api_key, "tb-host1");
+        assert_eq!(host2.store().get().indexers[0].api_key, "ix-host1");
+
+        // Host 1 deletes its last debrid provider, then saves an unrelated ranking setting.
+        host1
+            .update_config(json!({ "debrid": [], "updatedAt": 2000 }))
+            .await
+            .expect("host1 delete last debrid");
+        host1
+            .update_config(json!({ "ranking": { "preferRemux": true }, "updatedAt": 2500 }))
+            .await
+            .expect("host1 unrelated ranking save");
+        deliver_latest(&node1, &node2, 2);
+        assert!(host2.sync_from_account().await);
+        assert!(host2.store().get().debrid.is_empty());
+        assert!(host2.store().get().debrid_cleared);
+        assert_eq!(host2.store().get().indexers[0].api_key, "ix-host1");
+        assert!(host2.store().get().ranking.prefer_remux);
+
+        // Host 2 deletes its last indexer and pushes back to Host 1.
+        host2
+            .update_config(json!({ "indexers": [], "updatedAt": 3000 }))
+            .await
+            .expect("host2 delete last indexer");
+        deliver_latest(&node2, &node1, 3);
+        assert!(host1.sync_from_account().await);
+        assert!(host1.store().get().indexers.is_empty());
+        assert!(host1.store().get().indexers_cleared);
+
+        // Late USB mount on a fresh host recovers legacy keys and pushes them to Account Sync.
+        let dir3 = tempfile::tempdir().expect("dir3");
+        let node3 = Arc::new(MockNodeState::default());
+        let host3 = mk_host(dir3.path(), &node3);
+        host3
+            .update_config(json!({ "ranking": { "maxResolution": "1080p" }, "updatedAt": 1000 }))
+            .await
+            .expect("host3 ranking save before usb");
+        ExternalStore::open(usb_legacy.path())
+            .update(&json!({
+                "debrid": [{ "id": "tb-usb", "type": "torbox", "apiKey": "tb-recovered-usb" }],
+                "updatedAt": 500
+            }))
+            .expect("seed usb legacy");
+        assert!(
+            host3
+                .recover_from_legacy_storage(&[usb_legacy.path().to_path_buf()])
+                .await
+                .expect("recover from late usb")
+        );
+        assert_eq!(host3.store().get().debrid[0].api_key, "tb-recovered-usb");
+        assert_eq!(host3.store().get().ranking.max_resolution, "1080p");
+        let puts3 = lock(&node3.account_puts).clone();
+        assert!(puts3.len() >= 2);
+        assert_eq!(
+            puts3.last().expect("pushed recovered").1["debrid"][0]["apiKey"],
+            "tb-recovered-usb"
+        );
     }
 
     #[test]

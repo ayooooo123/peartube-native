@@ -97,6 +97,8 @@ pub(crate) enum Timer {
 #[serde(rename_all = "camelCase", default)]
 pub struct InitRequest {
     pub cast_storage: Option<String>,
+    pub peer_storage: Option<String>,
+    pub legacy_external_storage_dirs: Vec<String>,
 }
 
 /// `start`: where trackers live and the settings form the node opens with.
@@ -110,6 +112,8 @@ pub struct StartRequest {
     pub vault_key: Option<String>,
     pub master_seed: Option<String>,
     pub use_receiver_key: Option<Value>,
+    pub peer_storage: Option<String>,
+    pub legacy_external_storage_dirs: Vec<String>,
 }
 
 /// `normalizeSettings`: the settings form, and whether it must name a channel.
@@ -396,8 +400,11 @@ where
     changes: UnboundedSender<()>,
     shared: Arc<Shared<N, A>>,
     last_settings: Option<AppSettings>,
+    last_trackers_dir: Option<String>,
+    last_default_folder: Option<String>,
     cast_storage: Option<String>,
     cast_peer_storage: Option<String>,
+    legacy_external_storage_dirs: Vec<String>,
     node_owner: Option<Owner>,
     api_url: Option<String>,
     lan_wanted: bool,
@@ -456,8 +463,11 @@ where
             changes,
             shared,
             last_settings: None,
+            last_trackers_dir: None,
+            last_default_folder: None,
             cast_storage: None,
             cast_peer_storage: None,
+            legacy_external_storage_dirs: Vec::new(),
             node_owner: None,
             api_url: None,
             lan_wanted: false,
@@ -858,13 +868,63 @@ where
         }
     }
 
-    /// Starts the loopback HTTP API for `node` if it is not already running.
+    fn remember_legacy_external_dir(&mut self, dir: Option<&str>) {
+        if let Some(dir) = dir.map(str::trim).filter(|dir| !dir.is_empty())
+            && !self
+                .legacy_external_storage_dirs
+                .iter()
+                .any(|existing| existing == dir)
+        {
+            self.legacy_external_storage_dirs.push(dir.to_owned());
+        }
+    }
+
+    fn external_storage_paths(&self) -> (Option<std::path::PathBuf>, Vec<std::path::PathBuf>) {
+        let config_storage = self
+            .cast_storage
+            .as_deref()
+            .filter(|dir| !dir.is_empty())
+            .map(std::path::PathBuf::from);
+        let mut legacy_dirs: Vec<std::path::PathBuf> = Vec::new();
+        let mut push_unique = |candidate: std::path::PathBuf| {
+            if !candidate.as_os_str().is_empty()
+                && config_storage.as_ref() != Some(&candidate)
+                && !legacy_dirs.contains(&candidate)
+            {
+                legacy_dirs.push(candidate);
+            }
+        };
+        if let Some(peer) = self.cast_peer_storage.as_deref().filter(|d| !d.is_empty()) {
+            push_unique(std::path::PathBuf::from(peer));
+        }
+        if let (Some(trackers), Some(default_folder)) = (
+            self.last_trackers_dir.as_deref().filter(|d| !d.is_empty()),
+            self.last_default_folder
+                .as_deref()
+                .filter(|d| !d.is_empty() && *d != "."),
+        ) {
+            push_unique(std::path::Path::new(trackers).join(default_folder));
+        }
+        for dir in &self.legacy_external_storage_dirs {
+            push_unique(std::path::PathBuf::from(dir));
+        }
+        (config_storage, legacy_dirs)
+    }
+
+    /// Starts the loopback HTTP API for `node` if it is not already running, and syncs
+    /// stable/legacy external storage configuration with the API (triggering late legacy
+    /// recovery when already running).
     async fn start_loopback_api(
         &mut self,
         node: Arc<N>,
         require_configured: bool,
     ) -> Result<(), String> {
-        if self.api_url.is_some() && self.api().is_some() {
+        let (config_storage, legacy_dirs) = self.external_storage_paths();
+        if self.api_url.is_some()
+            && let Some(api) = self.api()
+        {
+            api.sync_external_storage(config_storage, legacy_dirs)
+                .await?;
             return Ok(());
         }
         let Some(api_factory) = self.api_factory.clone() else {
@@ -874,19 +934,9 @@ where
                 Ok(())
             };
         };
-        let config_storage = self
-            .cast_storage
-            .as_deref()
-            .filter(|dir| !dir.is_empty())
-            .map(std::path::PathBuf::from);
-        let legacy_dirs = self
-            .cast_peer_storage
-            .as_deref()
-            .filter(|dir| !dir.is_empty())
-            .map(std::path::PathBuf::from)
-            .into_iter()
-            .collect();
-        api_factory.set_external_storage(config_storage, legacy_dirs);
+        api_factory
+            .sync_external_storage(config_storage, legacy_dirs)
+            .await?;
         let events = self.events.clone();
         let on_sources = Arc::new(move |list: Vec<Source>| {
             let _ = events.send(AppEvent::Sources {
@@ -1092,6 +1142,19 @@ where
     /// `init`: the cast stack's storage, sent once before any other call.
     pub async fn init(&mut self, request: InitRequest) -> Result<OkResult, String> {
         self.cast_storage = request.cast_storage.filter(|dir| !dir.is_empty());
+        if let Some(peer) = request.peer_storage.filter(|dir| !dir.is_empty()) {
+            self.remember_legacy_external_dir(Some(&peer));
+            self.cast_peer_storage = Some(peer);
+        }
+        for dir in request.legacy_external_storage_dirs {
+            self.remember_legacy_external_dir(Some(&dir));
+        }
+        if let Some(api_factory) = self.api().or_else(|| self.api_factory.clone()) {
+            let (config_storage, legacy_dirs) = self.external_storage_paths();
+            api_factory
+                .sync_external_storage(config_storage, legacy_dirs)
+                .await?;
+        }
         Ok(OkResult { ok: true })
     }
 
@@ -1099,6 +1162,15 @@ where
     pub async fn start(&mut self, request: StartRequest) -> Result<Report, String> {
         let trackers_dir = request.trackers_dir.as_deref().unwrap_or("");
         let default_folder = request.default_folder.as_deref().unwrap_or("");
+        self.last_trackers_dir = (!trackers_dir.is_empty()).then(|| trackers_dir.to_owned());
+        self.last_default_folder = (!default_folder.is_empty()).then(|| default_folder.to_owned());
+        if let Some(peer) = request.peer_storage.as_deref().filter(|d| !d.is_empty()) {
+            self.remember_legacy_external_dir(Some(peer));
+            self.cast_peer_storage = Some(peer.to_owned());
+        }
+        for dir in &request.legacy_external_storage_dirs {
+            self.remember_legacy_external_dir(Some(dir));
+        }
         self.close_worker().await;
         let settings = app_settings::normalize_app_settings(&request.settings, false, None)
             .map_err(|error| error.to_string())?;
@@ -1680,6 +1752,7 @@ where
             self.close_worker().await;
         }
         if let Some(next) = next_peer {
+            self.remember_legacy_external_dir(Some(&next));
             self.cast_peer_storage = Some(next);
         }
         let cast = self.ensure_cast().await?;
@@ -2005,7 +2078,12 @@ impl AppHost {
                         changes,
                         parker,
                     );
-                    let _ = app.init(InitRequest { cast_storage }).await;
+                    let _ = app
+                        .init(InitRequest {
+                            cast_storage,
+                            ..InitRequest::default()
+                        })
+                        .await;
                     loop {
                         while let Some(timer) = app.take_due() {
                             app.timer(timer).await;

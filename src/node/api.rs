@@ -518,12 +518,14 @@ pub trait ApiServer<N: crate::node::Node>: Send + Sync {
         on_sources: std::sync::Arc<dyn Fn(Vec<Source>) + Send + Sync>,
     ) -> impl Future<Output = Result<Option<String>, Self::Error>> + Send;
     /// Configures the stable internal storage directory for external provider credentials
-    /// (such as `cast_storage`) plus any additional legacy directories to migrate from once.
-    fn set_external_storage(
+    /// (such as `cast_storage`) plus any additional legacy directories to migrate from, and
+    /// runs late legacy recovery when the loopback API is already running.
+    fn sync_external_storage(
         &self,
         _config_storage: Option<std::path::PathBuf>,
         _legacy_dirs: Vec<std::path::PathBuf>,
-    ) {
+    ) -> impl Future<Output = Result<bool, String>> + Send {
+        async { Ok(false) }
     }
     /// A notification only queues an event for the API's stream, so it is synchronous.
     fn notify(&self, event: &str);

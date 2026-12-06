@@ -448,7 +448,8 @@ impl ApiServerTrait<CoreNode> for LoopbackApi {
             resolve_external_storage(&guard, &storage)
         };
         let external_store =
-            ExternalStore::open_with_migration(&external_config_dir, &legacy_external_dirs);
+            ExternalStore::open_with_migration(&external_config_dir, &legacy_external_dirs)
+                .map_err(|error| std::io::Error::other(error.to_string()))?;
         let initial_torrent_cfg = external_store.get().torrent;
         let torrent_resolver =
             open_embedded_torrent_resolver(&storage, &initial_torrent_cfg, node.private_routing())
@@ -759,13 +760,40 @@ impl ApiServerTrait<CoreNode> for LoopbackApi {
         Ok(Some(url))
     }
 
-    fn set_external_storage(&self, config_storage: Option<PathBuf>, legacy_dirs: Vec<PathBuf>) {
-        let mut guard = self
-            .external_storage
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        guard.config_dir = config_storage;
-        guard.legacy_dirs = legacy_dirs;
+    async fn sync_external_storage(
+        &self,
+        config_storage: Option<PathBuf>,
+        legacy_dirs: Vec<PathBuf>,
+    ) -> Result<bool, String> {
+        let legacy_to_try = {
+            let mut guard = self
+                .external_storage
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if let Some(dir) = config_storage.filter(|dir| !dir.as_os_str().is_empty()) {
+                guard.config_dir = Some(dir);
+            }
+            for dir in legacy_dirs {
+                if !dir.as_os_str().is_empty() && !guard.legacy_dirs.contains(&dir) {
+                    guard.legacy_dirs.push(dir);
+                }
+            }
+            guard.legacy_dirs.clone()
+        };
+        let external = {
+            let guard = self
+                .running
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            guard.as_ref().map(|running| Arc::clone(&running.external))
+        };
+        if let Some(external) = external {
+            return external
+                .recover_from_legacy_storage(&legacy_to_try)
+                .await
+                .map_err(|error| error.to_string());
+        }
+        Ok(false)
     }
 
     fn notify(&self, event: &str) {
@@ -851,5 +879,34 @@ mod tests {
             resolve_external_storage(&ExternalStorageConfig::default(), &node_dir);
         assert_eq!(fallback_dir, node_dir);
         assert!(fallback_legacy.is_empty());
+    }
+
+    #[tokio::test]
+    async fn sync_external_storage_accumulates_legacy_dirs_before_start() {
+        let api = LoopbackApi::new(0);
+        let stable_dir = PathBuf::from("/data/app/no_backup/cast");
+        let usb_dir = PathBuf::from("/usb/peer-seed");
+        let tracker_dir = PathBuf::from("/data/app/trackers/channels-v2");
+
+        assert!(
+            !api.sync_external_storage(Some(stable_dir.clone()), vec![usb_dir.clone()])
+                .await
+                .expect("pre-start sync 1")
+        );
+        assert!(
+            !api.sync_external_storage(
+                Some(stable_dir.clone()),
+                vec![usb_dir.clone(), tracker_dir.clone()]
+            )
+            .await
+            .expect("pre-start sync 2")
+        );
+        let guard = api
+            .external_storage
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (resolved_dir, legacy) = resolve_external_storage(&guard, &tracker_dir);
+        assert_eq!(resolved_dir, stable_dir);
+        assert_eq!(legacy, vec![tracker_dir, usb_dir]);
     }
 }
