@@ -48,6 +48,9 @@ use crate::node::core::CoreNode;
 use crate::providers::youtube::Picture;
 use crate::providers::{rumble, soundcloud};
 
+#[cfg(test)]
+mod storyboard_tests;
+
 pub const DISCOVER_SOURCES: &[&str] = &["youtube", "soundcloud", "rumble", "odysee", "peertube"];
 const MAX_CREATORS: usize = 200;
 const FEED_TTL_MS: u64 = 10 * 60 * 1000;
@@ -2137,6 +2140,10 @@ impl DiscoverBridge for DiscoverHost {
                 .insert_thumb(token.to_owned(), pic.clone());
             Ok(Some(pic))
         })
+    }
+
+    fn is_storyboard_sheet_token(&self, token: &str) -> bool {
+        self.video.is_storyboard_sheet_token(token)
     }
 
     fn watch<'a>(&'a self, payload: Value) -> BoxFuture<'a, Result<Value, HttpError>> {

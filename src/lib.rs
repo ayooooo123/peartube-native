@@ -25,6 +25,7 @@ pub mod backend;
 pub mod discover;
 pub mod discover_channels;
 pub mod discover_platforms;
+pub mod discover_storyboard;
 pub mod discover_video;
 pub mod external;
 pub mod hiverelay;

@@ -21,6 +21,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 use url::Url;
 
+use crate::app_settings::js_truthy;
 use crate::discover_channels::{
     DEFAULT_RUMBLE_SITE, extract_rumble_embed_id, fetch_rumble_oembed,
     fetch_youtube_channel_page_with_opts, parse_rumble_channel_url, resolve_rumble_video,
@@ -33,6 +34,7 @@ use crate::discover_platforms::{
     parse_peertube_channel_path, parse_peertube_video_path, resolve_odysee_creator,
     resolve_odysee_video, resolve_peertube_creator, resolve_peertube_video,
 };
+use crate::discover_storyboard::{Storyboard, YoutubeStoryboards};
 use crate::external::http_client::{HttpFetchOptions, RequestBody, http_fetch_bytes};
 use crate::external::proxy::{ProxyBody, StreamProxyResponse};
 use crate::http::HttpError;
@@ -1365,6 +1367,7 @@ pub struct DiscoverVideo {
     tokens: Mutex<TokenStore>,
     yt_direct_failed_at: Arc<AtomicU64>,
     http_pool: Arc<GuardedHttpPool>,
+    storyboards: YoutubeStoryboards,
 }
 
 fn now_ms() -> u64 {
@@ -2290,11 +2293,38 @@ impl DiscoverVideo {
             tokens: Mutex::new(TokenStore::default()),
             yt_direct_failed_at: Arc::new(AtomicU64::new(0)),
             http_pool,
+            storyboards: YoutubeStoryboards::default(),
         }
     }
 
     fn youtube_ubit_fallback_enabled(&self) -> bool {
         self.config.youtube_api_base == DEFAULT_YT_API_BASE || !self.config.ubit_bin.is_empty()
+    }
+
+    /// True for the thumb token of a storyboard sheet that a watch of this instance gave to a
+    /// client. A sheet is optional clearnet egress, so the HTTP API and the IPC commands refuse
+    /// it while a privacy mode is on.
+    pub fn is_storyboard_sheet_token(&self, token: &str) -> bool {
+        self.storyboards.is_sheet_token(token)
+    }
+
+    /// The storyboard of a YouTube URL, from one InnerTube player request per video in ten
+    /// minutes. `None` when the URL has no video id or the video has no usable storyboard.
+    async fn youtube_storyboard(
+        &self,
+        raw_url: &str,
+        ops: &dyn DiscoverCreatorOps,
+    ) -> Option<Arc<Storyboard>> {
+        let video_id = extract_youtube_video_id(raw_url)?;
+        let register_thumb = |u: &str| ops.register_thumb(u);
+        let player = fetch_youtube_innertube_player(
+            &video_id,
+            &self.config.youtube_api_base,
+            self.config.allow_private_urls,
+        );
+        self.storyboards
+            .lookup(&video_id, player, &register_thumb)
+            .await
     }
 
     fn lock_tokens(&self) -> std::sync::MutexGuard<'_, TokenStore> {
@@ -3033,6 +3063,11 @@ impl DiscoverVideo {
         );
         let chapters = extract_chapters_from_description(&description, duration.unwrap_or(0));
         let qualities = self.build_youtube_qualities(&player_data, &chapters, &video_id);
+        let storyboard = self.storyboards.for_player(
+            &player_data,
+            duration.unwrap_or(0) as f64,
+            &register_thumb,
+        );
         let picked = pick_preferred_quality(&qualities, quality, audio_only)
             .ok_or_else(|| {
                 HttpError::new(
@@ -3179,6 +3214,9 @@ impl DiscoverVideo {
         });
         if let Some(ref direct_url) = picked.direct_url {
             resp["directUrl"] = Value::String(direct_url.clone());
+        }
+        if let Some(storyboard) = storyboard {
+            resp["storyboard"] = storyboard.to_json();
         }
         Ok(resp)
     }
@@ -3577,6 +3615,12 @@ impl DiscoverVideo {
         };
 
         if source == "youtube" || extract_youtube_video_id(&raw_url).is_some() {
+            // Chapter frames come in a separate, later request, so the watch reply never waits
+            // for them.
+            if payload.get("storyboardOnly").is_some_and(js_truthy) {
+                let storyboard = self.youtube_storyboard(&raw_url, ops).await;
+                return Ok(json!({ "storyboard": storyboard.map(|s| s.to_json()) }));
+            }
             let can_ubit_fallback = self.youtube_ubit_fallback_enabled();
             let custom_yt_origin = self.config.youtube_api_base != DEFAULT_YT_API_BASE;
             // Raw ANDROID InnerTube URLs without a PoToken return HTTP 403 past ~10 MB;
