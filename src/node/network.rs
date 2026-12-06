@@ -3077,35 +3077,29 @@ mod tests {
     async fn a_stalled_lookup_holds_up_no_other_topic_and_none_runs_twice() {
         let peer = [9u8; 32];
         let (stalled, slow, failing, quick) = ([1u8; 32], [2u8; 32], [3u8; 32], [4u8; 32]);
-        let started: Arc<Mutex<HashMap<[u8; 32], usize>>> = Arc::default();
-        let found: Arc<Mutex<Vec<([u8; 32], Duration)>>> = Arc::default();
+        let mut started: HashMap<[u8; 32], usize> = HashMap::new();
+        let mut found: Vec<([u8; 32], Duration)> = Vec::new();
         let begin = tokio::time::Instant::now();
         let scan = scan_lookups(
             vec![stalled, slow, failing, quick],
             LOOKUP_WAIT,
             EXPLICIT_LOOKUP_RETRIES,
             || true,
-            {
-                let started = started.clone();
-                move |topic| {
-                    *lock(&started).entry(topic).or_default() += 1;
-                    tokio::spawn(async move {
-                        if topic == stalled {
-                            std::future::pending::<()>().await;
-                        }
-                        if topic == slow {
-                            tokio::time::sleep(LOOKUP_WAIT * 2).await;
-                        }
-                        (topic != failing).then(|| HashSet::from([peer]))
-                    })
-                }
-            },
-            {
-                let found = found.clone();
-                move |topic, announcers: HashSet<[u8; 32]>| {
-                    if announcers.contains(&peer) {
-                        lock(&found).push((topic, begin.elapsed()));
+            |topic| {
+                *started.entry(topic).or_default() += 1;
+                tokio::spawn(async move {
+                    if topic == stalled {
+                        std::future::pending::<()>().await;
                     }
+                    if topic == slow {
+                        tokio::time::sleep(LOOKUP_WAIT * 2).await;
+                    }
+                    (topic != failing).then(|| HashSet::from([peer]))
+                })
+            },
+            |topic, announcers| {
+                if announcers.contains(&peer) {
+                    found.push((topic, begin.elapsed()));
                 }
             },
         );
@@ -3113,7 +3107,6 @@ mod tests {
             .await
             .expect("the scan ends");
 
-        let found = lock(&found).clone();
         let topics: Vec<[u8; 32]> = found.iter().map(|(topic, _)| *topic).collect();
         assert_eq!(
             topics,
@@ -3124,7 +3117,6 @@ mod tests {
             found[0].1 < LOOKUP_WAIT * 3,
             "the stalled and the slow lookups held up the quick one for one wait each, not more"
         );
-        let started = lock(&started).clone();
         assert_eq!(
             started.get(&stalled),
             Some(&1),
