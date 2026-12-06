@@ -1760,19 +1760,21 @@ mod tests {
     #[test]
     fn coordinator_leader_finish_and_drop_never_removes_successor_flight() {
         let coord = SegmentsCoordinator::new();
-        let FlightSlot::Leader(leader1) = coord.begin_or_join("full:segments:tt0903747:s1e1")
-        else {
-            panic!("first caller must be leader");
-        };
+        let leader1 = match coord.begin_or_join("full:segments:tt0903747:s1e1") {
+            FlightSlot::Leader(l) => Some(l),
+            FlightSlot::Waiter(_) => None,
+        }
+        .expect("first caller must be leader");
         leader1.finish(CoalescedSegments {
             source: SegmentsSource::None,
             data: SegmentsData::default(),
         });
 
-        let FlightSlot::Leader(leader2) = coord.begin_or_join("full:segments:tt0903747:s1e1")
-        else {
-            panic!("second caller after finish must be new leader");
-        };
+        let leader2 = match coord.begin_or_join("full:segments:tt0903747:s1e1") {
+            FlightSlot::Leader(l) => Some(l),
+            FlightSlot::Waiter(_) => None,
+        }
+        .expect("second caller after finish must be new leader");
         assert!(
             matches!(
                 coord.begin_or_join("full:segments:tt0903747:s1e1"),
