@@ -378,6 +378,8 @@ pub struct Options {
     pub on_meta_sources_changed: Option<crate::meta_http::OnMetaSourcesChanged>,
     /// Optional hook invoked after `DELETE /v1/meta/sources/<key>` with the removed key.
     pub on_meta_source_removed: Option<crate::meta_http::OnMetaSourceRemoved>,
+    /// Optional IntroDB lookup override (base URL, timeout, private-URL allowlist for host tests).
+    pub introdb: Option<crate::meta_segments::IntroDbConfig>,
     /// `state.posterUrl`, `state.backdropUrl` and `state.logoUrl`.
     pub poster: Option<ArtLookup>,
     pub backdrop: Option<ArtLookup>,
@@ -456,6 +458,8 @@ pub struct Api<N: Node> {
     sse: Arc<Mutex<Vec<mpsc::Sender<Bytes>>>>,
     /// Client address -> (query, when) of its newest global search.
     global_searches: Mutex<HashMap<String, (String, std::time::Instant)>>,
+    /// API-level single-flight & transient backoff coordinator for `/v1/meta/segments` and `meta.segments`.
+    segments_coordinator: Arc<crate::meta_segments::SegmentsCoordinator>,
 }
 
 impl<N: Node> Api<N> {
@@ -477,6 +481,7 @@ impl<N: Node> Api<N> {
             web_cache: Mutex::new(HashMap::new()),
             sse: Arc::new(Mutex::new(Vec::new())),
             global_searches: Mutex::new(HashMap::new()),
+            segments_coordinator: crate::meta_segments::SegmentsCoordinator::new(),
         }
     }
 
@@ -587,6 +592,10 @@ impl<N: Node> Api<N> {
 
     pub(crate) fn fallback_p2p_only_flag(&self) -> bool {
         self.fallback_p2p_only()
+    }
+
+    pub(crate) fn segments_coordinator(&self) -> &Arc<crate::meta_segments::SegmentsCoordinator> {
+        &self.segments_coordinator
     }
 
     /// Binds `addr` and serves until [`ApiServer::close`].
@@ -2456,8 +2465,10 @@ impl<N: Node> Api<N> {
             has_node: node.is_some(),
             private_routing: node.is_some_and(|n| n.private_routing()),
             meta: node.and_then(|n| n.meta()),
-            fallback_p2p_only: self.fallback_p2p_only(),
+            p2p_only_fn: self.options.p2p_only_metadata.as_ref(),
             settings: self.settings.as_ref(),
+            introdb: self.options.introdb.as_ref(),
+            segments_coordinator: &self.segments_coordinator,
             on_meta_sources_changed: self.options.on_meta_sources_changed.as_ref(),
             on_meta_source_removed: self.options.on_meta_source_removed.as_ref(),
             notify_update: &notify,

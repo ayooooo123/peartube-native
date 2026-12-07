@@ -117,6 +117,9 @@ pub(crate) enum Timer {
 #[serde(rename_all = "camelCase", default)]
 pub struct InitRequest {
     pub cast_storage: Option<String>,
+    pub peer_storage: Option<String>,
+    #[serde(alias = "legacyExternalDirs")]
+    pub legacy_external_storage_dirs: Vec<String>,
 }
 
 /// `start`: where trackers live and the settings form the node opens with.
@@ -132,6 +135,9 @@ pub struct StartRequest {
     pub use_receiver_key: Option<Value>,
     /// A throwaway channel that saves no seed (a TV before it links).
     pub guest: Option<Value>,
+    pub peer_storage: Option<String>,
+    #[serde(alias = "legacyExternalDirs")]
+    pub legacy_external_storage_dirs: Vec<String>,
 }
 
 /// `normalizeSettings`: the settings form, and whether it must name a channel.
@@ -314,6 +320,24 @@ pub struct ReceiverStartRequest {
     pub guest: Option<Value>,
 }
 
+/// `registerExternalLegacyDirs`: notifies the live app of newly available legacy storage paths
+/// (such as a late-mounted USB volume on a paired TV) without restarting or moving the node.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct RegisterExternalLegacyDirsRequest {
+    pub peer_storage: Option<String>,
+    #[serde(alias = "legacyExternalStorageDirs")]
+    pub legacy_external_dirs: Vec<String>,
+}
+
+/// `registerExternalLegacyDirs`: recovery status without restarting the live node or API.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RegisterExternalLegacyDirsReply {
+    pub ok: bool,
+    pub recovered: bool,
+}
+
 /// `openUri`: every link an app can paste.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -447,8 +471,12 @@ where
     changes: UnboundedSender<()>,
     shared: Arc<Shared<N, A>>,
     last_settings: Option<AppSettings>,
+    last_trackers_dir: Option<String>,
+    last_default_folder: Option<String>,
     cast_storage: Option<String>,
     cast_peer_storage: Option<String>,
+    legacy_external_storage_dirs: Vec<String>,
+    last_external_migration_error: Option<String>,
     node_owner: Option<Owner>,
     api_url: Option<String>,
     lan_wanted: bool,
@@ -468,10 +496,6 @@ where
     stream_server: bool,
     /// Parks the node's store on the suspension thread, in order with the host's resume.
     parker: Parker,
-    /// `lastTrackersDir` and `lastDefaultFolder`: where the last `start` looked, for the legacy
-    /// folders that `migrateLocalLibrary` checks.
-    last_trackers_dir: Option<String>,
-    last_default_folder: Option<String>,
 }
 
 impl<N, F, C, L, A, K> App<N, F, C, L, A, K>
@@ -511,8 +535,12 @@ where
             changes,
             shared,
             last_settings: None,
+            last_trackers_dir: None,
+            last_default_folder: None,
             cast_storage: None,
             cast_peer_storage: None,
+            legacy_external_storage_dirs: Vec::new(),
+            last_external_migration_error: None,
             node_owner: None,
             api_url: None,
             lan_wanted: false,
@@ -529,8 +557,6 @@ where
             was_transferring: false,
             stream_server: true,
             parker,
-            last_trackers_dir: None,
-            last_default_folder: None,
         };
         app.schedule(LAN_POLL_MS, Timer::LanPoll);
         app.schedule(TRAFFIC_POLL_MS, Timer::TrafficPoll);
@@ -933,13 +959,78 @@ where
         }
     }
 
-    /// Starts the loopback HTTP API for `node` if it is not already running.
+    fn remember_legacy_external_dir(&mut self, dir: Option<&str>) {
+        if let Some(dir) = dir.map(str::trim).filter(|dir| !dir.is_empty())
+            && !self
+                .legacy_external_storage_dirs
+                .iter()
+                .any(|existing| existing == dir)
+        {
+            self.legacy_external_storage_dirs.push(dir.to_owned());
+        }
+    }
+
+    fn external_storage_paths(&self) -> (Option<std::path::PathBuf>, Vec<std::path::PathBuf>) {
+        let config_storage = self
+            .cast_storage
+            .as_deref()
+            .filter(|dir| !dir.is_empty())
+            .map(std::path::PathBuf::from);
+        let mut legacy_dirs: Vec<std::path::PathBuf> = Vec::new();
+        let mut push_unique = |candidate: std::path::PathBuf| {
+            if !candidate.as_os_str().is_empty()
+                && config_storage.as_ref() != Some(&candidate)
+                && !legacy_dirs.contains(&candidate)
+            {
+                legacy_dirs.push(candidate);
+            }
+        };
+        if let Some(peer) = self.cast_peer_storage.as_deref().filter(|d| !d.is_empty()) {
+            push_unique(std::path::PathBuf::from(peer));
+        }
+        if let (Some(trackers), Some(default_folder)) = (
+            self.last_trackers_dir.as_deref().filter(|d| !d.is_empty()),
+            self.last_default_folder
+                .as_deref()
+                .filter(|d| !d.is_empty() && *d != "."),
+        ) {
+            push_unique(std::path::Path::new(trackers).join(default_folder));
+        }
+        for dir in &self.legacy_external_storage_dirs {
+            push_unique(std::path::PathBuf::from(dir));
+        }
+        (config_storage, legacy_dirs)
+    }
+
+    pub fn last_external_migration_error(&self) -> Option<&str> {
+        self.last_external_migration_error.as_deref()
+    }
+
+    async fn sync_external_storage_best_effort(&mut self, api: &Arc<A>) {
+        let (config_storage, legacy_dirs) = self.external_storage_paths();
+        match api.sync_external_storage(config_storage, legacy_dirs).await {
+            Ok(_) => {
+                self.last_external_migration_error = None;
+            }
+            Err(error) => {
+                eprintln!("external store legacy recovery failed: {error}");
+                self.last_external_migration_error = Some(error);
+            }
+        }
+    }
+
+    /// Starts the loopback HTTP API for `node` if it is not already running, and syncs
+    /// stable/legacy external storage configuration with the API (triggering late legacy
+    /// recovery when already running without ever closing the live node/API on write errors).
     async fn start_loopback_api(
         &mut self,
         node: Arc<N>,
         require_configured: bool,
     ) -> Result<(), String> {
-        if self.api_url.is_some() && self.api().is_some() {
+        if self.api_url.is_some()
+            && let Some(api) = self.api()
+        {
+            self.sync_external_storage_best_effort(&api).await;
             return Ok(());
         }
         let Some(api_factory) = self.api_factory.clone() else {
@@ -949,6 +1040,7 @@ where
                 Ok(())
             };
         };
+        self.sync_external_storage_best_effort(&api_factory).await;
         let events = self.events.clone();
         let on_sources = Arc::new(move |list: Vec<Source>| {
             let _ = events.send(AppEvent::Sources {
@@ -1158,13 +1250,68 @@ where
     /// `init`: the cast stack's storage, sent once before any other call.
     pub async fn init(&mut self, request: InitRequest) -> Result<OkResult, String> {
         self.cast_storage = request.cast_storage.filter(|dir| !dir.is_empty());
+        if let Some(peer) = request.peer_storage.filter(|dir| !dir.is_empty()) {
+            self.remember_legacy_external_dir(Some(&peer));
+            self.cast_peer_storage = Some(peer);
+        }
+        for dir in request.legacy_external_storage_dirs {
+            self.remember_legacy_external_dir(Some(&dir));
+        }
+        if let Some(api_factory) = self.api().or_else(|| self.api_factory.clone()) {
+            self.sync_external_storage_best_effort(&api_factory).await;
+        }
         Ok(OkResult { ok: true })
+    }
+
+    /// `registerExternalLegacyDirs`: registers newly available legacy provider-config directories
+    /// (such as a late-mounted USB volume on a paired TV) and triggers live recovery without
+    /// restarting or moving the running node or closing the serving API on write errors.
+    pub async fn register_external_legacy_dirs(
+        &mut self,
+        request: RegisterExternalLegacyDirsRequest,
+    ) -> Result<RegisterExternalLegacyDirsReply, String> {
+        if let Some(peer) = request.peer_storage.as_deref().filter(|d| !d.is_empty()) {
+            self.remember_legacy_external_dir(Some(peer));
+        }
+        for dir in &request.legacy_external_dirs {
+            self.remember_legacy_external_dir(Some(dir));
+        }
+        let Some(api) = self.api().or_else(|| self.api_factory.clone()) else {
+            return Ok(RegisterExternalLegacyDirsReply {
+                ok: true,
+                recovered: false,
+            });
+        };
+        let (config_storage, legacy_dirs) = self.external_storage_paths();
+        match api.sync_external_storage(config_storage, legacy_dirs).await {
+            Ok(recovered) => {
+                self.last_external_migration_error = None;
+                Ok(RegisterExternalLegacyDirsReply {
+                    ok: true,
+                    recovered,
+                })
+            }
+            Err(error) => {
+                eprintln!("external store legacy recovery failed: {error}");
+                self.last_external_migration_error = Some(error.clone());
+                Err(error)
+            }
+        }
     }
 
     /// `start`: opens the node, the loopback API and the LAN binding; closes the previous ones.
     pub async fn start(&mut self, request: StartRequest) -> Result<Report, String> {
         let trackers_dir = request.trackers_dir.as_deref().unwrap_or("");
         let default_folder = request.default_folder.as_deref().unwrap_or("");
+        self.last_trackers_dir = (!trackers_dir.is_empty()).then(|| trackers_dir.to_owned());
+        self.last_default_folder = (!default_folder.is_empty()).then(|| default_folder.to_owned());
+        if let Some(peer) = request.peer_storage.as_deref().filter(|d| !d.is_empty()) {
+            self.remember_legacy_external_dir(Some(peer));
+            self.cast_peer_storage = Some(peer.to_owned());
+        }
+        for dir in &request.legacy_external_storage_dirs {
+            self.remember_legacy_external_dir(Some(dir));
+        }
         self.close_worker().await;
         let settings = app_settings::normalize_app_settings(&request.settings, false, None)
             .map_err(|error| error.to_string())?;
@@ -1197,8 +1344,6 @@ where
             options.join = true;
         }
         let storage = resolve_single_store(&options.storage, trackers_dir, default_folder);
-        self.last_trackers_dir = Some(trackers_dir.to_owned()).filter(|dir| !dir.is_empty());
-        self.last_default_folder = Some(default_folder.to_owned()).filter(|dir| !dir.is_empty());
         let guest = request.guest.as_ref().is_some_and(app_settings::js_truthy);
         let vault_key = request.vault_key.filter(|k| !k.is_empty());
         let use_receiver_key = request
@@ -1806,6 +1951,7 @@ where
             self.close_worker().await;
         }
         if let Some(next) = next_peer {
+            self.remember_legacy_external_dir(Some(&next));
             self.cast_peer_storage = Some(next);
         }
         let cast = self.ensure_cast().await?;
@@ -2132,7 +2278,12 @@ impl AppHost {
                         changes,
                         parker,
                     );
-                    let _ = app.init(InitRequest { cast_storage }).await;
+                    let _ = app
+                        .init(InitRequest {
+                            cast_storage,
+                            ..InitRequest::default()
+                        })
+                        .await;
                     loop {
                         while let Some(timer) = app.take_due() {
                             app.timer(timer).await;
@@ -2845,6 +2996,256 @@ mod suspend_tests {
             "expected 200 from /v1/status, got: {}",
             resp.lines().next().unwrap_or("")
         );
+        host.shutdown();
+    }
+
+    fn http_request(api_url: &str, method: &str, path: &str, body: Option<&str>) -> String {
+        use std::io::{Read, Write};
+        let addr = api_url.trim_start_matches("http://");
+        let mut stream = std::net::TcpStream::connect(addr).expect("loopback api must listen");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("set read timeout");
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .expect("set write timeout");
+        if let Some(payload) = body {
+            write!(
+                stream,
+                "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                payload.len()
+            )
+            .expect("write http request with body");
+        } else {
+            write!(
+                stream,
+                "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+            )
+            .expect("write http request");
+        }
+        let mut resp = String::new();
+        stream
+            .read_to_string(&mut resp)
+            .expect("read http response");
+        resp
+    }
+
+    /// `registerExternalLegacyDirs` recovers late-mounted USB keys into a live paired API without
+    /// restarting or moving the running node.
+    #[test]
+    fn register_external_legacy_dirs_recovers_keys_without_restarting_live_paired_node() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cast_dir = dir.path().join("cast");
+        let trackers_dir = dir.path().join("trackers");
+        let usb_dir = dir.path().join("usb-peer-seed");
+        std::fs::create_dir_all(&cast_dir).expect("create cast dir");
+        std::fs::create_dir_all(&trackers_dir).expect("create trackers dir");
+
+        let host = Arc::new(AppHost::spawn(Some(cast_dir.display().to_string())).expect("spawn"));
+        let trackers_str = trackers_dir.display().to_string();
+        let (api_url, node_before) = done(&call(
+            &host,
+            Box::new(move |app| {
+                Box::pin(async move {
+                    let report = app
+                        .start(StartRequest {
+                            trackers_dir: Some(trackers_str),
+                            default_folder: Some("channels-v2".to_owned()),
+                            settings: json!({
+                                "lanDiscovery": false,
+                                "bootstrap": ["127.0.0.1:9"]
+                            }),
+                            ..StartRequest::default()
+                        })
+                        .await?;
+                    let api_url = report.api_url.ok_or("expected apiUrl from start")?;
+                    let node = app.node().ok_or("expected live node")?;
+                    Ok((api_url, node))
+                })
+            }),
+        ))
+        .expect("start paired node");
+
+        // Save an unrelated ranking preference while USB is not mounted yet.
+        let put_resp = http_request(
+            &api_url,
+            "PUT",
+            "/v1/external/config",
+            Some(r#"{"ranking":{"maxResolution":"1080p"}}"#),
+        );
+        assert!(
+            put_resp.starts_with("HTTP/1.1 200"),
+            "expected 200 from PUT /v1/external/config, got: {}",
+            put_resp.lines().next().unwrap_or("")
+        );
+
+        // Late USB mount populates legacy external-providers.json.
+        std::fs::create_dir_all(&usb_dir).expect("create usb dir");
+        crate::external::store::ExternalStore::open(&usb_dir)
+            .update(&json!({
+                "debrid": [{ "id": "tb-late", "type": "torbox", "apiKey": "tb-late-usb-secret" }],
+                "indexers": [{
+                    "id": "ix-late",
+                    "type": "torznab",
+                    "url": "https://late.usb.test",
+                    "apiKey": "ix-late-usb-secret"
+                }],
+                "updatedAt": 1000
+            }))
+            .expect("seed late usb keys");
+
+        let usb_str = usb_dir.display().to_string();
+        let (wire_reply, node_after, status_url) = done(&call(
+            &host,
+            Box::new(move |app| {
+                Box::pin(async move {
+                    let reply = crate::lifecycle::call(
+                        app,
+                        "registerExternalLegacyDirs",
+                        json!({
+                            "peerStorage": usb_str,
+                            "legacyExternalDirs": [usb_str]
+                        }),
+                    )
+                    .await?;
+                    let node = app.node().ok_or("expected live node after register")?;
+                    let st = app.status().await?;
+                    Ok((reply, node, st.api_url))
+                })
+            }),
+        ))
+        .expect("registerExternalLegacyDirs call");
+
+        assert_eq!(wire_reply["ok"], json!(true));
+        assert_eq!(wire_reply["recovered"], json!(true));
+        assert!(
+            Arc::ptr_eq(&node_before, &node_after),
+            "paired node must not restart on registerExternalLegacyDirs"
+        );
+        assert_eq!(status_url.as_deref(), Some(api_url.as_str()));
+
+        let get_resp = http_request(&api_url, "GET", "/v1/external/config", None);
+        assert!(
+            get_resp.starts_with("HTTP/1.1 200"),
+            "expected 200 from GET /v1/external/config"
+        );
+        let body = get_resp
+            .split_once("\r\n\r\n")
+            .map(|(_, b)| b)
+            .expect("http body");
+        let cfg: Value = serde_json::from_str(body).expect("parse external config json");
+        assert_eq!(cfg["ranking"]["maxResolution"], json!("1080p"));
+        assert_eq!(cfg["debrid"][0]["type"], json!("torbox"));
+        assert_eq!(cfg["debrid"][0]["hasApiKey"], json!(true));
+        assert_eq!(cfg["indexers"][0]["hasApiKey"], json!(true));
+
+        let persisted = crate::external::store::ExternalStore::open(&cast_dir).get();
+        assert_eq!(persisted.debrid[0].api_key, "tb-late-usb-secret");
+        assert_eq!(persisted.indexers[0].api_key, "ix-late-usb-secret");
+        assert!(usb_dir.join("external-providers.json").exists());
+        host.shutdown();
+    }
+
+    /// A failed destination write during live legacy migration surfaces the error cleanly
+    /// without closing or restarting the live node or loopback HTTP API.
+    #[test]
+    fn failed_live_migration_write_surfaces_error_and_keeps_serving_api_alive() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cast_dir = dir.path().join("cast");
+        let trackers_dir = dir.path().join("trackers");
+        let usb_dir = dir.path().join("usb-peer-seed");
+        std::fs::create_dir_all(&cast_dir).expect("create cast dir");
+        std::fs::create_dir_all(&trackers_dir).expect("create trackers dir");
+
+        let host = Arc::new(AppHost::spawn(Some(cast_dir.display().to_string())).expect("spawn"));
+        let trackers_str = trackers_dir.display().to_string();
+        let (api_url, node_before) = done(&call(
+            &host,
+            Box::new(move |app| {
+                Box::pin(async move {
+                    let report = app
+                        .start(StartRequest {
+                            trackers_dir: Some(trackers_str),
+                            default_folder: Some("channels-v2".to_owned()),
+                            settings: json!({
+                                "lanDiscovery": false,
+                                "bootstrap": ["127.0.0.1:9"]
+                            }),
+                            ..StartRequest::default()
+                        })
+                        .await?;
+                    let api_url = report.api_url.ok_or("expected apiUrl from start")?;
+                    let node = app.node().ok_or("expected live node")?;
+                    Ok((api_url, node))
+                })
+            }),
+        ))
+        .expect("start paired node");
+
+        let initial_status = http_request(&api_url, "GET", "/v1/status", None);
+        assert!(initial_status.starts_with("HTTP/1.1 200"));
+
+        // Make cast_dir unwritable as a directory so destination persistence fails deterministically.
+        std::fs::remove_dir_all(&cast_dir).expect("remove empty cast_dir");
+        std::fs::write(&cast_dir, b"blocker").expect("replace cast_dir with blocking file");
+
+        std::fs::create_dir_all(&usb_dir).expect("create usb dir");
+        crate::external::store::ExternalStore::open(&usb_dir)
+            .update(&json!({
+                "debrid": [{ "id": "tb-fail", "type": "torbox", "apiKey": "tb-keep-source" }],
+                "updatedAt": 1000
+            }))
+            .expect("seed usb legacy");
+
+        let usb_str = usb_dir.display().to_string();
+        let (register_err, recorded_err, start_api_ok, node_after, status_url) = done(&call(
+            &host,
+            Box::new(move |app| {
+                Box::pin(async move {
+                    let register_err = app
+                        .register_external_legacy_dirs(RegisterExternalLegacyDirsRequest {
+                            peer_storage: Some(usb_str),
+                            legacy_external_dirs: Vec::new(),
+                        })
+                        .await
+                        .expect_err("expected migration write failure");
+                    let recorded_err = app.last_external_migration_error().map(str::to_owned);
+                    let node = app
+                        .node()
+                        .ok_or("node must remain live after failed write")?;
+                    let start_api_ok = app.start_loopback_api(node.clone(), false).await.is_ok();
+                    let st = app.status().await?;
+                    Ok((register_err, recorded_err, start_api_ok, node, st.api_url))
+                })
+            }),
+        ))
+        .expect("live migration failure check");
+
+        assert!(
+            register_err.contains("Failed to") || register_err.contains("persist"),
+            "unexpected migration error message: {register_err}"
+        );
+        assert_eq!(recorded_err.as_deref(), Some(register_err.as_str()));
+        assert!(
+            start_api_ok,
+            "start_loopback_api must not fail or close a live API on optional migration write failure"
+        );
+        assert!(
+            Arc::ptr_eq(&node_before, &node_after),
+            "live node must remain intact after failed migration write"
+        );
+        assert_eq!(status_url.as_deref(), Some(api_url.as_str()));
+
+        // Live HTTP API continues serving normally.
+        let after_status = http_request(&api_url, "GET", "/v1/status", None);
+        assert!(
+            after_status.starts_with("HTTP/1.1 200"),
+            "expected live API to keep serving 200, got: {}",
+            after_status.lines().next().unwrap_or("")
+        );
+        // Legacy source file remains intact.
+        let legacy = crate::external::store::ExternalStore::open(&usb_dir).get();
+        assert_eq!(legacy.debrid[0].api_key, "tb-keep-source");
         host.shutdown();
     }
 }

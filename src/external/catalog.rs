@@ -475,9 +475,9 @@ pub(super) fn clearnet_blocked(
             .map_or_else(|| settings.p2p_only_metadata(), |m| m.p2p_only())
 }
 
-/// The address of a node, which tells one open node from the next.
+/// The stable identity of a node across fresh wrapper allocations.
 fn node_identity(node: &dyn ExternalNode) -> usize {
-    std::ptr::from_ref::<dyn ExternalNode>(node).cast::<()>() as usize
+    node.identity()
 }
 
 /// `parseRatingX10`: a rating like `8.7` in tenths (0 to 100). 0 when it is no positive number.
@@ -695,6 +695,8 @@ pub struct CatalogService {
     art_writeback_seen: Mutex<HashSet<String>>,
     /// Tells a late art write-through whether its node is still the open one.
     current_node: Option<NodeGetter>,
+    #[cfg(test)]
+    art_writeback_tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
 impl CatalogService {
@@ -708,7 +710,27 @@ impl CatalogService {
             library_index_lock: tokio::sync::Mutex::new(()),
             art_writeback_seen: Mutex::new(HashSet::new()),
             current_node: None,
+            #[cfg(test)]
+            art_writeback_tasks: Mutex::new(Vec::new()),
         }
+    }
+
+    #[cfg(test)]
+    fn track_art_writeback(&self, task: tokio::task::JoinHandle<()>) {
+        lock(&self.art_writeback_tasks).push(task);
+    }
+
+    #[cfg(not(test))]
+    fn track_art_writeback(&self, _task: tokio::task::JoinHandle<()>) {}
+
+    #[cfg(test)]
+    async fn drain_art_writebacks(&self) -> usize {
+        let tasks = std::mem::take(&mut *lock(&self.art_writeback_tasks));
+        let count = tasks.len();
+        for task in tasks {
+            task.await.expect("art writeback task panicked");
+        }
+        count
     }
 
     /// Gives the service the host's node getter, so a job that outlives a request can see that
@@ -835,8 +857,7 @@ impl CatalogService {
             let mut input = local_card_input(&meta.id, &meta.media_type, &meta.title);
             let allow_private = self.allow_private;
             let current_node = self.current_node.clone();
-            let node_id = node_identity(node);
-            tokio::spawn(async move {
+            self.track_art_writeback(tokio::spawn(async move {
                 let opts = HttpFetchOptions {
                     timeout_ms: ART_WRITE_THROUGH_TIMEOUT_MS,
                     max_bytes: MAX_WRITE_THROUGH_ART_BYTES,
@@ -853,9 +874,12 @@ impl CatalogService {
                     return;
                 }
                 // The node was replaced while the picture loaded: its cache is not the one to
-                // fill.
+                // fill. Compare the metadata store handle rather than the wrapper address, since
+                // production getters construct a fresh `CoreExternalNode` on every call.
                 let replaced = current_node.is_some_and(|current| {
-                    !current().is_some_and(|now| node_identity(now.as_ref()) == node_id)
+                    !current()
+                        .and_then(|now| now.meta())
+                        .is_some_and(|now_store| Arc::ptr_eq(&now_store, &store))
                 });
                 if replaced {
                     return;
@@ -865,7 +889,7 @@ impl CatalogService {
                     ArtSlot::Backdrop => input.backdrop_bytes = Some(res.body),
                 }
                 let _ = store.cache_local(input);
-            });
+            }));
         }
     }
 
@@ -2005,5 +2029,292 @@ mod tests {
         assert_eq!(items[1].sub_id, "imdb:tt0903747:s12e104");
         assert_eq!((items[1].season, items[1].number), (12, 104));
         assert!(wire_detail_items("tt0903747", &[episode(70_000, 1, "")]).is_none());
+    }
+
+    fn test_png_bytes(tag: u8) -> Vec<u8> {
+        let mut bytes = vec![
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, // PNG signature
+            0x00, 0x00, 0x00, 0x0d, // IHDR length
+            b'I', b'H', b'D', b'R', // IHDR
+            0x00, 0x00, 0x00, 0x01, // width = 1
+            0x00, 0x00, 0x00, 0x01, // height = 1
+        ];
+        bytes.push(tag);
+        bytes
+    }
+
+    struct DiskMeta {
+        art: Arc<crate::node::meta_helpers::ArtDiskCache>,
+        cards: Arc<crate::node::meta_helpers::CardDiskCache>,
+        details: Arc<crate::node::meta_helpers::DetailDiskCache>,
+    }
+
+    impl DiskMeta {
+        fn open(dir: &std::path::Path) -> Arc<Self> {
+            Arc::new(Self {
+                art: crate::node::meta_helpers::ArtDiskCache::open(dir.join("art"), 1024 * 1024),
+                cards: crate::node::meta_helpers::CardDiskCache::open(dir.join("cards"), 64, 0),
+                details: crate::node::meta_helpers::DetailDiskCache::open(
+                    dir.join("details"),
+                    64,
+                    1024 * 1024,
+                ),
+            })
+        }
+    }
+
+    impl super::super::ExternalMeta for DiskMeta {
+        fn p2p_only(&self) -> bool {
+            false
+        }
+        fn get_card<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Option<MetaCardWithSource>> {
+            let card = self.cards.get(id).map(|card| MetaCardWithSource {
+                card,
+                source: "local-cache".to_owned(),
+            });
+            Box::pin(async move { card })
+        }
+        fn get_detail<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Option<MetaDetailWithSource>> {
+            let detail = self.details.get(id).map(|detail| MetaDetailWithSource {
+                detail,
+                source: "local-cache".to_owned(),
+            });
+            Box::pin(async move { detail })
+        }
+        fn cache_local(
+            &self,
+            input: CacheLocalMetaInput,
+        ) -> Result<CacheLocalMetaResult, (u16, String)> {
+            crate::node::meta_helpers::cache_local_meta(
+                &self.art,
+                &self.cards,
+                &self.details,
+                input,
+            )
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn art_write_through_survives_fresh_wrappers_merges_art_and_rejects_replaced_store() {
+        let poster_bytes = test_png_bytes(1);
+        let backdrop_bytes = test_png_bytes(2);
+        let replaced_poster_bytes = test_png_bytes(3);
+        let expected_poster = crate::meta_wire::art_hash_hex(&poster_bytes).expect("poster hash");
+        let expected_backdrop =
+            crate::meta_wire::art_hash_hex(&backdrop_bytes).expect("backdrop hash");
+        let replaced_hash = crate::meta_wire::art_hash_hex(&replaced_poster_bytes).expect("hash");
+
+        let art_barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let replaced_started = Arc::new(tokio::sync::Notify::new());
+        let allow_replaced = Arc::new(tokio::sync::Notify::new());
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let handle = {
+            let poster = poster_bytes.clone();
+            let backdrop = backdrop_bytes.clone();
+            let replaced_poster = replaced_poster_bytes.clone();
+            let art_barrier = Arc::clone(&art_barrier);
+            let replaced_started = Arc::clone(&replaced_started);
+            let allow_replaced = Arc::clone(&allow_replaced);
+            tokio::spawn(async move {
+                loop {
+                    let Ok((stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let poster = poster.clone();
+                    let backdrop = backdrop.clone();
+                    let replaced_poster = replaced_poster.clone();
+                    let art_barrier = Arc::clone(&art_barrier);
+                    let replaced_started = Arc::clone(&replaced_started);
+                    let allow_replaced = Arc::clone(&allow_replaced);
+                    tokio::spawn(async move {
+                        let svc = service_fn(move |req: Request<Incoming>| {
+                            let poster = poster.clone();
+                            let backdrop = backdrop.clone();
+                            let replaced_poster = replaced_poster.clone();
+                            let art_barrier = Arc::clone(&art_barrier);
+                            let replaced_started = Arc::clone(&replaced_started);
+                            let allow_replaced = Arc::clone(&allow_replaced);
+                            async move {
+                                let (status, body) = match req.uri().path() {
+                                    "/meta/movie/tt1111111.json" => (
+                                        StatusCode::OK,
+                                        Bytes::from(
+                                            json!({
+                                                "meta": {
+                                                    "id": "tt1111111",
+                                                    "type": "movie",
+                                                    "name": "Dual Art",
+                                                    "poster": format!("http://127.0.0.1:{port}/poster.png"),
+                                                    "background": format!("http://127.0.0.1:{port}/backdrop.png"),
+                                                }
+                                            })
+                                            .to_string(),
+                                        ),
+                                    ),
+                                    "/meta/movie/tt2222222.json" => (
+                                        StatusCode::OK,
+                                        Bytes::from(
+                                            json!({
+                                                "meta": {
+                                                    "id": "tt2222222",
+                                                    "type": "movie",
+                                                    "name": "Replaced Store",
+                                                    "poster": format!("http://127.0.0.1:{port}/replaced.png"),
+                                                }
+                                            })
+                                            .to_string(),
+                                        ),
+                                    ),
+                                    "/poster.png" => {
+                                        let _ = tokio::time::timeout(
+                                            TEST_TIMEOUT,
+                                            art_barrier.wait(),
+                                        )
+                                        .await;
+                                        (StatusCode::OK, Bytes::from(poster))
+                                    }
+                                    "/backdrop.png" => {
+                                        let _ = tokio::time::timeout(
+                                            TEST_TIMEOUT,
+                                            art_barrier.wait(),
+                                        )
+                                        .await;
+                                        (StatusCode::OK, Bytes::from(backdrop))
+                                    }
+                                    "/replaced.png" => {
+                                        replaced_started.notify_one();
+                                        let _ = tokio::time::timeout(
+                                            TEST_TIMEOUT,
+                                            allow_replaced.notified(),
+                                        )
+                                        .await;
+                                        (StatusCode::OK, Bytes::from(replaced_poster))
+                                    }
+                                    _ => (StatusCode::NOT_FOUND, Bytes::new()),
+                                };
+                                Ok::<_, std::convert::Infallible>(
+                                    Response::builder()
+                                        .status(status)
+                                        .body(Full::new(body))
+                                        .expect("resp"),
+                                )
+                            }
+                        });
+                        let _ = http1::Builder::new()
+                            .serve_connection(TokioIo::new(stream), svc)
+                            .await;
+                    });
+                }
+            })
+        };
+
+        let dir1 = tempfile::tempdir().expect("tempdir1");
+        let dir2 = tempfile::tempdir().expect("tempdir2");
+        let store1 = DiskMeta::open(dir1.path());
+        let store2 = DiskMeta::open(dir2.path());
+        let active_store: Arc<Mutex<Arc<DiskMeta>>> = Arc::new(Mutex::new(Arc::clone(&store1)));
+
+        let getter_calls = Arc::new(AtomicUsize::new(0));
+        // Production getters construct a fresh wrapper on every call even for the same node.
+        let getter: NodeGetter = {
+            let active_store = Arc::clone(&active_store);
+            let getter_calls = Arc::clone(&getter_calls);
+            Arc::new(move || {
+                getter_calls.fetch_add(1, Ordering::SeqCst);
+                let store = Arc::clone(&lock(&active_store));
+                Some(Arc::new(MockNode {
+                    entries: Vec::new(),
+                    private: false,
+                    meta: Some(store as Arc<dyn super::super::ExternalMeta>),
+                }) as Arc<dyn ExternalNode>)
+            })
+        };
+        let settings = StaticSettings {
+            cinemeta: format!("http://127.0.0.1:{port}"),
+            p2p_only: false,
+        };
+        let svc = CatalogService::new(true).with_node_getter(Arc::clone(&getter));
+
+        // Keep the initial wrapper alive so every getter call must return a distinct address.
+        let initial_wrapper = getter().expect("node wrapper");
+        let detail = tokio::time::timeout(
+            TEST_TIMEOUT,
+            svc.title_detail(
+                "tt1111111",
+                "movie",
+                Some(initial_wrapper.as_ref()),
+                &settings,
+            ),
+        )
+        .await
+        .expect("detail1 timeout")
+        .expect("detail1 ok");
+        assert_eq!(detail.title, "Dual Art");
+
+        let initial_completed = tokio::time::timeout(TEST_TIMEOUT, svc.drain_art_writebacks())
+            .await
+            .expect("initial art writeback tasks must complete");
+        assert_eq!(
+            initial_completed, 2,
+            "poster and backdrop write-through tasks must both run"
+        );
+        let card = store1
+            .cards
+            .get("imdb:tt1111111")
+            .expect("overlapping poster and backdrop write-through must retain card");
+        assert_eq!(card.poster_hash, expected_poster);
+        assert_eq!(card.backdrop_hash, expected_backdrop);
+        assert!(store1.art.get(&expected_poster).is_some());
+        assert!(store1.art.get(&expected_backdrop).is_some());
+        drop(initial_wrapper);
+
+        // Now start a write-through on store1, replace the active store with store2 before the
+        // image arrives, and confirm the late image is discarded.
+        let wrapper_before_replace = getter().expect("node wrapper");
+        let detail2 = tokio::time::timeout(
+            TEST_TIMEOUT,
+            svc.title_detail(
+                "tt2222222",
+                "movie",
+                Some(wrapper_before_replace.as_ref()),
+                &settings,
+            ),
+        )
+        .await
+        .expect("detail2 timeout")
+        .expect("detail2 ok");
+        assert_eq!(detail2.title, "Replaced Store");
+
+        tokio::time::timeout(TEST_TIMEOUT, replaced_started.notified())
+            .await
+            .expect("replaced art fetch must start");
+        *lock(&active_store) = Arc::clone(&store2);
+        let getter_calls_after_swap = getter_calls.load(Ordering::SeqCst);
+        allow_replaced.notify_one();
+        let replaced_completed = tokio::time::timeout(TEST_TIMEOUT, svc.drain_art_writebacks())
+            .await
+            .expect("replaced art writeback task must finish");
+        assert_eq!(
+            replaced_completed, 1,
+            "replacement art writeback task must run to completion"
+        );
+        assert_eq!(
+            getter_calls.load(Ordering::SeqCst),
+            getter_calls_after_swap + 1,
+            "late art task must finish HTTP fetch and invoke current_node identity check after store swap"
+        );
+
+        let card1 = store1.cards.get("imdb:tt2222222").expect("card1 exists");
+        assert!(
+            card1.poster_hash.is_empty(),
+            "late art must be discarded after store replacement"
+        );
+        assert!(store1.art.get(&replaced_hash).is_none());
+        assert!(store2.cards.get("imdb:tt2222222").is_none());
+        assert!(store2.art.get(&replaced_hash).is_none());
+
+        handle.abort();
     }
 }

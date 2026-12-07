@@ -106,6 +106,10 @@ impl ExternalNode for CoreExternalNode {
     fn serve_magnet_index(&self, enabled: bool) {
         self.0.serve_magnet_index(enabled);
     }
+
+    fn identity(&self) -> usize {
+        Arc::as_ptr(&self.0) as usize
+    }
 }
 
 /// Exposes [`Acquirer`] to [`ExternalHost::save_to_peartube`].

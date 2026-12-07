@@ -896,6 +896,9 @@ fn clean_record_max_bytes(max_bytes: u64) -> u64 {
     if max_bytes > 0 { max_bytes.max(512) } else { 0 }
 }
 
+#[cfg(test)]
+type MergeTestHook = Arc<dyn Fn() + Send + Sync>;
+
 /// Flat bounded disk LRU cache of one record kind (`<blake2b(id)><ext>` files in one folder).
 ///
 /// The files hold the canonical wire encoding and memory holds only the 64-hex key hashes with
@@ -905,6 +908,12 @@ pub struct RecordDiskCache<R> {
     dir: PathBuf,
     tmp_seq: AtomicU64,
     state: Mutex<RecordCacheState>,
+    /// Serializes read-merge-write cycles and removals so overlapping updates keep all fields.
+    merge_lock: Mutex<()>,
+    #[cfg(test)]
+    before_merge_lock_hook: Mutex<Option<MergeTestHook>>,
+    #[cfg(test)]
+    after_merge_read_hook: Mutex<Option<MergeTestHook>>,
     record: PhantomData<fn() -> R>,
 }
 
@@ -925,10 +934,41 @@ impl<R: DiskRecord> RecordDiskCache<R> {
                 max_bytes: clean_record_max_bytes(max_bytes),
                 ..RecordCacheState::default()
             }),
+            merge_lock: Mutex::new(()),
+            #[cfg(test)]
+            before_merge_lock_hook: Mutex::new(None),
+            #[cfg(test)]
+            after_merge_read_hook: Mutex::new(None),
             record: PhantomData,
         });
         cache.load_existing();
         cache
+    }
+
+    #[cfg(test)]
+    fn set_merge_hooks(
+        &self,
+        before_lock: Option<MergeTestHook>,
+        after_read: Option<MergeTestHook>,
+    ) {
+        *lock(&self.before_merge_lock_hook) = before_lock;
+        *lock(&self.after_merge_read_hook) = after_read;
+    }
+
+    #[cfg(test)]
+    fn run_before_merge_lock_hook(&self) {
+        let hook = lock(&self.before_merge_lock_hook).clone();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    #[cfg(test)]
+    fn run_after_merge_read_hook(&self) {
+        let hook = lock(&self.after_merge_read_hook).clone();
+        if let Some(hook) = hook {
+            hook();
+        }
     }
 
     fn key_hash(cid: &str) -> Option<String> {
@@ -1040,6 +1080,7 @@ impl<R: DiskRecord> RecordDiskCache<R> {
     }
 
     pub fn remove(&self, cid: &str) {
+        let _guard = lock(&self.merge_lock);
         if let Some(hash) = Self::key_hash(cid) {
             self.drop_hash(&hash);
         }
@@ -1152,6 +1193,7 @@ fn merge_local_detail(
     input: CacheLocalDetailInput,
     backdrop_hash: &str,
 ) -> Result<MetaDetail, (u16, String)> {
+    let _guard = lock(&detail_cache.merge_lock);
     let mut detail = detail_cache.get(cid).unwrap_or_else(|| MetaDetail {
         id: cid.to_owned(),
         synopsis: String::new(),
@@ -1198,26 +1240,25 @@ fn merge_local_detail(
     })
 }
 
-/// Persists validated local artwork and merges canonical metadata into the card and detail
-/// caches.
-pub fn cache_local_meta(
-    art_cache: &ArtDiskCache,
+fn merge_local_card(
     card_cache: &CardDiskCache,
-    detail_cache: &DetailDiskCache,
-    input: CacheLocalMetaInput,
-) -> Result<CacheLocalMetaResult, (u16, String)> {
-    let Some(cid) = canonical_meta_id(&input.id) else {
-        return Err((400, "Valid canonical metadata id is required".to_owned()));
-    };
-    let prev = card_cache.get(&cid);
-    let new_poster = store_cached_art_blob(art_cache, input.poster_bytes.as_deref())?;
+    cid: &str,
+    input: &CacheLocalMetaInput,
+    new_poster: String,
+    new_backdrop: String,
+) -> Result<(String, String, Option<MetaCard>), (u16, String)> {
+    #[cfg(test)]
+    card_cache.run_before_merge_lock_hook();
+    let _guard = lock(&card_cache.merge_lock);
+    let prev = card_cache.get(cid);
+    #[cfg(test)]
+    card_cache.run_after_merge_read_hook();
     let poster_hash = if !new_poster.is_empty() {
         new_poster
     } else {
         prev.as_ref()
             .map_or_else(String::new, |p| p.poster_hash.clone())
     };
-    let new_backdrop = store_cached_art_blob(art_cache, input.backdrop_bytes.as_deref())?;
     let backdrop_hash = if !new_backdrop.is_empty() {
         new_backdrop
     } else {
@@ -1277,10 +1318,12 @@ pub fn cache_local_meta(
             .unwrap_or_else(|| prev.as_ref().map_or(0, |p| p.runtime_min));
         let genres = input
             .genres
+            .as_ref()
             .filter(|g| !g.is_empty())
+            .cloned()
             .unwrap_or_else(|| prev.as_ref().map_or_else(Vec::new, |p| p.genres.clone()));
         let next = MetaCard {
-            id: cid.clone(),
+            id: cid.to_owned(),
             kind,
             title,
             subtitle,
@@ -1303,6 +1346,24 @@ pub fn cache_local_meta(
         })?;
         Some(stored)
     };
+    Ok((poster_hash, backdrop_hash, card))
+}
+
+/// Persists validated local artwork and merges canonical metadata into the card and detail
+/// caches.
+pub fn cache_local_meta(
+    art_cache: &ArtDiskCache,
+    card_cache: &CardDiskCache,
+    detail_cache: &DetailDiskCache,
+    input: CacheLocalMetaInput,
+) -> Result<CacheLocalMetaResult, (u16, String)> {
+    let Some(cid) = canonical_meta_id(&input.id) else {
+        return Err((400, "Valid canonical metadata id is required".to_owned()));
+    };
+    let new_poster = store_cached_art_blob(art_cache, input.poster_bytes.as_deref())?;
+    let new_backdrop = store_cached_art_blob(art_cache, input.backdrop_bytes.as_deref())?;
+    let (poster_hash, backdrop_hash, card) =
+        merge_local_card(card_cache, &cid, &input, new_poster, new_backdrop)?;
     let detail = match input.detail {
         Some(detail) => Some(merge_local_detail(
             detail_cache,
@@ -1833,5 +1894,148 @@ impl Handlers for MetaApply {
 
     fn optimistic(&self) -> bool {
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::mpsc;
+
+    const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+
+    fn minimal_png(tag: u8) -> Vec<u8> {
+        let mut bytes = vec![
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, b'I', b'H',
+            b'D', b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+        ];
+        bytes.push(tag);
+        bytes
+    }
+
+    #[test]
+    fn cache_local_meta_serializes_concurrent_poster_and_backdrop_updates() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let art = ArtDiskCache::open(dir.path().join("art"), 2 * 1024 * 1024);
+        let cards = CardDiskCache::open(dir.path().join("cards"), 64, 0);
+        let details = DetailDiskCache::open(dir.path().join("details"), 64, 2 * 1024 * 1024);
+
+        for (iter, poster_first) in [(0u8, true), (1u8, false)] {
+            let id = format!("imdb:tt{:07}", 1000 + u32::from(iter));
+            let poster = minimal_png(iter.wrapping_mul(2).wrapping_add(1));
+            let backdrop = minimal_png(iter.wrapping_mul(2).wrapping_add(2));
+            let expected_poster = art_hash_hex(&poster).expect("poster hash");
+            let expected_backdrop = art_hash_hex(&backdrop).expect("backdrop hash");
+
+            cards.set_merge_hooks(None, None);
+            cache_local_meta(
+                &art,
+                &cards,
+                &details,
+                CacheLocalMetaInput {
+                    id: id.clone(),
+                    kind: Some("movie".to_owned()),
+                    title: Some(format!("Title {iter}")),
+                    ..Default::default()
+                },
+            )
+            .expect("seed card");
+
+            // Hold writer 1 right after reading the card (before writing it) behind an explicit
+            // gate, bring writer 2 to `before_merge_lock`, prove `merge_lock` is actively held
+            // and writer 2 has not read yet, then release writer 1 and verify both hashes persist.
+            let before_lock_count = Arc::new(AtomicUsize::new(0));
+            let after_read_count = Arc::new(AtomicUsize::new(0));
+            let (writer1_after_read_tx, writer1_after_read_rx) = mpsc::sync_channel::<()>(1);
+            let (release_writer1_tx, release_writer1_rx) = mpsc::sync_channel::<()>(1);
+            let (writer2_before_lock_tx, writer2_before_lock_rx) = mpsc::sync_channel::<()>(1);
+            let release_writer1_rx = Arc::new(Mutex::new(release_writer1_rx));
+
+            cards.set_merge_hooks(
+                Some(Arc::new({
+                    let before_lock_count = Arc::clone(&before_lock_count);
+                    move || {
+                        if before_lock_count.fetch_add(1, Ordering::SeqCst) == 1 {
+                            writer2_before_lock_tx
+                                .send(())
+                                .expect("signal writer 2 before merge_lock");
+                        }
+                    }
+                })),
+                Some(Arc::new({
+                    let after_read_count = Arc::clone(&after_read_count);
+                    let release_writer1_rx = Arc::clone(&release_writer1_rx);
+                    move || {
+                        if after_read_count.fetch_add(1, Ordering::SeqCst) == 0 {
+                            writer1_after_read_tx
+                                .send(())
+                                .expect("signal writer 1 after read");
+                            lock(&release_writer1_rx)
+                                .recv_timeout(HANDSHAKE_TIMEOUT)
+                                .expect("writer 1 release gate timed out");
+                        }
+                    }
+                })),
+            );
+
+            let first_input = CacheLocalMetaInput {
+                id: id.clone(),
+                kind: Some("movie".to_owned()),
+                title: Some(format!("Title {iter}")),
+                poster_bytes: poster_first.then(|| poster.clone()),
+                backdrop_bytes: (!poster_first).then(|| backdrop.clone()),
+                ..Default::default()
+            };
+            let second_input = CacheLocalMetaInput {
+                id: id.clone(),
+                kind: Some("movie".to_owned()),
+                title: Some(format!("Title {iter}")),
+                poster_bytes: (!poster_first).then_some(poster),
+                backdrop_bytes: poster_first.then_some(backdrop),
+                ..Default::default()
+            };
+
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    cache_local_meta(&art, &cards, &details, first_input).expect("writer 1 update");
+                });
+                writer1_after_read_rx
+                    .recv_timeout(HANDSHAKE_TIMEOUT)
+                    .expect("writer 1 must reach after_merge_read");
+
+                scope.spawn(|| {
+                    cache_local_meta(&art, &cards, &details, second_input)
+                        .expect("writer 2 update");
+                });
+                let w2_ready = writer2_before_lock_rx.recv_timeout(HANDSHAKE_TIMEOUT);
+                let lock_check = cards.merge_lock.try_lock();
+                let lock_held = lock_check.is_err();
+                drop(lock_check);
+                let after_read_while_paused = after_read_count.load(Ordering::SeqCst);
+                // Always release writer 1 before asserting so scoped threads exit cleanly on panic.
+                release_writer1_tx.send(()).expect("release writer 1");
+
+                w2_ready.expect("writer 2 must reach before_merge_lock");
+                assert!(
+                    lock_held,
+                    "merge_lock must be held across card read-modify-write"
+                );
+                assert_eq!(
+                    after_read_while_paused, 1,
+                    "second writer must not read the card before the first writer commits"
+                );
+            });
+            cards.set_merge_hooks(None, None);
+
+            assert_eq!(
+                after_read_count.load(Ordering::SeqCst),
+                2,
+                "both writers must complete merge_local_card"
+            );
+            let merged = cards.get(&id).expect("merged card");
+            assert_eq!(merged.poster_hash, expected_poster);
+            assert_eq!(merged.backdrop_hash, expected_backdrop);
+        }
     }
 }
