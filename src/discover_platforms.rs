@@ -4,7 +4,9 @@
 //! - Odysee (Lighthouse search, LBRY JSON-RPC resolve & channel `claim_search`, direct MP4)
 //! - PeerTube (SepiaSearch federated search, instance video & channel APIs, multi-quality MP4)
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use hyper::Method;
 use serde_json::{Value, json};
@@ -16,8 +18,245 @@ use crate::http::HttpError;
 use crate::virtual_webm::Chapter;
 
 pub const YT_ANDROID_UA: &str = "com.google.android.youtube/20.10.38 (Linux; U; Android 15) gzip";
+pub const YT_IOS_UA: &str =
+    "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
+pub const YT_VISIONOS_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
 const YT_WEB_UA: &str = BROWSER_UA;
-const TIMEOUT_MS: u64 = 12_000;
+const TIMEOUT_MS: u64 = 20_000;
+const YT_VISITOR_TIMEOUT_MS: u64 = 8_000;
+const YT_VISITOR_TTL: Duration = Duration::from_secs(6 * 3600);
+const YT_PLAYER_CACHE_TTL: Duration = Duration::from_secs(60);
+const YT_PLAYER_CACHE_MAX: usize = 32;
+const YT_VISITOR_CACHE_MAX: usize = 16;
+
+struct YtVisitorEntry {
+    value: String,
+    at: Instant,
+}
+
+struct YtPlayerCacheEntry {
+    data: Value,
+    at: Instant,
+    seekable: bool,
+}
+
+static YT_VISITOR_CACHE: LazyLock<Mutex<HashMap<String, YtVisitorEntry>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+static YT_PLAYER_CACHE: LazyLock<Mutex<HashMap<String, YtPlayerCacheEntry>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+#[derive(Debug, Clone, Copy)]
+pub struct YoutubePlayerOptions {
+    pub force_refresh: bool,
+    pub require_streams: bool,
+    /// When true, prefer `VISIONOS` (ID 101) with a seeded `visitorData` so long adaptive
+    /// streams allow full byte-range seeking without YouTube's ~9 MB Android/iOS GVS 403 gate.
+    pub prefer_seekable: bool,
+}
+
+impl Default for YoutubePlayerOptions {
+    fn default() -> Self {
+        Self {
+            force_refresh: false,
+            require_streams: true,
+            prefer_seekable: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum YtClientKind {
+    VisionOs,
+    Android,
+    Ios,
+}
+
+#[derive(Clone, Copy)]
+struct YtInnerTubeClient {
+    name_id: &'static str,
+    name: &'static str,
+    version: &'static str,
+    ua: &'static str,
+    kind: YtClientKind,
+}
+
+const YT_VISIONOS_CLIENT: YtInnerTubeClient = YtInnerTubeClient {
+    name_id: "101",
+    name: "VISIONOS",
+    version: "1.02",
+    ua: YT_VISIONOS_UA,
+    kind: YtClientKind::VisionOs,
+};
+
+const YT_ANDROID_CLIENT: YtInnerTubeClient = YtInnerTubeClient {
+    name_id: "3",
+    name: "ANDROID",
+    version: "20.10.38",
+    ua: YT_ANDROID_UA,
+    kind: YtClientKind::Android,
+};
+
+const YT_IOS_CLIENT: YtInnerTubeClient = YtInnerTubeClient {
+    name_id: "5",
+    name: "IOS",
+    version: "20.10.4",
+    ua: YT_IOS_UA,
+    kind: YtClientKind::Ios,
+};
+
+const YT_INNERTUBE_CLIENTS: [YtInnerTubeClient; 2] = [YT_ANDROID_CLIENT, YT_IOS_CLIENT];
+const YT_SEEKABLE_CLIENTS: [YtInnerTubeClient; 3] =
+    [YT_VISIONOS_CLIENT, YT_ANDROID_CLIENT, YT_IOS_CLIENT];
+
+fn build_yt_client_context(profile: YtInnerTubeClient, visitor_data: &str) -> Value {
+    let mut client = match profile.kind {
+        YtClientKind::VisionOs => json!({
+            "clientName": profile.name,
+            "clientVersion": profile.version,
+            "deviceMake": "Apple",
+            "deviceModel": "RealityDevice17,1",
+            "osName": "visionOS",
+            "osVersion": "26.5.23O471",
+            "hl": "en",
+            "gl": "US"
+        }),
+        YtClientKind::Ios => json!({
+            "clientName": profile.name,
+            "clientVersion": profile.version,
+            "deviceMake": "Apple",
+            "deviceModel": "iPhone16,2",
+            "osName": "iPhone",
+            "osVersion": "18.3.2.22D82",
+            "hl": "en",
+            "gl": "US"
+        }),
+        YtClientKind::Android => json!({
+            "clientName": profile.name,
+            "clientVersion": profile.version,
+            "androidSdkVersion": 35,
+            "hl": "en",
+            "gl": "US"
+        }),
+    };
+    if !visitor_data.is_empty()
+        && let Some(obj) = client.as_object_mut()
+    {
+        obj.insert(
+            "visitorData".to_owned(),
+            Value::String(visitor_data.to_owned()),
+        );
+    }
+    client
+}
+
+fn store_yt_visitor(clean_base: &str, visitor: &str) {
+    let trimmed = visitor.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if let Ok(mut guard) = YT_VISITOR_CACHE.lock() {
+        if guard.len() >= YT_VISITOR_CACHE_MAX && !guard.contains_key(clean_base) {
+            guard.clear();
+        }
+        guard.insert(
+            clean_base.to_owned(),
+            YtVisitorEntry {
+                value: trimmed.to_owned(),
+                at: Instant::now(),
+            },
+        );
+    }
+}
+
+fn load_yt_visitor(clean_base: &str) -> String {
+    YT_VISITOR_CACHE
+        .lock()
+        .ok()
+        .and_then(|guard| {
+            guard.get(clean_base).and_then(|entry| {
+                if entry.at.elapsed() < YT_VISITOR_TTL {
+                    Some(entry.value.clone())
+                } else {
+                    None
+                }
+            })
+        })
+        .unwrap_or_default()
+}
+
+async fn fetch_youtube_visitor_id(clean_base: &str, allow_private: bool) -> Option<String> {
+    let url = format!("{clean_base}/youtubei/v1/visitor_id?prettyPrint=false");
+    let payload = json!({
+        "context": {
+            "client": build_yt_client_context(YT_VISIONOS_CLIENT, "")
+        }
+    });
+    let res = http_fetch_bytes(
+        &url,
+        HttpFetchOptions {
+            method: Method::POST,
+            headers: vec![
+                ("content-type".to_owned(), "application/json".to_owned()),
+                ("user-agent".to_owned(), YT_VISIONOS_CLIENT.ua.to_owned()),
+                (
+                    "x-youtube-client-name".to_owned(),
+                    YT_VISIONOS_CLIENT.name_id.to_owned(),
+                ),
+                (
+                    "x-youtube-client-version".to_owned(),
+                    YT_VISIONOS_CLIENT.version.to_owned(),
+                ),
+            ],
+            body: RequestBody::Json(payload),
+            timeout_ms: YT_VISITOR_TIMEOUT_MS,
+            max_bytes: 256 * 1024,
+            allow_private,
+        },
+    )
+    .await
+    .ok()?;
+    if !(200..300).contains(&res.status) {
+        return None;
+    }
+    let data: Value = serde_json::from_slice(&res.body).ok()?;
+    let visitor = data
+        .pointer("/responseContext/visitorData")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_owned();
+    Some(visitor)
+}
+
+pub fn clear_youtube_player_cache() {
+    if let Ok(mut guard) = YT_VISITOR_CACHE.lock() {
+        guard.clear();
+    }
+    if let Ok(mut guard) = YT_PLAYER_CACHE.lock() {
+        guard.clear();
+    }
+}
+
+fn has_playable_youtube_url(data: &Value) -> bool {
+    let Some(sd) = data.get("streamingData") else {
+        return false;
+    };
+    let has_direct = |key: &str| {
+        sd.get(key).and_then(Value::as_array).is_some_and(|list| {
+            list.iter().any(|f| {
+                f.get("url")
+                    .and_then(Value::as_str)
+                    .is_some_and(|u| !u.is_empty())
+            })
+        })
+    };
+    has_direct("adaptiveFormats")
+        || has_direct("formats")
+        || sd
+            .get("hlsManifestUrl")
+            .and_then(Value::as_str)
+            .is_some_and(|u| !u.is_empty())
+}
 
 pub const DEFAULT_YT_API_BASE: &str = "https://www.youtube.com";
 pub const DEFAULT_ODYSEE_SEARCH_BASE: &str = "https://lighthouse.odysee.tv/search";
@@ -493,62 +732,230 @@ pub async fn fetch_youtube_innertube_player(
     api_base: &str,
     allow_private: bool,
 ) -> Result<Value, HttpError> {
-    let url = format!(
-        "{}/youtubei/v1/player?prettyPrint=false",
-        api_base.trim_end_matches('/')
-    );
-    let payload = json!({
-        "videoId": video_id,
-        "contentCheckOk": true,
-        "racyCheckOk": true,
-        "context": {
-            "client": {
-                "clientName": "ANDROID",
-                "clientVersion": "20.10.38",
-                "androidSdkVersion": 35,
-                "hl": "en",
-                "gl": "US"
-            }
-        }
-    });
-    let res = http_fetch_bytes(
-        &url,
-        HttpFetchOptions {
-            method: Method::POST,
-            headers: vec![
-                ("content-type".to_owned(), "application/json".to_owned()),
-                ("user-agent".to_owned(), YT_ANDROID_UA.to_owned()),
-            ],
-            body: RequestBody::Json(payload),
-            timeout_ms: TIMEOUT_MS,
-            max_bytes: 4 * 1024 * 1024,
-            allow_private,
-        },
+    fetch_youtube_innertube_player_with_opts(
+        video_id,
+        api_base,
+        allow_private,
+        YoutubePlayerOptions::default(),
     )
     .await
-    .map_err(|e| HttpError::new(if e.status > 0 { e.status } else { 502 }, e.message))?;
+}
 
-    if !(200..300).contains(&res.status) {
-        return Err(HttpError::new(
-            502,
-            format!("YouTube player answered {}", res.status),
-        ));
-    }
-    let data: Value = serde_json::from_slice(&res.body)
-        .map_err(|_| HttpError::new(502, "YouTube returned invalid JSON"))?;
-    if let Some(p_status) = data
-        .pointer("/playabilityStatus/status")
-        .and_then(Value::as_str)
-        && p_status != "OK"
-    {
-        let reason = data
-            .pointer("/playabilityStatus/reason")
+async fn try_youtube_player_ladder(
+    video_id: &str,
+    url: &str,
+    clients: &[YtInnerTubeClient],
+    initial_visitor: &str,
+    allow_private: bool,
+    require_streams: bool,
+) -> Result<(Value, String), HttpError> {
+    let mut active_visitor = initial_visitor.to_owned();
+    let mut last_err: Option<HttpError> = None;
+
+    for &profile in clients {
+        let client = build_yt_client_context(profile, &active_visitor);
+        let payload = json!({
+            "videoId": video_id,
+            "contentCheckOk": true,
+            "racyCheckOk": true,
+            "context": {
+                "client": client
+            }
+        });
+        let mut headers = vec![
+            ("content-type".to_owned(), "application/json".to_owned()),
+            ("user-agent".to_owned(), profile.ua.to_owned()),
+            (
+                "x-youtube-client-name".to_owned(),
+                profile.name_id.to_owned(),
+            ),
+            (
+                "x-youtube-client-version".to_owned(),
+                profile.version.to_owned(),
+            ),
+        ];
+        if !active_visitor.is_empty() {
+            headers.push(("x-goog-visitor-id".to_owned(), active_visitor.clone()));
+        }
+
+        let res = match http_fetch_bytes(
+            url,
+            HttpFetchOptions {
+                method: Method::POST,
+                headers,
+                body: RequestBody::Json(payload),
+                timeout_ms: TIMEOUT_MS,
+                max_bytes: 4 * 1024 * 1024,
+                allow_private,
+            },
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                last_err = Some(HttpError::new(
+                    if e.status > 0 { e.status } else { 502 },
+                    e.message,
+                ));
+                continue;
+            }
+        };
+
+        if !(200..300).contains(&res.status) {
+            let err = HttpError::new(502, format!("YouTube player answered {}", res.status));
+            if res.status == 403 && serde_json::from_slice::<Value>(&res.body).is_err() {
+                return Err(err);
+            }
+            last_err = Some(err);
+            continue;
+        }
+        let mut data: Value = match serde_json::from_slice(&res.body) {
+            Ok(v) => v,
+            Err(_) => {
+                last_err = Some(HttpError::new(502, "YouTube returned invalid JSON"));
+                continue;
+            }
+        };
+        if let Some(next_visitor) = data
+            .pointer("/responseContext/visitorData")
             .and_then(Value::as_str)
-            .unwrap_or(p_status);
-        return Err(HttpError::new(
-            403,
-            format!("YouTube video unavailable: {}", truncate_chars(reason, 180)),
-        ));
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            active_visitor = next_visitor.to_owned();
+        }
+        if let Some(p_status) = data
+            .pointer("/playabilityStatus/status")
+            .and_then(Value::as_str)
+            && p_status != "OK"
+        {
+            let reason = data
+                .pointer("/playabilityStatus/reason")
+                .and_then(Value::as_str)
+                .unwrap_or(p_status);
+            last_err = Some(HttpError::new(
+                403,
+                format!("YouTube video unavailable: {}", truncate_chars(reason, 180)),
+            ));
+            continue;
+        }
+        if require_streams && !has_playable_youtube_url(&data) {
+            last_err = Some(HttpError::new(
+                502,
+                "No playable stream formats found for this YouTube video",
+            ));
+            continue;
+        }
+        if let Some(obj) = data.as_object_mut() {
+            obj.insert(
+                "_ytUserAgent".to_owned(),
+                Value::String(profile.ua.to_owned()),
+            );
+        }
+        return Ok((data, active_visitor));
+    }
+
+    Err(last_err.unwrap_or_else(|| HttpError::new(502, "YouTube player unavailable")))
+}
+
+pub async fn fetch_youtube_innertube_player_with_opts(
+    video_id: &str,
+    api_base: &str,
+    allow_private: bool,
+    opts: YoutubePlayerOptions,
+) -> Result<Value, HttpError> {
+    let clean_base = api_base.trim_end_matches('/');
+    let cache_key = format!("{clean_base}|{video_id}");
+    if !opts.force_refresh {
+        let cached = YT_PLAYER_CACHE.lock().ok().and_then(|guard| {
+            guard.get(&cache_key).and_then(|entry| {
+                if entry.at.elapsed() < YT_PLAYER_CACHE_TTL
+                    && (!opts.require_streams || has_playable_youtube_url(&entry.data))
+                    && (!opts.prefer_seekable || entry.seekable)
+                {
+                    Some(entry.data.clone())
+                } else {
+                    None
+                }
+            })
+        });
+        if let Some(hit) = cached {
+            return Ok(hit);
+        }
+    }
+
+    let url = format!("{clean_base}/youtubei/v1/player?prettyPrint=false");
+    let clients: &[YtInnerTubeClient] = if opts.prefer_seekable {
+        &YT_SEEKABLE_CLIENTS
+    } else {
+        &YT_INNERTUBE_CLIENTS
+    };
+
+    let saved_visitor = load_yt_visitor(clean_base);
+    let initial_visitor = if opts.prefer_seekable && saved_visitor.is_empty() {
+        fetch_youtube_visitor_id(clean_base, allow_private)
+            .await
+            .unwrap_or_default()
+    } else {
+        saved_visitor.clone()
+    };
+
+    let outcome = match try_youtube_player_ladder(
+        video_id,
+        &url,
+        clients,
+        &initial_visitor,
+        allow_private,
+        opts.require_streams,
+    )
+    .await
+    {
+        Ok(ok) => Ok(ok),
+        Err(first_err) if opts.prefer_seekable && !saved_visitor.is_empty() => {
+            // Hold the fresh visitor in memory only; persist it only if the retry succeeds,
+            // otherwise keep the cached visitor and restore the first error.
+            if let Some(fresh_visitor) = fetch_youtube_visitor_id(clean_base, allow_private).await {
+                match try_youtube_player_ladder(
+                    video_id,
+                    &url,
+                    clients,
+                    &fresh_visitor,
+                    allow_private,
+                    opts.require_streams,
+                )
+                .await
+                {
+                    Ok(ok) => Ok(ok),
+                    Err(_) => Err(first_err),
+                }
+            } else {
+                Err(first_err)
+            }
+        }
+        Err(err) => Err(err),
+    };
+
+    let (data, working_visitor) = outcome?;
+    if !working_visitor.is_empty() {
+        store_yt_visitor(clean_base, &working_visitor);
+    }
+    if has_playable_youtube_url(&data)
+        && let Ok(mut guard) = YT_PLAYER_CACHE.lock()
+    {
+        if guard.len() >= YT_PLAYER_CACHE_MAX && !guard.contains_key(&cache_key) {
+            guard.retain(|_, v| v.at.elapsed() < YT_PLAYER_CACHE_TTL);
+            if guard.len() >= YT_PLAYER_CACHE_MAX {
+                guard.clear();
+            }
+        }
+        guard.insert(
+            cache_key,
+            YtPlayerCacheEntry {
+                data: data.clone(),
+                at: Instant::now(),
+                seekable: opts.prefer_seekable,
+            },
+        );
     }
     Ok(data)
 }
@@ -2254,5 +2661,452 @@ mod tests {
             Some("lbry://@veritasium#f/some-video#3")
         );
         assert_eq!(epoch_secs_to_iso_date(1_700_000_000), "2023-11-14");
+    }
+
+    #[tokio::test]
+    async fn youtube_innertube_falls_back_to_ios_reuses_visitor_and_caches() {
+        use std::sync::Arc;
+
+        use bytes::Bytes;
+        use http_body_util::{BodyExt, Full};
+        use hyper::body::Incoming;
+        use hyper::server::conn::http1;
+        use hyper::service::service_fn;
+        use hyper::{Request, Response, StatusCode};
+        use hyper_util::rt::TokioIo;
+        use tokio::net::TcpListener;
+
+        struct CallRecord {
+            client: String,
+            header_visitor: Option<String>,
+            body_visitor: Option<String>,
+        }
+        let calls: Arc<Mutex<Vec<CallRecord>>> = Arc::new(Mutex::new(Vec::new()));
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let base = format!("http://127.0.0.1:{port}");
+        let calls_srv = Arc::clone(&calls);
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let calls_conn = Arc::clone(&calls_srv);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let calls_req = Arc::clone(&calls_conn);
+                        async move {
+                            let visitor_hdr = req
+                                .headers()
+                                .get("x-goog-visitor-id")
+                                .and_then(|v| v.to_str().ok())
+                                .map(str::to_owned);
+                            let body_bytes = req
+                                .into_body()
+                                .collect()
+                                .await
+                                .map(|b| b.to_bytes())
+                                .unwrap_or_default();
+                            let parsed: Value =
+                                serde_json::from_slice(&body_bytes).unwrap_or_default();
+                            let client_name = parsed
+                                .pointer("/context/client/clientName")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_owned();
+                            let visitor_body = parsed
+                                .pointer("/context/client/visitorData")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned);
+                            calls_req.lock().expect("lock").push(CallRecord {
+                                client: client_name.clone(),
+                                header_visitor: visitor_hdr,
+                                body_visitor: visitor_body,
+                            });
+                            let resp_json = if client_name == "ANDROID" {
+                                json!({
+                                    "responseContext": { "visitorData": "CgtdemoVisitor1" },
+                                    "playabilityStatus": {
+                                        "status": "LOGIN_REQUIRED",
+                                        "reason": "Sign in to confirm you're not a bot"
+                                    }
+                                })
+                            } else {
+                                json!({
+                                    "responseContext": { "visitorData": "CgtdemoVisitor1" },
+                                    "playabilityStatus": { "status": "OK" },
+                                    "videoDetails": { "videoId": "vidA1234567", "title": "IOS Fallback" },
+                                    "streamingData": {
+                                        "formats": [{
+                                            "itag": 18,
+                                            "url": "https://cdn.example/video.mp4"
+                                        }]
+                                    }
+                                })
+                            };
+                            Ok::<_, std::convert::Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("content-type", "application/json")
+                                    .body(Full::new(Bytes::from(resp_json.to_string())))
+                                    .expect("resp"),
+                            )
+                        }
+                    });
+                    let _ = http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        let first = tokio::time::timeout(
+            Duration::from_secs(5),
+            fetch_youtube_innertube_player("vidA1234567", &base, true),
+        )
+        .await
+        .expect("first timeout")
+        .expect("ios fallback should succeed");
+        assert_eq!(first["_ytUserAgent"], YT_IOS_UA);
+
+        {
+            let recorded = calls.lock().expect("lock");
+            assert_eq!(recorded.len(), 2);
+            assert_eq!(recorded[0].client, "ANDROID");
+            assert_eq!(recorded[1].client, "IOS");
+            assert_eq!(
+                recorded[1].header_visitor.as_deref(),
+                Some("CgtdemoVisitor1")
+            );
+            assert_eq!(recorded[1].body_visitor.as_deref(), Some("CgtdemoVisitor1"));
+        }
+
+        // Second call within TTL uses cache (no new HTTP requests).
+        let cached = tokio::time::timeout(
+            Duration::from_secs(5),
+            fetch_youtube_innertube_player("vidA1234567", &base, true),
+        )
+        .await
+        .expect("cached timeout")
+        .expect("cached player");
+        assert_eq!(cached["_ytUserAgent"], YT_IOS_UA);
+        assert_eq!(calls.lock().expect("lock").len(), 2);
+
+        // force_refresh bypasses the cache and sends cached visitorData on ANDROID too.
+        let refreshed = tokio::time::timeout(
+            Duration::from_secs(5),
+            fetch_youtube_innertube_player_with_opts(
+                "vidA1234567",
+                &base,
+                true,
+                YoutubePlayerOptions {
+                    force_refresh: true,
+                    require_streams: true,
+                    prefer_seekable: false,
+                },
+            ),
+        )
+        .await
+        .expect("refresh timeout")
+        .expect("refreshed player");
+        assert_eq!(refreshed["_ytUserAgent"], YT_IOS_UA);
+        {
+            let recorded = calls.lock().expect("lock");
+            assert_eq!(recorded.len(), 4);
+            assert_eq!(recorded[2].client, "ANDROID");
+            assert_eq!(
+                recorded[2].header_visitor.as_deref(),
+                Some("CgtdemoVisitor1")
+            );
+            assert_eq!(recorded[2].body_visitor.as_deref(), Some("CgtdemoVisitor1"));
+        }
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn youtube_innertube_prefer_seekable_seeds_visitor_and_uses_visionos() {
+        use std::sync::Arc;
+
+        use bytes::Bytes;
+        use http_body_util::{BodyExt, Full};
+        use hyper::body::Incoming;
+        use hyper::server::conn::http1;
+        use hyper::service::service_fn;
+        use hyper::{Request, Response, StatusCode};
+        use hyper_util::rt::TokioIo;
+        use tokio::net::TcpListener;
+
+        struct ReqRecord {
+            path: String,
+            client: String,
+            client_id_hdr: Option<String>,
+            visitor_hdr: Option<String>,
+            visitor_body: Option<String>,
+        }
+        let calls: Arc<Mutex<Vec<ReqRecord>>> = Arc::new(Mutex::new(Vec::new()));
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let base = format!("http://127.0.0.1:{port}");
+        let calls_srv = Arc::clone(&calls);
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let calls_conn = Arc::clone(&calls_srv);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let calls_req = Arc::clone(&calls_conn);
+                        async move {
+                            let path = req.uri().path().to_owned();
+                            let client_id_hdr = req
+                                .headers()
+                                .get("x-youtube-client-name")
+                                .and_then(|v| v.to_str().ok())
+                                .map(str::to_owned);
+                            let visitor_hdr = req
+                                .headers()
+                                .get("x-goog-visitor-id")
+                                .and_then(|v| v.to_str().ok())
+                                .map(str::to_owned);
+                            let body_bytes = req
+                                .into_body()
+                                .collect()
+                                .await
+                                .map(|b| b.to_bytes())
+                                .unwrap_or_default();
+                            let parsed: Value =
+                                serde_json::from_slice(&body_bytes).unwrap_or_default();
+                            let client = parsed
+                                .pointer("/context/client/clientName")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_owned();
+                            let visitor_body = parsed
+                                .pointer("/context/client/visitorData")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned);
+                            calls_req.lock().expect("lock").push(ReqRecord {
+                                path: path.clone(),
+                                client: client.clone(),
+                                client_id_hdr,
+                                visitor_hdr: visitor_hdr.clone(),
+                                visitor_body: visitor_body.clone(),
+                            });
+                            let resp_json = if path == "/youtubei/v1/visitor_id" {
+                                json!({
+                                    "responseContext": { "visitorData": "CgtvisionSeed99" }
+                                })
+                            } else if client == "VISIONOS"
+                                && visitor_hdr.as_deref() == Some("CgtvisionSeed99")
+                                && visitor_body.as_deref() == Some("CgtvisionSeed99")
+                            {
+                                json!({
+                                    "responseContext": { "visitorData": "CgtvisionSeed99" },
+                                    "playabilityStatus": { "status": "OK" },
+                                    "videoDetails": { "videoId": "vidV1234567", "title": "VisionOS Seekable" },
+                                    "streamingData": {
+                                        "adaptiveFormats": [{
+                                            "itag": 248,
+                                            "url": "https://cdn.example/v248.webm"
+                                        }]
+                                    }
+                                })
+                            } else {
+                                json!({
+                                    "playabilityStatus": {
+                                        "status": "LOGIN_REQUIRED",
+                                        "reason": "Sign in to confirm you're not a bot"
+                                    }
+                                })
+                            };
+                            Ok::<_, std::convert::Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("content-type", "application/json")
+                                    .body(Full::new(Bytes::from(resp_json.to_string())))
+                                    .expect("resp"),
+                            )
+                        }
+                    });
+                    let _ = http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        let data = tokio::time::timeout(
+            Duration::from_secs(5),
+            fetch_youtube_innertube_player_with_opts(
+                "vidV1234567",
+                &base,
+                true,
+                YoutubePlayerOptions {
+                    force_refresh: false,
+                    require_streams: true,
+                    prefer_seekable: true,
+                },
+            ),
+        )
+        .await
+        .expect("visionos timeout")
+        .expect("visionos should succeed");
+        assert_eq!(data["_ytUserAgent"], YT_VISIONOS_UA);
+
+        let recorded = calls.lock().expect("lock");
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[0].path, "/youtubei/v1/visitor_id");
+        assert_eq!(recorded[0].client, "VISIONOS");
+        assert_eq!(recorded[0].client_id_hdr.as_deref(), Some("101"));
+        assert_eq!(recorded[1].path, "/youtubei/v1/player");
+        assert_eq!(recorded[1].client, "VISIONOS");
+        assert_eq!(recorded[1].client_id_hdr.as_deref(), Some("101"));
+        assert_eq!(recorded[1].visitor_hdr.as_deref(), Some("CgtvisionSeed99"));
+        assert_eq!(recorded[1].visitor_body.as_deref(), Some("CgtvisionSeed99"));
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn youtube_innertube_failed_retry_restores_cached_visitor_and_first_error() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use bytes::Bytes;
+        use http_body_util::{BodyExt, Full};
+        use hyper::body::Incoming;
+        use hyper::server::conn::http1;
+        use hyper::service::service_fn;
+        use hyper::{Request, Response, StatusCode};
+        use hyper_util::rt::TokioIo;
+        use tokio::net::TcpListener;
+
+        let accept_fresh = Arc::new(AtomicBool::new(false));
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let base = format!("http://127.0.0.1:{port}");
+        let accept_srv = Arc::clone(&accept_fresh);
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let accept_conn = Arc::clone(&accept_srv);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let accept_req = Arc::clone(&accept_conn);
+                        async move {
+                            let path = req.uri().path().to_owned();
+                            let visitor_hdr = req
+                                .headers()
+                                .get("x-goog-visitor-id")
+                                .and_then(|v| v.to_str().ok())
+                                .map(str::to_owned);
+                            let _ = req.into_body().collect().await;
+                            let resp_json = if path == "/youtubei/v1/visitor_id" {
+                                let v = if accept_req.load(Ordering::SeqCst) {
+                                    "CgtfreshGood3"
+                                } else {
+                                    "CgtfreshBad2"
+                                };
+                                json!({ "responseContext": { "visitorData": v } })
+                            } else if visitor_hdr.as_deref() == Some("CgtcachedGood1") {
+                                json!({
+                                    "playabilityStatus": {
+                                        "status": "LOGIN_REQUIRED",
+                                        "reason": "Initial bot gate"
+                                    }
+                                })
+                            } else if visitor_hdr.as_deref() == Some("CgtfreshGood3")
+                                && accept_req.load(Ordering::SeqCst)
+                            {
+                                json!({
+                                    "responseContext": { "visitorData": "CgtfreshGood3" },
+                                    "playabilityStatus": { "status": "OK" },
+                                    "videoDetails": { "videoId": "vidR1234567", "title": "Recovered" },
+                                    "streamingData": {
+                                        "adaptiveFormats": [{
+                                            "itag": 248,
+                                            "url": "https://cdn.example/v248.webm"
+                                        }]
+                                    }
+                                })
+                            } else {
+                                json!({
+                                    "playabilityStatus": {
+                                        "status": "UNPLAYABLE",
+                                        "reason": "Retry failure"
+                                    }
+                                })
+                            };
+                            Ok::<_, std::convert::Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("content-type", "application/json")
+                                    .body(Full::new(Bytes::from(resp_json.to_string())))
+                                    .expect("resp"),
+                            )
+                        }
+                    });
+                    let _ = http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        store_yt_visitor(&base, "CgtcachedGood1");
+
+        // Retry with CgtfreshBad2 fails -> cached visitor and first error are both restored.
+        let err = tokio::time::timeout(
+            Duration::from_secs(5),
+            fetch_youtube_innertube_player_with_opts(
+                "vidR1234567",
+                &base,
+                true,
+                YoutubePlayerOptions {
+                    force_refresh: true,
+                    require_streams: true,
+                    prefer_seekable: true,
+                },
+            ),
+        )
+        .await
+        .expect("retry fail timeout")
+        .expect_err("retry should fail");
+        assert!(
+            err.message().contains("Initial bot gate"),
+            "expected first error, got: {}",
+            err.message()
+        );
+        assert_eq!(load_yt_visitor(&base), "CgtcachedGood1");
+
+        // Once retry with CgtfreshGood3 succeeds, the fresh visitor is persisted.
+        accept_fresh.store(true, Ordering::SeqCst);
+        let ok = tokio::time::timeout(
+            Duration::from_secs(5),
+            fetch_youtube_innertube_player_with_opts(
+                "vidR1234567",
+                &base,
+                true,
+                YoutubePlayerOptions {
+                    force_refresh: true,
+                    require_streams: true,
+                    prefer_seekable: true,
+                },
+            ),
+        )
+        .await
+        .expect("retry ok timeout")
+        .expect("retry should succeed");
+        assert_eq!(ok["_ytUserAgent"], YT_VISIONOS_UA);
+        assert_eq!(load_yt_visitor(&base), "CgtfreshGood3");
+
+        srv.abort();
     }
 }
