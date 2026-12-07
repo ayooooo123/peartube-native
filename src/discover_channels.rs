@@ -741,6 +741,7 @@ pub async fn resolve_youtube_channel_id_innertube(
             YoutubePlayerOptions {
                 force_refresh: false,
                 require_streams: false,
+                prefer_seekable: false,
             },
         )
         .await?;
