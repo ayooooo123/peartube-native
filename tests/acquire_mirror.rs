@@ -548,6 +548,8 @@ struct FakeNode {
     held: Mutex<Option<Arc<tokio::sync::watch::Sender<bool>>>>,
     parked: std::sync::atomic::AtomicUsize,
     writable: std::sync::atomic::AtomicBool,
+    /// The messages the next `append` calls fail with, in order.
+    append_errors: Mutex<VecDeque<String>>,
 }
 
 impl FakeNode {
@@ -571,6 +573,7 @@ impl FakeNode {
             held: Mutex::new(None),
             parked: std::sync::atomic::AtomicUsize::new(0),
             writable: std::sync::atomic::AtomicBool::new(true),
+            append_errors: Mutex::new(VecDeque::new()),
         })
     }
 
@@ -807,7 +810,10 @@ impl Node for FakeNode {
 
     async fn append(&self, op: Value) -> Result<(), Self::Error> {
         self.push(json!({"method": "append", "op": op}));
-        Ok(())
+        match self.append_errors.lock().unwrap().pop_front() {
+            Some(message) => Err(AcquireError::Message(message)),
+            None => Ok(()),
+        }
     }
 
     async fn publish(
@@ -1403,6 +1409,54 @@ async fn acquirer_matches_the_app() {
         traces.insert("cancel".into(), harness.trace());
     }
 
+    // A failed announce waits (15 s for a locked vault, else 3 s) and `kick` ends the wait. The saved
+    // `retryAt` is from an earlier process: the reload drops it, or the job would not run at startup.
+    {
+        let harness = Harness::with_jobs(
+            AcquirePath::Acquirer,
+            Some(json!([{
+                "jobId": "dddddddd-0000-4000-8000-000000000003",
+                "id": "imdb:tt5555555",
+                "title": "Held",
+                "plugin": "http-acquire",
+                "channel": false,
+                "private": false,
+                "status": "announcing",
+                "created": NOW,
+                "store": "video:held",
+                "source": null,
+                "total": 4,
+                "bytes": 4,
+                "announce": {"type": "announce", "id": "imdb:tt5555555", "title": "Held", "size": 4, "sha256": "b".repeat(64), "blobs": "CCCC", "blob": {"blockOffset": 0, "blockLength": 1, "byteOffset": 0, "byteLength": 4}},
+                "hashState": null,
+                "hashBytes": 0,
+                "retryAt": NOW + 60_000
+            }])),
+        );
+        // The acquirer started the job, but its task cannot run before this test function waits.
+        harness.node.append_errors.lock().unwrap().extend([
+            "Vault is locked".to_owned(),
+            "Channel is not writable".to_owned(),
+        ]);
+        let acquirer = harness.acquirer.as_ref().unwrap();
+        for _ in 0..2 {
+            tokio::time::timeout(Duration::from_secs(10), settle(&harness))
+                .await
+                .expect("the failed announce ends its run");
+            harness
+                .node
+                .push(json!({"method": "list", "result": acquirer.list()}));
+            harness
+                .node
+                .push(json!({"method": "saved", "result": saved_jobs(&harness)}));
+            acquirer.kick();
+        }
+        tokio::time::timeout(Duration::from_secs(10), settle(&harness))
+            .await
+            .expect("the announce passes after the second kick");
+        traces.insert("announce-retry".into(), harness.trace());
+    }
+
     compare(&Value::Object(traces), &oracle);
 }
 
@@ -1488,6 +1542,61 @@ async fn an_announcing_job_restores_and_finishes() {
     assert_eq!(trace["saved"][0]["sha256"], "a".repeat(64));
     assert_eq!(trace["saved"][0]["hashState"], Value::Null);
     assert_eq!(trace["saved"][0]["hashBytes"], 0);
+}
+
+/// A reloaded `announcing` job starts with `retryAt` 0 (app #734). The backoff timer that wrote the old value
+/// ended with its process, and the app's `next()` hides an announcing job while `retryAt` is in the future.
+#[tokio::test]
+async fn a_reloaded_announcing_job_drops_the_old_backoff() {
+    let announce = json!({
+        "type": "announce", "id": "imdb:tt4444444", "title": "Seeded", "size": 4,
+        "sha256": "a".repeat(64), "blobs": "AAAA",
+        "blob": {"blockOffset": 0, "blockLength": 1, "byteOffset": 0, "byteLength": 4}
+    });
+    let stale = NOW + 60_000;
+    // Saved as `announcing`, its source already dropped.
+    let mut announcing = seeded_job(
+        "cccccccc-0000-4000-8000-000000000005",
+        "announcing",
+        "video:announced",
+        false,
+    );
+    announcing["source"] = Value::Null;
+    announcing["announce"] = announce.clone();
+    announcing["retryAt"] = json!(stale);
+    // Saved as `running` with a durable announce: the reload makes it `announcing`.
+    let mut interrupted = seeded_job(
+        "cccccccc-0000-4000-8000-000000000006",
+        "running",
+        "video:interrupted",
+        false,
+    );
+    interrupted["announce"] = announce;
+    interrupted["retryAt"] = json!(stale);
+    let harness = Harness::with_jobs(
+        AcquirePath::Acquirer,
+        Some(json!([announcing, interrupted])),
+    );
+
+    // No await yet: this is the state the reload left, before a job ran to `done`.
+    let listed = harness.acquirer.as_ref().unwrap().list();
+    assert_eq!(listed.len(), 2);
+    for job in &listed {
+        assert_eq!(job["status"], "announcing", "{job}");
+        assert_eq!(job["retryAt"], 0, "{job}");
+    }
+    let saved = saved_jobs(&harness);
+    assert_eq!(saved.len(), 2);
+    for job in &saved {
+        assert_eq!(job["retryAt"], 0, "{job}");
+    }
+
+    tokio::time::timeout(Duration::from_secs(10), settle(&harness))
+        .await
+        .expect("both announces finish");
+    let trace = harness.trace();
+    assert_eq!(trace["list"][0]["status"], "done");
+    assert_eq!(trace["list"][1]["status"], "done");
 }
 
 /// A job with neither an announce nor a source can never run: it fails, drops its half-written core and does

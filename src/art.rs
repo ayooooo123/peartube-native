@@ -2,7 +2,7 @@
 //! `identify.js` and `mirror.js` share.
 //!
 //! Relay-only: the apps' worklet points at metahub directly and bundles no TLS, so this is the one place a link is
-//! fetched. The request follows at most five redirects, carries a `PearTube` user agent, and caps what a remote
+//! fetched. The request follows at most five redirects, carries the shared browser user agent, and caps what a remote
 //! server can make us hold. Metadata answers are cached in memory, including failures, which the title retries after
 //! five minutes rather than poisoning it forever.
 
@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::external::http_client::BROWSER_UA;
 use crate::ssrf::{GuardedRequestError, private_urls_allowed, send_guarded_request};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
@@ -158,7 +159,7 @@ pub async fn send_bytes(url: &str, opts: SendOptions) -> Result<HttpResponse<Vec
 
 async fn hop(url: &Url, opts: &SendOptions) -> Result<HttpResponse<Vec<u8>>, HttpError> {
     let mut headers = HeaderMap::new();
-    headers.insert(USER_AGENT, HeaderValue::from_static("PearTube"));
+    headers.insert(USER_AGENT, HeaderValue::from_static(BROWSER_UA));
     for (name, value) in &opts.headers {
         let (Ok(name), Ok(value)) = (
             HeaderName::from_bytes(name.as_bytes()),
@@ -343,4 +344,12 @@ pub async fn backdrop_url(base: &str, imdb: &str) -> Option<String> {
 pub async fn backdrop_url_with(base: &str, imdb: &str, allow_private: bool) -> Option<String> {
     let meta = meta_for_with(base, imdb, allow_private).await;
     art_of(meta.as_ref(), "background").or_else(|| art_of(meta.as_ref(), "poster"))
+}
+
+/// The title logo Cinemeta has for an imdb id.
+pub async fn logo_url_with(base: &str, imdb: &str, allow_private: bool) -> Option<String> {
+    art_of(
+        meta_for_with(base, imdb, allow_private).await.as_ref(),
+        "logo",
+    )
 }

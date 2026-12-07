@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use url::Url;
 
-use crate::external::http_client::{HttpFetchOptions, RequestBody, http_fetch_bytes};
+use crate::external::http_client::{BROWSER_UA, HttpFetchOptions, RequestBody, http_fetch_bytes};
 use crate::http::HttpError;
 use crate::virtual_webm::Chapter;
 
@@ -21,7 +21,7 @@ pub const YT_ANDROID_UA: &str = "com.google.android.youtube/20.10.38 (Linux; U; 
 pub const YT_IOS_UA: &str =
     "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
 pub const YT_VISIONOS_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
-const YT_WEB_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const YT_WEB_UA: &str = BROWSER_UA;
 const TIMEOUT_MS: u64 = 20_000;
 const YT_VISITOR_TIMEOUT_MS: u64 = 8_000;
 const YT_VISITOR_TTL: Duration = Duration::from_secs(6 * 3600);

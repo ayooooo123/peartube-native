@@ -1088,6 +1088,39 @@ impl MetaPeerMesh {
         (None, true)
     }
 
+    /// The card that an earlier peer query cached. It does not ask a peer.
+    pub fn get_cached_card(&self, id: &str) -> Option<PeerCardResult> {
+        let cid = canonical_meta_id(id)?;
+        let hit = lock(&self.state).lru.get(&format!("card/{cid}"));
+        let Some(CachedRecord::Card(hit)) = hit else {
+            return None;
+        };
+        self.cache_hits.fetch_add(1, Ordering::Relaxed);
+        Some(hit)
+    }
+
+    /// The detail that an earlier peer query cached. It does not ask a peer.
+    pub fn get_cached_detail(&self, id: &str) -> Option<PeerDetailResult> {
+        let cid = canonical_meta_id(id)?;
+        let hit = lock(&self.state).lru.get(&format!("detail/{cid}"));
+        let Some(CachedRecord::Detail(hit)) = hit else {
+            return None;
+        };
+        self.cache_hits.fetch_add(1, Ordering::Relaxed);
+        Some(hit)
+    }
+
+    /// Drops the cached card and detail of one record, so that the next read does not answer
+    /// with a stale peer copy.
+    pub fn invalidate_record(&self, id: &str) {
+        let Some(cid) = canonical_meta_id(id) else {
+            return;
+        };
+        let mut st = lock(&self.state);
+        st.lru.remove(&format!("card/{cid}"));
+        st.lru.remove(&format!("detail/{cid}"));
+    }
+
     /// Queries connected peers for a compact `MetaCard` (with 5-minute 512-entry LRU and
     /// 60-second negative TTL cache).
     pub async fn query_card(&self, id: &str) -> Option<PeerCardResult> {

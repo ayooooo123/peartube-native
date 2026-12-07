@@ -8,8 +8,9 @@
 //!   fast-forward `is_trusted`).
 //! - Shared list/index-bucket builders and `meta-sources.json` / `meta-channel.json` persistence.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
+use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -28,18 +29,16 @@ use serde_json::{Map, Value};
 
 use crate::meta_image::sniff_art_header;
 use crate::meta_wire::{
-    ArtBlobPtr, MAX_ART_BYTES, MAX_LIST_IDS, META_KINDS, MetaCard, MetaDetail, MetaIndexBucket,
-    MetaIndexHit, MetaList, MetaOp, art_hash_hex, art_mime_code, art_mime_from_code,
-    canonical_meta_id, decode_card, decode_meta_op, decode_shard_entry, encode_card, fold_prefix3,
-    fold_text,
+    ArtBlobPtr, MAX_ART_BYTES, MAX_LIST_IDS, META_KINDS, MetaCard, MetaDetail, MetaDetailItem,
+    MetaExternalId, MetaIndexBucket, MetaIndexHit, MetaList, MetaOp, art_hash_hex, art_mime_code,
+    art_mime_from_code, canonical_meta_id, decode_card, decode_detail, decode_meta_op,
+    decode_shard_entry, encode_card, encode_detail, fold_prefix3, fold_text,
 };
-use crate::protocol::{ParsedUri, ROLES, clean_text, hex_decode, hex_encode, is_hex64, parse_uri};
+use crate::protocol::{
+    ParsedUri, ROLES, clean_text, hex_decode, hex_encode, is_hex64, js_trim, parse_uri,
+};
 
 const REFERENCE_TIMEOUT: Duration = Duration::from_secs(5);
-pub const DEFAULT_WORKLET_ART_CACHE_BYTES: u64 = 100 * 1024 * 1024;
-pub const DEFAULT_RELAY_ART_CACHE_BYTES: u64 = 500 * 1024 * 1024;
-pub const DEFAULT_WORKLET_CARD_CACHE_MAX: usize = 2_000;
-pub const DEFAULT_RELAY_CARD_CACHE_MAX: usize = 8_000;
 pub const MAX_CACHE_ART_BYTES: usize = 256 * 1024;
 pub const MAX_BUCKET_CAP: usize = 48;
 
@@ -521,7 +520,7 @@ impl ArtCacheState {
 /// Flat bounded disk LRU cache under `<storage>/meta-art-cache/` (`index.json` + `<hash>.bin`).
 pub struct ArtDiskCache {
     dir: PathBuf,
-    max_bytes: u64,
+    max_bytes: AtomicU64,
     tmp_seq: AtomicU64,
     state: Mutex<ArtCacheState>,
 }
@@ -531,7 +530,7 @@ impl ArtDiskCache {
         let max_bytes = max_bytes.max(1024);
         let cache = Arc::new(Self {
             dir,
-            max_bytes,
+            max_bytes: AtomicU64::new(max_bytes),
             tmp_seq: AtomicU64::new(0),
             state: Mutex::new(ArtCacheState::default()),
         });
@@ -544,7 +543,27 @@ impl ArtDiskCache {
     }
 
     pub fn max_bytes(&self) -> u64 {
-        self.max_bytes
+        self.max_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Changes the byte ceiling (at least 1024) and evicts the least recently used art over it.
+    pub fn set_max_bytes(&self, next: u64) -> u64 {
+        let clean = next.max(1024);
+        self.max_bytes.store(clean, Ordering::Relaxed);
+        let (evicted, snapshot) = {
+            let mut st = lock(&self.state);
+            let evicted = st.evict_over(clean);
+            if evicted.is_empty() {
+                return clean;
+            }
+            let snapshot: Vec<DiskIndexEntry> = st.order.iter().cloned().collect();
+            (evicted, snapshot)
+        };
+        for h in evicted {
+            let _ = fs::remove_file(self.bin_path(&h));
+        }
+        self.persist_index(&snapshot);
+        clean
     }
 
     pub fn total_bytes(&self) -> u64 {
@@ -660,7 +679,7 @@ impl ArtDiskCache {
                     let _ = fs::remove_file(self.bin_path(&h));
                 }
             }
-            let evicted = st.evict_over(self.max_bytes);
+            let evicted = st.evict_over(self.max_bytes());
             let snapshot: Vec<DiskIndexEntry> = st.order.iter().cloned().collect();
             (evicted, snapshot)
         };
@@ -732,7 +751,7 @@ impl ArtDiskCache {
         if !is_hex64(&hash)
             || bytes.is_empty()
             || bytes.len() > MAX_ART_BYTES
-            || (bytes.len() as u64) > self.max_bytes
+            || (bytes.len() as u64) > self.max_bytes()
             || art_mime_from_code(mime_code).is_none()
         {
             return;
@@ -749,7 +768,7 @@ impl ArtDiskCache {
                 width,
                 height,
             });
-            let evicted = st.evict_over(self.max_bytes);
+            let evicted = st.evict_over(self.max_bytes());
             let snapshot: Vec<DiskIndexEntry> = st.order.iter().cloned().collect();
             (evicted, snapshot)
         };
@@ -783,62 +802,199 @@ impl ArtDiskCache {
     }
 }
 
-// --- Flat bounded disk LRU cache for locally cached metadata cards ---
+// --- Flat bounded disk LRU caches for locally cached metadata cards and details ---
 
-/// Flat bounded disk LRU cache under `<storage>/meta-card-cache/` (`<blake2b(id)>.card`).
-///
-/// Holds canonical `encode_card` bytes on disk with only 64-hex key hashes in memory, so
-/// locally fetched cards survive restarts and are automatically served to connected P2P peers
-/// over `peartube/meta-query/v1` at virtually zero RAM overhead.
-pub struct CardDiskCache {
-    dir: PathBuf,
-    max_cards: usize,
-    tmp_seq: AtomicU64,
-    order: Mutex<VecDeque<String>>,
+/// A record that a [`RecordDiskCache`] stores in its canonical wire encoding.
+pub trait DiskRecord: Sized {
+    /// The file extension, with its leading dot.
+    const EXT: &'static str;
+    fn record_id(&self) -> &str;
+    fn encode_record(&self) -> Result<Vec<u8>, String>;
+    fn decode_record(raw: &[u8]) -> Result<Self, String>;
 }
 
-impl CardDiskCache {
-    pub fn open(dir: PathBuf, max_cards: usize) -> Arc<Self> {
+impl DiskRecord for MetaCard {
+    const EXT: &'static str = ".card";
+
+    fn record_id(&self) -> &str {
+        &self.id
+    }
+
+    fn encode_record(&self) -> Result<Vec<u8>, String> {
+        encode_card(self)
+    }
+
+    fn decode_record(raw: &[u8]) -> Result<Self, String> {
+        decode_card(raw)
+    }
+}
+
+impl DiskRecord for MetaDetail {
+    const EXT: &'static str = ".detail";
+
+    fn record_id(&self) -> &str {
+        &self.id
+    }
+
+    fn encode_record(&self) -> Result<Vec<u8>, String> {
+        encode_detail(self)
+    }
+
+    fn decode_record(raw: &[u8]) -> Result<Self, String> {
+        decode_detail(raw)
+    }
+}
+
+#[derive(Default)]
+struct RecordCacheState {
+    /// Key hash to `(file size, use sequence)`.
+    entries: HashMap<String, (u64, u64)>,
+    /// Use sequence to key hash. The smallest sequence is the least recently used entry.
+    order: BTreeMap<u64, String>,
+    next_seq: u64,
+    total_bytes: u64,
+    max_entries: usize,
+    /// `0` means no byte limit.
+    max_bytes: u64,
+}
+
+impl RecordCacheState {
+    fn forget(&mut self, hash: &str) {
+        if let Some((size, seq)) = self.entries.remove(hash) {
+            self.order.remove(&seq);
+            self.total_bytes = self.total_bytes.saturating_sub(size);
+        }
+    }
+
+    fn touch(&mut self, hash: &str, size: u64) {
+        self.forget(hash);
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        self.entries.insert(hash.to_owned(), (size, seq));
+        self.order.insert(seq, hash.to_owned());
+        self.total_bytes = self.total_bytes.saturating_add(size);
+    }
+
+    fn evict(&mut self) -> Vec<String> {
+        let mut evicted = Vec::new();
+        while self.entries.len() > self.max_entries
+            || (self.max_bytes > 0 && self.total_bytes > self.max_bytes)
+        {
+            let Some((_, hash)) = self.order.pop_first() else {
+                break;
+            };
+            if let Some((size, _)) = self.entries.remove(&hash) {
+                self.total_bytes = self.total_bytes.saturating_sub(size);
+            }
+            evicted.push(hash);
+        }
+        evicted
+    }
+}
+
+fn clean_record_max_bytes(max_bytes: u64) -> u64 {
+    if max_bytes > 0 { max_bytes.max(512) } else { 0 }
+}
+
+#[cfg(test)]
+type MergeTestHook = Arc<dyn Fn() + Send + Sync>;
+
+/// Flat bounded disk LRU cache of one record kind (`<blake2b(id)><ext>` files in one folder).
+///
+/// The files hold the canonical wire encoding and memory holds only the 64-hex key hashes with
+/// their sizes, so locally fetched records survive restarts and are served to connected P2P
+/// peers over `peartube/meta-query/v1`.
+pub struct RecordDiskCache<R> {
+    dir: PathBuf,
+    tmp_seq: AtomicU64,
+    state: Mutex<RecordCacheState>,
+    /// Serializes read-merge-write cycles and removals so overlapping updates keep all fields.
+    merge_lock: Mutex<()>,
+    #[cfg(test)]
+    before_merge_lock_hook: Mutex<Option<MergeTestHook>>,
+    #[cfg(test)]
+    after_merge_read_hook: Mutex<Option<MergeTestHook>>,
+    record: PhantomData<fn() -> R>,
+}
+
+/// `<storage>/meta-card-cache/` (`.card` files).
+pub type CardDiskCache = RecordDiskCache<MetaCard>;
+/// `<storage>/meta-detail-cache/` (`.detail` files).
+pub type DetailDiskCache = RecordDiskCache<MetaDetail>;
+
+impl<R: DiskRecord> RecordDiskCache<R> {
+    /// Opens the cache folder. `max_entries` is at least 1. `max_bytes` is `0` for no byte limit
+    /// and at least 512 otherwise.
+    pub fn open(dir: PathBuf, max_entries: usize, max_bytes: u64) -> Arc<Self> {
         let cache = Arc::new(Self {
             dir,
-            max_cards: max_cards.max(16),
             tmp_seq: AtomicU64::new(0),
-            order: Mutex::new(VecDeque::new()),
+            state: Mutex::new(RecordCacheState {
+                max_entries: max_entries.max(1),
+                max_bytes: clean_record_max_bytes(max_bytes),
+                ..RecordCacheState::default()
+            }),
+            merge_lock: Mutex::new(()),
+            #[cfg(test)]
+            before_merge_lock_hook: Mutex::new(None),
+            #[cfg(test)]
+            after_merge_read_hook: Mutex::new(None),
+            record: PhantomData,
         });
         cache.load_existing();
         cache
+    }
+
+    #[cfg(test)]
+    fn set_merge_hooks(
+        &self,
+        before_lock: Option<MergeTestHook>,
+        after_read: Option<MergeTestHook>,
+    ) {
+        *lock(&self.before_merge_lock_hook) = before_lock;
+        *lock(&self.after_merge_read_hook) = after_read;
+    }
+
+    #[cfg(test)]
+    fn run_before_merge_lock_hook(&self) {
+        let hook = lock(&self.before_merge_lock_hook).clone();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    #[cfg(test)]
+    fn run_after_merge_read_hook(&self) {
+        let hook = lock(&self.after_merge_read_hook).clone();
+        if let Some(hook) = hook {
+            hook();
+        }
     }
 
     fn key_hash(cid: &str) -> Option<String> {
         art_hash_hex(cid.as_bytes()).ok()
     }
 
-    fn card_path(&self, hash: &str) -> PathBuf {
-        self.dir.join(format!("{hash}.card"))
+    fn file_path(&self, hash: &str) -> PathBuf {
+        self.dir.join(format!("{hash}{}", R::EXT))
     }
 
-    fn touch_locked(order: &mut VecDeque<String>, hash: &str) {
-        if let Some(pos) = order.iter().position(|h| h == hash) {
-            let _ = order.remove(pos);
+    fn unlink(&self, hashes: Vec<String>) {
+        for hash in hashes {
+            let _ = fs::remove_file(self.file_path(&hash));
         }
-        order.push_back(hash.to_owned());
     }
 
-    fn evict_locked(&self, order: &mut VecDeque<String>) -> Vec<String> {
-        let mut evicted = Vec::new();
-        while order.len() > self.max_cards {
-            if let Some(oldest) = order.pop_front() {
-                evicted.push(oldest);
-            }
-        }
-        evicted
+    fn drop_hash(&self, hash: &str) {
+        lock(&self.state).forget(hash);
+        let _ = fs::remove_file(self.file_path(hash));
     }
 
     fn load_existing(&self) {
         let Ok(entries) = fs::read_dir(&self.dir) else {
             return;
         };
-        let mut items: Vec<(String, SystemTime)> = Vec::new();
+        let mut items: Vec<(String, u64, SystemTime)> = Vec::new();
         for entry in entries.flatten() {
             let name = entry.file_name();
             let Some(name_str) = name.to_str() else {
@@ -848,7 +1004,7 @@ impl CardDiskCache {
                 let _ = fs::remove_file(entry.path());
                 continue;
             }
-            let Some(stem) = name_str.strip_suffix(".card") else {
+            let Some(stem) = name_str.strip_suffix(R::EXT) else {
                 continue;
             };
             let lower = stem.to_ascii_lowercase();
@@ -859,74 +1015,125 @@ impl CardDiskCache {
                 && meta.is_file()
             {
                 let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
-                items.push((lower, mtime));
+                items.push((lower, meta.len(), mtime));
             }
         }
-        items.sort_by_key(|(_, mtime)| *mtime);
+        items.sort_by_key(|(_, _, mtime)| *mtime);
         let evicted = {
-            let mut order = lock(&self.order);
-            for (h, _) in items {
-                order.push_back(h);
+            let mut st = lock(&self.state);
+            for (hash, size, _) in items {
+                st.touch(&hash, size);
             }
-            self.evict_locked(&mut order)
+            st.evict()
         };
-        for h in evicted {
-            let _ = fs::remove_file(self.card_path(&h));
-        }
+        self.unlink(evicted);
     }
 
-    pub fn get(&self, cid: &str) -> Option<MetaCard> {
+    pub fn get(&self, cid: &str) -> Option<R> {
         let hash = Self::key_hash(cid)?;
-        let raw = fs::read(self.card_path(&hash)).ok()?;
-        match decode_card(&raw) {
-            Ok(card) if card.id == cid => {
-                let mut order = lock(&self.order);
-                Self::touch_locked(&mut order, &hash);
-                Some(card)
+        let raw = fs::read(self.file_path(&hash)).ok()?;
+        match R::decode_record(&raw) {
+            Ok(record) if record.record_id() == cid => {
+                lock(&self.state).touch(&hash, raw.len() as u64);
+                Some(record)
             }
             Ok(_) => None,
             Err(_) => {
-                let mut order = lock(&self.order);
-                if let Some(pos) = order.iter().position(|h| h == &hash) {
-                    let _ = order.remove(pos);
-                }
-                drop(order);
-                let _ = fs::remove_file(self.card_path(&hash));
+                self.drop_hash(&hash);
                 None
             }
         }
     }
 
-    pub fn put(&self, card: &MetaCard) -> Result<MetaCard, String> {
-        let encoded = encode_card(card)?;
-        let decoded = decode_card(&encoded)?;
-        let Some(hash) = Self::key_hash(&decoded.id) else {
-            return Err("Failed to hash card id".to_owned());
+    /// Stores the canonical encoding of `record` and returns the record as it decodes. A record
+    /// larger than the byte limit is returned without being stored.
+    pub fn put(&self, record: &R) -> Result<R, String> {
+        let encoded = record.encode_record()?;
+        let decoded = R::decode_record(&encoded)?;
+        let size = encoded.len() as u64;
+        let max_bytes = lock(&self.state).max_bytes;
+        if max_bytes > 0 && size > max_bytes {
+            return Ok(decoded);
+        }
+        let Some(hash) = Self::key_hash(decoded.record_id()) else {
+            return Err("Failed to hash record id".to_owned());
         };
         if fs::create_dir_all(&self.dir).is_ok() {
             let seq = self.tmp_seq.fetch_add(1, Ordering::Relaxed) + 1;
             let tmp = self
                 .dir
                 .join(format!("{hash}.tmp.{}.{seq}", std::process::id()));
-            if write_private_file(&tmp, &encoded).is_ok() {
-                if fs::rename(&tmp, self.card_path(&hash)).is_ok() {
-                    let evicted = {
-                        let mut order = lock(&self.order);
-                        Self::touch_locked(&mut order, &hash);
-                        self.evict_locked(&mut order)
-                    };
-                    for h in evicted {
-                        let _ = fs::remove_file(self.card_path(&h));
-                    }
-                } else {
-                    let _ = fs::remove_file(&tmp);
-                }
+            if write_private_file(&tmp, &encoded).is_ok()
+                && fs::rename(&tmp, self.file_path(&hash)).is_ok()
+            {
+                let evicted = {
+                    let mut st = lock(&self.state);
+                    st.touch(&hash, size);
+                    st.evict()
+                };
+                self.unlink(evicted);
             } else {
                 let _ = fs::remove_file(&tmp);
             }
         }
         Ok(decoded)
     }
+
+    pub fn remove(&self, cid: &str) {
+        let _guard = lock(&self.merge_lock);
+        if let Some(hash) = Self::key_hash(cid) {
+            self.drop_hash(&hash);
+        }
+    }
+
+    /// Changes the entry limit (at least 1) and evicts the least recently used records over it.
+    pub fn set_max_entries(&self, next: usize) -> usize {
+        let clean = next.max(1);
+        let evicted = {
+            let mut st = lock(&self.state);
+            st.max_entries = clean;
+            st.evict()
+        };
+        self.unlink(evicted);
+        clean
+    }
+
+    pub fn max_entries(&self) -> usize {
+        lock(&self.state).max_entries
+    }
+
+    /// Changes the byte limit (`0` for none, at least 512 otherwise) and evicts the least recently
+    /// used records over it.
+    pub fn set_max_bytes(&self, next: u64) -> u64 {
+        let clean = clean_record_max_bytes(next);
+        let evicted = {
+            let mut st = lock(&self.state);
+            st.max_bytes = clean;
+            st.evict()
+        };
+        self.unlink(evicted);
+        clean
+    }
+
+    pub fn max_bytes(&self) -> u64 {
+        lock(&self.state).max_bytes
+    }
+
+    pub fn total_bytes(&self) -> u64 {
+        lock(&self.state).total_bytes
+    }
+}
+
+/// Detail fields accepted by [`cache_local_meta`]. An empty field keeps the cached value.
+#[derive(Debug, Clone, Default)]
+pub struct CacheLocalDetailInput {
+    pub synopsis: String,
+    pub cast: Vec<String>,
+    pub directors: Vec<String>,
+    pub tags: Vec<String>,
+    pub items: Vec<MetaDetailItem>,
+    pub external_ids: Vec<MetaExternalId>,
+    pub backdrop_hash: String,
 }
 
 /// Input accepted by [`cache_local_meta`] / `POST /v1/meta/cache`.
@@ -938,9 +1145,11 @@ pub struct CacheLocalMetaInput {
     pub subtitle: Option<String>,
     pub year: Option<u16>,
     pub rating_x10: Option<u16>,
+    pub runtime_min: Option<u16>,
     pub genres: Option<Vec<String>>,
     pub poster_bytes: Option<Vec<u8>>,
     pub backdrop_bytes: Option<Vec<u8>>,
+    pub detail: Option<CacheLocalDetailInput>,
 }
 
 /// Output produced by [`cache_local_meta`].
@@ -950,7 +1159,10 @@ pub struct CacheLocalMetaResult {
     pub id: String,
     pub poster_hash: String,
     pub backdrop_hash: String,
-    pub card: MetaCard,
+    /// `None` when no card is cached for the id and the input names no title.
+    pub card: Option<MetaCard>,
+    /// The merged detail, when the input carried one.
+    pub detail: Option<MetaDetail>,
 }
 
 /// Validates and writes a client-supplied downscaled artwork blob into `ArtDiskCache`.
@@ -975,24 +1187,78 @@ pub fn store_cached_art_blob(
     Ok(hash)
 }
 
-/// Persists validated local artwork and merges canonical metadata into `CardDiskCache`.
-pub fn cache_local_meta(
-    art_cache: &ArtDiskCache,
+fn merge_local_detail(
+    detail_cache: &DetailDiskCache,
+    cid: &str,
+    input: CacheLocalDetailInput,
+    backdrop_hash: &str,
+) -> Result<MetaDetail, (u16, String)> {
+    let _guard = lock(&detail_cache.merge_lock);
+    let mut detail = detail_cache.get(cid).unwrap_or_else(|| MetaDetail {
+        id: cid.to_owned(),
+        synopsis: String::new(),
+        cast: Vec::new(),
+        directors: Vec::new(),
+        tags: Vec::new(),
+        backdrop_hash: String::new(),
+        items: Vec::new(),
+        external_ids: Vec::new(),
+        updated_at: 0,
+    });
+    if !js_trim(&input.synopsis).is_empty() {
+        detail.synopsis = input.synopsis;
+    }
+    if !input.cast.is_empty() {
+        detail.cast = input.cast;
+    }
+    if !input.directors.is_empty() {
+        detail.directors = input.directors;
+    }
+    if !input.tags.is_empty() {
+        detail.tags = input.tags;
+    }
+    if !input.items.is_empty() {
+        detail.items = input.items;
+    }
+    if !input.external_ids.is_empty() {
+        detail.external_ids = input.external_ids;
+    }
+    let hinted = js_trim(&input.backdrop_hash).to_ascii_lowercase();
+    if !backdrop_hash.is_empty() {
+        detail.backdrop_hash = backdrop_hash.to_owned();
+    } else if is_hex64(&hinted) {
+        detail.backdrop_hash = hinted;
+    }
+    detail.updated_at = now_unix_ms();
+    detail_cache.put(&detail).map_err(|err| {
+        let message = if err.is_empty() {
+            "Invalid metadata detail".to_owned()
+        } else {
+            err
+        };
+        (400, message)
+    })
+}
+
+fn merge_local_card(
     card_cache: &CardDiskCache,
-    input: CacheLocalMetaInput,
-) -> Result<CacheLocalMetaResult, (u16, String)> {
-    let Some(cid) = canonical_meta_id(&input.id) else {
-        return Err((400, "Valid canonical metadata id is required".to_owned()));
-    };
-    let prev = card_cache.get(&cid);
-    let new_poster = store_cached_art_blob(art_cache, input.poster_bytes.as_deref())?;
+    cid: &str,
+    input: &CacheLocalMetaInput,
+    new_poster: String,
+    new_backdrop: String,
+) -> Result<(String, String, Option<MetaCard>), (u16, String)> {
+    #[cfg(test)]
+    card_cache.run_before_merge_lock_hook();
+    let _guard = lock(&card_cache.merge_lock);
+    let prev = card_cache.get(cid);
+    #[cfg(test)]
+    card_cache.run_after_merge_read_hook();
     let poster_hash = if !new_poster.is_empty() {
         new_poster
     } else {
         prev.as_ref()
             .map_or_else(String::new, |p| p.poster_hash.clone())
     };
-    let new_backdrop = store_cached_art_blob(art_cache, input.backdrop_bytes.as_deref())?;
     let backdrop_hash = if !new_backdrop.is_empty() {
         new_backdrop
     } else {
@@ -1000,73 +1266,113 @@ pub fn cache_local_meta(
             .map_or_else(String::new, |p| p.backdrop_hash.clone())
     };
 
-    let default_kind =
-        if cid.starts_with("album:") || cid.starts_with("mb:") || cid.starts_with("discogs:") {
-            "album"
-        } else if cid.starts_with("artist:") {
-            "artist"
+    let clean_title = clean_text(input.title.as_deref(), "");
+    let has_prev_title = prev.as_ref().is_some_and(|p| !p.title.is_empty());
+    // JS writes the card only when it has a real title: the new one, or the cached one. With a
+    // real title there is always something to write, because a cached title means a cached card.
+    let card = if clean_title.is_empty() && !has_prev_title {
+        prev
+    } else {
+        let default_kind =
+            if cid.starts_with("album:") || cid.starts_with("mb:") || cid.starts_with("discogs:") {
+                "album"
+            } else if cid.starts_with("artist:") {
+                "artist"
+            } else {
+                "movie"
+            };
+        let raw_kind = input
+            .kind
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        let kind = if META_KINDS.contains(&raw_kind.as_str()) {
+            raw_kind
         } else {
-            "movie"
+            prev.as_ref()
+                .map_or_else(|| default_kind.to_owned(), |p| p.kind.clone())
         };
-    let raw_kind = input
-        .kind
-        .as_deref()
-        .map(|s| s.trim().to_ascii_lowercase())
-        .unwrap_or_default();
-    let kind = if META_KINDS.contains(&raw_kind.as_str()) {
-        raw_kind
-    } else {
-        prev.as_ref()
-            .map_or_else(|| default_kind.to_owned(), |p| p.kind.clone())
-    };
-
-    let title_in = clean_text(input.title.as_deref(), "");
-    let title = if !title_in.is_empty() {
-        title_in
-    } else {
-        prev.as_ref()
-            .map(|p| p.title.clone())
-            .filter(|t| !t.is_empty())
-            .unwrap_or_else(|| cid.clone())
-    };
-    let subtitle_in = clean_text(input.subtitle.as_deref(), "");
-    let subtitle = if !subtitle_in.is_empty() {
-        subtitle_in
-    } else {
-        prev.as_ref()
-            .map_or_else(String::new, |p| p.subtitle.clone())
-    };
-    let year = input
-        .year
-        .filter(|&y| y > 0)
-        .unwrap_or_else(|| prev.as_ref().map_or(0, |p| p.year));
-    let rating_x10 = input
-        .rating_x10
-        .filter(|&r| r > 0 && r <= 100)
-        .unwrap_or_else(|| prev.as_ref().map_or(0, |p| p.rating_x10));
-    let genres = input
-        .genres
-        .filter(|g| !g.is_empty())
-        .unwrap_or_else(|| prev.as_ref().map_or_else(Vec::new, |p| p.genres.clone()));
-
-    let card = card_cache
-        .put(&MetaCard {
-            id: cid.clone(),
+        let title = if clean_title.is_empty() {
+            prev.as_ref().map_or_else(String::new, |p| p.title.clone())
+        } else {
+            clean_title
+        };
+        let subtitle_in = clean_text(input.subtitle.as_deref(), "");
+        let subtitle = if subtitle_in.is_empty() {
+            prev.as_ref()
+                .map_or_else(String::new, |p| p.subtitle.clone())
+        } else {
+            subtitle_in
+        };
+        let year = input
+            .year
+            .filter(|&y| y > 0)
+            .unwrap_or_else(|| prev.as_ref().map_or(0, |p| p.year));
+        let rating_x10 = input
+            .rating_x10
+            .filter(|&r| r > 0 && r <= 100)
+            .unwrap_or_else(|| prev.as_ref().map_or(0, |p| p.rating_x10));
+        let runtime_min = input
+            .runtime_min
+            .filter(|&m| m > 0)
+            .unwrap_or_else(|| prev.as_ref().map_or(0, |p| p.runtime_min));
+        let genres = input
+            .genres
+            .as_ref()
+            .filter(|g| !g.is_empty())
+            .cloned()
+            .unwrap_or_else(|| prev.as_ref().map_or_else(Vec::new, |p| p.genres.clone()));
+        let next = MetaCard {
+            id: cid.to_owned(),
             kind,
             title,
             subtitle,
             year,
             rating_x10,
             genres,
-            runtime_min: prev.as_ref().map_or(0, |p| p.runtime_min),
-            thumb_hash: prev
-                .as_ref()
-                .map_or_else(Vec::new, |p| p.thumb_hash.clone()),
+            runtime_min,
+            thumb_hash: prev.map_or_else(Vec::new, |p| p.thumb_hash),
             poster_hash: poster_hash.clone(),
             backdrop_hash: backdrop_hash.clone(),
             updated_at: now_unix_ms(),
-        })
-        .map_err(|e| (400, e))?;
+        };
+        let stored = card_cache.put(&next).map_err(|err| {
+            let message = if err.is_empty() {
+                "Invalid metadata card".to_owned()
+            } else {
+                err
+            };
+            (400, message)
+        })?;
+        Some(stored)
+    };
+    Ok((poster_hash, backdrop_hash, card))
+}
+
+/// Persists validated local artwork and merges canonical metadata into the card and detail
+/// caches.
+pub fn cache_local_meta(
+    art_cache: &ArtDiskCache,
+    card_cache: &CardDiskCache,
+    detail_cache: &DetailDiskCache,
+    input: CacheLocalMetaInput,
+) -> Result<CacheLocalMetaResult, (u16, String)> {
+    let Some(cid) = canonical_meta_id(&input.id) else {
+        return Err((400, "Valid canonical metadata id is required".to_owned()));
+    };
+    let new_poster = store_cached_art_blob(art_cache, input.poster_bytes.as_deref())?;
+    let new_backdrop = store_cached_art_blob(art_cache, input.backdrop_bytes.as_deref())?;
+    let (poster_hash, backdrop_hash, card) =
+        merge_local_card(card_cache, &cid, &input, new_poster, new_backdrop)?;
+    let detail = match input.detail {
+        Some(detail) => Some(merge_local_detail(
+            detail_cache,
+            &cid,
+            detail,
+            &backdrop_hash,
+        )?),
+        None => None,
+    };
 
     Ok(CacheLocalMetaResult {
         cached: true,
@@ -1074,6 +1380,7 @@ pub fn cache_local_meta(
         poster_hash,
         backdrop_hash,
         card,
+        detail,
     })
 }
 
@@ -1101,7 +1408,7 @@ pub struct PersistedMetaChannel {
     pub writer_key: String,
 }
 
-fn write_private_file(path: &Path, data: &[u8]) -> Result<(), String> {
+pub(crate) fn write_private_file(path: &Path, data: &[u8]) -> Result<(), String> {
     #[cfg(unix)]
     {
         use std::io::Write;
@@ -1234,11 +1541,23 @@ async fn is_meta_trusted(channel: &str, key: &Key, reference: Option<&Bee>) -> b
 /// Callback invoked whenever a metadata channel Autobee view updates.
 pub type MetaUpdateHook = Arc<dyn Fn(Changes) + Send + Sync>;
 
+/// The card and detail keys that one applied batch wrote and removed, in apply order.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MetaBatch {
+    pub source_key: String,
+    pub puts: Vec<String>,
+    pub removes: Vec<String>,
+}
+
+/// Callback invoked after a batch that wrote or removed a card or a detail is flushed.
+pub type MetaBatchHook = Arc<dyn Fn(MetaBatch) + Send + Sync>;
+
 /// Deterministic Autobee `Handlers` for Metadata channels (exact port of `makeMetaApply`).
 pub struct MetaApply {
     channel: String,
     key_pair: Option<KeyPair>,
     on_update: Option<MetaUpdateHook>,
+    on_batch: Option<MetaBatchHook>,
 }
 
 impl MetaApply {
@@ -1251,8 +1570,22 @@ impl MetaApply {
             channel: channel.into(),
             key_pair,
             on_update,
+            on_batch: None,
         }
     }
+
+    /// Reports each flushed batch of card and detail writes and removals to `hook`.
+    pub fn with_batch_hook(mut self, hook: MetaBatchHook) -> Self {
+        self.on_batch = Some(hook);
+        self
+    }
+}
+
+/// The keys of a JS `Set`, in insertion order.
+fn ordered_keys(set: HashMap<String, usize>) -> Vec<String> {
+    let mut keys: Vec<(usize, String)> = set.into_iter().map(|(key, seq)| (seq, key)).collect();
+    keys.sort_unstable_by_key(|(seq, _)| *seq);
+    keys.into_iter().map(|(_, key)| key).collect()
 }
 
 struct MetaApplyCtx<'a, 'b> {
@@ -1264,6 +1597,12 @@ struct MetaApplyCtx<'a, 'b> {
     deleted_art: HashSet<String>,
     pending_shards: HashMap<String, (String, String)>,
     ops: Vec<ViewOp>,
+    /// Card and detail keys that this batch wrote, each with its insertion sequence.
+    batch_put: HashMap<String, usize>,
+    /// Card and detail keys that this batch removed, each with its insertion sequence.
+    batch_del: HashMap<String, usize>,
+    batch_seq: usize,
+    on_batch: Option<&'a MetaBatchHook>,
 }
 
 impl<'a, 'b> MetaApplyCtx<'a, 'b> {
@@ -1291,6 +1630,20 @@ impl<'a, 'b> MetaApplyCtx<'a, 'b> {
 
     fn del(&mut self, key: impl Into<Bytes>) {
         self.ops.push(ViewOp::Del(key.into()));
+    }
+
+    fn track_put(&mut self, key: &str) {
+        self.batch_seq += 1;
+        let seq = self.batch_seq;
+        self.batch_put.entry(key.to_owned()).or_insert(seq);
+        self.batch_del.remove(key);
+    }
+
+    fn track_del(&mut self, key: &str) {
+        self.batch_seq += 1;
+        let seq = self.batch_seq;
+        self.batch_put.remove(key);
+        self.batch_del.entry(key.to_owned()).or_insert(seq);
     }
 
     async fn apply_put_shard(
@@ -1409,10 +1762,14 @@ impl<'a, 'b> MetaApplyCtx<'a, 'b> {
                 self.apply_put_art(hash, raw).await;
             }
             MetaOp::PutCard { card, raw } => {
-                self.put(format!("card/{}", card.id), raw);
+                let key = format!("card/{}", card.id);
+                self.track_put(&key);
+                self.put(key, raw);
             }
             MetaOp::PutDetail { detail, raw } => {
-                self.put(format!("detail/{}", detail.id), raw);
+                let key = format!("detail/{}", detail.id);
+                self.track_put(&key);
+                self.put(key, raw);
             }
             MetaOp::SetSnapshot { raw, .. } => {
                 if role == "owner" || role == "mod" {
@@ -1420,11 +1777,24 @@ impl<'a, 'b> MetaApplyCtx<'a, 'b> {
                 }
             }
             MetaOp::Remove { key } => {
-                if (role == "owner" || role == "mod") && is_removable_key(&key) {
-                    if let Some(h) = key.strip_prefix("art/") {
-                        self.seen_art.remove(h);
-                        self.deleted_art.insert(h.to_owned());
+                if (role != "owner" && role != "mod") || !is_removable_key(&key) {
+                    return Ok(());
+                }
+                if let Some(h) = key.strip_prefix("art/") {
+                    self.seen_art.remove(h);
+                    self.deleted_art.insert(h.to_owned());
+                    self.del(key);
+                } else if key.starts_with("card/") || key.starts_with("detail/") {
+                    // Removing a record that this batch did not write and the view does not hold
+                    // changes nothing, so it writes no delete and leaves no tombstone.
+                    let existed = self.batch_put.contains_key(&key)
+                        || (!self.batch_del.contains_key(&key)
+                            && self.view.get(key.as_bytes()).await.ok().flatten().is_some());
+                    if existed {
+                        self.track_del(&key);
+                        self.del(key);
                     }
+                } else {
                     self.del(key);
                 }
             }
@@ -1457,7 +1827,17 @@ impl<'a, 'b> MetaApplyCtx<'a, 'b> {
                 ViewOp::Del(k) => batch.del(k),
             }
         }
-        batch.flush().await.map_err(host_error)
+        batch.flush().await.map_err(host_error)?;
+        if let Some(hook) = self.on_batch
+            && (!self.batch_put.is_empty() || !self.batch_del.is_empty())
+        {
+            hook(MetaBatch {
+                source_key: self.channel.to_owned(),
+                puts: ordered_keys(std::mem::take(&mut self.batch_put)),
+                removes: ordered_keys(std::mem::take(&mut self.batch_del)),
+            });
+        }
+        Ok(())
     }
 }
 
@@ -1478,6 +1858,10 @@ impl Handlers for MetaApply {
                 deleted_art: HashSet::new(),
                 pending_shards: HashMap::new(),
                 ops: Vec::new(),
+                batch_put: HashMap::new(),
+                batch_del: HashMap::new(),
+                batch_seq: 0,
+                on_batch: self.on_batch.as_ref(),
             };
             ctx.run(nodes).await
         })
@@ -1510,5 +1894,148 @@ impl Handlers for MetaApply {
 
     fn optimistic(&self) -> bool {
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::mpsc;
+
+    const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+
+    fn minimal_png(tag: u8) -> Vec<u8> {
+        let mut bytes = vec![
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, b'I', b'H',
+            b'D', b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+        ];
+        bytes.push(tag);
+        bytes
+    }
+
+    #[test]
+    fn cache_local_meta_serializes_concurrent_poster_and_backdrop_updates() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let art = ArtDiskCache::open(dir.path().join("art"), 2 * 1024 * 1024);
+        let cards = CardDiskCache::open(dir.path().join("cards"), 64, 0);
+        let details = DetailDiskCache::open(dir.path().join("details"), 64, 2 * 1024 * 1024);
+
+        for (iter, poster_first) in [(0u8, true), (1u8, false)] {
+            let id = format!("imdb:tt{:07}", 1000 + u32::from(iter));
+            let poster = minimal_png(iter.wrapping_mul(2).wrapping_add(1));
+            let backdrop = minimal_png(iter.wrapping_mul(2).wrapping_add(2));
+            let expected_poster = art_hash_hex(&poster).expect("poster hash");
+            let expected_backdrop = art_hash_hex(&backdrop).expect("backdrop hash");
+
+            cards.set_merge_hooks(None, None);
+            cache_local_meta(
+                &art,
+                &cards,
+                &details,
+                CacheLocalMetaInput {
+                    id: id.clone(),
+                    kind: Some("movie".to_owned()),
+                    title: Some(format!("Title {iter}")),
+                    ..Default::default()
+                },
+            )
+            .expect("seed card");
+
+            // Hold writer 1 right after reading the card (before writing it) behind an explicit
+            // gate, bring writer 2 to `before_merge_lock`, prove `merge_lock` is actively held
+            // and writer 2 has not read yet, then release writer 1 and verify both hashes persist.
+            let before_lock_count = Arc::new(AtomicUsize::new(0));
+            let after_read_count = Arc::new(AtomicUsize::new(0));
+            let (writer1_after_read_tx, writer1_after_read_rx) = mpsc::sync_channel::<()>(1);
+            let (release_writer1_tx, release_writer1_rx) = mpsc::sync_channel::<()>(1);
+            let (writer2_before_lock_tx, writer2_before_lock_rx) = mpsc::sync_channel::<()>(1);
+            let release_writer1_rx = Arc::new(Mutex::new(release_writer1_rx));
+
+            cards.set_merge_hooks(
+                Some(Arc::new({
+                    let before_lock_count = Arc::clone(&before_lock_count);
+                    move || {
+                        if before_lock_count.fetch_add(1, Ordering::SeqCst) == 1 {
+                            writer2_before_lock_tx
+                                .send(())
+                                .expect("signal writer 2 before merge_lock");
+                        }
+                    }
+                })),
+                Some(Arc::new({
+                    let after_read_count = Arc::clone(&after_read_count);
+                    let release_writer1_rx = Arc::clone(&release_writer1_rx);
+                    move || {
+                        if after_read_count.fetch_add(1, Ordering::SeqCst) == 0 {
+                            writer1_after_read_tx
+                                .send(())
+                                .expect("signal writer 1 after read");
+                            lock(&release_writer1_rx)
+                                .recv_timeout(HANDSHAKE_TIMEOUT)
+                                .expect("writer 1 release gate timed out");
+                        }
+                    }
+                })),
+            );
+
+            let first_input = CacheLocalMetaInput {
+                id: id.clone(),
+                kind: Some("movie".to_owned()),
+                title: Some(format!("Title {iter}")),
+                poster_bytes: poster_first.then(|| poster.clone()),
+                backdrop_bytes: (!poster_first).then(|| backdrop.clone()),
+                ..Default::default()
+            };
+            let second_input = CacheLocalMetaInput {
+                id: id.clone(),
+                kind: Some("movie".to_owned()),
+                title: Some(format!("Title {iter}")),
+                poster_bytes: (!poster_first).then_some(poster),
+                backdrop_bytes: poster_first.then_some(backdrop),
+                ..Default::default()
+            };
+
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    cache_local_meta(&art, &cards, &details, first_input).expect("writer 1 update");
+                });
+                writer1_after_read_rx
+                    .recv_timeout(HANDSHAKE_TIMEOUT)
+                    .expect("writer 1 must reach after_merge_read");
+
+                scope.spawn(|| {
+                    cache_local_meta(&art, &cards, &details, second_input)
+                        .expect("writer 2 update");
+                });
+                let w2_ready = writer2_before_lock_rx.recv_timeout(HANDSHAKE_TIMEOUT);
+                let lock_check = cards.merge_lock.try_lock();
+                let lock_held = lock_check.is_err();
+                drop(lock_check);
+                let after_read_while_paused = after_read_count.load(Ordering::SeqCst);
+                // Always release writer 1 before asserting so scoped threads exit cleanly on panic.
+                release_writer1_tx.send(()).expect("release writer 1");
+
+                w2_ready.expect("writer 2 must reach before_merge_lock");
+                assert!(
+                    lock_held,
+                    "merge_lock must be held across card read-modify-write"
+                );
+                assert_eq!(
+                    after_read_while_paused, 1,
+                    "second writer must not read the card before the first writer commits"
+                );
+            });
+            cards.set_merge_hooks(None, None);
+
+            assert_eq!(
+                after_read_count.load(Ordering::SeqCst),
+                2,
+                "both writers must complete merge_local_card"
+            );
+            let merged = cards.get(&id).expect("merged card");
+            assert_eq!(merged.poster_hash, expected_poster);
+            assert_eq!(merged.backdrop_hash, expected_backdrop);
+        }
     }
 }

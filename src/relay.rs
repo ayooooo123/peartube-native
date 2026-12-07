@@ -392,6 +392,11 @@ impl Relay {
                     http::Art::Backdrop,
                     allow_private_urls,
                 )),
+                logo: Some(http::cinemeta_lookup_with(
+                    &cinemeta,
+                    http::Art::Logo,
+                    allow_private_urls,
+                )),
                 // Set when the node opens: its blob server binds loopback on a fresh port.
                 blob: None,
                 tls_ca: tls_ca.map(Into::into),
@@ -1705,6 +1710,12 @@ impl http::Acquirer for AcquirerBridge {
         self.current()
             .and_then(|a| a.cancel(id))
             .unwrap_or(Value::Null)
+    }
+
+    fn kick(&self) {
+        if let Some(acquirer) = self.current() {
+            acquirer.kick();
+        }
     }
 }
 

@@ -14,11 +14,11 @@ use crate::discover_platforms::{
     YoutubePlayerOptions, acquire_id_for, extract_youtube_video_id,
     fetch_youtube_innertube_player_with_opts, is_youtube_video_id,
 };
-use crate::external::http_client::{HttpFetchOptions, RequestBody, http_fetch_bytes};
+use crate::external::http_client::{BROWSER_UA, HttpFetchOptions, RequestBody, http_fetch_bytes};
 use crate::http::HttpError;
 use crate::identify::ubit_info;
 
-const YT_WEB_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const YT_WEB_UA: &str = BROWSER_UA;
 const YT_VIDEOS_TAB_PARAMS: &str = "EgZ2aWRlb3PyBgQKAjoA";
 const YT_STREAMS_TAB_PARAMS: &str = "EgdzdHJlYW1z8gYECgJ6AA==";
 const YT_SHORTS_TAB_PARAMS: &str = "EgZzaG9ydHPyBgUKA5oBAA==";

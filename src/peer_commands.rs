@@ -10,9 +10,9 @@ use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
 use url::Url;
 
-use crate::http::{Api, ProviderCall, finish_node_change};
+use crate::http::{Api, Art, ProviderCall, finish_node_change};
 use crate::ipc_schema::peartube_ipc::{ArtGetReq, ArtGetRes};
-use crate::meta_http::{MetaRouteCtx, handle_meta_api_route};
+use crate::meta_http::{MetaRouteCtx, handle_meta_api_route, is_clearnet_meta_blocked, title_art};
 use crate::mirror::sources::SourcePart;
 use crate::node::Node;
 use crate::node::core::CoreNode;
@@ -176,6 +176,7 @@ impl PeerCommands {
                 | "external.save"
                 | "catalog.browse"
                 | "catalog.title"
+                | "catalog.similar"
                 | "meta.sources.list"
                 | "meta.sources.add"
                 | "meta.sources.delete"
@@ -303,12 +304,15 @@ impl PeerCommands {
                 Err("Job not found".into())
             }
             "jobs.resume" => {
-                let woken = opts
+                if let Some(acquirer) = opts.acquirer.as_ref() {
+                    acquirer.kick();
+                }
+                let resumed = opts
                     .mirror
                     .as_ref()
                     .map(|m| m.wake_provider_jobs())
                     .unwrap_or(0);
-                Ok(json!({ "ok": true, "woken": woken }))
+                Ok(json!({ "resumed": resumed }))
             }
 
             "plugins.list" => {
@@ -455,7 +459,8 @@ impl PeerCommands {
             | "external.prewarm"
             | "external.save"
             | "catalog.browse"
-            | "catalog.title" => {
+            | "catalog.title"
+            | "catalog.similar" => {
                 let mut res = dispatch_external(&api, method, params).await?;
                 if matches!(method, "external.resolve" | "external.play")
                     && has_proxy_stream_path(&res)
@@ -635,6 +640,40 @@ impl PeerCommands {
                     bytes: art.bytes.into(),
                 }
             }
+            // A title's art by IMDb id: `id` is `<tt>` or `<tt>:<hash>`, where the hash is art
+            // that the app already knows. When clearnet art is allowed, only bytes that this
+            // device holds count, and a miss tells the app to load the clearnet copy. Privacy
+            // modes wait for the peers.
+            "poster" | "backdrop" | "logo" => {
+                let kind = match req.kind.as_str() {
+                    "poster" => Art::Poster,
+                    "backdrop" => Art::Backdrop,
+                    _ => Art::Logo,
+                };
+                let mut parts = req.id.split(':');
+                let tt = parts.next().unwrap_or_default();
+                let hint = parts.next().unwrap_or_default();
+                let node = api.node();
+                let meta = node.as_ref().map(|n| Arc::clone(n.meta()));
+                let blocked = is_clearnet_meta_blocked(
+                    node.as_ref().is_some_and(|n| n.private_routing()),
+                    meta.as_deref(),
+                    api.fallback_p2p_only_flag(),
+                );
+                match title_art(meta.as_deref(), kind, tt, !blocked, hint).await {
+                    Some(art) => ArtGetRes {
+                        found: true,
+                        mime: if art.mime.is_empty() {
+                            "image/webp".to_owned()
+                        } else {
+                            art.mime
+                        },
+                        etag: format!("\"{}\"", art.hash),
+                        bytes: art.bytes.into(),
+                    },
+                    None => empty,
+                }
+            }
             "discover-thumb" => {
                 let Some(disc) = api.options_ref().discover.as_ref() else {
                     return empty;
@@ -774,6 +813,19 @@ async fn dispatch_external(
                     .map_err(|e| e.message)?,
             )
         }
+        "catalog.similar" => {
+            use crate::external::similar::{SimilarQuery, number_json};
+            let id = str_field(&params, "id");
+            let number = |name: &str| number_json(params.get(name));
+            let query =
+                SimilarQuery::new(str_field(&params, "type"), number("skip"), number("limit"));
+            serialize_val(
+                external
+                    .similar_catalog(id, query)
+                    .await
+                    .map_err(|e| e.message)?,
+            )
+        }
         other => Err(format!("Unknown external method {other}")),
     }
 }
@@ -896,10 +948,10 @@ async fn dispatch_meta(api: &Api<CoreNode>, method: &str, params: Value) -> Resu
         on_meta_source_removed: opts.on_meta_source_removed.as_ref(),
         notify_update: &notify,
     };
-    handle_meta_api_route(&ctx, body)
+    Ok(handle_meta_api_route(&ctx, body)
         .await
         .map_err(|e| e.message().to_owned())?
-        .ok_or_else(|| format!("Meta route not found for {method}"))
+        .unwrap_or(Value::Null))
 }
 
 async fn dispatch_chromecast(

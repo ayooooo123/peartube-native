@@ -2,8 +2,8 @@
 //!
 //! Serves:
 //! - `GET`/`HEAD /v1/art/<64hex>`: immutable BLAKE2b-verified artwork with `ETag` + `304`.
-//! - `try_serve_p2p_art`: P2P-first resolver for `/v1/poster/:tt` and `/v1/backdrop/:tt` that
-//!   fails closed (no clearnet redirect) when `privateRouting` or `p2pOnlyMetadata` is active.
+//! - `title_art` / `title_art_hash`: the P2P art of an IMDb title, for `/v1/poster/:tt`,
+//!   `/v1/backdrop/:tt`, `/v1/logo/:tt` and the `art.get` peer command.
 //! - Public read endpoints: `/v1/meta/card/<id>`, `/v1/meta/detail/<id>`,
 //!   `/v1/meta/list/<kind>/<slug>`, `/v1/meta/search`, `/v1/meta/segments`.
 //! - Owner-guarded management endpoints: `GET`/`POST /v1/meta/sources`,
@@ -16,27 +16,29 @@ use futures_util::future::BoxFuture;
 use http_body_util::{BodyExt, Empty, Full};
 use hyper::header::{self, HeaderMap, HeaderName, HeaderValue};
 use hyper::{Method, Response, StatusCode};
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use url::Url;
 
 use std::time::Duration;
 
-use crate::http::{Body, HttpError};
+use crate::http::{Art, Body, HttpError};
 use crate::meta_segments::{
     CoalescedSegments, FlightSlot, IntroDbConfig, SegmentsCoordinator, SegmentsData, SegmentsQuery,
     SegmentsResponse, SegmentsSource, await_coalesced, fetch_introdb_segments,
     parse_segments_query,
 };
-use crate::meta_wire::{MetaCard, MetaDetail, canonical_meta_id};
+use crate::meta_wire::{MetaCard, MetaDetail, MetaDetailItem, MetaExternalId, canonical_meta_id};
 use crate::node::hash_state::base64_decode;
 use crate::node::meta::MetaStore;
 use crate::node::meta_helpers::{
-    CacheLocalMetaInput, MetaListWithCards, MetaSearchHit, MetaSourceInfo,
+    CacheLocalDetailInput, CacheLocalMetaInput, MetaListWithCards, MetaSearchHit, MetaSourceInfo,
+    ResolvedArt,
 };
 use crate::settings::Settings;
 
 const ART_CACHE_CONTROL: &str = "public, max-age=31536000, immutable";
-pub const MAX_META_CACHE_BODY: usize = 512 * 1024;
+pub const MAX_META_CACHE_BODY: usize = 768 * 1024;
 const MAX_BASE64_ART_CHARS: usize = 400_000;
 
 /// `state.onMetaSourcesChanged(sources)`: persists subscribed metadata channels.
@@ -71,15 +73,7 @@ impl MetaRouteCtx<'_> {
     }
 }
 
-/// Outcome of attempting to satisfy `/v1/poster/:tt` or `/v1/backdrop/:tt` from P2P metadata.
-pub enum P2pArtResult {
-    /// Verified P2P artwork bytes (or `304 Not Modified`) ready to send to the client.
-    Served(Response<Body>),
-    /// No local/subscribed/mesh P2P artwork was found for this IMDb ID.
-    NotFound { fail_closed: bool },
-}
-
-fn is_lower_hex64(text: &str) -> bool {
+pub(crate) fn is_lower_hex64(text: &str) -> bool {
     text.len() == 64
         && text
             .bytes()
@@ -421,56 +415,88 @@ pub async fn handle_art_request(
     ))
 }
 
-/// Attempts to resolve `/v1/poster/:tt` or `/v1/backdrop/:tt` from P2P metadata first.
+/// The art hash that the card of an IMDb title names for `kind`; empty when there is none.
 ///
-/// When verified P2P bytes are found, returns [`P2pArtResult::Served`] with `ETag` and immutable
-/// caching headers (`304 Not Modified` on matching `If-None-Match`). Otherwise returns
-/// [`P2pArtResult::NotFound`] with `fail_closed = private_routing || meta.p2p_only()`.
-pub async fn try_serve_p2p_art(
-    meta: Option<&Arc<MetaStore>>,
-    tt_id: &str,
-    backdrop: bool,
-    private_routing: bool,
-    fallback_p2p_only: bool,
-    if_none_match: Option<&HeaderValue>,
-) -> P2pArtResult {
-    let fail_closed =
-        is_clearnet_meta_blocked(private_routing, meta.map(Arc::as_ref), fallback_p2p_only);
-    let Some(store) = meta else {
-        return P2pArtResult::NotFound { fail_closed };
+/// A `local` read uses only the records that this device holds and never waits for a peer.
+/// The card wire format has no logo hash, so a logo is found only through a caller's hash hint.
+pub async fn title_art_hash(meta: Option<&MetaStore>, kind: Art, tt: &str, local: bool) -> String {
+    let Some(meta) = meta else {
+        return String::new();
     };
-    let canonical = format!("imdb:{tt_id}");
-    let card = store.get_card(&canonical).await;
-    let mut hash = match (&card, backdrop) {
-        (Some(c), false) => c.card.poster_hash.clone(),
-        (Some(c), true) => c.card.backdrop_hash.clone(),
-        (None, _) => String::new(),
+    if !crate::art::is_imdb_id(tt) {
+        return String::new();
+    }
+    let id = format!("imdb:{tt}");
+    let card = if local {
+        meta.get_local_card(&id).await
+    } else {
+        meta.get_card(&id).await
+    }
+    .map(|hit| hit.card);
+    let mut hash = match (kind, &card) {
+        (Art::Poster, Some(card)) => card.poster_hash.clone(),
+        (Art::Backdrop, Some(card)) => card.backdrop_hash.clone(),
+        _ => String::new(),
     };
-    if backdrop
+    if kind == Art::Backdrop && hash.is_empty() {
+        let detail = if local {
+            meta.get_local_detail(&id).await
+        } else {
+            meta.get_detail(&id).await
+        };
+        if let Some(detail) = detail {
+            hash = detail.detail.backdrop_hash;
+        }
+    }
+    if kind == Art::Backdrop
         && hash.is_empty()
-        && let Some(detail) = store.get_detail(&canonical).await
+        && let Some(card) = &card
     {
-        hash = detail.detail.backdrop_hash;
+        hash = card.poster_hash.clone();
     }
-    if backdrop
-        && hash.is_empty()
-        && let Some(c) = &card
-    {
-        hash = c.card.poster_hash.clone();
+    if is_lower_hex64(&hash) {
+        hash
+    } else {
+        String::new()
     }
-    if is_lower_hex64(&hash)
-        && let Some(art) = store.get_art(&hash).await
-        && !art.bytes.is_empty()
-    {
-        return P2pArtResult::Served(build_art_response(
-            &Method::GET,
-            &hash,
-            art.bytes,
-            &art.mime,
-            if_none_match,
-        ));
+}
+
+async fn art_by_hash(meta: &MetaStore, hash: &str, local: bool) -> Option<ResolvedArt> {
+    if hash.is_empty() {
+        return None;
     }
-    P2pArtResult::NotFound { fail_closed }
+    let art = if local {
+        meta.get_local_art(hash).await.ok().flatten()
+    } else {
+        meta.get_art(hash).await
+    };
+    let mut art = art.filter(|art| !art.bytes.is_empty())?;
+    art.hash = hash.to_owned();
+    Some(art)
+}
+
+/// The P2P art of an IMDb title: the bytes behind `hint` when it is a valid hash, else the bytes
+/// behind the hash that the title's card names.
+///
+/// A `local` read uses only what this device holds, so a route with a clearnet fallback does
+/// not wait for a peer.
+pub async fn title_art(
+    meta: Option<&MetaStore>,
+    kind: Art,
+    tt: &str,
+    local: bool,
+    hint: &str,
+) -> Option<ResolvedArt> {
+    let meta = meta?;
+    let hint = if is_lower_hex64(hint) { hint } else { "" };
+    if let Some(art) = art_by_hash(meta, hint, local).await {
+        return Some(art);
+    }
+    let card_hash = title_art_hash(Some(meta), kind, tt, local).await;
+    if card_hash == hint {
+        return None;
+    }
+    art_by_hash(meta, &card_hash, local).await
 }
 
 async fn post_meta_sources(ctx: &MetaRouteCtx<'_>, payload: Value) -> Result<Value, HttpError> {
@@ -756,9 +782,7 @@ async fn handle_meta_read(ctx: &MetaRouteCtx<'_>, path: &str) -> Result<Option<V
         .filter(|s| !s.is_empty())
     {
         let decoded = decode_part(raw, "metadata id")?;
-        let id = canonical_meta_id(&decoded)
-            .ok_or_else(|| HttpError::new(400, "Invalid metadata id"))?;
-        let Some(meta) = &ctx.meta else {
+        let (Some(id), Some(meta)) = (canonical_meta_id(&decoded), &ctx.meta) else {
             return Ok(None);
         };
         let Some(card) = meta.get_card(&id).await else {
@@ -771,9 +795,7 @@ async fn handle_meta_read(ctx: &MetaRouteCtx<'_>, path: &str) -> Result<Option<V
         .filter(|s| !s.is_empty())
     {
         let decoded = decode_part(raw, "metadata id")?;
-        let id = canonical_meta_id(&decoded)
-            .ok_or_else(|| HttpError::new(400, "Invalid metadata id"))?;
-        let Some(meta) = &ctx.meta else {
+        let (Some(id), Some(meta)) = (canonical_meta_id(&decoded), &ctx.meta) else {
             return Ok(None);
         };
         let Some(detail) = meta.get_detail(&id).await else {
@@ -832,6 +854,50 @@ fn decode_opt_art_base64(raw: Option<&Value>, label: &str) -> Result<Option<Vec<
     Ok(Some(bytes))
 }
 
+/// The `detail` object of a `POST /v1/meta/cache` body.
+fn cache_detail_input(detail: &Map<String, Value>) -> Result<CacheLocalDetailInput, HttpError> {
+    let invalid = |_| HttpError::new(400, "Invalid metadata detail");
+    let text = |name: &str| {
+        detail
+            .get(name)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let list = |name: &str| -> Vec<String> {
+        detail
+            .get(name)
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(ToOwned::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let items = match detail.get("items") {
+        Some(items @ Value::Array(_)) => {
+            Vec::<MetaDetailItem>::deserialize(items).map_err(invalid)?
+        }
+        _ => Vec::new(),
+    };
+    let external_ids = match detail.get("externalIds") {
+        Some(ids @ Value::Array(_)) => Vec::<MetaExternalId>::deserialize(ids).map_err(invalid)?,
+        _ => Vec::new(),
+    };
+    Ok(CacheLocalDetailInput {
+        synopsis: text("synopsis"),
+        cast: list("cast"),
+        directors: list("directors"),
+        tags: list("tags"),
+        items,
+        external_ids,
+        backdrop_hash: text("backdropHash"),
+    })
+}
+
 fn post_meta_cache(ctx: &MetaRouteCtx<'_>, payload: Value) -> Result<Value, HttpError> {
     if !ctx.has_node {
         return Err(HttpError::new(503, "Node still starting"));
@@ -855,10 +921,15 @@ fn post_meta_cache(ctx: &MetaRouteCtx<'_>, payload: Value) -> Result<Value, Http
         .and_then(Value::as_str)
         .map(ToOwned::to_owned);
     let has_title = title.as_deref().is_some_and(|t| !t.trim().is_empty());
-    if poster_bytes.is_none() && backdrop_bytes.is_none() && !has_title {
+    let detail = payload
+        .get("detail")
+        .and_then(Value::as_object)
+        .map(cache_detail_input)
+        .transpose()?;
+    if poster_bytes.is_none() && backdrop_bytes.is_none() && !has_title && detail.is_none() {
         return Err(HttpError::new(
             400,
-            "posterBase64, backdropBase64, or title is required",
+            "posterBase64, backdropBase64, title, or detail is required",
         ));
     }
     let year = payload
@@ -867,6 +938,10 @@ fn post_meta_cache(ctx: &MetaRouteCtx<'_>, payload: Value) -> Result<Value, Http
         .and_then(|n| u16::try_from(n).ok());
     let rating_x10 = payload
         .get("ratingX10")
+        .and_then(Value::as_u64)
+        .and_then(|n| u16::try_from(n).ok());
+    let runtime_min = payload
+        .get("runtimeMin")
         .and_then(Value::as_u64)
         .and_then(|n| u16::try_from(n).ok());
     let genres = payload.get("genres").and_then(Value::as_array).map(|arr| {
@@ -889,9 +964,11 @@ fn post_meta_cache(ctx: &MetaRouteCtx<'_>, payload: Value) -> Result<Value, Http
                 .map(ToOwned::to_owned),
             year,
             rating_x10,
+            runtime_min,
             genres,
             poster_bytes,
             backdrop_bytes,
+            detail,
         })
         .map_err(|(status, msg)| HttpError::new(status, msg))?;
 
@@ -905,15 +982,22 @@ fn post_meta_cache(ctx: &MetaRouteCtx<'_>, payload: Value) -> Result<Value, Http
     } else {
         Value::String(format!("/v1/art/{}", res.backdrop_hash))
     };
-    Ok(json!({
+    let mut out = json!({
         "cached": res.cached,
         "id": res.id,
         "posterHash": res.poster_hash,
         "posterUrl": poster_url,
         "backdropHash": res.backdrop_hash,
         "backdropUrl": backdrop_url,
-        "card": serialize_card(&res.card, Some("local-cache")),
-    }))
+        "card": res
+            .card
+            .as_ref()
+            .map_or(Value::Null, |card| serialize_card(card, Some("local-cache"))),
+    });
+    if let Some(detail) = &res.detail {
+        out["detail"] = serialize_detail(detail, Some("local-cache"));
+    }
+    Ok(out)
 }
 
 /// Dispatches `/v1/meta/*` JSON API routes.

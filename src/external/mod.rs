@@ -11,6 +11,10 @@ pub mod http_client;
 pub mod indexers;
 pub mod proxy;
 pub mod release_parser;
+pub mod similar;
+pub mod similar_jobs;
+pub mod similar_score;
+pub mod similar_series;
 pub mod store;
 pub mod torrent;
 pub mod unified;
@@ -34,7 +38,9 @@ use crate::magnet_index::{MagnetHit, MagnetQuery, MagnetRecord, PublishStats};
 use crate::node::account::AccountState;
 use crate::node::api::{Entry, OpenUri, SearchOptions};
 use crate::node::meta::MetaStore;
-use crate::node::meta_helpers::{MetaCardWithSource, MetaDetailWithSource};
+use crate::node::meta_helpers::{
+    CacheLocalMetaInput, CacheLocalMetaResult, MetaCardWithSource, MetaDetailWithSource,
+};
 use crate::protocol::{hex_encode, js_trim};
 use crate::settings::CINEMETA_URL;
 use crate::ssrf::{SsrfError, private_urls_allowed};
@@ -46,9 +52,12 @@ use self::debrid::{DebridSelection, check_debrid_cache, resolve_with_debrid};
 use self::http_client::{HttpFetchOptions, RequestBody, http_json};
 use self::indexers::{IndexerError, IndexerSearchRequest, search_indexers, test_indexer};
 use self::proxy::{
-    ResolvedStream, StreamProxyResponse, parse_byte_range, serve_proxied_stream_with_torrent,
+    ResolvedStream, StreamProxyResponse, direct_play_url_for, parse_byte_range,
+    release_proxied_stream_session, resolve_direct_candidate, resolve_save_upstream_url,
+    serve_proxied_stream_with_torrent,
 };
 use self::release_parser::{Candidate, RankedCandidate, rank_candidates};
+use self::similar::{SimilarEngine, SimilarQuery, SimilarResponse};
 use self::store::{
     DebridProviderConfig, ExternalStore, IndexerConfig, KEEP_SECRET, UsenetServerConfig,
 };
@@ -222,6 +231,12 @@ pub trait ExternalMeta: Send + Sync {
     fn p2p_only(&self) -> bool;
     fn get_card<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Option<MetaCardWithSource>>;
     fn get_detail<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Option<MetaDetailWithSource>>;
+    /// `cacheLocal`: keeps metadata that this device made from a clearnet source in the node's
+    /// own caches, so peers can get it over P2P.
+    fn cache_local(
+        &self,
+        input: CacheLocalMetaInput,
+    ) -> Result<CacheLocalMetaResult, (u16, String)>;
 }
 
 impl ExternalMeta for MetaStore {
@@ -235,6 +250,13 @@ impl ExternalMeta for MetaStore {
 
     fn get_detail<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Option<MetaDetailWithSource>> {
         Box::pin(Self::get_detail(self, id))
+    }
+
+    fn cache_local(
+        &self,
+        input: CacheLocalMetaInput,
+    ) -> Result<CacheLocalMetaResult, (u16, String)> {
+        Self::cache_local(self, input)
     }
 }
 
@@ -274,6 +296,10 @@ pub trait ExternalNode: Send + Sync {
         Box::pin(async { Ok(Vec::new()) })
     }
     fn serve_magnet_index(&self, _enabled: bool) {}
+    /// Stable identity of the underlying node across fresh wrapper allocations.
+    fn identity(&self) -> usize {
+        std::ptr::from_ref(self).cast::<()>() as usize
+    }
 }
 
 pub trait ExternalAcquirer: Send + Sync {
@@ -627,21 +653,6 @@ pub fn parse_canonical_id(req: &Value) -> CanonicalId {
     }
 }
 
-pub fn stream_acquire_url(
-    resolved: &ResolvedStream,
-    token: &str,
-) -> Result<(String, bool), ExternalError> {
-    if let Some(url) = resolved.http_url() {
-        return Ok((url.to_owned(), false));
-    }
-    if resolved.torrent_session_id().is_some() {
-        return Ok((format!("{INTERNAL_STREAM_PREFIX}{token}"), true));
-    }
-    Err(ExternalError::bad_request(
-        "Only HTTP- or BitTorrent-resolved external streams can be ingested directly right now",
-    ))
-}
-
 fn format_acquire_title(title: &str, year: Option<u32>, parsed: &CanonicalId) -> String {
     let base_raw = js_trim(title);
     let base = if !base_raw.is_empty() {
@@ -688,6 +699,7 @@ fn ranked_to_candidate(r: RankedCandidate) -> Candidate {
         cached_providers: r.cached_providers,
         indexers: r.indexers,
         provider_hint: r.provider_hint,
+        headers: r.headers,
     }
 }
 
@@ -698,6 +710,7 @@ pub struct ExternalHost {
     settings: Arc<dyn ExternalSettings>,
     torrent: TorrentAdapter,
     catalog: CatalogService,
+    similar: SimilarEngine,
     allow_private_urls: bool,
     onchange: Option<Arc<dyn Fn() + Send + Sync>>,
     candidate_cache: Mutex<HashMap<String, CachedCandidateEntry>>,
@@ -714,7 +727,16 @@ impl ExternalHost {
     pub fn open_with_store(options: ExternalOptions, store: ExternalStore) -> Arc<Self> {
         let torrent =
             TorrentAdapter::new(options.native_torrent_resolver, options.allow_private_urls);
-        let catalog = CatalogService::new(options.allow_private_urls);
+        let catalog = CatalogService::new(options.allow_private_urls)
+            .with_node_getter(Arc::clone(&options.node));
+        let similar = {
+            let node = Arc::clone(&options.node);
+            let settings = Arc::clone(&options.settings);
+            SimilarEngine::http(
+                Arc::new(move || catalog::clearnet_blocked(node().as_deref(), settings.as_ref())),
+                options.allow_private_urls,
+            )
+        };
         if let Some(node) = (options.node)() {
             node.serve_magnet_index(store.get().share_magnet_index && !node.private_routing());
         }
@@ -725,6 +747,7 @@ impl ExternalHost {
             settings: options.settings,
             torrent,
             catalog,
+            similar,
             allow_private_urls: options.allow_private_urls,
             onchange: options.onchange,
             candidate_cache: Mutex::new(HashMap::new()),
@@ -807,17 +830,21 @@ impl ExternalHost {
             .collect()
     }
 
-    fn release_evicted_torrent_sessions(&self, evicted: Vec<ActiveTokenEntry>) {
-        let Some(resolver) = self.torrent.resolver().cloned() else {
-            return;
-        };
-        let sids: Vec<String> = evicted
-            .into_iter()
-            .filter_map(|e| e.resolved.torrent_session_id().map(str::to_owned))
-            .collect();
+    /// The session store's `onRelease(entry)`: a dropped token ends its HLS session and its torrent session.
+    fn release_stream_sessions(&self, evicted: Vec<ActiveTokenEntry>) {
+        let mut sids = Vec::new();
+        for entry in &evicted {
+            release_proxied_stream_session(&entry.resolved);
+            if let Some(sid) = entry.resolved.torrent_session_id() {
+                sids.push(sid.to_owned());
+            }
+        }
         if sids.is_empty() {
             return;
         }
+        let Some(resolver) = self.torrent.resolver().cloned() else {
+            return;
+        };
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
                 for sid in sids {
@@ -884,7 +911,7 @@ impl ExternalHost {
             );
             token
         };
-        self.release_evicted_torrent_sessions(evicted);
+        self.release_stream_sessions(evicted);
         token
     }
 
@@ -906,24 +933,25 @@ impl ExternalHost {
             }
         };
         if let Some(entry) = removed {
-            self.release_evicted_torrent_sessions(vec![entry]);
+            self.release_stream_sessions(vec![entry]);
         }
         active
     }
 
-    /// Look up the direct upstream HTTP(S) URL and filename for an active external/debrid stream
-    /// token, returning `None` for NNTP/torrent streams or expired tokens.
+    /// Look up the upstream HTTP(S) URL, filename and size that a cast device can play without this node,
+    /// for an active external/debrid stream token. `None` for an NNTP, torrent or HLS stream, for a stream
+    /// that needs request headers, and for an expired token.
     pub fn direct_stream_info(&self, token: &str) -> Option<(String, String, u64)> {
         let entry = self.get_active_token(token)?;
-        match entry.resolved {
-            ResolvedStream::Http {
-                url,
-                filename,
-                size_bytes,
-                ..
-            } if !url.is_empty() => Some((url, filename, size_bytes)),
-            _ => None,
+        let url = direct_play_url_for(&entry.resolved);
+        if url.is_empty() {
+            return None;
         }
+        Some((
+            url.to_owned(),
+            entry.resolved.filename().to_owned(),
+            entry.resolved.size_bytes(),
+        ))
     }
 
     pub async fn apply_torrent_config(&self) {
@@ -946,6 +974,7 @@ impl ExternalHost {
             guard.drain().map(|(_, v)| v).collect()
         };
         for entry in drained {
+            release_proxied_stream_session(&entry.resolved);
             if let Some(sid) = entry.resolved.torrent_session_id() {
                 self.torrent.release_session(sid).await;
             }
@@ -1594,6 +1623,7 @@ impl ExternalHost {
         } else {
             ResolvedStream::Http {
                 url: t.url,
+                headers: Vec::new(),
                 filename: t.filename,
                 size_bytes: t.size_bytes,
                 provider: t.provider,
@@ -1614,28 +1644,7 @@ impl ExternalHost {
         let (resolved, provider_id): (ResolvedStream, String) = if candidate.kind == "direct"
             && !candidate.direct_url.is_empty()
         {
-            (
-                ResolvedStream::Http {
-                    url: candidate.direct_url.clone(),
-                    filename: if !candidate.filename.is_empty() {
-                        candidate.filename.clone()
-                    } else {
-                        let base = if candidate.title.is_empty() {
-                            "stream"
-                        } else {
-                            &candidate.title
-                        };
-                        format!("{base}.mkv")
-                    },
-                    size_bytes: candidate.size_bytes,
-                    provider: candidate
-                        .indexers
-                        .first()
-                        .cloned()
-                        .unwrap_or_else(|| "direct".to_owned()),
-                },
-                String::new(),
-            )
+            (resolve_direct_candidate(candidate), String::new())
         } else if candidate.kind == "nzb" {
             let u = resolve_usenet_candidate(
                 &cfg.usenet,
@@ -1671,6 +1680,7 @@ impl ExternalHost {
                 Ok(d) => (
                     ResolvedStream::Http {
                         url: d.url,
+                        headers: Vec::new(),
                         filename: d.filename,
                         size_bytes: d.size_bytes,
                         provider: d.provider,
@@ -1704,7 +1714,7 @@ impl ExternalHost {
         };
 
         let can_save = resolved.http_url().is_some() || resolved.torrent_session_id().is_some();
-        let direct_url = resolved.http_url().unwrap_or("").to_owned();
+        let direct_url = direct_play_url_for(&resolved).to_owned();
         let filename = resolved.filename().to_owned();
         let size_bytes = resolved.size_bytes();
         let provider = resolved.provider().to_owned();
@@ -2124,8 +2134,6 @@ impl ExternalHost {
         request_origin: Option<&str>,
     ) -> Result<SaveResponse, ExternalError> {
         let cfg = self.store.get();
-        let mut upstream_url = String::new();
-        let mut is_torrent_stream = false;
         let mut parsed = parse_canonical_id(&req);
         let mut fallback_title = req
             .get("title")
@@ -2134,37 +2142,16 @@ impl ExternalHost {
             .to_owned();
         let mut fallback_year = opt_year(req.get("year"));
 
-        if let Some(tok) = req
-            .get("token")
-            .or_else(|| req.get("streamToken"))
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
+        let req_token = ["token", "streamToken"].into_iter().find_map(|key| {
+            req.get(key)
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        });
+        let (tok, active) = if let Some(tok) = req_token {
             let active = self
                 .get_active_token(tok)
                 .ok_or_else(|| ExternalError::not_found("Stream session expired"))?;
-            let (url, is_torrent) = stream_acquire_url(&active.resolved, tok)?;
-            upstream_url = url;
-            is_torrent_stream = is_torrent;
-            if parsed.id.is_empty() && !active.meta.id.is_empty() {
-                parsed = CanonicalId {
-                    id: active.meta.id.clone(),
-                    imdb_id: active.meta.imdb_id.clone(),
-                    media_type: active.meta.media_type.clone(),
-                    season: active.meta.season,
-                    episode: active.meta.episode,
-                };
-            }
-            if fallback_title.is_empty() {
-                if !active.meta.title.is_empty() {
-                    fallback_title = active.meta.title.clone();
-                } else {
-                    fallback_title = active.resolved.filename().to_owned();
-                }
-            }
-            if fallback_year.is_none() {
-                fallback_year = active.meta.year;
-            }
+            (tok.to_owned(), Some(active))
         } else if let Some(cid) = req
             .get("candidateId")
             .and_then(Value::as_str)
@@ -2172,39 +2159,62 @@ impl ExternalHost {
         {
             let resolved = self.resolve_candidate(cid).await?;
             let active = self.get_active_token(&resolved.token);
-            if let Some(active) = active {
-                if let Ok((url, is_torrent)) = stream_acquire_url(&active.resolved, &resolved.token)
-                {
-                    upstream_url = url;
-                    is_torrent_stream = is_torrent;
-                }
-                if parsed.id.is_empty() && !active.meta.id.is_empty() {
-                    parsed = CanonicalId {
-                        id: active.meta.id.clone(),
-                        imdb_id: active.meta.imdb_id.clone(),
-                        media_type: active.meta.media_type.clone(),
-                        season: active.meta.season,
-                        episode: active.meta.episode,
-                    };
-                }
-                if fallback_title.is_empty() {
-                    if !active.meta.title.is_empty() {
-                        fallback_title = active.meta.title.clone();
-                    } else {
-                        fallback_title = resolved.filename.clone();
-                    }
-                }
-                if fallback_year.is_none() {
-                    fallback_year = active.meta.year;
-                }
-            }
-        }
-
-        if upstream_url.is_empty() {
+            (resolved.token, active)
+        } else {
+            (String::new(), None)
+        };
+        let Some(active) = active else {
             return Err(ExternalError::bad_request(
                 "No stream token or candidateId provided",
             ));
+        };
+        if parsed.id.is_empty() && !active.meta.id.is_empty() {
+            parsed = CanonicalId {
+                id: active.meta.id.clone(),
+                imdb_id: active.meta.imdb_id.clone(),
+                media_type: active.meta.media_type.clone(),
+                season: active.meta.season,
+                episode: active.meta.episode,
+            };
         }
+        if fallback_title.is_empty() {
+            fallback_title = if active.meta.title.is_empty() {
+                active.resolved.filename().to_owned()
+            } else {
+                active.meta.title.clone()
+            };
+        }
+        if fallback_year.is_none() {
+            fallback_year = active.meta.year;
+        }
+
+        let target = req
+            .get("target")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(
+                if cfg.home_relay.enabled && !cfg.home_relay.url.is_empty() {
+                    "relay"
+                } else {
+                    "local"
+                },
+            );
+        if target != "local" && target != "relay" {
+            return Err(ExternalError::bad_request(format!(
+                "Unsupported save target: {target}"
+            )));
+        }
+        if target == "relay" && (!cfg.home_relay.enabled || cfg.home_relay.url.is_empty()) {
+            return Err(ExternalError::bad_request(
+                "Home relay is not enabled or configured",
+            ));
+        }
+        let upstream_url = resolve_save_upstream_url(
+            &active.resolved,
+            target,
+            request_origin.unwrap_or(""),
+            &tok,
+        )?;
 
         let media_id = if !parsed.id.is_empty() {
             parsed.id.clone()
@@ -2220,48 +2230,8 @@ impl ExternalHost {
         }
         let title = format_acquire_title(&fallback_title, fallback_year, &parsed);
         let is_private = req.get("private").and_then(Value::as_bool).unwrap_or(false);
-        let target = req
-            .get("target")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(
-                if cfg.home_relay.enabled && !cfg.home_relay.url.is_empty() {
-                    "relay"
-                } else {
-                    "local"
-                },
-            );
-
-        if target != "local" && target != "relay" {
-            return Err(ExternalError::bad_request(format!(
-                "Unsupported save target: {target}"
-            )));
-        }
 
         if target == "relay" {
-            if !cfg.home_relay.enabled || cfg.home_relay.url.is_empty() {
-                return Err(ExternalError::bad_request(
-                    "Home relay is not enabled or configured",
-                ));
-            }
-            let relay_source_url = if is_torrent_stream {
-                let Some(origin) = request_origin
-                    .map(|o| o.trim_end_matches('/'))
-                    .filter(|o| !o.is_empty())
-                else {
-                    return Err(ExternalError::bad_request(
-                        "Local torrent streams cannot be forwarded by URL to a remote home relay; save locally instead",
-                    ));
-                };
-                let Some(tok) = upstream_url.strip_prefix(INTERNAL_STREAM_PREFIX) else {
-                    return Err(ExternalError::bad_request(
-                        "Invalid internal torrent stream URL",
-                    ));
-                };
-                format!("{origin}/v1/external/stream/{tok}")
-            } else {
-                upstream_url
-            };
             let base = cfg.home_relay.url.trim_end_matches('/');
             let headers = if cfg.home_relay.api_token.is_empty() {
                 Vec::new()
@@ -2279,7 +2249,7 @@ impl ExternalHost {
                     body: RequestBody::Json(json!({
                         "id": media_id,
                         "title": title,
-                        "source": { "url": relay_source_url },
+                        "source": { "url": upstream_url },
                         "private": is_private,
                     })),
                     timeout_ms: 15_000,
@@ -2437,7 +2407,7 @@ impl ExternalHost {
             .ok_or_else(|| ExternalError::not_found("Stream session expired"))?;
         self.invalidate_prewarm_for_token(token);
 
-        let cur_direct = active.resolved.http_url().unwrap_or("").to_owned();
+        let cur_direct = direct_play_url_for(&active.resolved).to_owned();
         let cur_provider = active.resolved.provider().to_owned();
         let make_resp =
             |refreshed: bool, direct_url: String, provider: String| RefreshStreamResponse {
@@ -2598,6 +2568,31 @@ impl ExternalHost {
         self.catalog
             .title_detail(raw_id, type_hint, node.as_deref(), self.settings.as_ref())
             .await
+    }
+
+    /// `catalog.similar`: titles like `raw_id`, with the library marks of this node.
+    pub async fn similar_catalog(
+        &self,
+        raw_id: &str,
+        query: SimilarQuery,
+    ) -> Result<SimilarResponse, ExternalError> {
+        let mut res = self
+            .similar
+            .similar(
+                raw_id,
+                query,
+                &self.settings.cinemeta_url(),
+                &self.store.get().tmdb_api_key,
+            )
+            .await?;
+        if !res.items.is_empty() {
+            let node = (self.node)();
+            res.items = self
+                .catalog
+                .annotate(std::mem::take(&mut res.items), node.as_deref())
+                .await;
+        }
+        Ok(res)
     }
 }
 
@@ -3040,6 +3035,7 @@ mod tests {
         let http_tok = host.register_stream_token(
             ResolvedStream::Http {
                 url: "http://cdn.test/matrix.mkv".to_owned(),
+                headers: Vec::new(),
                 filename: "matrix.mkv".to_owned(),
                 size_bytes: 100,
                 provider: "direct".to_owned(),
@@ -3351,6 +3347,7 @@ mod tests {
             let tok = host.register_stream_token(
                 ResolvedStream::Http {
                     url: format!("http://cdn.test/{i}.mkv"),
+                    headers: Vec::new(),
                     filename: format!("{i}.mkv"),
                     size_bytes: 100,
                     provider: "direct".to_owned(),

@@ -33,7 +33,9 @@ use crate::discover_platforms::{
     parse_iso_ms, parse_peertube_channel_path, parse_peertube_video_path, resolve_odysee_creator,
     resolve_odysee_video, resolve_peertube_creator, resolve_peertube_video,
 };
-use crate::external::http_client::{HttpFetchOptions, RequestBody, http_fetch_bytes};
+use crate::external::http_client::{
+    HttpFetchOptions, RequestBody, http_fetch_bytes, sanitize_proxy_headers,
+};
 use crate::external::proxy::{ProxyBody, StreamProxyResponse};
 use crate::http::HttpError;
 use crate::identify::ubit_info;
@@ -214,7 +216,7 @@ impl Drop for HlsInflightGuard<'_> {
     }
 }
 
-struct HlsTsSession {
+pub(crate) struct HlsTsSession {
     active_playlist_url: String,
     audio_playlist_url: Option<String>,
     segments: Vec<HlsTsSegment>,
@@ -329,7 +331,7 @@ fn parse_client_byte_range(header: &str, total: u64) -> Option<(u64, u64)> {
 }
 
 impl HlsTsSession {
-    async fn create(
+    pub(crate) async fn create(
         playlist_url: String,
         mut audio_playlist_url: Option<String>,
         headers: Vec<(String, String)>,
@@ -1056,7 +1058,11 @@ impl HlsTsSession {
         }
     }
 
-    fn serve(self: Arc<Self>, method: &Method, range_header: Option<&str>) -> StreamProxyResponse {
+    pub(crate) fn serve(
+        self: Arc<Self>,
+        method: &Method,
+        range_header: Option<&str>,
+    ) -> StreamProxyResponse {
         if self.is_live {
             if *method == Method::HEAD {
                 return StreamProxyResponse {
@@ -1742,21 +1748,9 @@ fn remove_header(headers: &mut Vec<(String, String)>, name: &str) {
     headers.retain(|(k, _)| !k.eq_ignore_ascii_case(name));
 }
 
+/// A ubit format's request headers, cut down to the proxy allowlist (`sanitizeProxyHeaders(f.headers)`).
 fn parse_format_headers(f: &Value) -> Vec<(String, String)> {
-    let Some(obj) = f.get("headers").and_then(Value::as_object) else {
-        return Vec::new();
-    };
-    let mut out = Vec::with_capacity(obj.len());
-    for (k, v) in obj {
-        if let Some(val) = v.as_str() {
-            let key = k.trim();
-            let val = val.trim();
-            if !key.is_empty() && !val.is_empty() {
-                upsert_header(&mut out, key, val.to_owned());
-            }
-        }
-    }
-    out
+    sanitize_proxy_headers(f.get("headers"))
 }
 
 fn extract_clen_from_url(raw_url: &str) -> Option<u64> {
@@ -5967,10 +5961,17 @@ mod tests {
                     .iter()
                     .any(|(k, v)| k == "origin" && v == "https://www.youtube.com")
             );
-            assert!(
-                headers
-                    .iter()
-                    .any(|(k, v)| k == "x-test" && v == "video-hdr")
+            // Only the allowed request headers are forwarded, so `X-Test` stops here.
+            assert!(!headers.iter().any(|(k, _)| k == "x-test"));
+            assert_eq!(
+                headers,
+                vec![
+                    (
+                        "user-agent".to_owned(),
+                        "com.google.ios.youtube/19.29.1".to_owned()
+                    ),
+                    ("origin".to_owned(), "https://www.youtube.com".to_owned()),
+                ]
             );
         }
         let k720 = find_kind("720p");

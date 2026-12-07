@@ -125,6 +125,10 @@ impl http::Acquirer for PeerAcquirer {
     fn cancel(&self, id: &str) -> Value {
         self.0.cancel(id).unwrap_or(Value::Null)
     }
+
+    fn kick(&self) {
+        self.0.kick();
+    }
 }
 
 struct PeerMirror(Arc<MirrorHost<CoreNode>>);
@@ -217,6 +221,7 @@ struct RunningApi {
     mirror: Arc<MirrorHost<CoreNode>>,
     external: Arc<ExternalHost>,
     account_sync: tokio::task::JoinHandle<()>,
+    vault_unlock: tokio::task::JoinHandle<()>,
 }
 
 type LiveApiHook = Arc<dyn Fn(Option<Arc<Api<CoreNode>>>, Option<Arc<CoreNode>>) + Send + Sync>;
@@ -580,6 +585,7 @@ impl ApiServerTrait<CoreNode> for LoopbackApi {
             blob,
             poster: Some(metahub("poster", "small")),
             backdrop: Some(metahub("background", "medium")),
+            logo: Some(metahub("logo", "medium")),
             extra_status: Some(extra_status(api_url.clone(), network)),
             on_sources_changed: Some(on_sources),
             p2p_only_metadata: Some({
@@ -717,6 +723,7 @@ impl ApiServerTrait<CoreNode> for LoopbackApi {
                 ext_sync.sync_from_account().await;
             }
         });
+        let mut unlock_rx = node.on_vault_unlock();
 
         let api_node = Arc::clone(&node);
         let api = Arc::new(Api::with_node(options, node));
@@ -743,6 +750,14 @@ impl ApiServerTrait<CoreNode> for LoopbackApi {
         if let Some(hook) = &self.on_live {
             hook(Some(Arc::clone(&api)), Some(Arc::clone(&api_node)));
         }
+        // An unlocked vault can sign the announces that waited for it. The task starts after the last step
+        // that can fail, so a failed start leaves no task that holds the acquirer.
+        let unlock_acquirer = acquirer.clone();
+        let vault_unlock = tokio::spawn(async move {
+            while unlock_rx.changed().await.is_ok() {
+                unlock_acquirer.kick();
+            }
+        });
         *self
             .running
             .lock()
@@ -757,6 +772,7 @@ impl ApiServerTrait<CoreNode> for LoopbackApi {
             mirror,
             external,
             account_sync,
+            vault_unlock,
         });
         Ok(Some(url))
     }
@@ -835,6 +851,7 @@ impl ApiServerTrait<CoreNode> for LoopbackApi {
             .take();
         if let Some(running) = running {
             running.account_sync.abort();
+            running.vault_unlock.abort();
             let server = running
                 .server
                 .lock()

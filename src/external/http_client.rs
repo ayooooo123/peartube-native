@@ -1,10 +1,12 @@
 //! SSRF-guarded HTTP(S) client for external indexers, debrid APIs, catalog lookups,
 //! and the local Range stream proxy (`src/external/http-client.js`).
 //!
-//! Every hop (initial URL and redirects up to `MAX_REDIRECTS`) checks `crate::ssrf`
-//! and opens a fresh unpooled TCP/TLS connection (`send_guarded_request`). Cross-origin
-//! redirects strip `Authorization` and `Cookie` headers.
+//! Every hop (initial URL and redirects up to `MAX_REDIRECTS`) checks `crate::ssrf`. A hop opens
+//! a fresh unpooled TCP/TLS connection (`send_guarded_request`), or uses the caller's guarded
+//! keep-alive pool (the reference's `agent`). Cross-origin redirects strip `Authorization` and
+//! `Cookie` headers.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -15,17 +17,87 @@ use hyper::{Method, Request};
 use serde_json::Value;
 use url::Url;
 
+use crate::protocol::js_trim;
 use crate::ssrf::{
     GuardedRequestError, check_url_host, private_urls_allowed, send_guarded_request,
 };
+use crate::virtual_webm::{GuardedHttpPool, PoolRecycle, PoolSendError, VirtualWebmError};
 
 use super::ExternalError;
 
-pub const DEFAULT_UA: &str = "PearTube/1.0";
+/// The app's desktop-browser user agent (`BROWSER_UA`), shared by the discovery, art and external fetches so
+/// that an external host sees ordinary traffic.
+pub const BROWSER_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+pub const DEFAULT_UA: &str = BROWSER_UA;
 pub const MAX_REDIRECTS: u8 = 6;
 pub const DEFAULT_TIMEOUT_MS: u64 = 12_000;
 pub const DEFAULT_MAX_BYTES: usize = 8 * 1024 * 1024;
 pub const STREAM_TIMEOUT_MS: u64 = 20_000;
+const ALLOWED_PROXY_HEADERS: [&str; 5] = [
+    "referer",
+    "origin",
+    "user-agent",
+    "accept",
+    "accept-language",
+];
+const MAX_PROXY_HEADER_LEN: usize = 2048;
+
+/// `REDIRECT_CODES`: the only statuses a fetch follows. Any other 3xx is an ordinary response.
+pub(crate) fn is_redirect_code(status: u16) -> bool {
+    matches!(status, 301 | 302 | 303 | 307 | 308)
+}
+
+/// `sanitizeProxyHeaders` over name and value pairs: only the allowed request headers pass, with a lower-case
+/// trimmed name and a trimmed value that is not empty, has no control character and is at most 2048 UTF-16
+/// units long. A later pair with the same name replaces the value and keeps the first position.
+pub fn sanitize_proxy_header_pairs<'a>(
+    pairs: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for (name, value) in pairs {
+        if value.chars().any(|c| c <= '\u{1f}' || c == '\u{7f}') {
+            continue;
+        }
+        let key = js_trim(name).to_lowercase();
+        if !ALLOWED_PROXY_HEADERS.contains(&key.as_str()) {
+            continue;
+        }
+        let val = js_trim(value);
+        if val.is_empty() || val.encode_utf16().count() > MAX_PROXY_HEADER_LEN {
+            continue;
+        }
+        match out.iter_mut().find(|(seen, _)| *seen == key) {
+            Some((_, seen)) => *seen = val.to_owned(),
+            None => out.push((key, val.to_owned())),
+        }
+    }
+    out
+}
+
+/// `sanitizeProxyHeaders(raw)` for a JSON value: anything but an object gives no headers, and a value that is
+/// not a string is dropped.
+pub fn sanitize_proxy_headers(raw: Option<&Value>) -> Vec<(String, String)> {
+    let Some(Value::Object(map)) = raw else {
+        return Vec::new();
+    };
+    sanitize_proxy_header_pairs(
+        map.iter()
+            .filter_map(|(name, value)| Some((name.as_str(), value.as_str()?))),
+    )
+}
+
+/// A caller's policy for follow-up dispatches (`allowHop`). It is asked with the next URL before each redirect
+/// hop, and with the request URL before the stale-socket retry. `false` fails the request instead of sending
+/// again, for example when a privacy switch turned on while the request ran.
+pub type HopPolicy = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
+/// What a fetch may carry beyond its request: the reference's `allowHop` and `agent` options.
+#[derive(Clone, Default)]
+pub(crate) struct FetchExtras {
+    pub(crate) allow_hop: Option<HopPolicy>,
+    /// A guarded keep-alive pool. Without one, each hop opens a fresh socket.
+    pub(crate) pool: Option<Arc<GuardedHttpPool>>,
+}
 
 #[derive(Debug, Clone, Default)]
 pub enum RequestBody {
@@ -236,125 +308,238 @@ fn map_guarded_error(err: GuardedRequestError) -> ExternalError {
     }
 }
 
-async fn send_hop_bytes(
-    url: &Url,
-    method: &Method,
-    caller_headers: &[(String, String)],
-    body: &RequestBody,
+/// One hop of a fetch.
+struct Hop<'a> {
+    url: &'a Url,
+    method: &'a Method,
+    headers: &'a [(String, String)],
+    body: &'a RequestBody,
     max_bytes: usize,
     allow_private: bool,
-) -> Result<(u16, Vec<(String, String)>, Vec<u8>), ExternalError> {
+    /// Whether a redirect status with a `location` is followed (`redirects < MAX_REDIRECTS`).
+    follow: bool,
+}
+
+struct HopReply {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+    /// The `location` of a redirect that the fetch follows. The body of such a reply is not read.
+    redirect: Option<String>,
+}
+
+struct Dispatched {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Incoming,
+    /// The pooled socket, to return to its pool when the body ended cleanly.
+    recycle: Option<PoolRecycle>,
+}
+
+/// The pool reports SSRF refusals as its only 403, so the code is restored here.
+fn map_pool_error(err: VirtualWebmError) -> ExternalError {
+    if err.status == 403 {
+        return ExternalError::with_code(403, "ERR_SSRF", err.message);
+    }
+    ExternalError::new(err.status, err.message)
+}
+
+/// Sends one request: on a fresh guarded socket, or on the caller's keep-alive pool. On the pool, a GET or HEAD
+/// that hit a dead kept-alive socket is sent again once, when the caller's policy allows it.
+async fn dispatch(
+    hop: &Hop<'_>,
+    extras: &FetchExtras,
+    headers: &[(String, String)],
+    payload: Bytes,
+) -> Result<Dispatched, ExternalError> {
+    let Some(pool) = extras.pool.as_ref() else {
+        let req = build_request(hop.url, hop.method, headers, payload)?;
+        let response = send_guarded_request(hop.url, req, hop.allow_private)
+            .await
+            .map_err(map_guarded_error)?;
+        return Ok(Dispatched {
+            status: response.status().as_u16(),
+            headers: collect_headers(response.headers()),
+            body: response.into_body(),
+            recycle: None,
+        });
+    };
+    let repeatable = *hop.method == Method::GET || *hop.method == Method::HEAD;
+    let mut retried = false;
+    loop {
+        match pool
+            .send_with_body(hop.method, hop.url, headers, payload.clone())
+            .await
+        {
+            Ok(up) => {
+                return Ok(Dispatched {
+                    status: up.status,
+                    headers: up.headers,
+                    body: up.body,
+                    recycle: Some(up.recycle),
+                });
+            }
+            Err(PoolSendError::Stale(_)) if repeatable && !retried => {
+                if let Some(allow) = extras.allow_hop.as_ref()
+                    && !allow(hop.url.as_str())
+                {
+                    return Err(ExternalError::new(451, "Retry blocked by request policy"));
+                }
+                retried = true;
+            }
+            Err(PoolSendError::Stale(err) | PoolSendError::Failed(err)) => {
+                return Err(map_pool_error(err));
+            }
+        }
+    }
+}
+
+async fn send_hop_bytes(hop: &Hop<'_>, extras: &FetchExtras) -> Result<HopReply, ExternalError> {
     let mut merged_headers = vec![
         ("user-agent".to_owned(), DEFAULT_UA.to_owned()),
         ("accept".to_owned(), "*/*".to_owned()),
     ];
-    for (k, v) in caller_headers {
+    for (k, v) in hop.headers {
         upsert_header(&mut merged_headers, k, v.clone());
     }
-    let (payload, req_headers) = encode_request_body(body, &merged_headers)?;
-    let req = build_request(url, method, &req_headers, payload)?;
+    let (payload, req_headers) = encode_request_body(hop.body, &merged_headers)?;
+    let Dispatched {
+        status,
+        headers,
+        body: mut incoming,
+        recycle,
+    } = dispatch(hop, extras, &req_headers, payload).await?;
 
-    let response = send_guarded_request(url, req, allow_private)
-        .await
-        .map_err(map_guarded_error)?;
-    let status = response.status().as_u16();
-    let headers = collect_headers(response.headers());
-
-    if *method == Method::HEAD || (300..400).contains(&status) {
-        drop(response);
-        return Ok((status, headers, Vec::new()));
-    }
-
-    let mut incoming = response.into_body();
+    let redirect = (hop.follow && is_redirect_code(status))
+        .then(|| {
+            headers
+                .iter()
+                .find(|(k, v)| k == "location" && !v.is_empty())
+                .map(|(_, v)| v.clone())
+        })
+        .flatten();
     let mut out = Vec::new();
-    while let Some(frame) = incoming.frame().await {
-        let frame = frame.map_err(|e| ExternalError::bad_gateway(e.to_string()))?;
-        let Some(chunk) = frame.data_ref() else {
-            continue;
-        };
-        if out.len().saturating_add(chunk.len()) > max_bytes {
-            return Err(ExternalError::bad_gateway(format!(
-                "Response exceeded {max_bytes} bytes"
-            )));
+    if *hop.method != Method::HEAD && redirect.is_none() {
+        while let Some(frame) = incoming.frame().await {
+            let frame = frame.map_err(|e| ExternalError::bad_gateway(e.to_string()))?;
+            let Some(chunk) = frame.data_ref() else {
+                continue;
+            };
+            if out.len().saturating_add(chunk.len()) > hop.max_bytes {
+                return Err(ExternalError::bad_gateway(format!(
+                    "Response exceeded {} bytes",
+                    hop.max_bytes
+                )));
+            }
+            out.extend_from_slice(chunk);
         }
-        out.extend_from_slice(chunk);
     }
-    Ok((status, headers, out))
+    if let Some(recycle) = recycle {
+        recycle.finish_if_clean(incoming).await;
+    }
+    Ok(HopReply {
+        status,
+        headers,
+        body: out,
+        redirect,
+    })
+}
+
+async fn follow_redirects(
+    mut current: Url,
+    opts: HttpFetchOptions,
+    extras: &FetchExtras,
+) -> Result<HttpResponse<Vec<u8>>, ExternalError> {
+    let mut method = opts.method;
+    let mut headers = opts.headers;
+    let mut body = opts.body;
+    let mut redirects = 0u8;
+    loop {
+        check_url_host(&current, opts.allow_private)?;
+        let hop = Hop {
+            url: &current,
+            method: &method,
+            headers: &headers,
+            body: &body,
+            max_bytes: opts.max_bytes,
+            allow_private: opts.allow_private,
+            follow: redirects < MAX_REDIRECTS,
+        };
+        let reply = send_hop_bytes(&hop, extras).await?;
+        let Some(location) = reply.redirect else {
+            return Ok(HttpResponse {
+                status: reply.status,
+                headers: reply.headers,
+                url: current.as_str().to_owned(),
+                body: reply.body,
+            });
+        };
+        let next_url = current
+            .join(&location)
+            .map_err(|_| ExternalError::bad_request("Invalid URL"))?;
+        if let Some(allow) = extras.allow_hop.as_ref()
+            && !allow(next_url.as_str())
+        {
+            return Err(ExternalError::new(
+                451,
+                "Redirect blocked by request policy",
+            ));
+        }
+        if !matches!(next_url.scheme(), "http" | "https") {
+            return Err(ExternalError::bad_request("Only http(s) URLs are allowed"));
+        }
+        if next_url.origin() != current.origin() {
+            headers = strip_cross_origin_auth(headers);
+        }
+        if reply.status != 307 && reply.status != 308 {
+            method = Method::GET;
+            body = RequestBody::None;
+        }
+        current = next_url;
+        redirects += 1;
+    }
 }
 
 pub async fn http_fetch_bytes(
     raw_url: &str,
     opts: HttpFetchOptions,
 ) -> Result<HttpResponse<Vec<u8>>, ExternalError> {
-    let mut current = parse_http_url(raw_url)?;
-    check_url_host(&current, opts.allow_private)?;
+    http_fetch_bytes_with(raw_url, opts, &FetchExtras::default()).await
+}
 
-    let mut method = opts.method;
-    let mut headers = opts.headers;
-    let mut body = opts.body;
-    let timeout = Duration::from_millis(opts.timeout_ms);
-
-    for redirects in 0..=MAX_REDIRECTS {
-        check_url_host(&current, opts.allow_private)?;
-        let (status, resp_headers, resp_body) = tokio::time::timeout(
-            timeout,
-            send_hop_bytes(
-                &current,
-                &method,
-                &headers,
-                &body,
-                opts.max_bytes,
-                opts.allow_private,
-            ),
-        )
-        .await
-        .map_err(|_| {
-            ExternalError::gateway_timeout(format!(
-                "Request timed out after {} ms",
-                opts.timeout_ms
-            ))
-        })??;
-
-        if (300..400).contains(&status)
-            && redirects < MAX_REDIRECTS
-            && let Some(location) = resp_headers
-                .iter()
-                .find(|(k, _)| k == "location")
-                .map(|(_, v)| v.as_str())
-        {
-            let next_url = current
-                .join(location)
-                .map_err(|_| ExternalError::bad_request("Invalid URL"))?;
-            if !matches!(next_url.scheme(), "http" | "https") {
-                return Err(ExternalError::bad_request("Only http(s) URLs are allowed"));
-            }
-            if next_url.origin() != current.origin() {
-                headers = strip_cross_origin_auth(headers);
-            }
-            if status != 307 && status != 308 {
-                method = Method::GET;
-                body = RequestBody::None;
-            }
-            current = next_url;
-            continue;
-        }
-
-        return Ok(HttpResponse {
-            status,
-            headers: resp_headers,
-            url: current.as_str().to_owned(),
-            body: resp_body,
-        });
-    }
-
-    unreachable!("redirect loop exits on MAX_REDIRECTS")
+/// `httpFetch` with the reference's `allowHop` and `agent` options. One deadline covers the whole redirect
+/// chain: each hop gets only the time that is left.
+pub(crate) async fn http_fetch_bytes_with(
+    raw_url: &str,
+    opts: HttpFetchOptions,
+    extras: &FetchExtras,
+) -> Result<HttpResponse<Vec<u8>>, ExternalError> {
+    let start = parse_http_url(raw_url)?;
+    check_url_host(&start, opts.allow_private)?;
+    let timeout_ms = opts.timeout_ms;
+    tokio::time::timeout(
+        Duration::from_millis(timeout_ms),
+        follow_redirects(start, opts, extras),
+    )
+    .await
+    .map_err(|_| {
+        ExternalError::gateway_timeout(format!("Request timed out after {timeout_ms} ms"))
+    })?
 }
 
 pub async fn http_fetch(
     raw_url: &str,
     opts: HttpFetchOptions,
 ) -> Result<HttpResponse<String>, ExternalError> {
-    let reply = http_fetch_bytes(raw_url, opts).await?;
+    http_fetch_with(raw_url, opts, &FetchExtras::default()).await
+}
+
+pub(crate) async fn http_fetch_with(
+    raw_url: &str,
+    opts: HttpFetchOptions,
+    extras: &FetchExtras,
+) -> Result<HttpResponse<String>, ExternalError> {
+    let reply = http_fetch_bytes_with(raw_url, opts, extras).await?;
     let body = String::from_utf8(reply.body)
         .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
     Ok(HttpResponse {
@@ -367,13 +552,21 @@ pub async fn http_fetch(
 
 pub async fn http_json(
     raw_url: &str,
+    opts: HttpFetchOptions,
+) -> Result<HttpJsonResponse, ExternalError> {
+    http_json_with(raw_url, opts, &FetchExtras::default()).await
+}
+
+pub(crate) async fn http_json_with(
+    raw_url: &str,
     mut opts: HttpFetchOptions,
+    extras: &FetchExtras,
 ) -> Result<HttpJsonResponse, ExternalError> {
     if !has_header(&opts.headers, "accept") {
         opts.headers
             .insert(0, ("accept".to_owned(), "application/json".to_owned()));
     }
-    let res = http_fetch(raw_url, opts).await?;
+    let res = http_fetch_with(raw_url, opts, extras).await?;
     let data = if res.body.is_empty() {
         None
     } else {
@@ -416,11 +609,11 @@ pub async fn open_upstream_stream(
             let status = response.status().as_u16();
             let resp_headers = collect_headers(response.headers());
 
-            if (300..400).contains(&status)
+            if is_redirect_code(status)
                 && redirects < MAX_REDIRECTS
                 && let Some(location) = resp_headers
                     .iter()
-                    .find(|(k, _)| k == "location")
+                    .find(|(k, v)| k == "location" && !v.is_empty())
                     .map(|(_, v)| v.as_str())
             {
                 drop(response);

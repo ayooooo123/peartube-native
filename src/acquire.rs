@@ -34,6 +34,10 @@ use crate::node::hash_state::base64_encode;
 
 /// A source that will never recover without a person: 400/401/403/404/410/451.
 pub const TERMINAL_STATUS: [u16; 6] = [400, 401, 403, 404, 410, 451];
+/// How long a failed announce waits for its retry, in milliseconds. A locked vault waits longer: only its
+/// owner can end that failure.
+const ANNOUNCE_RETRY_MS: u64 = 3_000;
+const ANNOUNCE_RETRY_LOCKED_MS: u64 = 15_000;
 /// The headers `merge_headers` starts from.
 pub const DEFAULT_HEADERS: [(&str, &str); 3] = [
     ("user-agent", "VLC/3.0.18 LibVLC/3.0.18"),
@@ -447,6 +451,14 @@ impl Job {
             }
         }
         out
+    }
+
+    /// `job.retryAt > now`: the wait after a failed announce has not ended.
+    fn waits_for_retry(&self, now: u64) -> bool {
+        self.extra
+            .get("retryAt")
+            .and_then(Value::as_f64)
+            .is_some_and(|at| at > now as f64)
     }
 
     fn from_json(value: &Value) -> Option<Self> {
@@ -1780,6 +1792,7 @@ where
     /// Start every job that fits. The synchronous head of the app's `run` (durable store, status, error) happens
     /// here so `add` reports the same status the app does.
     fn next(self: &Arc<Self>) {
+        let now = self.now();
         loop {
             if self.closed.load(Ordering::SeqCst) {
                 return;
@@ -1793,7 +1806,9 @@ where
                 let index = jobs
                     .iter()
                     .position(|job| {
-                        job.status == JobStatus::Announcing && !running.contains_key(&job.job_id)
+                        job.status == JobStatus::Announcing
+                            && !running.contains_key(&job.job_id)
+                            && !job.waits_for_retry(now)
                     })
                     .or_else(|| {
                         jobs.iter().position(|job| {
@@ -2208,7 +2223,17 @@ where
     /// `run`'s catch: a dead-lettered source, a dropped half-written core, and a backoff retry.
     async fn fail(self: &Arc<Self>, id: &str, loaded: &Job, error: AcquireError) {
         let closed = self.closed.load(Ordering::SeqCst);
-        let job = self
+        let wait_ms = if error
+            .message()
+            .to_ascii_lowercase()
+            .contains("vault is locked")
+        {
+            ANNOUNCE_RETRY_LOCKED_MS
+        } else {
+            ANNOUNCE_RETRY_MS
+        };
+        let retry_at = self.now().saturating_add(wait_ms);
+        let (job, waits) = self
             .with_job(id, |job| {
                 if job.status != JobStatus::Cancelled {
                     job.status = if job.announce.is_some() {
@@ -2218,6 +2243,12 @@ where
                     };
                 }
                 job.error = Some(json!(error.message()));
+                // The announce is durable but the channel refused it. Without this wait, `finish` starts the
+                // same announce again at once, and saves `jobs.json` on every pass.
+                let waits = job.status == JobStatus::Announcing && !closed;
+                if waits {
+                    job.extra.insert("retryAt".into(), json!(retry_at));
+                }
                 if !closed && job.status == JobStatus::Failed {
                     job.attempts = Some(job.attempts.unwrap_or(0) + 1);
                     if error
@@ -2228,9 +2259,21 @@ where
                         job.source = None;
                     }
                 }
-                job.clone()
+                (job.clone(), waits)
             })
-            .unwrap_or_else(|| loaded.clone());
+            .unwrap_or_else(|| (loaded.clone(), false));
+        if waits {
+            let inner = Arc::downgrade(self);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                if let Some(inner) = inner.upgrade()
+                    && !inner.node.closing()
+                    && !inner.closed.load(Ordering::SeqCst)
+                {
+                    inner.next();
+                }
+            });
+        }
         // A job that will never run again must not leave a half-written core on the array, and a source that
         // changed under a resumed core leaves bytes of another encode that the next attempt must not stitch onto.
         if job.status == JobStatus::Cancelled
@@ -2391,6 +2434,10 @@ where
                 } else {
                     JobStatus::Queued
                 };
+            }
+            // `retryAt` is a backoff timer of the process that wrote it, and that timer ended with it.
+            if job.status == JobStatus::Announcing {
+                job.extra.insert("retryAt".into(), json!(0));
             }
         }
         let concurrency = opts.concurrency;
@@ -2602,6 +2649,25 @@ where
     pub fn set_concurrency(&self, concurrency: usize) {
         self.inner.concurrency.store(concurrency, Ordering::SeqCst);
         self.inner.next();
+    }
+
+    /// `kick`: end the wait of every failed announce and start what fits. A vault unlock and
+    /// `POST /v1/jobs/resume` call it. The app's `repairUnannounced()` is not ported.
+    pub fn kick(&self) {
+        let inner = &self.inner;
+        if inner.closed.load(Ordering::SeqCst) || inner.node.closing() {
+            return;
+        }
+        {
+            let mut jobs = inner.jobs.lock().expect("acquirer jobs");
+            for job in jobs
+                .iter_mut()
+                .filter(|job| job.status == JobStatus::Announcing)
+            {
+                job.extra.insert("retryAt".into(), json!(0));
+            }
+        }
+        inner.next();
     }
 
     /// `close`: leave `jobs.json` as it was at close so the next boot re-queues in-flight work.
