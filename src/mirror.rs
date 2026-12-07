@@ -537,7 +537,7 @@ impl youtube::Fetch for ArtPictures {
         let allow_private = self.allow_private_urls;
         let mut headers = vec![(
             "user-agent".to_owned(),
-            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36".to_owned(),
+            crate::external::http_client::BROWSER_UA.to_owned(),
         )];
         if let Some(value) = accept {
             headers.push(("accept".to_owned(), value.to_owned()));

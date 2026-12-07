@@ -2,10 +2,10 @@
 //!
 //! Serves:
 //! - `GET`/`HEAD /v1/art/<64hex>`: immutable BLAKE2b-verified artwork with `ETag` + `304`.
-//! - `try_serve_p2p_art`: P2P-first resolver for `/v1/poster/:tt` and `/v1/backdrop/:tt` that
-//!   fails closed (no clearnet redirect) when `privateRouting` or `p2pOnlyMetadata` is active.
+//! - `title_art` / `title_art_hash`: the P2P art of an IMDb title, for `/v1/poster/:tt`,
+//!   `/v1/backdrop/:tt`, `/v1/logo/:tt` and the `art.get` peer command.
 //! - Public read endpoints: `/v1/meta/card/<id>`, `/v1/meta/detail/<id>`,
-//!   `/v1/meta/list/<kind>/<slug>`, `/v1/meta/search`.
+//!   `/v1/meta/list/<kind>/<slug>`, `/v1/meta/search`, `/v1/meta/segments`.
 //! - Owner-guarded management endpoints: `GET`/`POST /v1/meta/sources`,
 //!   `DELETE /v1/meta/sources/<64hex>`.
 
@@ -16,20 +16,29 @@ use futures_util::future::BoxFuture;
 use http_body_util::{BodyExt, Empty, Full};
 use hyper::header::{self, HeaderMap, HeaderName, HeaderValue};
 use hyper::{Method, Response, StatusCode};
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use url::Url;
 
-use crate::http::{Body, HttpError};
-use crate::meta_wire::{MetaCard, MetaDetail, canonical_meta_id};
+use std::time::Duration;
+
+use crate::http::{Art, Body, HttpError};
+use crate::meta_segments::{
+    CoalescedSegments, FlightSlot, IntroDbConfig, SegmentsCoordinator, SegmentsData, SegmentsQuery,
+    SegmentsResponse, SegmentsSource, await_coalesced, fetch_introdb_segments,
+    parse_segments_query,
+};
+use crate::meta_wire::{MetaCard, MetaDetail, MetaDetailItem, MetaExternalId, canonical_meta_id};
 use crate::node::hash_state::base64_decode;
 use crate::node::meta::MetaStore;
 use crate::node::meta_helpers::{
-    CacheLocalMetaInput, MetaListWithCards, MetaSearchHit, MetaSourceInfo,
+    CacheLocalDetailInput, CacheLocalMetaInput, MetaListWithCards, MetaSearchHit, MetaSourceInfo,
+    ResolvedArt,
 };
 use crate::settings::Settings;
 
 const ART_CACHE_CONTROL: &str = "public, max-age=31536000, immutable";
-pub const MAX_META_CACHE_BODY: usize = 512 * 1024;
+pub const MAX_META_CACHE_BODY: usize = 768 * 1024;
 const MAX_BASE64_ART_CHARS: usize = 400_000;
 
 /// `state.onMetaSourcesChanged(sources)`: persists subscribed metadata channels.
@@ -39,6 +48,9 @@ pub type OnMetaSourcesChanged =
 /// Optional callback invoked after `DELETE /v1/meta/sources/<key>` with the removed key.
 pub type OnMetaSourceRemoved = Arc<dyn Fn(String) -> BoxFuture<'static, ()> + Send + Sync>;
 
+/// Live callback returning `p2pOnlyMetadata` fallback state.
+pub type P2pOnlyFlag = Arc<dyn Fn() -> bool + Send + Sync>;
+
 /// Context handed to [`handle_meta_api_route`] by [`crate::http::Api`].
 pub struct MetaRouteCtx<'a> {
     pub method: &'a Method,
@@ -46,22 +58,22 @@ pub struct MetaRouteCtx<'a> {
     pub has_node: bool,
     pub private_routing: bool,
     pub meta: Option<Arc<MetaStore>>,
-    pub fallback_p2p_only: bool,
+    pub p2p_only_fn: Option<&'a P2pOnlyFlag>,
     pub settings: Option<&'a Arc<tokio::sync::Mutex<Settings>>>,
+    pub introdb: Option<&'a IntroDbConfig>,
+    pub segments_coordinator: &'a Arc<SegmentsCoordinator>,
     pub on_meta_sources_changed: Option<&'a OnMetaSourcesChanged>,
     pub on_meta_source_removed: Option<&'a OnMetaSourceRemoved>,
     pub notify_update: &'a (dyn Fn() + Send + Sync),
 }
 
-/// Outcome of attempting to satisfy `/v1/poster/:tt` or `/v1/backdrop/:tt` from P2P metadata.
-pub enum P2pArtResult {
-    /// Verified P2P artwork bytes (or `304 Not Modified`) ready to send to the client.
-    Served(Response<Body>),
-    /// No local/subscribed/mesh P2P artwork was found for this IMDb ID.
-    NotFound { fail_closed: bool },
+impl MetaRouteCtx<'_> {
+    fn fallback_p2p_only(&self) -> bool {
+        self.p2p_only_fn.is_some_and(|f| f())
+    }
 }
 
-fn is_lower_hex64(text: &str) -> bool {
+pub(crate) fn is_lower_hex64(text: &str) -> bool {
     text.len() == 64
         && text
             .bytes()
@@ -216,6 +228,35 @@ pub fn is_clearnet_meta_blocked(
         return meta.p2p_only();
     }
     fallback_p2p_only
+}
+
+/// Returns `true` when any live or persisted `p2pOnlyMetadata` source is active
+/// (used for clearnet IntroDB gating).
+///
+/// Always checks all configured sources freshly (live `MetaStore`, live `p2p_only_fn`,
+/// and persisted `Settings`), and intentionally excludes `privateRouting`.
+pub async fn is_effective_p2p_only_metadata(
+    meta: Option<&MetaStore>,
+    p2p_only_fn: Option<&P2pOnlyFlag>,
+    settings: Option<&Arc<tokio::sync::Mutex<Settings>>>,
+) -> bool {
+    if meta.is_some_and(MetaStore::p2p_only) {
+        return true;
+    }
+    if p2p_only_fn.is_some_and(|f| f()) {
+        return true;
+    }
+    if let Some(settings) = settings
+        && settings
+            .lock()
+            .await
+            .get("p2pOnlyMetadata")
+            .as_bool()
+            .unwrap_or(false)
+    {
+        return true;
+    }
+    false
 }
 
 /// Serializes a [`MetaCard`] with computed `posterUrl`, `backdropUrl`, and `source`.
@@ -374,56 +415,88 @@ pub async fn handle_art_request(
     ))
 }
 
-/// Attempts to resolve `/v1/poster/:tt` or `/v1/backdrop/:tt` from P2P metadata first.
+/// The art hash that the card of an IMDb title names for `kind`; empty when there is none.
 ///
-/// When verified P2P bytes are found, returns [`P2pArtResult::Served`] with `ETag` and immutable
-/// caching headers (`304 Not Modified` on matching `If-None-Match`). Otherwise returns
-/// [`P2pArtResult::NotFound`] with `fail_closed = private_routing || meta.p2p_only()`.
-pub async fn try_serve_p2p_art(
-    meta: Option<&Arc<MetaStore>>,
-    tt_id: &str,
-    backdrop: bool,
-    private_routing: bool,
-    fallback_p2p_only: bool,
-    if_none_match: Option<&HeaderValue>,
-) -> P2pArtResult {
-    let fail_closed =
-        is_clearnet_meta_blocked(private_routing, meta.map(Arc::as_ref), fallback_p2p_only);
-    let Some(store) = meta else {
-        return P2pArtResult::NotFound { fail_closed };
+/// A `local` read uses only the records that this device holds and never waits for a peer.
+/// The card wire format has no logo hash, so a logo is found only through a caller's hash hint.
+pub async fn title_art_hash(meta: Option<&MetaStore>, kind: Art, tt: &str, local: bool) -> String {
+    let Some(meta) = meta else {
+        return String::new();
     };
-    let canonical = format!("imdb:{tt_id}");
-    let card = store.get_card(&canonical).await;
-    let mut hash = match (&card, backdrop) {
-        (Some(c), false) => c.card.poster_hash.clone(),
-        (Some(c), true) => c.card.backdrop_hash.clone(),
-        (None, _) => String::new(),
+    if !crate::art::is_imdb_id(tt) {
+        return String::new();
+    }
+    let id = format!("imdb:{tt}");
+    let card = if local {
+        meta.get_local_card(&id).await
+    } else {
+        meta.get_card(&id).await
+    }
+    .map(|hit| hit.card);
+    let mut hash = match (kind, &card) {
+        (Art::Poster, Some(card)) => card.poster_hash.clone(),
+        (Art::Backdrop, Some(card)) => card.backdrop_hash.clone(),
+        _ => String::new(),
     };
-    if backdrop
+    if kind == Art::Backdrop && hash.is_empty() {
+        let detail = if local {
+            meta.get_local_detail(&id).await
+        } else {
+            meta.get_detail(&id).await
+        };
+        if let Some(detail) = detail {
+            hash = detail.detail.backdrop_hash;
+        }
+    }
+    if kind == Art::Backdrop
         && hash.is_empty()
-        && let Some(detail) = store.get_detail(&canonical).await
+        && let Some(card) = &card
     {
-        hash = detail.detail.backdrop_hash;
+        hash = card.poster_hash.clone();
     }
-    if backdrop
-        && hash.is_empty()
-        && let Some(c) = &card
-    {
-        hash = c.card.poster_hash.clone();
+    if is_lower_hex64(&hash) {
+        hash
+    } else {
+        String::new()
     }
-    if is_lower_hex64(&hash)
-        && let Some(art) = store.get_art(&hash).await
-        && !art.bytes.is_empty()
-    {
-        return P2pArtResult::Served(build_art_response(
-            &Method::GET,
-            &hash,
-            art.bytes,
-            &art.mime,
-            if_none_match,
-        ));
+}
+
+async fn art_by_hash(meta: &MetaStore, hash: &str, local: bool) -> Option<ResolvedArt> {
+    if hash.is_empty() {
+        return None;
     }
-    P2pArtResult::NotFound { fail_closed }
+    let art = if local {
+        meta.get_local_art(hash).await.ok().flatten()
+    } else {
+        meta.get_art(hash).await
+    };
+    let mut art = art.filter(|art| !art.bytes.is_empty())?;
+    art.hash = hash.to_owned();
+    Some(art)
+}
+
+/// The P2P art of an IMDb title: the bytes behind `hint` when it is a valid hash, else the bytes
+/// behind the hash that the title's card names.
+///
+/// A `local` read uses only what this device holds, so a route with a clearnet fallback does
+/// not wait for a peer.
+pub async fn title_art(
+    meta: Option<&MetaStore>,
+    kind: Art,
+    tt: &str,
+    local: bool,
+    hint: &str,
+) -> Option<ResolvedArt> {
+    let meta = meta?;
+    let hint = if is_lower_hex64(hint) { hint } else { "" };
+    if let Some(art) = art_by_hash(meta, hint, local).await {
+        return Some(art);
+    }
+    let card_hash = title_art_hash(Some(meta), kind, tt, local).await;
+    if card_hash == hint {
+        return None;
+    }
+    art_by_hash(meta, &card_hash, local).await
 }
 
 async fn post_meta_sources(ctx: &MetaRouteCtx<'_>, payload: Value) -> Result<Value, HttpError> {
@@ -493,7 +566,7 @@ async fn post_meta_sources(ctx: &MetaRouteCtx<'_>, payload: Value) -> Result<Val
     Ok(Value::Object(sources_payload(
         Some(meta),
         ctx.private_routing,
-        ctx.fallback_p2p_only,
+        ctx.fallback_p2p_only(),
         added,
     )))
 }
@@ -524,13 +597,162 @@ async fn delete_meta_source(ctx: &MetaRouteCtx<'_>, raw_key: &str) -> Result<Val
     out.extend(sources_payload(
         Some(meta),
         ctx.private_routing,
-        ctx.fallback_p2p_only,
+        ctx.fallback_p2p_only(),
         None,
     ));
     Ok(Value::Object(out))
 }
 
+fn serialize_segments(resp: SegmentsResponse) -> Result<Value, HttpError> {
+    serde_json::to_value(resp)
+        .map_err(|e| HttpError::new(500, format!("Serialize segments response: {e}")))
+}
+
+async fn resolve_cold_segments_leader(
+    ctx: &MetaRouteCtx<'_>,
+    query: &SegmentsQuery,
+    cfg: &IntroDbConfig,
+    p2p_only_flight: bool,
+) -> CoalescedSegments {
+    if let Some(meta) = &ctx.meta {
+        if let Some(local) = meta.local_get_segments(query) {
+            let source = if local.has_any_data() {
+                SegmentsSource::P2p
+            } else {
+                SegmentsSource::None
+            };
+            return CoalescedSegments {
+                source,
+                data: local.data(),
+            };
+        }
+        if let Some(peer) = meta.query_peer_segments(query).await
+            && peer.has_any_data()
+        {
+            return CoalescedSegments {
+                source: SegmentsSource::P2p,
+                data: peer.data(),
+            };
+        }
+    }
+
+    if p2p_only_flight
+        || is_effective_p2p_only_metadata(ctx.meta.as_deref(), ctx.p2p_only_fn, ctx.settings).await
+    {
+        return CoalescedSegments {
+            source: SegmentsSource::None,
+            data: SegmentsData::default(),
+        };
+    }
+
+    let key = query.cache_key();
+    let coord = ctx.segments_coordinator;
+    if coord.is_in_transient_backoff(&key) {
+        return CoalescedSegments {
+            source: SegmentsSource::None,
+            data: SegmentsData::default(),
+        };
+    }
+
+    let upstream = fetch_introdb_segments(query, cfg, || {
+        is_effective_p2p_only_metadata(ctx.meta.as_deref(), ctx.p2p_only_fn, ctx.settings)
+    })
+    .await;
+
+    if upstream.found {
+        coord.clear_transient_failure(&key);
+        if let Some(meta) = &ctx.meta {
+            let _ = meta.put_segments(query, &upstream.data);
+        }
+        return CoalescedSegments {
+            source: SegmentsSource::Introdb,
+            data: upstream.data,
+        };
+    }
+    if upstream.cache_negative {
+        coord.clear_transient_failure(&key);
+        if let Some(meta) = &ctx.meta {
+            let _ = meta.put_segments(query, &SegmentsData::default());
+        }
+        return CoalescedSegments {
+            source: SegmentsSource::None,
+            data: SegmentsData::default(),
+        };
+    }
+    if !upstream.blocked_by_privacy {
+        coord.record_transient_failure(&key, cfg.transient_retry_delay);
+    }
+    CoalescedSegments {
+        source: SegmentsSource::None,
+        data: SegmentsData::default(),
+    }
+}
+
+async fn handle_meta_segments(ctx: &MetaRouteCtx<'_>) -> Result<Value, HttpError> {
+    let imdb_id = query_param(ctx.url, "imdbId").or_else(|| query_param(ctx.url, "imdb_id"));
+    let season = query_param(ctx.url, "season");
+    let episode = query_param(ctx.url, "episode");
+    let is_movie = query_param(ctx.url, "isMovie").or_else(|| query_param(ctx.url, "is_movie"));
+    let query = parse_segments_query(
+        imdb_id.as_deref(),
+        season.as_deref(),
+        episode.as_deref(),
+        is_movie.as_deref(),
+    )
+    .map_err(|msg| HttpError::new(400, msg))?;
+
+    // Fast path: local disk cache hit requires no mesh or upstream I/O.
+    if let Some(meta) = &ctx.meta
+        && let Some(local) = meta.local_get_segments(&query)
+    {
+        let source = if local.has_any_data() {
+            SegmentsSource::P2p
+        } else {
+            SegmentsSource::None
+        };
+        return serialize_segments(SegmentsResponse::from_data(&query, source, local.data()));
+    }
+
+    let p2p_only_now =
+        is_effective_p2p_only_metadata(ctx.meta.as_deref(), ctx.p2p_only_fn, ctx.settings).await;
+    let cache_key = query.cache_key();
+    let flight_key = if p2p_only_now {
+        format!("p2p:{cache_key}")
+    } else {
+        format!("full:{cache_key}")
+    };
+
+    let default_cfg = IntroDbConfig::default();
+    let cfg = ctx.introdb.unwrap_or(&default_cfg);
+    let outcome = match ctx.segments_coordinator.begin_or_join(&flight_key) {
+        FlightSlot::Waiter(rx) => {
+            // Cover both the 3s peer-mesh window and the upstream timeout.
+            let wait_limit = cfg.timeout.saturating_add(Duration::from_secs(5));
+            await_coalesced(rx, wait_limit)
+                .await
+                .unwrap_or(CoalescedSegments {
+                    source: SegmentsSource::None,
+                    data: SegmentsData::default(),
+                })
+        }
+        FlightSlot::Leader(leader) => {
+            let res = resolve_cold_segments_leader(ctx, &query, cfg, p2p_only_now).await;
+            leader.finish(res.clone());
+            res
+        }
+    };
+
+    serialize_segments(SegmentsResponse::from_data(
+        &query,
+        outcome.source,
+        outcome.data,
+    ))
+}
+
 async fn handle_meta_read(ctx: &MetaRouteCtx<'_>, path: &str) -> Result<Option<Value>, HttpError> {
+    if path == "/v1/meta/segments" {
+        return handle_meta_segments(ctx).await.map(Some);
+    }
     if path == "/v1/meta/search" {
         let kind = query_param(ctx.url, "kind")
             .unwrap_or_default()
@@ -560,9 +782,7 @@ async fn handle_meta_read(ctx: &MetaRouteCtx<'_>, path: &str) -> Result<Option<V
         .filter(|s| !s.is_empty())
     {
         let decoded = decode_part(raw, "metadata id")?;
-        let id = canonical_meta_id(&decoded)
-            .ok_or_else(|| HttpError::new(400, "Invalid metadata id"))?;
-        let Some(meta) = &ctx.meta else {
+        let (Some(id), Some(meta)) = (canonical_meta_id(&decoded), &ctx.meta) else {
             return Ok(None);
         };
         let Some(card) = meta.get_card(&id).await else {
@@ -575,9 +795,7 @@ async fn handle_meta_read(ctx: &MetaRouteCtx<'_>, path: &str) -> Result<Option<V
         .filter(|s| !s.is_empty())
     {
         let decoded = decode_part(raw, "metadata id")?;
-        let id = canonical_meta_id(&decoded)
-            .ok_or_else(|| HttpError::new(400, "Invalid metadata id"))?;
-        let Some(meta) = &ctx.meta else {
+        let (Some(id), Some(meta)) = (canonical_meta_id(&decoded), &ctx.meta) else {
             return Ok(None);
         };
         let Some(detail) = meta.get_detail(&id).await else {
@@ -636,6 +854,50 @@ fn decode_opt_art_base64(raw: Option<&Value>, label: &str) -> Result<Option<Vec<
     Ok(Some(bytes))
 }
 
+/// The `detail` object of a `POST /v1/meta/cache` body.
+fn cache_detail_input(detail: &Map<String, Value>) -> Result<CacheLocalDetailInput, HttpError> {
+    let invalid = |_| HttpError::new(400, "Invalid metadata detail");
+    let text = |name: &str| {
+        detail
+            .get(name)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let list = |name: &str| -> Vec<String> {
+        detail
+            .get(name)
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(ToOwned::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let items = match detail.get("items") {
+        Some(items @ Value::Array(_)) => {
+            Vec::<MetaDetailItem>::deserialize(items).map_err(invalid)?
+        }
+        _ => Vec::new(),
+    };
+    let external_ids = match detail.get("externalIds") {
+        Some(ids @ Value::Array(_)) => Vec::<MetaExternalId>::deserialize(ids).map_err(invalid)?,
+        _ => Vec::new(),
+    };
+    Ok(CacheLocalDetailInput {
+        synopsis: text("synopsis"),
+        cast: list("cast"),
+        directors: list("directors"),
+        tags: list("tags"),
+        items,
+        external_ids,
+        backdrop_hash: text("backdropHash"),
+    })
+}
+
 fn post_meta_cache(ctx: &MetaRouteCtx<'_>, payload: Value) -> Result<Value, HttpError> {
     if !ctx.has_node {
         return Err(HttpError::new(503, "Node still starting"));
@@ -659,10 +921,15 @@ fn post_meta_cache(ctx: &MetaRouteCtx<'_>, payload: Value) -> Result<Value, Http
         .and_then(Value::as_str)
         .map(ToOwned::to_owned);
     let has_title = title.as_deref().is_some_and(|t| !t.trim().is_empty());
-    if poster_bytes.is_none() && backdrop_bytes.is_none() && !has_title {
+    let detail = payload
+        .get("detail")
+        .and_then(Value::as_object)
+        .map(cache_detail_input)
+        .transpose()?;
+    if poster_bytes.is_none() && backdrop_bytes.is_none() && !has_title && detail.is_none() {
         return Err(HttpError::new(
             400,
-            "posterBase64, backdropBase64, or title is required",
+            "posterBase64, backdropBase64, title, or detail is required",
         ));
     }
     let year = payload
@@ -671,6 +938,10 @@ fn post_meta_cache(ctx: &MetaRouteCtx<'_>, payload: Value) -> Result<Value, Http
         .and_then(|n| u16::try_from(n).ok());
     let rating_x10 = payload
         .get("ratingX10")
+        .and_then(Value::as_u64)
+        .and_then(|n| u16::try_from(n).ok());
+    let runtime_min = payload
+        .get("runtimeMin")
         .and_then(Value::as_u64)
         .and_then(|n| u16::try_from(n).ok());
     let genres = payload.get("genres").and_then(Value::as_array).map(|arr| {
@@ -693,9 +964,11 @@ fn post_meta_cache(ctx: &MetaRouteCtx<'_>, payload: Value) -> Result<Value, Http
                 .map(ToOwned::to_owned),
             year,
             rating_x10,
+            runtime_min,
             genres,
             poster_bytes,
             backdrop_bytes,
+            detail,
         })
         .map_err(|(status, msg)| HttpError::new(status, msg))?;
 
@@ -709,15 +982,22 @@ fn post_meta_cache(ctx: &MetaRouteCtx<'_>, payload: Value) -> Result<Value, Http
     } else {
         Value::String(format!("/v1/art/{}", res.backdrop_hash))
     };
-    Ok(json!({
+    let mut out = json!({
         "cached": res.cached,
         "id": res.id,
         "posterHash": res.poster_hash,
         "posterUrl": poster_url,
         "backdropHash": res.backdrop_hash,
         "backdropUrl": backdrop_url,
-        "card": serialize_card(&res.card, Some("local-cache")),
-    }))
+        "card": res
+            .card
+            .as_ref()
+            .map_or(Value::Null, |card| serialize_card(card, Some("local-cache"))),
+    });
+    if let Some(detail) = &res.detail {
+        out["detail"] = serialize_detail(detail, Some("local-cache"));
+    }
+    Ok(out)
 }
 
 /// Dispatches `/v1/meta/*` JSON API routes.
@@ -736,7 +1016,7 @@ pub async fn handle_meta_api_route(
         return Ok(Some(Value::Object(sources_payload(
             ctx.meta.as_deref(),
             ctx.private_routing,
-            ctx.fallback_p2p_only,
+            ctx.fallback_p2p_only(),
             None,
         ))));
     }

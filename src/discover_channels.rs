@@ -11,13 +11,14 @@ use serde_json::{Map, Value, json};
 
 use crate::discover_platforms::{
     DEFAULT_YT_API_BASE, DirectStream, DirectSubtitle, DirectVideoResolution, PlatformCreator,
-    acquire_id_for, extract_youtube_video_id, fetch_youtube_innertube_player, is_youtube_video_id,
+    YoutubePlayerOptions, acquire_id_for, extract_youtube_video_id,
+    fetch_youtube_innertube_player_with_opts, is_youtube_video_id,
 };
-use crate::external::http_client::{HttpFetchOptions, RequestBody, http_fetch_bytes};
+use crate::external::http_client::{BROWSER_UA, HttpFetchOptions, RequestBody, http_fetch_bytes};
 use crate::http::HttpError;
 use crate::identify::ubit_info;
 
-const YT_WEB_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const YT_WEB_UA: &str = BROWSER_UA;
 const YT_VIDEOS_TAB_PARAMS: &str = "EgZ2aWRlb3PyBgQKAjoA";
 const YT_STREAMS_TAB_PARAMS: &str = "EgdzdHJlYW1z8gYECgJ6AA==";
 const YT_SHORTS_TAB_PARAMS: &str = "EgZzaG9ydHPyBgUKA5oBAA==";
@@ -733,7 +734,17 @@ pub async fn resolve_youtube_channel_id_innertube(
         return Ok(cid);
     }
     if let Some(vid) = extract_youtube_video_id(s) {
-        let player = fetch_youtube_innertube_player(&vid, api_base, allow_private).await?;
+        let player = fetch_youtube_innertube_player_with_opts(
+            &vid,
+            api_base,
+            allow_private,
+            YoutubePlayerOptions {
+                force_refresh: false,
+                require_streams: false,
+                prefer_seekable: false,
+            },
+        )
+        .await?;
         if let Some(cid) = player
             .pointer("/videoDetails/channelId")
             .and_then(Value::as_str)

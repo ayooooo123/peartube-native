@@ -1,0 +1,2221 @@
+{
+  "source": {
+    "generator": "fixtures/gen/similar.mjs",
+    "app": "src/external/similar.js createSimilarEngine, with scripted answers in place of the network"
+  },
+  "responses": {
+    "https://api.themoviedb.org/3/find/tt1000001?external_source=imdb_id&api_key=k%20e%2Fy": {
+      "status": 200,
+      "data": {
+        "movie_results": [
+          {
+            "id": 501
+          }
+        ],
+        "tv_results": []
+      }
+    },
+    "https://api.themoviedb.org/3/movie/501/recommendations?api_key=k%20e%2Fy&page=1": {
+      "status": 200,
+      "data": {
+        "results": [
+          {
+            "id": 601,
+            "title": "The Long Tide",
+            "release_date": "2001-05-04",
+            "vote_average": 8.24,
+            "overview": "A long tide."
+          },
+          {
+            "id": 602,
+            "title": "Far Shore",
+            "release_date": "2005-03-01",
+            "vote_average": 6.66,
+            "overview": "A shore far away."
+          },
+          {
+            "id": 0,
+            "title": "No id"
+          },
+          {
+            "id": 604,
+            "title": "Low Water",
+            "release_date": "2005-09-09",
+            "vote_average": 0
+          }
+        ]
+      }
+    },
+    "https://api.themoviedb.org/3/movie/501/similar?api_key=k%20e%2Fy&page=1": {
+      "status": 200,
+      "data": {
+        "results": [
+          {
+            "id": 601,
+            "title": "The Long Tide",
+            "release_date": "2001-05-04",
+            "vote_average": 8.24
+          },
+          {
+            "id": 603,
+            "title": "A person, not a title",
+            "release_date": "1990-01-01",
+            "vote_average": 5
+          },
+          {
+            "id": 605,
+            "title": "Iron Coast",
+            "release_date": "2009-02-02",
+            "vote_average": 7.49
+          }
+        ]
+      }
+    },
+    "https://api.themoviedb.org/3/movie/601/external_ids?api_key=k%20e%2Fy": {
+      "status": 200,
+      "data": {
+        "imdb_id": "tt1000003"
+      }
+    },
+    "https://api.themoviedb.org/3/movie/602/external_ids?api_key=k%20e%2Fy": {
+      "status": 200,
+      "data": {
+        "imdb_id": "tt1000050"
+      }
+    },
+    "https://api.themoviedb.org/3/movie/603/external_ids?api_key=k%20e%2Fy": {
+      "status": 200,
+      "data": {
+        "imdb_id": "nm0000042"
+      }
+    },
+    "https://api.themoviedb.org/3/movie/604/external_ids?api_key=k%20e%2Fy": {
+      "status": 200,
+      "data": {
+        "imdb_id": " tt1000010 "
+      }
+    },
+    "https://api.themoviedb.org/3/movie/605/external_ids?api_key=k%20e%2Fy": {
+      "status": 200,
+      "data": {
+        "imdb_id": "tt1000012"
+      }
+    },
+    "https://cinemeta.test/catalog/movie/imdbRating/genre=Drama.json": {
+      "status": 200,
+      "data": {
+        "metas": [
+          {
+            "id": "tt1000003",
+            "imdb_id": "tt1000003",
+            "type": "movie",
+            "name": "The Long Tide",
+            "releaseInfo": "2001",
+            "genres": [
+              "Drama"
+            ],
+            "imdbRating": "8.2",
+            "poster": "https://img.test/tt1000003/poster.jpg"
+          },
+          {
+            "id": "tt1000001",
+            "imdb_id": "tt1000001",
+            "type": "movie",
+            "name": "Harbor Lights",
+            "releaseInfo": "1999",
+            "genres": [
+              "Drama",
+              "Thriller"
+            ],
+            "imdbRating": "7.9",
+            "poster": "https://img.test/tt1000001/poster.jpg"
+          },
+          {
+            "id": "tt1000009",
+            "imdb_id": "tt1000009",
+            "type": "movie",
+            "name": "Stone Garden",
+            "releaseInfo": "1998",
+            "genres": [
+              "Drama",
+              "Romance"
+            ],
+            "imdbRating": "7.7",
+            "poster": "https://img.test/tt1000009/poster.jpg"
+          },
+          {
+            "id": "tt1000012",
+            "imdb_id": "tt1000012",
+            "type": "movie",
+            "name": "Iron Coast",
+            "releaseInfo": "2009",
+            "genres": [
+              "Drama",
+              "War"
+            ],
+            "imdbRating": "7.5",
+            "poster": "https://img.test/tt1000012/poster.jpg"
+          },
+          {
+            "id": "tt1000005",
+            "imdb_id": "tt1000005",
+            "type": "movie",
+            "name": "Salt and Iron",
+            "releaseInfo": "2004",
+            "genres": [
+              "Drama",
+              "History"
+            ],
+            "imdbRating": "7.4",
+            "poster": "https://img.test/tt1000005/poster.jpg"
+          },
+          {
+            "id": "tt1000002",
+            "imdb_id": "tt1000002",
+            "type": "movie",
+            "name": "Harbor Lights 2",
+            "releaseInfo": "2002",
+            "genres": [
+              "Drama",
+              "Thriller"
+            ],
+            "imdbRating": "7.1",
+            "poster": "https://img.test/tt1000002/poster.jpg"
+          },
+          {
+            "id": "tt1000008",
+            "imdb_id": "tt1000008",
+            "type": "movie",
+            "name": "Harbor Lights: Origins",
+            "releaseInfo": "2008",
+            "genres": [
+              "Drama"
+            ],
+            "imdbRating": "6.4",
+            "poster": "https://img.test/tt1000008/poster.jpg"
+          }
+        ]
+      }
+    },
+    "https://cinemeta.test/catalog/movie/top/genre=Drama.json": {
+      "status": 200,
+      "data": {
+        "metas": [
+          {
+            "id": "tt1000001",
+            "imdb_id": "tt1000001",
+            "type": "movie",
+            "name": "Harbor Lights",
+            "releaseInfo": "1999",
+            "genres": [
+              "Drama",
+              "Thriller"
+            ],
+            "imdbRating": "7.9",
+            "poster": "https://img.test/tt1000001/poster.jpg"
+          },
+          {
+            "id": "tt1000002",
+            "imdb_id": "tt1000002",
+            "type": "movie",
+            "name": "Harbor Lights 2",
+            "releaseInfo": "2002",
+            "genres": [
+              "Drama",
+              "Thriller"
+            ],
+            "imdbRating": "7.1",
+            "poster": "https://img.test/tt1000002/poster.jpg"
+          },
+          {
+            "id": "tt1000003",
+            "imdb_id": "tt1000003",
+            "type": "movie",
+            "name": "The Long Tide",
+            "releaseInfo": "2001",
+            "genres": [
+              "Drama"
+            ],
+            "imdbRating": "8.2",
+            "poster": "https://img.test/tt1000003/poster.jpg"
+          },
+          {
+            "id": "tt1000005",
+            "imdb_id": "tt1000005",
+            "type": "movie",
+            "name": "Salt and Iron",
+            "releaseInfo": "2004",
+            "genres": [
+              "Drama",
+              "History"
+            ],
+            "imdbRating": "7.4",
+            "poster": "https://img.test/tt1000005/poster.jpg"
+          },
+          {
+            "id": "tt1000008",
+            "imdb_id": "tt1000008",
+            "type": "movie",
+            "name": "Harbor Lights: Origins",
+            "releaseInfo": "2008",
+            "genres": [
+              "Drama"
+            ],
+            "imdbRating": "6.4",
+            "poster": "https://img.test/tt1000008/poster.jpg"
+          },
+          {
+            "id": "tt1000009",
+            "imdb_id": "tt1000009",
+            "type": "movie",
+            "name": "Stone Garden",
+            "releaseInfo": "1998",
+            "genres": [
+              "Drama",
+              "Romance"
+            ],
+            "imdbRating": "7.7",
+            "poster": "https://img.test/tt1000009/poster.jpg"
+          },
+          {
+            "id": "tt1000012",
+            "imdb_id": "tt1000012",
+            "type": "movie",
+            "name": "Iron Coast",
+            "releaseInfo": "2009",
+            "genres": [
+              "Drama",
+              "War"
+            ],
+            "imdbRating": "7.5",
+            "poster": "https://img.test/tt1000012/poster.jpg"
+          }
+        ]
+      }
+    },
+    "https://cinemeta.test/catalog/movie/top/genre=Thriller.json": {
+      "status": 200,
+      "data": {
+        "metas": [
+          {
+            "id": "tt1000001",
+            "imdb_id": "tt1000001",
+            "type": "movie",
+            "name": "Harbor Lights",
+            "releaseInfo": "1999",
+            "genres": [
+              "Drama",
+              "Thriller"
+            ],
+            "imdbRating": "7.9",
+            "poster": "https://img.test/tt1000001/poster.jpg"
+          },
+          {
+            "id": "tt1000002",
+            "imdb_id": "tt1000002",
+            "type": "movie",
+            "name": "Harbor Lights 2",
+            "releaseInfo": "2002",
+            "genres": [
+              "Drama",
+              "Thriller"
+            ],
+            "imdbRating": "7.1",
+            "poster": "https://img.test/tt1000002/poster.jpg"
+          },
+          {
+            "id": "tt1000004",
+            "imdb_id": "tt1000004",
+            "type": "movie",
+            "name": "Night Ferry",
+            "releaseInfo": "1997",
+            "genres": [
+              "Thriller",
+              "Crime"
+            ],
+            "imdbRating": "6.8",
+            "poster": "https://img.test/tt1000004/poster.jpg"
+          },
+          {
+            "id": "tt1000007",
+            "imdb_id": "tt1000007",
+            "type": "movie",
+            "name": "Cold Current",
+            "releaseInfo": "2003",
+            "genres": [
+              "Thriller"
+            ],
+            "imdbRating": "7.0",
+            "poster": "https://img.test/tt1000007/poster.jpg"
+          },
+          {
+            "id": "tt1000010",
+            "imdb_id": "tt1000010",
+            "type": "movie",
+            "name": "Low Water",
+            "releaseInfo": "2005",
+            "genres": [
+              "Thriller",
+              "Mystery"
+            ],
+            "imdbRating": "7.2",
+            "poster": "https://img.test/tt1000010/poster.jpg"
+          }
+        ]
+      }
+    },
+    "https://cinemeta.test/catalog/movie/top/search=Ada%20Stone.json": {
+      "status": 200,
+      "data": {
+        "metas": [
+          {
+            "id": "tt1000001",
+            "imdb_id": "tt1000001",
+            "type": "movie",
+            "name": "Harbor Lights",
+            "releaseInfo": "1999",
+            "genres": [
+              "Drama",
+              "Thriller"
+            ],
+            "imdbRating": "7.9",
+            "poster": "https://img.test/tt1000001/poster.jpg"
+          },
+          {
+            "id": "tt1000002",
+            "imdb_id": "tt1000002",
+            "type": "movie",
+            "name": "Harbor Lights 2",
+            "releaseInfo": "2002",
+            "genres": [
+              "Drama",
+              "Thriller"
+            ],
+            "imdbRating": "7.1",
+            "poster": "https://img.test/tt1000002/poster.jpg"
+          },
+          {
+            "id": "tt1000003",
+            "imdb_id": "tt1000003",
+            "type": "movie",
+            "name": "The Long Tide",
+            "releaseInfo": "2001",
+            "genres": [
+              "Drama"
+            ],
+            "imdbRating": "8.2",
+            "poster": "https://img.test/tt1000003/poster.jpg"
+          },
+          {
+            "id": "tt1000009",
+            "imdb_id": "tt1000009",
+            "type": "movie",
+            "name": "Stone Garden",
+            "releaseInfo": "1998",
+            "genres": [
+              "Drama",
+              "Romance"
+            ],
+            "imdbRating": "7.7",
+            "poster": "https://img.test/tt1000009/poster.jpg"
+          }
+        ]
+      }
+    },
+    "https://cinemeta.test/catalog/movie/top/search=Dana%20Field.json": {
+      "status": 200,
+      "data": {
+        "metas": [
+          {
+            "id": "tt1000001",
+            "imdb_id": "tt1000001",
+            "type": "movie",
+            "name": "Harbor Lights",
+            "releaseInfo": "1999",
+            "genres": [
+              "Drama",
+              "Thriller"
+            ],
+            "imdbRating": "7.9",
+            "poster": "https://img.test/tt1000001/poster.jpg"
+          },
+          {
+            "id": "tt1000002",
+            "imdb_id": "tt1000002",
+            "type": "movie",
+            "name": "Harbor Lights 2",
+            "releaseInfo": "2002",
+            "genres": [
+              "Drama",
+              "Thriller"
+            ],
+            "imdbRating": "7.1",
+            "poster": "https://img.test/tt1000002/poster.jpg"
+          },
+          {
+            "id": "tt1000004",
+            "imdb_id": "tt1000004",
+            "type": "movie",
+            "name": "Night Ferry",
+            "releaseInfo": "1997",
+            "genres": [
+              "Thriller",
+              "Crime"
+            ],
+            "imdbRating": "6.8",
+            "poster": "https://img.test/tt1000004/poster.jpg"
+          },
+          {
+            "id": "tt1000010",
+            "imdb_id": "tt1000010",
+            "type": "movie",
+            "name": "Low Water",
+            "releaseInfo": "2005",
+            "genres": [
+              "Thriller",
+              "Mystery"
+            ],
+            "imdbRating": "7.2",
+            "poster": "https://img.test/tt1000010/poster.jpg"
+          }
+        ]
+      }
+    },
+    "https://cinemeta.test/catalog/movie/top/search=Eli%20Cross.json": {
+      "status": 200,
+      "data": {
+        "metas": [
+          {
+            "id": "tt1000001",
+            "imdb_id": "tt1000001",
+            "type": "movie",
+            "name": "Harbor Lights",
+            "releaseInfo": "1999",
+            "genres": [
+              "Drama",
+              "Thriller"
+            ],
+            "imdbRating": "7.9",
+            "poster": "https://img.test/tt1000001/poster.jpg"
+          },
+          {
+            "id": "tt1000002",
+            "imdb_id": "tt1000002",
+            "type": "movie",
+            "name": "Harbor Lights 2",
+            "releaseInfo": "2002",
+            "genres": [
+              "Drama",
+              "Thriller"
+            ],
+            "imdbRating": "7.1",
+            "poster": "https://img.test/tt1000002/poster.jpg"
+          },
+          {
+            "id": "tt1000003",
+            "imdb_id": "tt1000003",
+            "type": "movie",
+            "name": "The Long Tide",
+            "releaseInfo": "2001",
+            "genres": [
+              "Drama"
+            ],
+            "imdbRating": "8.2",
+            "poster": "https://img.test/tt1000003/poster.jpg"
+          },
+          {
+            "id": "tt1000005",
+            "imdb_id": "tt1000005",
+            "type": "movie",
+            "name": "Salt and Iron",
+            "releaseInfo": "2004",
+            "genres": [
+              "Drama",
+              "History"
+            ],
+            "imdbRating": "7.4",
+            "poster": "https://img.test/tt1000005/poster.jpg"
+          },
+          {
+            "id": "tt1000008",
+            "imdb_id": "tt1000008",
+            "type": "movie",
+            "name": "Harbor Lights: Origins",
+            "releaseInfo": "2008",
+            "genres": [
+              "Drama"
+            ],
+            "imdbRating": "6.4",
+            "poster": "https://img.test/tt1000008/poster.jpg"
+          }
+        ]
+      }
+    },
+    "https://cinemeta.test/catalog/movie/top/search=Harbor%20Lights.json": {
+      "status": 200,
+      "data": {
+        "metas": [
+          {
+            "id": "tt1000001",
+            "imdb_id": "tt1000001",
+            "type": "movie",
+            "name": "Harbor Lights",
+            "releaseInfo": "1999",
+            "genres": [
+              "Drama",
+              "Thriller"
+            ],
+            "imdbRating": "7.9",
+            "poster": "https://img.test/tt1000001/poster.jpg"
+          },
+          {
+            "id": "tt1000002",
+            "imdb_id": "tt1000002",
+            "type": "movie",
+            "name": "Harbor Lights 2",
+            "releaseInfo": "2002",
+            "genres": [
+              "Drama",
+              "Thriller"
+            ],
+            "imdbRating": "7.1",
+            "poster": "https://img.test/tt1000002/poster.jpg"
+          },
+          {
+            "id": "tt1000008",
+            "imdb_id": "tt1000008",
+            "type": "movie",
+            "name": "Harbor Lights: Origins",
+            "releaseInfo": "2008",
+            "genres": [
+              "Drama"
+            ],
+            "imdbRating": "6.4",
+            "poster": "https://img.test/tt1000008/poster.jpg"
+          }
+        ]
+      }
+    },
+    "https://cinemeta.test/catalog/series/imdbRating/genre=Drama.json": {
+      "status": 200,
+      "data": {
+        "metas": [
+          {
+            "id": "tt2000001",
+            "imdb_id": "tt2000001",
+            "type": "series",
+            "name": "Tide Watch",
+            "releaseInfo": "2003-2007",
+            "genres": [
+              "Drama",
+              "Crime"
+            ],
+            "imdbRating": "8.4",
+            "poster": "https://img.test/tt2000001/poster.jpg"
+          },
+          {
+            "id": "tt2000003",
+            "imdb_id": "tt2000003",
+            "type": "series",
+            "name": "Quiet Bay",
+            "releaseInfo": "2001-2004",
+            "genres": [
+              "Drama"
+            ],
+            "imdbRating": "7.8",
+            "poster": "https://img.test/tt2000003/poster.jpg"
+          }
+        ]
+      }
+    },
+    "https://cinemeta.test/catalog/series/top/genre=Crime.json": {
+      "status": 200,
+      "data": {
+        "metas": [
+          {
+            "id": "tt2000001",
+            "imdb_id": "tt2000001",
+            "type": "series",
+            "name": "Tide Watch",
+            "releaseInfo": "2003-2007",
+            "genres": [
+              "Drama",
+              "Crime"
+            ],
+            "imdbRating": "8.4",
+            "poster": "https://img.test/tt2000001/poster.jpg"
+          },
+          {
+            "id": "tt2000002",
+            "imdb_id": "tt2000002",
+            "type": "series",
+            "name": "Night Shift Harbor",
+            "releaseInfo": "2005-2006",
+            "genres": [
+              "Crime"
+            ],
+            "imdbRating": "7.3",
+            "poster": "https://img.test/tt2000002/poster.jpg"
+          }
+        ]
+      }
+    },
+    "https://cinemeta.test/catalog/series/top/genre=Drama.json": {
+      "status": 200,
+      "data": {
+        "metas": [
+          {
+            "id": "tt2000001",
+            "imdb_id": "tt2000001",
+            "type": "series",
+            "name": "Tide Watch",
+            "releaseInfo": "2003-2007",
+            "genres": [
+              "Drama",
+              "Crime"
+            ],
+            "imdbRating": "8.4",
+            "poster": "https://img.test/tt2000001/poster.jpg"
+          },
+          {
+            "id": "tt2000003",
+            "imdb_id": "tt2000003",
+            "type": "series",
+            "name": "Quiet Bay",
+            "releaseInfo": "2001-2004",
+            "genres": [
+              "Drama"
+            ],
+            "imdbRating": "7.8",
+            "poster": "https://img.test/tt2000003/poster.jpg"
+          }
+        ]
+      }
+    },
+    "https://cinemeta.test/catalog/series/top/search=Ada%20Stone.json": {
+      "status": 200,
+      "data": {
+        "metas": [
+          {
+            "id": "tt2000001",
+            "imdb_id": "tt2000001",
+            "type": "series",
+            "name": "Tide Watch",
+            "releaseInfo": "2003-2007",
+            "genres": [
+              "Drama",
+              "Crime"
+            ],
+            "imdbRating": "8.4",
+            "poster": "https://img.test/tt2000001/poster.jpg"
+          },
+          {
+            "id": "tt2000003",
+            "imdb_id": "tt2000003",
+            "type": "series",
+            "name": "Quiet Bay",
+            "releaseInfo": "2001-2004",
+            "genres": [
+              "Drama"
+            ],
+            "imdbRating": "7.8",
+            "poster": "https://img.test/tt2000003/poster.jpg"
+          }
+        ]
+      }
+    },
+    "https://cinemeta.test/catalog/series/top/search=Eli%20Cross.json": {
+      "status": 200,
+      "data": {
+        "metas": [
+          {
+            "id": "tt2000001",
+            "imdb_id": "tt2000001",
+            "type": "series",
+            "name": "Tide Watch",
+            "releaseInfo": "2003-2007",
+            "genres": [
+              "Drama",
+              "Crime"
+            ],
+            "imdbRating": "8.4",
+            "poster": "https://img.test/tt2000001/poster.jpg"
+          },
+          {
+            "id": "tt2000003",
+            "imdb_id": "tt2000003",
+            "type": "series",
+            "name": "Quiet Bay",
+            "releaseInfo": "2001-2004",
+            "genres": [
+              "Drama"
+            ],
+            "imdbRating": "7.8",
+            "poster": "https://img.test/tt2000003/poster.jpg"
+          }
+        ]
+      }
+    },
+    "https://cinemeta.test/catalog/series/top/search=Quiet%20Bay.json": {
+      "status": 200,
+      "data": {
+        "metas": [
+          {
+            "id": "tt2000003",
+            "imdb_id": "tt2000003",
+            "type": "series",
+            "name": "Quiet Bay",
+            "releaseInfo": "2001-2004",
+            "genres": [
+              "Drama"
+            ],
+            "imdbRating": "7.8",
+            "poster": "https://img.test/tt2000003/poster.jpg"
+          }
+        ]
+      }
+    },
+    "https://cinemeta.test/catalog/series/top/search=Tide%20Watch.json": {
+      "status": 200,
+      "data": {
+        "metas": [
+          {
+            "id": "tt2000001",
+            "imdb_id": "tt2000001",
+            "type": "series",
+            "name": "Tide Watch",
+            "releaseInfo": "2003-2007",
+            "genres": [
+              "Drama",
+              "Crime"
+            ],
+            "imdbRating": "8.4",
+            "poster": "https://img.test/tt2000001/poster.jpg"
+          }
+        ]
+      }
+    },
+    "https://cinemeta.test/meta/movie/tt1000001.json": {
+      "status": 200,
+      "data": {
+        "meta": {
+          "id": "tt1000001",
+          "imdb_id": "tt1000001",
+          "type": "movie",
+          "name": "Harbor Lights",
+          "releaseInfo": "1999",
+          "year": "1999",
+          "genres": [
+            "Drama",
+            "Thriller"
+          ],
+          "cast": [
+            "Ada Stone",
+            "Ben Rivers",
+            "Cara Moon"
+          ],
+          "director": [
+            "Dana Field"
+          ],
+          "writer": [
+            "Eli Cross"
+          ],
+          "imdbRating": "7.9",
+          "runtime": "101 min",
+          "country": "USA",
+          "description": "Harbor Lights (1999).",
+          "poster": "https://img.test/tt1000001/poster.jpg",
+          "background": "https://img.test/tt1000001/background.jpg"
+        }
+      }
+    },
+    "https://cinemeta.test/meta/movie/tt1000012.json": {
+      "status": 200,
+      "data": {
+        "meta": {
+          "id": "tt1000012",
+          "imdb_id": "tt1000012",
+          "type": "movie",
+          "name": "Iron Coast",
+          "releaseInfo": "2009",
+          "year": "2009",
+          "genres": [
+            "Drama",
+            "War"
+          ],
+          "cast": [
+            "Hale Reed"
+          ],
+          "director": [
+            "Gia Holt"
+          ],
+          "writer": [
+            "Ivy Lane"
+          ],
+          "imdbRating": "7.5",
+          "runtime": "101 min",
+          "country": "USA",
+          "description": "Iron Coast (2009).",
+          "poster": "https://img.test/tt1000012/poster.jpg",
+          "background": "https://img.test/tt1000012/background.jpg"
+        }
+      }
+    },
+    "https://cinemeta.test/meta/movie/tt1000050.json": {
+      "status": 404,
+      "data": null
+    },
+    "https://cinemeta.test/meta/movie/tt1000090.json": {
+      "status": 404,
+      "data": null
+    },
+    "https://cinemeta.test/meta/movie/tt1999998.json": {
+      "status": 404,
+      "data": null
+    },
+    "https://cinemeta.test/meta/movie/tt1999999.json": {
+      "status": 404,
+      "data": null
+    },
+    "https://cinemeta.test/meta/movie/tt2000003.json": {
+      "status": 404,
+      "data": null
+    },
+    "https://cinemeta.test/meta/series/tt1999998.json": {
+      "status": 404,
+      "data": null
+    },
+    "https://cinemeta.test/meta/series/tt1999999.json": {
+      "status": 404,
+      "data": null
+    },
+    "https://cinemeta.test/meta/series/tt2000001.json": {
+      "status": 200,
+      "data": {
+        "meta": {
+          "id": "tt2000001",
+          "imdb_id": "tt2000001",
+          "type": "series",
+          "name": "Tide Watch",
+          "releaseInfo": "2003-2007",
+          "year": "2003-2007",
+          "genres": [
+            "Drama",
+            "Crime"
+          ],
+          "cast": [
+            "Ada Stone",
+            "Owen Hart"
+          ],
+          "director": [],
+          "writer": [
+            "Eli Cross"
+          ],
+          "imdbRating": "8.4",
+          "runtime": "101 min",
+          "country": "USA",
+          "description": "Tide Watch (2003-2007).",
+          "poster": "https://img.test/tt2000001/poster.jpg",
+          "background": "https://img.test/tt2000001/background.jpg"
+        }
+      }
+    },
+    "https://cinemeta.test/meta/series/tt2000003.json": {
+      "status": 200,
+      "data": {
+        "meta": {
+          "id": "tt2000003",
+          "imdb_id": "tt2000003",
+          "type": "series",
+          "name": "Quiet Bay",
+          "releaseInfo": "2001-2004",
+          "year": "2001-2004",
+          "genres": [
+            "Drama"
+          ],
+          "cast": [
+            "Ada Stone"
+          ],
+          "director": [],
+          "writer": [
+            "Eli Cross"
+          ],
+          "imdbRating": "7.8",
+          "runtime": "101 min",
+          "country": "USA",
+          "description": "Quiet Bay (2001-2004).",
+          "poster": "https://img.test/tt2000003/poster.jpg",
+          "background": "https://img.test/tt2000003/background.jpg"
+        }
+      }
+    },
+    "https://query-next.wikidata.org/sparql?query=SELECT%20%3Fimdb%20(MIN(%3Flbl)%20AS%20%3Flabel)%20(MIN(YEAR(%3Fdate))%20AS%20%3Fyear)%20(MIN(YEAR(%3FseedDate))%20AS%20%3FseedYear)%20(COUNT(DISTINCT%20%3Fshared)%20AS%20%3FsharedCast)%20WHERE%20%7B%0A%20%20%3Fseed%20wdt%3AP345%20%22tt1000001%22%20%3B%20wdt%3AP179%20%3Fseries%20.%0A%20%20%3Fm%20wdt%3AP179%20%3Fseries%20%3B%20wdt%3AP345%20%3Fimdb%20.%0A%20%20FILTER(%3Fm%20!%3D%20%3Fseed)%0A%20%20OPTIONAL%20%7B%20%3Fseed%20wdt%3AP577%20%3FseedDate%20%7D%0A%20%20OPTIONAL%20%7B%20%3Fm%20rdfs%3Alabel%20%3Flbl%20FILTER(LANG(%3Flbl)%20IN%20(%22en%22%2C%20%22mul%22))%20%7D%0A%20%20OPTIONAL%20%7B%20%3Fm%20wdt%3AP577%20%3Fdate%20%7D%0A%20%20OPTIONAL%20%7B%20%3Fm%20wdt%3AP161%20%3Fshared%20.%20%3Fseed%20wdt%3AP161%20%3Fshared%20%7D%0A%7D%20GROUP%20BY%20%3Fimdb%20ORDER%20BY%20DESC(%3FsharedCast)%20DESC(%3Fyear)%20%3Fimdb%20LIMIT%2024&timeout=3s": {
+      "status": 200,
+      "data": {
+        "head": {
+          "vars": []
+        },
+        "results": {
+          "bindings": [
+            {
+              "imdb": {
+                "type": "literal",
+                "value": "tt1000002"
+              },
+              "label": {
+                "type": "literal",
+                "value": "Harbor Lights 2"
+              },
+              "year": {
+                "type": "literal",
+                "value": "2002"
+              },
+              "seedYear": {
+                "type": "literal",
+                "value": "1999"
+              },
+              "sharedCast": {
+                "type": "literal",
+                "value": "2"
+              }
+            },
+            {
+              "imdb": {
+                "type": "literal",
+                "value": "nm0000001"
+              },
+              "label": {
+                "type": "literal",
+                "value": "Not a title"
+              },
+              "year": {
+                "type": "literal",
+                "value": "2000"
+              },
+              "seedYear": {
+                "type": "literal",
+                "value": "1999"
+              },
+              "sharedCast": {
+                "type": "literal",
+                "value": "3"
+              }
+            },
+            {
+              "imdb": {
+                "type": "literal",
+                "value": "tt1000008"
+              },
+              "label": {
+                "type": "literal",
+                "value": "Harbor Lights: Origins"
+              },
+              "year": {
+                "type": "literal",
+                "value": "2008"
+              },
+              "seedYear": {
+                "type": "literal",
+                "value": "1999"
+              },
+              "sharedCast": {
+                "type": "literal",
+                "value": "1"
+              }
+            },
+            {
+              "imdb": {
+                "type": "literal",
+                "value": "tt1000090"
+              },
+              "label": {
+                "type": "literal",
+                "value": "Harbor Lights Reunion"
+              },
+              "year": {
+                "type": "literal",
+                "value": "2010"
+              },
+              "seedYear": {
+                "type": "literal",
+                "value": "1999"
+              },
+              "sharedCast": {
+                "type": "literal",
+                "value": "0"
+              }
+            }
+          ]
+        }
+      }
+    },
+    "https://query-next.wikidata.org/sparql?query=SELECT%20%3Fimdb%20(MIN(%3Flbl)%20AS%20%3Flabel)%20(MIN(YEAR(%3Fdate))%20AS%20%3Fyear)%20(MIN(YEAR(%3FseedDate))%20AS%20%3FseedYear)%20(COUNT(DISTINCT%20%3Fshared)%20AS%20%3FsharedCast)%20WHERE%20%7B%0A%20%20%3Fseed%20wdt%3AP345%20%22tt1999998%22%20%3B%20wdt%3AP179%20%3Fseries%20.%0A%20%20%3Fm%20wdt%3AP179%20%3Fseries%20%3B%20wdt%3AP345%20%3Fimdb%20.%0A%20%20FILTER(%3Fm%20!%3D%20%3Fseed)%0A%20%20OPTIONAL%20%7B%20%3Fseed%20wdt%3AP577%20%3FseedDate%20%7D%0A%20%20OPTIONAL%20%7B%20%3Fm%20rdfs%3Alabel%20%3Flbl%20FILTER(LANG(%3Flbl)%20IN%20(%22en%22%2C%20%22mul%22))%20%7D%0A%20%20OPTIONAL%20%7B%20%3Fm%20wdt%3AP577%20%3Fdate%20%7D%0A%20%20OPTIONAL%20%7B%20%3Fm%20wdt%3AP161%20%3Fshared%20.%20%3Fseed%20wdt%3AP161%20%3Fshared%20%7D%0A%7D%20GROUP%20BY%20%3Fimdb%20ORDER%20BY%20DESC(%3FsharedCast)%20DESC(%3Fyear)%20%3Fimdb%20LIMIT%2024&timeout=3s": {
+      "status": 200,
+      "data": {
+        "head": {
+          "vars": []
+        },
+        "results": {
+          "bindings": []
+        }
+      }
+    },
+    "https://query-next.wikidata.org/sparql?query=SELECT%20%3Fimdb%20(MIN(%3Flbl)%20AS%20%3Flabel)%20(MIN(YEAR(%3Fdate))%20AS%20%3Fyear)%20(MIN(YEAR(%3FseedDate))%20AS%20%3FseedYear)%20(COUNT(DISTINCT%20%3Fshared)%20AS%20%3FsharedCast)%20WHERE%20%7B%0A%20%20%3Fseed%20wdt%3AP345%20%22tt1999999%22%20%3B%20wdt%3AP179%20%3Fseries%20.%0A%20%20%3Fm%20wdt%3AP179%20%3Fseries%20%3B%20wdt%3AP345%20%3Fimdb%20.%0A%20%20FILTER(%3Fm%20!%3D%20%3Fseed)%0A%20%20OPTIONAL%20%7B%20%3Fseed%20wdt%3AP577%20%3FseedDate%20%7D%0A%20%20OPTIONAL%20%7B%20%3Fm%20rdfs%3Alabel%20%3Flbl%20FILTER(LANG(%3Flbl)%20IN%20(%22en%22%2C%20%22mul%22))%20%7D%0A%20%20OPTIONAL%20%7B%20%3Fm%20wdt%3AP577%20%3Fdate%20%7D%0A%20%20OPTIONAL%20%7B%20%3Fm%20wdt%3AP161%20%3Fshared%20.%20%3Fseed%20wdt%3AP161%20%3Fshared%20%7D%0A%7D%20GROUP%20BY%20%3Fimdb%20ORDER%20BY%20DESC(%3FsharedCast)%20DESC(%3Fyear)%20%3Fimdb%20LIMIT%2024&timeout=3s": {
+      "status": 200,
+      "data": {
+        "head": {
+          "vars": []
+        },
+        "results": {
+          "bindings": [
+            {
+              "imdb": {
+                "type": "literal",
+                "value": "tt1000004"
+              },
+              "label": {
+                "type": "literal",
+                "value": "Night Ferry"
+              },
+              "year": {
+                "type": "literal",
+                "value": "1997"
+              },
+              "seedYear": {
+                "type": "literal",
+                "value": "1995"
+              },
+              "sharedCast": {
+                "type": "literal",
+                "value": "1"
+              }
+            },
+            {
+              "imdb": {
+                "type": "literal",
+                "value": "tt1000091"
+              },
+              "label": {
+                "type": "literal",
+                "value": ""
+              },
+              "year": {
+                "type": "literal",
+                "value": "1996"
+              },
+              "seedYear": {
+                "type": "literal",
+                "value": "1995"
+              },
+              "sharedCast": {
+                "type": "literal",
+                "value": "1"
+              }
+            }
+          ]
+        }
+      }
+    },
+    "https://query-next.wikidata.org/sparql?query=SELECT%20%3Fimdb%20(MIN(%3Flbl)%20AS%20%3Flabel)%20(MIN(YEAR(%3Fdate))%20AS%20%3Fyear)%20(MIN(YEAR(%3FseedDate))%20AS%20%3FseedYear)%20(COUNT(DISTINCT%20%3Fshared)%20AS%20%3FsharedCast)%20WHERE%20%7B%0A%20%20%3Fseed%20wdt%3AP345%20%22tt2000003%22%20%3B%20wdt%3AP179%20%3Fseries%20.%0A%20%20%3Fm%20wdt%3AP179%20%3Fseries%20%3B%20wdt%3AP345%20%3Fimdb%20.%0A%20%20FILTER(%3Fm%20!%3D%20%3Fseed)%0A%20%20OPTIONAL%20%7B%20%3Fseed%20wdt%3AP577%20%3FseedDate%20%7D%0A%20%20OPTIONAL%20%7B%20%3Fm%20rdfs%3Alabel%20%3Flbl%20FILTER(LANG(%3Flbl)%20IN%20(%22en%22%2C%20%22mul%22))%20%7D%0A%20%20OPTIONAL%20%7B%20%3Fm%20wdt%3AP577%20%3Fdate%20%7D%0A%20%20OPTIONAL%20%7B%20%3Fm%20wdt%3AP161%20%3Fshared%20.%20%3Fseed%20wdt%3AP161%20%3Fshared%20%7D%0A%7D%20GROUP%20BY%20%3Fimdb%20ORDER%20BY%20DESC(%3FsharedCast)%20DESC(%3Fyear)%20%3Fimdb%20LIMIT%2024&timeout=3s": {
+      "status": 200,
+      "data": {
+        "results": {
+          "bindings": []
+        }
+      }
+    }
+  },
+  "cases": [
+    {
+      "name": "movie seed with TMDB and a film series",
+      "cinemetaUrl": "https://cinemeta.test",
+      "tmdbKey": "k e/y",
+      "calls": [
+        {
+          "id": "tt1000001",
+          "type": "movie",
+          "skip": 0,
+          "limit": 24,
+          "out": {
+            "items": [
+              {
+                "imdbId": "tt1000002",
+                "id": "imdb:tt1000002",
+                "type": "movie",
+                "title": "Harbor Lights 2",
+                "year": 2002,
+                "rating": "7.1",
+                "runtime": "",
+                "genres": [
+                  "Drama",
+                  "Thriller"
+                ],
+                "description": "",
+                "poster": "https://img.test/tt1000002/poster.jpg",
+                "backdrop": "/v1/backdrop/tt1000002"
+              },
+              {
+                "imdbId": "tt1000003",
+                "id": "imdb:tt1000003",
+                "type": "movie",
+                "title": "The Long Tide",
+                "year": 2001,
+                "rating": "8.2",
+                "runtime": "",
+                "genres": [
+                  "Drama"
+                ],
+                "description": "",
+                "poster": "https://img.test/tt1000003/poster.jpg",
+                "backdrop": "/v1/backdrop/tt1000003"
+              },
+              {
+                "imdbId": "tt1000010",
+                "id": "imdb:tt1000010",
+                "type": "movie",
+                "title": "Low Water",
+                "year": 2005,
+                "rating": "7.2",
+                "runtime": "",
+                "genres": [
+                  "Thriller",
+                  "Mystery"
+                ],
+                "description": "",
+                "poster": "https://img.test/tt1000010/poster.jpg",
+                "backdrop": "/v1/backdrop/tt1000010"
+              },
+              {
+                "imdbId": "tt1000008",
+                "id": "imdb:tt1000008",
+                "type": "movie",
+                "title": "Harbor Lights: Origins",
+                "year": 2008,
+                "rating": "6.4",
+                "runtime": "",
+                "genres": [
+                  "Drama"
+                ],
+                "description": "",
+                "poster": "https://img.test/tt1000008/poster.jpg",
+                "backdrop": "/v1/backdrop/tt1000008"
+              },
+              {
+                "imdbId": "tt1000012",
+                "id": "imdb:tt1000012",
+                "type": "movie",
+                "title": "Iron Coast",
+                "year": 2009,
+                "rating": "7.5",
+                "runtime": "101 min",
+                "genres": [
+                  "Drama",
+                  "War"
+                ],
+                "description": "Iron Coast (2009).",
+                "poster": "https://img.test/tt1000012/poster.jpg",
+                "backdrop": "https://img.test/tt1000012/background.jpg"
+              },
+              {
+                "imdbId": "tt1000050",
+                "id": "imdb:tt1000050",
+                "type": "movie",
+                "title": "Far Shore",
+                "year": 2005,
+                "rating": "6.7",
+                "runtime": "",
+                "genres": [],
+                "description": "A shore far away.",
+                "poster": "/v1/poster/tt1000050",
+                "backdrop": "/v1/backdrop/tt1000050"
+              },
+              {
+                "imdbId": "tt1000005",
+                "id": "imdb:tt1000005",
+                "type": "movie",
+                "title": "Salt and Iron",
+                "year": 2004,
+                "rating": "7.4",
+                "runtime": "",
+                "genres": [
+                  "Drama",
+                  "History"
+                ],
+                "description": "",
+                "poster": "https://img.test/tt1000005/poster.jpg",
+                "backdrop": "/v1/backdrop/tt1000005"
+              },
+              {
+                "imdbId": "tt1000004",
+                "id": "imdb:tt1000004",
+                "type": "movie",
+                "title": "Night Ferry",
+                "year": 1997,
+                "rating": "6.8",
+                "runtime": "",
+                "genres": [
+                  "Thriller",
+                  "Crime"
+                ],
+                "description": "",
+                "poster": "https://img.test/tt1000004/poster.jpg",
+                "backdrop": "/v1/backdrop/tt1000004"
+              },
+              {
+                "imdbId": "tt1000009",
+                "id": "imdb:tt1000009",
+                "type": "movie",
+                "title": "Stone Garden",
+                "year": 1998,
+                "rating": "7.7",
+                "runtime": "",
+                "genres": [
+                  "Drama",
+                  "Romance"
+                ],
+                "description": "",
+                "poster": "https://img.test/tt1000009/poster.jpg",
+                "backdrop": "/v1/backdrop/tt1000009"
+              },
+              {
+                "imdbId": "tt1000007",
+                "id": "imdb:tt1000007",
+                "type": "movie",
+                "title": "Cold Current",
+                "year": 2003,
+                "rating": "7.0",
+                "runtime": "",
+                "genres": [
+                  "Thriller"
+                ],
+                "description": "",
+                "poster": "https://img.test/tt1000007/poster.jpg",
+                "backdrop": "/v1/backdrop/tt1000007"
+              }
+            ],
+            "source": "cinemeta+tmdb",
+            "seed": {
+              "imdbId": "tt1000001",
+              "type": "movie",
+              "title": "Harbor Lights",
+              "genres": [
+                "Drama",
+                "Thriller"
+              ]
+            },
+            "total": 10,
+            "hasMore": false
+          }
+        },
+        {
+          "id": "imdb:TT1000001:1:2",
+          "type": "movie",
+          "skip": 2.7,
+          "limit": 3,
+          "out": {
+            "items": [
+              {
+                "imdbId": "tt1000010",
+                "id": "imdb:tt1000010",
+                "type": "movie",
+                "title": "Low Water",
+                "year": 2005,
+                "rating": "7.2",
+                "runtime": "",
+                "genres": [
+                  "Thriller",
+                  "Mystery"
+                ],
+                "description": "",
+                "poster": "https://img.test/tt1000010/poster.jpg",
+                "backdrop": "/v1/backdrop/tt1000010"
+              },
+              {
+                "imdbId": "tt1000008",
+                "id": "imdb:tt1000008",
+                "type": "movie",
+                "title": "Harbor Lights: Origins",
+                "year": 2008,
+                "rating": "6.4",
+                "runtime": "",
+                "genres": [
+                  "Drama"
+                ],
+                "description": "",
+                "poster": "https://img.test/tt1000008/poster.jpg",
+                "backdrop": "/v1/backdrop/tt1000008"
+              },
+              {
+                "imdbId": "tt1000012",
+                "id": "imdb:tt1000012",
+                "type": "movie",
+                "title": "Iron Coast",
+                "year": 2009,
+                "rating": "7.5",
+                "runtime": "101 min",
+                "genres": [
+                  "Drama",
+                  "War"
+                ],
+                "description": "Iron Coast (2009).",
+                "poster": "https://img.test/tt1000012/poster.jpg",
+                "backdrop": "https://img.test/tt1000012/background.jpg"
+              }
+            ],
+            "source": "cinemeta+tmdb",
+            "seed": {
+              "imdbId": "tt1000001",
+              "type": "movie",
+              "title": "Harbor Lights",
+              "genres": [
+                "Drama",
+                "Thriller"
+              ]
+            },
+            "total": 10,
+            "hasMore": true
+          }
+        },
+        {
+          "id": " tt1000001 ",
+          "type": "movie",
+          "skip": -4,
+          "limit": 500,
+          "out": {
+            "items": [
+              {
+                "imdbId": "tt1000002",
+                "id": "imdb:tt1000002",
+                "type": "movie",
+                "title": "Harbor Lights 2",
+                "year": 2002,
+                "rating": "7.1",
+                "runtime": "",
+                "genres": [
+                  "Drama",
+                  "Thriller"
+                ],
+                "description": "",
+                "poster": "https://img.test/tt1000002/poster.jpg",
+                "backdrop": "/v1/backdrop/tt1000002"
+              },
+              {
+                "imdbId": "tt1000003",
+                "id": "imdb:tt1000003",
+                "type": "movie",
+                "title": "The Long Tide",
+                "year": 2001,
+                "rating": "8.2",
+                "runtime": "",
+                "genres": [
+                  "Drama"
+                ],
+                "description": "",
+                "poster": "https://img.test/tt1000003/poster.jpg",
+                "backdrop": "/v1/backdrop/tt1000003"
+              },
+              {
+                "imdbId": "tt1000010",
+                "id": "imdb:tt1000010",
+                "type": "movie",
+                "title": "Low Water",
+                "year": 2005,
+                "rating": "7.2",
+                "runtime": "",
+                "genres": [
+                  "Thriller",
+                  "Mystery"
+                ],
+                "description": "",
+                "poster": "https://img.test/tt1000010/poster.jpg",
+                "backdrop": "/v1/backdrop/tt1000010"
+              },
+              {
+                "imdbId": "tt1000008",
+                "id": "imdb:tt1000008",
+                "type": "movie",
+                "title": "Harbor Lights: Origins",
+                "year": 2008,
+                "rating": "6.4",
+                "runtime": "",
+                "genres": [
+                  "Drama"
+                ],
+                "description": "",
+                "poster": "https://img.test/tt1000008/poster.jpg",
+                "backdrop": "/v1/backdrop/tt1000008"
+              },
+              {
+                "imdbId": "tt1000012",
+                "id": "imdb:tt1000012",
+                "type": "movie",
+                "title": "Iron Coast",
+                "year": 2009,
+                "rating": "7.5",
+                "runtime": "101 min",
+                "genres": [
+                  "Drama",
+                  "War"
+                ],
+                "description": "Iron Coast (2009).",
+                "poster": "https://img.test/tt1000012/poster.jpg",
+                "backdrop": "https://img.test/tt1000012/background.jpg"
+              },
+              {
+                "imdbId": "tt1000050",
+                "id": "imdb:tt1000050",
+                "type": "movie",
+                "title": "Far Shore",
+                "year": 2005,
+                "rating": "6.7",
+                "runtime": "",
+                "genres": [],
+                "description": "A shore far away.",
+                "poster": "/v1/poster/tt1000050",
+                "backdrop": "/v1/backdrop/tt1000050"
+              },
+              {
+                "imdbId": "tt1000005",
+                "id": "imdb:tt1000005",
+                "type": "movie",
+                "title": "Salt and Iron",
+                "year": 2004,
+                "rating": "7.4",
+                "runtime": "",
+                "genres": [
+                  "Drama",
+                  "History"
+                ],
+                "description": "",
+                "poster": "https://img.test/tt1000005/poster.jpg",
+                "backdrop": "/v1/backdrop/tt1000005"
+              },
+              {
+                "imdbId": "tt1000004",
+                "id": "imdb:tt1000004",
+                "type": "movie",
+                "title": "Night Ferry",
+                "year": 1997,
+                "rating": "6.8",
+                "runtime": "",
+                "genres": [
+                  "Thriller",
+                  "Crime"
+                ],
+                "description": "",
+                "poster": "https://img.test/tt1000004/poster.jpg",
+                "backdrop": "/v1/backdrop/tt1000004"
+              },
+              {
+                "imdbId": "tt1000009",
+                "id": "imdb:tt1000009",
+                "type": "movie",
+                "title": "Stone Garden",
+                "year": 1998,
+                "rating": "7.7",
+                "runtime": "",
+                "genres": [
+                  "Drama",
+                  "Romance"
+                ],
+                "description": "",
+                "poster": "https://img.test/tt1000009/poster.jpg",
+                "backdrop": "/v1/backdrop/tt1000009"
+              },
+              {
+                "imdbId": "tt1000007",
+                "id": "imdb:tt1000007",
+                "type": "movie",
+                "title": "Cold Current",
+                "year": 2003,
+                "rating": "7.0",
+                "runtime": "",
+                "genres": [
+                  "Thriller"
+                ],
+                "description": "",
+                "poster": "https://img.test/tt1000007/poster.jpg",
+                "backdrop": "/v1/backdrop/tt1000007"
+              }
+            ],
+            "source": "cinemeta+tmdb",
+            "seed": {
+              "imdbId": "tt1000001",
+              "type": "movie",
+              "title": "Harbor Lights",
+              "genres": [
+                "Drama",
+                "Thriller"
+              ]
+            },
+            "total": 10,
+            "hasMore": false
+          }
+        },
+        {
+          "id": "tt1000001",
+          "type": "movie",
+          "skip": 99,
+          "limit": 0,
+          "out": {
+            "items": [],
+            "source": "cinemeta+tmdb",
+            "seed": {
+              "imdbId": "tt1000001",
+              "type": "movie",
+              "title": "Harbor Lights",
+              "genres": [
+                "Drama",
+                "Thriller"
+              ]
+            },
+            "total": 10,
+            "hasMore": false
+          }
+        }
+      ],
+      "requests": [
+        {
+          "url": "https://api.themoviedb.org/3/find/tt1000001?external_source=imdb_id&api_key=k%20e%2Fy",
+          "timeoutMs": 6000,
+          "headers": {}
+        },
+        {
+          "url": "https://api.themoviedb.org/3/movie/501/recommendations?api_key=k%20e%2Fy&page=1",
+          "timeoutMs": 6000,
+          "headers": {}
+        },
+        {
+          "url": "https://api.themoviedb.org/3/movie/501/similar?api_key=k%20e%2Fy&page=1",
+          "timeoutMs": 6000,
+          "headers": {}
+        },
+        {
+          "url": "https://api.themoviedb.org/3/movie/601/external_ids?api_key=k%20e%2Fy",
+          "timeoutMs": 5000,
+          "headers": {}
+        },
+        {
+          "url": "https://api.themoviedb.org/3/movie/602/external_ids?api_key=k%20e%2Fy",
+          "timeoutMs": 5000,
+          "headers": {}
+        },
+        {
+          "url": "https://api.themoviedb.org/3/movie/603/external_ids?api_key=k%20e%2Fy",
+          "timeoutMs": 5000,
+          "headers": {}
+        },
+        {
+          "url": "https://api.themoviedb.org/3/movie/604/external_ids?api_key=k%20e%2Fy",
+          "timeoutMs": 5000,
+          "headers": {}
+        },
+        {
+          "url": "https://api.themoviedb.org/3/movie/605/external_ids?api_key=k%20e%2Fy",
+          "timeoutMs": 5000,
+          "headers": {}
+        },
+        {
+          "url": "https://cinemeta.test/catalog/movie/imdbRating/genre=Drama.json",
+          "timeoutMs": 2500,
+          "headers": {}
+        },
+        {
+          "url": "https://cinemeta.test/catalog/movie/top/genre=Drama.json",
+          "timeoutMs": 2500,
+          "headers": {}
+        },
+        {
+          "url": "https://cinemeta.test/catalog/movie/top/genre=Thriller.json",
+          "timeoutMs": 2500,
+          "headers": {}
+        },
+        {
+          "url": "https://cinemeta.test/catalog/movie/top/search=Ada%20Stone.json",
+          "timeoutMs": 4500,
+          "headers": {}
+        },
+        {
+          "url": "https://cinemeta.test/catalog/movie/top/search=Dana%20Field.json",
+          "timeoutMs": 4500,
+          "headers": {}
+        },
+        {
+          "url": "https://cinemeta.test/catalog/movie/top/search=Eli%20Cross.json",
+          "timeoutMs": 4500,
+          "headers": {}
+        },
+        {
+          "url": "https://cinemeta.test/catalog/movie/top/search=Harbor%20Lights.json",
+          "timeoutMs": 4500,
+          "headers": {}
+        },
+        {
+          "url": "https://cinemeta.test/meta/movie/tt1000001.json",
+          "timeoutMs": 4000,
+          "headers": {}
+        },
+        {
+          "url": "https://cinemeta.test/meta/movie/tt1000012.json",
+          "timeoutMs": 4000,
+          "headers": {}
+        },
+        {
+          "url": "https://cinemeta.test/meta/movie/tt1000050.json",
+          "timeoutMs": 4000,
+          "headers": {}
+        },
+        {
+          "url": "https://cinemeta.test/meta/movie/tt1000090.json",
+          "timeoutMs": 4000,
+          "headers": {}
+        },
+        {
+          "url": "https://query-next.wikidata.org/sparql?query=SELECT%20%3Fimdb%20(MIN(%3Flbl)%20AS%20%3Flabel)%20(MIN(YEAR(%3Fdate))%20AS%20%3Fyear)%20(MIN(YEAR(%3FseedDate))%20AS%20%3FseedYear)%20(COUNT(DISTINCT%20%3Fshared)%20AS%20%3FsharedCast)%20WHERE%20%7B%0A%20%20%3Fseed%20wdt%3AP345%20%22tt1000001%22%20%3B%20wdt%3AP179%20%3Fseries%20.%0A%20%20%3Fm%20wdt%3AP179%20%3Fseries%20%3B%20wdt%3AP345%20%3Fimdb%20.%0A%20%20FILTER(%3Fm%20!%3D%20%3Fseed)%0A%20%20OPTIONAL%20%7B%20%3Fseed%20wdt%3AP577%20%3FseedDate%20%7D%0A%20%20OPTIONAL%20%7B%20%3Fm%20rdfs%3Alabel%20%3Flbl%20FILTER(LANG(%3Flbl)%20IN%20(%22en%22%2C%20%22mul%22))%20%7D%0A%20%20OPTIONAL%20%7B%20%3Fm%20wdt%3AP577%20%3Fdate%20%7D%0A%20%20OPTIONAL%20%7B%20%3Fm%20wdt%3AP161%20%3Fshared%20.%20%3Fseed%20wdt%3AP161%20%3Fshared%20%7D%0A%7D%20GROUP%20BY%20%3Fimdb%20ORDER%20BY%20DESC(%3FsharedCast)%20DESC(%3Fyear)%20%3Fimdb%20LIMIT%2024&timeout=3s",
+          "timeoutMs": 3500,
+          "headers": {
+            "user-agent": "FilmSeriesMetadata/1.0 (https://github.com/ayooooo123)",
+            "accept": "application/sparql-results+json"
+          }
+        }
+      ]
+    },
+    {
+      "name": "movie seed without a type, without TMDB, base with trailing slashes",
+      "cinemetaUrl": "https://cinemeta.test//",
+      "tmdbKey": "  ",
+      "calls": [
+        {
+          "id": "tt1000001",
+          "type": "other",
+          "skip": 0,
+          "limit": 60,
+          "out": {
+            "items": [
+              {
+                "imdbId": "tt1000002",
+                "id": "imdb:tt1000002",
+                "type": "movie",
+                "title": "Harbor Lights 2",
+                "year": 2002,
+                "rating": "7.1",
+                "runtime": "",
+                "genres": [
+                  "Drama",
+                  "Thriller"
+                ],
+                "description": "",
+                "poster": "https://img.test/tt1000002/poster.jpg",
+                "backdrop": "/v1/backdrop/tt1000002"
+              },
+              {
+                "imdbId": "tt1000008",
+                "id": "imdb:tt1000008",
+                "type": "movie",
+                "title": "Harbor Lights: Origins",
+                "year": 2008,
+                "rating": "6.4",
+                "runtime": "",
+                "genres": [
+                  "Drama"
+                ],
+                "description": "",
+                "poster": "https://img.test/tt1000008/poster.jpg",
+                "backdrop": "/v1/backdrop/tt1000008"
+              },
+              {
+                "imdbId": "tt1000003",
+                "id": "imdb:tt1000003",
+                "type": "movie",
+                "title": "The Long Tide",
+                "year": 2001,
+                "rating": "8.2",
+                "runtime": "",
+                "genres": [
+                  "Drama"
+                ],
+                "description": "",
+                "poster": "https://img.test/tt1000003/poster.jpg",
+                "backdrop": "/v1/backdrop/tt1000003"
+              },
+              {
+                "imdbId": "tt1000005",
+                "id": "imdb:tt1000005",
+                "type": "movie",
+                "title": "Salt and Iron",
+                "year": 2004,
+                "rating": "7.4",
+                "runtime": "",
+                "genres": [
+                  "Drama",
+                  "History"
+                ],
+                "description": "",
+                "poster": "https://img.test/tt1000005/poster.jpg",
+                "backdrop": "/v1/backdrop/tt1000005"
+              },
+              {
+                "imdbId": "tt1000010",
+                "id": "imdb:tt1000010",
+                "type": "movie",
+                "title": "Low Water",
+                "year": 2005,
+                "rating": "7.2",
+                "runtime": "",
+                "genres": [
+                  "Thriller",
+                  "Mystery"
+                ],
+                "description": "",
+                "poster": "https://img.test/tt1000010/poster.jpg",
+                "backdrop": "/v1/backdrop/tt1000010"
+              },
+              {
+                "imdbId": "tt1000004",
+                "id": "imdb:tt1000004",
+                "type": "movie",
+                "title": "Night Ferry",
+                "year": 1997,
+                "rating": "6.8",
+                "runtime": "",
+                "genres": [
+                  "Thriller",
+                  "Crime"
+                ],
+                "description": "",
+                "poster": "https://img.test/tt1000004/poster.jpg",
+                "backdrop": "/v1/backdrop/tt1000004"
+              },
+              {
+                "imdbId": "tt1000009",
+                "id": "imdb:tt1000009",
+                "type": "movie",
+                "title": "Stone Garden",
+                "year": 1998,
+                "rating": "7.7",
+                "runtime": "",
+                "genres": [
+                  "Drama",
+                  "Romance"
+                ],
+                "description": "",
+                "poster": "https://img.test/tt1000009/poster.jpg",
+                "backdrop": "/v1/backdrop/tt1000009"
+              },
+              {
+                "imdbId": "tt1000007",
+                "id": "imdb:tt1000007",
+                "type": "movie",
+                "title": "Cold Current",
+                "year": 2003,
+                "rating": "7.0",
+                "runtime": "",
+                "genres": [
+                  "Thriller"
+                ],
+                "description": "",
+                "poster": "https://img.test/tt1000007/poster.jpg",
+                "backdrop": "/v1/backdrop/tt1000007"
+              },
+              {
+                "imdbId": "tt1000012",
+                "id": "imdb:tt1000012",
+                "type": "movie",
+                "title": "Iron Coast",
+                "year": 2009,
+                "rating": "7.5",
+                "runtime": "",
+                "genres": [
+                  "Drama",
+                  "War"
+                ],
+                "description": "",
+                "poster": "https://img.test/tt1000012/poster.jpg",
+                "backdrop": "/v1/backdrop/tt1000012"
+              }
+            ],
+            "source": "cinemeta",
+            "seed": {
+              "imdbId": "tt1000001",
+              "type": "movie",
+              "title": "Harbor Lights",
+              "genres": [
+                "Drama",
+                "Thriller"
+              ]
+            },
+            "total": 9,
+            "hasMore": false
+          }
+        }
+      ],
+      "requests": [
+        {
+          "url": "https://cinemeta.test/catalog/movie/imdbRating/genre=Drama.json",
+          "timeoutMs": 2500,
+          "headers": {}
+        },
+        {
+          "url": "https://cinemeta.test/catalog/movie/top/genre=Drama.json",
+          "timeoutMs": 2500,
+          "headers": {}
+        },
+        {
+          "url": "https://cinemeta.test/catalog/movie/top/genre=Thriller.json",
+          "timeoutMs": 2500,
+          "headers": {}
+        },
+        {
+          "url": "https://cinemeta.test/catalog/movie/top/search=Ada%20Stone.json",
+          "timeoutMs": 4500,
+          "headers": {}
+        },
+        {
+          "url": "https://cinemeta.test/catalog/movie/top/search=Dana%20Field.json",
+          "timeoutMs": 4500,
+          "headers": {}
+        },
+        {
+          "url": "https://cinemeta.test/catalog/movie/top/search=Eli%20Cross.json",
+          "timeoutMs": 4500,
+          "headers": {}
+        },
+        {
+          "url": "https://cinemeta.test/catalog/movie/top/search=Harbor%20Lights.json",
+          "timeoutMs": 4500,
+          "headers": {}
+        },
+        {
+          "url": "https://cinemeta.test/meta/movie/tt1000001.json",
+          "timeoutMs": 4000,
+          "headers": {}
+        },
+        {
+          "url": "https://cinemeta.test/meta/movie/tt1000090.json",
+          "timeoutMs": 4000,
+          "headers": {}
+        },
+        {
+          "url": "https://query-next.wikidata.org/sparql?query=SELECT%20%3Fimdb%20(MIN(%3Flbl)%20AS%20%3Flabel)%20(MIN(YEAR(%3Fdate))%20AS%20%3Fyear)%20(MIN(YEAR(%3FseedDate))%20AS%20%3FseedYear)%20(COUNT(DISTINCT%20%3Fshared)%20AS%20%3FsharedCast)%20WHERE%20%7B%0A%20%20%3Fseed%20wdt%3AP345%20%22tt1000001%22%20%3B%20wdt%3AP179%20%3Fseries%20.%0A%20%20%3Fm%20wdt%3AP179%20%3Fseries%20%3B%20wdt%3AP345%20%3Fimdb%20.%0A%20%20FILTER(%3Fm%20!%3D%20%3Fseed)%0A%20%20OPTIONAL%20%7B%20%3Fseed%20wdt%3AP577%20%3FseedDate%20%7D%0A%20%20OPTIONAL%20%7B%20%3Fm%20rdfs%3Alabel%20%3Flbl%20FILTER(LANG(%3Flbl)%20IN%20(%22en%22%2C%20%22mul%22))%20%7D%0A%20%20OPTIONAL%20%7B%20%3Fm%20wdt%3AP577%20%3Fdate%20%7D%0A%20%20OPTIONAL%20%7B%20%3Fm%20wdt%3AP161%20%3Fshared%20.%20%3Fseed%20wdt%3AP161%20%3Fshared%20%7D%0A%7D%20GROUP%20BY%20%3Fimdb%20ORDER%20BY%20DESC(%3FsharedCast)%20DESC(%3Fyear)%20%3Fimdb%20LIMIT%2024&timeout=3s",
+          "timeoutMs": 3500,
+          "headers": {
+            "user-agent": "FilmSeriesMetadata/1.0 (https://github.com/ayooooo123)",
+            "accept": "application/sparql-results+json"
+          }
+        }
+      ]
+    },
+    {
+      "name": "series seed",
+      "cinemetaUrl": "https://cinemeta.test",
+      "tmdbKey": "",
+      "calls": [
+        {
+          "id": "tt2000001",
+          "type": "series",
+          "skip": 0,
+          "limit": 24,
+          "out": {
+            "items": [
+              {
+                "imdbId": "tt2000003",
+                "id": "imdb:tt2000003",
+                "type": "series",
+                "title": "Quiet Bay",
+                "year": 2001,
+                "rating": "7.8",
+                "runtime": "",
+                "genres": [
+                  "Drama"
+                ],
+                "description": "",
+                "poster": "https://img.test/tt2000003/poster.jpg",
+                "backdrop": "/v1/backdrop/tt2000003"
+              },
+              {
+                "imdbId": "tt2000002",
+                "id": "imdb:tt2000002",
+                "type": "series",
+                "title": "Night Shift Harbor",
+                "year": 2005,
+                "rating": "7.3",
+                "runtime": "",
+                "genres": [
+                  "Crime"
+                ],
+                "description": "",
+                "poster": "https://img.test/tt2000002/poster.jpg",
+                "backdrop": "/v1/backdrop/tt2000002"
+              }
+            ],
+            "source": "cinemeta",
+            "seed": {
+              "imdbId": "tt2000001",
+              "type": "series",
+              "title": "Tide Watch",
+              "genres": [
+                "Drama",
+                "Crime"
+              ]
+            },
+            "total": 2,
+            "hasMore": false
+          }
+        }
+      ],
+      "requests": [
+        {
+          "url": "https://cinemeta.test/catalog/series/imdbRating/genre=Drama.json",
+          "timeoutMs": 2500,
+          "headers": {}
+        },
+        {
+          "url": "https://cinemeta.test/catalog/series/top/genre=Crime.json",
+          "timeoutMs": 2500,
+          "headers": {}
+        },
+        {
+          "url": "https://cinemeta.test/catalog/series/top/genre=Drama.json",
+          "timeoutMs": 2500,
+          "headers": {}
+        },
+        {
+          "url": "https://cinemeta.test/catalog/series/top/search=Ada%20Stone.json",
+          "timeoutMs": 4500,
+          "headers": {}
+        },
+        {
+          "url": "https://cinemeta.test/catalog/series/top/search=Eli%20Cross.json",
+          "timeoutMs": 4500,
+          "headers": {}
+        },
+        {
+          "url": "https://cinemeta.test/catalog/series/top/search=Tide%20Watch.json",
+          "timeoutMs": 4500,
+          "headers": {}
+        },
+        {
+          "url": "https://cinemeta.test/meta/series/tt2000001.json",
+          "timeoutMs": 4000,
+          "headers": {}
+        }
+      ]
+    },
+    {
+      "name": "series found from a movie type",
+      "cinemetaUrl": "https://cinemeta.test",
+      "tmdbKey": "",
+      "calls": [
+        {
+          "id": "tt2000003",
+          "type": "movie",
+          "skip": 0,
+          "limit": 24,
+          "out": {
+            "items": [
+              {
+                "imdbId": "tt2000001",
+                "id": "imdb:tt2000001",
+                "type": "series",
+                "title": "Tide Watch",
+                "year": 2003,
+                "rating": "8.4",
+                "runtime": "",
+                "genres": [
+                  "Drama",
+                  "Crime"
+                ],
+                "description": "",
+                "poster": "https://img.test/tt2000001/poster.jpg",
+                "backdrop": "/v1/backdrop/tt2000001"
+              }
+            ],
+            "source": "cinemeta",
+            "seed": {
+              "imdbId": "tt2000003",
+              "type": "series",
+              "title": "Quiet Bay",
+              "genres": [
+                "Drama"
+              ]
+            },
+            "total": 1,
+            "hasMore": false
+          }
+        }
+      ],
+      "requests": [
+        {
+          "url": "https://cinemeta.test/catalog/series/imdbRating/genre=Drama.json",
+          "timeoutMs": 2500,
+          "headers": {}
+        },
+        {
+          "url": "https://cinemeta.test/catalog/series/top/genre=Drama.json",
+          "timeoutMs": 2500,
+          "headers": {}
+        },
+        {
+          "url": "https://cinemeta.test/catalog/series/top/search=Ada%20Stone.json",
+          "timeoutMs": 4500,
+          "headers": {}
+        },
+        {
+          "url": "https://cinemeta.test/catalog/series/top/search=Eli%20Cross.json",
+          "timeoutMs": 4500,
+          "headers": {}
+        },
+        {
+          "url": "https://cinemeta.test/catalog/series/top/search=Quiet%20Bay.json",
+          "timeoutMs": 4500,
+          "headers": {}
+        },
+        {
+          "url": "https://cinemeta.test/meta/movie/tt2000003.json",
+          "timeoutMs": 4000,
+          "headers": {}
+        },
+        {
+          "url": "https://cinemeta.test/meta/series/tt2000003.json",
+          "timeoutMs": 4000,
+          "headers": {}
+        },
+        {
+          "url": "https://query-next.wikidata.org/sparql?query=SELECT%20%3Fimdb%20(MIN(%3Flbl)%20AS%20%3Flabel)%20(MIN(YEAR(%3Fdate))%20AS%20%3Fyear)%20(MIN(YEAR(%3FseedDate))%20AS%20%3FseedYear)%20(COUNT(DISTINCT%20%3Fshared)%20AS%20%3FsharedCast)%20WHERE%20%7B%0A%20%20%3Fseed%20wdt%3AP345%20%22tt2000003%22%20%3B%20wdt%3AP179%20%3Fseries%20.%0A%20%20%3Fm%20wdt%3AP179%20%3Fseries%20%3B%20wdt%3AP345%20%3Fimdb%20.%0A%20%20FILTER(%3Fm%20!%3D%20%3Fseed)%0A%20%20OPTIONAL%20%7B%20%3Fseed%20wdt%3AP577%20%3FseedDate%20%7D%0A%20%20OPTIONAL%20%7B%20%3Fm%20rdfs%3Alabel%20%3Flbl%20FILTER(LANG(%3Flbl)%20IN%20(%22en%22%2C%20%22mul%22))%20%7D%0A%20%20OPTIONAL%20%7B%20%3Fm%20wdt%3AP577%20%3Fdate%20%7D%0A%20%20OPTIONAL%20%7B%20%3Fm%20wdt%3AP161%20%3Fshared%20.%20%3Fseed%20wdt%3AP161%20%3Fshared%20%7D%0A%7D%20GROUP%20BY%20%3Fimdb%20ORDER%20BY%20DESC(%3FsharedCast)%20DESC(%3Fyear)%20%3Fimdb%20LIMIT%2024&timeout=3s",
+          "timeoutMs": 3500,
+          "headers": {
+            "user-agent": "FilmSeriesMetadata/1.0 (https://github.com/ayooooo123)",
+            "accept": "application/sparql-results+json"
+          }
+        }
+      ]
+    },
+    {
+      "name": "unknown seed with a known film series",
+      "cinemetaUrl": "https://cinemeta.test",
+      "tmdbKey": "",
+      "calls": [
+        {
+          "id": "tt1999999",
+          "type": "movie",
+          "skip": 0,
+          "limit": 24,
+          "out": {
+            "items": [
+              {
+                "imdbId": "tt1000004",
+                "id": "imdb:tt1000004",
+                "type": "movie",
+                "title": "Night Ferry",
+                "year": 1997,
+                "rating": "",
+                "runtime": "",
+                "genres": [],
+                "description": "",
+                "poster": "/v1/poster/tt1000004",
+                "backdrop": "/v1/backdrop/tt1000004"
+              }
+            ],
+            "source": "wikidata",
+            "provisional": true,
+            "seed": {
+              "imdbId": "tt1999999",
+              "type": "movie"
+            },
+            "total": 1,
+            "hasMore": false
+          }
+        }
+      ],
+      "requests": [
+        {
+          "url": "https://cinemeta.test/meta/movie/tt1999999.json",
+          "timeoutMs": 4000,
+          "headers": {}
+        },
+        {
+          "url": "https://cinemeta.test/meta/series/tt1999999.json",
+          "timeoutMs": 4000,
+          "headers": {}
+        },
+        {
+          "url": "https://query-next.wikidata.org/sparql?query=SELECT%20%3Fimdb%20(MIN(%3Flbl)%20AS%20%3Flabel)%20(MIN(YEAR(%3Fdate))%20AS%20%3Fyear)%20(MIN(YEAR(%3FseedDate))%20AS%20%3FseedYear)%20(COUNT(DISTINCT%20%3Fshared)%20AS%20%3FsharedCast)%20WHERE%20%7B%0A%20%20%3Fseed%20wdt%3AP345%20%22tt1999999%22%20%3B%20wdt%3AP179%20%3Fseries%20.%0A%20%20%3Fm%20wdt%3AP179%20%3Fseries%20%3B%20wdt%3AP345%20%3Fimdb%20.%0A%20%20FILTER(%3Fm%20!%3D%20%3Fseed)%0A%20%20OPTIONAL%20%7B%20%3Fseed%20wdt%3AP577%20%3FseedDate%20%7D%0A%20%20OPTIONAL%20%7B%20%3Fm%20rdfs%3Alabel%20%3Flbl%20FILTER(LANG(%3Flbl)%20IN%20(%22en%22%2C%20%22mul%22))%20%7D%0A%20%20OPTIONAL%20%7B%20%3Fm%20wdt%3AP577%20%3Fdate%20%7D%0A%20%20OPTIONAL%20%7B%20%3Fm%20wdt%3AP161%20%3Fshared%20.%20%3Fseed%20wdt%3AP161%20%3Fshared%20%7D%0A%7D%20GROUP%20BY%20%3Fimdb%20ORDER%20BY%20DESC(%3FsharedCast)%20DESC(%3Fyear)%20%3Fimdb%20LIMIT%2024&timeout=3s",
+          "timeoutMs": 3500,
+          "headers": {
+            "user-agent": "FilmSeriesMetadata/1.0 (https://github.com/ayooooo123)",
+            "accept": "application/sparql-results+json"
+          }
+        }
+      ]
+    },
+    {
+      "name": "unknown seed without a film series",
+      "cinemetaUrl": "https://cinemeta.test",
+      "tmdbKey": "",
+      "calls": [
+        {
+          "id": "tt1999998",
+          "type": "",
+          "skip": 0,
+          "limit": 24,
+          "out": {
+            "items": [],
+            "source": "cinemeta",
+            "provisional": true,
+            "error": "Title metadata not found",
+            "total": 0,
+            "hasMore": false
+          }
+        }
+      ],
+      "requests": [
+        {
+          "url": "https://cinemeta.test/meta/movie/tt1999998.json",
+          "timeoutMs": 4000,
+          "headers": {}
+        },
+        {
+          "url": "https://cinemeta.test/meta/series/tt1999998.json",
+          "timeoutMs": 4000,
+          "headers": {}
+        },
+        {
+          "url": "https://query-next.wikidata.org/sparql?query=SELECT%20%3Fimdb%20(MIN(%3Flbl)%20AS%20%3Flabel)%20(MIN(YEAR(%3Fdate))%20AS%20%3Fyear)%20(MIN(YEAR(%3FseedDate))%20AS%20%3FseedYear)%20(COUNT(DISTINCT%20%3Fshared)%20AS%20%3FsharedCast)%20WHERE%20%7B%0A%20%20%3Fseed%20wdt%3AP345%20%22tt1999998%22%20%3B%20wdt%3AP179%20%3Fseries%20.%0A%20%20%3Fm%20wdt%3AP179%20%3Fseries%20%3B%20wdt%3AP345%20%3Fimdb%20.%0A%20%20FILTER(%3Fm%20!%3D%20%3Fseed)%0A%20%20OPTIONAL%20%7B%20%3Fseed%20wdt%3AP577%20%3FseedDate%20%7D%0A%20%20OPTIONAL%20%7B%20%3Fm%20rdfs%3Alabel%20%3Flbl%20FILTER(LANG(%3Flbl)%20IN%20(%22en%22%2C%20%22mul%22))%20%7D%0A%20%20OPTIONAL%20%7B%20%3Fm%20wdt%3AP577%20%3Fdate%20%7D%0A%20%20OPTIONAL%20%7B%20%3Fm%20wdt%3AP161%20%3Fshared%20.%20%3Fseed%20wdt%3AP161%20%3Fshared%20%7D%0A%7D%20GROUP%20BY%20%3Fimdb%20ORDER%20BY%20DESC(%3FsharedCast)%20DESC(%3Fyear)%20%3Fimdb%20LIMIT%2024&timeout=3s",
+          "timeoutMs": 3500,
+          "headers": {
+            "user-agent": "FilmSeriesMetadata/1.0 (https://github.com/ayooooo123)",
+            "accept": "application/sparql-results+json"
+          }
+        }
+      ]
+    },
+    {
+      "name": "invalid id",
+      "cinemetaUrl": "https://cinemeta.test",
+      "tmdbKey": "",
+      "calls": [
+        {
+          "id": "imdb:nm0000001",
+          "type": "movie",
+          "skip": 0,
+          "limit": 24,
+          "error": {
+            "status": 400,
+            "message": "Invalid IMDb id"
+          }
+        },
+        {
+          "id": "",
+          "type": "",
+          "skip": 0,
+          "limit": 24,
+          "error": {
+            "status": 400,
+            "message": "Invalid IMDb id"
+          }
+        }
+      ],
+      "requests": []
+    }
+  ]
+}

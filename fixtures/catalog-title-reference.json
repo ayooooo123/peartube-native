@@ -1,0 +1,842 @@
+{
+  "source": {
+    "generator": "fixtures/gen/catalog-title.mjs",
+    "app": "src/http.js createApi with src/external/catalog.js createCatalogService, against a local Cinemeta"
+  },
+  "cinemeta": {
+    "/meta/movie/tt0133093.json": {
+      "status": 200,
+      "body": "{\"meta\":{\"id\":\"tt0133093\",\"type\":\"movie\",\"name\":\"The Matrix\",\"releaseInfo\":\"1999\",\"imdbRating\":\"8.7\",\"runtime\":\"136 min\",\"genres\":[\"Action\",\"Sci-Fi\"],\"description\":\"A hacker learns what the world is.\",\"cast\":[\"Keanu Reeves\",\"Carrie-Anne Moss\"],\"director\":[\"Lana Wachowski\",\"Lilly Wachowski\"],\"poster\":\"https://img.test/tt0133093/poster.jpg\",\"background\":\"https://img.test/tt0133093/background.jpg\"}}"
+    },
+    "/meta/series/tt0903747.json": {
+      "status": 200,
+      "body": "{\"meta\":{\"id\":\"tt0903747\",\"type\":\"series\",\"name\":\"Breaking Bad\",\"releaseInfo\":\"2008-2013\",\"videos\":[{\"season\":1,\"episode\":2,\"name\":\"Cat's in the Bag...\",\"released\":\"2008-01-27T00:00:00.000Z\"},{\"season\":1,\"episode\":1,\"name\":\"Pilot\",\"overview\":\"A teacher starts.\",\"thumbnail\":\"https://img.test/s01e01.jpg\"}]}}"
+    },
+    "/meta/movie/tt0000503.json": {
+      "status": 503,
+      "body": "down"
+    },
+    "/meta/series/tt0000503.json": {
+      "status": 503,
+      "body": "down"
+    },
+    "/meta/movie/tt0000500.json": {
+      "status": 500,
+      "body": "{\"message\":\"boom\"}"
+    },
+    "/meta/series/tt0000500.json": {
+      "status": 500,
+      "body": "{\"message\":\"boom\"}"
+    },
+    "/meta/movie/tt0000200.json": {
+      "status": 200,
+      "body": "<html>captive portal</html>"
+    },
+    "/meta/series/tt0000200.json": {
+      "status": 200,
+      "body": "<html>captive portal</html>"
+    },
+    "/meta/movie/tt0000201.json": {
+      "status": 200,
+      "body": "[{\"meta\":{\"id\":\"tt0000201\",\"name\":\"The Matrix\"}}]"
+    },
+    "/meta/series/tt0000201.json": {
+      "status": 200,
+      "body": "[{\"meta\":{\"id\":\"tt0000201\",\"name\":\"The Matrix\"}}]"
+    },
+    "/meta/movie/tt0000202.json": {
+      "status": 200,
+      "body": "null"
+    },
+    "/meta/series/tt0000202.json": {
+      "status": 200,
+      "body": "null"
+    },
+    "/meta/movie/tt0000203.json": {
+      "status": 200,
+      "body": "\"text\""
+    },
+    "/meta/series/tt0000203.json": {
+      "status": 200,
+      "body": "\"text\""
+    },
+    "/meta/movie/tt0000210.json": {
+      "status": 200,
+      "body": "{}"
+    },
+    "/meta/series/tt0000210.json": {
+      "status": 200,
+      "body": "{}"
+    },
+    "/meta/movie/tt0000211.json": {
+      "status": 200,
+      "body": "{\"meta\":null}"
+    },
+    "/meta/series/tt0000211.json": {
+      "status": 200,
+      "body": "{\"meta\":null}"
+    },
+    "/meta/movie/tt0000212.json": {
+      "status": 200,
+      "body": "{\"meta\":{\"id\":\"tt0000212\",\"type\":\"movie\"}}"
+    },
+    "/meta/series/tt0000212.json": {
+      "status": 200,
+      "body": "{\"meta\":{\"id\":\"tt0000212\",\"type\":\"movie\"}}"
+    },
+    "/meta/movie/tt0000213.json": {
+      "status": 200,
+      "body": "{\"meta\":{\"id\":\"tt0000213\",\"type\":\"movie\",\"name\":\"\"}}"
+    },
+    "/meta/series/tt0000213.json": {
+      "status": 200,
+      "body": "{\"meta\":{\"id\":\"tt0000213\",\"type\":\"movie\",\"name\":\"\"}}"
+    },
+    "/meta/movie/tt0000220.json": {
+      "status": 200,
+      "body": "{\"error\":\"rate limited\"}"
+    },
+    "/meta/series/tt0000220.json": {
+      "status": 200,
+      "body": "{\"error\":\"rate limited\"}"
+    },
+    "/meta/movie/tt0000221.json": {
+      "status": 200,
+      "body": "{\"meta\":\"The Matrix\"}"
+    },
+    "/meta/series/tt0000221.json": {
+      "status": 200,
+      "body": "{\"meta\":\"The Matrix\"}"
+    },
+    "/meta/movie/tt0000222.json": {
+      "status": 200,
+      "body": "{\"meta\":[{\"name\":\"The Matrix\"}]}"
+    },
+    "/meta/series/tt0000222.json": {
+      "status": 200,
+      "body": "{\"meta\":[{\"name\":\"The Matrix\"}]}"
+    },
+    "/meta/movie/tt0000223.json": {
+      "status": 200,
+      "body": "{\"meta\":{\"id\":\"not-an-imdb-id\",\"name\":\"The Matrix\"}}"
+    },
+    "/meta/series/tt0000223.json": {
+      "status": 200,
+      "body": "{\"meta\":{\"id\":\"not-an-imdb-id\",\"name\":\"The Matrix\"}}"
+    },
+    "/meta/movie/tt0000225.json": {
+      "status": 200,
+      "body": "{\"error\":\"upstream timeout\",\"meta\":null}"
+    },
+    "/meta/series/tt0000225.json": {
+      "status": 200,
+      "body": "{\"error\":\"upstream timeout\",\"meta\":null}"
+    },
+    "/meta/movie/tt0000226.json": {
+      "status": 200,
+      "body": "{\"error\":{\"code\":429,\"message\":\"slow down, slow down, slow down, slow down, slow down, slow down, slow down, slow down, slow down, slow down, slow down, slow down, slow down, slow down, slow down, slow down, slow down, slow down, slow down, slow down, \"}}"
+    },
+    "/meta/series/tt0000226.json": {
+      "status": 200,
+      "body": "{\"error\":{\"code\":429,\"message\":\"slow down, slow down, slow down, slow down, slow down, slow down, slow down, slow down, slow down, slow down, slow down, slow down, slow down, slow down, slow down, slow down, slow down, slow down, slow down, slow down, \"}}"
+    },
+    "/meta/movie/tt0000227.json": {
+      "status": 200,
+      "body": "{\"metas\":[],\"hint\":\"wrong endpoint\"}"
+    },
+    "/meta/series/tt0000227.json": {
+      "status": 200,
+      "body": "{\"metas\":[],\"hint\":\"wrong endpoint\"}"
+    },
+    "/meta/movie/tt0000228.json": {
+      "status": 200,
+      "body": "{\"error\":null}"
+    },
+    "/meta/series/tt0000228.json": {
+      "status": 200,
+      "body": "{\"error\":null}"
+    },
+    "/meta/movie/tt0000301.json": {
+      "status": 503,
+      "body": "down"
+    },
+    "/meta/series/tt0000301.json": {
+      "status": 200,
+      "body": "{\"meta\":{\"id\":\"tt0000301\",\"type\":\"series\",\"name\":\"Found Second\"}}"
+    },
+    "/meta/movie/tt0000302.json": {
+      "status": 503,
+      "body": "down"
+    },
+    "/meta/series/tt0000303.json": {
+      "status": 200,
+      "body": "{\"error\":\"rate limited\"}"
+    },
+    "/meta/movie/tt0000304.json": {
+      "status": 200,
+      "body": "{\"error\":\"first\"}"
+    },
+    "/meta/series/tt0000304.json": {
+      "status": 503,
+      "body": "down"
+    }
+  },
+  "cases": [
+    {
+      "path": "/v1/catalog/title/tt0133093",
+      "status": 200,
+      "headers": {
+        "content-type": "application/json",
+        "access-control-allow-origin": "*",
+        "access-control-allow-methods": "GET, HEAD, OPTIONS",
+        "access-control-allow-headers": "content-type, authorization, range",
+        "access-control-expose-headers": "content-length, content-range, accept-ranges, content-disposition",
+        "cross-origin-resource-policy": "cross-origin"
+      },
+      "body": "{\"imdbId\":\"tt0133093\",\"id\":\"imdb:tt0133093\",\"type\":\"movie\",\"title\":\"The Matrix\",\"year\":1999,\"rating\":\"8.7\",\"runtime\":\"136 min\",\"genres\":[\"Action\",\"Sci-Fi\"],\"description\":\"A hacker learns what the world is.\",\"poster\":\"https://img.test/tt0133093/poster.jpg\",\"backdrop\":\"https://img.test/tt0133093/background.jpg\",\"cast\":[\"Keanu Reeves\",\"Carrie-Anne Moss\"],\"director\":[\"Lana Wachowski\",\"Lilly Wachowski\"],\"episodes\":[],\"source\":\"cinemeta\",\"inLibrary\":false,\"savedLocally\":false,\"libraryCopies\":0}"
+    },
+    {
+      "path": "/v1/catalog/title/tt0133093?optional=1",
+      "status": 200,
+      "headers": {
+        "content-type": "application/json",
+        "access-control-allow-origin": "*",
+        "access-control-allow-methods": "GET, HEAD, OPTIONS",
+        "access-control-allow-headers": "content-type, authorization, range",
+        "access-control-expose-headers": "content-length, content-range, accept-ranges, content-disposition",
+        "cross-origin-resource-policy": "cross-origin"
+      },
+      "body": "{\"imdbId\":\"tt0133093\",\"id\":\"imdb:tt0133093\",\"type\":\"movie\",\"title\":\"The Matrix\",\"year\":1999,\"rating\":\"8.7\",\"runtime\":\"136 min\",\"genres\":[\"Action\",\"Sci-Fi\"],\"description\":\"A hacker learns what the world is.\",\"poster\":\"https://img.test/tt0133093/poster.jpg\",\"backdrop\":\"https://img.test/tt0133093/background.jpg\",\"cast\":[\"Keanu Reeves\",\"Carrie-Anne Moss\"],\"director\":[\"Lana Wachowski\",\"Lilly Wachowski\"],\"episodes\":[],\"source\":\"cinemeta\",\"inLibrary\":false,\"savedLocally\":false,\"libraryCopies\":0}"
+    },
+    {
+      "path": "/v1/catalog/title/tt0903747?type=series&optional=1",
+      "status": 200,
+      "headers": {
+        "content-type": "application/json",
+        "access-control-allow-origin": "*",
+        "access-control-allow-methods": "GET, HEAD, OPTIONS",
+        "access-control-allow-headers": "content-type, authorization, range",
+        "access-control-expose-headers": "content-length, content-range, accept-ranges, content-disposition",
+        "cross-origin-resource-policy": "cross-origin"
+      },
+      "body": "{\"imdbId\":\"tt0903747\",\"id\":\"imdb:tt0903747\",\"type\":\"series\",\"title\":\"Breaking Bad\",\"year\":2008,\"rating\":\"\",\"runtime\":\"\",\"genres\":[],\"description\":\"\",\"poster\":\"/v1/poster/tt0903747\",\"backdrop\":\"/v1/backdrop/tt0903747\",\"cast\":[],\"director\":[],\"episodes\":[{\"season\":1,\"episode\":1,\"title\":\"Pilot\",\"overview\":\"A teacher starts.\",\"released\":\"\",\"thumbnail\":\"https://img.test/s01e01.jpg\",\"id\":\"imdb:tt0903747:s01e01\",\"inLibrary\":false},{\"season\":1,\"episode\":2,\"title\":\"Cat's in the Bag...\",\"overview\":\"\",\"released\":\"2008-01-27T00:00:00.000Z\",\"thumbnail\":\"\",\"id\":\"imdb:tt0903747:s01e02\",\"inLibrary\":false}],\"source\":\"cinemeta\",\"inLibrary\":false,\"savedLocally\":false,\"libraryCopies\":0}"
+    },
+    {
+      "path": "/v1/catalog/title/tt0000404?type=movie",
+      "status": 404,
+      "headers": {
+        "content-type": "application/json",
+        "access-control-allow-origin": "*",
+        "access-control-allow-methods": "GET, HEAD, OPTIONS",
+        "access-control-allow-headers": "content-type, authorization, range",
+        "access-control-expose-headers": "content-length, content-range, accept-ranges, content-disposition",
+        "cross-origin-resource-policy": "cross-origin"
+      },
+      "body": "{\"error\":\"Title metadata not found\"}"
+    },
+    {
+      "path": "/v1/catalog/title/tt0000404?optional=1&type=movie",
+      "status": 204,
+      "headers": {
+        "access-control-allow-origin": "*",
+        "access-control-allow-methods": "GET, HEAD, OPTIONS",
+        "access-control-allow-headers": "content-type, authorization, range",
+        "access-control-expose-headers": "content-length, content-range, accept-ranges, content-disposition",
+        "cross-origin-resource-policy": "cross-origin"
+      },
+      "body": ""
+    },
+    {
+      "path": "/v1/catalog/title/imdb%3Att0000404?optional=1",
+      "status": 204,
+      "headers": {
+        "access-control-allow-origin": "*",
+        "access-control-allow-methods": "GET, HEAD, OPTIONS",
+        "access-control-allow-headers": "content-type, authorization, range",
+        "access-control-expose-headers": "content-length, content-range, accept-ranges, content-disposition",
+        "cross-origin-resource-policy": "cross-origin"
+      },
+      "body": ""
+    },
+    {
+      "path": "/v1/catalog/title/tt0000404?optional=true",
+      "status": 404,
+      "headers": {
+        "content-type": "application/json",
+        "access-control-allow-origin": "*",
+        "access-control-allow-methods": "GET, HEAD, OPTIONS",
+        "access-control-allow-headers": "content-type, authorization, range",
+        "access-control-expose-headers": "content-length, content-range, accept-ranges, content-disposition",
+        "cross-origin-resource-policy": "cross-origin"
+      },
+      "body": "{\"error\":\"Title metadata not found\"}"
+    },
+    {
+      "path": "/v1/catalog/title/tt0000404?optional=1&optional=0",
+      "status": 204,
+      "headers": {
+        "access-control-allow-origin": "*",
+        "access-control-allow-methods": "GET, HEAD, OPTIONS",
+        "access-control-allow-headers": "content-type, authorization, range",
+        "access-control-expose-headers": "content-length, content-range, accept-ranges, content-disposition",
+        "cross-origin-resource-policy": "cross-origin"
+      },
+      "body": ""
+    },
+    {
+      "path": "/v1/catalog/title/bad-id?optional=1",
+      "status": 400,
+      "headers": {
+        "content-type": "application/json",
+        "access-control-allow-origin": "*",
+        "access-control-allow-methods": "GET, HEAD, OPTIONS",
+        "access-control-allow-headers": "content-type, authorization, range",
+        "access-control-expose-headers": "content-length, content-range, accept-ranges, content-disposition",
+        "cross-origin-resource-policy": "cross-origin"
+      },
+      "body": "{\"error\":\"Invalid IMDb id\"}"
+    },
+    {
+      "path": "/v1/catalog/title/tt0133093/extra?optional=1",
+      "status": 404,
+      "headers": {
+        "content-type": "application/json",
+        "access-control-allow-origin": "*",
+        "access-control-allow-methods": "GET, HEAD, OPTIONS",
+        "access-control-allow-headers": "content-type, authorization, range",
+        "access-control-expose-headers": "content-length, content-range, accept-ranges, content-disposition",
+        "cross-origin-resource-policy": "cross-origin"
+      },
+      "body": "{\"error\":\"not found\"}"
+    },
+    {
+      "path": "/v1/catalog/title/tt0000210",
+      "status": 404,
+      "headers": {
+        "content-type": "application/json",
+        "access-control-allow-origin": "*",
+        "access-control-allow-methods": "GET, HEAD, OPTIONS",
+        "access-control-allow-headers": "content-type, authorization, range",
+        "access-control-expose-headers": "content-length, content-range, accept-ranges, content-disposition",
+        "cross-origin-resource-policy": "cross-origin"
+      },
+      "body": "{\"error\":\"Title metadata not found\"}"
+    },
+    {
+      "path": "/v1/catalog/title/tt0000210?optional=1",
+      "status": 204,
+      "headers": {
+        "access-control-allow-origin": "*",
+        "access-control-allow-methods": "GET, HEAD, OPTIONS",
+        "access-control-allow-headers": "content-type, authorization, range",
+        "access-control-expose-headers": "content-length, content-range, accept-ranges, content-disposition",
+        "cross-origin-resource-policy": "cross-origin"
+      },
+      "body": ""
+    },
+    {
+      "path": "/v1/catalog/title/tt0000211",
+      "status": 404,
+      "headers": {
+        "content-type": "application/json",
+        "access-control-allow-origin": "*",
+        "access-control-allow-methods": "GET, HEAD, OPTIONS",
+        "access-control-allow-headers": "content-type, authorization, range",
+        "access-control-expose-headers": "content-length, content-range, accept-ranges, content-disposition",
+        "cross-origin-resource-policy": "cross-origin"
+      },
+      "body": "{\"error\":\"Title metadata not found\"}"
+    },
+    {
+      "path": "/v1/catalog/title/tt0000211?optional=1",
+      "status": 204,
+      "headers": {
+        "access-control-allow-origin": "*",
+        "access-control-allow-methods": "GET, HEAD, OPTIONS",
+        "access-control-allow-headers": "content-type, authorization, range",
+        "access-control-expose-headers": "content-length, content-range, accept-ranges, content-disposition",
+        "cross-origin-resource-policy": "cross-origin"
+      },
+      "body": ""
+    },
+    {
+      "path": "/v1/catalog/title/tt0000212",
+      "status": 404,
+      "headers": {
+        "content-type": "application/json",
+        "access-control-allow-origin": "*",
+        "access-control-allow-methods": "GET, HEAD, OPTIONS",
+        "access-control-allow-headers": "content-type, authorization, range",
+        "access-control-expose-headers": "content-length, content-range, accept-ranges, content-disposition",
+        "cross-origin-resource-policy": "cross-origin"
+      },
+      "body": "{\"error\":\"Title metadata not found\"}"
+    },
+    {
+      "path": "/v1/catalog/title/tt0000212?optional=1",
+      "status": 204,
+      "headers": {
+        "access-control-allow-origin": "*",
+        "access-control-allow-methods": "GET, HEAD, OPTIONS",
+        "access-control-allow-headers": "content-type, authorization, range",
+        "access-control-expose-headers": "content-length, content-range, accept-ranges, content-disposition",
+        "cross-origin-resource-policy": "cross-origin"
+      },
+      "body": ""
+    },
+    {
+      "path": "/v1/catalog/title/tt0000213",
+      "status": 404,
+      "headers": {
+        "content-type": "application/json",
+        "access-control-allow-origin": "*",
+        "access-control-allow-methods": "GET, HEAD, OPTIONS",
+        "access-control-allow-headers": "content-type, authorization, range",
+        "access-control-expose-headers": "content-length, content-range, accept-ranges, content-disposition",
+        "cross-origin-resource-policy": "cross-origin"
+      },
+      "body": "{\"error\":\"Title metadata not found\"}"
+    },
+    {
+      "path": "/v1/catalog/title/tt0000213?optional=1",
+      "status": 204,
+      "headers": {
+        "access-control-allow-origin": "*",
+        "access-control-allow-methods": "GET, HEAD, OPTIONS",
+        "access-control-allow-headers": "content-type, authorization, range",
+        "access-control-expose-headers": "content-length, content-range, accept-ranges, content-disposition",
+        "cross-origin-resource-policy": "cross-origin"
+      },
+      "body": ""
+    },
+    {
+      "path": "/v1/catalog/title/tt0000503",
+      "status": 502,
+      "headers": {
+        "content-type": "application/json",
+        "access-control-allow-origin": "*",
+        "access-control-allow-methods": "GET, HEAD, OPTIONS",
+        "access-control-allow-headers": "content-type, authorization, range",
+        "access-control-expose-headers": "content-length, content-range, accept-ranges, content-disposition",
+        "cross-origin-resource-policy": "cross-origin"
+      },
+      "body": "{\"error\":\"Title metadata source failed: HTTP 503, no JSON body\"}"
+    },
+    {
+      "path": "/v1/catalog/title/tt0000503?optional=1",
+      "status": 502,
+      "headers": {
+        "content-type": "application/json",
+        "access-control-allow-origin": "*",
+        "access-control-allow-methods": "GET, HEAD, OPTIONS",
+        "access-control-allow-headers": "content-type, authorization, range",
+        "access-control-expose-headers": "content-length, content-range, accept-ranges, content-disposition",
+        "cross-origin-resource-policy": "cross-origin"
+      },
+      "body": "{\"error\":\"Title metadata source failed: HTTP 503, no JSON body\"}"
+    },
+    {
+      "path": "/v1/catalog/title/tt0000500",
+      "status": 502,
+      "headers": {
+        "content-type": "application/json",
+        "access-control-allow-origin": "*",
+        "access-control-allow-methods": "GET, HEAD, OPTIONS",
+        "access-control-allow-headers": "content-type, authorization, range",
+        "access-control-expose-headers": "content-length, content-range, accept-ranges, content-disposition",
+        "cross-origin-resource-policy": "cross-origin"
+      },
+      "body": "{\"error\":\"Title metadata source failed: HTTP 500, not a JSON object\"}"
+    },
+    {
+      "path": "/v1/catalog/title/tt0000500?optional=1",
+      "status": 502,
+      "headers": {
+        "content-type": "application/json",
+        "access-control-allow-origin": "*",
+        "access-control-allow-methods": "GET, HEAD, OPTIONS",
+        "access-control-allow-headers": "content-type, authorization, range",
+        "access-control-expose-headers": "content-length, content-range, accept-ranges, content-disposition",
+        "cross-origin-resource-policy": "cross-origin"
+      },
+      "body": "{\"error\":\"Title metadata source failed: HTTP 500, not a JSON object\"}"
+    },
+    {
+      "path": "/v1/catalog/title/tt0000200",
+      "status": 502,
+      "headers": {
+        "content-type": "application/json",
+        "access-control-allow-origin": "*",
+        "access-control-allow-methods": "GET, HEAD, OPTIONS",
+        "access-control-allow-headers": "content-type, authorization, range",
+        "access-control-expose-headers": "content-length, content-range, accept-ranges, content-disposition",
+        "cross-origin-resource-policy": "cross-origin"
+      },
+      "body": "{\"error\":\"Title metadata source failed: HTTP 200, no JSON body\"}"
+    },
+    {
+      "path": "/v1/catalog/title/tt0000200?optional=1",
+      "status": 502,
+      "headers": {
+        "content-type": "application/json",
+        "access-control-allow-origin": "*",
+        "access-control-allow-methods": "GET, HEAD, OPTIONS",
+        "access-control-allow-headers": "content-type, authorization, range",
+        "access-control-expose-headers": "content-length, content-range, accept-ranges, content-disposition",
+        "cross-origin-resource-policy": "cross-origin"
+      },
+      "body": "{\"error\":\"Title metadata source failed: HTTP 200, no JSON body\"}"
+    },
+    {
+      "path": "/v1/catalog/title/tt0000201",
+      "status": 502,
+      "headers": {
+        "content-type": "application/json",
+        "access-control-allow-origin": "*",
+        "access-control-allow-methods": "GET, HEAD, OPTIONS",
+        "access-control-allow-headers": "content-type, authorization, range",
+        "access-control-expose-headers": "content-length, content-range, accept-ranges, content-disposition",
+        "cross-origin-resource-policy": "cross-origin"
+      },
+      "body": "{\"error\":\"Title metadata source failed: HTTP 200, not a JSON object\"}"
+    },
+    {
+      "path": "/v1/catalog/title/tt0000201?optional=1",
+      "status": 502,
+      "headers": {
+        "content-type": "application/json",
+        "access-control-allow-origin": "*",
+        "access-control-allow-methods": "GET, HEAD, OPTIONS",
+        "access-control-allow-headers": "content-type, authorization, range",
+        "access-control-expose-headers": "content-length, content-range, accept-ranges, content-disposition",
+        "cross-origin-resource-policy": "cross-origin"
+      },
+      "body": "{\"error\":\"Title metadata source failed: HTTP 200, not a JSON object\"}"
+    },
+    {
+      "path": "/v1/catalog/title/tt0000202",
+      "status": 502,
+      "headers": {
+        "content-type": "application/json",
+        "access-control-allow-origin": "*",
+        "access-control-allow-methods": "GET, HEAD, OPTIONS",
+        "access-control-allow-headers": "content-type, authorization, range",
+        "access-control-expose-headers": "content-length, content-range, accept-ranges, content-disposition",
+        "cross-origin-resource-policy": "cross-origin"
+      },
+      "body": "{\"error\":\"Title metadata source failed: HTTP 200, no JSON body\"}"
+    },
+    {
+      "path": "/v1/catalog/title/tt0000202?optional=1",
+      "status": 502,
+      "headers": {
+        "content-type": "application/json",
+        "access-control-allow-origin": "*",
+        "access-control-allow-methods": "GET, HEAD, OPTIONS",
+        "access-control-allow-headers": "content-type, authorization, range",
+        "access-control-expose-headers": "content-length, content-range, accept-ranges, content-disposition",
+        "cross-origin-resource-policy": "cross-origin"
+      },
+      "body": "{\"error\":\"Title metadata source failed: HTTP 200, no JSON body\"}"
+    },
+    {
+      "path": "/v1/catalog/title/tt0000203",
+      "status": 502,
+      "headers": {
+        "content-type": "application/json",
+        "access-control-allow-origin": "*",
+        "access-control-allow-methods": "GET, HEAD, OPTIONS",
+        "access-control-allow-headers": "content-type, authorization, range",
+        "access-control-expose-headers": "content-length, content-range, accept-ranges, content-disposition",
+        "cross-origin-resource-policy": "cross-origin"
+      },
+      "body": "{\"error\":\"Title metadata source failed: HTTP 200, not a JSON object\"}"
+    },
+    {
+      "path": "/v1/catalog/title/tt0000203?optional=1",
+      "status": 502,
+      "headers": {
+        "content-type": "application/json",
+        "access-control-allow-origin": "*",
+        "access-control-allow-methods": "GET, HEAD, OPTIONS",
+        "access-control-allow-headers": "content-type, authorization, range",
+        "access-control-expose-headers": "content-length, content-range, accept-ranges, content-disposition",
+        "cross-origin-resource-policy": "cross-origin"
+      },
+      "body": "{\"error\":\"Title metadata source failed: HTTP 200, not a JSON object\"}"
+    },
+    {
+      "path": "/v1/catalog/title/tt0000220",
+      "status": 502,
+      "headers": {
+        "content-type": "application/json",
+        "access-control-allow-origin": "*",
+        "access-control-allow-methods": "GET, HEAD, OPTIONS",
+        "access-control-allow-headers": "content-type, authorization, range",
+        "access-control-expose-headers": "content-length, content-range, accept-ranges, content-disposition",
+        "cross-origin-resource-policy": "cross-origin"
+      },
+      "body": "{\"error\":\"Title metadata source failed: error reply: \\\"rate limited\\\"\"}"
+    },
+    {
+      "path": "/v1/catalog/title/tt0000220?optional=1",
+      "status": 502,
+      "headers": {
+        "content-type": "application/json",
+        "access-control-allow-origin": "*",
+        "access-control-allow-methods": "GET, HEAD, OPTIONS",
+        "access-control-allow-headers": "content-type, authorization, range",
+        "access-control-expose-headers": "content-length, content-range, accept-ranges, content-disposition",
+        "cross-origin-resource-policy": "cross-origin"
+      },
+      "body": "{\"error\":\"Title metadata source failed: error reply: \\\"rate limited\\\"\"}"
+    },
+    {
+      "path": "/v1/catalog/title/tt0000221",
+      "status": 502,
+      "headers": {
+        "content-type": "application/json",
+        "access-control-allow-origin": "*",
+        "access-control-allow-methods": "GET, HEAD, OPTIONS",
+        "access-control-allow-headers": "content-type, authorization, range",
+        "access-control-expose-headers": "content-length, content-range, accept-ranges, content-disposition",
+        "cross-origin-resource-policy": "cross-origin"
+      },
+      "body": "{\"error\":\"Title metadata source failed: malformed reply: meta is not an object\"}"
+    },
+    {
+      "path": "/v1/catalog/title/tt0000221?optional=1",
+      "status": 502,
+      "headers": {
+        "content-type": "application/json",
+        "access-control-allow-origin": "*",
+        "access-control-allow-methods": "GET, HEAD, OPTIONS",
+        "access-control-allow-headers": "content-type, authorization, range",
+        "access-control-expose-headers": "content-length, content-range, accept-ranges, content-disposition",
+        "cross-origin-resource-policy": "cross-origin"
+      },
+      "body": "{\"error\":\"Title metadata source failed: malformed reply: meta is not an object\"}"
+    },
+    {
+      "path": "/v1/catalog/title/tt0000222",
+      "status": 502,
+      "headers": {
+        "content-type": "application/json",
+        "access-control-allow-origin": "*",
+        "access-control-allow-methods": "GET, HEAD, OPTIONS",
+        "access-control-allow-headers": "content-type, authorization, range",
+        "access-control-expose-headers": "content-length, content-range, accept-ranges, content-disposition",
+        "cross-origin-resource-policy": "cross-origin"
+      },
+      "body": "{\"error\":\"Title metadata source failed: malformed reply: meta is not an object\"}"
+    },
+    {
+      "path": "/v1/catalog/title/tt0000222?optional=1",
+      "status": 502,
+      "headers": {
+        "content-type": "application/json",
+        "access-control-allow-origin": "*",
+        "access-control-allow-methods": "GET, HEAD, OPTIONS",
+        "access-control-allow-headers": "content-type, authorization, range",
+        "access-control-expose-headers": "content-length, content-range, accept-ranges, content-disposition",
+        "cross-origin-resource-policy": "cross-origin"
+      },
+      "body": "{\"error\":\"Title metadata source failed: malformed reply: meta is not an object\"}"
+    },
+    {
+      "path": "/v1/catalog/title/tt0000223",
+      "status": 502,
+      "headers": {
+        "content-type": "application/json",
+        "access-control-allow-origin": "*",
+        "access-control-allow-methods": "GET, HEAD, OPTIONS",
+        "access-control-allow-headers": "content-type, authorization, range",
+        "access-control-expose-headers": "content-length, content-range, accept-ranges, content-disposition",
+        "cross-origin-resource-policy": "cross-origin"
+      },
+      "body": "{\"error\":\"Title metadata source failed: malformed reply: meta has no valid IMDb id\"}"
+    },
+    {
+      "path": "/v1/catalog/title/tt0000223?optional=1",
+      "status": 502,
+      "headers": {
+        "content-type": "application/json",
+        "access-control-allow-origin": "*",
+        "access-control-allow-methods": "GET, HEAD, OPTIONS",
+        "access-control-allow-headers": "content-type, authorization, range",
+        "access-control-expose-headers": "content-length, content-range, accept-ranges, content-disposition",
+        "cross-origin-resource-policy": "cross-origin"
+      },
+      "body": "{\"error\":\"Title metadata source failed: malformed reply: meta has no valid IMDb id\"}"
+    },
+    {
+      "path": "/v1/catalog/title/tt0000225",
+      "status": 502,
+      "headers": {
+        "content-type": "application/json",
+        "access-control-allow-origin": "*",
+        "access-control-allow-methods": "GET, HEAD, OPTIONS",
+        "access-control-allow-headers": "content-type, authorization, range",
+        "access-control-expose-headers": "content-length, content-range, accept-ranges, content-disposition",
+        "cross-origin-resource-policy": "cross-origin"
+      },
+      "body": "{\"error\":\"Title metadata source failed: error reply: \\\"upstream timeout\\\"\"}"
+    },
+    {
+      "path": "/v1/catalog/title/tt0000225?optional=1",
+      "status": 502,
+      "headers": {
+        "content-type": "application/json",
+        "access-control-allow-origin": "*",
+        "access-control-allow-methods": "GET, HEAD, OPTIONS",
+        "access-control-allow-headers": "content-type, authorization, range",
+        "access-control-expose-headers": "content-length, content-range, accept-ranges, content-disposition",
+        "cross-origin-resource-policy": "cross-origin"
+      },
+      "body": "{\"error\":\"Title metadata source failed: error reply: \\\"upstream timeout\\\"\"}"
+    },
+    {
+      "path": "/v1/catalog/title/tt0000226",
+      "status": 502,
+      "headers": {
+        "content-type": "application/json",
+        "access-control-allow-origin": "*",
+        "access-control-allow-methods": "GET, HEAD, OPTIONS",
+        "access-control-allow-headers": "content-type, authorization, range",
+        "access-control-expose-headers": "content-length, content-range, accept-ranges, content-disposition",
+        "cross-origin-resource-policy": "cross-origin"
+      },
+      "body": "{\"error\":\"Title metadata source failed: error reply: {\\\"code\\\":429,\\\"message\\\":\\\"slow down, slow down, slow down, slow down, slow down, slow down, slow down, slow down, slow down\"}"
+    },
+    {
+      "path": "/v1/catalog/title/tt0000226?optional=1",
+      "status": 502,
+      "headers": {
+        "content-type": "application/json",
+        "access-control-allow-origin": "*",
+        "access-control-allow-methods": "GET, HEAD, OPTIONS",
+        "access-control-allow-headers": "content-type, authorization, range",
+        "access-control-expose-headers": "content-length, content-range, accept-ranges, content-disposition",
+        "cross-origin-resource-policy": "cross-origin"
+      },
+      "body": "{\"error\":\"Title metadata source failed: error reply: {\\\"code\\\":429,\\\"message\\\":\\\"slow down, slow down, slow down, slow down, slow down, slow down, slow down, slow down, slow down\"}"
+    },
+    {
+      "path": "/v1/catalog/title/tt0000227",
+      "status": 502,
+      "headers": {
+        "content-type": "application/json",
+        "access-control-allow-origin": "*",
+        "access-control-allow-methods": "GET, HEAD, OPTIONS",
+        "access-control-allow-headers": "content-type, authorization, range",
+        "access-control-expose-headers": "content-length, content-range, accept-ranges, content-disposition",
+        "cross-origin-resource-policy": "cross-origin"
+      },
+      "body": "{\"error\":\"Title metadata source failed: malformed reply: {\\\"metas\\\":[],\\\"hint\\\":\\\"wrong endpoint\\\"}\"}"
+    },
+    {
+      "path": "/v1/catalog/title/tt0000227?optional=1",
+      "status": 502,
+      "headers": {
+        "content-type": "application/json",
+        "access-control-allow-origin": "*",
+        "access-control-allow-methods": "GET, HEAD, OPTIONS",
+        "access-control-allow-headers": "content-type, authorization, range",
+        "access-control-expose-headers": "content-length, content-range, accept-ranges, content-disposition",
+        "cross-origin-resource-policy": "cross-origin"
+      },
+      "body": "{\"error\":\"Title metadata source failed: malformed reply: {\\\"metas\\\":[],\\\"hint\\\":\\\"wrong endpoint\\\"}\"}"
+    },
+    {
+      "path": "/v1/catalog/title/tt0000228",
+      "status": 502,
+      "headers": {
+        "content-type": "application/json",
+        "access-control-allow-origin": "*",
+        "access-control-allow-methods": "GET, HEAD, OPTIONS",
+        "access-control-allow-headers": "content-type, authorization, range",
+        "access-control-expose-headers": "content-length, content-range, accept-ranges, content-disposition",
+        "cross-origin-resource-policy": "cross-origin"
+      },
+      "body": "{\"error\":\"Title metadata source failed: malformed reply: {\\\"error\\\":null}\"}"
+    },
+    {
+      "path": "/v1/catalog/title/tt0000228?optional=1",
+      "status": 502,
+      "headers": {
+        "content-type": "application/json",
+        "access-control-allow-origin": "*",
+        "access-control-allow-methods": "GET, HEAD, OPTIONS",
+        "access-control-allow-headers": "content-type, authorization, range",
+        "access-control-expose-headers": "content-length, content-range, accept-ranges, content-disposition",
+        "cross-origin-resource-policy": "cross-origin"
+      },
+      "body": "{\"error\":\"Title metadata source failed: malformed reply: {\\\"error\\\":null}\"}"
+    },
+    {
+      "path": "/v1/catalog/title/tt0000301?optional=1",
+      "status": 200,
+      "headers": {
+        "content-type": "application/json",
+        "access-control-allow-origin": "*",
+        "access-control-allow-methods": "GET, HEAD, OPTIONS",
+        "access-control-allow-headers": "content-type, authorization, range",
+        "access-control-expose-headers": "content-length, content-range, accept-ranges, content-disposition",
+        "cross-origin-resource-policy": "cross-origin"
+      },
+      "body": "{\"imdbId\":\"tt0000301\",\"id\":\"imdb:tt0000301\",\"type\":\"series\",\"title\":\"Found Second\",\"year\":null,\"rating\":\"\",\"runtime\":\"\",\"genres\":[],\"description\":\"\",\"poster\":\"/v1/poster/tt0000301\",\"backdrop\":\"/v1/backdrop/tt0000301\",\"cast\":[],\"director\":[],\"episodes\":[],\"source\":\"cinemeta\",\"inLibrary\":false,\"savedLocally\":false,\"libraryCopies\":0}"
+    },
+    {
+      "path": "/v1/catalog/title/tt0000302?optional=1",
+      "status": 502,
+      "headers": {
+        "content-type": "application/json",
+        "access-control-allow-origin": "*",
+        "access-control-allow-methods": "GET, HEAD, OPTIONS",
+        "access-control-allow-headers": "content-type, authorization, range",
+        "access-control-expose-headers": "content-length, content-range, accept-ranges, content-disposition",
+        "cross-origin-resource-policy": "cross-origin"
+      },
+      "body": "{\"error\":\"Title metadata source failed: HTTP 503, no JSON body\"}"
+    },
+    {
+      "path": "/v1/catalog/title/tt0000303?optional=1",
+      "status": 502,
+      "headers": {
+        "content-type": "application/json",
+        "access-control-allow-origin": "*",
+        "access-control-allow-methods": "GET, HEAD, OPTIONS",
+        "access-control-allow-headers": "content-type, authorization, range",
+        "access-control-expose-headers": "content-length, content-range, accept-ranges, content-disposition",
+        "cross-origin-resource-policy": "cross-origin"
+      },
+      "body": "{\"error\":\"Title metadata source failed: error reply: \\\"rate limited\\\"\"}"
+    },
+    {
+      "path": "/v1/catalog/title/tt0000304?optional=1",
+      "status": 502,
+      "headers": {
+        "content-type": "application/json",
+        "access-control-allow-origin": "*",
+        "access-control-allow-methods": "GET, HEAD, OPTIONS",
+        "access-control-allow-headers": "content-type, authorization, range",
+        "access-control-expose-headers": "content-length, content-range, accept-ranges, content-disposition",
+        "cross-origin-resource-policy": "cross-origin"
+      },
+      "body": "{\"error\":\"Title metadata source failed: HTTP 503, no JSON body\"}"
+    },
+    {
+      "path": "/v1/catalog/title/tt0000304?optional=1&type=series",
+      "status": 502,
+      "headers": {
+        "content-type": "application/json",
+        "access-control-allow-origin": "*",
+        "access-control-allow-methods": "GET, HEAD, OPTIONS",
+        "access-control-allow-headers": "content-type, authorization, range",
+        "access-control-expose-headers": "content-length, content-range, accept-ranges, content-disposition",
+        "cross-origin-resource-policy": "cross-origin"
+      },
+      "body": "{\"error\":\"Title metadata source failed: error reply: \\\"first\\\"\"}"
+    }
+  ]
+}

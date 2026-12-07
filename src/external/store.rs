@@ -164,7 +164,11 @@ pub struct ExternalConfig {
     pub share_magnet_index: bool,
     pub tmdb_api_key: String,
     pub debrid: Vec<DebridProviderConfig>,
+    #[serde(rename = "debridCleared", default)]
+    pub debrid_cleared: bool,
     pub indexers: Vec<IndexerConfig>,
+    #[serde(rename = "indexersCleared", default)]
+    pub indexers_cleared: bool,
     pub usenet: UsenetConfig,
     pub torrent: TorrentConfig,
     pub home_relay: HomeRelayConfig,
@@ -180,7 +184,9 @@ impl Default for ExternalConfig {
             share_magnet_index: true,
             tmdb_api_key: String::new(),
             debrid: Vec::new(),
+            debrid_cleared: false,
             indexers: Vec::new(),
+            indexers_cleared: false,
             usenet: UsenetConfig::default(),
             torrent: TorrentConfig::default(),
             home_relay: HomeRelayConfig::default(),
@@ -861,7 +867,41 @@ fn normalize_torrent(v: &Value, prev: &TorrentConfig) -> Result<TorrentConfig, E
     })
 }
 
-fn merge_update(cur: &ExternalConfig, patch: &Value) -> Result<ExternalConfig, ExternalError> {
+fn resolve_cleared_flag(
+    list_is_empty: bool,
+    obj: &serde_json::Map<String, Value>,
+    cur_cleared: bool,
+    keys: (&str, &str),
+    explicit_update: bool,
+) -> bool {
+    if !list_is_empty {
+        return false;
+    }
+    if let Some(v) = obj.get(keys.0) {
+        return js_bool(Some(v));
+    }
+    if let Some(v) = obj.get(keys.1) {
+        return js_bool(Some(v));
+    }
+    explicit_update || cur_cleared
+}
+
+fn explicit_clear_flag(
+    obj: &serde_json::Map<String, Value>,
+    clear_key: &str,
+    legacy_key: &str,
+) -> Option<bool> {
+    if let Some(v) = obj.get(clear_key) {
+        return Some(js_bool(Some(v)));
+    }
+    obj.get(legacy_key).map(|v| js_bool(Some(v)))
+}
+
+fn merge_update(
+    cur: &ExternalConfig,
+    patch: &Value,
+    explicit_update: bool,
+) -> Result<ExternalConfig, ExternalError> {
     let Some(obj) = patch.as_object() else {
         return Err(ExternalError::bad_request("Config patch must be an object"));
     };
@@ -883,9 +923,27 @@ fn merge_update(cur: &ExternalConfig, patch: &Value) -> Result<ExternalConfig, E
     }
     if let Some(v) = obj.get("debrid") {
         next.debrid = normalize_debrid_list(v, &cur.debrid)?;
+        next.debrid_cleared = resolve_cleared_flag(
+            next.debrid.is_empty(),
+            obj,
+            cur.debrid_cleared,
+            ("debridCleared", "clearDebrid"),
+            explicit_update,
+        );
+    } else if let Some(flag) = explicit_clear_flag(obj, "debridCleared", "clearDebrid") {
+        next.debrid_cleared = next.debrid.is_empty() && flag;
     }
     if let Some(v) = obj.get("indexers") {
         next.indexers = normalize_indexer_list(v, &cur.indexers)?;
+        next.indexers_cleared = resolve_cleared_flag(
+            next.indexers.is_empty(),
+            obj,
+            cur.indexers_cleared,
+            ("indexersCleared", "clearIndexers"),
+            explicit_update,
+        );
+    } else if let Some(flag) = explicit_clear_flag(obj, "indexersCleared", "clearIndexers") {
+        next.indexers_cleared = next.indexers.is_empty() && flag;
     }
     if let Some(v) = obj.get("usenet") {
         next.usenet = normalize_usenet(v, &cur.usenet)?;
@@ -919,6 +977,139 @@ fn merge_update(cur: &ExternalConfig, patch: &Value) -> Result<ExternalConfig, E
     Ok(next)
 }
 
+#[cfg(unix)]
+fn ignore_non_posix_chmod_error(res: std::io::Result<()>) -> std::io::Result<()> {
+    match res {
+        Ok(()) => Ok(()),
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::Unsupported
+            ) =>
+        {
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
+}
+
+enum ConfigFileState {
+    Uninitialized,
+    Loaded(Box<ExternalConfig>),
+    Corrupt,
+}
+
+fn has_provider_data(cfg: &ExternalConfig) -> bool {
+    !cfg.debrid.is_empty()
+        || !cfg.indexers.is_empty()
+        || !cfg.usenet.servers.is_empty()
+        || !cfg.usenet.bridge.api_key.is_empty()
+        || !cfg.usenet.bridge.url.is_empty()
+        || !cfg.home_relay.api_token.is_empty()
+        || !cfg.home_relay.url.is_empty()
+        || !cfg.tmdb_api_key.is_empty()
+}
+
+fn needs_legacy_recovery(cfg: &ExternalConfig) -> bool {
+    (cfg.debrid.is_empty() && !cfg.debrid_cleared)
+        || (cfg.indexers.is_empty() && !cfg.indexers_cleared)
+}
+
+fn inspect_config_file(file: &Path) -> ConfigFileState {
+    let Ok(meta) = fs::metadata(file) else {
+        return ConfigFileState::Uninitialized;
+    };
+    if meta.len() == 0 {
+        return ConfigFileState::Uninitialized;
+    }
+    let Ok(raw_text) = fs::read_to_string(file) else {
+        return ConfigFileState::Corrupt;
+    };
+    if raw_text.trim().is_empty() {
+        return ConfigFileState::Uninitialized;
+    }
+    let Ok(raw_val) = serde_json::from_str::<Value>(&raw_text) else {
+        return ConfigFileState::Corrupt;
+    };
+    if !raw_val.is_object() {
+        return ConfigFileState::Corrupt;
+    }
+    match merge_update(&ExternalConfig::default(), &raw_val, false) {
+        Ok(cfg) => ConfigFileState::Loaded(Box::new(cfg)),
+        Err(_) => ConfigFileState::Corrupt,
+    }
+}
+
+fn serialize_config(cfg: &ExternalConfig) -> Result<String, ExternalError> {
+    let mut json = serde_json::to_string_pretty(cfg)
+        .map_err(|e| ExternalError::new(500, format!("Serialize error: {e}")))?;
+    json.push('\n');
+    Ok(json)
+}
+
+fn collect_legacy_candidates(storage_dir: &Path, legacy_dirs: &[PathBuf]) -> Vec<ExternalConfig> {
+    let mut seen = Vec::new();
+    let mut candidates = Vec::new();
+    for legacy_dir in legacy_dirs {
+        if legacy_dir.as_os_str().is_empty()
+            || legacy_dir.as_path() == storage_dir
+            || seen.contains(legacy_dir)
+        {
+            continue;
+        }
+        seen.push(legacy_dir.clone());
+        if let ConfigFileState::Loaded(cfg) =
+            inspect_config_file(&legacy_dir.join("external-providers.json"))
+        {
+            candidates.push(*cfg);
+        }
+    }
+    candidates
+}
+
+fn merge_legacy_candidates(
+    current: &ExternalConfig,
+    has_primary: bool,
+    candidates: &[ExternalConfig],
+) -> Option<ExternalConfig> {
+    if candidates.is_empty() {
+        return None;
+    }
+    let (mut next, mut changed) = if !has_primary {
+        let chosen = candidates
+            .iter()
+            .find(|cfg| has_provider_data(cfg))
+            .unwrap_or(&candidates[0]);
+        (chosen.clone(), true)
+    } else {
+        (current.clone(), false)
+    };
+    let mut recovered_at = 0u64;
+    for candidate in candidates {
+        if next.debrid.is_empty() && !next.debrid_cleared && !candidate.debrid.is_empty() {
+            next.debrid = candidate.debrid.clone();
+            next.debrid_cleared = false;
+            recovered_at = recovered_at.max(candidate.updated_at);
+            changed = true;
+        }
+        if next.indexers.is_empty() && !next.indexers_cleared && !candidate.indexers.is_empty() {
+            next.indexers = candidate.indexers.clone();
+            next.indexers_cleared = false;
+            recovered_at = recovered_at.max(candidate.updated_at);
+            changed = true;
+        }
+    }
+    if !changed {
+        return None;
+    }
+    if has_primary {
+        next.updated_at = now_ms()
+            .max(current.updated_at.saturating_add(1))
+            .max(recovered_at);
+    }
+    Some(next)
+}
+
 fn write_atomic_0600(path: &Path, text: &str) -> Result<(), ExternalError> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
@@ -943,7 +1134,9 @@ fn write_atomic_0600(path: &Path, text: &str) -> Result<(), ExternalError> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            handle.set_permissions(fs::Permissions::from_mode(0o600))?;
+            ignore_non_posix_chmod_error(
+                handle.set_permissions(fs::Permissions::from_mode(0o600)),
+            )?;
         }
         drop(handle);
         fs::rename(&tmp, path)
@@ -962,24 +1155,92 @@ fn write_atomic_0600(path: &Path, text: &str) -> Result<(), ExternalError> {
 pub struct ExternalStore {
     file: PathBuf,
     state: Mutex<ExternalConfig>,
+    has_primary_on_disk: Mutex<bool>,
+    pending_legacy_dirs: Mutex<Vec<PathBuf>>,
+    last_migration_error: Mutex<Option<ExternalError>>,
 }
 
 impl ExternalStore {
     pub fn open(storage: impl AsRef<Path>) -> Self {
         let file = storage.as_ref().join("external-providers.json");
-        let mut state = ExternalConfig::default();
-        if file.exists()
-            && let Ok(raw_text) = fs::read_to_string(&file)
-            && let Ok(raw_val) = serde_json::from_str::<Value>(&raw_text)
-            && raw_val.is_object()
-            && let Ok(merged) = merge_update(&ExternalConfig::default(), &raw_val)
-        {
-            state = merged;
-        }
+        let (state, has_primary) = match inspect_config_file(&file) {
+            ConfigFileState::Loaded(cfg) => (*cfg, true),
+            ConfigFileState::Uninitialized | ConfigFileState::Corrupt => {
+                (ExternalConfig::default(), false)
+            }
+        };
         Self {
             file,
             state: Mutex::new(state),
+            has_primary_on_disk: Mutex::new(has_primary),
+            pending_legacy_dirs: Mutex::new(Vec::new()),
+            last_migration_error: Mutex::new(None),
         }
+    }
+
+    pub fn open_with_migration(
+        storage: impl AsRef<Path>,
+        legacy_dirs: &[PathBuf],
+    ) -> Result<Self, ExternalError> {
+        let store = Self::open(storage);
+        store.recover_legacy_storage(legacy_dirs)?;
+        Ok(store)
+    }
+
+    pub fn migration_error(&self) -> Option<ExternalError> {
+        lock(&self.last_migration_error).clone()
+    }
+
+    pub fn recover_legacy_storage(
+        &self,
+        extra_legacy_dirs: &[PathBuf],
+    ) -> Result<bool, ExternalError> {
+        let storage_dir = self.file.parent().unwrap_or_else(|| Path::new(""));
+        let mut guard = lock(&self.state);
+        let mut has_primary = lock(&self.has_primary_on_disk);
+        let mut pending = lock(&self.pending_legacy_dirs);
+
+        for dir in extra_legacy_dirs {
+            if !dir.as_os_str().is_empty() && dir.as_path() != storage_dir && !pending.contains(dir)
+            {
+                pending.push(dir.clone());
+            }
+        }
+        if pending.is_empty() {
+            return Ok(false);
+        }
+
+        let target_state = inspect_config_file(&self.file);
+        if matches!(target_state, ConfigFileState::Corrupt) {
+            return Ok(false);
+        }
+        let target_initialized = *has_primary
+            || matches!(target_state, ConfigFileState::Loaded(_))
+            || guard.updated_at > 0
+            || guard.debrid_cleared
+            || guard.indexers_cleared
+            || has_provider_data(&guard);
+
+        let candidates = collect_legacy_candidates(storage_dir, &pending);
+        let Some(next) = merge_legacy_candidates(&guard, target_initialized, &candidates) else {
+            if target_initialized && !needs_legacy_recovery(&guard) {
+                pending.clear();
+            }
+            return Ok(false);
+        };
+
+        let json = serialize_config(&next)?;
+        if let Err(err) = write_atomic_0600(&self.file, &json) {
+            *lock(&self.last_migration_error) = Some(err.clone());
+            return Err(err);
+        }
+        *guard = next;
+        *has_primary = true;
+        *lock(&self.last_migration_error) = None;
+        if !needs_legacy_recovery(&guard) {
+            pending.clear();
+        }
+        Ok(true)
     }
 
     pub fn file_path(&self) -> &Path {
@@ -1000,12 +1261,12 @@ impl ExternalStore {
             return Err(ExternalError::bad_request("Config patch must be an object"));
         }
         let mut guard = lock(&self.state);
-        let next = merge_update(&guard, patch)?;
-        let mut json = serde_json::to_string_pretty(&next)
-            .map_err(|e| ExternalError::new(500, format!("Serialize error: {e}")))?;
-        json.push('\n');
+        let mut has_primary = lock(&self.has_primary_on_disk);
+        let next = merge_update(&guard, patch, true)?;
+        let json = serialize_config(&next)?;
         write_atomic_0600(&self.file, &json)?;
         *guard = next;
+        *has_primary = true;
         Ok(redact_config(&guard))
     }
 
@@ -1014,25 +1275,57 @@ impl ExternalStore {
     }
 
     pub fn import_from_sync(&self, remote: &Value) -> bool {
-        if !remote.is_object() {
+        let Some(remote_obj) = remote.as_object() else {
             return false;
-        }
-        let remote_at = value_as_u64_positive(remote.get("updatedAt")).unwrap_or(0);
+        };
+        let remote_at = value_as_u64_positive(remote_obj.get("updatedAt")).unwrap_or(0);
         let mut guard = lock(&self.state);
+        let mut has_primary = lock(&self.has_primary_on_disk);
         if remote_at > 0 && guard.updated_at > 0 && remote_at <= guard.updated_at {
             return false;
         }
-        let Ok(next) = merge_update(&ExternalConfig::default(), remote) else {
+        let Ok(mut next) = merge_update(&ExternalConfig::default(), remote, false) else {
             return false;
         };
-        let Ok(mut json) = serde_json::to_string_pretty(&next) else {
+        // Destructive clears require a valid strictly newer timestamp (`remote_at > 0 && remote_at > local_at`).
+        // Legacy timestamp-less (`remote_at == 0`) payloads remain allowed only for non-destructive fields
+        // and never advance `updated_at` past the local timestamp.
+        let has_newer_timestamp = remote_at > 0 && remote_at > guard.updated_at;
+        if remote_at == 0 {
+            next.updated_at = guard.updated_at;
+        }
+        let raw_clear_debrid = remote_obj.get("debridCleared") == Some(&Value::Bool(true))
+            || remote_obj.get("clearDebrid") == Some(&Value::Bool(true));
+        let raw_clear_indexers = remote_obj.get("indexersCleared") == Some(&Value::Bool(true))
+            || remote_obj.get("clearIndexers") == Some(&Value::Bool(true));
+        let allow_clear_debrid = has_newer_timestamp && raw_clear_debrid;
+        let allow_clear_indexers = has_newer_timestamp && raw_clear_indexers;
+
+        if !guard.debrid.is_empty() && next.debrid.is_empty() && !allow_clear_debrid {
+            next.debrid = guard.debrid.clone();
+            next.debrid_cleared = false;
+        } else if next.debrid.is_empty() {
+            next.debrid_cleared =
+                allow_clear_debrid || (guard.debrid.is_empty() && guard.debrid_cleared);
+        }
+        if !guard.indexers.is_empty() && next.indexers.is_empty() && !allow_clear_indexers {
+            next.indexers = guard.indexers.clone();
+            next.indexers_cleared = false;
+        } else if next.indexers.is_empty() {
+            next.indexers_cleared =
+                allow_clear_indexers || (guard.indexers.is_empty() && guard.indexers_cleared);
+        }
+        if next == *guard {
+            return false;
+        }
+        let Ok(json) = serialize_config(&next) else {
             return false;
         };
-        json.push('\n');
         if write_atomic_0600(&self.file, &json).is_err() {
             return false;
         }
         *guard = next;
+        *has_primary = true;
         true
     }
 }
@@ -1313,5 +1606,504 @@ mod tests {
         assert_eq!(non_torrent.debrid[0].priority, 0);
         assert_eq!(non_torrent.usenet.servers[0].port, 563);
         assert!(non_torrent.ranking.max_size_gb.abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn migrates_keys_from_legacy_node_storage_to_stable_dir_once() {
+        let stable_dir = tempfile::tempdir().expect("stable dir");
+        let legacy_peer_dir = tempfile::tempdir().expect("legacy peer dir");
+        let next_peer_dir = tempfile::tempdir().expect("next peer dir");
+
+        // Pre-fix keys lived inside switchable node storage (`peer_dir`).
+        let legacy_store = ExternalStore::open(legacy_peer_dir.path());
+        legacy_store
+            .update(&json!({
+                "tmdbApiKey": "tmdb-legacy-key",
+                "debrid": [{ "id": "tb1", "type": "torbox", "apiKey": "tb-secret-1234" }],
+                "indexers": [{
+                    "id": "ix1",
+                    "type": "torznab",
+                    "url": "https://ix.example",
+                    "apiKey": "ix-secret-5678"
+                }],
+                "updatedAt": 5000
+            }))
+            .expect("seed legacy store");
+
+        // First open pinned to stable dir migrates keys from legacy node storage.
+        let migrated = ExternalStore::open_with_migration(
+            stable_dir.path(),
+            &[legacy_peer_dir.path().to_path_buf()],
+        )
+        .expect("migrate from legacy dir");
+        assert!(stable_dir.path().join("external-providers.json").exists());
+        assert_eq!(
+            migrated.file_path(),
+            stable_dir.path().join("external-providers.json")
+        );
+        let cfg = migrated.get();
+        assert_eq!(cfg.tmdb_api_key, "tmdb-legacy-key");
+        assert_eq!(cfg.debrid.len(), 1);
+        assert_eq!(cfg.debrid[0].provider_type, "torbox");
+        assert_eq!(cfg.debrid[0].api_key, "tb-secret-1234");
+        assert_eq!(cfg.indexers.len(), 1);
+        assert_eq!(cfg.indexers[0].api_key, "ix-secret-5678");
+        assert_eq!(cfg.updated_at, 5000);
+
+        // Switching node storage to a brand-new empty dir keeps keys from stable dir.
+        let after_switch = ExternalStore::open_with_migration(
+            stable_dir.path(),
+            &[next_peer_dir.path().to_path_buf()],
+        )
+        .expect("open after switch");
+        assert_eq!(after_switch.get().debrid[0].api_key, "tb-secret-1234");
+        assert_eq!(after_switch.get().indexers[0].api_key, "ix-secret-5678");
+
+        // Once stable dir has a config file, later legacy files never overwrite it.
+        after_switch
+            .update(&json!({
+                "debrid": [{ "id": "tb1", "type": "torbox", "apiKey": "tb-updated-9999" }]
+            }))
+            .expect("update stable store");
+        let reopened = ExternalStore::open_with_migration(
+            stable_dir.path(),
+            &[legacy_peer_dir.path().to_path_buf()],
+        )
+        .expect("reopen stable dir");
+        assert_eq!(reopened.get().debrid[0].api_key, "tb-updated-9999");
+    }
+
+    #[test]
+    fn sync_persists_deletion_intent_both_directions_across_unrelated_saves() {
+        let dir_a = tempfile::tempdir().expect("peer a dir");
+        let dir_b = tempfile::tempdir().expect("peer b dir");
+        let dir_fresh = tempfile::tempdir().expect("fresh peer dir");
+        let peer_a = ExternalStore::open(dir_a.path());
+        let peer_b = ExternalStore::open(dir_b.path());
+        let fresh = ExternalStore::open(dir_fresh.path());
+
+        // Peer A saves TorBox + indexer, exports, and Peer B imports.
+        peer_a
+            .update(&json!({
+                "debrid": [{ "id": "tb1", "type": "torbox", "apiKey": "tb-secret-a" }],
+                "indexers": [{
+                    "id": "ix1",
+                    "type": "torznab",
+                    "url": "https://ix.test",
+                    "apiKey": "ix-secret-a"
+                }],
+                "updatedAt": 1000
+            }))
+            .expect("seed peer a");
+        assert!(!peer_a.get().debrid_cleared);
+        assert!(!peer_a.get().indexers_cleared);
+
+        let snap_1 = serde_json::to_value(peer_a.export_for_sync()).expect("serialize snap 1");
+        assert_eq!(snap_1["debridCleared"], json!(false));
+        assert_eq!(snap_1["indexersCleared"], json!(false));
+        assert!(peer_b.import_from_sync(&snap_1));
+        assert_eq!(peer_b.get().debrid[0].api_key, "tb-secret-a");
+        assert_eq!(peer_b.get().indexers[0].api_key, "ix-secret-a");
+
+        // Fresh peer (never configured providers) saves an unrelated ranking toggle and exports.
+        fresh
+            .update(&json!({
+                "ranking": { "maxResolution": "1080p" },
+                "updatedAt": 1500
+            }))
+            .expect("fresh ranking save");
+        let fresh_snap = serde_json::to_value(fresh.export_for_sync()).expect("fresh snap");
+        assert_eq!(fresh_snap["debridCleared"], json!(false));
+        assert_eq!(fresh_snap["indexersCleared"], json!(false));
+        assert!(peer_a.import_from_sync(&fresh_snap));
+        assert_eq!(peer_a.get().ranking.max_resolution, "1080p");
+        assert_eq!(peer_a.get().debrid[0].api_key, "tb-secret-a");
+        assert_eq!(peer_a.get().indexers[0].api_key, "ix-secret-a");
+
+        // Peer A deletes its last debrid provider, then saves an unrelated torrent/ranking change.
+        peer_a
+            .update(&json!({ "debrid": [], "updatedAt": 2000 }))
+            .expect("delete last debrid");
+        assert!(peer_a.get().debrid.is_empty());
+        assert!(peer_a.get().debrid_cleared);
+        assert!(!peer_a.get().indexers_cleared);
+
+        peer_a
+            .update(&json!({
+                "ranking": { "preferRemux": true },
+                "torrent": { "dhtEnabled": false },
+                "updatedAt": 2500
+            }))
+            .expect("unrelated save after clear");
+        assert!(peer_a.get().debrid_cleared);
+        assert!(!peer_a.get().indexers_cleared);
+
+        // Persisted on disk across reopen.
+        let peer_a_reopened = ExternalStore::open(dir_a.path());
+        assert!(peer_a_reopened.get().debrid.is_empty());
+        assert!(peer_a_reopened.get().debrid_cleared);
+
+        // Direction A -> B: real export/import clears debrid on Peer B and preserves indexers.
+        let snap_clear_debrid =
+            serde_json::to_value(peer_a_reopened.export_for_sync()).expect("export clear debrid");
+        assert_eq!(snap_clear_debrid["debridCleared"], json!(true));
+        assert_eq!(snap_clear_debrid["indexersCleared"], json!(false));
+        assert!(peer_b.import_from_sync(&snap_clear_debrid));
+        assert!(peer_b.get().debrid.is_empty());
+        assert!(peer_b.get().debrid_cleared);
+        assert_eq!(peer_b.get().indexers[0].api_key, "ix-secret-a");
+        assert!(peer_b.get().ranking.prefer_remux);
+        assert!(!peer_b.get().torrent.dht_enabled);
+
+        // Direction B -> A: Peer B deletes its last indexer, saves unrelated toggle, exports to A.
+        peer_b
+            .update(&json!({ "indexers": [], "updatedAt": 3000 }))
+            .expect("delete last indexer");
+        peer_b
+            .update(&json!({ "allowExternalOverClearnet": true, "updatedAt": 3500 }))
+            .expect("unrelated save on b");
+        let snap_clear_indexers =
+            serde_json::to_value(peer_b.export_for_sync()).expect("export clear indexers");
+        assert_eq!(snap_clear_indexers["debridCleared"], json!(true));
+        assert_eq!(snap_clear_indexers["indexersCleared"], json!(true));
+        assert!(peer_a_reopened.import_from_sync(&snap_clear_indexers));
+        assert!(peer_a_reopened.get().debrid.is_empty());
+        assert!(peer_a_reopened.get().debrid_cleared);
+        assert!(peer_a_reopened.get().indexers.is_empty());
+        assert!(peer_a_reopened.get().indexers_cleared);
+        assert!(peer_a_reopened.get().allow_external_over_clearnet);
+
+        // Re-adding a provider resets its cleared flag and syncs back cleanly.
+        peer_b
+            .update(&json!({
+                "debrid": [{ "id": "rd1", "type": "realdebrid", "apiKey": "rd-new-key" }],
+                "updatedAt": 4000
+            }))
+            .expect("re-add debrid");
+        assert!(!peer_b.get().debrid_cleared);
+        let snap_readd = serde_json::to_value(peer_b.export_for_sync()).expect("export re-add");
+        assert_eq!(snap_readd["debridCleared"], json!(false));
+        assert!(peer_a_reopened.import_from_sync(&snap_readd));
+        assert_eq!(peer_a_reopened.get().debrid[0].api_key, "rd-new-key");
+        assert!(!peer_a_reopened.get().debrid_cleared);
+        assert!(peer_a_reopened.get().indexers.is_empty());
+        assert!(peer_a_reopened.get().indexers_cleared);
+    }
+
+    #[test]
+    fn late_legacy_discovery_empty_precedence_and_write_failure_handling() {
+        let stable_dir = tempfile::tempdir().expect("stable dir");
+        let empty_legacy_dir = tempfile::tempdir().expect("empty legacy dir");
+        let populated_legacy_dir = tempfile::tempdir().expect("populated legacy dir");
+
+        // 0-byte destination file must be treated as uninitialized.
+        let target_file = stable_dir.path().join("external-providers.json");
+        fs::write(&target_file, b"").expect("create 0-byte target");
+
+        // Valid-but-empty first legacy candidate must NOT mask a later populated candidate.
+        ExternalStore::open(empty_legacy_dir.path())
+            .update(&json!({ "ranking": { "maxResolution": "720p" }, "updatedAt": 1000 }))
+            .expect("seed empty legacy candidate");
+        ExternalStore::open(populated_legacy_dir.path())
+            .update(&json!({
+                "debrid": [{ "id": "tb1", "type": "torbox", "apiKey": "tb-usb-secret" }],
+                "indexers": [{
+                    "id": "ix1",
+                    "type": "torznab",
+                    "url": "https://usb.indexer.test",
+                    "apiKey": "ix-usb-secret"
+                }],
+                "updatedAt": 2000
+            }))
+            .expect("seed populated legacy candidate");
+
+        let migrated = ExternalStore::open_with_migration(
+            stable_dir.path(),
+            &[
+                empty_legacy_dir.path().to_path_buf(),
+                populated_legacy_dir.path().to_path_buf(),
+            ],
+        )
+        .expect("migrate across empty first candidate and 0-byte destination");
+        assert_eq!(migrated.get().debrid[0].api_key, "tb-usb-secret");
+        assert_eq!(migrated.get().indexers[0].api_key, "ix-usb-secret");
+        // Legacy source file remains intact.
+        assert!(
+            populated_legacy_dir
+                .path()
+                .join("external-providers.json")
+                .exists()
+        );
+
+        // Late USB remount after a ranking save recovers only un-cleared empty lists,
+        // and NEVER resurrects an explicitly cleared list.
+        let late_stable = tempfile::tempdir().expect("late stable dir");
+        let usb_dir = tempfile::tempdir().expect("usb mount dir");
+        let late_store =
+            ExternalStore::open_with_migration(late_stable.path(), &[usb_dir.path().to_path_buf()])
+                .expect("open before usb mount");
+        late_store
+            .update(&json!({
+                "ranking": { "maxResolution": "1080p" },
+                "debrid": [],
+                "updatedAt": 3000
+            }))
+            .expect("save ranking and explicit debrid clear before usb remount");
+        assert!(late_store.get().debrid_cleared);
+        assert!(!late_store.get().indexers_cleared);
+
+        // USB mounts later with both debrid and indexers.
+        ExternalStore::open(usb_dir.path())
+            .update(&json!({
+                "debrid": [{ "id": "tb2", "type": "torbox", "apiKey": "tb-old-usb" }],
+                "indexers": [{
+                    "id": "ix2",
+                    "type": "torznab",
+                    "url": "https://late.indexer.test",
+                    "apiKey": "ix-late-usb"
+                }],
+                "updatedAt": 1500
+            }))
+            .expect("populate late usb");
+
+        assert!(
+            late_store
+                .recover_legacy_storage(&[])
+                .expect("retry pending migration")
+        );
+        let after_late = late_store.get();
+        // Ranking preserved, indexers recovered, explicitly cleared debrid NOT resurrected.
+        assert_eq!(after_late.ranking.max_resolution, "1080p");
+        assert!(after_late.debrid.is_empty());
+        assert!(after_late.debrid_cleared);
+        assert_eq!(after_late.indexers.len(), 1);
+        assert_eq!(after_late.indexers[0].api_key, "ix-late-usb");
+        assert!(usb_dir.path().join("external-providers.json").exists());
+
+        // Destination write failure is surfaced as Err and keeps legacy source intact.
+        let blocker_root = tempfile::tempdir().expect("blocker root");
+        let unwritable_storage = blocker_root.path().join("file-not-dir");
+        fs::write(&unwritable_storage, b"blocker").expect("create blocking file");
+        let err = ExternalStore::open_with_migration(
+            &unwritable_storage,
+            &[populated_legacy_dir.path().to_path_buf()],
+        )
+        .err()
+        .expect("destination write failure must be surfaced");
+        assert_eq!(err.status, 500);
+        assert!(
+            populated_legacy_dir
+                .path()
+                .join("external-providers.json")
+                .exists()
+        );
+    }
+
+    #[test]
+    fn import_from_sync_preserves_local_providers_against_empty_remote_lists() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = ExternalStore::open(dir.path());
+        store
+            .update(&json!({
+                "allowExternalOverClearnet": false,
+                "tmdbApiKey": "tmdb-old",
+                "debrid": [{ "id": "tb1", "type": "torbox", "apiKey": "tb-secret-key" }],
+                "indexers": [{
+                    "id": "ix1",
+                    "type": "torznab",
+                    "url": "https://indexer.test",
+                    "apiKey": "ix-secret-key"
+                }],
+                "updatedAt": 1000
+            }))
+            .expect("seed local providers");
+
+        // Newer sync payload from a fresh device has empty debrid/indexers without deletion markers.
+        assert!(store.import_from_sync(&json!({
+            "allowExternalOverClearnet": true,
+            "tmdbApiKey": "tmdb-new",
+            "debrid": [],
+            "indexers": [],
+            "ranking": { "maxResolution": "1080p", "preferRemux": true },
+            "updatedAt": 2000
+        })));
+        let after = store.get();
+        assert!(after.allow_external_over_clearnet);
+        assert_eq!(after.tmdb_api_key, "tmdb-new");
+        assert_eq!(after.ranking.max_resolution, "1080p");
+        assert!(after.ranking.prefer_remux);
+        assert_eq!(after.updated_at, 2000);
+        assert_eq!(after.debrid.len(), 1);
+        assert_eq!(after.debrid[0].api_key, "tb-secret-key");
+        assert_eq!(after.indexers.len(), 1);
+        assert_eq!(after.indexers[0].api_key, "ix-secret-key");
+
+        // Reopening from disk confirms preserved providers were persisted.
+        let reopened = ExternalStore::open(dir.path());
+        assert_eq!(reopened.get().debrid[0].api_key, "tb-secret-key");
+        assert_eq!(reopened.get().indexers[0].api_key, "ix-secret-key");
+        assert_eq!(reopened.get().tmdb_api_key, "tmdb-new");
+
+        // Explicit deletion markers allow clearing debrid and indexers.
+        assert!(store.import_from_sync(&json!({
+            "debrid": [],
+            "indexers": [],
+            "clearDebrid": true,
+            "clearIndexers": true,
+            "updatedAt": 3000
+        })));
+        assert!(store.get().debrid.is_empty());
+        assert!(store.get().indexers.is_empty());
+    }
+
+    #[test]
+    fn import_from_sync_requires_strictly_newer_timestamp_for_destructive_clear() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = ExternalStore::open(dir.path());
+        store
+            .update(&json!({
+                "allowExternalOverClearnet": false,
+                "debrid": [{ "id": "tb1", "type": "torbox", "apiKey": "tb-keep-secret" }],
+                "indexers": [{
+                    "id": "ix1",
+                    "type": "torznab",
+                    "url": "https://ix.keep.test",
+                    "apiKey": "ix-keep-secret"
+                }],
+                "updatedAt": 1000
+            }))
+            .expect("seed local providers");
+
+        // Zero or missing updatedAt must NEVER clear populated lists or persist clear markers.
+        assert!(!store.import_from_sync(&json!({
+            "debrid": [],
+            "indexers": [],
+            "debridCleared": true,
+            "indexersCleared": true,
+            "updatedAt": 0
+        })));
+        assert!(!store.import_from_sync(&json!({
+            "debrid": [],
+            "indexers": [],
+            "debridCleared": true,
+            "indexersCleared": true
+        })));
+        assert_eq!(store.get().debrid.len(), 1);
+        assert_eq!(store.get().debrid[0].api_key, "tb-keep-secret");
+        assert!(!store.get().debrid_cleared);
+        assert_eq!(store.get().indexers.len(), 1);
+        assert_eq!(store.get().indexers[0].api_key, "ix-keep-secret");
+        assert!(!store.get().indexers_cleared);
+        assert_eq!(store.get().updated_at, 1000);
+
+        // Equal or older timestamp with explicit clear is also rejected.
+        assert!(!store.import_from_sync(&json!({
+            "debrid": [],
+            "debridCleared": true,
+            "updatedAt": 1000
+        })));
+        assert!(!store.import_from_sync(&json!({
+            "debrid": [],
+            "debridCleared": true,
+            "updatedAt": 999
+        })));
+        assert_eq!(store.get().debrid.len(), 1);
+        assert!(!store.get().debrid_cleared);
+
+        // Non-destructive legacy payload with updatedAt: 0 may still update non-destructive fields
+        // without applying the destructive clear or advancing updated_at.
+        assert!(store.import_from_sync(&json!({
+            "allowExternalOverClearnet": true,
+            "debrid": [],
+            "debridCleared": true,
+            "updatedAt": 0
+        })));
+        assert!(store.get().allow_external_over_clearnet);
+        assert_eq!(store.get().debrid.len(), 1);
+        assert_eq!(store.get().debrid[0].api_key, "tb-keep-secret");
+        assert!(!store.get().debrid_cleared);
+        assert_eq!(store.get().updated_at, 1000);
+
+        // Even on an empty store, updatedAt: 0 must NOT persist incoming clear markers.
+        let empty_dir = tempfile::tempdir().expect("empty dir");
+        let empty_store = ExternalStore::open(empty_dir.path());
+        assert!(!empty_store.import_from_sync(&json!({
+            "debrid": [],
+            "indexers": [],
+            "debridCleared": true,
+            "indexersCleared": true,
+            "updatedAt": 0
+        })));
+        assert!(!empty_store.get().debrid_cleared);
+        assert!(!empty_store.get().indexers_cleared);
+
+        // Strictly newer valid timestamp (> 0 and > local_at) DOES apply the clear.
+        assert!(store.import_from_sync(&json!({
+            "debrid": [],
+            "indexers": [],
+            "debridCleared": true,
+            "indexersCleared": true,
+            "updatedAt": 1001
+        })));
+        assert!(store.get().debrid.is_empty());
+        assert!(store.get().debrid_cleared);
+        assert!(store.get().indexers.is_empty());
+        assert!(store.get().indexers_cleared);
+        assert_eq!(store.get().updated_at, 1001);
+    }
+
+    #[test]
+    fn write_atomic_0600_persists_cleanly_and_ignores_non_posix_chmod_errors() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("nested").join("external-providers.json");
+
+        write_atomic_0600(
+            &file,
+            "{\"debrid\":[{\"type\":\"torbox\",\"apiKey\":\"k1\"}]}\n",
+        )
+        .expect("initial atomic write");
+        write_atomic_0600(
+            &file,
+            "{\"debrid\":[{\"type\":\"torbox\",\"apiKey\":\"k2\"}]}\n",
+        )
+        .expect("overwrite atomic write");
+        let text = fs::read_to_string(&file).expect("read written file");
+        assert!(text.contains("\"k2\""));
+        assert!(!text.contains("\"k1\""));
+
+        // No leftover `.tmp.*` files remain after atomic rename.
+        let leftovers: Vec<_> = fs::read_dir(file.parent().expect("parent"))
+            .expect("read_dir")
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty());
+
+        #[cfg(unix)]
+        {
+            assert!(
+                ignore_non_posix_chmod_error(Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "EPERM on FUSE/FAT"
+                )))
+                .is_ok()
+            );
+            assert!(
+                ignore_non_posix_chmod_error(Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "ENOSYS on non-POSIX fs"
+                )))
+                .is_ok()
+            );
+            assert_eq!(
+                ignore_non_posix_chmod_error(Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "other io error"
+                )))
+                .expect_err("non-chmod error must propagate")
+                .kind(),
+                std::io::ErrorKind::InvalidInput
+            );
+        }
     }
 }

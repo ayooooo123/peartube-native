@@ -31,6 +31,7 @@ const sources = [
   { file: 'art-identify-reference.json', script: 'fixtures/gen/art-identify.mjs' },
   { file: 'blobs-reference.json', script: 'tests/js/blobs-fixtures.mjs', stdout: true },
   { file: 'cast-reference.json', script: 'tests/js/cast-fixtures.mjs', stdout: true },
+  { file: 'catalog-title-reference.json', script: 'fixtures/gen/catalog-title.mjs' },
   { file: 'control-wire-reference.json', script: 'fixtures/gen/control-wire.mjs', stdout: true },
   { file: 'hiverelay-reference.json', script: 'fixtures/gen/hiverelay.mjs' },
   { file: 'http-reference.json', script: 'fixtures/gen/http.mjs' },
@@ -38,6 +39,7 @@ const sources = [
   { file: 'js-reference.json', script: 'fixtures/gen/gen.mjs' },
   { file: 'resolution-reference.json', script: 'fixtures/gen/resolution.mjs' },
   { file: 'settings-reference.json', script: 'fixtures/gen/settings.mjs' },
+  { file: 'similar-reference.json', script: 'fixtures/gen/similar.mjs' },
   { file: 'soulseek-reference.json', script: 'fixtures/gen/soulseek.mjs' },
   { file: 'tags-reference.json', script: 'fixtures/gen/tags.mjs' }
 ]

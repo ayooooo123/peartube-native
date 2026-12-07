@@ -282,6 +282,7 @@ fn p2p_hit_to_candidate(hit: MagnetHit) -> (Candidate, CandidateExtra) {
         cached_providers: Vec::new(),
         indexers,
         provider_hint: String::new(),
+        headers: Vec::new(),
     };
     let extra = CandidateExtra {
         source_kind: "p2p-magnet".to_owned(),
@@ -343,6 +344,9 @@ pub fn merge_and_dedupe_sources(
             prev.cached_hint |= c.cached_hint;
             if prev.direct_url.is_empty() && !c.direct_url.is_empty() {
                 prev.direct_url = c.direct_url;
+            }
+            if prev.headers.is_empty() && !c.headers.is_empty() {
+                prev.headers = c.headers;
             }
             if let Some(prev_ex) = extra_by_key.get_mut(&key) {
                 merge_unique_strings(&mut prev_ex.trackers, extra.trackers);

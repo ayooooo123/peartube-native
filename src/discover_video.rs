@@ -28,14 +28,16 @@ use crate::discover_channels::{
 };
 use crate::discover_platforms::{
     DEFAULT_ODYSEE_API_BASE, DEFAULT_ODYSEE_SITE, DEFAULT_YT_API_BASE, DirectVideoResolution,
-    PlatformCreator, YT_ANDROID_UA, acquire_id_for, extract_chapters_from_description,
-    extract_youtube_video_id, fetch_odysee_channel_page, fetch_peertube_channel_page,
-    fetch_youtube_innertube_player, fetch_youtube_next_meta, parse_iso_ms,
-    parse_peertube_channel_path, parse_peertube_video_path, resolve_odysee_creator,
+    PlatformCreator, YT_ANDROID_UA, YoutubePlayerOptions, acquire_id_for,
+    extract_chapters_from_description, extract_youtube_video_id, fetch_odysee_channel_page,
+    fetch_peertube_channel_page, fetch_youtube_innertube_player_with_opts, fetch_youtube_next_meta,
+    parse_iso_ms, parse_peertube_channel_path, parse_peertube_video_path, resolve_odysee_creator,
     resolve_odysee_video, resolve_peertube_creator, resolve_peertube_video,
 };
 use crate::discover_storyboard::{Storyboard, YoutubeStoryboards};
-use crate::external::http_client::{HttpFetchOptions, RequestBody, http_fetch_bytes};
+use crate::external::http_client::{
+    HttpFetchOptions, RequestBody, http_fetch_bytes, sanitize_proxy_headers,
+};
 use crate::external::proxy::{ProxyBody, StreamProxyResponse};
 use crate::http::HttpError;
 use crate::identify::ubit_info;
@@ -45,7 +47,7 @@ use crate::virtual_webm::{
 };
 
 const TOKEN_TTL_MS: u64 = 4 * 60 * 60 * 1000;
-const YT_DIRECT_BYPASS_MS: u64 = 30 * 60 * 1000;
+const YT_DIRECT_BYPASS_MS: u64 = 5 * 60 * 1000;
 const MAX_STREAM_TOKENS: usize = 128;
 const MAX_SUB_TOKENS: usize = 128;
 const WEBM_VIDEO_ITAGS: &[u32] = &[315, 313, 308, 271, 303, 248, 302, 247, 244, 243, 242, 278];
@@ -216,7 +218,7 @@ impl Drop for HlsInflightGuard<'_> {
     }
 }
 
-struct HlsTsSession {
+pub(crate) struct HlsTsSession {
     active_playlist_url: String,
     audio_playlist_url: Option<String>,
     segments: Vec<HlsTsSegment>,
@@ -331,7 +333,7 @@ fn parse_client_byte_range(header: &str, total: u64) -> Option<(u64, u64)> {
 }
 
 impl HlsTsSession {
-    async fn create(
+    pub(crate) async fn create(
         playlist_url: String,
         mut audio_playlist_url: Option<String>,
         headers: Vec<(String, String)>,
@@ -1058,7 +1060,11 @@ impl HlsTsSession {
         }
     }
 
-    fn serve(self: Arc<Self>, method: &Method, range_header: Option<&str>) -> StreamProxyResponse {
+    pub(crate) fn serve(
+        self: Arc<Self>,
+        method: &Method,
+        range_header: Option<&str>,
+    ) -> StreamProxyResponse {
         if self.is_live {
             if *method == Method::HEAD {
                 return StreamProxyResponse {
@@ -1745,21 +1751,9 @@ fn remove_header(headers: &mut Vec<(String, String)>, name: &str) {
     headers.retain(|(k, _)| !k.eq_ignore_ascii_case(name));
 }
 
+/// A ubit format's request headers, cut down to the proxy allowlist (`sanitizeProxyHeaders(f.headers)`).
 fn parse_format_headers(f: &Value) -> Vec<(String, String)> {
-    let Some(obj) = f.get("headers").and_then(Value::as_object) else {
-        return Vec::new();
-    };
-    let mut out = Vec::with_capacity(obj.len());
-    for (k, v) in obj {
-        if let Some(val) = v.as_str() {
-            let key = k.trim();
-            let val = val.trim();
-            if !key.is_empty() && !val.is_empty() {
-                upsert_header(&mut out, key, val.to_owned());
-            }
-        }
-    }
-    out
+    sanitize_proxy_headers(f.get("headers"))
 }
 
 fn extract_clen_from_url(raw_url: &str) -> Option<u64> {
@@ -2317,10 +2311,15 @@ impl DiscoverVideo {
     ) -> Option<Arc<Storyboard>> {
         let video_id = extract_youtube_video_id(raw_url)?;
         let register_thumb = |u: &str| ops.register_thumb(u);
-        let player = fetch_youtube_innertube_player(
+        let player = fetch_youtube_innertube_player_with_opts(
             &video_id,
             &self.config.youtube_api_base,
             self.config.allow_private_urls,
+            YoutubePlayerOptions {
+                force_refresh: false,
+                require_streams: false,
+                prefer_seekable: false,
+            },
         );
         self.storyboards
             .lookup(&video_id, player, &register_thumb)
@@ -2447,7 +2446,12 @@ impl DiscoverVideo {
             .and_then(Value::as_array)
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        let headers = vec![("user-agent".to_owned(), YT_ANDROID_UA.to_owned())];
+        let yt_ua = player_data
+            .get("_ytUserAgent")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(YT_ANDROID_UA);
+        let headers = vec![("user-agent".to_owned(), yt_ua.to_owned())];
 
         let best_audio_webm = WEBM_AUDIO_ITAGS.iter().find_map(|&itag| {
             let cands: Vec<&Value> = adaptive
@@ -3040,10 +3044,15 @@ impl DiscoverVideo {
             .ok_or_else(|| HttpError::new(400, "Could not find a YouTube video ID in that link"))?;
         let register_thumb = |u: &str| ops.register_thumb(u);
         let (player_res, mut next_meta) = tokio::join!(
-            fetch_youtube_innertube_player(
+            fetch_youtube_innertube_player_with_opts(
                 &video_id,
                 &self.config.youtube_api_base,
-                self.config.allow_private_urls
+                self.config.allow_private_urls,
+                YoutubePlayerOptions {
+                    force_refresh: false,
+                    require_streams: true,
+                    prefer_seekable: true,
+                }
             ),
             fetch_youtube_next_meta(
                 &video_id,
@@ -3622,23 +3631,17 @@ impl DiscoverVideo {
                 return Ok(json!({ "storyboard": storyboard.map(|s| s.to_json()) }));
             }
             let can_ubit_fallback = self.youtube_ubit_fallback_enabled();
-            let custom_yt_origin = self.config.youtube_api_base != DEFAULT_YT_API_BASE;
-            // Raw ANDROID InnerTube URLs without a PoToken return HTTP 403 past ~10 MB;
-            // prefer ubit on real youtube.com so full-length playback and seeking never stall.
-            if !custom_yt_origin
-                && can_ubit_fallback
-                && let Ok(watched) = self
-                    .watch_via_ubit(&raw_url, "youtube", &quality, audio_only, ops)
-                    .await
-            {
-                return Ok(watched);
-            }
             if can_ubit_fallback {
                 let failed_at = self.yt_direct_failed_at.load(Ordering::Acquire);
                 if failed_at > 0 && now_ms().saturating_sub(failed_at) < YT_DIRECT_BYPASS_MS {
-                    return self
+                    if let Ok(watched) = self
                         .watch_via_ubit(&raw_url, "youtube", &quality, audio_only, ops)
-                        .await;
+                        .await
+                    {
+                        return Ok(watched);
+                    }
+                    // Clear stale bypass when ubit fails so direct InnerTube can recover.
+                    self.yt_direct_failed_at.store(0, Ordering::Release);
                 }
             }
             return match self
@@ -3648,10 +3651,18 @@ impl DiscoverVideo {
                 Ok(watched) => Ok(watched),
                 Err(err) => {
                     if can_ubit_fallback && err.status() != 400 {
-                        self.yt_direct_failed_at.store(now_ms(), Ordering::Release);
-                        return self
+                        match self
                             .watch_via_ubit(&raw_url, "youtube", &quality, audio_only, ops)
-                            .await;
+                            .await
+                        {
+                            Ok(watched) => {
+                                self.yt_direct_failed_at.store(now_ms(), Ordering::Release);
+                                return Ok(watched);
+                            }
+                            Err(_) => {
+                                self.yt_direct_failed_at.store(0, Ordering::Release);
+                            }
+                        }
                     }
                     Err(err)
                 }
@@ -4214,8 +4225,11 @@ impl DiscoverVideo {
             let yt_failed_at = Arc::clone(&yt_failed_at);
             let ubit_target = ubit_target.clone();
             Box::pin(async move {
-                let use_ubit =
-                    from_ubit || (can_ubit_fallback && yt_failed_at.load(Ordering::Acquire) > 0);
+                let failed_at = yt_failed_at.load(Ordering::Acquire);
+                let use_ubit = from_ubit
+                    || (can_ubit_fallback
+                        && failed_at > 0
+                        && now_ms().saturating_sub(failed_at) < YT_DIRECT_BYPASS_MS);
                 let fmts_owned: Vec<Value> = if use_ubit {
                     let info =
                         ubit_info(&ubit_bin, &ubit_target, &ubit_cfg, Duration::from_secs(25))
@@ -4228,9 +4242,18 @@ impl DiscoverVideo {
                         .cloned()
                         .unwrap_or_default()
                 } else {
-                    let data = fetch_youtube_innertube_player(&vid, &api_base, allow_priv)
-                        .await
-                        .map_err(|e| VirtualWebmError::new(e.status(), e.message()))?;
+                    let data = fetch_youtube_innertube_player_with_opts(
+                        &vid,
+                        &api_base,
+                        allow_priv,
+                        YoutubePlayerOptions {
+                            force_refresh: true,
+                            require_streams: true,
+                            prefer_seekable: true,
+                        },
+                    )
+                    .await
+                    .map_err(|e| VirtualWebmError::new(e.status(), e.message()))?;
                     data.pointer("/streamingData/adaptiveFormats")
                         .and_then(Value::as_array)
                         .cloned()
@@ -5987,10 +6010,17 @@ mod tests {
                     .iter()
                     .any(|(k, v)| k == "origin" && v == "https://www.youtube.com")
             );
-            assert!(
-                headers
-                    .iter()
-                    .any(|(k, v)| k == "x-test" && v == "video-hdr")
+            // Only the allowed request headers are forwarded, so `X-Test` stops here.
+            assert!(!headers.iter().any(|(k, _)| k == "x-test"));
+            assert_eq!(
+                headers,
+                vec![
+                    (
+                        "user-agent".to_owned(),
+                        "com.google.ios.youtube/19.29.1".to_owned()
+                    ),
+                    ("origin".to_owned(), "https://www.youtube.com".to_owned()),
+                ]
             );
         }
         let k720 = find_kind("720p");
@@ -6323,6 +6353,127 @@ mod tests {
             .count();
         assert_eq!(vid_pkts, 4);
         assert_eq!(aud_pkts, 4);
+
+        srv.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn youtube_watch_does_not_latch_bypass_when_ubit_also_fails() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+        let allow_ok = Arc::new(AtomicBool::new(false));
+        let innertube_hits = Arc::new(AtomicUsize::new(0));
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let base = format!("http://127.0.0.1:{port}");
+        let ok_srv = Arc::clone(&allow_ok);
+        let hits_srv = Arc::clone(&innertube_hits);
+        let base_srv = base.clone();
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let ok_conn = Arc::clone(&ok_srv);
+                let hits_conn = Arc::clone(&hits_srv);
+                let base_conn = base_srv.clone();
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let ok_req = Arc::clone(&ok_conn);
+                        let hits_req = Arc::clone(&hits_conn);
+                        let base_req = base_conn.clone();
+                        async move {
+                            let path = req.uri().path().to_owned();
+                            if path == "/youtubei/v1/player" {
+                                hits_req.fetch_add(1, Ordering::SeqCst);
+                                if !ok_req.load(Ordering::SeqCst) {
+                                    return Ok::<_, std::convert::Infallible>(
+                                        Response::builder()
+                                            .status(StatusCode::FORBIDDEN)
+                                            .body(Full::new(Bytes::from_static(b"bot gate")))
+                                            .expect("resp"),
+                                    );
+                                }
+                                let body = json!({
+                                    "playabilityStatus": { "status": "OK" },
+                                    "videoDetails": {
+                                        "videoId": "recov123456",
+                                        "title": "Recovered Video",
+                                        "author": "Test Creator",
+                                        "lengthSeconds": "120"
+                                    },
+                                    "streamingData": {
+                                        "formats": [{
+                                            "itag": 18,
+                                            "qualityLabel": "360p",
+                                            "height": 360,
+                                            "mimeType": "video/mp4; codecs=\"avc1.42001E, mp4a.40.2\"",
+                                            "url": format!("{base_req}/mux360.mp4")
+                                        }]
+                                    }
+                                });
+                                return Ok(Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("content-type", "application/json")
+                                    .body(Full::new(Bytes::from(body.to_string())))
+                                    .expect("resp"));
+                            }
+                            Ok(Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "application/json")
+                                .body(Full::new(Bytes::from_static(b"{}")))
+                                .expect("resp"))
+                        }
+                    });
+                    let _ = http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let fail_ubit = tmp.path().join("fail-ubit.sh");
+        std::fs::write(&fail_ubit, "#!/bin/sh\necho 'bot check' >&2\nexit 1\n")
+            .expect("write script");
+        std::fs::set_permissions(&fail_ubit, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod");
+
+        let mut cfg = DiscoverVideoConfig::new(true);
+        cfg.youtube_api_base = base.clone();
+        cfg.ubit_bin = fail_ubit.to_string_lossy().into_owned();
+        let dv = DiscoverVideo::new(cfg);
+
+        // Both InnerTube and ubit fail -> must NOT poison yt_direct_failed_at.
+        let err = tokio::time::timeout(
+            Duration::from_secs(5),
+            dv.watch(
+                json!({ "url": "https://www.youtube.com/watch?v=recov123456" }),
+                &DummyOps,
+            ),
+        )
+        .await
+        .expect("w1 timeout");
+        assert!(err.is_err());
+        assert_eq!(dv.yt_direct_failed_at.load(Ordering::Acquire), 0);
+
+        // Next call recovers directly via InnerTube without waiting for a cooldown.
+        allow_ok.store(true, Ordering::SeqCst);
+        let ok = tokio::time::timeout(
+            Duration::from_secs(5),
+            dv.watch(
+                json!({ "url": "https://www.youtube.com/watch?v=recov123456" }),
+                &DummyOps,
+            ),
+        )
+        .await
+        .expect("w2 timeout")
+        .expect("watch should recover");
+        assert_eq!(ok["title"], "Recovered Video");
+        assert_eq!(innertube_hits.load(Ordering::SeqCst), 2);
 
         srv.abort();
     }

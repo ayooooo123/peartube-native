@@ -38,6 +38,7 @@ use crate::discover_video::{
     DiscoverCreatorOps, DiscoverVideo, DiscoverVideoConfig, FollowedCreatorInfo,
     StreamTokenMetadata,
 };
+use crate::external::http_client::BROWSER_UA;
 use crate::external::proxy::StreamProxyResponse;
 use crate::http::{DiscoverBridge, HttpError};
 use crate::identify::ubit_info;
@@ -60,7 +61,6 @@ const THUMB_MAX_BYTES: usize = 4 * 1024 * 1024;
 const THUMB_URLS_MAX: usize = 2048;
 const THUMB_CACHE_MAX: usize = 512;
 const THUMB_ACCEPT: &str = "image/webp,image/png,image/jpeg,image/gif,*/*;q=0.8";
-const BROWSER_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
 
 pub(crate) fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
     if bytes.len() >= 8 && &bytes[..8] == b"\x89PNG\r\n\x1a\n" {

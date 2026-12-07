@@ -35,6 +35,8 @@ struct Seen {
     sheet_requests: Mutex<Vec<String>>,
     /// While set, a player request gets the 403 of the bot gate.
     player_refused: AtomicBool,
+    /// While set, a player reply omits `streamingData` so only metadata and storyboards return.
+    player_omit_streams: AtomicBool,
     /// How long the stand-in holds a player reply, in milliseconds.
     player_delay_ms: AtomicU64,
 }
@@ -159,8 +161,17 @@ async fn answer(
         }
         let delay = Duration::from_millis(seen.player_delay_ms.load(Ordering::SeqCst));
         tokio::time::sleep(delay).await;
-        let player = player_reply(&base).to_string();
-        return Ok(reply(StatusCode::OK, "application/json", player));
+        let mut player = player_reply(&base);
+        if seen.player_omit_streams.load(Ordering::SeqCst)
+            && let Some(obj) = player.as_object_mut()
+        {
+            obj.remove("streamingData");
+        }
+        return Ok(reply(
+            StatusCode::OK,
+            "application/json",
+            player.to_string(),
+        ));
     }
     if path == "/youtubei/v1/next" {
         return Ok(reply(StatusCode::OK, "application/json", "{}"));
@@ -357,9 +368,8 @@ async fn youtube_watch_returns_a_storyboard_whose_sheets_are_private_thumb_token
     );
 }
 
-/// The app reaches ubit first on real YouTube. This engine cannot do that against a stand-in
-/// server, so the test reaches ubit through the 30 minutes in which the engine sets InnerTube
-/// aside after a refused player request.
+/// Reaches ubit through the 5-minute bypass window in which the engine sets InnerTube aside
+/// after a refused player request.
 #[cfg(unix)]
 #[tokio::test]
 async fn ubit_watch_replies_at_once_and_a_storyboard_only_follow_up_brings_the_frames() {
@@ -554,4 +564,24 @@ async fn ipc_storyboard_egress_is_checked_against_the_privacy_modes_at_request_t
         !sheets_of(&again).is_empty(),
         "the storyboardOnly follow-up answers once the mode is off"
     );
+}
+
+#[tokio::test]
+async fn storyboard_only_accepts_streamless_player_reply() {
+    let youtube = FakeYoutube::start().await;
+    youtube
+        .seen
+        .player_omit_streams
+        .store(true, Ordering::SeqCst);
+    let storage = tempfile::tempdir().expect("a temporary storage directory");
+    let discover = host(storage.path(), &youtube, "");
+
+    let reply = watch(
+        &discover,
+        json!({ "url": VIDEO_URL, "storyboardOnly": true }),
+    )
+    .await;
+    assert_eq!(reply["storyboard"]["width"], 160);
+    assert_eq!(sheets_of(&reply).len(), 3);
+    assert_eq!(youtube.player_requests(), 1);
 }

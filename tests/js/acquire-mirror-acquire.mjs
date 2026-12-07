@@ -90,6 +90,8 @@ function makeNode () {
     },
     async append (op) {
       calls.push({ method: 'append', op })
+      const refused = globalThis.__appendErrors.shift()
+      if (refused) throw new Error(refused)
     },
     async dropStore (name) {
       calls.push({ method: 'dropStore', name })
@@ -103,6 +105,7 @@ const reset = () => {
   httpStub.reset()
   globalThis.__pages = []
   globalThis.__nodePlan = []
+  globalThis.__appendErrors = []
 }
 
 async function settle (acquirer) {
@@ -220,6 +223,36 @@ for (const [name, setup, body] of [
     node.calls.push({ method: 'cancel', result: acquirer.cancel('bbbbbbbb-0000-4000-8000-000000000002') })
     node.calls.push({ method: 'cancel', result: acquirer.cancel('nope') })
     node.calls.push({ method: 'get', result: acquirer.get('bbbbbbbb-0000-4000-8000-000000000002') })
+  }],
+  // A failed announce waits (15 s for a locked vault, else 3 s) and kick() ends the wait. The saved retryAt is
+  // from an earlier process: the reload drops it, or the job would not run at startup.
+  ['announce-retry', () => {
+    seed([{
+      jobId: 'dddddddd-0000-4000-8000-000000000003',
+      id: 'imdb:tt5555555',
+      title: 'Held',
+      plugin: 'http-acquire',
+      channel: false,
+      private: false,
+      status: 'announcing',
+      created: NOW,
+      store: 'video:held',
+      source: null,
+      total: 4,
+      bytes: 4,
+      announce: { type: 'announce', id: 'imdb:tt5555555', title: 'Held', size: 4, sha256: 'b'.repeat(64), blobs: 'CCCC', blob: { blockOffset: 0, blockLength: 1, byteOffset: 0, byteLength: 4 } },
+      hashState: null,
+      hashBytes: 0,
+      retryAt: NOW + 60_000
+    }])
+    globalThis.__appendErrors.push('Vault is locked', 'Channel is not writable')
+  }, async (node, acquirer) => {
+    for (let i = 0; i < 2; i++) {
+      await new Promise(resolve => setTimeout(resolve, 0))
+      node.calls.push({ method: 'list', result: acquirer.list() })
+      node.calls.push({ method: 'saved', result: JSON.parse(fsStub.readFileSync('/work/jobs.json')) })
+      acquirer.kick()
+    }
   }]
 ]) traces[name] = Object.fromEntries([await scenario(name, setup, body)])[name]
 

@@ -1,6 +1,6 @@
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -216,8 +216,10 @@ async fn meta_read_endpoints_card_detail_list_search_and_art() {
     .await;
     assert_eq!(missing_card.status, StatusCode::NOT_FOUND);
 
+    // A text that is no metadata id names no card: the app answers its route miss, not a 400.
     let bad_card = send_req(addr, Method::GET, "/v1/meta/card/not-valid-id", &[], None).await;
-    assert_eq!(bad_card.status, StatusCode::BAD_REQUEST);
+    assert_eq!(bad_card.status, StatusCode::NOT_FOUND);
+    assert_eq!(bad_card.json(), json!({ "error": "not found" }));
 
     // Detail: valid & invalid
     let res = send_req(
@@ -239,6 +241,8 @@ async fn meta_read_endpoints_card_detail_list_search_and_art() {
 
     let bad_detail = send_req(addr, Method::GET, "/v1/meta/detail/bad%ZZ", &[], None).await;
     assert_eq!(bad_detail.status, StatusCode::BAD_REQUEST);
+    let no_detail = send_req(addr, Method::GET, "/v1/meta/detail/not-valid-id", &[], None).await;
+    assert_eq!(no_detail.status, StatusCode::NOT_FOUND);
 
     // List
     let res = send_req(addr, Method::GET, "/v1/meta/list/movie/popular", &[], None).await;
@@ -917,4 +921,515 @@ async fn post_meta_cache_persists_art_merges_card_and_serves_http() {
     let persisted_art = meta.get_art(&poster_hash).await.expect("persisted art");
     assert_eq!(persisted_art.bytes, poster_bytes);
     let _ = reopened.close().await;
+}
+
+async fn get(addr: SocketAddr, path: &str) -> Resp {
+    send_req(addr, Method::GET, path, &[], None).await
+}
+
+/// A clearnet art lookup that records each call as `<kind>:<tt>`.
+fn recording_lookup(
+    calls: &Arc<Mutex<Vec<String>>>,
+    kind: &'static str,
+    answer: fn(&str) -> Option<String>,
+) -> ArtLookup {
+    let calls = calls.clone();
+    Arc::new(move |tt: String| {
+        let calls = calls.clone();
+        Box::pin(async move {
+            calls
+                .lock()
+                .expect("calls lock")
+                .push(format!("{kind}:{tt}"));
+            answer(&tt)
+        })
+    })
+}
+
+/// A `200` answer that carries the P2P art, with the headers that the app sends.
+#[track_caller]
+fn assert_p2p_art(res: &Resp, bytes: &[u8], hash: &str) {
+    assert_eq!(res.status, StatusCode::OK);
+    assert_eq!(res.body.as_ref(), bytes);
+    assert_eq!(res.header("etag"), Some(format!("\"{hash}\"").as_str()));
+    assert_eq!(res.header("content-type"), Some("image/webp"));
+    assert_eq!(res.header("cache-control"), Some("public, max-age=86400"));
+    assert_eq!(res.header("x-content-type-options"), Some("nosniff"));
+}
+
+/// A `302` answer to `location` with no body.
+#[track_caller]
+fn assert_art_redirect(res: &Resp, location: &str, cache_control: &str) {
+    assert_eq!(res.status, StatusCode::FOUND);
+    assert_eq!(res.header("location"), Some(location));
+    assert_eq!(res.header("cache-control"), Some(cache_control));
+    assert!(res.body.is_empty());
+}
+
+/// An answer for a title that has no art: `status`, no body and no redirect.
+#[track_caller]
+fn assert_no_art(res: &Resp, status: StatusCode) {
+    assert_eq!(res.status, status);
+    assert_eq!(res.header("location"), None);
+    assert!(res.body.is_empty());
+}
+
+/// The title art routes of app #728. Each expected answer is the app's own answer to the same
+/// request, measured on the app at `JS_REF` with the same art bytes, card and lookups.
+#[tokio::test]
+async fn title_art_takes_a_hash_hint_and_redirects_in_privacy_mode() {
+    const CLEARNET_POSTER: &str = "https://images.metahub.space/poster/small/tt0999999/img";
+    const CLEARNET_CACHE: &str = "max-age=86400";
+    const P2P_CACHE: &str = "public, max-age=86400";
+
+    let dir = TempDir::new().expect("tempdir");
+    let node = open_test_node(&dir, false).await;
+    let meta = node.meta().clone();
+
+    // The card names a poster and no backdrop. The title has no detail.
+    let poster_bytes = make_webp(200, 300, 0x33);
+    let poster_hash = tokio::time::timeout(LIMIT, async {
+        let ch = meta
+            .create_channel(Some("Art"))
+            .await
+            .expect("create channel");
+        let poster = meta
+            .put_art(&ch.key, &poster_bytes, Some("image/webp"), 200, 300)
+            .await
+            .expect("put poster");
+        meta.put_card(
+            &ch.key,
+            MetaCard {
+                id: "imdb:tt0133093".into(),
+                kind: "movie".into(),
+                title: "The Matrix".into(),
+                subtitle: String::new(),
+                year: 1999,
+                rating_x10: 87,
+                genres: Vec::new(),
+                runtime_min: 136,
+                thumb_hash: Vec::new(),
+                poster_hash: poster.hash.clone(),
+                backdrop_hash: String::new(),
+                updated_at: 1_700_000_000_000,
+            },
+        )
+        .await
+        .expect("put card");
+        poster.hash
+    })
+    .await
+    .expect("setup timed out");
+    // The app computes this hash for the same bytes.
+    assert_eq!(
+        poster_hash,
+        "d6da8d5d17898c4b80dc86da6b8aadd83e2c1fd1f3627f6ec5c8c462288f31c2"
+    );
+
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let options = Options {
+        poster: Some(recording_lookup(&calls, "poster", |tt| {
+            Some(format!(
+                "https://images.metahub.space/poster/small/{tt}/img"
+            ))
+        })),
+        backdrop: Some(recording_lookup(&calls, "backdrop", |tt| {
+            Some(format!(
+                "https://images.metahub.space/background/medium/{tt}/img"
+            ))
+        })),
+        logo: Some(recording_lookup(&calls, "logo", |tt| {
+            (tt != "tt0000002")
+                .then(|| format!("https://images.metahub.space/logo/medium/{tt}/img"))
+        })),
+        ..Options::default()
+    };
+    let server = bind_api(options, node.clone()).await;
+    let addr = server.addr();
+    let seen = || calls.lock().expect("calls lock").clone();
+    let held = format!("/v1/art/{poster_hash}");
+    let not_held = "9".repeat(64);
+    let upper = poster_hash.to_ascii_uppercase();
+
+    // A hash hint that this device holds: the bytes, with no card and no clearnet call.
+    let res = get(addr, &format!("/v1/poster/tt0999999?hash={poster_hash}")).await;
+    assert_p2p_art(&res, &poster_bytes, &poster_hash);
+    assert!(seen().is_empty());
+
+    // A hint that this device does not hold, or that is not lower-case hex: the clearnet art.
+    let res = get(addr, &format!("/v1/poster/tt0999999?hash={not_held}")).await;
+    assert_art_redirect(&res, CLEARNET_POSTER, CLEARNET_CACHE);
+    let res = get(addr, &format!("/v1/poster/tt0999999?hash={upper}")).await;
+    assert_art_redirect(&res, CLEARNET_POSTER, CLEARNET_CACHE);
+
+    // A card names no logo: the clearnet lookup answers, or the title has no logo.
+    let res = get(addr, "/v1/logo/tt0133093").await;
+    assert_art_redirect(
+        &res,
+        "https://images.metahub.space/logo/medium/tt0133093/img",
+        CLEARNET_CACHE,
+    );
+    let res = get(addr, "/v1/logo/tt0000002").await;
+    assert_no_art(&res, StatusCode::NOT_FOUND);
+    // `?optional=1` asks for `204` in place of `404`. Only the value `1` counts.
+    let res = get(addr, "/v1/logo/tt0000002?optional=1").await;
+    assert_no_art(&res, StatusCode::NO_CONTENT);
+    let res = get(addr, "/v1/logo/tt0000002?optional=true").await;
+    assert_no_art(&res, StatusCode::NOT_FOUND);
+    let clearnet_calls = [
+        "poster:tt0999999",
+        "poster:tt0999999",
+        "logo:tt0133093",
+        "logo:tt0000002",
+        "logo:tt0000002",
+        "logo:tt0000002",
+    ];
+    assert_eq!(seen(), clearnet_calls);
+
+    // A logo hint that this device holds, a backdrop for a card that names only a poster, and
+    // `?optional=1` on a hit: the P2P bytes, with no clearnet call.
+    let res = get(addr, &format!("/v1/logo/tt0133093?hash={poster_hash}")).await;
+    assert_p2p_art(&res, &poster_bytes, &poster_hash);
+    let res = get(addr, "/v1/backdrop/tt0133093").await;
+    assert_p2p_art(&res, &poster_bytes, &poster_hash);
+    let res = get(addr, "/v1/poster/tt0133093?optional=1").await;
+    assert_p2p_art(&res, &poster_bytes, &poster_hash);
+    assert_eq!(seen(), clearnet_calls);
+
+    // Privacy mode: the answer is the art's own `/v1/art` address, which waits for the peers.
+    meta.set_p2p_only(true);
+    let res = get(addr, "/v1/poster/tt0133093").await;
+    assert_art_redirect(&res, &held, P2P_CACHE);
+    let res = get(addr, "/v1/backdrop/tt0133093").await;
+    assert_art_redirect(&res, &held, P2P_CACHE);
+    // A hint needs no card, and this device does not have to hold its bytes.
+    let res = get(addr, &format!("/v1/poster/tt0999999?hash={poster_hash}")).await;
+    assert_art_redirect(&res, &held, P2P_CACHE);
+    let res = get(addr, &format!("/v1/poster/tt0999999?hash={not_held}")).await;
+    assert_art_redirect(&res, &format!("/v1/art/{not_held}"), P2P_CACHE);
+    let res = get(addr, &format!("/v1/logo/tt0133093?hash={poster_hash}")).await;
+    assert_art_redirect(&res, &held, P2P_CACHE);
+    // No hash is known: `404`, or `204` with `?optional=1`.
+    let res = get(addr, "/v1/poster/tt0999999").await;
+    assert_no_art(&res, StatusCode::NOT_FOUND);
+    let res = get(addr, "/v1/poster/tt0999999?optional=1").await;
+    assert_no_art(&res, StatusCode::NO_CONTENT);
+    let res = get(addr, "/v1/logo/tt0133093").await;
+    assert_no_art(&res, StatusCode::NOT_FOUND);
+    let res = get(addr, "/v1/logo/tt0133093?optional=1").await;
+    assert_no_art(&res, StatusCode::NO_CONTENT);
+    let res = get(
+        addr,
+        &format!("/v1/poster/tt0999999?hash={upper}&optional=1"),
+    )
+    .await;
+    assert_no_art(&res, StatusCode::NO_CONTENT);
+    // Privacy mode never asks the clearnet.
+    assert_eq!(seen(), clearnet_calls);
+
+    // With privacy mode off again, the clearnet lookup answers.
+    meta.set_p2p_only(false);
+    let res = get(addr, "/v1/poster/tt0999999").await;
+    assert_art_redirect(&res, CLEARNET_POSTER, CLEARNET_CACHE);
+    assert_eq!(seen().len(), clearnet_calls.len() + 1);
+
+    close_all(server, node).await;
+}
+
+/// Opens a node whose detail cache keeps at most `max` records.
+async fn open_detail_cache_node(dir: &TempDir, max: u64) -> Arc<CoreNode> {
+    tokio::time::timeout(LIMIT, async {
+        create_node(json!({
+            "storage": dir.path().display().to_string(),
+            "bootstrap": [],
+            "privateRouting": false,
+            "detailCacheMax": max,
+        }))
+        .await
+        .expect("open CoreNode")
+    })
+    .await
+    .expect("create_node timed out")
+}
+
+/// `POST /v1/meta/cache` with the owner token of the detail cache test.
+async fn post_cache(addr: SocketAddr, body: Value) -> Resp {
+    send_req(
+        addr,
+        Method::POST,
+        "/v1/meta/cache",
+        &[("authorization", "Bearer detail-secret")],
+        Some(body),
+    )
+    .await
+}
+
+/// Takes the clock value `updatedAt` out of a serialized detail and returns it.
+fn take_updated_at(detail: &mut Value) -> u64 {
+    detail
+        .as_object_mut()
+        .and_then(|fields| fields.remove("updatedAt"))
+        .and_then(|at| at.as_u64())
+        .unwrap_or(0)
+}
+
+/// Checks the `200` answer of a `POST /v1/meta/cache` that wrote only a detail.
+#[track_caller]
+fn assert_cached_detail(res: &Resp, id: &str, detail: &Value) {
+    assert_eq!(res.status, StatusCode::OK);
+    let mut body = res.json();
+    assert!(take_updated_at(&mut body["detail"]) > 0);
+    assert_eq!(
+        body,
+        json!({
+            "cached": true,
+            "id": id,
+            "posterHash": "",
+            "posterUrl": null,
+            "backdropHash": "",
+            "backdropUrl": null,
+            "card": null,
+            "detail": detail,
+        })
+    );
+}
+
+/// Checks the `200` answer of a `GET /v1/meta/detail/<id>`.
+#[track_caller]
+fn assert_detail(res: &Resp, detail: &Value) {
+    assert_eq!(res.status, StatusCode::OK);
+    let mut body = res.json();
+    assert!(take_updated_at(&mut body) > 0);
+    assert_eq!(&body, detail);
+}
+
+/// Checks an error answer: `status` with the body `{"error": message}`.
+#[track_caller]
+fn assert_error(res: &Resp, status: StatusCode, message: &str) {
+    assert_eq!(res.status, status);
+    assert_eq!(res.json(), json!({ "error": message }));
+}
+
+/// A serialized cached detail that has only a synopsis and one cast member.
+fn sparse_detail(id: &str, synopsis: &str, actor: &str) -> Value {
+    json!({
+        "id": id,
+        "synopsis": synopsis,
+        "cast": [actor],
+        "directors": [],
+        "tags": [],
+        "backdropHash": "",
+        "items": [],
+        "externalIds": [],
+        "backdropUrl": null,
+        "source": "local-cache",
+    })
+}
+
+/// `detail` in `POST /v1/meta/cache` (app #723). Each expected answer is the app's own answer to
+/// the same request in the same order, measured on the app at `JS_REF`. The model is the app
+/// test "disk detail-cache persists across restart, enforces LRU eviction, and yields to signed
+/// Autobee catalogs".
+#[tokio::test]
+async fn post_meta_cache_detail_merges_evicts_persists_and_yields_to_a_signed_catalog() {
+    const MATRIX: &str = "/v1/meta/detail/imdb:tt0133093";
+    const REQUIRED: &str = "posterBase64, backdropBase64, title, or detail is required";
+
+    let dir = TempDir::new().expect("tempdir");
+    let node = open_detail_cache_node(&dir, 2).await;
+    let options = Options {
+        api_token: Some("detail-secret".to_owned()),
+        ..Options::default()
+    };
+    let server = bind_api(options, node.clone()).await;
+    let addr = server.addr();
+
+    // 1. A detail with no title and no art: the detail is cached and no card is made.
+    let res = post_cache(
+        addr,
+        json!({
+            "id": "imdb:tt0133093",
+            "detail": {
+                "synopsis": "Cached Matrix synopsis.",
+                "cast": ["Keanu Reeves"],
+                "directors": ["Lana Wachowski"],
+                "tags": ["Sci-Fi"],
+                "items": [{
+                    "label": "Feature",
+                    "subId": "imdb:tt0133093:s01e01",
+                    "season": 1,
+                    "number": 1,
+                    "runtimeMin": 136,
+                }],
+                "externalIds": [{ "key": "imdb", "value": "tt0133093" }],
+            },
+        }),
+    )
+    .await;
+    let mut matrix = json!({
+        "id": "imdb:tt0133093",
+        "synopsis": "Cached Matrix synopsis.",
+        "cast": ["Keanu Reeves"],
+        "directors": ["Lana Wachowski"],
+        "tags": ["Sci-Fi"],
+        "backdropHash": "",
+        "items": [{
+            "label": "Feature",
+            "subId": "imdb:tt0133093:s01e01",
+            "season": 1,
+            "number": 1,
+            "runtimeMin": 136,
+        }],
+        "externalIds": [{ "key": "imdb", "value": "tt0133093" }],
+        "backdropUrl": null,
+        "source": "local-cache",
+    });
+    assert_cached_detail(&res, "imdb:tt0133093", &matrix);
+    let res = get(addr, "/v1/meta/card/imdb:tt0133093").await;
+    assert_error(&res, StatusCode::NOT_FOUND, "not found");
+    assert_detail(&get(addr, MATRIX).await, &matrix);
+
+    // 2. A second write merges: an empty field keeps the cached value, and the backdrop hash is
+    //    stored in lower case. The id can come without its `imdb:` prefix.
+    let backdrop = "ab".repeat(32);
+    let res = post_cache(
+        addr,
+        json!({
+            "id": "tt0133093",
+            "detail": {
+                "tags": ["Classic"],
+                "backdropHash": backdrop.to_ascii_uppercase(),
+                "synopsis": "   ",
+                "cast": [],
+            },
+        }),
+    )
+    .await;
+    matrix["tags"] = json!(["Classic"]);
+    matrix["backdropHash"] = json!(backdrop);
+    matrix["backdropUrl"] = json!(format!("/v1/art/{backdrop}"));
+    assert_cached_detail(&res, "imdb:tt0133093", &matrix);
+
+    // 3. The cache holds two details. A third write removes the detail that was read or written
+    //    longest ago.
+    let blade_runner = sparse_detail(
+        "imdb:tt0083658",
+        "Cached Blade Runner synopsis.",
+        "Harrison Ford",
+    );
+    let res = post_cache(
+        addr,
+        json!({
+            "id": "imdb:tt0083658",
+            "detail": { "synopsis": "Cached Blade Runner synopsis.", "cast": ["Harrison Ford"] },
+        }),
+    )
+    .await;
+    assert_cached_detail(&res, "imdb:tt0083658", &blade_runner);
+    assert_detail(&get(addr, MATRIX).await, &matrix);
+    let breaking_bad = sparse_detail(
+        "imdb:tt0903747",
+        "Cached Breaking Bad synopsis.",
+        "Bryan Cranston",
+    );
+    let res = post_cache(
+        addr,
+        json!({
+            "id": "imdb:tt0903747",
+            "detail": { "synopsis": "Cached Breaking Bad synopsis.", "cast": ["Bryan Cranston"] },
+        }),
+    )
+    .await;
+    assert_cached_detail(&res, "imdb:tt0903747", &breaking_bad);
+    let res = get(addr, "/v1/meta/detail/imdb:tt0083658").await;
+    assert_error(&res, StatusCode::NOT_FOUND, "not found");
+    assert_detail(&get(addr, MATRIX).await, &matrix);
+    let res = get(addr, "/v1/meta/detail/imdb:tt0903747").await;
+    assert_detail(&res, &breaking_bad);
+
+    // 4. Rejected writes.
+    let crowd: Vec<String> = (0..80).map(|i| format!("Actor {i}")).collect();
+    let res = post_cache(
+        addr,
+        json!({ "id": "imdb:tt0133093", "detail": { "cast": crowd } }),
+    )
+    .await;
+    assert_error(&res, StatusCode::BAD_REQUEST, "Array exceeds max 64 items");
+    // A `detail` that is not an object does not count as a detail.
+    let res = post_cache(addr, json!({ "id": "imdb:tt0133093", "detail": ["x"] })).await;
+    assert_error(&res, StatusCode::BAD_REQUEST, REQUIRED);
+    let res = post_cache(addr, json!({ "id": "imdb:tt0133093", "detail": "x" })).await;
+    assert_error(&res, StatusCode::BAD_REQUEST, REQUIRED);
+    let res = post_cache(
+        addr,
+        json!({ "id": "not-valid-id", "detail": { "synopsis": "x" } }),
+    )
+    .await;
+    assert_error(
+        &res,
+        StatusCode::BAD_REQUEST,
+        "Valid canonical metadata id is required",
+    );
+    let res = post_cache(addr, json!({ "detail": { "synopsis": "x" } })).await;
+    assert_eq!(res.status, StatusCode::BAD_REQUEST);
+    assert_detail(&get(addr, MATRIX).await, &matrix);
+
+    // 5. An empty detail object is a write that changes no field. An `items` value that is not
+    //    a list keeps the cached items.
+    let res = post_cache(addr, json!({ "id": "imdb:tt0133093", "detail": {} })).await;
+    assert_cached_detail(&res, "imdb:tt0133093", &matrix);
+    let res = post_cache(
+        addr,
+        json!({
+            "id": "imdb:tt0133093",
+            "detail": { "items": "x", "synopsis": "Kept items." },
+        }),
+    )
+    .await;
+    matrix["synopsis"] = json!("Kept items.");
+    assert_cached_detail(&res, "imdb:tt0133093", &matrix);
+
+    close_all(server, node).await;
+
+    // 6. The detail cache is on disk: a new node on the same storage answers with it.
+    let node = open_detail_cache_node(&dir, 2).await;
+    let server = bind_api(Options::default(), node.clone()).await;
+    let addr = server.addr();
+    assert_detail(&get(addr, MATRIX).await, &matrix);
+
+    // 7. A signed catalog of this node wins over the local cache.
+    let meta = node.meta().clone();
+    let signed_key = tokio::time::timeout(LIMIT, async {
+        let ch = meta
+            .create_channel(Some("Signed Catalog"))
+            .await
+            .expect("create channel");
+        meta.put_detail(
+            &ch.key,
+            MetaDetail {
+                id: "imdb:tt0133093".into(),
+                synopsis: "Signed Autobee Matrix synopsis.".into(),
+                cast: vec!["Keanu Reeves".into(), "Carrie-Anne Moss".into()],
+                directors: Vec::new(),
+                tags: Vec::new(),
+                backdrop_hash: String::new(),
+                items: Vec::new(),
+                external_ids: Vec::new(),
+                updated_at: 0,
+            },
+        )
+        .await
+        .expect("put detail");
+        ch.key
+    })
+    .await
+    .expect("signed setup timed out");
+    let res = get(addr, MATRIX).await;
+    assert_eq!(res.status, StatusCode::OK);
+    let signed = res.json();
+    assert_eq!(signed["synopsis"], "Signed Autobee Matrix synopsis.");
+    assert_eq!(signed["cast"], json!(["Keanu Reeves", "Carrie-Anne Moss"]));
+    assert_eq!(signed["source"], signed_key);
+
+    close_all(server, node).await;
 }

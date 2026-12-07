@@ -1,9 +1,10 @@
 # Discover storyboards: port notes for `src/discover-storyboard.js`
 
 A storyboard is a set of sprite sheets with small frames of a video at a fixed interval. Clients
-show the frames as chapter thumbnails. The port follows app PR #736 at `15bff9773`. That commit is
-not merged and is ahead of `JS_REF`, so the `PARITY.md` row is `debt:` until `JS_REF` reaches a
-commit that has the module.
+show the frames as chapter thumbnails. The port follows merged app PR #736 (`4466d6b04`, with
+`requireStreams: false` from app PR #755 `e3534df5f`). That commit is ahead of `JS_REF`
+(`509b7d9d7`), so the `PARITY.md` row is `debt:` until `JS_REF` reaches a commit that has the
+module.
 
 | JS | Rust | Notes |
 | --- | --- | --- |
@@ -86,8 +87,9 @@ These tests differ in shape from the app's tests:
 
 - A local server stands in for YouTube. The spec base URL, the format URL and the `ubit` reply
   point to it, so no request leaves the device.
-- The app reaches `ubit` first on real YouTube. The Rust test reaches `ubit` through the 30
-  minutes in which the engine sets InnerTube aside after a refused player request.
+- Both the app and the Rust engine try InnerTube first and fall back to `ubit` for five minutes
+  after a failed player request. The Rust test reaches `ubit` through that five-minute bypass after
+  a refused player request.
 - The privacy mode in the tests is the `p2pOnlyMetadata` option of the host. The app's tests set
   `node.privateRouting`.
 - The `ubit` watch must answer in less than the 3 s that the stand-in holds the player reply (the
