@@ -896,6 +896,9 @@ fn clean_record_max_bytes(max_bytes: u64) -> u64 {
     if max_bytes > 0 { max_bytes.max(512) } else { 0 }
 }
 
+#[cfg(test)]
+type MergeTestHook = Arc<dyn Fn() + Send + Sync>;
+
 /// Flat bounded disk LRU cache of one record kind (`<blake2b(id)><ext>` files in one folder).
 ///
 /// The files hold the canonical wire encoding and memory holds only the 64-hex key hashes with
@@ -907,6 +910,10 @@ pub struct RecordDiskCache<R> {
     state: Mutex<RecordCacheState>,
     /// Serializes read-merge-write cycles and removals so overlapping updates keep all fields.
     merge_lock: Mutex<()>,
+    #[cfg(test)]
+    before_merge_lock_hook: Mutex<Option<MergeTestHook>>,
+    #[cfg(test)]
+    after_merge_read_hook: Mutex<Option<MergeTestHook>>,
     record: PhantomData<fn() -> R>,
 }
 
@@ -928,10 +935,40 @@ impl<R: DiskRecord> RecordDiskCache<R> {
                 ..RecordCacheState::default()
             }),
             merge_lock: Mutex::new(()),
+            #[cfg(test)]
+            before_merge_lock_hook: Mutex::new(None),
+            #[cfg(test)]
+            after_merge_read_hook: Mutex::new(None),
             record: PhantomData,
         });
         cache.load_existing();
         cache
+    }
+
+    #[cfg(test)]
+    fn set_merge_hooks(
+        &self,
+        before_lock: Option<MergeTestHook>,
+        after_read: Option<MergeTestHook>,
+    ) {
+        *lock(&self.before_merge_lock_hook) = before_lock;
+        *lock(&self.after_merge_read_hook) = after_read;
+    }
+
+    #[cfg(test)]
+    fn run_before_merge_lock_hook(&self) {
+        let hook = lock(&self.before_merge_lock_hook).clone();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    #[cfg(test)]
+    fn run_after_merge_read_hook(&self) {
+        let hook = lock(&self.after_merge_read_hook).clone();
+        if let Some(hook) = hook {
+            hook();
+        }
     }
 
     fn key_hash(cid: &str) -> Option<String> {
@@ -1210,8 +1247,12 @@ fn merge_local_card(
     new_poster: String,
     new_backdrop: String,
 ) -> Result<(String, String, Option<MetaCard>), (u16, String)> {
+    #[cfg(test)]
+    card_cache.run_before_merge_lock_hook();
     let _guard = lock(&card_cache.merge_lock);
     let prev = card_cache.get(cid);
+    #[cfg(test)]
+    card_cache.run_after_merge_read_hook();
     let poster_hash = if !new_poster.is_empty() {
         new_poster
     } else {
@@ -1859,7 +1900,8 @@ impl Handlers for MetaApply {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Barrier;
+    use std::sync::{Barrier, Condvar};
+    use std::time::Duration;
 
     fn minimal_png(tag: u8) -> Vec<u8> {
         let mut bytes = vec![
@@ -1877,13 +1919,14 @@ mod tests {
         let cards = CardDiskCache::open(dir.path().join("cards"), 64, 0);
         let details = DetailDiskCache::open(dir.path().join("details"), 64, 2 * 1024 * 1024);
 
-        for iter in 0..20u8 {
+        for iter in 0..5u8 {
             let id = format!("imdb:tt{:07}", 1000 + u32::from(iter));
             let poster = minimal_png(iter.wrapping_mul(2).wrapping_add(1));
             let backdrop = minimal_png(iter.wrapping_mul(2).wrapping_add(2));
             let expected_poster = art_hash_hex(&poster).expect("poster hash");
             let expected_backdrop = art_hash_hex(&backdrop).expect("backdrop hash");
 
+            cards.set_merge_hooks(None, None);
             cache_local_meta(
                 &art,
                 &cards,
@@ -1897,10 +1940,39 @@ mod tests {
             )
             .expect("seed card");
 
-            let barrier = Barrier::new(2);
+            // Hold both writers right outside `merge_lock`, then hold the first reader inside
+            // the read-modify-write window long enough that an unlocked second writer always
+            // reads the stale card before either writes.
+            let before_lock = Arc::new(Barrier::new(2));
+            let window = Arc::new((Mutex::new(0usize), Condvar::new()));
+            cards.set_merge_hooks(
+                Some(Arc::new({
+                    let before_lock = Arc::clone(&before_lock);
+                    move || {
+                        before_lock.wait();
+                    }
+                })),
+                Some(Arc::new({
+                    let window = Arc::clone(&window);
+                    move || {
+                        let (entered_mu, cv) = &*window;
+                        let mut entered = lock(entered_mu);
+                        *entered += 1;
+                        if *entered == 1 {
+                            let _ = cv.wait_timeout_while(
+                                entered,
+                                Duration::from_millis(100),
+                                |count| *count < 2,
+                            );
+                        } else {
+                            cv.notify_all();
+                        }
+                    }
+                })),
+            );
+
             std::thread::scope(|scope| {
                 scope.spawn(|| {
-                    barrier.wait();
                     cache_local_meta(
                         &art,
                         &cards,
@@ -1916,7 +1988,6 @@ mod tests {
                     .expect("poster update");
                 });
                 scope.spawn(|| {
-                    barrier.wait();
                     cache_local_meta(
                         &art,
                         &cards,
@@ -1932,6 +2003,7 @@ mod tests {
                     .expect("backdrop update");
                 });
             });
+            cards.set_merge_hooks(None, None);
 
             let merged = cards.get(&id).expect("merged card");
             assert_eq!(merged.poster_hash, expected_poster);

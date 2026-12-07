@@ -695,6 +695,8 @@ pub struct CatalogService {
     art_writeback_seen: Mutex<HashSet<String>>,
     /// Tells a late art write-through whether its node is still the open one.
     current_node: Option<NodeGetter>,
+    #[cfg(test)]
+    art_writeback_tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
 impl CatalogService {
@@ -708,7 +710,27 @@ impl CatalogService {
             library_index_lock: tokio::sync::Mutex::new(()),
             art_writeback_seen: Mutex::new(HashSet::new()),
             current_node: None,
+            #[cfg(test)]
+            art_writeback_tasks: Mutex::new(Vec::new()),
         }
+    }
+
+    #[cfg(test)]
+    fn track_art_writeback(&self, task: tokio::task::JoinHandle<()>) {
+        lock(&self.art_writeback_tasks).push(task);
+    }
+
+    #[cfg(not(test))]
+    fn track_art_writeback(&self, _task: tokio::task::JoinHandle<()>) {}
+
+    #[cfg(test)]
+    async fn drain_art_writebacks(&self) -> usize {
+        let tasks = std::mem::take(&mut *lock(&self.art_writeback_tasks));
+        let count = tasks.len();
+        for task in tasks {
+            task.await.expect("art writeback task panicked");
+        }
+        count
     }
 
     /// Gives the service the host's node getter, so a job that outlives a request can see that
@@ -835,7 +857,7 @@ impl CatalogService {
             let mut input = local_card_input(&meta.id, &meta.media_type, &meta.title);
             let allow_private = self.allow_private;
             let current_node = self.current_node.clone();
-            tokio::spawn(async move {
+            self.track_art_writeback(tokio::spawn(async move {
                 let opts = HttpFetchOptions {
                     timeout_ms: ART_WRITE_THROUGH_TIMEOUT_MS,
                     max_bytes: MAX_WRITE_THROUGH_ART_BYTES,
@@ -867,7 +889,7 @@ impl CatalogService {
                     ArtSlot::Backdrop => input.backdrop_bytes = Some(res.body),
                 }
                 let _ = store.cache_local(input);
-            });
+            }));
         }
     }
 
@@ -2085,7 +2107,6 @@ mod tests {
         let art_barrier = Arc::new(tokio::sync::Barrier::new(2));
         let replaced_started = Arc::new(tokio::sync::Notify::new());
         let allow_replaced = Arc::new(tokio::sync::Notify::new());
-        let replaced_sent = Arc::new(tokio::sync::Notify::new());
 
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let port = listener.local_addr().expect("addr").port();
@@ -2096,7 +2117,6 @@ mod tests {
             let art_barrier = Arc::clone(&art_barrier);
             let replaced_started = Arc::clone(&replaced_started);
             let allow_replaced = Arc::clone(&allow_replaced);
-            let replaced_sent = Arc::clone(&replaced_sent);
             tokio::spawn(async move {
                 loop {
                     let Ok((stream, _)) = listener.accept().await else {
@@ -2108,7 +2128,6 @@ mod tests {
                     let art_barrier = Arc::clone(&art_barrier);
                     let replaced_started = Arc::clone(&replaced_started);
                     let allow_replaced = Arc::clone(&allow_replaced);
-                    let replaced_sent = Arc::clone(&replaced_sent);
                     tokio::spawn(async move {
                         let svc = service_fn(move |req: Request<Incoming>| {
                             let poster = poster.clone();
@@ -2117,7 +2136,6 @@ mod tests {
                             let art_barrier = Arc::clone(&art_barrier);
                             let replaced_started = Arc::clone(&replaced_started);
                             let allow_replaced = Arc::clone(&allow_replaced);
-                            let replaced_sent = Arc::clone(&replaced_sent);
                             async move {
                                 let (status, body) = match req.uri().path() {
                                     "/meta/movie/tt1111111.json" => (
@@ -2172,7 +2190,6 @@ mod tests {
                                             allow_replaced.notified(),
                                         )
                                         .await;
-                                        replaced_sent.notify_one();
                                         (StatusCode::OK, Bytes::from(replaced_poster))
                                     }
                                     _ => (StatusCode::NOT_FOUND, Bytes::new()),
@@ -2233,22 +2250,19 @@ mod tests {
         .expect("detail1 ok");
         assert_eq!(detail.title, "Dual Art");
 
-        let deadline = tokio::time::Instant::now() + TEST_TIMEOUT;
-        loop {
-            if let Some(card) = store1.cards.get("imdb:tt1111111")
-                && !card.poster_hash.is_empty()
-                && !card.backdrop_hash.is_empty()
-            {
-                assert_eq!(card.poster_hash, expected_poster);
-                assert_eq!(card.backdrop_hash, expected_backdrop);
-                break;
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "overlapping poster and backdrop write-through must retain both hashes"
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        let initial_completed = tokio::time::timeout(TEST_TIMEOUT, svc.drain_art_writebacks())
+            .await
+            .expect("initial art writeback tasks must complete");
+        assert_eq!(
+            initial_completed, 2,
+            "poster and backdrop write-through tasks must both run"
+        );
+        let card = store1
+            .cards
+            .get("imdb:tt1111111")
+            .expect("overlapping poster and backdrop write-through must retain card");
+        assert_eq!(card.poster_hash, expected_poster);
+        assert_eq!(card.backdrop_hash, expected_backdrop);
         assert!(store1.art.get(&expected_poster).is_some());
         assert!(store1.art.get(&expected_backdrop).is_some());
         drop(initial_wrapper);
@@ -2275,10 +2289,13 @@ mod tests {
             .expect("replaced art fetch must start");
         *lock(&active_store) = Arc::clone(&store2);
         allow_replaced.notify_one();
-        tokio::time::timeout(TEST_TIMEOUT, replaced_sent.notified())
+        let replaced_completed = tokio::time::timeout(TEST_TIMEOUT, svc.drain_art_writebacks())
             .await
-            .expect("replaced art response must flush");
-        tokio::time::sleep(Duration::from_millis(80)).await;
+            .expect("replaced art writeback task must finish");
+        assert_eq!(
+            replaced_completed, 1,
+            "replacement art writeback task must run to completion"
+        );
 
         let card1 = store1.cards.get("imdb:tt2222222").expect("card1 exists");
         assert!(

@@ -1246,7 +1246,7 @@ mod tests {
     async fn hls_release_during_blocked_playlist_fetch_returns_404_for_overlapping_requests() {
         let playlist_requests = Arc::new(AtomicUsize::new(0));
         let playlist_started = Arc::new(tokio::sync::Notify::new());
-        let allow_playlist = Arc::new(tokio::sync::Notify::new());
+        let (allow_playlist_tx, allow_playlist_rx) = tokio::sync::watch::channel(false);
         let ts_payload = vec![0x47u8; 188];
 
         let listener = TcpListener::bind("127.0.0.1:0")
@@ -1257,7 +1257,6 @@ mod tests {
         let handle = {
             let playlist_requests = Arc::clone(&playlist_requests);
             let playlist_started = Arc::clone(&playlist_started);
-            let allow_playlist = Arc::clone(&allow_playlist);
             let ts_payload = ts_payload.clone();
             tokio::spawn(async move {
                 loop {
@@ -1266,13 +1265,13 @@ mod tests {
                     };
                     let playlist_requests = Arc::clone(&playlist_requests);
                     let playlist_started = Arc::clone(&playlist_started);
-                    let allow_playlist = Arc::clone(&allow_playlist);
+                    let allow_playlist_rx = allow_playlist_rx.clone();
                     let ts_payload = ts_payload.clone();
                     tokio::spawn(async move {
                         let svc = service_fn(move |req: Request<Incoming>| {
                             let playlist_requests = Arc::clone(&playlist_requests);
                             let playlist_started = Arc::clone(&playlist_started);
-                            let allow_playlist = Arc::clone(&allow_playlist);
+                            let mut allow_playlist_rx = allow_playlist_rx.clone();
                             let ts_payload = ts_payload.clone();
                             async move {
                                 let resp = match req.uri().path() {
@@ -1281,7 +1280,7 @@ mod tests {
                                         playlist_started.notify_one();
                                         let _ = tokio::time::timeout(
                                             TEST_TIMEOUT,
-                                            allow_playlist.notified(),
+                                            allow_playlist_rx.wait_for(|&allowed| allowed),
                                         )
                                         .await;
                                         let m3u8 = format!(
@@ -1341,23 +1340,25 @@ mod tests {
             .await
             .expect("first playlist request must start");
 
-        // Second overlapping request queues on the slot lock while the first fetch is blocked.
-        let r2 = resolved.clone();
-        let t2 =
-            tokio::spawn(async move { serve_proxied_stream(&r2, &Method::GET, None, true).await });
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        // Drive the second request explicitly so it passes the pre-lock `released` check and
+        // parks on `slot.session.lock()` before `release_proxied_stream_session` runs.
+        let mut req2 = Box::pin(serve_proxied_stream(&resolved, &Method::GET, None, true));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(
+            req2.as_mut().poll(&mut cx).is_pending(),
+            "second request must park on the slot lock while the first playlist fetch is blocked"
+        );
 
         release_proxied_stream_session(&resolved);
-        allow_playlist.notify_waiters();
+        let _ = allow_playlist_tx.send(true);
 
         let res1 = tokio::time::timeout(TEST_TIMEOUT, t1)
             .await
             .expect("req1 timeout")
             .expect("req1 join");
-        let res2 = tokio::time::timeout(TEST_TIMEOUT, t2)
+        let res2 = tokio::time::timeout(TEST_TIMEOUT, req2)
             .await
-            .expect("req2 timeout")
-            .expect("req2 join");
+            .expect("req2 timeout");
         assert_eq!(res1.status, 404);
         assert_eq!(res2.status, 404);
         assert_eq!(
