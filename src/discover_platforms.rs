@@ -37,6 +37,7 @@ struct YtVisitorEntry {
 struct YtPlayerCacheEntry {
     data: Value,
     at: Instant,
+    seekable: bool,
 }
 
 static YT_VISITOR_CACHE: LazyLock<Mutex<HashMap<String, YtVisitorEntry>>> =
@@ -870,6 +871,7 @@ pub async fn fetch_youtube_innertube_player_with_opts(
             guard.get(&cache_key).and_then(|entry| {
                 if entry.at.elapsed() < YT_PLAYER_CACHE_TTL
                     && (!opts.require_streams || has_playable_youtube_url(&entry.data))
+                    && (!opts.prefer_seekable || entry.seekable)
                 {
                     Some(entry.data.clone())
                 } else {
@@ -951,6 +953,7 @@ pub async fn fetch_youtube_innertube_player_with_opts(
             YtPlayerCacheEntry {
                 data: data.clone(),
                 at: Instant::now(),
+                seekable: opts.prefer_seekable,
             },
         );
     }
