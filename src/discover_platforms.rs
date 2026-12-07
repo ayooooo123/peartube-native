@@ -1027,14 +1027,19 @@ pub(crate) fn parse_youtube_next_json(
             else {
                 continue;
             };
-            out.avatar_url = owner
+            let raw_avatar = owner
                 .pointer("/thumbnail/thumbnails")
                 .and_then(Value::as_array)
                 .and_then(|arr| arr.last())
                 .and_then(|t| t.get("url"))
                 .and_then(Value::as_str)
                 .unwrap_or("")
-                .to_owned();
+                .trim();
+            out.avatar_url = if raw_avatar.starts_with("//") {
+                format!("https:{raw_avatar}")
+            } else {
+                raw_avatar.to_owned()
+            };
             out.subscriber_text = text_runs(owner.get("subscriberCountText"))
                 .trim()
                 .to_owned();
