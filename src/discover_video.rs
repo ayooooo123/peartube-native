@@ -29,9 +29,8 @@ use crate::discover_platforms::{
     DEFAULT_ODYSEE_API_BASE, DEFAULT_ODYSEE_SITE, DEFAULT_YT_API_BASE, DirectVideoResolution,
     PlatformCreator, YT_ANDROID_UA, YoutubePlayerOptions, acquire_id_for,
     extract_chapters_from_description, extract_youtube_video_id, fetch_odysee_channel_page,
-    fetch_peertube_channel_page, fetch_youtube_innertube_player,
-    fetch_youtube_innertube_player_with_opts, fetch_youtube_next_meta, parse_iso_ms,
-    parse_peertube_channel_path, parse_peertube_video_path, resolve_odysee_creator,
+    fetch_peertube_channel_page, fetch_youtube_innertube_player_with_opts, fetch_youtube_next_meta,
+    parse_iso_ms, parse_peertube_channel_path, parse_peertube_video_path, resolve_odysee_creator,
     resolve_odysee_video, resolve_peertube_creator, resolve_peertube_video,
 };
 use crate::external::http_client::{HttpFetchOptions, RequestBody, http_fetch_bytes};
@@ -3016,10 +3015,15 @@ impl DiscoverVideo {
             .ok_or_else(|| HttpError::new(400, "Could not find a YouTube video ID in that link"))?;
         let register_thumb = |u: &str| ops.register_thumb(u);
         let (player_res, mut next_meta) = tokio::join!(
-            fetch_youtube_innertube_player(
+            fetch_youtube_innertube_player_with_opts(
                 &video_id,
                 &self.config.youtube_api_base,
-                self.config.allow_private_urls
+                self.config.allow_private_urls,
+                YoutubePlayerOptions {
+                    force_refresh: false,
+                    require_streams: true,
+                    prefer_seekable: true,
+                }
             ),
             fetch_youtube_next_meta(
                 &video_id,
@@ -4202,6 +4206,7 @@ impl DiscoverVideo {
                         YoutubePlayerOptions {
                             force_refresh: true,
                             require_streams: true,
+                            prefer_seekable: true,
                         },
                     )
                     .await
