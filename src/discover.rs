@@ -134,15 +134,20 @@ struct State {
 impl State {
     fn register_thumb(&mut self, raw_url: &str) -> String {
         let trimmed = raw_url.trim();
-        if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+        let normalized = if trimmed.starts_with("//") {
+            format!("https:{trimmed}")
+        } else {
+            trimmed.to_owned()
+        };
+        if !(normalized.starts_with("http://") || normalized.starts_with("https://")) {
             return String::new();
         }
-        let token = sha256_hex(trimmed);
+        let token = sha256_hex(&normalized);
         let token = token.get(..20).unwrap_or(&token).to_owned();
         if let Some(pos) = self.thumb_urls.iter().position(|(k, _)| k == &token) {
             let _ = self.thumb_urls.remove(pos);
         }
-        self.thumb_urls.push((token.clone(), trimmed.to_owned()));
+        self.thumb_urls.push((token.clone(), normalized));
         while self.thumb_urls.len() > THUMB_URLS_MAX {
             let _ = self.thumb_urls.remove(0);
         }
@@ -1234,6 +1239,24 @@ impl DiscoverBridge for DiscoverHost {
                 .trim()
                 .to_owned();
 
+            let explicit_avatar_raw = payload
+                .get("avatarUrl")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let explicit_avatar =
+                if let Some(tok) = explicit_avatar_raw.strip_prefix("/v1/discover/thumb/") {
+                    self.lock_state().thumb_url(tok).unwrap_or_default()
+                } else if explicit_avatar_raw.starts_with("//") {
+                    format!("https:{explicit_avatar_raw}")
+                } else if explicit_avatar_raw.starts_with("http://")
+                    || explicit_avatar_raw.starts_with("https://")
+                {
+                    explicit_avatar_raw.to_owned()
+                } else {
+                    String::new()
+                };
+
             let mut record = if DISCOVER_SOURCES.contains(&explicit_source.as_str())
                 && !explicit_channel.is_empty()
                 && !raw_url.is_empty()
@@ -1256,11 +1279,7 @@ impl DiscoverBridge for DiscoverHost {
                     },
                     url: raw_url,
                     channel_id: explicit_channel,
-                    avatar_url: payload
-                        .get("avatarUrl")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned(),
+                    avatar_url: explicit_avatar.clone(),
                     followed_at: now_ms(),
                 }
             } else {
@@ -1299,12 +1318,18 @@ impl DiscoverBridge for DiscoverHost {
                     _ => self.resolve_rumble(&detected.url, &fallback_name).await?,
                 }
             };
+            if record.avatar_url.is_empty() && !explicit_avatar.is_empty() {
+                record.avatar_url = explicit_avatar;
+            }
 
             let (creator_json, all_creators, snapshot) = {
                 let mut state = self.lock_state();
                 if let Some(existing) = state.creators.iter_mut().find(|c| c.id == record.id) {
                     if existing.followed_at > 0 {
                         record.followed_at = existing.followed_at;
+                    }
+                    if record.avatar_url.is_empty() && !existing.avatar_url.is_empty() {
+                        record.avatar_url = existing.avatar_url.clone();
                     }
                     *existing = record.clone();
                 } else {
@@ -2105,25 +2130,42 @@ impl DiscoverBridge for DiscoverHost {
             let Some(url) = self.lock_state().thumb_url(token) else {
                 return Ok(None);
             };
-            let Ok(reply) = send_bytes(
-                &url,
-                SendOptions {
-                    method: Method::GET,
-                    headers: vec![
-                        ("user-agent".to_owned(), BROWSER_UA.to_owned()),
-                        ("accept".to_owned(), THUMB_ACCEPT.to_owned()),
-                    ],
-                    timeout: THUMB_TIMEOUT,
-                    max_bytes: Some(THUMB_MAX_BYTES as u64),
-                    redirects: 0,
-                    allow_private: self.allow_private_urls,
-                },
-            )
-            .await
-            else {
+            let mut reply = None;
+            for attempt in 0..2 {
+                match send_bytes(
+                    &url,
+                    SendOptions {
+                        method: Method::GET,
+                        headers: vec![
+                            ("user-agent".to_owned(), BROWSER_UA.to_owned()),
+                            ("accept".to_owned(), THUMB_ACCEPT.to_owned()),
+                        ],
+                        timeout: THUMB_TIMEOUT,
+                        max_bytes: Some(THUMB_MAX_BYTES as u64),
+                        redirects: 3,
+                        allow_private: self.allow_private_urls,
+                    },
+                )
+                .await
+                {
+                    Ok(r) if r.status == 200 => {
+                        reply = Some(r);
+                        break;
+                    }
+                    Ok(r) if attempt == 0 && (r.status == 429 || r.status >= 500) => {
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                    }
+                    Ok(_) => break,
+                    Err(_) if attempt == 0 => {
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                    }
+                    Err(_) => break,
+                }
+            }
+            let Some(reply) = reply else {
                 return Ok(None);
             };
-            if reply.status != 200 || reply.body.is_empty() || reply.body.len() > THUMB_MAX_BYTES {
+            if reply.body.is_empty() || reply.body.len() > THUMB_MAX_BYTES {
                 return Ok(None);
             }
             let Some(mime) = resolve_image_mime(reply.header("content-type"), &reply.body) else {
@@ -2828,5 +2870,62 @@ mod tests {
             resolve_image_mime(Some("text/html"), b"<html>not an image</html>"),
             None
         );
+    }
+
+    #[test]
+    fn register_thumb_normalizes_protocol_relative_avatar_urls() {
+        let mut state = State::default();
+        let path = state.register_thumb("//yt3.ggpht.com/ytc/avatar=s88-c-k-c0x00ffffff-no-rj");
+        assert!(path.starts_with("/v1/discover/thumb/"), "got: {path}");
+        let token = path.strip_prefix("/v1/discover/thumb/").expect("token");
+        assert_eq!(
+            state.thumb_url(token).as_deref(),
+            Some("https://yt3.ggpht.com/ytc/avatar=s88-c-k-c0x00ffffff-no-rj")
+        );
+    }
+
+    #[tokio::test]
+    async fn discover_thumb_follows_redirects_and_caches_avatar() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let png_bytes: &'static [u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR";
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.expect("accept");
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.starts_with("GET /avatar-redirect ") {
+                    let loc = format!("http://{addr}/avatar-final.png");
+                    let resp = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: {loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        png_bytes.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(png_bytes).await;
+                }
+            }
+        });
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let host = DiscoverHost::open(dir.path(), true, Arc::new(|| None), Arc::new(|| None));
+        let path = host.register_thumb(&format!("http://{addr}/avatar-redirect"));
+        let token = path.strip_prefix("/v1/discover/thumb/").expect("token");
+        let pic = host
+            .thumb(token)
+            .await
+            .expect("thumb ok")
+            .expect("redirected avatar bytes");
+        assert_eq!(pic.content_type, "image/png");
+        assert_eq!(pic.bytes.as_ref(), png_bytes);
+        let _ = server.await;
     }
 }
