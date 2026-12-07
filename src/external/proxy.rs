@@ -7,7 +7,7 @@
 use std::fmt;
 use std::io;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -33,8 +33,9 @@ use super::{ExternalError, INTERNAL_STREAM_PREFIX};
 /// reference keys its sessions by the resolved object.
 #[derive(Default)]
 pub struct HlsSessionSlot {
-    /// `release` adds one. A session whose creation started before that is not kept.
-    epoch: AtomicU64,
+    /// Set permanently by `release`. Queued or later work on this slot never opens a new session
+    /// and answers `404 Stream session expired`.
+    released: AtomicBool,
     session: tokio::sync::Mutex<Option<Arc<HlsTsSession>>>,
 }
 
@@ -45,10 +46,11 @@ impl fmt::Debug for HlsSessionSlot {
 }
 
 impl HlsSessionSlot {
-    /// Drops the session. A creation in progress then answers `Stream session expired`, and a response that
-    /// is already streaming keeps its own handle until it ends.
+    /// Marks the slot permanently released and drops any cached session. A creation in progress
+    /// and any request queued behind it answer `Stream session expired`, while a response that is
+    /// already streaming keeps its own handle until it ends.
     fn release(&self) {
-        self.epoch.fetch_add(1, Ordering::AcqRel);
+        self.released.store(true, Ordering::Release);
         if let Ok(mut session) = self.session.try_lock() {
             session.take();
         }
@@ -320,12 +322,18 @@ async fn serve_hls_ts_stream(
     if playlist_url.is_empty() {
         return StreamProxyResponse::json_error(400, "Missing HLS playlist URL");
     }
+    if slot.released.load(Ordering::Acquire) {
+        return StreamProxyResponse::json_error(404, "Stream session expired");
+    }
     let session = {
         let mut stored = slot.session.lock().await;
+        if slot.released.load(Ordering::Acquire) {
+            stored.take();
+            return StreamProxyResponse::json_error(404, "Stream session expired");
+        }
         if let Some(existing) = stored.as_ref() {
             Arc::clone(existing)
         } else {
-            let epoch = slot.epoch.load(Ordering::Acquire);
             let created = HlsTsSession::create(
                 playlist_url.to_owned(),
                 None,
@@ -334,7 +342,8 @@ async fn serve_hls_ts_stream(
             )
             .await;
             match created {
-                Ok(_) if slot.epoch.load(Ordering::Acquire) != epoch => {
+                Ok(_) if slot.released.load(Ordering::Acquire) => {
+                    stored.take();
                     return StreamProxyResponse::json_error(404, "Stream session expired");
                 }
                 Ok(session) => {
@@ -1229,6 +1238,175 @@ mod tests {
             .to_bytes();
         let err_text = String::from_utf8_lossy(&err_body);
         assert!(err_text.contains("Upstream answered HTTP 502"));
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn hls_release_during_blocked_playlist_fetch_returns_404_for_overlapping_requests() {
+        let playlist_requests = Arc::new(AtomicUsize::new(0));
+        let playlist_started = Arc::new(tokio::sync::Notify::new());
+        let allow_playlist = Arc::new(tokio::sync::Notify::new());
+        let ts_payload = vec![0x47u8; 188];
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock hls server");
+        let port = listener.local_addr().expect("addr").port();
+
+        let handle = {
+            let playlist_requests = Arc::clone(&playlist_requests);
+            let playlist_started = Arc::clone(&playlist_started);
+            let allow_playlist = Arc::clone(&allow_playlist);
+            let ts_payload = ts_payload.clone();
+            tokio::spawn(async move {
+                loop {
+                    let Ok((stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let playlist_requests = Arc::clone(&playlist_requests);
+                    let playlist_started = Arc::clone(&playlist_started);
+                    let allow_playlist = Arc::clone(&allow_playlist);
+                    let ts_payload = ts_payload.clone();
+                    tokio::spawn(async move {
+                        let svc = service_fn(move |req: Request<Incoming>| {
+                            let playlist_requests = Arc::clone(&playlist_requests);
+                            let playlist_started = Arc::clone(&playlist_started);
+                            let allow_playlist = Arc::clone(&allow_playlist);
+                            let ts_payload = ts_payload.clone();
+                            async move {
+                                let resp = match req.uri().path() {
+                                    "/blocked.m3u8" => {
+                                        playlist_requests.fetch_add(1, Ordering::SeqCst);
+                                        playlist_started.notify_one();
+                                        let _ = tokio::time::timeout(
+                                            TEST_TIMEOUT,
+                                            allow_playlist.notified(),
+                                        )
+                                        .await;
+                                        let m3u8 = format!(
+                                            "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:4.0,\nhttp://127.0.0.1:{port}/seg0.ts\n#EXT-X-ENDLIST\n"
+                                        );
+                                        Response::builder()
+                                            .status(StatusCode::OK)
+                                            .header("content-type", "application/vnd.apple.mpegurl")
+                                            .body(Full::new(Bytes::from(m3u8)))
+                                            .expect("resp")
+                                    }
+                                    "/live.m3u8" => {
+                                        let m3u8 = format!(
+                                            "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:4.0,\nhttp://127.0.0.1:{port}/seg0.ts\n#EXT-X-ENDLIST\n"
+                                        );
+                                        Response::builder()
+                                            .status(StatusCode::OK)
+                                            .header("content-type", "application/vnd.apple.mpegurl")
+                                            .body(Full::new(Bytes::from(m3u8)))
+                                            .expect("resp")
+                                    }
+                                    "/seg0.ts" => Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header("content-type", "video/mp2t")
+                                        .header("content-length", ts_payload.len().to_string())
+                                        .body(Full::new(Bytes::from(ts_payload)))
+                                        .expect("resp"),
+                                    _ => Response::builder()
+                                        .status(StatusCode::NOT_FOUND)
+                                        .body(Full::new(Bytes::new()))
+                                        .expect("resp"),
+                                };
+                                Ok::<_, std::convert::Infallible>(resp)
+                            }
+                        });
+                        let _ = http1::Builder::new()
+                            .serve_connection(TokioIo::new(stream), svc)
+                            .await;
+                    });
+                }
+            })
+        };
+
+        let resolved = ResolvedStream::HlsTs {
+            playlist_url: format!("http://127.0.0.1:{port}/blocked.m3u8"),
+            headers: Vec::new(),
+            filename: "stream.ts".to_owned(),
+            size_bytes: 0,
+            provider: "direct".to_owned(),
+            session: Arc::new(HlsSessionSlot::default()),
+        };
+
+        let r1 = resolved.clone();
+        let t1 =
+            tokio::spawn(async move { serve_proxied_stream(&r1, &Method::GET, None, true).await });
+        tokio::time::timeout(TEST_TIMEOUT, playlist_started.notified())
+            .await
+            .expect("first playlist request must start");
+
+        // Second overlapping request queues on the slot lock while the first fetch is blocked.
+        let r2 = resolved.clone();
+        let t2 =
+            tokio::spawn(async move { serve_proxied_stream(&r2, &Method::GET, None, true).await });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        release_proxied_stream_session(&resolved);
+        allow_playlist.notify_waiters();
+
+        let res1 = tokio::time::timeout(TEST_TIMEOUT, t1)
+            .await
+            .expect("req1 timeout")
+            .expect("req1 join");
+        let res2 = tokio::time::timeout(TEST_TIMEOUT, t2)
+            .await
+            .expect("req2 timeout")
+            .expect("req2 join");
+        assert_eq!(res1.status, 404);
+        assert_eq!(res2.status, 404);
+        assert_eq!(
+            playlist_requests.load(Ordering::SeqCst),
+            1,
+            "release must prevent queued waiters from starting a second playlist fetch"
+        );
+
+        let res3 = tokio::time::timeout(
+            TEST_TIMEOUT,
+            serve_proxied_stream(&resolved, &Method::GET, None, true),
+        )
+        .await
+        .expect("req3 timeout");
+        assert_eq!(res3.status, 404);
+        assert_eq!(playlist_requests.load(Ordering::SeqCst), 1);
+
+        // Positive control: an already-streaming response keeps its own session handle after
+        // release, while subsequent work on that released slot answers 404.
+        let streaming = ResolvedStream::HlsTs {
+            playlist_url: format!("http://127.0.0.1:{port}/live.m3u8"),
+            headers: Vec::new(),
+            filename: "live.ts".to_owned(),
+            size_bytes: 0,
+            provider: "direct".to_owned(),
+            session: Arc::new(HlsSessionSlot::default()),
+        };
+        let active = tokio::time::timeout(
+            TEST_TIMEOUT,
+            serve_proxied_stream(&streaming, &Method::GET, None, true),
+        )
+        .await
+        .expect("active stream timeout");
+        assert_eq!(active.status, 200);
+        release_proxied_stream_session(&streaming);
+        let streamed_bytes =
+            tokio::time::timeout(TEST_TIMEOUT, active.body.into_http_body().collect())
+                .await
+                .expect("body collect timeout")
+                .expect("body collect ok")
+                .to_bytes();
+        assert_eq!(streamed_bytes.as_ref(), ts_payload.as_slice());
+        let after_release = tokio::time::timeout(
+            TEST_TIMEOUT,
+            serve_proxied_stream(&streaming, &Method::GET, None, true),
+        )
+        .await
+        .expect("after release timeout");
+        assert_eq!(after_release.status, 404);
 
         handle.abort();
     }

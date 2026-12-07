@@ -296,6 +296,10 @@ pub trait ExternalNode: Send + Sync {
         Box::pin(async { Ok(Vec::new()) })
     }
     fn serve_magnet_index(&self, _enabled: bool) {}
+    /// Stable identity of the underlying node across fresh wrapper allocations.
+    fn identity(&self) -> usize {
+        std::ptr::from_ref(self).cast::<()>() as usize
+    }
 }
 
 pub trait ExternalAcquirer: Send + Sync {
