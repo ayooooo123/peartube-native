@@ -381,6 +381,7 @@ impl Relay {
                     })
                 }),
                 on_meta_source_removed: None,
+                introdb: None,
                 poster: Some(http::cinemeta_lookup_with(
                     &cinemeta,
                     http::Art::Poster,

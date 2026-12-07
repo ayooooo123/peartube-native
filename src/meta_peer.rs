@@ -20,6 +20,10 @@ use tokio::sync::{Notify, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::meta_image::sniff_art_header;
+use crate::meta_segments::{
+    CachedSegmentsRecord, MAX_SEGMENTS_CACHE_BYTES, SegmentsQuery, decode_segments_cache_record,
+    encode_segments_cache_record, now_ms, parse_segments_key,
+};
 use crate::meta_wire::{
     MAX_ART_BYTES, MetaCard, MetaDetail, art_hash_hex, art_mime_code, art_mime_from_code,
     canonical_meta_id, decode_card, decode_detail, encode_card, encode_detail,
@@ -32,6 +36,7 @@ pub const META_QUERY_VER: u8 = 1;
 pub const KIND_CARD: u8 = 1;
 pub const KIND_DETAIL: u8 = 2;
 pub const KIND_ART: u8 = 3;
+pub const KIND_SEGMENTS: u8 = 4;
 pub const STATUS_NOT_FOUND: u8 = 0;
 pub const STATUS_OK: u8 = 1;
 pub const STATUS_BUSY: u8 = 2;
@@ -247,6 +252,13 @@ pub struct PeerArtResult {
     pub source: String,
 }
 
+/// Validated IntroDB segments returned from the peer mesh.
+#[derive(Debug, Clone)]
+pub struct PeerSegmentsResult {
+    pub record: CachedSegmentsRecord,
+    pub source: String,
+}
+
 /// Host callbacks wired by `MetaStore` (or test doubles).
 pub trait MetaPeerHost: Send + Sync + 'static {
     fn peer_connections(&self) -> Vec<ConnectionHandle>;
@@ -255,14 +267,21 @@ pub trait MetaPeerHost: Send + Sync + 'static {
     fn local_get_detail(&self, id: String) -> BoxFuture<'static, Option<MetaDetail>>;
     fn local_get_art(&self, hash: String) -> BoxFuture<'static, Option<LocalArt>>;
     fn cache_art(&self, hash: &str, bytes: &[u8], mime_code: u8, width: u16, height: u16);
+
+    fn local_get_segments(&self, _key: String) -> BoxFuture<'static, Option<Vec<u8>>> {
+        Box::pin(async { None })
+    }
+
+    fn cache_segments(&self, _key: &str, _payload: &[u8]) {}
 }
 
-// --- Bounded TTL LRU cache for peer-resolved cards & details ---
+// --- Bounded TTL LRU cache for peer-resolved cards, details & segments ---
 
 #[derive(Clone)]
 enum CachedRecord {
     Card(PeerCardResult),
     Detail(PeerDetailResult),
+    Segments(PeerSegmentsResult),
 }
 
 struct LruEntry {
@@ -309,7 +328,7 @@ impl TtlLru {
         }
     }
 
-    fn delete(&mut self, key: &str) {
+    fn remove(&mut self, key: &str) {
         if let Some(pos) = self.entries.iter().position(|e| e.key == key) {
             let _ = self.entries.remove(pos);
         }
@@ -556,6 +575,7 @@ pub struct MetaPeerMesh {
     cache_hits: AtomicU64,
     peer_hits: AtomicU64,
     rejected_corrupt: AtomicU64,
+    peer_queries_sent: AtomicU64,
     state: Mutex<MeshState>,
 }
 
@@ -569,6 +589,7 @@ impl MetaPeerMesh {
             cache_hits: AtomicU64::new(0),
             peer_hits: AtomicU64::new(0),
             rejected_corrupt: AtomicU64::new(0),
+            peer_queries_sent: AtomicU64::new(0),
             state: Mutex::new(MeshState::new()),
         });
         for conn in mesh.host.peer_connections() {
@@ -779,6 +800,7 @@ impl MetaPeerMesh {
         match req.kind {
             KIND_CARD | KIND_DETAIL => self.spawn_serve_record(Arc::clone(state), req),
             KIND_ART => self.spawn_serve_art(Arc::clone(state), req, peer_key.to_owned()),
+            KIND_SEGMENTS => self.spawn_serve_segments(Arc::clone(state), req),
             _ => state.send_res(&MetaRes::empty(req.req_id, STATUS_BAD)),
         }
     }
@@ -873,6 +895,38 @@ impl MetaPeerMesh {
         });
     }
 
+    fn spawn_serve_segments(&self, state: Arc<ChannelState>, req: MetaReq) {
+        let Some(key_info) = parse_segments_key(&req.key) else {
+            state.send_res(&MetaRes::empty(req.req_id, STATUS_BAD));
+            return;
+        };
+        let canonical_key = key_info.cache_key();
+        let weak = self.weak.clone();
+        tokio::spawn(async move {
+            let Some(mesh) = weak.upgrade() else {
+                return;
+            };
+            let Some(payload) = mesh.host.local_get_segments(canonical_key).await else {
+                state.send_res(&MetaRes::empty(req.req_id, STATUS_NOT_FOUND));
+                return;
+            };
+            if payload.is_empty() || payload.len() > MAX_SEGMENTS_CACHE_BYTES {
+                state.send_res(&MetaRes::empty(req.req_id, STATUS_NOT_FOUND));
+                return;
+            }
+            mesh.requests_served.fetch_add(1, Ordering::Relaxed);
+            state.send_res(&MetaRes {
+                ver: META_QUERY_VER,
+                req_id: req.req_id,
+                status: STATUS_OK,
+                mime: 0,
+                width: 0,
+                height: 0,
+                payload,
+            });
+        });
+    }
+
     fn handle_res(&self, state: &ChannelState, buf: &[u8]) {
         if self.closed.load(Ordering::Acquire) || state.closed.load(Ordering::Acquire) {
             return;
@@ -953,6 +1007,7 @@ impl MetaPeerMesh {
             lock(&state.pending).remove(&req_id);
             return None;
         }
+        self.peer_queries_sent.fetch_add(1, Ordering::Relaxed);
         match tokio::time::timeout(remaining, rx).await {
             Ok(Ok(res)) => Some(res),
             _ => {
@@ -1062,8 +1117,8 @@ impl MetaPeerMesh {
             return;
         };
         let mut st = lock(&self.state);
-        st.lru.delete(&format!("card/{cid}"));
-        st.lru.delete(&format!("detail/{cid}"));
+        st.lru.remove(&format!("card/{cid}"));
+        st.lru.remove(&format!("detail/{cid}"));
     }
 
     /// Queries connected peers for a compact `MetaCard` (with 5-minute 512-entry LRU and
@@ -1223,6 +1278,84 @@ impl MetaPeerMesh {
             lock(&self.state).neg_cache.insert(cache_key);
         }
         found
+    }
+
+    /// Reads a non-expired peer-cached segments record from the in-memory LRU.
+    pub fn get_cached_segments(&self, raw_key: &str) -> Option<PeerSegmentsResult> {
+        let seg_key = parse_segments_key(raw_key)?.cache_key();
+        let cache_key = format!("segments/{seg_key}");
+        let mut st = lock(&self.state);
+        let Some(CachedRecord::Segments(hit)) = st.lru.get(&cache_key) else {
+            return None;
+        };
+        if hit.record.expires_at <= now_ms() {
+            st.lru.remove(&cache_key);
+            return None;
+        }
+        drop(st);
+        self.cache_hits.fetch_add(1, Ordering::Relaxed);
+        Some(hit)
+    }
+
+    /// Queries connected peers for cached IntroDB segments (`KIND_SEGMENTS`, `<= 4096` bytes),
+    /// validating strictly against the v1 envelope and writing hits through to the host disk
+    /// cache while preserving the peer's original `expiresAt` without renewing TTL.
+    pub async fn query_segments(&self, query: &SegmentsQuery) -> Option<PeerSegmentsResult> {
+        let seg_key = query.cache_key();
+        let _ = parse_segments_key(&seg_key)?;
+        if let Some(hit) = self.get_cached_segments(&seg_key) {
+            return Some(hit);
+        }
+        let cache_key = format!("segments/{seg_key}");
+        let (found, _) = self
+            .query_peers(
+                KIND_SEGMENTS,
+                &seg_key,
+                CARD_TIMEOUT,
+                MAX_QUERY_PEERS,
+                |res, peer_hex| {
+                    let Some(rec) =
+                        decode_segments_cache_record(&res.payload, now_ms(), Some(&seg_key), true)
+                    else {
+                        self.rejected_corrupt.fetch_add(1, Ordering::Relaxed);
+                        return None;
+                    };
+                    if let Ok(canonical) = encode_segments_cache_record(
+                        query,
+                        &rec.data(),
+                        Some(rec.cached_at),
+                        Some(rec.expires_at),
+                    ) {
+                        self.host.cache_segments(&seg_key, &canonical);
+                    }
+                    let out = PeerSegmentsResult {
+                        record: rec,
+                        source: peer_tag(peer_hex),
+                    };
+                    let mut st = lock(&self.state);
+                    st.lru
+                        .set(cache_key.clone(), CachedRecord::Segments(out.clone()));
+                    drop(st);
+                    self.peer_hits.fetch_add(1, Ordering::Relaxed);
+                    Some(out)
+                },
+            )
+            .await;
+        found
+    }
+
+    /// Clears any cached peer-mesh lookup state for `raw_key` after a local write-through.
+    pub fn invalidate_segments(&self, raw_key: &str) {
+        let Some(key_info) = parse_segments_key(raw_key) else {
+            return;
+        };
+        let cache_key = format!("segments/{}", key_info.cache_key());
+        lock(&self.state).lru.remove(&cache_key);
+    }
+
+    /// Total outbound `peartube/meta-query/v1` request frames sent to peers (diagnostics/tests).
+    pub fn peer_queries_sent(&self) -> u64 {
+        self.peer_queries_sent.load(Ordering::Relaxed)
     }
 
     pub fn stats(&self) -> MetaPeerStats {
