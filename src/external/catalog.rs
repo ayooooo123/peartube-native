@@ -2216,10 +2216,13 @@ mod tests {
         let store2 = DiskMeta::open(dir2.path());
         let active_store: Arc<Mutex<Arc<DiskMeta>>> = Arc::new(Mutex::new(Arc::clone(&store1)));
 
+        let getter_calls = Arc::new(AtomicUsize::new(0));
         // Production getters construct a fresh wrapper on every call even for the same node.
         let getter: NodeGetter = {
             let active_store = Arc::clone(&active_store);
+            let getter_calls = Arc::clone(&getter_calls);
             Arc::new(move || {
+                getter_calls.fetch_add(1, Ordering::SeqCst);
                 let store = Arc::clone(&lock(&active_store));
                 Some(Arc::new(MockNode {
                     entries: Vec::new(),
@@ -2288,6 +2291,7 @@ mod tests {
             .await
             .expect("replaced art fetch must start");
         *lock(&active_store) = Arc::clone(&store2);
+        let getter_calls_after_swap = getter_calls.load(Ordering::SeqCst);
         allow_replaced.notify_one();
         let replaced_completed = tokio::time::timeout(TEST_TIMEOUT, svc.drain_art_writebacks())
             .await
@@ -2295,6 +2299,11 @@ mod tests {
         assert_eq!(
             replaced_completed, 1,
             "replacement art writeback task must run to completion"
+        );
+        assert_eq!(
+            getter_calls.load(Ordering::SeqCst),
+            getter_calls_after_swap + 1,
+            "late art task must finish HTTP fetch and invoke current_node identity check after store swap"
         );
 
         let card1 = store1.cards.get("imdb:tt2222222").expect("card1 exists");

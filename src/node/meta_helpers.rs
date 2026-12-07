@@ -1900,8 +1900,10 @@ impl Handlers for MetaApply {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Barrier, Condvar};
-    use std::time::Duration;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::mpsc;
+
+    const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
     fn minimal_png(tag: u8) -> Vec<u8> {
         let mut bytes = vec![
@@ -1919,7 +1921,7 @@ mod tests {
         let cards = CardDiskCache::open(dir.path().join("cards"), 64, 0);
         let details = DetailDiskCache::open(dir.path().join("details"), 64, 2 * 1024 * 1024);
 
-        for iter in 0..5u8 {
+        for (iter, poster_first) in [(0u8, true), (1u8, false)] {
             let id = format!("imdb:tt{:07}", 1000 + u32::from(iter));
             let poster = minimal_png(iter.wrapping_mul(2).wrapping_add(1));
             let backdrop = minimal_png(iter.wrapping_mul(2).wrapping_add(2));
@@ -1940,71 +1942,97 @@ mod tests {
             )
             .expect("seed card");
 
-            // Hold both writers right outside `merge_lock`, then hold the first reader inside
-            // the read-modify-write window long enough that an unlocked second writer always
-            // reads the stale card before either writes.
-            let before_lock = Arc::new(Barrier::new(2));
-            let window = Arc::new((Mutex::new(0usize), Condvar::new()));
+            // Hold writer 1 right after reading the card (before writing it) behind an explicit
+            // gate, bring writer 2 to `before_merge_lock`, prove `merge_lock` is actively held
+            // and writer 2 has not read yet, then release writer 1 and verify both hashes persist.
+            let before_lock_count = Arc::new(AtomicUsize::new(0));
+            let after_read_count = Arc::new(AtomicUsize::new(0));
+            let (writer1_after_read_tx, writer1_after_read_rx) = mpsc::sync_channel::<()>(1);
+            let (release_writer1_tx, release_writer1_rx) = mpsc::sync_channel::<()>(1);
+            let (writer2_before_lock_tx, writer2_before_lock_rx) = mpsc::sync_channel::<()>(1);
+            let release_writer1_rx = Arc::new(Mutex::new(release_writer1_rx));
+
             cards.set_merge_hooks(
                 Some(Arc::new({
-                    let before_lock = Arc::clone(&before_lock);
+                    let before_lock_count = Arc::clone(&before_lock_count);
                     move || {
-                        before_lock.wait();
+                        if before_lock_count.fetch_add(1, Ordering::SeqCst) == 1 {
+                            writer2_before_lock_tx
+                                .send(())
+                                .expect("signal writer 2 before merge_lock");
+                        }
                     }
                 })),
                 Some(Arc::new({
-                    let window = Arc::clone(&window);
+                    let after_read_count = Arc::clone(&after_read_count);
+                    let release_writer1_rx = Arc::clone(&release_writer1_rx);
                     move || {
-                        let (entered_mu, cv) = &*window;
-                        let mut entered = lock(entered_mu);
-                        *entered += 1;
-                        if *entered == 1 {
-                            let _ = cv.wait_timeout_while(
-                                entered,
-                                Duration::from_millis(100),
-                                |count| *count < 2,
-                            );
-                        } else {
-                            cv.notify_all();
+                        if after_read_count.fetch_add(1, Ordering::SeqCst) == 0 {
+                            writer1_after_read_tx
+                                .send(())
+                                .expect("signal writer 1 after read");
+                            lock(&release_writer1_rx)
+                                .recv_timeout(HANDSHAKE_TIMEOUT)
+                                .expect("writer 1 release gate timed out");
                         }
                     }
                 })),
             );
 
+            let first_input = CacheLocalMetaInput {
+                id: id.clone(),
+                kind: Some("movie".to_owned()),
+                title: Some(format!("Title {iter}")),
+                poster_bytes: poster_first.then(|| poster.clone()),
+                backdrop_bytes: (!poster_first).then(|| backdrop.clone()),
+                ..Default::default()
+            };
+            let second_input = CacheLocalMetaInput {
+                id: id.clone(),
+                kind: Some("movie".to_owned()),
+                title: Some(format!("Title {iter}")),
+                poster_bytes: (!poster_first).then_some(poster),
+                backdrop_bytes: poster_first.then_some(backdrop),
+                ..Default::default()
+            };
+
             std::thread::scope(|scope| {
                 scope.spawn(|| {
-                    cache_local_meta(
-                        &art,
-                        &cards,
-                        &details,
-                        CacheLocalMetaInput {
-                            id: id.clone(),
-                            kind: Some("movie".to_owned()),
-                            title: Some(format!("Title {iter}")),
-                            poster_bytes: Some(poster),
-                            ..Default::default()
-                        },
-                    )
-                    .expect("poster update");
+                    cache_local_meta(&art, &cards, &details, first_input).expect("writer 1 update");
                 });
+                writer1_after_read_rx
+                    .recv_timeout(HANDSHAKE_TIMEOUT)
+                    .expect("writer 1 must reach after_merge_read");
+
                 scope.spawn(|| {
-                    cache_local_meta(
-                        &art,
-                        &cards,
-                        &details,
-                        CacheLocalMetaInput {
-                            id: id.clone(),
-                            kind: Some("movie".to_owned()),
-                            title: Some(format!("Title {iter}")),
-                            backdrop_bytes: Some(backdrop),
-                            ..Default::default()
-                        },
-                    )
-                    .expect("backdrop update");
+                    cache_local_meta(&art, &cards, &details, second_input)
+                        .expect("writer 2 update");
                 });
+                let w2_ready = writer2_before_lock_rx.recv_timeout(HANDSHAKE_TIMEOUT);
+                let lock_check = cards.merge_lock.try_lock();
+                let lock_held = lock_check.is_err();
+                drop(lock_check);
+                let after_read_while_paused = after_read_count.load(Ordering::SeqCst);
+                // Always release writer 1 before asserting so scoped threads exit cleanly on panic.
+                release_writer1_tx.send(()).expect("release writer 1");
+
+                w2_ready.expect("writer 2 must reach before_merge_lock");
+                assert!(
+                    lock_held,
+                    "merge_lock must be held across card read-modify-write"
+                );
+                assert_eq!(
+                    after_read_while_paused, 1,
+                    "second writer must not read the card before the first writer commits"
+                );
             });
             cards.set_merge_hooks(None, None);
 
+            assert_eq!(
+                after_read_count.load(Ordering::SeqCst),
+                2,
+                "both writers must complete merge_local_card"
+            );
             let merged = cards.get(&id).expect("merged card");
             assert_eq!(merged.poster_hash, expected_poster);
             assert_eq!(merged.backdrop_hash, expected_backdrop);
