@@ -27,13 +27,16 @@ use peartube_native::control_channel::{
     Control, ControlHandlers, RequestFuture, Spec, open_channel, serve_channel,
 };
 use peartube_native::control_protocol::{Body, PAIR_CANDIDATE};
+use peartube_native::external::bridge::CoreExternalNode;
 use peartube_native::external::store::ExternalStore;
+use peartube_native::external::{ExternalHost, ExternalMeta, ExternalNode, ExternalOptions};
 use peartube_native::http::{Api, Options};
 use peartube_native::mnemonic::derive_identity;
 use peartube_native::node::Node;
+use peartube_native::node::account::AccountState;
 use peartube_native::node::api::{
-    ApiServer as _, MigrateOptions, PairAcceptOptions, PairLinkCheck, PairStartOptions, PairStatus,
-    PutMeta, SearchOptions, SourceSpec, VerifyLink,
+    ApiServer as _, Entry, MigrateOptions, OpenUri, PairAcceptOptions, PairLinkCheck,
+    PairStartOptions, PairStatus, PutMeta, SearchOptions, SourceSpec, VerifyLink,
 };
 use peartube_native::node::core::{CoreNode, NodeSource, create_node};
 use peartube_native::node::meta_helpers::parse_hex32;
@@ -2891,5 +2894,708 @@ async fn provisional_candidate_account_does_not_overwrite_provider_keys_until_co
 
     loopback.close().await;
     tv.close().await.expect("close tv");
+    phone.close().await.expect("close phone");
+}
+
+struct PausedVaultExternalNode {
+    inner: CoreExternalNode,
+    entered: tokio::sync::watch::Sender<usize>,
+    release: tokio::sync::watch::Receiver<bool>,
+}
+
+impl ExternalNode for PausedVaultExternalNode {
+    fn search<'a>(
+        &'a self,
+        id: Option<&'a str>,
+        options: SearchOptions,
+    ) -> BoxFuture<'a, Result<Vec<Entry>, String>> {
+        self.inner.search(id, options)
+    }
+
+    fn search_global<'a>(
+        &'a self,
+        query: &'a str,
+        id: Option<&'a str>,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<Value>, String>> {
+        self.inner.search_global(query, id, limit)
+    }
+
+    fn open_uri<'a>(
+        &'a self,
+        uri: &'a str,
+        join_source: bool,
+    ) -> BoxFuture<'a, Result<OpenUri, String>> {
+        self.inner.open_uri(uri, join_source)
+    }
+
+    fn private_routing(&self) -> bool {
+        self.inner.private_routing()
+    }
+
+    fn meta(&self) -> Option<Arc<dyn ExternalMeta>> {
+        self.inner.meta()
+    }
+
+    fn vault_locked(&self) -> BoxFuture<'static, bool> {
+        let inner = CoreExternalNode(Arc::clone(&self.inner.0));
+        let entered = self.entered.clone();
+        let mut release = self.release.clone();
+        Box::pin(async move {
+            let locked = inner.vault_locked().await;
+            entered.send_modify(|n| *n += 1);
+            while !*release.borrow() {
+                tokio::time::timeout(WAIT, release.changed())
+                    .await
+                    .expect("release timeout")
+                    .expect("release channel open");
+            }
+            locked
+        })
+    }
+
+    fn committed_account_generation(&self) -> Option<u64> {
+        self.inner.committed_account_generation()
+    }
+
+    fn account_state(&self) -> BoxFuture<'static, Result<AccountState, String>> {
+        self.inner.account_state()
+    }
+
+    fn account_state_committed(
+        &self,
+        expected_generation: u64,
+    ) -> BoxFuture<'static, Result<AccountState, String>> {
+        self.inner.account_state_committed(expected_generation)
+    }
+
+    fn account_put(&self, key: String, value: Value) -> BoxFuture<'static, Result<(), String>> {
+        self.inner.account_put(key, value)
+    }
+
+    fn account_put_committed(
+        &self,
+        expected_generation: u64,
+        key: String,
+        value: Value,
+    ) -> BoxFuture<'static, Result<(), String>> {
+        self.inner
+            .account_put_committed(expected_generation, key, value)
+    }
+}
+
+/// An in-flight `sync_from_account` and `push_config_to_account_sync` that already passed the
+/// initial committed-generation check before pairing started must abort when pairing switches the
+/// node into a provisional candidate account, leaving local disk untouched and leaking nothing to
+/// the provisional account.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn inflight_provider_sync_aborts_across_provisional_candidate_switch() {
+    let udx = libudx::UdxRuntime::new().expect("udx");
+    let bootstrap = testnet(&udx).await;
+    let phone_dir = tempfile::tempdir().expect("phone dir");
+    let tv_dir = tempfile::tempdir().expect("tv dir");
+    let tv_config_dir = tempfile::tempdir().expect("tv config dir");
+    let phone = seeded(phone_dir.path(), PHRASE_PHONE, &bootstrap).await;
+    let tv = seeded(tv_dir.path(), PHRASE_TV_OLD, &bootstrap).await;
+
+    let now_ts = now_ms();
+    let seeded_store = ExternalStore::open(tv_config_dir.path());
+    seeded_store
+        .update(&json!({
+            "debrid": [{ "id": "tb-local", "type": "torbox", "apiKey": "local-torbox-secret" }],
+            "indexers": [{
+                "id": "ix-local",
+                "type": "torznab",
+                "url": "https://local.ix.test",
+                "apiKey": "local-ix-secret"
+            }],
+            "updatedAt": now_ts
+        }))
+        .expect("seed local TV provider keys");
+    drop(seeded_store);
+
+    let candidate_ts = now_ts + 60_000;
+    phone
+        .account_put(
+            "external:config",
+            json!({
+                "version": 1,
+                "allowExternalOverClearnet": false,
+                "shareMagnetIndex": true,
+                "tmdbApiKey": "",
+                "debrid": [],
+                "debridCleared": true,
+                "indexers": [{
+                    "id": "ix-candidate",
+                    "type": "torznab",
+                    "url": "https://candidate.ix.test",
+                    "apiKey": "candidate-ix-secret"
+                }],
+                "indexersCleared": false,
+                "updatedAt": candidate_ts
+            }),
+        )
+        .await
+        .expect("phone puts newer external:config");
+
+    let gen_before = tv
+        .committed_account_generation()
+        .expect("committed generation before pairing");
+    let (entered_tx, mut entered_rx) = tokio::sync::watch::channel(0usize);
+    let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+
+    let paused_node: Arc<dyn ExternalNode> = Arc::new(PausedVaultExternalNode {
+        inner: CoreExternalNode(Arc::clone(&tv)),
+        entered: entered_tx,
+        release: release_rx,
+    });
+    let mut opts = ExternalOptions::with_defaults(tv_config_dir.path());
+    opts.node = Arc::new(move || Some(Arc::clone(&paused_node)));
+    let host = ExternalHost::open(opts);
+
+    // Launch both inbound (`sync_from_account`) and outbound (`update_config` ->
+    // `push_config_to_account_sync`) BEFORE pairing starts so both capture `gen_before` and pause
+    // inside `vault_locked()`.
+    let inbound_host = Arc::clone(&host);
+    let inbound_task = tokio::spawn(async move { inbound_host.sync_from_account().await });
+
+    let outbound_host = Arc::clone(&host);
+    let outbound_task = tokio::spawn(async move {
+        outbound_host
+            .update_config(json!({
+                "debrid": [{ "id": "tb-local", "type": "torbox", "apiKey": "inflight-local-torbox-secret" }],
+                "updatedAt": now_ts + 1000
+            }))
+            .await
+    });
+
+    while *entered_rx.borrow() < 2 {
+        tokio::time::timeout(WAIT, entered_rx.changed())
+            .await
+            .expect("both in-flight provider sync calls reach gate")
+            .expect("entered channel open");
+    }
+
+    let inbound_slot = Arc::new(tokio::sync::Mutex::new(Some(inbound_task)));
+    let outbound_slot = Arc::new(tokio::sync::Mutex::new(Some(outbound_task)));
+    let tv_for_verify = Arc::clone(&tv);
+    let release_for_verify = release_tx.clone();
+    let cfg_path = tv_config_dir.path().to_path_buf();
+
+    let started = tv
+        .pair_start(PairStartOptions {
+            verify_link: Some(verify_link(move || {
+                let tv = Arc::clone(&tv_for_verify);
+                let release_tx = release_for_verify.clone();
+                let inbound_slot = Arc::clone(&inbound_slot);
+                let outbound_slot = Arc::clone(&outbound_slot);
+                let cfg_path = cfg_path.clone();
+                async move {
+                    wait_until!(
+                        "candidate external:config replicated while provisional",
+                        tv.account_state()
+                            .await
+                            .ok()
+                            .and_then(|st| st.external_config)
+                            .and_then(|v| v.get("updatedAt").and_then(Value::as_u64))
+                            == Some(candidate_ts)
+                    );
+                    assert!(tv.is_account_provisional());
+                    assert_eq!(tv.committed_account_generation(), None);
+                    assert!(
+                        tv.account_state_committed(gen_before).await.is_err(),
+                        "committed read must reject provisional session"
+                    );
+                    assert!(
+                        tv.account_put_committed(
+                            gen_before,
+                            "external:config",
+                            json!({ "leaked": true })
+                        )
+                        .await
+                        .is_err(),
+                        "committed write must reject provisional session"
+                    );
+
+                    // Release both paused in-flight tasks right while the provisional candidate
+                    // account is active and wait for them to finish before rolling back.
+                    let _ = release_tx.send(true);
+                    let inbound_res = within(
+                        "paused sync_from_account completes",
+                        inbound_slot.lock().await.take().expect("inbound task"),
+                    )
+                    .await
+                    .expect("inbound join");
+                    assert!(
+                        !inbound_res,
+                        "in-flight sync_from_account must abort across provisional switch"
+                    );
+                    let outbound_res = within(
+                        "paused update_config completes",
+                        outbound_slot.lock().await.take().expect("outbound task"),
+                    )
+                    .await
+                    .expect("outbound join");
+                    assert!(outbound_res.is_ok(), "{outbound_res:?}");
+
+                    // Local disk must NOT have been overwritten by the candidate's newer clear.
+                    let on_disk = ExternalStore::open(&cfg_path).get();
+                    assert_eq!(on_disk.debrid.len(), 1, "{on_disk:?}");
+                    assert_eq!(on_disk.debrid[0].api_key, "inflight-local-torbox-secret");
+                    assert!(!on_disk.debrid_cleared);
+                    assert_eq!(on_disk.indexers.len(), 1);
+                    assert_eq!(on_disk.indexers[0].api_key, "local-ix-secret");
+
+                    // Provisional candidate account must NOT have received leaked local keys.
+                    let prov_cfg = tv
+                        .account_state()
+                        .await
+                        .expect("provisional state")
+                        .external_config
+                        .expect("candidate external:config");
+                    assert_eq!(prov_cfg["updatedAt"].as_u64(), Some(candidate_ts));
+                    assert_eq!(prov_cfg["debridCleared"].as_bool(), Some(true));
+                    assert_eq!(
+                        prov_cfg["indexers"][0]["apiKey"].as_str(),
+                        Some("candidate-ix-secret")
+                    );
+
+                    Err("reject provisional candidate after straddle".to_owned())
+                }
+            })),
+            ..candidate("Straddle Guard TV")
+        })
+        .await
+        .expect("start straddle pair");
+
+    let accepted = within(
+        "phone accept straddle pair",
+        phone.pair_accept(accept(qr_of(&started))),
+    )
+    .await
+    .expect("accept straddle pair");
+    let rejected = within(
+        "phone approve rejected straddle pair",
+        phone.pair_approve(&accepted.request_id),
+    )
+    .await
+    .expect("approve returns rejected verdict");
+    assert_eq!(rejected.linked, Some(false), "{rejected:?}");
+
+    wait_until!(
+        "tv rolls back provisional flag after straddle rejection",
+        !tv.is_account_provisional()
+    );
+    let gen_after = tv
+        .committed_account_generation()
+        .expect("committed generation restored after rollback");
+    assert_ne!(
+        gen_after, gen_before,
+        "rollback must advance committed generation so stale tokens stay invalid"
+    );
+    assert!(
+        tv.account_state_committed(gen_before).await.is_err(),
+        "stale pre-pairing generation must remain rejected after rollback"
+    );
+    assert!(
+        tv.account_put_committed(gen_before, "external:config", json!({ "stale": true }))
+            .await
+            .is_err(),
+        "stale pre-pairing generation write must remain rejected after rollback"
+    );
+
+    // Phone's own account remains completely free of leaked local TV keys.
+    let phone_cfg = phone
+        .account_state()
+        .await
+        .expect("phone account state")
+        .external_config
+        .expect("phone external:config");
+    assert_eq!(phone_cfg["updatedAt"].as_u64(), Some(candidate_ts));
+    assert_eq!(phone_cfg["debridCleared"].as_bool(), Some(true));
+    assert_eq!(
+        phone_cfg["indexers"][0]["apiKey"].as_str(),
+        Some("candidate-ix-secret")
+    );
+
+    let final_disk = ExternalStore::open(tv_config_dir.path()).get();
+    assert_eq!(final_disk.debrid.len(), 1);
+    assert_eq!(final_disk.debrid[0].api_key, "inflight-local-torbox-secret");
+    assert!(!final_disk.debrid_cleared);
+    assert_eq!(final_disk.indexers.len(), 1);
+    assert_eq!(final_disk.indexers[0].api_key, "local-ix-secret");
+
+    host.shutdown().await;
+    tv.close().await.expect("close tv");
+    phone.close().await.expect("close phone");
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) {
+    std::fs::create_dir_all(dst).expect("create dst dir");
+    for entry in std::fs::read_dir(src).expect("read src dir") {
+        let entry = entry.expect("dir entry");
+        let path = entry.path();
+        let target = dst.join(entry.file_name());
+        if path.is_dir() {
+            copy_dir_recursive(&path, &target);
+        } else {
+            std::fs::copy(&path, &target).expect("copy file");
+        }
+    }
+}
+
+/// When the same legacy channel appears in two stores and store 1 migrates cleanly while store 2
+/// fails a SHA-256 check, the migration must fail and keep that channel both followed and present
+/// in Account Sync records.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_legacy_stores_same_channel_partial_failure_preserves_follow_and_account_record() {
+    let offline = json!([OFFLINE]);
+    let owner_dir = tempfile::tempdir().expect("owner dir");
+    let store1_dir = tempfile::tempdir().expect("store 1 dir");
+    let store2_dir = tempfile::tempdir().expect("store 2 dir");
+
+    let guest_key = {
+        let g1 = guest(store1_dir.path(), &offline).await;
+        let key = g1.channel().primary_key();
+        let clip1 = b"first-clean-snapshot-clip".repeat(32);
+        publish(&g1, "imdb:tt0000960", "Clean Snapshot Clip", &clip1).await;
+        g1.close().await.expect("close guest 1");
+        key
+    };
+
+    // Clone store 1 into store 2 so both stores hold the exact same guest channel key, then add a
+    // newer tampered announce with a bad SHA-256 to store 2.
+    copy_dir_recursive(store1_dir.path(), store2_dir.path());
+    {
+        let g2 = guest(store2_dir.path(), &offline).await;
+        assert_eq!(
+            g2.channel().primary_key(),
+            guest_key,
+            "cloned legacy store must share the exact same channel key"
+        );
+        let clip2 = b"second-snapshot-clip-for-tamper".repeat(32);
+        let published = g2
+            .publish(
+                PutMeta {
+                    id: "imdb:tt0000961".to_owned(),
+                    title: "Second Snapshot Valid Clip".to_owned(),
+                    private_entry: None,
+                    epoch: None,
+                    store: None,
+                    expected_size: Some(Some(clip2.len() as u64)),
+                    extra: serde_json::Map::new(),
+                },
+                NodeSource::bytes(clip2),
+            )
+            .await
+            .expect("publish clip 2");
+        let mut tampered = serde_json::to_value(&published.announce).expect("announce json");
+        tampered["id"] = json!("imdb:tt0000962");
+        tampered["title"] = json!("Tampered Snapshot Clip");
+        tampered["sha256"] = json!("00".repeat(32));
+        g2.channel()
+            .append(tampered)
+            .await
+            .expect("append tampered announce");
+        g2.close().await.expect("close guest 2");
+    }
+
+    let owner = seeded(owner_dir.path(), PHRASE_PHONE, &offline).await;
+    let owner_channel = owner.status().await.channel;
+    let prefix = owner_channel.get(..16).unwrap_or(&owner_channel);
+    let source_record_key = format!("source:{guest_key}");
+
+    owner
+        .add_source(SourceSpec::Uri(guest_key.clone()), false)
+        .await
+        .expect("follow legacy guest channel");
+    owner
+        .account_put(
+            &source_record_key,
+            json!({ "key": guest_key, "name": "Guest Channel" }),
+        )
+        .await
+        .expect("record guest source in account sync");
+    assert!(
+        owner
+            .account_state()
+            .await
+            .expect("account state before migration")
+            .raw
+            .contains_key(&source_record_key),
+        "source record must exist in Account Sync before migration"
+    );
+
+    let err = owner
+        .migrate_local_library(MigrateOptions {
+            legacy_dirs: vec![storage(store1_dir.path()), storage(store2_dir.path())],
+            cleanup_ghosts: true,
+            force: false,
+        })
+        .await
+        .expect_err("partial failure in store 2 must fail the migration run");
+    assert!(
+        err.contains("SHA-256 mismatch"),
+        "expected SHA-256 mismatch error, got: {err}"
+    );
+    assert!(
+        owner
+            .list_sources()
+            .await
+            .iter()
+            .any(|src| src.key == guest_key),
+        "channel that failed in store 2 must stay followed even though store 1 succeeded"
+    );
+    assert!(
+        owner
+            .account_state()
+            .await
+            .expect("account state after migration")
+            .raw
+            .contains_key(&source_record_key),
+        "channel that failed in store 2 must retain its Account Sync source record"
+    );
+    assert!(
+        store1_dir
+            .path()
+            .join(format!(".migrated-to-{prefix}"))
+            .exists(),
+        "clean store 1 should still be marked migrated"
+    );
+    assert!(
+        !store2_dir
+            .path()
+            .join(format!(".migrated-to-{prefix}"))
+            .exists(),
+        "failed store 2 must remain unmarked for retry"
+    );
+
+    owner.close().await.expect("close owner");
+}
+
+/// After a guest QR link, starting a distinct destination store whose matching account vault is
+/// locked must preserve the pending guest handoff so unlocking and running `migrateLocalLibrary`
+/// with default arguments still copies the receiver store's media.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn locked_matching_destination_preserves_guest_handoff_until_unlock() {
+    let udx = libudx::UdxRuntime::new().expect("udx");
+    let bootstrap = testnet(&udx).await;
+    let phone_dir = tempfile::tempdir().expect("phone dir");
+    let phone = seeded(phone_dir.path(), PHRASE_PHONE, &bootstrap).await;
+    let phone_channel = phone.status().await.channel;
+
+    // Pre-populate the guest receiver store with a locally published clip.
+    let receiver_dir = tempfile::tempdir().expect("receiver dir");
+    let expected_bytes = b"locked-dest-handoff-video-bytes-".repeat(64);
+    {
+        let pre = guest(receiver_dir.path(), &bootstrap).await;
+        publish(
+            &pre,
+            "imdb:tt0000965",
+            "Locked Handoff Video",
+            &expected_bytes,
+        )
+        .await;
+        pre.close().await.expect("close pre-populated guest");
+    }
+
+    // Pre-create a distinct destination store holding an existing LOCKED vault for the same account.
+    let trackers_dir = tempfile::tempdir().expect("trackers dir");
+    let dest_dir = trackers_dir.path().join("default");
+    std::fs::create_dir_all(&dest_dir).expect("create dest dir");
+    {
+        let setup = seeded(&dest_dir, PHRASE_PHONE, &bootstrap).await;
+        assert_eq!(setup.status().await.channel, phone_channel);
+        setup
+            .setup_vault(json!({ "passphrase": TV_PASSPHRASE, "iterations": 10_000 }))
+            .await
+            .expect("setup locked destination vault");
+        setup.close().await.expect("close locked vault setup node");
+    }
+
+    let cast_dir = tempfile::tempdir().expect("cast dir");
+    let (line_tx, mut line_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+    let backend = Backend::spawn(move |line| {
+        if let Ok(val) = serde_json::from_str::<Value>(line) {
+            let _ = line_tx.send(val);
+        }
+    })
+    .expect("spawn backend");
+    let next_id = AtomicUsize::new(1);
+    let events: Arc<Mutex<Vec<Value>>> = Arc::default();
+
+    async fn call_backend(
+        backend: &Backend,
+        next_id: &AtomicUsize,
+        events: &Arc<Mutex<Vec<Value>>>,
+        line_rx: &mut tokio::sync::mpsc::UnboundedReceiver<Value>,
+        method: &str,
+        params: Value,
+    ) -> Value {
+        let id = next_id.fetch_add(1, Ordering::Relaxed);
+        backend
+            .send(&json!({ "id": id, "method": method, "params": params }).to_string())
+            .expect("send rpc");
+        tokio::time::timeout(WAIT, async {
+            loop {
+                let msg = line_rx.recv().await.expect("backend channel open");
+                if msg.get("id").and_then(Value::as_u64) == Some(id as u64) {
+                    if let Some(err) = msg.get("error").and_then(Value::as_str) {
+                        panic!("backend RPC {id} ({method}) failed: {err}");
+                    }
+                    break msg.get("result").cloned().unwrap_or(Value::Null);
+                }
+                events.lock().expect("events").push(msg);
+            }
+        })
+        .await
+        .expect("backend RPC timeout")
+    }
+
+    let _ = call_backend(
+        &backend,
+        &next_id,
+        &events,
+        &mut line_rx,
+        "init",
+        json!({ "castStorage": cast_dir.display().to_string() }),
+    )
+    .await;
+    let _ = call_backend(
+        &backend,
+        &next_id,
+        &events,
+        &mut line_rx,
+        "receiverStart",
+        json!({
+            "guest": true,
+            "peerStorage": receiver_dir.display().to_string(),
+            "settings": { "bootstrap": bootstrap, "lan": false }
+        }),
+    )
+    .await;
+
+    // Pair the guest receiver with the phone via QR.
+    let pair_started = call_backend(
+        &backend,
+        &next_id,
+        &events,
+        &mut line_rx,
+        "pairStart",
+        json!({ "mode": "candidate", "deviceName": "Locked Dest TV" }),
+    )
+    .await;
+    let qr_payload = pair_started["qrPayload"]
+        .as_str()
+        .expect("qrPayload")
+        .to_owned();
+    let accepted = within("phone accept", phone.pair_accept(accept(qr_payload)))
+        .await
+        .expect("accept");
+    let approved = within("phone approve", phone.pair_approve(&accepted.request_id))
+        .await
+        .expect("approve");
+    assert_eq!(approved.linked, Some(true), "{approved:?}");
+
+    // Wait for the backend to receive the linked pair event (recording `pending_guest_handoff`).
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let linked = events.lock().expect("events").iter().any(|ev| {
+                ev.get("event").and_then(Value::as_str) == Some("pair")
+                    && ev
+                        .get("data")
+                        .and_then(|d| d.get("type"))
+                        .and_then(Value::as_str)
+                        == Some("linked")
+            });
+            if linked {
+                break;
+            }
+            let msg = line_rx.recv().await.expect("backend open");
+            events.lock().expect("events").push(msg);
+        }
+    })
+    .await
+    .expect("backend linked pair event");
+
+    // Start the distinct destination store WITHOUT unlocking its vault.
+    let started_locked = call_backend(
+        &backend,
+        &next_id,
+        &events,
+        &mut line_rx,
+        "start",
+        json!({
+            "trackersDir": trackers_dir.display().to_string(),
+            "defaultFolder": "default",
+            "settings": { "bootstrap": bootstrap, "lan": false }
+        }),
+    )
+    .await;
+    assert_eq!(started_locked["channel"], phone_channel.as_str());
+    let vault_st = call_backend(
+        &backend,
+        &next_id,
+        &events,
+        &mut line_rx,
+        "vaultStatus",
+        json!({}),
+    )
+    .await;
+    assert_eq!(vault_st["locked"], json!(true), "{vault_st}");
+
+    let prefix = phone_channel.get(..16).unwrap_or(&phone_channel);
+    let marker = receiver_dir.path().join(format!(".migrated-to-{prefix}"));
+    assert!(
+        !marker.exists(),
+        "locked destination must not migrate before unlock"
+    );
+
+    // Unlock the vault, then invoke `migrateLocalLibrary` with default arguments: the preserved
+    // guest handoff must supply `receiver_dir` and copy the guest clip cleanly.
+    let unlocked = call_backend(
+        &backend,
+        &next_id,
+        &events,
+        &mut line_rx,
+        "vaultUnlock",
+        json!({ "passphrase": TV_PASSPHRASE }),
+    )
+    .await;
+    assert_eq!(unlocked["status"]["locked"], json!(false), "{unlocked}");
+
+    let mig = call_backend(
+        &backend,
+        &next_id,
+        &events,
+        &mut line_rx,
+        "migrateLocalLibrary",
+        json!({}),
+    )
+    .await;
+    assert_eq!(mig["migrated"], 1, "{mig}");
+    assert_eq!(mig["copied"], 1, "{mig}");
+    assert!(
+        marker.exists(),
+        "receiver store must be marked migrated after unlock"
+    );
+
+    let rows = call_backend(
+        &backend,
+        &next_id,
+        &events,
+        &mut line_rx,
+        "search",
+        json!({ "id": "imdb:tt0000965" }),
+    )
+    .await;
+    assert_eq!(
+        rows.as_array().map(Vec::len),
+        Some(1),
+        "unlocked destination must contain the migrated guest clip: {rows}"
+    );
+    assert_eq!(rows[0]["title"], "Locked Handoff Video");
+
+    backend.shutdown();
     phone.close().await.expect("close phone");
 }

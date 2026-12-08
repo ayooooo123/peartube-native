@@ -117,13 +117,22 @@ async fn run_migration(shared: &Shared, opts: MigrateOptions) -> Result<MigrateR
             .collect()
     });
     let mut migrated: Vec<[u8; 32]> = Vec::new();
+    let mut failed_channels: HashSet<[u8; 32]> = HashSet::new();
     let mut unread: Vec<String> = Vec::new();
-    let (zero_copy, mut skipped) =
-        migrate_same_store(shared, channel, &mut existing, &mut migrated, &mut unread).await?;
+    let (zero_copy, mut skipped) = migrate_same_store(
+        shared,
+        channel,
+        &mut existing,
+        &mut migrated,
+        &mut failed_channels,
+        &mut unread,
+    )
+    .await?;
 
     let primary = channel.primary_key();
     let mut copied = 0u64;
     let mut failures: Vec<String> = Vec::new();
+    let mut any_store_unreadable = false;
     if !closing(shared) {
         let legacy = legacy_dirs_needing_copy(
             shared.storage.path(),
@@ -148,16 +157,28 @@ async fn run_migration(shared: &Shared, opts: MigrateOptions) -> Result<MigrateR
                 Ok(report) => {
                     copied += report.copied;
                     skipped += report.skipped;
+                    failed_channels.extend(report.failed_channels);
+                    any_store_unreadable |= report.store_unreadable;
                     failures.extend(report.failures);
                 }
                 Err(error) => {
+                    any_store_unreadable = true;
                     failures.push(format!("legacy folder {dir}: {error}"));
                 }
             }
         }
     }
-    let cleaned_sources = if opts.cleanup_ghosts {
-        cleanup_ghost_sources(shared, &primary, &migrated).await
+    let clean_migrated: Vec<[u8; 32]> = if any_store_unreadable {
+        Vec::new()
+    } else {
+        let mut seen = HashSet::new();
+        migrated
+            .into_iter()
+            .filter(|key| !failed_channels.contains(key) && seen.insert(*key))
+            .collect()
+    };
+    let cleaned_sources = if opts.cleanup_ghosts && !clean_migrated.is_empty() {
+        cleanup_ghost_sources(shared, &primary, &clean_migrated).await
     } else {
         Vec::new()
     };
@@ -254,6 +275,7 @@ async fn migrate_same_store(
     channel: &Channel,
     existing: &mut HashSet<String>,
     migrated: &mut Vec<[u8; 32]>,
+    failed_channels: &mut HashSet<[u8; 32]>,
     unread: &mut Vec<String>,
 ) -> Result<(u64, u64), String> {
     let (Some(blobs), Some(net)) = (shared.blobs.get(), shared.net.get()) else {
@@ -275,10 +297,10 @@ async fn migrate_same_store(
             break;
         }
         let Ok(ops) = read_channel_announces(&store.namespace(&ns), key).await else {
+            failed_channels.insert(key);
             unread.push(hex_encode(&key));
             continue;
         };
-        migrated.push(key);
         for op in ops {
             if closing(shared) {
                 break;
@@ -318,6 +340,9 @@ async fn migrate_same_store(
             }
             existing.insert(fingerprint);
             zero_copy += 1;
+        }
+        if !closing(shared) {
+            migrated.push(key);
         }
     }
     Ok((zero_copy, skipped))
@@ -478,10 +503,13 @@ enum CopyOutcome {
     Skipped,
 }
 
+#[derive(Default)]
 struct LegacyDirReport {
     copied: u64,
     skipped: u64,
     failures: Vec<String>,
+    failed_channels: HashSet<[u8; 32]>,
+    store_unreadable: bool,
 }
 
 async fn copy_entry_from_legacy_store(
@@ -611,19 +639,11 @@ async fn migrate_legacy_dir(
         primary.get(..16).unwrap_or(&primary)
     ));
     if !force && marker.exists() {
-        return Ok(LegacyDirReport {
-            copied: 0,
-            skipped: 0,
-            failures: Vec::new(),
-        });
+        return Ok(LegacyDirReport::default());
     }
     let cs_dir = legacy_dir.join("corestore");
     if !cs_dir.exists() {
-        return Ok(LegacyDirReport {
-            copied: 0,
-            skipped: 0,
-            failures: Vec::new(),
-        });
+        return Ok(LegacyDirReport::default());
     }
     let founded = read_founded_from_dir(legacy_dir);
     let old_store = Corestore::open_with_options(
@@ -638,6 +658,8 @@ async fn migrate_legacy_dir(
     let mut copied = 0u64;
     let mut skipped = 0u64;
     let mut failures = Vec::new();
+    let mut failed_channels = HashSet::new();
+    let mut store_unreadable = false;
     match discover_candidate_channels(&old_store, &founded, &primary).await {
         Ok(candidates) => {
             for (ns, key) in candidates {
@@ -645,6 +667,7 @@ async fn migrate_legacy_dir(
                     break;
                 }
                 let Ok(ops) = read_channel_announces(&old_store.namespace(&ns), key).await else {
+                    failed_channels.insert(key);
                     failures.push(format!(
                         "legacy channel {} in {} could not be read",
                         hex_encode(&key),
@@ -657,13 +680,17 @@ async fn migrate_legacy_dir(
                 copied += c;
                 skipped += s;
                 if channel_failures.is_empty() {
-                    migrated.push(key);
+                    if !closing(shared) {
+                        migrated.push(key);
+                    }
                 } else {
+                    failed_channels.insert(key);
                     failures.extend(channel_failures);
                 }
             }
         }
         Err(error) => {
+            store_unreadable = true;
             failures.push(format!(
                 "discovering channels in {} failed: {error}",
                 legacy_dir.display()
@@ -695,6 +722,8 @@ async fn migrate_legacy_dir(
         copied,
         skipped,
         failures,
+        failed_channels,
+        store_unreadable,
     })
 }
 

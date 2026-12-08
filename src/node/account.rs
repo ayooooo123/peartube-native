@@ -6,7 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
@@ -261,6 +261,12 @@ struct State {
 type ChangeListener = Box<dyn Fn() + Send + Sync>;
 
 /// Private Account Sync Autobee subsystem.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AccountEpoch {
+    generation: u64,
+    provisional: bool,
+}
+
 pub struct AccountSync {
     weak: Weak<AccountSync>,
     opts: AccountOptions,
@@ -269,9 +275,10 @@ pub struct AccountSync {
     writer_sync: tokio::sync::Mutex<()>,
     state: Mutex<State>,
     last_sync_at: AtomicU64,
-    /// True while verifying an uncommitted candidate pairing seed switch: suppresses account change
-    /// notifications and blocks provider-config sync until pairing commits or rolls back.
-    provisional: AtomicBool,
+    /// Monotonic account session generation and provisional flag: suppresses account change
+    /// notifications and rejects stale/provisional provider-config sync until pairing commits or
+    /// rolls back.
+    epoch: Mutex<AccountEpoch>,
     changes: watch::Sender<u64>,
     listeners: Mutex<Vec<(u64, ChangeListener)>>,
     next_listener: AtomicU64,
@@ -339,7 +346,10 @@ impl AccountSync {
             writer_sync: tokio::sync::Mutex::new(()),
             state: Mutex::new(State::default()),
             last_sync_at: AtomicU64::new(0),
-            provisional: AtomicBool::new(false),
+            epoch: Mutex::new(AccountEpoch {
+                generation: 1,
+                provisional: false,
+            }),
             changes,
             listeners: Mutex::new(Vec::new()),
             next_listener: AtomicU64::new(0),
@@ -375,24 +385,47 @@ impl AccountSync {
         })
     }
 
-    /// Marks whether the currently open account session is provisional (pre-verdict pairing).
+    /// Marks whether the currently open account session is provisional (pre-verdict pairing) and
+    /// advances the monotonic session generation so in-flight committed operations abort.
     pub fn set_provisional(&self, value: bool) {
-        self.provisional.store(value, Ordering::Release);
+        let mut epoch = lock(&self.epoch);
+        epoch.generation = epoch.generation.wrapping_add(1);
+        epoch.provisional = value;
     }
 
     /// Returns true while a provisional candidate account session is being verified.
     pub fn is_provisional(&self) -> bool {
-        self.provisional.load(Ordering::Acquire)
+        lock(&self.epoch).provisional
+    }
+
+    /// Returns the monotonic committed session generation, or `None` while provisional.
+    pub fn committed_generation(&self) -> Option<u64> {
+        let epoch = *lock(&self.epoch);
+        (!epoch.provisional).then_some(epoch.generation)
+    }
+
+    fn check_generation(&self, expected_gen: Option<u64>) -> Result<(), String> {
+        if let Some(expected) = expected_gen {
+            let epoch = *lock(&self.epoch);
+            if epoch.provisional || epoch.generation != expected {
+                return Err("Account sync session is provisional or changed".to_owned());
+            }
+        }
+        Ok(())
     }
 
     /// Commits a verified candidate account session and publishes deferred change notifications.
     pub fn commit_provisional(&self) {
-        self.provisional.store(false, Ordering::Release);
+        {
+            let mut epoch = lock(&self.epoch);
+            epoch.generation = epoch.generation.wrapping_add(1);
+            epoch.provisional = false;
+        }
         self.notify_change();
     }
 
     fn notify_change(&self) {
-        if self.provisional.load(Ordering::Acquire) {
+        if lock(&self.epoch).provisional {
             return;
         }
         self.last_sync_at.store(now_ms(), Ordering::Release);
@@ -785,6 +818,10 @@ impl AccountSync {
             st.blind_mirror = false;
             (topic, served, writer_cores, bee, wakeup, store)
         };
+        if store.is_some() {
+            let mut epoch = lock(&self.epoch);
+            epoch.generation = epoch.generation.wrapping_add(1);
+        }
         drop(served);
         if let Some(topic) = topic {
             let net = self.host.network();
@@ -1031,7 +1068,11 @@ impl AccountSync {
         } else {
             Ok(())
         };
-        self.provisional.store(false, Ordering::Release);
+        {
+            let mut epoch = lock(&self.epoch);
+            epoch.generation = epoch.generation.wrapping_add(1);
+            epoch.provisional = false;
+        }
         self.notify_change();
         res
     }
@@ -1056,9 +1097,19 @@ impl AccountSync {
         self.close_unlocked().await;
     }
 
-    async fn append_op(&self, mut op: Value) -> Result<(), String> {
+    async fn append_op(&self, op: Value) -> Result<(), String> {
+        self.append_op_with_generation(op, None).await
+    }
+
+    async fn append_op_with_generation(
+        &self,
+        mut op: Value,
+        expected_gen: Option<u64>,
+    ) -> Result<(), String> {
+        self.check_generation(expected_gen)?;
         let (bee, acc_key) = {
             let st = lock(&self.state);
+            self.check_generation(expected_gen)?;
             let Some(bee) = st.bee.clone() else {
                 return Err("Account sync requires an unlocked vault".to_owned());
             };
@@ -1067,6 +1118,10 @@ impl AccountSync {
         let Some(mut id_vault) = self.host.vault() else {
             return Err("Account sync requires an unlocked vault".to_owned());
         };
+        if let Err(err) = self.check_generation(expected_gen) {
+            id_vault.zeroize();
+            return Err(err);
+        }
         let writer_hex = hex_encode(bee.local.key());
         let writable = bee.writable();
         let is_claim = op.get("type").and_then(Value::as_str) == Some("claim");
@@ -1079,6 +1134,7 @@ impl AccountSync {
         id_vault.zeroize();
 
         let text = serde_json::to_string(&op).map_err(|e| e.to_string())?;
+        self.check_generation(expected_gen)?;
         let before = bee.local.length();
         bee.append(vec![Bytes::from(text.into_bytes())], !writable)
             .await
@@ -1120,6 +1176,27 @@ impl AccountSync {
 
     /// Encrypts and appends a `set` op (`rev = cur + 1`).
     pub async fn put(&self, logical_key: &str, value: Value) -> Result<AccountPutResult, String> {
+        self.put_with_generation(logical_key, value, None).await
+    }
+
+    /// Encrypts and appends a `set` op bound to a committed session generation.
+    pub async fn put_committed(
+        &self,
+        expected_gen: u64,
+        logical_key: &str,
+        value: Value,
+    ) -> Result<AccountPutResult, String> {
+        self.put_with_generation(logical_key, value, Some(expected_gen))
+            .await
+    }
+
+    async fn put_with_generation(
+        &self,
+        logical_key: &str,
+        value: Value,
+        expected_gen: Option<u64>,
+    ) -> Result<AccountPutResult, String> {
+        self.check_generation(expected_gen)?;
         if self.host.is_vault_locked() {
             return Err("Vault is locked".to_owned());
         }
@@ -1127,10 +1204,15 @@ impl AccountSync {
             return Err("Vault is locked".to_owned());
         }
         self.open().await?;
+        self.check_generation(expected_gen)?;
         let Some(mut id_vault) = self.host.vault() else {
             return Err("Vault is locked".to_owned());
         };
         let acc_key = lock(&self.state).account_key.clone();
+        if let Err(err) = self.check_generation(expected_gen) {
+            id_vault.zeroize();
+            return Err(err);
+        }
         let slot_key = match derive_account_slot_key(&id_vault.account_encryption_key, logical_key)
         {
             Ok(s) => s,
@@ -1154,7 +1236,7 @@ impl AccountSync {
         id_vault.zeroize();
         let op = op.map_err(|e| e.to_string())?;
         let op_val = serde_json::to_value(&op).map_err(|e| e.to_string())?;
-        self.append_op(op_val).await?;
+        self.append_op_with_generation(op_val, expected_gen).await?;
         Ok(AccountPutResult {
             key: logical_key.to_owned(),
             slot_key,
@@ -1286,21 +1368,41 @@ impl AccountSync {
 
     /// Full decrypted account snapshot grouped by namespace.
     pub async fn state(&self) -> Result<AccountState, String> {
+        self.state_with_generation(None).await
+    }
+
+    /// Full decrypted account snapshot bound to a committed session generation.
+    pub async fn state_committed(&self, expected_gen: u64) -> Result<AccountState, String> {
+        self.state_with_generation(Some(expected_gen)).await
+    }
+
+    async fn state_with_generation(
+        &self,
+        expected_gen: Option<u64>,
+    ) -> Result<AccountState, String> {
+        self.check_generation(expected_gen)?;
         if self.host.is_vault_locked() || self.host.vault().is_none() {
             return Err("Vault is locked".to_owned());
         }
         self.open().await?;
+        self.check_generation(expected_gen)?;
         let (bee, acc_key) = {
             let st = lock(&self.state);
+            self.check_generation(expected_gen)?;
             let Some(bee) = st.bee.clone() else {
                 return Err("Account sync requires an unlocked vault".to_owned());
             };
             (bee, st.account_key.clone())
         };
         applied(&bee).await;
+        self.check_generation(expected_gen)?;
         let Some(mut id_vault) = self.host.vault() else {
             return Err("Vault is locked".to_owned());
         };
+        if let Err(err) = self.check_generation(expected_gen) {
+            id_vault.zeroize();
+            return Err(err);
+        }
         let mut decrypted = Vec::new();
         let mut stream = bee.view.view().range(RangeOptions {
             gte: Some(Bytes::from_static(b"a/")),
@@ -1332,6 +1434,7 @@ impl AccountSync {
             decrypted.push((opened.k, opened.v, rec.rev, rec.ts, rec.writer));
         }
         id_vault.zeroize();
+        self.check_generation(expected_gen)?;
         Ok(group_account_records(decrypted))
     }
 

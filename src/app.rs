@@ -1428,33 +1428,72 @@ where
             .map_err(|error| error.to_string())?;
         self.attach_node(node.clone(), Owner::App).await;
         let vault = node.vault_status().await;
-        self.send(AppEvent::Vault { vault });
+        self.send(AppEvent::Vault {
+            vault: vault.clone(),
+        });
         node.set_cache_max_bytes(options.cache_max_gb * 1e9).await;
         self.lan_wanted = options.lan;
         self.move_lan().await;
         self.start_loopback_api(node.clone(), true).await?;
-        *lock(&self.shared.guest_receiver_storage) = None;
-        let handoff = lock(&self.shared.pending_guest_handoff).take();
-        if !guest && !node.vault_status().await.locked {
-            let dest_channel = node.status().await.channel;
-            let matched_handoff = handoff.filter(|h| h.channel_key == dest_channel);
-            let auto_dirs = self.start_auto_migrate_dirs(
-                &storage,
-                options.tracker.is_some(),
-                matched_handoff.as_ref().map(|h| h.source_dir.as_str()),
-            );
-            if let Some(matched) = matched_handoff {
-                // Keep the matched handoff available if the caller invokes `migrateLocalLibrary`
-                // directly before the 1.5 s background task runs.
-                *lock(&self.shared.pending_guest_handoff) = Some(matched);
-            }
-            self.schedule_auto_migrate(&node, auto_dirs);
-        }
+        self.reconcile_post_start_migration(
+            &node,
+            &storage,
+            guest,
+            options.tracker.is_some(),
+            &vault,
+        )
+        .await;
         let discovered = node
             .discovered_sources()
             .await
             .map_err(|error| error.to_string())?;
         Ok(self.report(discovered).await)
+    }
+
+    async fn reconcile_post_start_migration(
+        &mut self,
+        node: &Arc<N>,
+        storage: &str,
+        guest: bool,
+        has_tracker: bool,
+        vault: &VaultStatus,
+    ) {
+        if let Some(prev) = self.migrate_task.take() {
+            prev.abort();
+        }
+        *lock(&self.shared.guest_receiver_storage) = None;
+        let handoff = lock(&self.shared.pending_guest_handoff).take();
+        if guest {
+            return;
+        }
+        let dest_channel = {
+            let ch = node.status().await.channel;
+            if ch.is_empty() {
+                vault.channel_key.clone()
+            } else {
+                ch
+            }
+        };
+        let matched_handoff = handoff.filter(|h| h.channel_key == dest_channel);
+        if vault.locked {
+            if let Some(matched) = matched_handoff {
+                // Keep a matching handoff across a locked destination start so post-unlock
+                // `migrateLocalLibrary` (and any restart) still sees the guest receiver store.
+                *lock(&self.shared.pending_guest_handoff) = Some(matched);
+            }
+            return;
+        }
+        let auto_dirs = self.start_auto_migrate_dirs(
+            storage,
+            has_tracker,
+            matched_handoff.as_ref().map(|h| h.source_dir.as_str()),
+        );
+        if let Some(matched) = matched_handoff {
+            // Keep the matched handoff available if the caller invokes `migrateLocalLibrary`
+            // directly before the 1.5 s background task runs.
+            *lock(&self.shared.pending_guest_handoff) = Some(matched);
+        }
+        self.schedule_auto_migrate(node, auto_dirs);
     }
 
     fn schedule_auto_migrate(&mut self, node: &Arc<N>, auto_dirs: Vec<String>) {
@@ -3406,6 +3445,196 @@ mod suspend_tests {
         // Legacy source file remains intact.
         let legacy = crate::external::store::ExternalStore::open(&usb_dir).get();
         assert_eq!(legacy.debrid[0].api_key, "tb-keep-source");
+        host.shutdown();
+    }
+
+    /// Unrelated starts (unlocked or locked) must neither queue a delayed migration task for a
+    /// prior guest handoff nor retain it, while a locked start for the matching destination channel
+    /// keeps the handoff for post-unlock migration without scheduling a task while locked.
+    #[test]
+    fn start_handoff_scoping_clears_unrelated_and_preserves_locked_matching() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cast_dir = dir.path().join("cast");
+        let receiver_dir = dir.path().join("receiver");
+        let trackers_a = dir.path().join("trackers-a");
+        let trackers_b = dir.path().join("trackers-b");
+        std::fs::create_dir_all(&cast_dir).expect("create cast dir");
+        std::fs::create_dir_all(receiver_dir.join("corestore")).expect("create receiver corestore");
+        std::fs::create_dir_all(&trackers_a).expect("create trackers-a");
+        std::fs::create_dir_all(&trackers_b).expect("create trackers-b");
+
+        let acct_a = crate::mnemonic::derive_identity(
+            "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+        )
+        .expect("derive account A");
+        let acct_b =
+            crate::mnemonic::derive_identity("zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo wrong")
+                .expect("derive account B");
+        let recv_str = receiver_dir.display().to_string();
+        let host = Arc::new(AppHost::spawn(Some(cast_dir.display().to_string())).expect("spawn"));
+
+        // 1) Set up locked vaults for Account A and Account B in distinct tracker dirs.
+        let trackers_a_str = trackers_a.display().to_string();
+        let trackers_b_str = trackers_b.display().to_string();
+        let seed_a = acct_a.master_seed_hex();
+        let seed_b = acct_b.master_seed_hex();
+        done(&call(
+            &host,
+            Box::new(move |app| {
+                Box::pin(async move {
+                    app.start(StartRequest {
+                        trackers_dir: Some(trackers_a_str),
+                        default_folder: Some("default".to_owned()),
+                        master_seed: Some(seed_a.clone()),
+                        settings: json!({
+                            "masterSeed": seed_a,
+                            "lanDiscovery": false,
+                            "bootstrap": ["127.0.0.1:9"]
+                        }),
+                        ..StartRequest::default()
+                    })
+                    .await?;
+                    app.vault_setup(json!({ "passphrase": "pw-a", "iterations": 10_000 }))
+                        .await?;
+                    app.start(StartRequest {
+                        trackers_dir: Some(trackers_b_str),
+                        default_folder: Some("default".to_owned()),
+                        master_seed: Some(seed_b.clone()),
+                        settings: json!({
+                            "masterSeed": seed_b,
+                            "lanDiscovery": false,
+                            "bootstrap": ["127.0.0.1:9"]
+                        }),
+                        ..StartRequest::default()
+                    })
+                    .await?;
+                    app.vault_setup(json!({ "passphrase": "pw-b", "iterations": 10_000 }))
+                        .await?;
+                    Ok(())
+                })
+            }),
+        ))
+        .expect("setup locked vaults");
+
+        // 2) Unlocked unrelated start (Account B) with pending handoff for Account A: must clear
+        // handoff and must NOT queue any delayed background migration task.
+        let trackers_b_str = trackers_b.display().to_string();
+        let seed_b = acct_b.master_seed_hex();
+        let recv_for_b = recv_str.clone();
+        let ch_a = acct_a.channel_key.clone();
+        let (task_b_unlocked, handoff_b_unlocked) = done(&call(
+            &host,
+            Box::new(move |app| {
+                Box::pin(async move {
+                    *lock(&app.shared.pending_guest_handoff) = Some(PendingGuestHandoff {
+                        source_dir: recv_for_b,
+                        channel_key: ch_a,
+                    });
+                    app.start(StartRequest {
+                        trackers_dir: Some(trackers_b_str),
+                        default_folder: Some("default".to_owned()),
+                        master_seed: Some(seed_b.clone()),
+                        settings: json!({
+                            "masterSeed": seed_b,
+                            "lanDiscovery": false,
+                            "bootstrap": ["127.0.0.1:9"]
+                        }),
+                        ..StartRequest::default()
+                    })
+                    .await?;
+                    Ok((
+                        app.migrate_task.is_some(),
+                        lock(&app.shared.pending_guest_handoff).clone(),
+                    ))
+                })
+            }),
+        ))
+        .expect("unrelated unlocked start");
+        assert!(
+            !task_b_unlocked,
+            "unrelated start must not queue a delayed migration task"
+        );
+        assert!(
+            handoff_b_unlocked.is_none(),
+            "unrelated start must clear pending guest handoff"
+        );
+
+        // 3) Locked matching start (Account A) with pending handoff for Account A: must NOT queue
+        // a migration task while locked, AND must preserve the matching handoff.
+        let trackers_a_str = trackers_a.display().to_string();
+        let recv_for_a = recv_str.clone();
+        let ch_a = acct_a.channel_key.clone();
+        let (locked_a, task_a_locked, handoff_a_locked) = done(&call(
+            &host,
+            Box::new(move |app| {
+                Box::pin(async move {
+                    *lock(&app.shared.pending_guest_handoff) = Some(PendingGuestHandoff {
+                        source_dir: recv_for_a,
+                        channel_key: ch_a,
+                    });
+                    app.start(StartRequest {
+                        trackers_dir: Some(trackers_a_str),
+                        default_folder: Some("default".to_owned()),
+                        settings: json!({
+                            "lanDiscovery": false,
+                            "bootstrap": ["127.0.0.1:9"]
+                        }),
+                        ..StartRequest::default()
+                    })
+                    .await?;
+                    let locked = app.vault_status().await?.locked;
+                    Ok((
+                        locked,
+                        app.migrate_task.is_some(),
+                        lock(&app.shared.pending_guest_handoff).clone(),
+                    ))
+                })
+            }),
+        ))
+        .expect("matching locked start");
+        assert!(locked_a, "Account A destination vault must start locked");
+        assert!(
+            !task_a_locked,
+            "locked destination start must not queue background migration"
+        );
+        let kept = handoff_a_locked.expect("matching locked start must preserve handoff");
+        assert_eq!(kept.source_dir, recv_str);
+        assert_eq!(kept.channel_key, acct_a.channel_key);
+
+        // 4) Locked UNRELATED start (Account B) while Account A's handoff is pending: must clear
+        // the handoff so it cannot leak into Account B after unlock.
+        let trackers_b_str = trackers_b.display().to_string();
+        let (locked_b, task_b_locked, handoff_b_locked) = done(&call(
+            &host,
+            Box::new(move |app| {
+                Box::pin(async move {
+                    app.start(StartRequest {
+                        trackers_dir: Some(trackers_b_str),
+                        default_folder: Some("default".to_owned()),
+                        settings: json!({
+                            "lanDiscovery": false,
+                            "bootstrap": ["127.0.0.1:9"]
+                        }),
+                        ..StartRequest::default()
+                    })
+                    .await?;
+                    let locked = app.vault_status().await?.locked;
+                    Ok((
+                        locked,
+                        app.migrate_task.is_some(),
+                        lock(&app.shared.pending_guest_handoff).clone(),
+                    ))
+                })
+            }),
+        ))
+        .expect("unrelated locked start");
+        assert!(locked_b, "Account B destination vault must start locked");
+        assert!(!task_b_locked);
+        assert!(
+            handoff_b_locked.is_none(),
+            "unrelated locked start must not preserve Account A's handoff"
+        );
+
         host.shutdown();
     }
 }

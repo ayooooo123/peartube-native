@@ -1204,6 +1204,38 @@ impl CoreNode {
             .is_some_and(|account| account.is_provisional())
     }
 
+    /// Returns the active committed Account Sync generation, or `None` while provisional or absent.
+    pub fn committed_account_generation(&self) -> Option<u64> {
+        self.inner
+            .account
+            .get()
+            .and_then(|account| account.committed_generation())
+    }
+
+    /// Reads Account Sync state bound to a committed session generation.
+    pub async fn account_state_committed(
+        &self,
+        expected_generation: u64,
+    ) -> Result<AccountState, String> {
+        match self.inner.account.get() {
+            Some(account) => account.state_committed(expected_generation).await,
+            None => Err("Account sync is not available".to_owned()),
+        }
+    }
+
+    /// Writes an Account Sync record bound to a committed session generation.
+    pub async fn account_put_committed(
+        &self,
+        expected_generation: u64,
+        key: &str,
+        value: Value,
+    ) -> Result<AccountPutResult, String> {
+        match self.inner.account.get() {
+            Some(account) => account.put_committed(expected_generation, key, value).await,
+            None => Err("Account sync is not available".to_owned()),
+        }
+    }
+
     /// Fires strictly after a candidate peer control-channel close callback finishes.
     pub fn on_pair_peer_close(&self) -> watch::Receiver<u64> {
         self.inner
