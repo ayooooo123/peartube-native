@@ -184,18 +184,13 @@ jobs:
       - run: cargo clippy --manifest-path crates/peartube-bt/Cargo.toml --all-targets -- -D warnings
       - run: cargo clippy --manifest-path crates/peartube-torrent/Cargo.toml --all-targets --all-features -- -D warnings
       - name: Check G2 clippy baseline (let_underscore_must_use, let_underscore_future)
-        if: matrix.os == 'ubuntu-latest' && hashFiles('peartube-native/scripts/ci/check_audit_baseline.py') != '' && hashFiles('peartube-native/.github/baselines/g2-rust-clippy.json') != ''
+        if: matrix.os == 'ubuntu-latest'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PYTHONDONTWRITEBYTECODE: "1"
-          BASE_REF: ${{ github.event.pull_request.base.ref }}
-          BASE: ${{ github.event.before }}
+          BASE: ${{ github.event_name == 'push' && github.event.before || 'HEAD^1' }}
           HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
-          if [ "${GITHUB_EVENT_NAME}" = "pull_request" ]; then
-            git fetch --no-tags origin "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
-            BASE="origin/${BASE_REF}"
-          fi
           python3 -B scripts/ci/check_audit_baseline.py \
             --gate G2 --tool clippy \
             --base "$BASE" \
