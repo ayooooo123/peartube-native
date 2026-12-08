@@ -17,8 +17,8 @@
 //! what the app's `toWellFormed` makes of it before a tag leaves the relay.
 
 use crate::protocol::{is_js_space, media_format, truncate_utf16};
+use icu_normalizer::DecomposingNormalizerBorrowed;
 use icu_properties::props::{EnumeratedProperty, GeneralCategory, GeneralCategoryGroup};
-use unicode_normalization::UnicodeNormalization;
 
 const MAX_TEXT: usize = 300;
 
@@ -107,10 +107,8 @@ pub fn album_key(album_artist: Option<&str>, album: Option<&str>, year: Option<u
     let fold = |text: Option<&str>| -> String {
         // Lowered as one string, not letter by letter: a capital sigma takes its final form at the
         // end of a word, as in the app's `toLowerCase`.
-        let lowered = text
-            .unwrap_or_default()
-            .nfkd()
-            .collect::<String>()
+        let lowered = DecomposingNormalizerBorrowed::new_nfkd()
+            .normalize(text.unwrap_or_default())
             .to_lowercase();
         // `\p{L}` and `\p{N}`. A mark is neither, so the app's separate removal of marks is covered.
         lowered

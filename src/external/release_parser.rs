@@ -4,8 +4,6 @@
 //! Pure safe Rust with deterministic byte/word-boundary scanners (no `regex` crate, no direct
 //! byte-range slicing on `str`/`String`).
 
-use icu_collator::CollatorBorrowed;
-use icu_collator::options::CollatorOptions;
 use serde::{Deserialize, Serialize};
 
 use crate::protocol::{encode_uri_component, js_trim};
@@ -1019,15 +1017,17 @@ pub fn rank_candidates(
         })
         .collect();
 
-    let collator = CollatorBorrowed::try_new(Default::default(), CollatorOptions::default()).ok();
     scored.sort_by(|a, b| {
         a.rejected
             .cmp(&b.rejected)
             .then(b.score.cmp(&a.score))
             .then(b.seeders.cmp(&a.seeders))
-            .then_with(|| match &collator {
-                Some(col) => col.compare(&a.title, &b.title),
-                None => a.title.cmp(&b.title),
+            .then_with(|| {
+                a.title
+                    .to_lowercase()
+                    .encode_utf16()
+                    .cmp(b.title.to_lowercase().encode_utf16())
+                    .then_with(|| a.title.encode_utf16().cmp(b.title.encode_utf16()))
             })
     });
     scored
