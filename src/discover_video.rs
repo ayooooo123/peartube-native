@@ -69,6 +69,11 @@ pub struct FollowedCreatorInfo {
 /// Host callbacks supplied at call time (avoids `Arc` reference cycles with `DiscoverHost`).
 pub trait DiscoverCreatorOps: Send + Sync {
     fn register_thumb(&self, raw_url: &str) -> String;
+    /// Registers a YouTube storyboard sprite-sheet URL so the host's live URL registry and picture
+    /// cache keep its privacy classification coupled to the entry lifetime.
+    fn register_storyboard_sheet(&self, raw_url: &str) -> String {
+        self.register_thumb(raw_url)
+    }
     fn followed_creators(&self) -> Vec<FollowedCreatorInfo>;
     fn library_matcher<'a>(&'a self) -> BoxFuture<'a, (HashSet<String>, HashSet<String>)>;
     fn resolve_creator<'a>(
@@ -2302,6 +2307,11 @@ impl DiscoverVideo {
         self.storyboards.is_sheet_token(token)
     }
 
+    #[cfg(test)]
+    pub(crate) fn storyboards(&self) -> &YoutubeStoryboards {
+        &self.storyboards
+    }
+
     /// The storyboard of a YouTube URL, from one InnerTube player request per video in ten
     /// minutes. `None` when the URL has no video id or the video has no usable storyboard.
     async fn youtube_storyboard(
@@ -2310,7 +2320,7 @@ impl DiscoverVideo {
         ops: &dyn DiscoverCreatorOps,
     ) -> Option<Arc<Storyboard>> {
         let video_id = extract_youtube_video_id(raw_url)?;
-        let register_thumb = |u: &str| ops.register_thumb(u);
+        let register_sheet = |u: &str| ops.register_storyboard_sheet(u);
         let player = fetch_youtube_innertube_player_with_opts(
             &video_id,
             &self.config.youtube_api_base,
@@ -2322,7 +2332,7 @@ impl DiscoverVideo {
             },
         );
         self.storyboards
-            .lookup(&video_id, player, &register_thumb)
+            .lookup(&video_id, player, &register_sheet)
             .await
     }
 
@@ -3072,10 +3082,11 @@ impl DiscoverVideo {
         );
         let chapters = extract_chapters_from_description(&description, duration.unwrap_or(0));
         let qualities = self.build_youtube_qualities(&player_data, &chapters, &video_id);
+        let register_sheet = |u: &str| ops.register_storyboard_sheet(u);
         let storyboard = self.storyboards.for_player(
             &player_data,
             duration.unwrap_or(0) as f64,
-            &register_thumb,
+            &register_sheet,
         );
         let picked = pick_preferred_quality(&qualities, quality, audio_only)
             .ok_or_else(|| {

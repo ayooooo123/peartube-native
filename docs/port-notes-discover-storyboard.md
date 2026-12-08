@@ -47,7 +47,8 @@ each request:
 
 | JS | Rust | Why |
 | --- | --- | --- |
-| the sheet-token set is one per process | one per `DiscoverVideo` | the set has the lifetime of the thumb registry that can resolve its tokens; the crate has no process-wide state |
+| the sheet-token set is one per process | sheet classification lives with each entry in `thumb_urls` and `thumb_cache` (plus the per-`DiscoverVideo` set) | a cached sheet picture can never outlive its privacy label when bounded sets churn |
+| the 10-minute lookup cache keeps registered thumb paths | caches the parsed raw sheet URLs and refreshes thumb registrations on each hit | a cached storyboard never advertises paths evicted from the 2,048-entry URL registry |
 | a size, grid or frame count above `Number.MAX_SAFE_INTEGER` is accepted | the level is skipped | the fields are `u64` whole numbers that a JS client reads exactly |
 | an interval that is a fraction or `Infinity` is returned as it is | no storyboard | `intervalMs` is whole milliseconds; JSON has no `Infinity` |
 | `String.replace` expands `$$` and `$&` of a name template when it fills `$N` | the name is inserted as it is | a name template is plain text |
@@ -92,8 +93,9 @@ These tests differ in shape from the app's tests:
   a refused player request.
 - The privacy mode in the tests is the `p2pOnlyMetadata` option of the host. The app's tests set
   `node.privateRouting`.
-- The `ubit` watch must answer in less than the 3 s that the stand-in holds the player reply (the
-  app's test: less than 500 ms).
+- The `ubit` watch test holds `/youtubei/v1/player` behind an explicit `tokio::sync::watch` gate
+  and asserts the `ubit` watch completes while the gate stays closed and with zero extra player
+  requests (no wall-clock race against a server sleep).
 
 ## Evidence
 

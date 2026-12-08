@@ -7,7 +7,7 @@
 
 use std::convert::Infallible;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
@@ -28,17 +28,36 @@ const VIDEO_URL: &str = "https://www.youtube.com/watch?v=AbCdEfGh123";
 const LIMIT: Duration = Duration::from_secs(20);
 
 /// What the stand-in for YouTube saw, and how it answers a player request.
-#[derive(Default)]
 struct Seen {
     player_requests: AtomicUsize,
+    /// `x-youtube-client-name` header of each player request, in order.
+    player_clients: Mutex<Vec<String>>,
     /// The path and query of each storyboard sheet request.
     sheet_requests: Mutex<Vec<String>>,
     /// While set, a player request gets the 403 of the bot gate.
     player_refused: AtomicBool,
-    /// While set, a player reply omits `streamingData` so only metadata and storyboards return.
+    /// While set, every player reply omits `streamingData` so only metadata and storyboards return.
     player_omit_streams: AtomicBool,
-    /// How long the stand-in holds a player reply, in milliseconds.
-    player_delay_ms: AtomicU64,
+    /// When set to a client name id (e.g. `"101"` for VISIONOS), replies for that profile return
+    /// `OK` without `streamingData` while other profiles return playable formats.
+    omit_streams_for_client: Mutex<Option<String>>,
+    /// Open (`true`) by default; while closed (`false`), player replies stay blocked until opened.
+    player_gate_open: tokio::sync::watch::Sender<bool>,
+}
+
+impl Default for Seen {
+    fn default() -> Self {
+        let (player_gate_open, _) = tokio::sync::watch::channel(true);
+        Self {
+            player_requests: AtomicUsize::new(0),
+            player_clients: Mutex::new(Vec::new()),
+            sheet_requests: Mutex::new(Vec::new()),
+            player_refused: AtomicBool::new(false),
+            player_omit_streams: AtomicBool::new(false),
+            omit_streams_for_client: Mutex::new(None),
+            player_gate_open,
+        }
+    }
 }
 
 /// A local HTTP server that answers as YouTube does for one video with chapters.
@@ -50,6 +69,7 @@ struct FakeYoutube {
 
 impl Drop for FakeYoutube {
     fn drop(&mut self) {
+        self.seen.player_gate_open.send_replace(true);
         self.accept.abort();
     }
 }
@@ -91,6 +111,22 @@ impl FakeYoutube {
 
     fn player_requests(&self) -> usize {
         self.seen.player_requests.load(Ordering::SeqCst)
+    }
+
+    fn player_clients(&self) -> Vec<String> {
+        self.seen
+            .player_clients
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    fn set_player_gate(&self, open: bool) {
+        self.seen.player_gate_open.send_replace(open);
+    }
+
+    fn is_player_gate_open(&self) -> bool {
+        *self.seen.player_gate_open.borrow()
     }
 
     fn sheet_requests(&self) -> Vec<String> {
@@ -156,13 +192,31 @@ async fn answer(
     let path = request.uri().path().to_owned();
     if path == "/youtubei/v1/player" {
         seen.player_requests.fetch_add(1, Ordering::SeqCst);
+        let client_name = request
+            .headers()
+            .get("x-youtube-client-name")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        seen.player_clients
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(client_name.clone());
         if seen.player_refused.load(Ordering::SeqCst) {
             return Ok(reply(StatusCode::FORBIDDEN, "text/plain", "bot gate"));
         }
-        let delay = Duration::from_millis(seen.player_delay_ms.load(Ordering::SeqCst));
-        tokio::time::sleep(delay).await;
+        if !*seen.player_gate_open.borrow() {
+            let mut gate = seen.player_gate_open.subscribe();
+            let _ = tokio::time::timeout(LIMIT, gate.wait_for(|&open| open)).await;
+        }
         let mut player = player_reply(&base);
-        if seen.player_omit_streams.load(Ordering::SeqCst)
+        let omit_for_client = seen
+            .omit_streams_for_client
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_deref()
+            == Some(client_name.as_str());
+        if (seen.player_omit_streams.load(Ordering::SeqCst) || omit_for_client)
             && let Some(obj) = player.as_object_mut()
         {
             obj.remove("streamingData");
@@ -374,10 +428,6 @@ async fn youtube_watch_returns_a_storyboard_whose_sheets_are_private_thumb_token
 #[tokio::test]
 async fn ubit_watch_replies_at_once_and_a_storyboard_only_follow_up_brings_the_frames() {
     use std::os::unix::fs::PermissionsExt;
-    use std::time::Instant;
-
-    /// How long the stand-in holds the player reply that the watch must not wait for.
-    const PLAYER_DELAY_MS: u64 = 3000;
 
     let youtube = FakeYoutube::start().await;
     let storage = tempfile::tempdir().expect("a temporary storage directory");
@@ -416,18 +466,13 @@ async fn ubit_watch_replies_at_once_and_a_storyboard_only_follow_up_brings_the_f
     );
 
     youtube.seen.player_refused.store(false, Ordering::SeqCst);
-    youtube
-        .seen
-        .player_delay_ms
-        .store(PLAYER_DELAY_MS, Ordering::SeqCst);
-    let started = Instant::now();
+    youtube.set_player_gate(false);
     let watched = watch(&discover, json!({ "url": VIDEO_URL })).await;
-    let waited = started.elapsed();
-    assert_eq!(watched["title"], "Chaptered Video");
     assert!(
-        waited < Duration::from_millis(PLAYER_DELAY_MS),
-        "the watch reply must not wait for the storyboard (waited {waited:?})"
+        !youtube.is_player_gate_open(),
+        "the ubit watch must finish while the InnerTube player gate is still closed"
     );
+    assert_eq!(watched["title"], "Chaptered Video");
     assert_eq!(
         youtube.player_requests(),
         1,
@@ -438,7 +483,7 @@ async fn ubit_watch_replies_at_once_and_a_storyboard_only_follow_up_brings_the_f
         "a ubit watch reply has no storyboard"
     );
 
-    youtube.seen.player_delay_ms.store(0, Ordering::SeqCst);
+    youtube.set_player_gate(true);
     let follow_up = json!({ "url": VIDEO_URL, "storyboardOnly": true });
     let late = watch(&discover, follow_up.clone()).await;
     assert_eq!(
@@ -584,4 +629,174 @@ async fn storyboard_only_accepts_streamless_player_reply() {
     assert_eq!(reply["storyboard"]["width"], 160);
     assert_eq!(sheets_of(&reply).len(), 3);
     assert_eq!(youtube.player_requests(), 1);
+}
+
+#[tokio::test]
+async fn normal_watch_skips_streamless_innertube_profile_and_uses_fallback() {
+    let youtube = FakeYoutube::start().await;
+    *youtube
+        .seen
+        .omit_streams_for_client
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some("101".to_owned());
+    let storage = tempfile::tempdir().expect("a temporary storage directory");
+    let discover = host(storage.path(), &youtube, "");
+
+    let watched = watch(&discover, json!({ "url": VIDEO_URL })).await;
+    assert_eq!(
+        youtube.player_clients(),
+        ["101", "3"],
+        "normal watch must skip the streamless VISIONOS profile and fall back to ANDROID"
+    );
+    assert_eq!(
+        watched["directUrl"],
+        format!("{}/v.mp4", youtube.base),
+        "normal watch must return the playable stream from the fallback profile"
+    );
+    assert_eq!(watched["storyboard"]["width"], 160);
+}
+
+#[tokio::test]
+async fn warm_cached_sheet_is_refused_under_privacy_after_label_and_registry_churn() {
+    let youtube = FakeYoutube::start().await;
+    let storage = tempfile::tempdir().expect("a temporary storage directory");
+    let blocked = Arc::new(AtomicBool::new(false));
+    let discover = host(storage.path(), &youtube, "");
+    let shared_api = api(Arc::clone(&discover), &blocked);
+    let commands = PeerCommands::new();
+    commands.set_api(Some(Arc::clone(&shared_api)));
+    let server = shared_api
+        .serve(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .expect("the API binds a local port");
+
+    let watched = post_watch(&server, json!({ "url": VIDEO_URL })).await;
+    let sheets = sheets_of(&watched);
+    let sheet = sheets
+        .first()
+        .expect("the watch reply carries storyboard sheets");
+    let token = token_of(sheet);
+
+    // Warm the sheet into `thumb_cache` once while privacy mode is off.
+    let warmed = call(&server, Method::GET, sheet, None).await;
+    assert_eq!(warmed.status, StatusCode::OK);
+    assert_eq!(warmed.content_type, "image/webp");
+    assert_eq!(youtube.sheet_requests().len(), 1);
+
+    // Evict the token from both the 4,096-entry storyboard token set and the 2,048-entry URL
+    // registry while keeping the picture warm in the 512-entry `thumb_cache`.
+    for i in 0..4200 {
+        discover
+            .video
+            .storyboards()
+            .remember_sheet_token_for_test(&format!("/v1/discover/thumb/churn{i:06}"));
+    }
+    for i in 0..(THUMB_URLS_MAX + 32) {
+        discover.register_thumb(&format!("http://127.0.0.1/unrelated/{i}.jpg"));
+    }
+    assert!(
+        !discover.video.is_storyboard_sheet_token(token),
+        "token must have aged out of the separate storyboard token set"
+    );
+    assert!(
+        discover.lock_state().thumb_url(token).is_none(),
+        "token must have been evicted from thumb_urls"
+    );
+    assert!(
+        discover.lock_state().cached_thumb(token).is_some(),
+        "sheet picture must still be warm in thumb_cache"
+    );
+
+    // Privacy ON: both HTTP and IPC must refuse the warm cached sheet with zero upstream traffic.
+    blocked.store(true, Ordering::SeqCst);
+    let http_refused = call(&server, Method::GET, sheet, None).await;
+    assert_eq!(
+        http_refused.status,
+        StatusCode::NO_CONTENT,
+        "HTTP must refuse a warm cached storyboard sheet under privacy mode"
+    );
+    let ipc_refused = art(&commands, token).await;
+    assert!(
+        !ipc_refused.found,
+        "IPC must refuse a warm cached storyboard sheet under privacy mode"
+    );
+    assert_eq!(
+        youtube.sheet_requests().len(),
+        1,
+        "refusing a warm cached sheet must not trigger any upstream request"
+    );
+
+    // Allowed control: turning privacy OFF serves the warm cached sheet on both transports with
+    // zero new upstream requests.
+    blocked.store(false, Ordering::SeqCst);
+    let http_allowed = call(&server, Method::GET, sheet, None).await;
+    assert_eq!(http_allowed.status, StatusCode::OK);
+    assert_eq!(http_allowed.content_type, "image/webp");
+    assert!(!http_allowed.body.is_empty());
+    let ipc_allowed = art(&commands, token).await;
+    assert!(ipc_allowed.found);
+    assert_eq!(ipc_allowed.mime, "image/webp");
+    assert!(!ipc_allowed.bytes.is_empty());
+    assert_eq!(
+        youtube.sheet_requests().len(),
+        1,
+        "allowed control must serve from the warm cache without a new upstream request"
+    );
+
+    tokio::time::timeout(LIMIT, server.close())
+        .await
+        .expect("the API closes in time");
+}
+
+#[tokio::test]
+async fn cached_storyboard_lookup_refreshes_evicted_sheet_urls_without_new_player_request() {
+    let youtube = FakeYoutube::start().await;
+    let storage = tempfile::tempdir().expect("a temporary storage directory");
+    let discover = host(storage.path(), &youtube, "");
+    let follow_up = json!({ "url": VIDEO_URL, "storyboardOnly": true });
+
+    let first = watch(&discover, follow_up.clone()).await;
+    let first_sheets = sheets_of(&first);
+    assert_eq!(first_sheets.len(), 3);
+    assert_eq!(youtube.player_requests(), 1);
+    let sheet_token = token_of(&first_sheets[0]).to_owned();
+
+    // Churn the shared 2,048-entry URL registry without advancing the 10-minute storyboard clock.
+    for i in 0..(THUMB_URLS_MAX + 32) {
+        discover.register_thumb(&format!("http://127.0.0.1/churn/{i}.jpg"));
+    }
+    assert!(
+        discover.lock_state().thumb_url(&sheet_token).is_none(),
+        "registry turnover must evict the sheet URL before the cached lookup"
+    );
+    let dead_before = tokio::time::timeout(LIMIT, discover.thumb(&sheet_token))
+        .await
+        .expect("thumb lookup answers in time")
+        .expect("thumb lookup succeeds");
+    assert!(
+        dead_before.is_none(),
+        "evicted uncached sheet returns None before the cached storyboard refreshes it"
+    );
+
+    // Hit the 10-minute storyboard lookup cache: zero new player requests, but sheets become
+    // servable again and keep their storyboard privacy classification.
+    let second = watch(&discover, follow_up).await;
+    let second_sheets = sheets_of(&second);
+    assert_eq!(second_sheets, first_sheets);
+    assert_eq!(
+        youtube.player_requests(),
+        1,
+        "cached storyboard lookup must not issue a new InnerTube player request"
+    );
+    assert!(
+        discover.is_storyboard_sheet_token(&sheet_token),
+        "re-registered sheet must carry its storyboard privacy flag"
+    );
+    let picture = tokio::time::timeout(LIMIT, discover.thumb(&sheet_token))
+        .await
+        .expect("refreshed sheet answers in time")
+        .expect("refreshed sheet request succeeds")
+        .expect("cached storyboard hit must restore the evicted sheet URL");
+    assert_eq!(picture.content_type, "image/webp");
+    assert_eq!(youtube.sheet_requests().len(), 1);
 }

@@ -198,8 +198,9 @@ fn duration_seconds(player: &Value) -> f64 {
     if seconds.is_nan() { 0.0 } else { seconds }
 }
 
-/// The answer of one lookup. The first caller fills it. A caller that comes during that work
-/// waits for the same answer.
+/// The raw parsed storyboard of one lookup (carrying upstream sheet URLs before thumb
+/// registration). The first caller fills it; a caller that comes during that work waits for the
+/// same parsed storyboard, and every caller refreshes thumb registrations from it.
 type Answer = Arc<OnceCell<Option<Arc<Storyboard>>>>;
 
 /// One answer per video id, which the callers of one video share.
@@ -263,6 +264,41 @@ impl YoutubeStoryboards {
         self.lock().sheet_tokens.contains(token)
     }
 
+    #[cfg(test)]
+    pub(crate) fn remember_sheet_token_for_test(&self, path: &str) {
+        self.lock().remember_sheet(path);
+    }
+
+    /// Registers every raw sheet URL of `raw` with the host's thumb registry and records their
+    /// tokens. Returns `None` if `register_thumb` refuses any sheet URL.
+    fn register_storyboard(
+        &self,
+        raw: &Storyboard,
+        register_thumb: &(dyn Fn(&str) -> String + Sync),
+    ) -> Option<Storyboard> {
+        let mut sheets = Vec::with_capacity(raw.sheets.len());
+        for raw_url in &raw.sheets {
+            let path = register_thumb(raw_url);
+            if path.is_empty() {
+                return None;
+            }
+            sheets.push(path);
+        }
+        let mut state = self.lock();
+        for sheet in &sheets {
+            state.remember_sheet(sheet);
+        }
+        Some(Storyboard {
+            width: raw.width,
+            height: raw.height,
+            cols: raw.cols,
+            rows: raw.rows,
+            count: raw.count,
+            interval_ms: raw.interval_ms,
+            sheets,
+        })
+    }
+
     /// `youtubeStoryboardFromPlayer`: the storyboard of an InnerTube player reply, with each sheet
     /// behind a thumb token. `None` when the reply has no usable spec or `register_thumb` refuses
     /// a sheet URL.
@@ -275,24 +311,14 @@ impl YoutubeStoryboards {
         let spec = player
             .pointer("/storyboards/playerStoryboardSpecRenderer/spec")?
             .as_str()?;
-        let mut storyboard = parse_youtube_storyboard(spec, duration_sec, MAX_WIDTH, MAX_SHEETS)?;
-        for sheet in &mut storyboard.sheets {
-            let path = register_thumb(sheet);
-            if path.is_empty() {
-                return None;
-            }
-            *sheet = path;
-        }
-        let mut state = self.lock();
-        for sheet in &storyboard.sheets {
-            state.remember_sheet(sheet);
-        }
-        Some(storyboard)
+        let raw = parse_youtube_storyboard(spec, duration_sec, MAX_WIDTH, MAX_SHEETS)?;
+        self.register_storyboard(&raw, register_thumb)
     }
 
     /// `createYoutubeStoryboardLookup`: the storyboard of one video, from one player request per
     /// video id in ten minutes. `fetch_player` runs only when there is no answer to share. A
-    /// failed request is an answer too: no storyboard.
+    /// failed request is an answer too: no storyboard. Cache hits re-register each sheet URL so
+    /// a storyboard never advertises paths evicted from the host's thumb URL registry.
     pub(crate) async fn lookup<F>(
         &self,
         video_id: &str,
@@ -303,14 +329,18 @@ impl YoutubeStoryboards {
         F: Future<Output = Result<Value, HttpError>>,
     {
         let shared = self.shared_lookup(video_id);
-        shared
+        let raw = shared
             .get_or_init(|| async move {
                 let player = fetch_player.await.ok()?;
-                self.for_player(&player, duration_seconds(&player), register_thumb)
+                let spec = player
+                    .pointer("/storyboards/playerStoryboardSpecRenderer/spec")?
+                    .as_str()?;
+                parse_youtube_storyboard(spec, duration_seconds(&player), MAX_WIDTH, MAX_SHEETS)
                     .map(Arc::new)
             })
             .await
-            .clone()
+            .as_ref()?;
+        self.register_storyboard(raw, register_thumb).map(Arc::new)
     }
 
     /// The answer for `video_id` when it is less than ten minutes old, else a new empty one.
@@ -573,5 +603,31 @@ mod tests {
         }
         assert_eq!(storyboards.lock().lookups.len(), LOOKUP_MAX);
         assert!(!Arc::ptr_eq(&first, &storyboards.shared_lookup("0")));
+    }
+
+    #[tokio::test]
+    async fn cached_lookup_refreshes_thumb_registrations_without_new_player_request() {
+        let storyboards = YoutubeStoryboards::default();
+        let requests = AtomicUsize::new(0);
+        let registrations = AtomicUsize::new(0);
+        let register = |url: &str| {
+            registrations.fetch_add(1, Ordering::SeqCst);
+            thumb_path(url)
+        };
+        let first = storyboards
+            .lookup("AbCdEfGh123", player_reply(&requests), &register)
+            .await
+            .expect("initial lookup returns storyboard");
+        let second = storyboards
+            .lookup("AbCdEfGh123", player_reply(&requests), &register)
+            .await
+            .expect("cached lookup returns storyboard");
+        assert_eq!(first, second);
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            registrations.load(Ordering::SeqCst),
+            2,
+            "cache hit must re-register sheet URLs so evicted tokens recover"
+        );
     }
 }

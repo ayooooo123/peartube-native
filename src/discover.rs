@@ -125,17 +125,33 @@ struct CachedFeed {
     items: Vec<Value>,
 }
 
+struct ThumbUrlEntry {
+    token: String,
+    url: String,
+    storyboard_sheet: bool,
+}
+
+struct CachedThumbEntry {
+    token: String,
+    picture: Picture,
+    storyboard_sheet: bool,
+}
+
 #[derive(Default)]
 struct State {
     creators: Vec<SavedCreator>,
-    thumb_urls: Vec<(String, String)>,
-    thumb_cache: Vec<(String, Picture)>,
+    thumb_urls: Vec<ThumbUrlEntry>,
+    thumb_cache: Vec<CachedThumbEntry>,
     feed_cache: HashMap<String, CachedFeed>,
     sc_client_id: Option<String>,
 }
 
 impl State {
     fn register_thumb(&mut self, raw_url: &str) -> String {
+        self.register_thumb_with_kind(raw_url, false)
+    }
+
+    fn register_thumb_with_kind(&mut self, raw_url: &str, storyboard_sheet: bool) -> String {
         let trimmed = raw_url.trim();
         let normalized = if trimmed.starts_with("//") {
             format!("https:{trimmed}")
@@ -147,10 +163,19 @@ impl State {
         }
         let token = sha256_hex(&normalized);
         let token = token.get(..20).unwrap_or(&token).to_owned();
-        if let Some(pos) = self.thumb_urls.iter().position(|(k, _)| k == &token) {
-            let _ = self.thumb_urls.remove(pos);
+        let mut is_sheet = storyboard_sheet;
+        if let Some(pos) = self.thumb_urls.iter().position(|e| e.token == token) {
+            is_sheet |= self.thumb_urls.remove(pos).storyboard_sheet;
         }
-        self.thumb_urls.push((token.clone(), normalized));
+        if let Some(cached) = self.thumb_cache.iter_mut().find(|e| e.token == token) {
+            is_sheet |= cached.storyboard_sheet;
+            cached.storyboard_sheet = is_sheet;
+        }
+        self.thumb_urls.push(ThumbUrlEntry {
+            token: token.clone(),
+            url: normalized,
+            storyboard_sheet: is_sheet,
+        });
         while self.thumb_urls.len() > THUMB_URLS_MAX {
             let _ = self.thumb_urls.remove(0);
         }
@@ -160,22 +185,48 @@ impl State {
     fn thumb_url(&self, token: &str) -> Option<String> {
         self.thumb_urls
             .iter()
-            .find(|(k, _)| k == token)
-            .map(|(_, v)| v.clone())
+            .find(|e| e.token == token)
+            .map(|e| e.url.clone())
+    }
+
+    fn thumb_url_entry(&self, token: &str) -> Option<(String, bool)> {
+        self.thumb_urls
+            .iter()
+            .find(|e| e.token == token)
+            .map(|e| (e.url.clone(), e.storyboard_sheet))
     }
 
     fn cached_thumb(&self, token: &str) -> Option<Picture> {
         self.thumb_cache
             .iter()
-            .find(|(k, _)| k == token)
-            .map(|(_, p)| p.clone())
+            .find(|e| e.token == token)
+            .map(|e| e.picture.clone())
     }
 
-    fn insert_thumb(&mut self, token: String, pic: Picture) {
-        if let Some(pos) = self.thumb_cache.iter().position(|(k, _)| k == &token) {
-            let _ = self.thumb_cache.remove(pos);
+    fn is_storyboard_sheet_token(&self, token: &str) -> bool {
+        self.thumb_cache
+            .iter()
+            .any(|e| e.token == token && e.storyboard_sheet)
+            || self
+                .thumb_urls
+                .iter()
+                .any(|e| e.token == token && e.storyboard_sheet)
+    }
+
+    fn insert_thumb(&mut self, token: String, pic: Picture, storyboard_sheet: bool) {
+        let mut is_sheet = storyboard_sheet
+            || self
+                .thumb_urls
+                .iter()
+                .any(|e| e.token == token && e.storyboard_sheet);
+        if let Some(pos) = self.thumb_cache.iter().position(|e| e.token == token) {
+            is_sheet |= self.thumb_cache.remove(pos).storyboard_sheet;
         }
-        self.thumb_cache.push((token, pic));
+        self.thumb_cache.push(CachedThumbEntry {
+            token,
+            picture: pic,
+            storyboard_sheet: is_sheet,
+        });
         while self.thumb_cache.len() > THUMB_CACHE_MAX {
             let _ = self.thumb_cache.remove(0);
         }
@@ -1134,6 +1185,10 @@ fn platform_from_saved(c: SavedCreator) -> PlatformCreator {
 impl DiscoverCreatorOps for DiscoverHost {
     fn register_thumb(&self, raw_url: &str) -> String {
         self.lock_state().register_thumb(raw_url)
+    }
+
+    fn register_storyboard_sheet(&self, raw_url: &str) -> String {
+        self.lock_state().register_thumb_with_kind(raw_url, true)
     }
 
     fn followed_creators(&self) -> Vec<FollowedCreatorInfo> {
@@ -2130,9 +2185,10 @@ impl DiscoverBridge for DiscoverHost {
             if let Some(cached) = self.lock_state().cached_thumb(token) {
                 return Ok(Some(cached));
             }
-            let Some(url) = self.lock_state().thumb_url(token) else {
+            let Some((url, is_sheet)) = self.lock_state().thumb_url_entry(token) else {
                 return Ok(None);
             };
+            let is_sheet = is_sheet || self.video.is_storyboard_sheet_token(token);
             let mut reply = None;
             for attempt in 0..2 {
                 match send_bytes(
@@ -2179,13 +2235,14 @@ impl DiscoverBridge for DiscoverHost {
                 bytes: Bytes::from(reply.body),
             };
             self.lock_state()
-                .insert_thumb(token.to_owned(), pic.clone());
+                .insert_thumb(token.to_owned(), pic.clone(), is_sheet);
             Ok(Some(pic))
         })
     }
 
     fn is_storyboard_sheet_token(&self, token: &str) -> bool {
-        self.video.is_storyboard_sheet_token(token)
+        self.lock_state().is_storyboard_sheet_token(token)
+            || self.video.is_storyboard_sheet_token(token)
     }
 
     fn watch<'a>(&'a self, payload: Value) -> BoxFuture<'a, Result<Value, HttpError>> {
