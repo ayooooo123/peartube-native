@@ -64,6 +64,10 @@ pub struct IdentityContext<C> {
     pub master_seed: Option<String>,
     /// `ctx.opts.vaultKey`: optional 64-hex VMK to unlock an existing `vault.enc` at boot.
     pub vault_key: Option<String>,
+    /// `ctx.opts.bestEffortVaultKey`: if `vault_key` fails to unlock, leave the vault locked instead of erroring.
+    pub best_effort_vault_key: bool,
+    /// `ctx.opts.guest`: ephemeral guest session that does not mint a seed or founder.
+    pub guest: bool,
     pub channel: C,
 }
 
@@ -114,6 +118,7 @@ pub struct Identity<C: Channel> {
     current_seed_hex: String,
     vault: Option<Vault>,
     founded_key: String,
+    guest: bool,
     dirty: bool,
 }
 
@@ -279,15 +284,23 @@ impl<C: Channel> Identity<C> {
 
         if vault_mgr.is_configured() {
             if let Some(vk) = ctx.vault_key.filter(|k| !k.is_empty()) {
-                let unlocked = vault_mgr.unlock(&json!({ "vmkHex": vk }))?;
-                current_seed_hex = parse_optional_seed_from_json(&unlocked, false)?;
-                if !current_seed_hex.is_empty() {
-                    vault = Some(derive_identity_from_seed_hex(&current_seed_hex)?);
-                }
-                load_access_map(&mut access_keys, unlocked.get("accessKeys"));
-                // Auto-migrate legacy vault payloads that still contained plaintext `mnemonic`.
-                if unlocked.get("mnemonic").is_some_and(js_truthy) && !current_seed_hex.is_empty() {
-                    dirty = true;
+                match vault_mgr.unlock(&json!({ "vmkHex": vk })) {
+                    Ok(unlocked) => {
+                        current_seed_hex = parse_optional_seed_from_json(&unlocked, false)?;
+                        if !current_seed_hex.is_empty() {
+                            vault = Some(derive_identity_from_seed_hex(&current_seed_hex)?);
+                        }
+                        load_access_map(&mut access_keys, unlocked.get("accessKeys"));
+                        if unlocked.get("mnemonic").is_some_and(js_truthy)
+                            && !current_seed_hex.is_empty()
+                        {
+                            dirty = true;
+                        }
+                    }
+                    Err(err) if ctx.best_effort_vault_key => {
+                        let _ = err;
+                    }
+                    Err(err) => return Err(err.into()),
                 }
             }
             if has_opt {
@@ -344,8 +357,14 @@ impl<C: Channel> Identity<C> {
             current_seed_hex,
             vault,
             founded_key,
+            guest: ctx.guest,
             dirty,
         })
+    }
+
+    /// `isGuest`: true when opened in guest mode with no seed and no configured vault.
+    pub fn is_guest(&self) -> bool {
+        self.guest && self.current_seed_hex.is_empty() && !self.vault_mgr.is_configured()
     }
 
     /// `idVault`.
@@ -581,6 +600,11 @@ impl<C: Channel> Identity<C> {
         st
     }
 
+    /// Returns the live unlocked VMK so an in-session node restart can reopen the same vault.
+    pub fn reopen_vault_key(&self) -> Option<String> {
+        self.vault_mgr.vmk_hex()
+    }
+
     /// `addVaultSlot`.
     pub fn add_vault_slot(&mut self, slot_opts: &Value) -> Result<PublicVaultSlot, IdentityError> {
         let added = self.vault_mgr.add_slot(slot_opts)?;
@@ -802,6 +826,7 @@ impl<C: Channel> Identity<C> {
         out.insert("writer".to_owned(), Value::String(self.channel.local_key()));
         out.insert("role".to_owned(), role.map_or(Value::Null, Value::String));
         out.insert("writable".to_owned(), Value::Bool(writable));
+        out.insert("guest".to_owned(), Value::Bool(self.is_guest()));
         out.insert(
             "mnemonicSet".to_owned(),
             Value::Bool(!self.current_seed_hex.is_empty() || configured),

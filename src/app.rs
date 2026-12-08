@@ -102,10 +102,11 @@ pub struct InitRequest {
     pub legacy_external_storage_dirs: Vec<String>,
 }
 
-/// `start`: where trackers live and the settings form the node opens with.
+/// `start`: where the node store lives and the settings form the node opens with.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct StartRequest {
+    pub storage_dir: Option<String>,
     pub trackers_dir: Option<String>,
     pub default_folder: Option<String>,
     /// The app's settings form, validated by [`crate::app_settings`].
@@ -113,6 +114,7 @@ pub struct StartRequest {
     pub vault_key: Option<String>,
     pub master_seed: Option<String>,
     pub use_receiver_key: Option<Value>,
+    pub guest: Option<Value>,
     pub peer_storage: Option<String>,
     #[serde(alias = "legacyExternalDirs")]
     pub legacy_external_storage_dirs: Vec<String>,
@@ -305,6 +307,8 @@ pub struct Report {
     pub status: Status,
     pub lan: Option<String>,
     pub api_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_dir: Option<String>,
     pub discovered_sources: Vec<DiscoveredSource>,
 }
 
@@ -427,6 +431,7 @@ where
     legacy_external_storage_dirs: Vec<String>,
     last_external_migration_error: Option<String>,
     node_owner: Option<Owner>,
+    current_storage_dir: Option<String>,
     api_url: Option<String>,
     lan_wanted: bool,
     lan_host: Option<String>,
@@ -491,6 +496,7 @@ where
             legacy_external_storage_dirs: Vec::new(),
             last_external_migration_error: None,
             node_owner: None,
+            current_storage_dir: None,
             api_url: None,
             lan_wanted: false,
             lan_host: None,
@@ -733,6 +739,7 @@ where
             },
             lan: self.lan_note.clone(),
             api_url: self.api_url.clone(),
+            storage_dir: self.current_storage_dir.clone(),
             discovered_sources: discovered,
         }
     }
@@ -1088,6 +1095,7 @@ where
             .await
             .map_err(|error| error.to_string())?;
         self.attach_node(node.clone(), Owner::Receiver).await;
+        self.current_storage_dir = (!peer_dir.is_empty()).then_some(peer_dir);
         let cache_max_bytes = node_opts
             .as_ref()
             .map(|opts| opts.cache_max_gb * 1e9)
@@ -1154,6 +1162,7 @@ where
         self.set_api(None);
         self.set_cast(None);
         self.api_url = None;
+        self.current_storage_dir = None;
         self.node_owner = None;
         self.lan_host = None;
         self.lan_error = None;
@@ -1239,17 +1248,39 @@ where
         for dir in &request.legacy_external_storage_dirs {
             self.remember_legacy_external_dir(Some(dir));
         }
+        let explicit_vault_key = request.vault_key.filter(|k| !k.is_empty());
+        let carry_vault_key = if explicit_vault_key.is_none() {
+            if let Some(node) = self.node() {
+                if !node.vault_status().await.locked {
+                    node.reopen_vault_key().await
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let best_effort_vault_key = explicit_vault_key.is_none() && carry_vault_key.is_some();
+        let vault_key = explicit_vault_key.or(carry_vault_key);
         self.close_worker().await;
         let settings = app_settings::normalize_app_settings(&request.settings, false, None)
             .map_err(|error| error.to_string())?;
         let mut options = app_settings::node_options(&settings, trackers_dir, default_folder);
+        if let Some(dir) = request
+            .storage_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|d| !d.is_empty())
+        {
+            options.storage = dir.to_owned();
+        }
         let found = request
             .settings
             .get("found")
             .is_some_and(app_settings::js_truthy);
-        if found {
-            options.join = false;
-        }
+        let guest = request.guest.as_ref().is_some_and(app_settings::js_truthy);
         let settings_seed = request
             .settings
             .get("masterSeed")
@@ -1261,16 +1292,10 @@ where
             .as_deref()
             .map(|s| s.trim().to_lowercase())
             .filter(|s| protocol::is_hex64(s))
-            .or_else(|| settings_seed.clone());
-        if settings_seed.is_some() && options.tracker.is_none() && options.mnemonic.is_none() {
-            options.storage = if trackers_dir.is_empty() {
-                "linked".to_owned()
-            } else {
-                format!("{}/linked", trackers_dir.trim_end_matches('/'))
-            };
-            options.join = true;
-        }
-        let vault_key = request.vault_key.filter(|k| !k.is_empty());
+            .or(settings_seed);
+        options.join = !found
+            && (master_seed.is_some() || options.mnemonic.is_some())
+            && options.tracker.is_none();
         let use_receiver_key = request
             .use_receiver_key
             .as_ref()
@@ -1290,8 +1315,10 @@ where
             "mnemonic": options.mnemonic,
             "masterSeed": master_seed,
             "vaultKey": vault_key,
+            "bestEffortVaultKey": best_effort_vault_key,
             "join": options.join,
             "found": found,
+            "guest": guest,
             "sources": options.sources,
             "relayThrough": options.relay_through,
             "bootstrap": options.bootstrap,
@@ -1311,6 +1338,7 @@ where
             .await
             .map_err(|error| error.to_string())?;
         self.attach_node(node.clone(), Owner::App).await;
+        self.current_storage_dir = (!options.storage.is_empty()).then(|| options.storage.clone());
         let vault = node.vault_status().await;
         self.send(AppEvent::Vault { vault });
         node.set_cache_max_bytes(options.cache_max_gb * 1e9).await;
@@ -3113,6 +3141,73 @@ mod suspend_tests {
         // Legacy source file remains intact.
         let legacy = crate::external::store::ExternalStore::open(&usb_dir).get();
         assert_eq!(legacy.debrid[0].api_key, "tb-keep-source");
+        host.shutdown();
+    }
+
+    #[test]
+    fn start_keeps_single_store_and_carries_unlocked_vault_key() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cast_dir = dir.path().join("cast");
+        let node_dir = dir.path().join("node");
+        std::fs::create_dir_all(&cast_dir).expect("create cast dir");
+
+        let host = Arc::new(AppHost::spawn(Some(cast_dir.display().to_string())).expect("spawn"));
+        let node_str = node_dir.display().to_string();
+        let node_str_2 = node_str.clone();
+        let (channel, configured, locked) = done(&call(
+            &host,
+            Box::new(move |app| {
+                Box::pin(async move {
+                    let first = app
+                        .start(StartRequest {
+                            storage_dir: Some(node_str),
+                            settings: json!({
+                                "lanDiscovery": false,
+                                "bootstrap": ["127.0.0.1:9"],
+                            }),
+                            ..StartRequest::default()
+                        })
+                        .await?;
+                    let first_channel = first.status.channel.clone();
+                    let node = app.node().ok_or("missing node after first start")?;
+                    let _ = node
+                        .setup_vault(json!({
+                            "slotKind": "passphrase",
+                            "slotLabel": "Test",
+                            "passphrase": "carry-key-passphrase",
+                            "iterations": 10000,
+                        }))
+                        .await?;
+                    let second = app
+                        .start(StartRequest {
+                            storage_dir: Some(node_str_2),
+                            settings: json!({
+                                "tracker": first_channel,
+                                "sources": [{ "key": "c".repeat(64), "kind": "channel", "alias": "Other" }],
+                                "lanDiscovery": false,
+                                "bootstrap": ["127.0.0.1:9"],
+                            }),
+                            ..StartRequest::default()
+                        })
+                        .await?;
+                    let node2 = app.node().ok_or("missing node after second start")?;
+                    let vs = node2.vault_status().await;
+                    Ok((second.status.channel, vs.configured, vs.locked))
+                })
+            }),
+        ))
+        .expect("start carry vault key");
+
+        assert_eq!(channel.len(), 64);
+        assert!(configured, "vault must remain configured after restart");
+        assert!(
+            !locked,
+            "in-session App::start must carry unlocked vault key across restart"
+        );
+        assert!(
+            node_dir.join("vault.enc").is_file(),
+            "vault.enc must live in the single node directory"
+        );
         host.shutdown();
     }
 }
