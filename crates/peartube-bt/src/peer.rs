@@ -263,9 +263,12 @@ async fn run_peer_session(
     });
     ctx.peers.insert(peer_id, Arc::clone(&handle));
 
+    let conn_cancel = cancel.child_token();
+
     // Writer task handles wire framing & upload rate limiting without blocking reads
     let ctx_w = Arc::clone(&ctx);
-    let cancel_w = cancel.clone();
+    let handle_w = Arc::clone(&handle);
+    let cancel_w = conn_cancel.clone();
     let writer_task = tokio::spawn(async move {
         loop {
             tokio::select! {
@@ -276,6 +279,7 @@ async fn run_peer_session(
                     if ctx_w.is_paused() || ctx_w.is_removed() {
                         break;
                     }
+                    let mut upload_len = None;
                     let frame = match m {
                         PeerOutMsg::Wire(pm) => pm.encode(),
                         PeerOutMsg::UploadPiece { index, begin, data } => {
@@ -283,10 +287,35 @@ async fn run_peer_session(
                             if ctx_w.is_paused() || ctx_w.is_removed() {
                                 break;
                             }
+                            upload_len = Some(data.len() as u64);
                             PeerMessage::Piece { index, begin, data }.encode()
                         }
                     };
                     if writer.write_all(&frame).await.is_err() {
+                        break;
+                    }
+                    if let Some(n) = upload_len {
+                        let _ = writer.flush().await;
+                        ctx_w.uploaded_bytes.fetch_add(n, Ordering::AcqRel);
+                        handle_w.uploaded_bytes.fetch_add(n, Ordering::AcqRel);
+                        ctx_w.seeding_wake.notify_one();
+                    }
+                }
+            }
+        }
+        cancel_w.cancel();
+    });
+
+    // Dedicated reader task ensures PeerMessage::read_from is never cancelled mid-frame by select!
+    let (in_tx, mut in_rx) = mpsc::channel::<anyhow::Result<PeerMessage>>(64);
+    let cancel_r = conn_cancel.clone();
+    let reader_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = cancel_r.cancelled() => break,
+                frame = PeerMessage::read_from(&mut reader) => {
+                    let is_err = frame.is_err();
+                    if in_tx.send(frame).await.is_err() || is_err {
                         break;
                     }
                 }
@@ -334,7 +363,6 @@ async fn run_peer_session(
     let mut state = PeerConnState {
         peer_id,
         out_tx: out_tx.clone(),
-        handle: Arc::clone(&handle),
         peer_choking: true,
         am_choking,
         am_interested: false,
@@ -353,7 +381,7 @@ async fn run_peer_session(
     sched_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
     loop {
-        if ctx.is_paused() || ctx.is_removed() || cancel.is_cancelled() {
+        if ctx.is_paused() || ctx.is_removed() || conn_cancel.is_cancelled() {
             break;
         }
         let meta_notify = Arc::clone(&ctx.meta_state.notify);
@@ -361,7 +389,7 @@ async fn run_peer_session(
         let pause_notify = Arc::clone(&ctx.pause_notify);
 
         tokio::select! {
-            _ = cancel.cancelled() => break,
+            _ = conn_cancel.cancelled() => break,
             _ = pause_notify.notified() => {
                 if ctx.is_paused() || ctx.is_removed() {
                     break;
@@ -380,6 +408,7 @@ async fn run_peer_session(
                 state.maybe_schedule(&ctx);
             }
             _ = sched_tick.tick() => {
+                state.on_metadata_ready(&ctx);
                 state.maybe_retry_metadata(&ctx);
                 state.update_choke_state(&ctx);
                 state.maybe_schedule(&ctx);
@@ -387,19 +416,20 @@ async fn run_peer_session(
             _ = keepalive_tick.tick() => {
                 let _ = state.out_tx.send(PeerOutMsg::Wire(PeerMessage::KeepAlive));
             }
-            frame = PeerMessage::read_from(&mut reader) => {
+            frame = in_rx.recv() => {
                 match frame {
-                    Ok(msg) => {
+                    Some(Ok(msg)) => {
                         if !state.handle_message(&ctx, msg) {
                             break;
                         }
                     }
-                    Err(_) => break,
+                    Some(Err(_)) | None => break,
                 }
             }
         }
     }
 
+    conn_cancel.cancel();
     if let Some(meta_rt) = ctx.meta_state.meta.read().as_ref().cloned() {
         meta_rt.scheduler.disconnect_peer(peer_id);
     }
@@ -409,12 +439,12 @@ async fn run_peer_session(
     }
     drop(out_tx);
     writer_task.abort();
+    reader_task.abort();
 }
 
 struct PeerConnState {
     peer_id: u64,
     out_tx: mpsc::UnboundedSender<PeerOutMsg>,
-    handle: Arc<LivePeerHandle>,
     peer_choking: bool,
     am_choking: bool,
     am_interested: bool,
@@ -571,12 +601,6 @@ impl PeerConnState {
             .read_slice(index, begin as usize, &mut buf)
             .unwrap_or(false)
         {
-            ctx.uploaded_bytes
-                .fetch_add(u64::from(length), Ordering::AcqRel);
-            self.handle
-                .uploaded_bytes
-                .fetch_add(u64::from(length), Ordering::AcqRel);
-            ctx.seeding_wake.notify_one();
             let _ = self.out_tx.send(PeerOutMsg::UploadPiece {
                 index,
                 begin,
@@ -835,15 +859,9 @@ mod tests {
         });
 
         let (tx, _rx) = mpsc::unbounded_channel();
-        let handle = Arc::new(LivePeerHandle {
-            tx: tx.clone(),
-            uploaded_bytes: AtomicU64::new(0),
-            peer_id: Mutex::new(None),
-        });
         let mut state = PeerConnState {
             peer_id: 1,
             out_tx: tx,
-            handle,
             peer_choking: true,
             am_choking: true,
             am_interested: false,
@@ -908,15 +926,9 @@ mod tests {
         });
 
         let (tx, _rx) = mpsc::unbounded_channel();
-        let handle = Arc::new(LivePeerHandle {
-            tx: tx.clone(),
-            uploaded_bytes: AtomicU64::new(0),
-            peer_id: Mutex::new(None),
-        });
         let mut state = PeerConnState {
             peer_id: 1,
             out_tx: tx,
-            handle,
             peer_choking: true,
             am_choking: true,
             am_interested: false,
