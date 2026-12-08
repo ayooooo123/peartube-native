@@ -46,7 +46,7 @@ impl CompactNodeInfo {
 
     pub fn decode_list(raw: &[u8]) -> Vec<Self> {
         let mut out = Vec::new();
-        for chunk in raw.chunks_exact(26) {
+        for chunk in raw.as_chunks::<26>().0 {
             let mut id = [0u8; 20];
             id.copy_from_slice(&chunk[..20]);
             let ip = Ipv4Addr::new(chunk[20], chunk[21], chunk[22], chunk[23]);

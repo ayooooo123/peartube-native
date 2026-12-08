@@ -324,16 +324,14 @@ impl PieceScheduler {
             .assemblies
             .entry(piece)
             .or_insert_with(|| PieceAssembly::new(piece_len as usize));
-        let num_blocks = asm.blocks.len();
         let mut added = 0usize;
 
-        for b_idx in 0..num_blocks {
+        for (b_idx, slot) in asm.blocks.iter_mut().enumerate() {
             if added >= limit {
                 break;
             }
             let begin = (b_idx as u32) * BLOCK_SIZE;
             let len = (piece_len - begin).min(BLOCK_SIZE);
-            let slot = &mut asm.blocks[b_idx];
             if slot.received {
                 continue;
             }

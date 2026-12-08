@@ -27,7 +27,7 @@ impl InfoHash {
             bail!("expected 40-char hex info_hash, got {}", bytes.len());
         }
         let mut out = [0u8; 20];
-        for (idx, pair) in bytes.chunks_exact(2).enumerate() {
+        for (idx, pair) in bytes.as_chunks::<2>().0.iter().enumerate() {
             let hi = hex_nibble(pair[0]).context("invalid hex character")?;
             let lo = hex_nibble(pair[1]).context("invalid hex character")?;
             out[idx] = (hi << 4) | lo;
@@ -268,10 +268,8 @@ fn parse_info_dict(
         );
     }
     let mut piece_hashes = Vec::with_capacity(pieces_raw.len() / 20);
-    for chunk in pieces_raw.chunks_exact(20) {
-        let mut h = [0u8; 20];
-        h.copy_from_slice(chunk);
-        piece_hashes.push(h);
+    for chunk in pieces_raw.as_chunks::<20>().0 {
+        piece_hashes.push(*chunk);
     }
 
     let name = info
