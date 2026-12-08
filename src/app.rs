@@ -307,6 +307,8 @@ pub struct Report {
     pub status: Status,
     pub lan: Option<String>,
     pub api_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_dir: Option<String>,
     pub discovered_sources: Vec<DiscoveredSource>,
 }
 
@@ -429,6 +431,7 @@ where
     legacy_external_storage_dirs: Vec<String>,
     last_external_migration_error: Option<String>,
     node_owner: Option<Owner>,
+    current_storage_dir: Option<String>,
     api_url: Option<String>,
     lan_wanted: bool,
     lan_host: Option<String>,
@@ -493,6 +496,7 @@ where
             legacy_external_storage_dirs: Vec::new(),
             last_external_migration_error: None,
             node_owner: None,
+            current_storage_dir: None,
             api_url: None,
             lan_wanted: false,
             lan_host: None,
@@ -735,6 +739,7 @@ where
             },
             lan: self.lan_note.clone(),
             api_url: self.api_url.clone(),
+            storage_dir: self.current_storage_dir.clone(),
             discovered_sources: discovered,
         }
     }
@@ -1090,6 +1095,7 @@ where
             .await
             .map_err(|error| error.to_string())?;
         self.attach_node(node.clone(), Owner::Receiver).await;
+        self.current_storage_dir = (!peer_dir.is_empty()).then_some(peer_dir);
         let cache_max_bytes = node_opts
             .as_ref()
             .map(|opts| opts.cache_max_gb * 1e9)
@@ -1156,6 +1162,7 @@ where
         self.set_api(None);
         self.set_cast(None);
         self.api_url = None;
+        self.current_storage_dir = None;
         self.node_owner = None;
         self.lan_host = None;
         self.lan_error = None;
@@ -1331,6 +1338,7 @@ where
             .await
             .map_err(|error| error.to_string())?;
         self.attach_node(node.clone(), Owner::App).await;
+        self.current_storage_dir = (!options.storage.is_empty()).then(|| options.storage.clone());
         let vault = node.vault_status().await;
         self.send(AppEvent::Vault { vault });
         node.set_cache_max_bytes(options.cache_max_gb * 1e9).await;
