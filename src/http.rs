@@ -292,6 +292,12 @@ pub trait DiscoverBridge: Send + Sync {
     ) -> BoxFuture<'a, Result<Value, HttpError>>;
     fn browse<'a>(&'a self, payload: Value) -> BoxFuture<'a, Result<Value, HttpError>>;
     fn thumb<'a>(&'a self, token: &'a str) -> BoxFuture<'a, Result<Option<Picture>, HttpError>>;
+    /// True for the thumb token of a storyboard sheet. A sheet is optional clearnet egress, so
+    /// the API refuses it while a privacy mode is on.
+    fn is_storyboard_sheet_token(&self, token: &str) -> bool {
+        let _ = token;
+        false
+    }
     fn watch<'a>(&'a self, payload: Value) -> BoxFuture<'a, Result<Value, HttpError>> {
         let _ = payload;
         Box::pin(async {
@@ -592,6 +598,17 @@ impl<N: Node> Api<N> {
 
     pub(crate) fn fallback_p2p_only_flag(&self) -> bool {
         self.fallback_p2p_only()
+    }
+
+    /// `isClearnetMetaBlocked(state)`, read again on each call: true while private routing or
+    /// P2P-only metadata is on, so optional clearnet requests are refused.
+    pub(crate) fn clearnet_meta_blocked(&self) -> bool {
+        let node = self.node();
+        crate::meta_http::is_clearnet_meta_blocked(
+            node.as_ref().is_some_and(|n| n.private_routing()),
+            node.as_ref().and_then(|n| n.meta()).as_deref(),
+            self.fallback_p2p_only(),
+        )
     }
 
     pub(crate) fn segments_coordinator(&self) -> &Arc<crate::meta_segments::SegmentsCoordinator> {
@@ -997,7 +1014,17 @@ impl<N: Node> Api<N> {
     ) -> Result<Response<Body>, HttpError> {
         self.require_owner(req)?;
         let picture = match &self.options.discover {
-            Some(discover) => discover.thumb(token).await?,
+            Some(discover) => {
+                // Checked on each request, so a privacy mode that came on after the watch reply
+                // still holds.
+                let refused =
+                    discover.is_storyboard_sheet_token(token) && self.clearnet_meta_blocked();
+                if refused {
+                    None
+                } else {
+                    discover.thumb(token).await?
+                }
+            }
             None => None,
         };
         let mut response = match picture {
@@ -1458,6 +1485,11 @@ impl<N: Node> Api<N> {
             }
             if *method == Method::POST && path == "/v1/discover/watch" {
                 let body = self.read_body(req.body).await?;
+                // Storyboards are optional clearnet egress: refuse them while a privacy mode is on.
+                if body.get("storyboardOnly").is_some_and(js_truthy) && self.clearnet_meta_blocked()
+                {
+                    return Ok(Some(json!({ "storyboard": null })));
+                }
                 return discover.watch(body).await.map(Some);
             }
             if *method == Method::POST && path == "/v1/discover/channel" {

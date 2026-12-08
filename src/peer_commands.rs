@@ -10,6 +10,7 @@ use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
 use url::Url;
 
+use crate::app_settings::js_truthy;
 use crate::http::{Api, Art, ProviderCall, finish_node_change};
 use crate::ipc_schema::peartube_ipc::{ArtGetReq, ArtGetRes};
 use crate::meta_http::{MetaRouteCtx, handle_meta_api_route, is_clearnet_meta_blocked, title_art};
@@ -424,6 +425,12 @@ impl PeerCommands {
                     .map_err(|e| e.message().to_owned())
             }
             "discover.watch" => {
+                // Storyboards are optional clearnet egress: refuse them while a privacy mode is on.
+                if params.get("storyboardOnly").is_some_and(js_truthy)
+                    && api.clearnet_meta_blocked()
+                {
+                    return Ok(json!({ "storyboard": null }));
+                }
                 let disc = opts
                     .discover
                     .as_ref()
@@ -678,6 +685,11 @@ impl PeerCommands {
                 let Some(disc) = api.options_ref().discover.as_ref() else {
                     return empty;
                 };
+                // Checked on each request, so a privacy mode that came on after the watch reply
+                // still holds.
+                if disc.is_storyboard_sheet_token(&req.id) && api.clearnet_meta_blocked() {
+                    return empty;
+                }
                 match disc.thumb(&req.id).await {
                     Ok(Some(Picture {
                         content_type,
