@@ -70,6 +70,17 @@ fn resolve_single_store(storage: &str, trackers_dir: &str, default_folder: &str)
     }
 }
 
+/// Returns `false` only when metadata confirms the path is genuinely absent (`NotFound`),
+/// retaining non-`NotFound` I/O errors (e.g. `ENOTDIR`, `PermissionDenied`) so migration surfaces
+/// them and blocks premature source cleanup.
+fn legacy_path_may_exist(path: &std::path::Path) -> bool {
+    match std::fs::metadata(path) {
+        Ok(_) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => true,
+    }
+}
+
 /// Leave room for memtables, metadata and simultaneous old/new blobs during GC.
 fn receiver_memory_bytes(meminfo: &str) -> u64 {
     let kib = |key: &str| {
@@ -1542,7 +1553,9 @@ where
                 let pending = !primary.is_empty()
                     && auto_dirs.iter().any(|dir| {
                         let path = std::path::Path::new(dir);
-                        path.join("corestore").exists() && !path.join(&marker).exists()
+                        let store_may_exist = legacy_path_may_exist(&path.join("corestore"));
+                        let marked = std::fs::metadata(path.join(&marker)).is_ok();
+                        store_may_exist && !marked
                     });
                 if !pending {
                     return;
@@ -1571,7 +1584,7 @@ where
             if !candidate.is_empty()
                 && candidate != storage
                 && !dirs.contains(&candidate)
-                && std::path::Path::new(&candidate).join("corestore").exists()
+                && legacy_path_may_exist(&std::path::Path::new(&candidate).join("corestore"))
             {
                 dirs.push(candidate);
             }
@@ -3635,6 +3648,51 @@ mod suspend_tests {
             "unrelated locked start must not preserve Account A's handoff"
         );
 
+        host.shutdown();
+    }
+
+    /// `start_auto_migrate_dirs` must skip paths whose metadata returns `NotFound` while retaining
+    /// paths whose metadata fails with a non-`NotFound` I/O error (`ENOTDIR`) so migration blocks
+    /// premature source cleanup and reports the failure.
+    #[test]
+    fn start_auto_migrate_dirs_retains_unreadable_metadata_path_and_skips_missing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cast_dir = dir.path().join("cast");
+        let current_dir = dir.path().join("current");
+        let missing_dir = dir.path().join("absent-legacy");
+        let blocker_file = dir.path().join("not-a-directory");
+        std::fs::create_dir_all(&cast_dir).expect("create cast dir");
+        std::fs::create_dir_all(&current_dir).expect("create current dir");
+        std::fs::write(&blocker_file, b"file").expect("write blocker file");
+        let unreadable_dir = blocker_file.join("legacy-store");
+
+        let host = Arc::new(AppHost::spawn(Some(cast_dir.display().to_string())).expect("spawn"));
+        let current_str = current_dir.display().to_string();
+        let missing_str = missing_dir.display().to_string();
+        let unreadable_str = unreadable_dir.display().to_string();
+        let (for_missing, for_unreadable) = done(&call(
+            &host,
+            Box::new(move |app| {
+                Box::pin(async move {
+                    let for_missing =
+                        app.start_auto_migrate_dirs(&current_str, false, Some(&missing_str));
+                    let for_unreadable =
+                        app.start_auto_migrate_dirs(&current_str, false, Some(&unreadable_str));
+                    Ok((for_missing, for_unreadable))
+                })
+            }),
+        ))
+        .expect("start_auto_migrate_dirs check");
+
+        assert!(
+            for_missing.is_empty(),
+            "genuinely absent path should be skipped: {for_missing:?}"
+        );
+        assert_eq!(
+            for_unreadable,
+            vec![unreadable_dir.display().to_string()],
+            "non-NotFound metadata error path must be retained for migration error gating"
+        );
         host.shutdown();
     }
 }

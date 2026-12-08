@@ -379,8 +379,20 @@ fn resolve(dir: &Path) -> PathBuf {
     out
 }
 
-/// The `legacyDirs` that `migrateLegacyDir` would copy from: a folder with a store of its own, not
-/// this node's folder, and with no `.migrated-to-<primary[0..16]>` marker unless `force`.
+/// Distinguishes a genuinely absent path (`ErrorKind::NotFound`) from metadata I/O errors such as
+/// `ENOTDIR` or `PermissionDenied`.
+fn path_exists(path: &Path) -> Result<bool, std::io::Error> {
+    match std::fs::metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// The `legacyDirs` that `migrateLegacyDir` would copy from: a folder with a store of its own (or
+/// one whose metadata failed with a non-`NotFound` I/O error so the caller surfaces it and blocks
+/// premature cleanup), not this node's folder, and with no `.migrated-to-<primary[0..16]>` marker
+/// unless `force`.
 fn legacy_dirs_needing_copy(
     storage: &Path,
     primary: &str,
@@ -395,7 +407,18 @@ fn legacy_dirs_needing_copy(
         if !seen.insert(dir.clone()) {
             continue;
         }
-        if (force || !dir.join(&marker).exists()) && dir.join("corestore").exists() {
+        let marker_check = if force {
+            Ok(false)
+        } else {
+            path_exists(&dir.join(&marker))
+        };
+        let store_check = path_exists(&dir.join("corestore"));
+        let keep = match (marker_check, store_check) {
+            (Err(_), _) | (_, Err(_)) => true,
+            (Ok(true), _) => false,
+            (Ok(false), Ok(has_store)) => has_store,
+        };
+        if keep {
             out.push(dir.display().to_string());
         }
     }
@@ -638,11 +661,16 @@ async fn migrate_legacy_dir(
         ".migrated-to-{}",
         primary.get(..16).unwrap_or(&primary)
     ));
-    if !force && marker.exists() {
+    if !force
+        && path_exists(&marker)
+            .map_err(|error| format!("inspecting migration marker {}: {error}", marker.display()))?
+    {
         return Ok(LegacyDirReport::default());
     }
     let cs_dir = legacy_dir.join("corestore");
-    if !cs_dir.exists() {
+    if !path_exists(&cs_dir)
+        .map_err(|error| format!("inspecting legacy store {}: {error}", cs_dir.display()))?
+    {
         return Ok(LegacyDirReport::default());
     }
     let founded = read_founded_from_dir(legacy_dir);
@@ -805,6 +833,22 @@ mod tests {
             forced,
             vec![legacy.display().to_string(), marked.display().to_string()]
         );
+
+        // A non-NotFound metadata error (ENOTDIR via `<regular_file>/legacy-store`) must be
+        // retained so `migrate_legacy_dir` surfaces the I/O failure and blocks ghost cleanup.
+        let regular_file = root.path().join("not-a-directory");
+        std::fs::write(&regular_file, b"file").expect("write blocker file");
+        let unreadable = regular_file.join("legacy-store");
+        let with_unreadable = legacy_dirs_needing_copy(
+            &storage,
+            &primary,
+            &[
+                empty.display().to_string(),
+                unreadable.display().to_string(),
+            ],
+            false,
+        );
+        assert_eq!(with_unreadable, vec![unreadable.display().to_string()]);
     }
 
     #[test]

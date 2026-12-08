@@ -289,6 +289,7 @@ pub(super) fn decrypt_and_validate_deliver(
 /// checks run first, so a verifier cannot skip them.
 pub(super) async fn verify_switched_identity(
     host: &Arc<dyn PairHost>,
+    token: u64,
     info: &DeliveredVault,
     session_id_hex: &str,
     verify_link: Option<&VerifyLink>,
@@ -304,7 +305,7 @@ pub(super) async fn verify_switched_identity(
     if vault_channel.as_deref() != Some(info.expected_channel_key.as_str()) {
         return Err("channel_mismatch".to_owned());
     }
-    if let Some(account_key) = host.open_account_join().await?
+    if let Some(account_key) = host.open_account_join(token).await?
         && !account_key.is_empty()
         && account_key != info.derived_account_key
     {

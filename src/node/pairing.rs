@@ -341,6 +341,12 @@ pub struct PairJoinResult {
     pub reopen_needed: bool,
 }
 
+/// Owning transaction handle for an in-progress candidate seed switch.
+pub struct SeedSwitchTx {
+    pub snapshot: SeedSwitch,
+    pub token: u64,
+}
+
 /// What [`DevicePairing`] reads from and asks of the owning node.
 pub trait PairHost: Send + Sync + 'static {
     fn closing(&self) -> bool;
@@ -363,17 +369,22 @@ pub trait PairHost: Send + Sync + 'static {
         alias: String,
     ) -> BoxFuture<'static, Result<bool, String>>;
     fn open_and_claim_account(&self, alias: String) -> BoxFuture<'static, ()>;
-    /// `beginSeedSwitch()`: a snapshot of the vault to roll a seed switch back to.
-    fn begin_seed_switch(&self) -> BoxFuture<'static, Result<SeedSwitch, String>>;
-    /// `switchMasterSeed(seed)`: keeps the delivered seed as this device's vault.
-    fn switch_master_seed(&self, seed_hex: String) -> BoxFuture<'static, Result<(), String>>;
-    /// `rollbackSeedSwitch(tx)`: restores the snapshot; an error says the old vault did not come
-    /// back.
-    fn rollback_seed_switch(&self, snapshot: SeedSwitch) -> BoxFuture<'static, Result<(), String>>;
-    /// Commits a verified candidate seed switch and publishes deferred Account Sync updates.
-    fn commit_seed_switch(&self) {}
-    /// Opens and joins the vault's account; the joined account key, `None` without an account.
-    fn open_account_join(&self) -> BoxFuture<'static, Result<Option<String>, String>>;
+    /// `beginSeedSwitch()`: snapshots the vault and enters a token-owned provisional session.
+    fn begin_seed_switch(&self) -> BoxFuture<'static, Result<SeedSwitchTx, String>>;
+    /// `switchMasterSeed(seed)`: keeps the delivered seed as this device's vault for `token`.
+    fn switch_master_seed(
+        &self,
+        token: u64,
+        seed_hex: String,
+    ) -> BoxFuture<'static, Result<(), String>>;
+    /// `rollbackSeedSwitch(tx)`: restores the snapshot if `tx` still owns the active switch.
+    fn rollback_seed_switch(&self, tx: SeedSwitchTx) -> BoxFuture<'static, Result<(), String>>;
+    /// Commits a verified candidate seed switch owned by `tx` and publishes deferred Account Sync
+    /// updates.
+    fn commit_seed_switch(&self, tx: SeedSwitchTx) -> Result<(), String>;
+    /// Opens and joins the vault's account for `token`; the joined account key, `None` without an
+    /// account.
+    fn open_account_join(&self, token: u64) -> BoxFuture<'static, Result<Option<String>, String>>;
     fn network(&self) -> Arc<Network>;
     fn update(&self);
 }
@@ -1398,19 +1409,29 @@ mod tests {
         fn is_guest(&self) -> bool {
             false
         }
-        fn begin_seed_switch(&self) -> BoxFuture<'static, Result<SeedSwitch, String>> {
+        fn begin_seed_switch(&self) -> BoxFuture<'static, Result<SeedSwitchTx, String>> {
             Box::pin(async { Err("not supported by FakeHost".to_owned()) })
         }
-        fn switch_master_seed(&self, _seed_hex: String) -> BoxFuture<'static, Result<(), String>> {
+        fn switch_master_seed(
+            &self,
+            _token: u64,
+            _seed_hex: String,
+        ) -> BoxFuture<'static, Result<(), String>> {
             Box::pin(async { Err("not supported by FakeHost".to_owned()) })
         }
         fn rollback_seed_switch(
             &self,
-            _snapshot: SeedSwitch,
+            _tx: SeedSwitchTx,
         ) -> BoxFuture<'static, Result<(), String>> {
             Box::pin(async { Ok(()) })
         }
-        fn open_account_join(&self) -> BoxFuture<'static, Result<Option<String>, String>> {
+        fn commit_seed_switch(&self, _tx: SeedSwitchTx) -> Result<(), String> {
+            Ok(())
+        }
+        fn open_account_join(
+            &self,
+            _token: u64,
+        ) -> BoxFuture<'static, Result<Option<String>, String>> {
             Box::pin(async { Ok(None) })
         }
         fn network(&self) -> Arc<Network> {

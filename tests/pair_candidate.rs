@@ -31,7 +31,7 @@ use peartube_native::external::bridge::CoreExternalNode;
 use peartube_native::external::store::ExternalStore;
 use peartube_native::external::{ExternalHost, ExternalMeta, ExternalNode, ExternalOptions};
 use peartube_native::http::{Api, Options};
-use peartube_native::mnemonic::derive_identity;
+use peartube_native::mnemonic::{derive_identity, generate_recovery_phrase};
 use peartube_native::node::Node;
 use peartube_native::node::account::AccountState;
 use peartube_native::node::api::{
@@ -3598,4 +3598,401 @@ async fn locked_matching_destination_preserves_guest_handoff_until_unlock() {
 
     backend.shutdown();
     phone.close().await.expect("close phone");
+}
+
+/// Replacing an active QR pairing attempt while the first attempt is mid-verification must prevent
+/// the stale attempt from committing or disturbing the replacement attempt's provisional Account
+/// Sync session (neither clearing its provisional flag nor rolling back the replacement switch).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replaced_qr_attempt_cannot_commit_or_disturb_replacement_provisional_session() {
+    let udx = libudx::UdxRuntime::new().expect("udx");
+    let bootstrap = testnet(&udx).await;
+    let tv_dir = tempfile::tempdir().expect("tv dir");
+    let tv_config_dir = tempfile::tempdir().expect("tv config dir");
+    let phone1_dir = tempfile::tempdir().expect("phone 1 dir");
+    let phone2_dir = tempfile::tempdir().expect("phone 2 dir");
+
+    let (phrase_phone2, _, _) = generate_recovery_phrase(12);
+    let phone1 = seeded(phone1_dir.path(), PHRASE_PHONE, &bootstrap).await;
+    let phone2 = seeded(phone2_dir.path(), &phrase_phone2, &bootstrap).await;
+    let tv = seeded(tv_dir.path(), PHRASE_TV_OLD, &bootstrap).await;
+    let old_channel = tv.status().await.channel;
+    let phone2_channel = phone2.status().await.channel;
+
+    let now_ts = now_ms();
+    let seeded_store = ExternalStore::open(tv_config_dir.path());
+    seeded_store
+        .update(&json!({
+            "debrid": [{ "id": "tb-local", "type": "torbox", "apiKey": "local-torbox-secret" }],
+            "indexers": [{
+                "id": "ix-local",
+                "type": "torznab",
+                "url": "https://local.ix.test",
+                "apiKey": "local-ix-secret"
+            }],
+            "updatedAt": now_ts
+        }))
+        .expect("seed local TV provider keys");
+    drop(seeded_store);
+
+    let phone1_ts = now_ts + 60_000;
+    phone1
+        .account_put(
+            "external:config",
+            json!({
+                "version": 1,
+                "allowExternalOverClearnet": false,
+                "shareMagnetIndex": true,
+                "tmdbApiKey": "",
+                "debrid": [],
+                "debridCleared": true,
+                "indexers": [{
+                    "id": "ix-p1",
+                    "type": "torznab",
+                    "url": "https://p1.ix.test",
+                    "apiKey": "phone1-ix-secret"
+                }],
+                "indexersCleared": false,
+                "updatedAt": phone1_ts
+            }),
+        )
+        .await
+        .expect("phone1 puts newer external:config");
+
+    let phone2_ts = now_ts + 120_000;
+    phone2
+        .account_put(
+            "external:config",
+            json!({
+                "version": 1,
+                "allowExternalOverClearnet": false,
+                "shareMagnetIndex": true,
+                "tmdbApiKey": "",
+                "debrid": [],
+                "debridCleared": true,
+                "indexers": [{
+                    "id": "ix-p2",
+                    "type": "torznab",
+                    "url": "https://p2.ix.test",
+                    "apiKey": "phone2-ix-secret"
+                }],
+                "indexersCleared": false,
+                "updatedAt": phone2_ts
+            }),
+        )
+        .await
+        .expect("phone2 puts newer external:config");
+
+    let loopback = LoopbackApi::new(0);
+    loopback
+        .sync_external_storage(Some(tv_config_dir.path().to_path_buf()), Vec::new())
+        .await
+        .expect("pin external config dir");
+    let _api_url = loopback
+        .start(Arc::clone(&tv), Arc::new(|_| {}))
+        .await
+        .expect("start loopback api");
+
+    let events = record_events(&tv);
+
+    // Part A: Attempt 1 enters verify_link (returns Ok once released), gets replaced by Attempt 2
+    // (which rejects). Stale Attempt 1 must roll back without committing or publishing Attempt 2's
+    // provisional session.
+    let (entered1_tx, mut entered1_rx) = tokio::sync::watch::channel(false);
+    let (release1_tx, release1_rx) = tokio::sync::watch::channel(false);
+    let started1 = tv
+        .pair_start(PairStartOptions {
+            verify_link: Some(verify_link(move || {
+                let entered1_tx = entered1_tx.clone();
+                let mut release1_rx = release1_rx.clone();
+                async move {
+                    let _ = entered1_tx.send(true);
+                    while !*release1_rx.borrow() {
+                        tokio::time::timeout(WAIT, release1_rx.changed())
+                            .await
+                            .expect("release1 timeout")
+                            .expect("release1 channel open");
+                    }
+                    Ok(())
+                }
+            })),
+            ..candidate("Replace Race TV 1")
+        })
+        .await
+        .expect("start attempt 1");
+    let accepted1 = within(
+        "phone1 accept attempt 1",
+        phone1.pair_accept(accept(qr_of(&started1))),
+    )
+    .await
+    .expect("accept attempt 1");
+    let approve1_task = {
+        let phone1 = Arc::clone(&phone1);
+        let req_id = accepted1.request_id.clone();
+        tokio::spawn(async move { phone1.pair_approve(&req_id).await })
+    };
+
+    while !*entered1_rx.borrow() {
+        tokio::time::timeout(WAIT, entered1_rx.changed())
+            .await
+            .expect("attempt 1 reaches verify_link")
+            .expect("entered1 channel open");
+    }
+    assert!(tv.is_account_provisional());
+    assert_eq!(tv.committed_account_generation(), None);
+
+    // Replace Attempt 1 while it is still inside verify_link.
+    let (entered2_tx, mut entered2_rx) = tokio::sync::watch::channel(false);
+    let (release2_tx, release2_rx) = tokio::sync::watch::channel(false);
+    let tv_for_v2 = Arc::clone(&tv);
+    let cfg_path_v2 = tv_config_dir.path().to_path_buf();
+    let started2 = tv
+        .pair_start(PairStartOptions {
+            verify_link: Some(verify_link(move || {
+                let entered2_tx = entered2_tx.clone();
+                let mut release2_rx = release2_rx.clone();
+                let tv = Arc::clone(&tv_for_v2);
+                let cfg_path = cfg_path_v2.clone();
+                async move {
+                    wait_until!(
+                        "phone2 external:config replicates while attempt 2 is provisional",
+                        tv.account_state()
+                            .await
+                            .ok()
+                            .and_then(|st| st.external_config)
+                            .and_then(|v| v.get("updatedAt").and_then(Value::as_u64))
+                            == Some(phone2_ts)
+                    );
+                    assert!(
+                        tv.is_account_provisional(),
+                        "attempt 2 must remain provisional during its verify_link"
+                    );
+                    assert_eq!(tv.committed_account_generation(), None);
+                    let disk = ExternalStore::open(&cfg_path).get();
+                    assert_eq!(disk.debrid.len(), 1, "{disk:?}");
+                    assert_eq!(disk.debrid[0].api_key, "local-torbox-secret");
+                    assert_eq!(disk.indexers[0].api_key, "local-ix-secret");
+                    let _ = entered2_tx.send(true);
+                    while !*release2_rx.borrow() {
+                        tokio::time::timeout(WAIT, release2_rx.changed())
+                            .await
+                            .expect("release2 timeout")
+                            .expect("release2 channel open");
+                    }
+                    Err("reject_attempt_2".to_owned())
+                }
+            })),
+            ..candidate("Replace Race TV 2")
+        })
+        .await
+        .expect("start attempt 2");
+
+    let accepted2 = within(
+        "phone2 accept attempt 2",
+        phone2.pair_accept(accept(qr_of(&started2))),
+    )
+    .await
+    .expect("accept attempt 2");
+    let approve2_task = {
+        let phone2 = Arc::clone(&phone2);
+        let req_id = accepted2.request_id.clone();
+        tokio::spawn(async move { phone2.pair_approve(&req_id).await })
+    };
+
+    // Release Attempt 1's stale Ok(()) verifier while Attempt 2 is already in flight.
+    let _ = release1_tx.send(true);
+    let res1 = within("attempt 1 finishes", approve1_task)
+        .await
+        .expect("join approve1");
+    if let Ok(verdict1) = res1 {
+        assert_eq!(
+            verdict1.linked,
+            Some(false),
+            "replaced attempt 1 must not link: {verdict1:?}"
+        );
+    }
+
+    // Attempt 2 now verifies under its own provisional session (never published by Attempt 1).
+    while !*entered2_rx.borrow() {
+        tokio::time::timeout(WAIT, entered2_rx.changed())
+            .await
+            .expect("attempt 2 reaches verify_link")
+            .expect("entered2 channel open");
+    }
+    assert!(tv.is_account_provisional());
+    let _ = release2_tx.send(true);
+    let res2 = within("attempt 2 finishes", approve2_task)
+        .await
+        .expect("join approve2")
+        .expect("attempt 2 verdict");
+    assert_eq!(res2.linked, Some(false), "{res2:?}");
+
+    wait_until!(
+        "tv rolls back cleanly to original account after attempt 2 rejection",
+        !tv.is_account_provisional()
+    );
+    assert_eq!(tv.status().await.channel, old_channel);
+    assert!(
+        events_of(&events, "linked").is_empty(),
+        "neither replaced attempt 1 nor rejected attempt 2 may emit linked"
+    );
+    let disk_after_part_a = ExternalStore::open(tv_config_dir.path()).get();
+    assert_eq!(disk_after_part_a.debrid.len(), 1);
+    assert_eq!(disk_after_part_a.debrid[0].api_key, "local-torbox-secret");
+    assert!(!disk_after_part_a.debrid_cleared);
+    assert_eq!(disk_after_part_a.indexers[0].api_key, "local-ix-secret");
+
+    // Part B: Attempt 3 enters verify_link (returns Err once released), gets replaced by Attempt 4
+    // (which succeeds). Attempt 3's rollback must not disturb Attempt 4's commit.
+    let (entered3_tx, mut entered3_rx) = tokio::sync::watch::channel(false);
+    let (release3_tx, release3_rx) = tokio::sync::watch::channel(false);
+    let started3 = tv
+        .pair_start(PairStartOptions {
+            verify_link: Some(verify_link(move || {
+                let entered3_tx = entered3_tx.clone();
+                let mut release3_rx = release3_rx.clone();
+                async move {
+                    let _ = entered3_tx.send(true);
+                    while !*release3_rx.borrow() {
+                        tokio::time::timeout(WAIT, release3_rx.changed())
+                            .await
+                            .expect("release3 timeout")
+                            .expect("release3 channel open");
+                    }
+                    Err("stale_attempt_3_failed".to_owned())
+                }
+            })),
+            ..candidate("Replace Race TV 3")
+        })
+        .await
+        .expect("start attempt 3");
+    let accepted3 = within(
+        "phone1 accept attempt 3",
+        phone1.pair_accept(accept(qr_of(&started3))),
+    )
+    .await
+    .expect("accept attempt 3");
+    let approve3_task = {
+        let phone1 = Arc::clone(&phone1);
+        let req_id = accepted3.request_id.clone();
+        tokio::spawn(async move { phone1.pair_approve(&req_id).await })
+    };
+    while !*entered3_rx.borrow() {
+        tokio::time::timeout(WAIT, entered3_rx.changed())
+            .await
+            .expect("attempt 3 reaches verify_link")
+            .expect("entered3 channel open");
+    }
+
+    let started4 = tv
+        .pair_start(candidate("Replace Race TV 4"))
+        .await
+        .expect("start attempt 4");
+    let accepted4 = within(
+        "phone2 accept attempt 4",
+        phone2.pair_accept(accept(qr_of(&started4))),
+    )
+    .await
+    .expect("accept attempt 4");
+    let approve4_task = {
+        let phone2 = Arc::clone(&phone2);
+        let req_id = accepted4.request_id.clone();
+        tokio::spawn(async move { phone2.pair_approve(&req_id).await })
+    };
+
+    let _ = release3_tx.send(true);
+    let _ = within("attempt 3 finishes", approve3_task)
+        .await
+        .expect("join approve3");
+    let res4 = within("attempt 4 finishes", approve4_task)
+        .await
+        .expect("join approve4")
+        .expect("attempt 4 verdict");
+    assert_eq!(res4.linked, Some(true), "{res4:?}");
+    assert!(!tv.is_account_provisional());
+
+    wait_until!(
+        "attempt 4 committed phone2 external:config to disk",
+        ExternalStore::open(tv_config_dir.path()).get().updated_at == phone2_ts
+    );
+    let linked_events = events_of(&events, "linked");
+    assert_eq!(linked_events.len(), 1, "{linked_events:?}");
+    assert_eq!(linked_events[0]["channelKey"], phone2_channel.as_str());
+    let final_disk = ExternalStore::open(tv_config_dir.path()).get();
+    assert!(final_disk.debrid.is_empty() && final_disk.debrid_cleared);
+    assert_eq!(final_disk.indexers[0].api_key, "phone2-ix-secret");
+
+    loopback.close().await;
+    tv.close().await.expect("close tv");
+    phone1.close().await.expect("close phone1");
+    phone2.close().await.expect("close phone2");
+}
+
+/// When store 1 succeeds and store 2 fails metadata inspection with a non-`NotFound` error
+/// (`ENOTDIR` via `<regular_file>/legacy-store`), migration must return an error, keep the source
+/// channel followed, and preserve its Account Sync `source:<key>` record.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_legacy_stores_with_uninspectable_second_path_preserves_follow_and_account_record() {
+    let offline = json!([OFFLINE]);
+    let owner_dir = tempfile::tempdir().expect("owner dir");
+    let store1_dir = tempfile::tempdir().expect("store 1 dir");
+    let blocker_root = tempfile::tempdir().expect("blocker root");
+    let blocker_file = blocker_root.path().join("not-a-directory");
+    std::fs::write(&blocker_file, b"regular-file").expect("write blocker file");
+    let unreadable_store2 = blocker_file.join("legacy-store");
+
+    let guest_key = {
+        let g1 = guest(store1_dir.path(), &offline).await;
+        let key = g1.channel().primary_key();
+        let clip = b"clean-store-1-with-enotdir-store-2".repeat(32);
+        publish(&g1, "imdb:tt0000970", "Clean Store 1 Clip", &clip).await;
+        g1.close().await.expect("close guest 1");
+        key
+    };
+
+    let owner = seeded(owner_dir.path(), PHRASE_PHONE, &offline).await;
+    let source_record_key = format!("source:{guest_key}");
+    owner
+        .add_source(SourceSpec::Uri(guest_key.clone()), false)
+        .await
+        .expect("follow legacy guest channel");
+    owner
+        .account_put(
+            &source_record_key,
+            json!({ "key": guest_key, "name": "Guest Channel" }),
+        )
+        .await
+        .expect("record guest source in account sync");
+
+    let err = owner
+        .migrate_local_library(MigrateOptions {
+            legacy_dirs: vec![storage(store1_dir.path()), storage(&unreadable_store2)],
+            cleanup_ghosts: true,
+            force: false,
+        })
+        .await
+        .expect_err("non-NotFound metadata error on store 2 must fail migration");
+    assert!(
+        err.contains("inspecting"),
+        "expected metadata inspection error in migration result, got: {err}"
+    );
+    assert!(
+        owner
+            .list_sources()
+            .await
+            .iter()
+            .any(|src| src.key == guest_key),
+        "source channel must remain followed when another legacy store is uninspectable"
+    );
+    assert!(
+        owner
+            .account_state()
+            .await
+            .expect("account state after failed migration")
+            .raw
+            .contains_key(&source_record_key),
+        "Account Sync source record must remain when another legacy store is uninspectable"
+    );
+
+    owner.close().await.expect("close owner");
 }

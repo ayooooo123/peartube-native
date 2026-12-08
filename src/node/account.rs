@@ -264,7 +264,7 @@ type ChangeListener = Box<dyn Fn() + Send + Sync>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct AccountEpoch {
     generation: u64,
-    provisional: bool,
+    provisional_owner: Option<u64>,
 }
 
 pub struct AccountSync {
@@ -348,7 +348,7 @@ impl AccountSync {
             last_sync_at: AtomicU64::new(0),
             epoch: Mutex::new(AccountEpoch {
                 generation: 1,
-                provisional: false,
+                provisional_owner: None,
             }),
             changes,
             listeners: Mutex::new(Vec::new()),
@@ -385,47 +385,55 @@ impl AccountSync {
         })
     }
 
-    /// Marks whether the currently open account session is provisional (pre-verdict pairing) and
-    /// advances the monotonic session generation so in-flight committed operations abort.
-    pub fn set_provisional(&self, value: bool) {
+    /// Enters provisional (pre-verdict pairing) mode owned by `token` and advances the monotonic
+    /// session generation so in-flight committed operations abort.
+    pub fn enter_provisional(&self, token: u64) {
         let mut epoch = lock(&self.epoch);
         epoch.generation = epoch.generation.wrapping_add(1);
-        epoch.provisional = value;
+        epoch.provisional_owner = Some(token);
     }
 
     /// Returns true while a provisional candidate account session is being verified.
     pub fn is_provisional(&self) -> bool {
-        lock(&self.epoch).provisional
+        lock(&self.epoch).provisional_owner.is_some()
     }
 
     /// Returns the monotonic committed session generation, or `None` while provisional.
     pub fn committed_generation(&self) -> Option<u64> {
         let epoch = *lock(&self.epoch);
-        (!epoch.provisional).then_some(epoch.generation)
+        epoch
+            .provisional_owner
+            .is_none()
+            .then_some(epoch.generation)
     }
 
     fn check_generation(&self, expected_gen: Option<u64>) -> Result<(), String> {
         if let Some(expected) = expected_gen {
             let epoch = *lock(&self.epoch);
-            if epoch.provisional || epoch.generation != expected {
+            if epoch.provisional_owner.is_some() || epoch.generation != expected {
                 return Err("Account sync session is provisional or changed".to_owned());
             }
         }
         Ok(())
     }
 
-    /// Commits a verified candidate account session and publishes deferred change notifications.
-    pub fn commit_provisional(&self) {
+    /// Commits a verified candidate account session owned by `token` and publishes deferred change
+    /// notifications. Returns `false` without clearing provisional state if `token` is stale.
+    pub fn commit_provisional(&self, token: u64) -> bool {
         {
             let mut epoch = lock(&self.epoch);
+            if epoch.provisional_owner != Some(token) {
+                return false;
+            }
             epoch.generation = epoch.generation.wrapping_add(1);
-            epoch.provisional = false;
+            epoch.provisional_owner = None;
         }
         self.notify_change();
+        true
     }
 
     fn notify_change(&self) {
-        if lock(&self.epoch).provisional {
+        if lock(&self.epoch).provisional_owner.is_some() {
             return;
         }
         self.last_sync_at.store(now_ms(), Ordering::Release);
@@ -1058,22 +1066,33 @@ impl AccountSync {
     /// vault), then clears the provisional gate and notifies listeners.
     pub async fn reconcile_after_rollback(
         &self,
+        token: u64,
         reopen: bool,
         prior_join: bool,
     ) -> Result<(), String> {
         let _guard = self.lifecycle.lock().await;
+        if lock(&self.epoch).provisional_owner != Some(token) {
+            return Ok(());
+        }
         self.close_unlocked().await;
         let res = if reopen {
             self.open_unlocked(prior_join).await
         } else {
             Ok(())
         };
-        {
+        let cleared = {
             let mut epoch = lock(&self.epoch);
-            epoch.generation = epoch.generation.wrapping_add(1);
-            epoch.provisional = false;
+            if epoch.provisional_owner == Some(token) {
+                epoch.generation = epoch.generation.wrapping_add(1);
+                epoch.provisional_owner = None;
+                true
+            } else {
+                false
+            }
+        };
+        if cleared {
+            self.notify_change();
         }
-        self.notify_change();
         res
     }
 

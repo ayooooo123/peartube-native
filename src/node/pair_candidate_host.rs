@@ -20,7 +20,8 @@ use super::pair_transport::{
     verify_switched_identity,
 };
 use super::pairing::{
-    PairHooks, PairHost, PairPhoneConnected, PairStartOptions, VerifyLink, ct_eq, lock, now_ms,
+    PairHooks, PairHost, PairPhoneConnected, PairStartOptions, SeedSwitchTx, VerifyLink, ct_eq,
+    lock, now_ms,
 };
 use crate::control_channel::{
     Control, ControlHandlers, EventHandler, OpenHandler, RequestHandler, ServeHandle, serve_channel,
@@ -187,6 +188,9 @@ pub(super) struct CandidateHost {
     ctx: Arc<dyn PairHost>,
     hooks: PairHooks,
     state: Mutex<HostState>,
+    /// Serializes candidate seed switches from `begin_seed_switch` through commit/rollback so a
+    /// replacement QR attempt never overlaps or snapshots an unverified provisional session.
+    switch_lock: tokio::sync::Mutex<()>,
     peer_closes: tokio::sync::watch::Sender<u64>,
 }
 
@@ -198,6 +202,7 @@ impl CandidateHost {
             ctx,
             hooks,
             state: Mutex::new(HostState::default()),
+            switch_lock: tokio::sync::Mutex::new(()),
             peer_closes,
         })
     }
@@ -708,8 +713,12 @@ impl CandidateHost {
             DeliverGate::Switch(job) => job,
         };
         let generation = job.generation;
-        let snapshot = match self.ctx.begin_seed_switch().await {
-            Ok(snapshot) => snapshot,
+        let _switch_guard = self.switch_lock.lock().await;
+        if !self.is_active_generation(generation) {
+            return deliver_result(false, "replaced", false);
+        }
+        let tx = match self.ctx.begin_seed_switch().await {
+            Ok(tx) => tx,
             Err(message) => {
                 let reason = switch_reason(&message);
                 self.fail_active(generation, reason, "switch", false, false);
@@ -718,12 +727,12 @@ impl CandidateHost {
         };
         if let Err(message) = self
             .ctx
-            .switch_master_seed(job.info.master_seed_hex.clone())
+            .switch_master_seed(tx.token, job.info.master_seed_hex.clone())
             .await
         {
             // A rollback that fails says so (`rolledBack: false`) and still ends the session;
             // the app's rollback throws there and leaves the session delivering.
-            let rolled_back = self.roll_back(snapshot, "switch").await;
+            let rolled_back = self.roll_back(tx, "switch").await;
             let reason = switch_reason(&message);
             self.fail_active(generation, reason, "switch", false, rolled_back);
             return deliver_result(false, reason, rolled_back);
@@ -732,17 +741,19 @@ impl CandidateHost {
         self.emit_stage(&job, "verifying");
         let verified = match verify_switched_identity(
             &self.ctx,
+            tx.token,
             &job.info,
             &job.session_id_hex,
             job.verify_link.as_ref(),
         )
         .await
         {
+            Ok(()) if !self.is_active_generation(generation) => Err("replaced".to_owned()),
             Ok(()) if self.ctx.is_vault_locked() => Err("vault_locked".to_owned()),
             other => other,
         };
         if let Err(message) = verified {
-            let rolled_back = self.roll_back(snapshot, "verifying").await;
+            let rolled_back = self.roll_back(tx, "verifying").await;
             let reason = if message.is_empty() {
                 "verification_failed"
             } else {
@@ -752,9 +763,16 @@ impl CandidateHost {
             self.fail_active(generation, &reason, "verifying", false, rolled_back);
             return deliver_result(false, &reason, rolled_back);
         }
+        if !self.is_active_generation(generation) {
+            let rolled_back = self.roll_back(tx, "replaced").await;
+            return deliver_result(false, "replaced", rolled_back);
+        }
         self.emit_stage(&job, "refreshing");
-        snapshot.commit();
-        self.ctx.commit_seed_switch();
+        if let Err(error) = self.ctx.commit_seed_switch(tx) {
+            let reason = cap_pair_candidate_reason(&error);
+            self.fail_active(generation, &reason, "refreshing", false, false);
+            return deliver_result(false, &reason, false);
+        }
         let reopen_needed =
             self.ctx.is_guest() || self.ctx.primary_key() != job.info.expected_channel_key;
         if let Some(cur) = lock(&self.state)
@@ -785,10 +803,17 @@ impl CandidateHost {
         deliver_result(true, "", false)
     }
 
-    /// `rollbackSeedSwitch(snapshot)`, and whether it rolled back. Only that flag reaches the
+    fn is_active_generation(&self, generation: u64) -> bool {
+        lock(&self.state)
+            .active
+            .as_ref()
+            .is_some_and(|cur| cur.generation == generation)
+    }
+
+    /// `rollbackSeedSwitch(tx)`, and whether it rolled back. Only that flag reaches the
     /// phone (`rolledBack`), so a failed rollback logs its error.
-    async fn roll_back(&self, snapshot: crate::identity::SeedSwitch, step: &str) -> bool {
-        match self.ctx.rollback_seed_switch(snapshot).await {
+    async fn roll_back(&self, tx: SeedSwitchTx, step: &str) -> bool {
+        match self.ctx.rollback_seed_switch(tx).await {
             Ok(()) => true,
             Err(error) => {
                 crate::relay::log(
