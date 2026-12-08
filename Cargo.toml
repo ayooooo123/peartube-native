@@ -84,12 +84,6 @@ tokio = { version = "1", features = ["test-util"] }
 
 [workspace]
 members = ["ffi"]
-exclude = [
-  "crates/shims/librqbit-sha1-wrapper",
-  "crates/shims/librqbit-upnp",
-  "crates/shims/reqwest",
-  "crates/shims/regex",
-]
 
 [workspace.lints.clippy]
 todo = "deny"
@@ -136,12 +130,6 @@ hypercore-rs.opt-level = 3
 peeroxide = { path = "../peeroxide/peeroxide" }
 peeroxide-dht = { path = "../peeroxide/peeroxide-dht" }
 libudx = { path = "../peeroxide/libudx" }
-# Slim drop-ins for librqbit transitive bloat: reuse peartube-native's ring/sha2/hyper-rustls
-# instead of shipping duplicate aws-lc-rs, reqwest, rustls-platform-verifier, upnp, and regex.
-librqbit-sha1-wrapper = { path = "crates/shims/librqbit-sha1-wrapper" }
-librqbit-upnp = { path = "crates/shims/librqbit-upnp" }
-reqwest = { path = "crates/shims/reqwest" }
-regex = { path = "crates/shims/regex" }
 
 [patch."https://github.com/ayooooo123/compact-encoding-rs"]
 compact-encoding-rs = { path = "../compact-encoding-rs" }
