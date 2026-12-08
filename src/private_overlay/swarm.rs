@@ -192,28 +192,37 @@ impl TopicSession {
         }
         let unregister = {
             let mut topics = state.swarm.topics.lock().unwrap_or_else(|e| e.into_inner());
-            let mut roles = state.entry.roles.lock().unwrap_or_else(|e| e.into_inner());
-            roles.sessions = roles.sessions.saturating_sub(1);
+            let mut ts = state.entry.state.lock().unwrap_or_else(|e| e.into_inner());
+            ts.sessions = ts.sessions.saturating_sub(1);
             if state.is_server {
-                roles.servers = roles.servers.saturating_sub(1);
+                ts.servers = ts.servers.saturating_sub(1);
             }
             if state.is_client {
-                roles.clients = roles.clients.saturating_sub(1);
+                ts.clients = ts.clients.saturating_sub(1);
             }
-            if roles.sessions == 0 {
-                if topics
+            if ts.sessions == 0
+                && topics
                     .get(&state.entry.topic)
                     .is_some_and(|current| Arc::ptr_eq(current, &state.entry))
-                {
-                    topics.remove(&state.entry.topic);
-                }
-                true
+            {
+                topics.remove(&state.entry.topic);
+            }
+            if ts.servers == 0 {
+                let old_slot = ts.slot_id;
+                let old_last = ts.last.take();
+                // Rotate generation and slot_id atomically so a concurrent server rejoin publishes
+                // a fresh slot that this teardown cannot unregister.
+                ts.server_gen = ts.server_gen.wrapping_add(1);
+                ts.slot_id = rand_bytes();
+                old_last.map(|last| (old_slot, last))
             } else {
-                roles.servers == 0
+                None
             }
         };
-        if unregister {
-            state.swarm.unregister_topic_rv(&state.entry);
+        if let Some((slot_id, last)) = unregister {
+            state
+                .swarm
+                .unregister_topic_slot(&state.entry.topic, slot_id, last);
         }
     }
 }
@@ -324,31 +333,70 @@ impl Source {
 /// session is on it, each poll looks the topic up there and dials the cards it finds.
 struct TopicEntry {
     topic: [u8; 32],
-    slot_id: [u8; 16],
     /// Taken after the swarm's `topics` lock when both are held.
-    roles: Mutex<TopicRoles>,
-    last: Mutex<Option<SourceStamp>>,
+    state: Mutex<TopicState>,
 }
 
-/// How many live sessions are on one topic, and in which roles.
+/// How many live sessions are on one topic, in which roles, and the active server slot generation.
+struct TopicState {
+    sessions: usize,
+    servers: usize,
+    clients: usize,
+    server_gen: u64,
+    slot_id: [u8; 16],
+    last: Option<SourceStamp>,
+}
+
+/// Snapshot of the session role counts on one topic.
 #[derive(Clone, Copy, Default)]
 struct TopicRoles {
-    sessions: usize,
     servers: usize,
     clients: usize,
 }
 
+/// Atomic snapshot of one topic's active server generation and stamp for `ensure_guards_and_publish`.
+struct TopicPublishSnapshot {
+    servers: usize,
+    server_gen: u64,
+    slot_id: [u8; 16],
+    stamp: Option<(String, [u8; 32], [u8; 32], u64)>,
+}
+
 impl TopicEntry {
-    fn roles(&self) -> TopicRoles {
-        *self.roles.lock().unwrap_or_else(|e| e.into_inner())
+    fn new(topic: [u8; 32]) -> Self {
+        Self {
+            topic,
+            state: Mutex::new(TopicState {
+                sessions: 0,
+                servers: 0,
+                clients: 0,
+                server_gen: 0,
+                slot_id: rand_bytes(),
+                last: None,
+            }),
+        }
     }
 
-    fn stamp(&self) -> Option<(String, [u8; 32], [u8; 32], u64)> {
-        self.last
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+    fn roles(&self) -> TopicRoles {
+        let ts = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        TopicRoles {
+            servers: ts.servers,
+            clients: ts.clients,
+        }
+    }
+
+    fn publish_snapshot(&self) -> TopicPublishSnapshot {
+        let ts = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let stamp = ts
+            .last
             .as_ref()
-            .map(|s| (s.epoch.clone(), s.guard, s.token, s.next_renewal_at))
+            .map(|s| (s.epoch.clone(), s.guard, s.token, s.next_renewal_at));
+        TopicPublishSnapshot {
+            servers: ts.servers,
+            server_gen: ts.server_gen,
+            slot_id: ts.slot_id,
+            stamp,
+        }
     }
 }
 
@@ -904,11 +952,17 @@ impl SwarmInner {
             }
         }
         for entry in self.topic_list() {
-            if entry.roles().servers == 0 {
+            let TopicPublishSnapshot {
+                servers,
+                server_gen,
+                slot_id,
+                stamp,
+            } = entry.publish_snapshot();
+            if servers == 0 {
                 continue;
             }
             if !need_card_renewal
-                && let Some((last_epoch, last_guard, last_token, renewal)) = entry.stamp()
+                && let Some((last_epoch, last_guard, last_token, renewal)) = stamp
                 && last_guard == primary.public_key
                 && last_epoch == epoch
                 && last_token == token
@@ -916,27 +970,22 @@ impl SwarmInner {
             {
                 continue;
             }
-            if !rv_register(
-                &primary_rpc,
-                &entry.topic,
-                &epoch,
-                entry.slot_id,
-                &cached_card,
-            )
-            .await
-            {
+            if !rv_register(&primary_rpc, &entry.topic, &epoch, slot_id, &cached_card).await {
                 continue;
             }
-            // The check and the stamp go under the lock that a session's destroy takes, so
-            // either this cycle or that destroy takes the slot back.
+            // The check and the stamp go under the locks that session destroy and rejoin take, so
+            // a stale publish never stamps a newer generation and always unregisters its own slot.
             let kept = {
                 let topics = self.topics.lock().unwrap_or_else(|e| e.into_inner());
+                let mut ts = entry.state.lock().unwrap_or_else(|e| e.into_inner());
                 let current = topics
                     .get(&entry.topic)
                     .is_some_and(|current| Arc::ptr_eq(current, &entry))
-                    && entry.roles().servers > 0;
+                    && ts.servers > 0
+                    && ts.server_gen == server_gen
+                    && ts.slot_id == slot_id;
                 if current {
-                    *entry.last.lock().unwrap_or_else(|e| e.into_inner()) = Some(SourceStamp {
+                    ts.last = Some(SourceStamp {
                         epoch: epoch.clone(),
                         guard: primary.public_key,
                         token,
@@ -946,7 +995,7 @@ impl SwarmInner {
                 current
             };
             if !kept && !primary.rpc_closed() {
-                rv_unregister(&primary_rpc, &entry.topic, &epoch, entry.slot_id);
+                rv_unregister(&primary_rpc, &entry.topic, &epoch, slot_id);
             }
         }
         // A guard may have gone during the awaits above: READY only with two still usable;
@@ -1330,13 +1379,8 @@ impl SwarmInner {
             .collect()
     }
 
-    /// `unregisterTopicRv(entry)`: takes the topic's slot back from the guard that holds it and
-    /// forgets the registration, so that the next server session registers anew.
-    fn unregister_topic_rv(&self, entry: &TopicEntry) {
-        let last = entry.last.lock().unwrap_or_else(|e| e.into_inner()).take();
-        let Some(last) = last else {
-            return;
-        };
+    /// Sends `rvUnregister` for a previously stamped topic slot generation.
+    fn unregister_topic_slot(&self, topic: &[u8; 32], slot_id: [u8; 16], last: SourceStamp) {
         let guard = self
             .guard_list()
             .into_iter()
@@ -1344,22 +1388,34 @@ impl SwarmInner {
         if let Some(guard) = guard.filter(|guard| !guard.rpc_closed())
             && let Some(rpc) = guard.rpc()
         {
-            rv_unregister(&rpc, &entry.topic, &last.epoch, entry.slot_id);
+            rv_unregister(&rpc, topic, &last.epoch, slot_id);
         }
     }
 
     /// `leave(topic)`: ends every session on `topic` and takes its slot back.
     fn leave_topic(&self, topic: &[u8; 32]) {
-        let entry = self
-            .topics
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(topic);
-        let Some(entry) = entry else {
-            return;
+        let unregister = {
+            let entry = self
+                .topics
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(topic);
+            let Some(entry) = entry else {
+                return;
+            };
+            let mut ts = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+            ts.sessions = 0;
+            ts.servers = 0;
+            ts.clients = 0;
+            let old_slot = ts.slot_id;
+            let old_last = ts.last.take();
+            ts.server_gen = ts.server_gen.wrapping_add(1);
+            ts.slot_id = rand_bytes();
+            old_last.map(|last| (entry.topic, old_slot, last))
         };
-        *entry.roles.lock().unwrap_or_else(|e| e.into_inner()) = TopicRoles::default();
-        self.unregister_topic_rv(&entry);
+        if let Some((topic, slot_id, last)) = unregister {
+            self.unregister_topic_slot(&topic, slot_id, last);
+        }
     }
 }
 
@@ -1611,23 +1667,25 @@ impl PrivateSwarm {
     pub fn join(&self, topic: [u8; 32], server: bool, client: bool) -> TopicSession {
         let entry = {
             let mut topics = self.inner.topics.lock().unwrap_or_else(|e| e.into_inner());
-            let entry = Arc::clone(topics.entry(topic).or_insert_with(|| {
-                Arc::new(TopicEntry {
-                    topic,
-                    slot_id: rand_bytes(),
-                    roles: Mutex::default(),
-                    last: Mutex::new(None),
-                })
-            }));
-            let mut roles = entry.roles.lock().unwrap_or_else(|e| e.into_inner());
-            roles.sessions += 1;
+            let entry = Arc::clone(
+                topics
+                    .entry(topic)
+                    .or_insert_with(|| Arc::new(TopicEntry::new(topic))),
+            );
+            let mut ts = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+            ts.sessions += 1;
             if server {
-                roles.servers += 1;
+                if ts.servers == 0 {
+                    ts.server_gen = ts.server_gen.wrapping_add(1);
+                    ts.slot_id = rand_bytes();
+                    ts.last = None;
+                }
+                ts.servers += 1;
             }
             if client {
-                roles.clients += 1;
+                ts.clients += 1;
             }
-            drop(roles);
+            drop(ts);
             entry
         };
         let inner = Arc::clone(&self.inner);
@@ -2247,5 +2305,68 @@ mod tests {
             assert_eq!(from_low.as_deref(), Some(&b"ping"[..]), "{order}");
             assert_eq!(from_high.as_deref(), Some(&b"pong"[..]), "{order}");
         }
+    }
+
+    #[test]
+    fn topic_entry_last_server_drop_rotates_slot_and_clears_stamp_while_client_remains() {
+        let entry = TopicEntry::new([0x33; 32]);
+        {
+            let mut ts = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+            ts.sessions = 2;
+            ts.servers = 1;
+            ts.clients = 1;
+            ts.server_gen = 1;
+            ts.last = Some(SourceStamp {
+                epoch: "100".to_owned(),
+                guard: [0x11; 32],
+                token: [0x22; 32],
+                next_renewal_at: u64::MAX,
+            });
+        }
+        let before = entry.publish_snapshot();
+        assert!(before.stamp.is_some());
+
+        // Simulate last server leaving while client remains on the topic entry.
+        let taken = {
+            let mut ts = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+            ts.sessions -= 1;
+            ts.servers -= 1;
+            assert_eq!(ts.sessions, 1);
+            assert_eq!(ts.servers, 0);
+            assert_eq!(ts.clients, 1);
+            let slot = ts.slot_id;
+            let last = ts.last.take();
+            ts.server_gen = ts.server_gen.wrapping_add(1);
+            ts.slot_id = rand_bytes();
+            (slot, last)
+        };
+        assert_eq!(taken.0, before.slot_id);
+        assert!(taken.1.is_some());
+
+        // A server rejoins immediately while the client still holds the same TopicEntry.
+        {
+            let mut ts = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+            ts.sessions += 1;
+            if ts.servers == 0 {
+                ts.server_gen = ts.server_gen.wrapping_add(1);
+                ts.slot_id = rand_bytes();
+                ts.last = None;
+            }
+            ts.servers += 1;
+        }
+        let after = entry.publish_snapshot();
+        assert_eq!(after.servers, 1);
+        assert_ne!(
+            after.server_gen, before.server_gen,
+            "server generation must advance on rejoin"
+        );
+        assert_ne!(
+            after.slot_id, before.slot_id,
+            "slot_id must rotate so old unregister cannot remove new registration"
+        );
+        assert!(
+            after.stamp.is_none(),
+            "rejoined server must not see the previous server's stamp"
+        );
     }
 }

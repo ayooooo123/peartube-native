@@ -475,8 +475,11 @@ where
     last_default_folder: Option<String>,
     cast_storage: Option<String>,
     cast_peer_storage: Option<String>,
+    /// Actual peer store opened by `open_receiver_node`, carried forward for cross-store migration.
+    last_receiver_storage: Option<String>,
     legacy_external_storage_dirs: Vec<String>,
     last_external_migration_error: Option<String>,
+    migrate_task: Option<tokio::task::JoinHandle<()>>,
     node_owner: Option<Owner>,
     api_url: Option<String>,
     lan_wanted: bool,
@@ -539,8 +542,10 @@ where
             last_default_folder: None,
             cast_storage: None,
             cast_peer_storage: None,
+            last_receiver_storage: None,
             legacy_external_storage_dirs: Vec::new(),
             last_external_migration_error: None,
+            migrate_task: None,
             node_owner: None,
             api_url: None,
             lan_wanted: false,
@@ -1079,6 +1084,7 @@ where
         let peer_dir = factory
             .peer_storage(self.cast_peer_storage.as_deref(), &storage)
             .await;
+        self.last_receiver_storage = Some(peer_dir.clone());
         factory.reclaim(&peer_dir);
         let budget =
             receiver_memory_bytes(&std::fs::read_to_string("/proc/meminfo").unwrap_or_default());
@@ -1218,6 +1224,9 @@ where
 
     /// The old swarm's listener goes first: closing it fires an update per connection.
     async fn close_worker(&mut self) {
+        if let Some(task) = self.migrate_task.take() {
+            task.abort();
+        }
         let update_timer = self.update_timer.take();
         self.cancel(update_timer);
         let node = self.node();
@@ -1393,11 +1402,115 @@ where
         self.lan_wanted = options.lan;
         self.move_lan().await;
         self.start_loopback_api(node.clone(), true).await?;
+        let has_linked_identity = master_seed.is_some()
+            || options.tracker.is_some()
+            || options.mnemonic.is_some()
+            || found;
+        if !guest && !node.vault_status().await.locked {
+            let auto_dirs = self.start_auto_migrate_dirs(
+                &storage,
+                options.tracker.is_some(),
+                has_linked_identity,
+            );
+            self.schedule_auto_migrate(&node, auto_dirs);
+        }
         let discovered = node
             .discovered_sources()
             .await
             .map_err(|error| error.to_string())?;
         Ok(self.report(discovered).await)
+    }
+
+    fn schedule_auto_migrate(&mut self, node: &Arc<N>, auto_dirs: Vec<String>) {
+        if auto_dirs.is_empty() {
+            return;
+        }
+        if let Some(prev) = self.migrate_task.take() {
+            prev.abort();
+        }
+        let shared = Arc::clone(&self.shared);
+        let running_node = Arc::clone(node);
+        let changes = self.changes.clone();
+        self.migrate_task = Some(tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+            let mut onchange = running_node.onchange();
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+            loop {
+                let still_current = lock(&shared.node)
+                    .as_ref()
+                    .is_some_and(|cur| Arc::ptr_eq(cur, &running_node));
+                if !still_current || running_node.closing() {
+                    return;
+                }
+                if let Ok(res) = running_node
+                    .migrate_local_library(MigrateOptions {
+                        legacy_dirs: auto_dirs.clone(),
+                        cleanup_ghosts: true,
+                        force: false,
+                    })
+                    .await
+                    && (res.migrated > 0 || !res.cleaned_sources.is_empty())
+                {
+                    let _ = changes.send(());
+                }
+                let primary = running_node.status().await.channel;
+                let marker = format!(".migrated-to-{}", primary.get(..16).unwrap_or(&primary));
+                let pending = !primary.is_empty()
+                    && auto_dirs.iter().any(|dir| {
+                        let path = std::path::Path::new(dir);
+                        path.join("corestore").exists() && !path.join(&marker).exists()
+                    });
+                if !pending {
+                    return;
+                }
+                let Some(rem) = deadline.checked_duration_since(tokio::time::Instant::now()) else {
+                    return;
+                };
+                match tokio::time::timeout(rem, onchange.changed()).await {
+                    Ok(Ok(())) => {}
+                    _ => return,
+                }
+            }
+        }));
+    }
+
+    /// Distinct legacy stores eligible for automatic post-start migration (`worklet/worker.js`
+    /// plus a distinct receiver store carried over from guest mode).
+    fn start_auto_migrate_dirs(
+        &self,
+        storage: &str,
+        has_tracker: bool,
+        has_linked_identity: bool,
+    ) -> Vec<String> {
+        let mut dirs = Vec::new();
+        let mut push_dir = |candidate: String| {
+            if !candidate.is_empty()
+                && candidate != storage
+                && !dirs.contains(&candidate)
+                && std::path::Path::new(&candidate).join("corestore").exists()
+            {
+                dirs.push(candidate);
+            }
+        };
+        if has_tracker
+            && let (Some(trackers_dir), Some(default_folder)) = (
+                self.last_trackers_dir.as_deref(),
+                self.last_default_folder
+                    .as_deref()
+                    .filter(|folder| *folder != "."),
+            )
+        {
+            push_dir(app_settings::join(trackers_dir, default_folder));
+        }
+        if has_linked_identity {
+            if let Some(recv) = self.last_receiver_storage.as_deref() {
+                push_dir(recv.to_owned());
+            }
+            if let Some(peer) = self.cast_peer_storage.as_deref() {
+                push_dir(peer.to_owned());
+            }
+        }
+        dirs
     }
 
     /// `normalizeSettings`: the settings form as `settings.json` stores it.
@@ -1751,6 +1864,20 @@ where
             for folder in ["default", "channels-v2", "linked"] {
                 legacy_dirs.push(app_settings::join(trackers_dir, folder));
             }
+        }
+        if let Some(recv) = self
+            .last_receiver_storage
+            .as_deref()
+            .filter(|dir| !dir.is_empty())
+        {
+            legacy_dirs.push(recv.to_owned());
+        }
+        if let Some(peer) = self
+            .cast_peer_storage
+            .as_deref()
+            .filter(|dir| !dir.is_empty())
+        {
+            legacy_dirs.push(peer.to_owned());
         }
         let res = node
             .migrate_local_library(MigrateOptions {

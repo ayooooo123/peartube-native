@@ -187,16 +187,24 @@ pub(super) struct CandidateHost {
     ctx: Arc<dyn PairHost>,
     hooks: PairHooks,
     state: Mutex<HostState>,
+    peer_closes: tokio::sync::watch::Sender<u64>,
 }
 
 impl CandidateHost {
     pub(super) fn create(ctx: Arc<dyn PairHost>, hooks: PairHooks) -> Arc<Self> {
+        let (peer_closes, _) = tokio::sync::watch::channel(0u64);
         Arc::new_cyclic(|weak| Self {
             weak: weak.clone(),
             ctx,
             hooks,
             state: Mutex::new(HostState::default()),
+            peer_closes,
         })
+    }
+
+    /// Fires strictly after each peer control-channel close callback finishes running.
+    pub(super) fn on_peer_close_signal(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.peer_closes.subscribe()
     }
 
     /// `start({ ttlMs, revealTimeoutMs, deviceName, verifyLink })`: a new QR session; it ends
@@ -434,6 +442,7 @@ impl CandidateHost {
         if let Some(generation) = self.idle_peer_session(conn_id) {
             self.fail_active(generation, "disconnected", "connection", false, false);
         }
+        self.peer_closes.send_modify(|n| *n = n.wrapping_add(1));
     }
 
     fn on_remote_result(&self, conn_id: u64, res: PairCandidateResult) {

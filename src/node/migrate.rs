@@ -1,29 +1,34 @@
 //! The local-library migrator (`createMigrator`, `src/node/migrate.js`). After a device founds or
 //! links an account, the videos it published under a previous channel of the same store (the
 //! TV's `channel:guest`, the legacy `tracker` channel, or a channel it founded) move into the
-//! running channel with no byte copied, and that channel's ghost source goes.
-//!
-//! Not ported: the copy from a separate legacy storage folder (`migrateLegacyDir`). A legacy folder
-//! that still holds a store fails the call with the folder's name, after the same-store part ran.
+//! running channel with no byte copied, videos in distinct legacy storage folders are streamed and
+//! verified into the running store, and those channels' ghost sources go.
 
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use corestore::{Corestore, GetOptions as StoreGetOptions};
 use futures_util::FutureExt;
 use futures_util::future::{BoxFuture, Shared as SharedRun};
+use hypercore::Session;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use tokio::io::{AsyncRead, AsyncWriteExt};
 
+use super::PutSource;
 use super::account::probe_local;
-use super::blobs::announce_from_op;
+use super::api::{Blob, PutMeta};
+use super::blobs::{BlobsError, announce_from_op};
 use super::channel::{Channel, read_channel_announces};
 use super::core::Shared;
 use super::meta_helpers::parse_hex32;
 use crate::app_settings::js_truthy;
-use crate::protocol::hex_encode;
+use crate::protocol::{hex_encode, is_hex64};
+use crate::vault::VaultManager;
 
 /// `migrateLocalLibrary(opts)`: `legacyDirs` are storage folders of older installs.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -113,47 +118,60 @@ async fn run_migration(shared: &Shared, opts: MigrateOptions) -> Result<MigrateR
     });
     let mut migrated: Vec<[u8; 32]> = Vec::new();
     let mut unread: Vec<String> = Vec::new();
-    let (zero_copy, skipped) =
+    let (zero_copy, mut skipped) =
         migrate_same_store(shared, channel, &mut existing, &mut migrated, &mut unread).await?;
 
     let primary = channel.primary_key();
-    let legacy = if closing(shared) {
-        Vec::new()
-    } else {
-        legacy_dirs_needing_copy(
+    let mut copied = 0u64;
+    if !closing(shared) {
+        let legacy = legacy_dirs_needing_copy(
             shared.storage.path(),
             &primary,
             &opts.legacy_dirs,
             opts.force,
-        )
-    };
+        );
+        for dir in legacy {
+            if closing(shared) {
+                break;
+            }
+            if let Ok((dir_copied, dir_skipped)) = migrate_legacy_dir(
+                shared,
+                channel,
+                Path::new(&dir),
+                &mut existing,
+                &mut migrated,
+                opts.force,
+            )
+            .await
+            {
+                copied += dir_copied;
+                skipped += dir_skipped;
+            }
+        }
+    }
     let cleaned_sources = if opts.cleanup_ghosts {
         cleanup_ghost_sources(shared, &primary, &migrated).await
     } else {
         Vec::new()
     };
-    if zero_copy > 0 || !cleaned_sources.is_empty() {
+    let migrated_total = zero_copy + copied;
+    if migrated_total > 0 || !cleaned_sources.is_empty() {
         shared.changed();
     }
-    if !unread.is_empty() || !legacy.is_empty() {
-        let mut parts: Vec<String> = unread
+    if !unread.is_empty() {
+        let parts: Vec<String> = unread
             .iter()
             .map(|key| format!("channel {key} could not be read"))
             .collect();
-        parts.extend(
-            legacy.iter().map(|dir| {
-                format!("legacy folder {dir} needs a copy, which this node cannot make")
-            }),
-        );
         return Err(format!(
-            "Library migration is incomplete ({zero_copy} moved, {skipped} skipped): {}",
+            "Library migration is incomplete ({migrated_total} moved, {skipped} skipped): {}",
             parts.join("; ")
         ));
     }
     Ok(MigrateResult {
-        migrated: zero_copy,
+        migrated: migrated_total,
         zero_copy,
-        copied: 0,
+        copied,
         skipped,
         cleaned_sources,
     })
@@ -348,6 +366,294 @@ fn legacy_dirs_needing_copy(
         }
     }
     out
+}
+
+fn read_founded_from_dir(dir: &Path) -> String {
+    if let Ok(raw) = std::fs::read_to_string(dir.join("identity.json"))
+        && let Ok(parsed) = serde_json::from_str::<Value>(&raw)
+        && let Some(founded) = parsed.get("founded").and_then(Value::as_str)
+        && is_hex64(founded)
+    {
+        return founded.to_lowercase();
+    }
+    if let Some(meta) = VaultManager::new(dir).metadata()
+        && is_hex64(&meta.founded)
+    {
+        return meta.founded.to_lowercase();
+    }
+    String::new()
+}
+
+fn has_whole_blob(core: &Session, blob: &Blob) -> bool {
+    if core.length() == 0 || blob.block_length == 0 {
+        return false;
+    }
+    let Some(end) = blob.block_offset.checked_add(blob.block_length) else {
+        return false;
+    };
+    if end > core.length() {
+        return false;
+    }
+    (blob.block_offset..end).all(|index| core.has(index))
+}
+
+struct LegacyCoreSource {
+    core: Arc<Session>,
+    blob: Blob,
+    closing: Arc<AtomicBool>,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for LegacyCoreSource {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+impl PutSource for LegacyCoreSource {
+    type Error = BlobsError;
+
+    async fn open(
+        &mut self,
+        _offset: u64,
+        _meta: &mut PutMeta,
+    ) -> Result<Pin<Box<dyn AsyncRead + Send>>, Self::Error> {
+        let (reader, mut writer) = tokio::io::duplex(1024 * 1024);
+        let core = Arc::clone(&self.core);
+        let blob = self.blob.clone();
+        let closing = Arc::clone(&self.closing);
+        self.task = Some(tokio::spawn(async move {
+            let start = blob.block_offset;
+            let Some(end) = start.checked_add(blob.block_length) else {
+                return;
+            };
+            let mut index = start;
+            'outer: while index < end {
+                if closing.load(Ordering::Acquire) {
+                    return;
+                }
+                let batch_end = end.min(index + 32);
+                for i in index..batch_end {
+                    let block = core
+                        .get(
+                            i,
+                            hypercore::GetOptions {
+                                wait: false,
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                        .ok()
+                        .flatten();
+                    let Some(block) = block else { break 'outer };
+                    if writer.write_all(&block).await.is_err() {
+                        break 'outer;
+                    }
+                }
+                index = batch_end;
+            }
+            let _ = writer.shutdown().await;
+        }));
+        Ok(Box::pin(reader))
+    }
+
+    fn on_data(&mut self, _bytes: u64) {}
+
+    fn on_hash_state(&mut self, _state: &[u8], _bytes: u64) {}
+}
+
+async fn copy_entry_from_legacy_store(
+    shared: &Shared,
+    channel: &Channel,
+    old_store: &Corestore,
+    op: &Value,
+) -> Result<bool, String> {
+    let (Some(blobs), Some(net)) = (shared.blobs.get(), shared.net.get()) else {
+        return Err("Node is not open".to_owned());
+    };
+    let Some(entry) = announce_from_op(op) else {
+        return Ok(false);
+    };
+    let Some(blob_key) = parse_hex32(&entry.blobs) else {
+        return Ok(false);
+    };
+    let mut opts = StoreGetOptions::key(blob_key);
+    opts.inactive = true;
+    let core = Arc::new(
+        old_store
+            .get(opts)
+            .await
+            .map_err(|error| error.to_string())?,
+    );
+    if !has_whole_blob(&core, &entry.blob) {
+        core.close();
+        return Ok(false);
+    }
+    let mut extra = Map::new();
+    if let Some(music) = op.get("music").filter(|music| js_truthy(music)) {
+        extra.insert("music".to_owned(), music.clone());
+    }
+    let meta = PutMeta {
+        id: entry.id.clone(),
+        title: entry.title.clone(),
+        private_entry: None,
+        epoch: None,
+        store: None,
+        expected_size: Some(Some(entry.size)),
+        extra,
+    };
+    let source = LegacyCoreSource {
+        core: Arc::clone(&core),
+        blob: entry.blob,
+        closing: Arc::clone(&shared.closing),
+        task: None,
+    };
+    let put_res = blobs.put(meta, source).await;
+    core.close();
+    let new_op = put_res.map_err(|error| error.to_string())?;
+    if !entry.sha256.is_empty() && new_op.sha256 != entry.sha256 {
+        if let Some(new_key) = parse_hex32(&new_op.blobs) {
+            net.leave_content(&new_key);
+            let mut bad_opts = StoreGetOptions::key(new_key);
+            bad_opts.inactive = true;
+            if let Ok(bad) = shared.storage.store().get(bad_opts).await {
+                let disc = *bad.discovery_key();
+                bad.close();
+                let _ = shared.storage.store().purge(&disc).await;
+            }
+        }
+        return Ok(false);
+    }
+    let new_value = serde_json::to_value(&new_op).map_err(|error| error.to_string())?;
+    let before = channel.local_length();
+    channel
+        .append(new_value)
+        .await
+        .map_err(|error| error.to_string())?;
+    if channel.local_length() <= before {
+        return Err("Library migration stopped: a copied entry did not land".to_owned());
+    }
+    Ok(true)
+}
+
+async fn copy_channel_ops(
+    shared: &Shared,
+    channel: &Channel,
+    old_store: &Corestore,
+    ops: &[Value],
+    existing: &mut HashSet<String>,
+) -> (u64, u64, bool) {
+    let mut copied = 0u64;
+    let mut skipped = 0u64;
+    let mut had_failure = false;
+    for op in ops {
+        if closing(shared) {
+            break;
+        }
+        let fingerprint = entry_fingerprint(op);
+        if existing.contains(&fingerprint) || op.get("wrappedKey").is_some_and(js_truthy) {
+            skipped += 1;
+            continue;
+        }
+        match copy_entry_from_legacy_store(shared, channel, old_store, op).await {
+            Ok(true) => {
+                existing.insert(fingerprint);
+                copied += 1;
+            }
+            Ok(false) => skipped += 1,
+            Err(_) => {
+                had_failure = true;
+                skipped += 1;
+            }
+        }
+    }
+    (copied, skipped, had_failure)
+}
+
+/// `migrateLegacyDir`: copies locally held public videos from a distinct legacy storage folder
+/// into the running store and channel, then writes `.migrated-to-<primary[0..16]>` on clean run.
+async fn migrate_legacy_dir(
+    shared: &Shared,
+    channel: &Channel,
+    legacy_dir: &Path,
+    existing: &mut HashSet<String>,
+    migrated: &mut Vec<[u8; 32]>,
+    force: bool,
+) -> Result<(u64, u64), String> {
+    let primary = channel.primary_key();
+    let marker = legacy_dir.join(format!(
+        ".migrated-to-{}",
+        primary.get(..16).unwrap_or(&primary)
+    ));
+    if !force && marker.exists() {
+        return Ok((0, 0));
+    }
+    let cs_dir = legacy_dir.join("corestore");
+    if !cs_dir.exists() {
+        return Ok((0, 0));
+    }
+    let founded = read_founded_from_dir(legacy_dir);
+    let old_store = Corestore::open_with_options(
+        &cs_dir,
+        hypercore::storage::StoreOptions {
+            wal: !shared.storage.worklet(),
+            ..Default::default()
+        },
+    )
+    .map_err(|error| error.to_string())?;
+
+    let mut copied = 0u64;
+    let mut skipped = 0u64;
+    let mut had_failure = false;
+    let candidates = discover_candidate_channels(&old_store, &founded, &primary).await;
+    match candidates {
+        Ok(candidates) => {
+            for (ns, key) in candidates {
+                if closing(shared) {
+                    break;
+                }
+                let Ok(ops) = read_channel_announces(&old_store.namespace(&ns), key).await else {
+                    had_failure = true;
+                    continue;
+                };
+                migrated.push(key);
+                let (c, s, failed) =
+                    copy_channel_ops(shared, channel, &old_store, &ops, existing).await;
+                copied += c;
+                skipped += s;
+                if failed {
+                    had_failure = true;
+                }
+            }
+        }
+        Err(_) => {
+            had_failure = true;
+        }
+    }
+    old_store.close().await;
+
+    if !closing(shared) && !had_failure {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let payload = serde_json::json!({
+            "to": primary,
+            "at": now_ms,
+            "copied": copied,
+        });
+        if let Ok(bytes) = serde_json::to_vec(&payload) {
+            let _ = std::fs::write(&marker, bytes);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(0o600));
+            }
+        }
+    }
+    Ok((copied, skipped))
 }
 
 /// `cleanupGhostSources`: the followed source and the account's `source:<key>` record of every

@@ -21,6 +21,7 @@ use hyper::{Method, Request};
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::TokioExecutor;
+use peartube_native::backend::Backend;
 use peartube_native::control_channel::{
     Control, ControlHandlers, RequestFuture, Spec, open_channel, serve_channel,
 };
@@ -62,8 +63,6 @@ const WAIT: Duration = Duration::from_secs(90);
 /// The longest wait for one hand-made request on the pairing channel.
 const CALL: Duration = Duration::from_secs(10);
 const POLL: Duration = Duration::from_millis(100);
-/// Time for a closed pairing channel to reach the TV before the next session starts.
-const SETTLE: Duration = Duration::from_millis(300);
 
 const OP_OFFER: u64 = 0;
 const OP_REVEAL: u64 = 1;
@@ -280,6 +279,28 @@ async fn open_candidate(conn: &ConnectionHandle) -> Control {
             .await
             .ok()
     )
+}
+
+/// Closes the hand-driven candidate control channel and waits for both the local mux and the
+/// TV's `on_peer_close` callback to finish before the next attempt opens a channel.
+async fn close_candidate_and_wait(
+    ctrl: &Control,
+    conn: &ConnectionHandle,
+    peer_close_rx: &mut tokio::sync::watch::Receiver<u64>,
+    before_close: u64,
+) {
+    ctrl.close();
+    tokio::time::timeout(CALL, ctrl.closed())
+        .await
+        .expect("local candidate control channel closed");
+    tokio::time::timeout(CALL, peer_close_rx.wait_for(|&count| count > before_close))
+        .await
+        .expect("TV peer close callback ran")
+        .expect("TV peer close watch open");
+    wait_until!(
+        "candidate protocol channel detached from phone mux",
+        !conn.mux().is_opened(CANDIDATE.protocol.name, None)
+    );
 }
 
 /// One candidate session as a hand-driven phone sees it: the QR's secrets and both keys.
@@ -550,17 +571,45 @@ async fn a_guest_tv_founds_a_channel_and_keeps_its_videos() {
     assert!(matches!(status, 200 | 206), "stream status {status}");
     assert_eq!(body, clip, "the moved video still plays");
 
-    // This node cannot copy a legacy folder: the run says so instead of reporting success.
+    // A distinct legacy folder with its own guest media copies into the founded channel.
     let legacy = tempfile::tempdir().expect("legacy dir");
-    std::fs::create_dir(legacy.path().join("corestore")).expect("legacy store");
-    let refused = founded
+    let legacy_clip: &[u8] = b"legacy-folder-guest-clip-bytes";
+    {
+        let old_guest = guest(legacy.path(), &offline).await;
+        publish(
+            &old_guest,
+            "imdb:tt0000902",
+            "Legacy Guest Clip",
+            legacy_clip,
+        )
+        .await;
+        old_guest.close().await.expect("close legacy guest");
+    }
+    let copied = founded
         .migrate_local_library(MigrateOptions {
             legacy_dirs: vec![storage(legacy.path())],
             ..MigrateOptions::default()
         })
         .await
-        .expect_err("a legacy copy is not ported");
-    assert!(refused.contains("needs a copy"), "{refused}");
+        .expect("cross-store legacy copy succeeds");
+    assert_eq!(copied.migrated, 1, "{copied:?}");
+    assert_eq!(copied.copied, 1, "{copied:?}");
+    assert_eq!(copied.zero_copy, 0, "{copied:?}");
+    let legacy_rows = wait_for!(
+        "the copied legacy video in the founded channel",
+        founded
+            .search(Some("imdb:tt0000902"), SearchOptions::default())
+            .await
+            .ok()
+            .filter(|rows| rows.len() == 1)
+    );
+    assert_eq!(legacy_rows[0].title, "Legacy Guest Clip");
+    let (legacy_status, legacy_body) = fetch(&legacy_rows[0].stream_url).await;
+    assert!(
+        matches!(legacy_status, 200 | 206),
+        "legacy stream status {legacy_status}"
+    );
+    assert_eq!(legacy_body, legacy_clip, "the copied legacy video plays");
     founded.close().await.expect("close founded");
 }
 
@@ -1241,6 +1290,7 @@ async fn the_tv_refuses_bad_offers_reveals_and_delivers_before_any_switch() {
     let identity_file = tv_dir.path().join("identity.json");
     let old_identity = std::fs::read(&identity_file).expect("identity.json");
     let events = record_events(&tv);
+    let mut peer_close_rx = tv.on_pair_peer_close();
     let owner_pub = parse_hex32(&phone.peer_key()).expect("phone key");
     let conn = connection(&phone, &tv.peer_key()).await;
 
@@ -1251,6 +1301,7 @@ async fn the_tv_refuses_bad_offers_reveals_and_delivers_before_any_switch() {
         .await
         .expect("start");
     let session = RawSession::new(&qr_of(&started), owner_pub);
+    let before_close = *peer_close_rx.borrow_and_update();
     let ctrl = open_candidate(&conn).await;
     let nonce_o: [u8; 32] = rand::random();
     let commit = compute_pair_nonce_commit(&nonce_o);
@@ -1361,8 +1412,7 @@ async fn the_tv_refuses_bad_offers_reveals_and_delivers_before_any_switch() {
         std::fs::read(&identity_file).expect("identity.json"),
         old_identity
     );
-    ctrl.close();
-    tokio::time::sleep(SETTLE).await;
+    close_candidate_and_wait(&ctrl, &conn, &mut peer_close_rx, before_close).await;
 
     // Test 10b: an accepted offer that never reveals ends at the reveal timeout.
     let started = tv
@@ -1373,6 +1423,7 @@ async fn the_tv_refuses_bad_offers_reveals_and_delivers_before_any_switch() {
         .await
         .expect("start");
     let session = RawSession::new(&qr_of(&started), owner_pub);
+    let before_close = *peer_close_rx.borrow_and_update();
     let ctrl = open_candidate(&conn).await;
     let ack = offer(&ctrl, session.offer(&rand::random(), "Slow Phone"))
         .await
@@ -1388,12 +1439,12 @@ async fn the_tv_refuses_bad_offers_reveals_and_delivers_before_any_switch() {
             .iter()
             .any(|event| event["reason"] == "reveal_timeout")
     );
-    ctrl.close();
-    tokio::time::sleep(SETTLE).await;
+    close_candidate_and_wait(&ctrl, &conn, &mut peer_close_rx, before_close).await;
 
     // Test 10c: after a good reveal, a sealed vault over the cap ends the session.
     let started = tv.pair_start(candidate("Caps TV")).await.expect("start");
     let session = RawSession::new(&qr_of(&started), owner_pub);
+    let before_close = *peer_close_rx.borrow_and_update();
     let ctrl = open_candidate(&conn).await;
     let nonce_o: [u8; 32] = rand::random();
     let ack = offer(&ctrl, session.offer(&nonce_o, "Owner Phone"))
@@ -1436,8 +1487,7 @@ async fn the_tv_refuses_bad_offers_reveals_and_delivers_before_any_switch() {
         })
     );
     assert!(!tv.pair_status().await.active);
-    ctrl.close();
-    tokio::time::sleep(SETTLE).await;
+    close_candidate_and_wait(&ctrl, &conn, &mut peer_close_rx, before_close).await;
 
     // Test 9: a second valid offer ends the session.
     let started = tv
@@ -1445,6 +1495,7 @@ async fn the_tv_refuses_bad_offers_reveals_and_delivers_before_any_switch() {
         .await
         .expect("start");
     let session = RawSession::new(&qr_of(&started), owner_pub);
+    let before_close = *peer_close_rx.borrow_and_update();
     let ctrl = open_candidate(&conn).await;
     let first = offer(&ctrl, session.offer(&rand::random(), "Phone 1"))
         .await
@@ -1468,8 +1519,7 @@ async fn the_tv_refuses_bad_offers_reveals_and_delivers_before_any_switch() {
             .iter()
             .any(|event| event["reason"] == "offer_limit_exceeded")
     );
-    ctrl.close();
-    tokio::time::sleep(SETTLE).await;
+    close_candidate_and_wait(&ctrl, &conn, &mut peer_close_rx, before_close).await;
 
     // Test 4's limit: four bad MACs leave the session up, and the fifth ends it.
     let started = tv
@@ -1477,6 +1527,7 @@ async fn the_tv_refuses_bad_offers_reveals_and_delivers_before_any_switch() {
         .await
         .expect("start");
     let session = RawSession::new(&qr_of(&started), owner_pub);
+    let before_close = *peer_close_rx.borrow_and_update();
     let ctrl = open_candidate(&conn).await;
     for attempt in 1..=5 {
         let mut tampered = session.offer(&rand::random(), "Tampered");
@@ -1495,8 +1546,7 @@ async fn the_tv_refuses_bad_offers_reveals_and_delivers_before_any_switch() {
             .iter()
             .any(|event| event["reason"] == "auth_failed" && event["step"] == "offer")
     );
-    ctrl.close();
-    tokio::time::sleep(SETTLE).await;
+    close_candidate_and_wait(&ctrl, &conn, &mut peer_close_rx, before_close).await;
 
     // Test 7a: a vault for another channel fails before the TV switches its seed.
     let started = tv
@@ -1504,6 +1554,7 @@ async fn the_tv_refuses_bad_offers_reveals_and_delivers_before_any_switch() {
         .await
         .expect("start");
     let session = RawSession::new(&qr_of(&started), owner_pub);
+    let before_close = *peer_close_rx.borrow_and_update();
     let ctrl = open_candidate(&conn).await;
     let nonce_o: [u8; 32] = rand::random();
     let ack = offer(&ctrl, session.offer(&nonce_o, "Owner Phone"))
@@ -1542,8 +1593,7 @@ async fn the_tv_refuses_bad_offers_reveals_and_delivers_before_any_switch() {
         std::fs::read(&identity_file).expect("identity.json"),
         old_identity
     );
-    ctrl.close();
-    tokio::time::sleep(SETTLE).await;
+    close_candidate_and_wait(&ctrl, &conn, &mut peer_close_rx, before_close).await;
 
     // Test 10d: a TV that answers with a 129-byte name. The phone refuses it before the MAC.
     let tv_side = existing_connection(&tv, &phone.peer_key()).await;
@@ -1596,37 +1646,50 @@ async fn the_tv_refuses_bad_offers_reveals_and_delivers_before_any_switch() {
 async fn drop_mid_deliver(bootstrap: &Value, phone: &Arc<CoreNode>, verify_passes: bool) {
     let tv_dir = tempfile::tempdir().expect("tv dir");
     let tv = guest(tv_dir.path(), bootstrap).await;
-    let events = record_events(&tv);
+    let mut event_rx = tv.on_pair_event();
+    let peer_close_rx = tv.on_pair_peer_close();
     let verified = Arc::new(AtomicBool::new(false));
     let dropped = Arc::new(AtomicBool::new(false));
+    let active_after_close = Arc::new(AtomicBool::new(false));
     let check = {
         let tv = Arc::downgrade(&tv);
         let phone_key = phone.peer_key();
         let verified = Arc::clone(&verified);
         let dropped = Arc::clone(&dropped);
+        let active_after_close = Arc::clone(&active_after_close);
+        let peer_close_rx = Arc::new(tokio::sync::Mutex::new(peer_close_rx));
         verify_link(move || {
             let tv = tv.clone();
             let phone_key = phone_key.clone();
             let verified = Arc::clone(&verified);
             let dropped = Arc::clone(&dropped);
+            let active_after_close = Arc::clone(&active_after_close);
+            let peer_close_rx = Arc::clone(&peer_close_rx);
             async move {
                 if let Some(tv) = tv.upgrade() {
+                    let mut rx = peer_close_rx.lock().await;
+                    let before_close = *rx.borrow_and_update();
                     for conn in tv.net().connections() {
                         if conn.remote_public_key() == phone_key {
                             // `close()` only takes a public connection off the list; destroying
                             // its mux ends the stream, as the app's `sa.destroy()` does.
                             conn.close();
                             conn.mux().destroy();
-                            if tokio::time::timeout(Duration::from_secs(5), conn.mux().closed())
+                            tokio::time::timeout(Duration::from_secs(5), conn.mux().closed())
                                 .await
-                                .is_ok()
-                            {
-                                dropped.store(true, Ordering::Release);
-                            }
+                                .expect("mux closed mid-deliver");
                         }
                     }
+                    // Wait for `CandidateHost::on_peer_close` itself to run while `delivering` is
+                    // still true; removing `!cur.delivering` fails both this active check and the
+                    // terminal event assertion below.
+                    tokio::time::timeout(CALL, rx.wait_for(|&count| count > before_close))
+                        .await
+                        .expect("TV on_peer_close callback ran during verifyLink")
+                        .expect("peer close watch open");
+                    dropped.store(true, Ordering::Release);
+                    active_after_close.store(tv.pair_status().await.active, Ordering::Release);
                 }
-                tokio::time::sleep(POLL).await;
                 verified.store(true, Ordering::Release);
                 if verify_passes {
                     Ok(())
@@ -1659,6 +1722,19 @@ async fn drop_mid_deliver(bootstrap: &Value, phone: &Arc<CoreNode>, verify_passe
         let request_id = accepted.request_id.clone();
         tokio::spawn(async move { phone.pair_approve(&request_id).await })
     };
+    let observed_terminal = tokio::time::timeout(WAIT, async {
+        loop {
+            match event_rx.recv().await {
+                Ok(ev) if ev["type"] == "linked" || ev["type"] == "failed" => break ev,
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                    panic!("pair event stream closed before terminal event");
+                }
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for TV terminal pair event");
     wait_until!(
         "the TV to finish the deliver after the drop",
         !tv.pair_status().await.active && verified.load(Ordering::Acquire)
@@ -1667,16 +1743,18 @@ async fn drop_mid_deliver(bootstrap: &Value, phone: &Arc<CoreNode>, verify_passe
         dropped.load(Ordering::Acquire),
         "the TV's connection to the phone closed mid-deliver"
     );
-    tokio::time::sleep(POLL).await;
+    assert!(
+        active_after_close.load(Ordering::Acquire),
+        "mid-deliver peer close callback must keep the active delivering session alive"
+    );
     approving.abort();
 
-    let terminal: Vec<Value> = events
-        .lock()
-        .expect("events")
-        .iter()
-        .filter(|event| event["type"] == "linked" || event["type"] == "failed")
-        .cloned()
-        .collect();
+    let mut terminal = vec![observed_terminal];
+    while let Ok(ev) = event_rx.try_recv() {
+        if ev["type"] == "linked" || ev["type"] == "failed" {
+            terminal.push(ev);
+        }
+    }
     assert_eq!(terminal.len(), 1, "{terminal:?}");
     let phone_id = derive_identity(PHRASE_PHONE).expect("phone phrase");
     if verify_passes {
@@ -1833,4 +1911,498 @@ mod private_routing {
             guard.close().await.expect("close guard");
         }
     }
+}
+
+/// Guest cannot grant writer roles (via node API or HTTP), while guest-local media publishing
+/// continues to work and a linked owner can grant writer roles.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn guest_cannot_grant_writer_roles_while_linked_owner_can() {
+    let tv_dir = tempfile::tempdir().expect("tv dir");
+    let owner_dir = tempfile::tempdir().expect("owner dir");
+    let offline = json!([OFFLINE]);
+    let guest_tv = guest(tv_dir.path(), &offline).await;
+    let owner = seeded(owner_dir.path(), PHRASE_PHONE, &offline).await;
+
+    // Guest-local media writes must still work.
+    let clip = b"guest-local-media-bytes".repeat(128);
+    publish(
+        &guest_tv,
+        "imdb:tt0000951",
+        "Guest Local Still Works",
+        &clip,
+    )
+    .await;
+    let found = guest_tv
+        .search(Some("imdb:tt0000951"), SearchOptions::default())
+        .await
+        .expect("guest search");
+    assert_eq!(found.len(), 1);
+
+    let target_writer = "ab".repeat(32);
+    let len_before = guest_tv.channel().local_length();
+    let denied = guest_tv
+        .grant_writer(&target_writer, "writer", "Blocked Guest Grant")
+        .await
+        .expect_err("guest grant_writer must fail");
+    assert!(
+        denied.to_string().to_lowercase().contains("guest"),
+        "expected guest error, got: {denied}"
+    );
+    assert_eq!(
+        guest_tv.channel().local_length(),
+        len_before,
+        "guest grant denial must reject before appending"
+    );
+
+    let guest_token = "guest-writer-test-token";
+    let guest_api = Api::with_node(
+        Options {
+            api_token: Some(guest_token.to_owned()),
+            ..Options::default()
+        },
+        Arc::clone(&guest_tv),
+    )
+    .bind(loopback())
+    .await
+    .expect("guest api");
+    let (status, body) = post(
+        guest_api.addr(),
+        guest_token,
+        "/v1/identity/writers",
+        &json!({ "writer": target_writer, "role": "writer", "alias": "HTTP Blocked" }),
+    )
+    .await;
+    assert_eq!(status, 400, "HTTP guest grant must fail: {body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap_or("")
+            .to_lowercase()
+            .contains("guest"),
+        "{body}"
+    );
+    assert_eq!(
+        guest_tv.channel().local_length(),
+        len_before,
+        "HTTP guest grant denial must not append"
+    );
+    assert!(
+        guest_tv
+            .identity(false)
+            .await
+            .expect("guest id")
+            .writers
+            .is_empty(),
+        "guest must expose no granted writers"
+    );
+
+    // Positive control: a linked owner succeeds via both node API and HTTP.
+    let owner_grant = owner
+        .grant_writer(&target_writer, "writer", "Owner Granted")
+        .await
+        .expect("owner grant_writer must succeed");
+    assert!(owner_grant.granted);
+    assert_eq!(owner_grant.writer, target_writer);
+
+    let second_writer = "cd".repeat(32);
+    let owner_token = "owner-writer-test-token";
+    let owner_api = Api::with_node(
+        Options {
+            api_token: Some(owner_token.to_owned()),
+            ..Options::default()
+        },
+        Arc::clone(&owner),
+    )
+    .bind(loopback())
+    .await
+    .expect("owner api");
+    let (owner_status, owner_body) = post(
+        owner_api.addr(),
+        owner_token,
+        "/v1/identity/writers",
+        &json!({ "writer": second_writer, "role": "mod", "alias": "HTTP Owner Granted" }),
+    )
+    .await;
+    assert_eq!(
+        owner_status, 200,
+        "HTTP owner grant must succeed: {owner_body}"
+    );
+    assert_eq!(owner_body["granted"], true);
+    let owner_writers = owner.identity(false).await.expect("owner id").writers;
+    assert!(
+        owner_writers
+            .iter()
+            .any(|w| w.key == target_writer && w.role == "writer"),
+        "{owner_writers:?}"
+    );
+    assert!(
+        owner_writers
+            .iter()
+            .any(|w| w.key == second_writer && w.role == "mod"),
+        "{owner_writers:?}"
+    );
+
+    guest_api.close().await;
+    owner_api.close().await;
+    guest_tv.close().await.expect("close guest");
+    owner.close().await.expect("close owner");
+}
+
+/// Failed candidate verification must roll back Account Sync as well as identity files:
+/// closed for a former guest, and restored to the preceding account for a previously linked node.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failed_link_rolls_back_account_sync_for_guest_and_linked_node() {
+    let udx = libudx::UdxRuntime::new().expect("udx");
+    let bootstrap = testnet(&udx).await;
+    let phone_dir = tempfile::tempdir().expect("phone dir");
+    let phone = seeded(phone_dir.path(), PHRASE_PHONE, &bootstrap).await;
+    let phone_id = derive_identity(PHRASE_PHONE).expect("phone phrase");
+
+    // Case 1: former guest -> candidate Account Sync opens during verify_link, then closes on rollback.
+    let guest_dir = tempfile::tempdir().expect("guest dir");
+    let tv_guest = guest(guest_dir.path(), &bootstrap).await;
+    assert!(!tv_guest.account_sync_status().await.open);
+    let saw_candidate_account = Arc::new(AtomicBool::new(false));
+    let guest_check = {
+        let tv = Arc::downgrade(&tv_guest);
+        let expected_acc = phone_id.account_key.clone();
+        let saw = Arc::clone(&saw_candidate_account);
+        verify_link(move || {
+            let tv = tv.clone();
+            let expected_acc = expected_acc.clone();
+            let saw = Arc::clone(&saw);
+            async move {
+                if let Some(tv) = tv.upgrade() {
+                    let st = tv.account_sync_status().await;
+                    if st.open && st.account_key == expected_acc {
+                        saw.store(true, Ordering::Release);
+                    }
+                }
+                Err("reject_guest_candidate".to_owned())
+            }
+        })
+    };
+    let started = tv_guest
+        .pair_start(PairStartOptions {
+            verify_link: Some(guest_check),
+            ..candidate("Rollback Guest TV")
+        })
+        .await
+        .expect("start guest");
+    let accepted = within(
+        "phone accept guest",
+        phone.pair_accept(accept(qr_of(&started))),
+    )
+    .await
+    .expect("accept guest");
+    let approved = within(
+        "phone approve guest",
+        phone.pair_approve(&accepted.request_id),
+    )
+    .await
+    .expect("approve guest");
+    assert_eq!(approved.linked, Some(false));
+    assert_eq!(approved.rolled_back, Some(true));
+    assert!(
+        saw_candidate_account.load(Ordering::Acquire),
+        "verify_link should observe the candidate Account Sync session open before failing"
+    );
+    let after_guest = tv_guest.account_sync_status().await;
+    assert!(
+        !after_guest.open,
+        "former guest Account Sync must be closed after rollback: {after_guest:?}"
+    );
+    assert!(
+        after_guest.account_key.is_empty(),
+        "former guest must not expose candidate account_key after rollback: {after_guest:?}"
+    );
+    tv_guest.close().await.expect("close guest");
+
+    // Case 2: previously linked node -> Account Sync returns to its preceding account after rollback.
+    let linked_dir = tempfile::tempdir().expect("linked dir");
+    let tv_linked = seeded(linked_dir.path(), PHRASE_TV_OLD, &bootstrap).await;
+    let old_id = derive_identity(PHRASE_TV_OLD).expect("old tv phrase");
+    let before_linked = tv_linked.account_sync_status().await;
+    assert!(before_linked.open, "seeded TV opens its own Account Sync");
+    assert_eq!(before_linked.account_key, old_id.account_key);
+
+    let saw_linked_candidate = Arc::new(AtomicBool::new(false));
+    let linked_check = {
+        let tv = Arc::downgrade(&tv_linked);
+        let expected_acc = phone_id.account_key.clone();
+        let saw = Arc::clone(&saw_linked_candidate);
+        verify_link(move || {
+            let tv = tv.clone();
+            let expected_acc = expected_acc.clone();
+            let saw = Arc::clone(&saw);
+            async move {
+                if let Some(tv) = tv.upgrade() {
+                    let st = tv.account_sync_status().await;
+                    if st.open && st.account_key == expected_acc {
+                        saw.store(true, Ordering::Release);
+                    }
+                }
+                Err("reject_relink_candidate".to_owned())
+            }
+        })
+    };
+    let started = tv_linked
+        .pair_start(PairStartOptions {
+            verify_link: Some(linked_check),
+            ..candidate("Rollback Linked TV")
+        })
+        .await
+        .expect("start linked");
+    let accepted = within(
+        "phone accept linked",
+        phone.pair_accept(accept(qr_of(&started))),
+    )
+    .await
+    .expect("accept linked");
+    let approved = within(
+        "phone approve linked",
+        phone.pair_approve(&accepted.request_id),
+    )
+    .await
+    .expect("approve linked");
+    assert_eq!(approved.linked, Some(false));
+    assert_eq!(approved.rolled_back, Some(true));
+    assert!(
+        saw_linked_candidate.load(Ordering::Acquire),
+        "verify_link should observe candidate Account Sync before rollback"
+    );
+    let after_linked = tv_linked.account_sync_status().await;
+    assert!(
+        after_linked.open,
+        "previously linked node must reopen its prior Account Sync after rollback: {after_linked:?}"
+    );
+    assert_eq!(
+        after_linked.account_key, old_id.account_key,
+        "Account Sync must return to the preceding account, not the candidate"
+    );
+
+    tv_linked.close().await.expect("close linked");
+    phone.close().await.expect("close phone");
+}
+
+/// Guest receiver boots in its peer store with local media, links via QR, and then starts the
+/// linked node in a distinct tracker store: guest media migrates across stores and stays readable
+/// even after the original receiver store is deleted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn guest_receiver_qr_link_migrates_media_across_distinct_stores() {
+    let udx = libudx::UdxRuntime::new().expect("udx");
+    let bootstrap = testnet(&udx).await;
+    let phone_dir = tempfile::tempdir().expect("phone dir");
+    let phone = seeded(phone_dir.path(), PHRASE_PHONE, &bootstrap).await;
+    let phone_id = derive_identity(PHRASE_PHONE).expect("phone phrase");
+    publish(
+        &phone,
+        "imdb:tt0000954",
+        "Phone Owner Movie",
+        &b"phone-owner-movie".repeat(256),
+    )
+    .await;
+
+    let root = tempfile::tempdir().expect("tv root");
+    let cast_dir = root.path().join("cast");
+    let receiver_dir = root.path().join("receiver-peer");
+    let trackers_dir = root.path().join("trackers");
+    std::fs::create_dir_all(&cast_dir).expect("cast dir");
+    std::fs::create_dir_all(&receiver_dir).expect("receiver dir");
+    std::fs::create_dir_all(&trackers_dir).expect("trackers dir");
+
+    // Seed guest media inside the receiver's peer store before launching the TV backend.
+    let guest_bytes = b"guest-receiver-cross-store-video-payload-".repeat(400);
+    {
+        let tv_seed = guest(&receiver_dir, &bootstrap).await;
+        publish(
+            &tv_seed,
+            "imdb:tt0000955",
+            "Receiver Guest Video",
+            &guest_bytes,
+        )
+        .await;
+        tv_seed.close().await.expect("close seeded guest receiver");
+    }
+
+    let (line_tx, mut line_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+    let backend = Backend::spawn(json!({ "apiPort": 0 }), move |line| {
+        if let Ok(val) = serde_json::from_str::<Value>(line.trim()) {
+            let _ = line_tx.send(val);
+        }
+    })
+    .expect("spawn backend");
+    let events: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let next_id = AtomicUsize::new(1);
+
+    async fn backend_rpc(
+        backend: &Backend,
+        next_id: &AtomicUsize,
+        events: &Arc<Mutex<Vec<Value>>>,
+        line_rx: &mut tokio::sync::mpsc::UnboundedReceiver<Value>,
+        method: &str,
+        params: Value,
+    ) -> Value {
+        let id = next_id.fetch_add(1, Ordering::Relaxed);
+        backend
+            .send(&json!({ "id": id, "method": method, "params": params }).to_string())
+            .expect("send rpc");
+        tokio::time::timeout(WAIT, async {
+            loop {
+                let msg = line_rx.recv().await.expect("backend channel open");
+                if msg.get("id").and_then(Value::as_u64) == Some(id as u64) {
+                    if let Some(err) = msg.get("error").and_then(Value::as_str) {
+                        panic!("backend RPC {id} ({method}) failed: {err}");
+                    }
+                    break msg.get("result").cloned().unwrap_or(Value::Null);
+                }
+                events.lock().expect("events").push(msg);
+            }
+        })
+        .await
+        .expect("backend RPC timeout")
+    }
+
+    let _ = backend_rpc(
+        &backend,
+        &next_id,
+        &events,
+        &mut line_rx,
+        "init",
+        json!({ "castStorage": cast_dir.display().to_string() }),
+    )
+    .await;
+    let recv = backend_rpc(
+        &backend,
+        &next_id,
+        &events,
+        &mut line_rx,
+        "receiverStart",
+        json!({
+            "guest": true,
+            "peerStorage": receiver_dir.display().to_string(),
+            "settings": { "bootstrap": bootstrap, "lan": false }
+        }),
+    )
+    .await;
+    assert!(
+        recv.get("apiUrl")
+            .and_then(Value::as_str)
+            .is_some_and(|u| u.starts_with("http://")),
+        "receiverStart apiUrl: {recv}"
+    );
+
+    // Pair the guest receiver with the phone via QR.
+    let started = backend_rpc(
+        &backend,
+        &next_id,
+        &events,
+        &mut line_rx,
+        "pairStart",
+        json!({ "mode": "candidate", "deviceName": "Distinct Store TV" }),
+    )
+    .await;
+    let qr_payload = started["qrPayload"].as_str().expect("qrPayload").to_owned();
+    let accepted = within(
+        "phone accept receiver",
+        phone.pair_accept(accept(qr_payload)),
+    )
+    .await
+    .expect("accept receiver");
+    let approved = within(
+        "phone approve receiver",
+        phone.pair_approve(&accepted.request_id),
+    )
+    .await
+    .expect("approve receiver");
+    assert_eq!(approved.linked, Some(true), "{approved:?}");
+
+    // Start the linked node under a distinct trackers dir (selecting `trackers/linked`, != receiver_dir).
+    let started_linked = backend_rpc(
+        &backend,
+        &next_id,
+        &events,
+        &mut line_rx,
+        "start",
+        json!({
+            "trackersDir": trackers_dir.display().to_string(),
+            "defaultFolder": "default",
+            "masterSeed": phone_id.master_seed_hex(),
+            "settings": {
+                "masterSeed": phone_id.master_seed_hex(),
+                "bootstrap": bootstrap,
+                "lan": false
+            }
+        }),
+    )
+    .await;
+    assert_eq!(started_linked["guest"], false);
+    assert_eq!(started_linked["channel"], phone_id.channel_key.as_str());
+    let linked_dir = trackers_dir.join("linked");
+    assert!(
+        linked_dir.join("corestore").exists(),
+        "linked start must open its distinct store under trackers/linked"
+    );
+    assert_ne!(linked_dir, receiver_dir);
+
+    // Wait for automatic post-start migration to copy the guest video across stores into linked_dir.
+    let migrated_entry = tokio::time::timeout(WAIT, async {
+        loop {
+            let rows = backend_rpc(
+                &backend,
+                &next_id,
+                &events,
+                &mut line_rx,
+                "search",
+                json!({ "id": "imdb:tt0000955" }),
+            )
+            .await;
+            if let Some(first) = rows.as_array().and_then(|arr| arr.first()).cloned() {
+                break first;
+            }
+            tokio::time::sleep(POLL).await;
+        }
+    })
+    .await
+    .expect("guest video migrated automatically into distinct linked store");
+    assert_eq!(migrated_entry["title"], "Receiver Guest Video");
+
+    let marker_prefix = phone_id
+        .channel_key
+        .get(..16)
+        .unwrap_or(&phone_id.channel_key);
+    let marker = receiver_dir.join(format!(".migrated-to-{marker_prefix}"));
+    assert!(
+        marker.exists(),
+        "cross-store migration must record completion marker in receiver store"
+    );
+
+    // Delete the original receiver store completely so streaming proves bytes live in linked_dir.
+    std::fs::remove_dir_all(&receiver_dir).expect("delete original receiver store");
+    let media_url = migrated_entry["downloadUrl"]
+        .as_str()
+        .or_else(|| migrated_entry["streamUrl"].as_str())
+        .expect("migrated entry URL");
+    let (status, body) = fetch(media_url).await;
+    assert!(matches!(status, 200 | 206), "migrated media HTTP {status}");
+    assert_eq!(
+        body, guest_bytes,
+        "migrated video bytes must match original guest media after receiver store removal"
+    );
+
+    // A follow-up explicit migration is a clean no-op.
+    let rerun = backend_rpc(
+        &backend,
+        &next_id,
+        &events,
+        &mut line_rx,
+        "migrateLocalLibrary",
+        json!({}),
+    )
+    .await;
+    assert_eq!(rerun["migrated"], 0, "{rerun}");
+    assert_eq!(rerun["copied"], 0, "{rerun}");
+
+    backend.shutdown();
+    phone.close().await.expect("close phone");
 }

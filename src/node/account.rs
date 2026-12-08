@@ -250,6 +250,7 @@ struct State {
     wakeup: Option<Arc<WakeupSwarm>>,
     account_key: String,
     blind_mirror: bool,
+    last_join: bool,
     current_topic: Option<[u8; 32]>,
     writer_cores: HashMap<String, Session>,
     auth_peers: HashSet<u64>,
@@ -949,6 +950,7 @@ impl AccountSync {
             st.wakeup = Some(account_wakeup);
             st.account_key = target_acc_key;
             st.blind_mirror = can_blind;
+            st.last_join = join;
             if join_topic {
                 st.current_topic = Some(topic);
             }
@@ -988,6 +990,28 @@ impl AccountSync {
     pub async fn on_vault_lock(&self) {
         let _guard = self.lifecycle.lock().await;
         self.close_unlocked().await;
+    }
+
+    /// Reconciles Account Sync after rolling back a candidate seed switch: always closes the
+    /// candidate session (leaving its swarm/LAN topic), and if `reopen` is true reopens the
+    /// restored identity's account (a no-op for a former guest or locked vault).
+    pub async fn reconcile_after_rollback(
+        &self,
+        reopen: bool,
+        prior_join: bool,
+    ) -> Result<(), String> {
+        let _guard = self.lifecycle.lock().await;
+        self.close_unlocked().await;
+        if reopen {
+            self.open_unlocked(prior_join).await?;
+        }
+        self.notify_change();
+        Ok(())
+    }
+
+    /// Returns whether the currently open session was opened in join mode.
+    pub fn is_join_session(&self) -> bool {
+        lock(&self.state).last_join
     }
 
     /// Called when the vault unlocks: reopens Account Sync and drains any pending sealed deltas.

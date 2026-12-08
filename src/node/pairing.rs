@@ -513,6 +513,11 @@ impl DevicePairing {
         self.events.subscribe()
     }
 
+    /// Fires strictly after a candidate peer control-channel close callback finishes.
+    pub fn on_candidate_peer_close(&self) -> watch::Receiver<u64> {
+        self.cand_host.on_peer_close_signal()
+    }
+
     fn emit_event(&self, mut event: Value) {
         if let Value::Object(fields) = &mut event {
             fields.insert("at".to_owned(), json!(now_ms()));

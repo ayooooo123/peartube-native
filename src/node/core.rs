@@ -560,6 +560,8 @@ pub struct Shared {
     pub stream_window: u64,
     /// `migrateLocalLibrary`'s `inflight` run.
     pub migrate_inflight: Mutex<Option<super::migrate::MigrateRun>>,
+    /// Join-mode flag of the Account Sync session before a candidate seed switch started.
+    pub prior_account_join: AtomicBool,
 }
 
 impl Shared {
@@ -1194,6 +1196,15 @@ impl CoreNode {
         Ok(())
     }
 
+    /// Fires strictly after a candidate peer control-channel close callback finishes.
+    pub fn on_pair_peer_close(&self) -> watch::Receiver<u64> {
+        self.inner
+            .pairing
+            .get()
+            .map(|pairing| pairing.on_candidate_peer_close())
+            .unwrap_or_else(|| watch::channel(0u64).1)
+    }
+
     /// `grantWriter(writer, { role, alias, indexer })`.
     pub async fn grant_writer_with_options(
         &self,
@@ -1318,6 +1329,7 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
         stream_addr,
         stream_window,
         migrate_inflight: Mutex::new(None),
+        prior_account_join: AtomicBool::new(false),
     });
     let node = Arc::new(CoreNode {
         inner: shared.clone(),
@@ -2207,6 +2219,11 @@ impl PairHost for PairHostImpl {
         let weak = self.0.clone();
         Box::pin(async move {
             let shared = weak.upgrade().ok_or_else(|| "Node closed".to_owned())?;
+            if let Some(account) = shared.account.get() {
+                shared
+                    .prior_account_join
+                    .store(account.is_join_session(), Ordering::Release);
+            }
             let guard = shared.identity.lock().await;
             let identity = guard
                 .as_ref()
@@ -2250,14 +2267,26 @@ impl PairHost for PairHostImpl {
             let Some(shared) = weak.upgrade() else {
                 return snapshot.restore_files().map_err(|e| e.to_string());
             };
-            let mut guard = shared.identity.lock().await;
-            let Some(identity) = guard.as_mut() else {
-                return snapshot.restore_files().map_err(|e| e.to_string());
+            let restored = {
+                let mut guard = shared.identity.lock().await;
+                let Some(identity) = guard.as_mut() else {
+                    return snapshot.restore_files().map_err(|e| e.to_string());
+                };
+                let restored = identity
+                    .rollback_seed_switch(snapshot)
+                    .map_err(|e| e.to_string());
+                shared.refresh_from(identity);
+                restored
             };
-            let restored = identity
-                .rollback_seed_switch(snapshot)
-                .map_err(|e| e.to_string());
-            shared.refresh_from(identity);
+            if let Some(account) = shared.account.get().cloned() {
+                let prior_join = shared.prior_account_join.load(Ordering::Acquire);
+                let account_res = account
+                    .reconcile_after_rollback(restored.is_ok(), prior_join)
+                    .await;
+                if restored.is_ok() {
+                    account_res?;
+                }
+            }
             restored
         })
     }
@@ -2267,12 +2296,17 @@ impl PairHost for PairHostImpl {
     ) -> futures_util::future::BoxFuture<'static, Result<Option<String>, String>> {
         let weak = self.0.clone();
         Box::pin(async move {
-            let Some(account) = weak
-                .upgrade()
-                .and_then(|shared| shared.account.get().cloned())
-            else {
+            let Some(shared) = weak.upgrade() else {
                 return Ok(None);
             };
+            let Some(account) = shared.account.get().cloned() else {
+                return Ok(None);
+            };
+            // Snapshot prior Account Sync join flag before switching to the candidate account so
+            // rollback can restore a previously linked session in the same mode.
+            shared
+                .prior_account_join
+                .store(account.is_join_session(), Ordering::Release);
             account.open_with(true).await?;
             Ok(Some(account.status().await.account_key))
         })

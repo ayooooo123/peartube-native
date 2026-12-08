@@ -1575,6 +1575,97 @@ async fn topic_sessions_meet_with_no_prior_connection() {
     client.destroy().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn last_server_drop_and_rejoin_while_client_remains_keeps_topic_registered() {
+    let net = FakeNet::new();
+    let guard_a = create_private_guard(net.node().as_dht(), guard_options(1))
+        .await
+        .expect("guard a");
+    let guard_b = create_private_guard(net.node().as_dht(), guard_options(2))
+        .await
+        .expect("guard b");
+    let rendezvous_topics =
+        || guard_a.stats().rendezvous_topics + guard_b.stats().rendezvous_topics;
+
+    let (tx_server, _rx_server) = mpsc::unbounded_channel();
+    let (tx_client, mut rx_client) = mpsc::unbounded_channel();
+    let server = create_private_swarm(
+        net.node().as_dht(),
+        SwarmOptions {
+            key_pair: Some(key(15)),
+            allow_loopback: Some(true),
+            on_connection: Some(Arc::new(move |connection: NoiseConnection| {
+                let _ = tx_server.send(connection);
+            })),
+            ..SwarmOptions::default()
+        },
+    );
+    let topic = [0x67; 32];
+
+    // Client session holds the shared TopicEntry alive across server drop + rejoin.
+    let client_hold = server.join(topic, false, true);
+    let mut serving = server.join(topic, true, false);
+    eventually(
+        "the initial server slot at a guard",
+        Duration::from_secs(15),
+        || rendezvous_topics() == 1,
+    )
+    .await;
+
+    // Repeatedly drop the last server session and rejoin immediately while client_hold remains.
+    for _ in 0..8 {
+        serving.destroy();
+        serving = server.join(topic, true, false);
+    }
+    serving.refresh().await;
+
+    let handle = server.status(topic).expect("topic remains tracked");
+    assert!(handle.is_server && handle.is_client);
+    eventually(
+        "rejoined server slot stays registered at a guard",
+        Duration::from_secs(15),
+        || rendezvous_topics() == 1,
+    )
+    .await;
+
+    // A fresh client with no prior connection must discover and connect to the rejoined server.
+    let client = create_private_swarm(
+        net.node().as_dht(),
+        SwarmOptions {
+            key_pair: Some(key(16)),
+            allow_loopback: Some(true),
+            on_connection: Some(Arc::new(move |connection: NoiseConnection| {
+                let _ = tx_client.send(connection);
+            })),
+            ..SwarmOptions::default()
+        },
+    );
+    let looking = client.join(topic, false, true);
+    let found = tokio::time::timeout(Duration::from_secs(20), rx_client.recv())
+        .await
+        .expect("fresh client discovers rejoined server")
+        .expect("connection channel");
+    assert_eq!(found.remote_public_key, key(15).public_key);
+    assert!(found.topics.contains(&topic), "{:?}", found.topics);
+
+    // Dropping the final server while client_hold stays alive must unregister the slot cleanly.
+    serving.destroy();
+    let after_drop = server.status(topic).expect("client_hold keeps entry");
+    assert!(!after_drop.is_server && after_drop.is_client);
+    eventually(
+        "final server slot unregistered after drop",
+        Duration::from_secs(10),
+        || rendezvous_topics() == 0,
+    )
+    .await;
+
+    looking.destroy();
+    client_hold.destroy();
+    assert!(server.status(topic).is_none());
+    server.destroy().await;
+    client.destroy().await;
+}
+
 // ── the guard channel, typed, against the real serving guard ─────────────────────────────────
 
 static GUARD_SPEC: Spec = Spec {

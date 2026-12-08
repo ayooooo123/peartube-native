@@ -1085,6 +1085,9 @@ impl Channel {
         alias: &str,
         indexer: bool,
     ) -> Result<Value, ChannelError> {
+        if self.is_guest() {
+            return Err(ChannelError("Guest mode cannot grant writer roles".into()));
+        }
         let writer_key = writer_key.trim().to_lowercase();
         if !is_hex64(&writer_key) {
             return Err(ChannelError("Writer key must be 64 hex characters".into()));
