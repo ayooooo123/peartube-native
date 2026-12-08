@@ -10,7 +10,7 @@ WORKDIR /app
 COPY peartube/src/ui.js src/ui.js
 COPY peartube/web/assets web/assets
 RUN node -e "import('./src/ui.js').then(m => require('fs').writeFileSync('web/index.html', m.page))" \
-  && mkdir /web && cp web/index.html web/assets/peartube_web.wasm web/assets/peartube_web.wasm.gz web/assets/player-worker.js /web/
+  && mkdir /web && cp web/index.html web/assets/peartube_web*.wasm* web/assets/player-worker.js /web/
 
 FROM docker.io/library/rust:1-bookworm AS build
 RUN apt-get update && apt-get install -y --no-install-recommends clang libclang-dev && rm -rf /var/lib/apt/lists/*

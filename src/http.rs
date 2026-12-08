@@ -753,11 +753,15 @@ impl<N: Node> Api<N> {
             return response;
         }
         if matches!(method, Method::GET | Method::HEAD)
-            && (path == "/web/peartube_web.wasm" || path == "/web/player-worker.js")
+            && (path == "/web/peartube_web.wasm"
+                || path == "/web/peartube_web_lite.wasm"
+                || path == "/web/player-worker.js")
         {
+            let versioned = query(&url, "v").is_some_and(|v| !v.is_empty());
             return self.web_route(
                 &method,
                 &path,
+                versioned,
                 parts.headers.get(header::ACCEPT_ENCODING),
                 parts.headers.get(header::IF_NONE_MATCH),
             );
@@ -2672,24 +2676,43 @@ impl<N: Node> Api<N> {
         response
     }
 
-    /// `/web/peartube_web.wasm` and `/web/player-worker.js`, with gzip and an ETag.
+    /// `/web/peartube_web{,_lite}.wasm` and `/web/player-worker.js`, with Brotli > gzip > raw,
+    /// ETag, and immutable caching when versioned via `?v=`.
     fn web_route(
         &self,
         method: &Method,
         path: &str,
+        versioned: bool,
         accept_encoding: Option<&HeaderValue>,
         if_none_match: Option<&HeaderValue>,
     ) -> Response<Body> {
         let name = &path[5..];
-        let gzip_wanted = name.ends_with(".wasm")
-            && accept_encoding
-                .and_then(|value| value.to_str().ok())
-                .is_some_and(|value| value.contains("gzip"));
-        let gz = gzip_wanted
-            .then(|| self.web_asset(&format!("{name}.gz")))
-            .flatten();
-        let asset = gz.clone().or_else(|| self.web_asset(name));
-        let Some((asset, etag)) = asset else {
+        let enc_hdr = accept_encoding.and_then(|value| value.to_str().ok()).unwrap_or("");
+        let accepts = |tok: &str| {
+            enc_hdr.split(',').any(|part| {
+                let mut segs = part.split(';');
+                let enc = segs.next().unwrap_or("").trim();
+                if !enc.eq_ignore_ascii_case(tok) {
+                    return false;
+                }
+                !segs.any(|p| p.trim().eq_ignore_ascii_case("q=0"))
+            })
+        };
+        let mut encoding: Option<&'static str> = None;
+        let mut asset = None;
+        if name.ends_with(".wasm") && accepts("br") {
+            if let Some(br) = self.web_asset(&format!("{name}.br")) {
+                asset = Some(br);
+                encoding = Some("br");
+            }
+        }
+        if asset.is_none() && name.ends_with(".wasm") && accepts("gzip") {
+            if let Some(gz) = self.web_asset(&format!("{name}.gz")) {
+                asset = Some(gz);
+                encoding = Some("gzip");
+            }
+        }
+        let Some((asset, etag)) = asset.or_else(|| self.web_asset(name)) else {
             return plain(StatusCode::NOT_FOUND, "not found");
         };
         let mut response = Response::new(if *method == Method::HEAD {
@@ -2705,9 +2728,14 @@ impl<N: Node> Api<N> {
             header::ETAG,
             HeaderValue::from_str(&etag).unwrap_or_else(|_| HeaderValue::from_static("\"\"")),
         );
-        response
-            .headers_mut()
-            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        response.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static(if versioned {
+                "public, max-age=31536000, immutable"
+            } else {
+                "no-cache"
+            }),
+        );
         if if_none_match.and_then(|value| value.to_str().ok()) == Some(etag.as_str()) {
             *response.status_mut() = StatusCode::NOT_MODIFIED;
             return response;
@@ -2726,8 +2754,8 @@ impl<N: Node> Api<N> {
             header::CONTENT_LENGTH,
             HeaderValue::from_str(&asset.len().to_string()).unwrap(),
         );
-        if gz.is_some() {
-            headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+        if let Some(enc) = encoding {
+            headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static(enc));
         }
         response
     }
