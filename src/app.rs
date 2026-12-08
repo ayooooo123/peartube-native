@@ -3160,7 +3160,7 @@ mod suspend_tests {
                             ..StartRequest::default()
                         })
                         .await?;
-                    let first_channel = first.channel.clone();
+                    let first_channel = first.status.channel.clone();
                     let node = app.node().ok_or("missing node after first start")?;
                     let _ = node
                         .setup_vault(json!({
@@ -3184,7 +3184,7 @@ mod suspend_tests {
                         .await?;
                     let node2 = app.node().ok_or("missing node after second start")?;
                     let vs = node2.vault_status().await;
-                    Ok((second.channel, vs.configured, vs.locked))
+                    Ok((second.status.channel, vs.configured, vs.locked))
                 })
             }),
         ))
