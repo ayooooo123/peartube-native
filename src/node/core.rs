@@ -758,6 +758,11 @@ impl CoreNode {
         self.blobs().register_media_streams(streams);
     }
 
+    /// Triggers any storage compaction that was deferred while a media stream was active.
+    pub fn on_stream_idle(&self) {
+        self.blobs().on_stream_idle();
+    }
+
     fn blobs(&self) -> &Blobs<Arc<Channel>, Arc<Network>, Host> {
         self.inner.blobs.get().expect("blobs open")
     }
