@@ -696,6 +696,10 @@ impl VaultManager {
         self.envelope.is_some() && self.vmk.is_none()
     }
 
+    pub fn vmk_hex(&self) -> Option<String> {
+        self.vmk.as_ref().map(|vmk| hex_encode(vmk))
+    }
+
     pub fn metadata(&self) -> Option<VaultMetadata> {
         let env = self.envelope.as_ref()?;
         Some(VaultMetadata {
