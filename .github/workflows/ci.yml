@@ -195,6 +195,7 @@ jobs:
             --cmd "cargo clippy --workspace --all-targets --no-deps --message-format=json -- --cap-lints=warn -W clippy::let_underscore_must_use -W clippy::let_underscore_future" \
             --rule clippy::let_underscore_must_use \
             --rule clippy::let_underscore_future \
+            --exclude-prefix target/ \
             --baseline .github/baselines/g2-rust-clippy.json
       # The ignored tests drive the app's own JS: they run here, against the JS_REF checkout.
       - run: cargo test --workspace --no-fail-fast -- --include-ignored --test-threads=1 ${{ matrix.skip }}

@@ -6,7 +6,7 @@
     "clippy::let_underscore_future",
     "clippy::let_underscore_must_use"
   ],
-  "total": 791,
+  "total": 777,
   "files": {
     "crates/peartube-torrent/src/cache.rs": {
       "clippy::let_underscore_must_use": 10
@@ -256,9 +256,6 @@
     },
     "src/virtual_webm.rs": {
       "clippy::let_underscore_must_use": 27
-    },
-    "target/debug/build/peartube-native/4d1f6aed87ec7a56/out/peartube_ipc_hrpc.rs": {
-      "clippy::let_underscore_must_use": 14
     },
     "tests/acquire_mirror.rs": {
       "clippy::let_underscore_must_use": 3
