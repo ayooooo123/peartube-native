@@ -66,6 +66,8 @@ pub struct IdentityContext<C> {
     pub vault_key: Option<String>,
     /// `ctx.opts.bestEffortVaultKey`: if `vault_key` fails to unlock, leave the vault locked instead of erroring.
     pub best_effort_vault_key: bool,
+    /// `ctx.opts.guest`: ephemeral guest session that does not mint a seed or founder.
+    pub guest: bool,
     pub channel: C,
 }
 
@@ -116,6 +118,7 @@ pub struct Identity<C: Channel> {
     current_seed_hex: String,
     vault: Option<Vault>,
     founded_key: String,
+    guest: bool,
     dirty: bool,
 }
 
@@ -354,8 +357,14 @@ impl<C: Channel> Identity<C> {
             current_seed_hex,
             vault,
             founded_key,
+            guest: ctx.guest,
             dirty,
         })
+    }
+
+    /// `isGuest`: true when opened in guest mode with no seed and no configured vault.
+    pub fn is_guest(&self) -> bool {
+        self.guest && self.current_seed_hex.is_empty() && !self.vault_mgr.is_configured()
     }
 
     /// `idVault`.
@@ -817,6 +826,7 @@ impl<C: Channel> Identity<C> {
         out.insert("writer".to_owned(), Value::String(self.channel.local_key()));
         out.insert("role".to_owned(), role.map_or(Value::Null, Value::String));
         out.insert("writable".to_owned(), Value::Bool(writable));
+        out.insert("guest".to_owned(), Value::Bool(self.is_guest()));
         out.insert(
             "mnemonicSet".to_owned(),
             Value::Bool(!self.current_seed_hex.is_empty() || configured),

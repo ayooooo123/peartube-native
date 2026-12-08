@@ -1321,6 +1321,7 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
             .and_then(Value::as_str)
             .map(|text| text.to_owned()),
         best_effort_vault_key: options.get("bestEffortVaultKey").is_some_and(js_truthy),
+        guest: options.get("guest").is_some_and(js_truthy),
         channel: handle.clone(),
     })?;
     {
@@ -1358,11 +1359,7 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
     let is_guest = {
         let guard = shared.identity.lock().await;
         let identity = guard.as_ref().expect("identity constructed");
-        guest_opt
-            && tracker_opt.is_none()
-            && identity.id_vault().is_none()
-            && !identity.vault_status().configured
-            && identity.founded_key().is_empty()
+        guest_opt && tracker_opt.is_none() && identity.is_guest()
     };
 
     let mut founder = None;

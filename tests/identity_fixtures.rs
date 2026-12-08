@@ -166,6 +166,7 @@ fn open(
         master_seed: master_seed_of(case),
         vault_key: None,
         best_effort_vault_key: false,
+        guest: false,
         channel,
     })
     .map_err(|error| error.message().to_owned());
@@ -395,6 +396,7 @@ fn master_seed_only_storage_and_legacy_vault_migration() {
         master_seed: None,
         vault_key: None,
         best_effort_vault_key: false,
+        guest: false,
         channel: channel.clone(),
     })
     .expect("open legacy identity.json");
@@ -454,6 +456,7 @@ fn master_seed_only_storage_and_legacy_vault_migration() {
         master_seed: None,
         vault_key: None,
         best_effort_vault_key: false,
+        guest: false,
         channel,
     })
     .expect("open locked vault");
