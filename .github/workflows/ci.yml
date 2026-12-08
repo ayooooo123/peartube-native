@@ -5,6 +5,10 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+  pull-requests: read
+
 # The app commit in JS_REF is the reference for every fixture and every ignored interop test.
 env:
   PEARTUBE_APP: ${{ github.workspace }}/peartube
@@ -31,6 +35,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           path: peartube-native
+          fetch-depth: 0
       - id: jsref
         run: echo "ref=$(cat JS_REF)" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v4
@@ -178,6 +183,19 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo clippy --manifest-path crates/peartube-bt/Cargo.toml --all-targets -- -D warnings
       - run: cargo clippy --manifest-path crates/peartube-torrent/Cargo.toml --all-targets --all-features -- -D warnings
+      - name: Check G2 clippy baseline (let_underscore_must_use, let_underscore_future)
+        if: matrix.os == 'ubuntu-latest' && hashFiles('peartube-native/scripts/ci/check_audit_baseline.py') != ''
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          python3 scripts/ci/check_audit_baseline.py \
+            --gate G2 --tool clippy \
+            --base "$BASE" \
+            --cmd "cargo clippy --workspace --all-targets --no-deps --message-format=json -- -W clippy::let_underscore_must_use -W clippy::let_underscore_future" \
+            --rule clippy::let_underscore_must_use \
+            --rule clippy::let_underscore_future \
+            --baseline .github/baselines/g2-rust-clippy.json
       # The ignored tests drive the app's own JS: they run here, against the JS_REF checkout.
       - run: cargo test --workspace --no-fail-fast -- --include-ignored --test-threads=1 ${{ matrix.skip }}
       - run: cargo test --manifest-path crates/peartube-bt/Cargo.toml
