@@ -173,6 +173,12 @@ jobs:
       # Fails when a committed reference is not what the app at JS_REF produces.
       - run: node fixtures/gen/check.mjs
       - run: cargo fmt --check -p peartube-native -p peartube-native-ffi
+      - run: cargo fmt --manifest-path crates/peartube-bt/Cargo.toml --check
+      - run: cargo fmt --manifest-path crates/peartube-torrent/Cargo.toml --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo clippy --manifest-path crates/peartube-bt/Cargo.toml --all-targets -- -D warnings
+      - run: cargo clippy --manifest-path crates/peartube-torrent/Cargo.toml --all-targets --all-features -- -D warnings
       # The ignored tests drive the app's own JS: they run here, against the JS_REF checkout.
       - run: cargo test --workspace --no-fail-fast -- --include-ignored --test-threads=1 ${{ matrix.skip }}
+      - run: cargo test --manifest-path crates/peartube-bt/Cargo.toml
+      - run: cargo test --manifest-path crates/peartube-torrent/Cargo.toml --all-features

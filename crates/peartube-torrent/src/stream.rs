@@ -1,77 +1,18 @@
-use std::future::Future;
 use std::io;
 use std::pin::Pin;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 
-use librqbit::ManagedTorrent;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, ReadBuf};
-use tokio::sync::Notify;
-use tokio_util::sync::CancellationToken;
-
-use crate::cache::{PinGuard, TorrentSeedingGate};
-
-pub(crate) type BoxedAsyncRead = Box<dyn AsyncRead + Send + Unpin>;
-pub(crate) type ReopenStreamFn = Arc<
-    dyn Fn(u64) -> Pin<Box<dyn Future<Output = io::Result<BoxedAsyncRead>> + Send>> + Send + Sync,
->;
-
-const MAX_STALL_REOPENS: usize = 8;
-
-enum ReaderState {
-    Streaming(tokio::io::Take<BoxedAsyncRead>),
-    Reopening(Pin<Box<dyn Future<Output = io::Result<BoxedAsyncRead>> + Send>>),
-    Closed,
-}
+use peartube_bt::PieceRangeReader;
+use tokio::io::{AsyncRead, ReadBuf};
 
 pub struct TorrentRangeReader {
-    state: ReaderState,
-    pos: u64,
-    remaining: u64,
-    file_offset: u64,
-    dpl: u64,
-    last_piece: u32,
-    pin_guard: PinGuard,
-    reopen: ReopenStreamFn,
-    reopen_attempts: usize,
-    on_drop: Option<Box<dyn FnOnce() + Send>>,
+    inner: PieceRangeReader,
 }
 
 impl TorrentRangeReader {
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new(
-        stream: BoxedAsyncRead,
-        start: u64,
-        len: u64,
-        file_offset: u64,
-        dpl: u64,
-        last_piece: u32,
-        pin_guard: PinGuard,
-        reopen: ReopenStreamFn,
-        on_drop: impl FnOnce() + Send + 'static,
-    ) -> Self {
-        Self {
-            state: ReaderState::Streaming(stream.take(len)),
-            pos: start,
-            remaining: len,
-            file_offset,
-            dpl: dpl.max(1),
-            last_piece,
-            pin_guard,
-            reopen,
-            reopen_attempts: 0,
-            on_drop: Some(Box::new(on_drop)),
-        }
+    pub(crate) fn new(inner: PieceRangeReader) -> Self {
+        Self { inner }
     }
-}
-
-fn is_recoverable_stream_error(err: &io::Error) -> bool {
-    let msg = err.to_string().to_ascii_lowercase();
-    msg.contains("not in cache")
-        || msg.contains("no chunk tracker")
-        || msg.contains("neither paused nor live")
-        || msg.contains("invalid state")
 }
 
 impl AsyncRead for TorrentRangeReader {
@@ -80,159 +21,7 @@ impl AsyncRead for TorrentRangeReader {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        if self.remaining == 0 || buf.remaining() == 0 {
-            return Poll::Ready(Ok(()));
-        }
-
-        loop {
-            match &mut self.state {
-                ReaderState::Closed => {
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::BrokenPipe,
-                        "torrent stream closed",
-                    )));
-                }
-                ReaderState::Reopening(fut) => match fut.as_mut().poll(cx) {
-                    Poll::Pending => return Poll::Pending,
-                    Poll::Ready(Ok(new_stream)) => {
-                        self.state = ReaderState::Streaming(new_stream.take(self.remaining));
-                    }
-                    Poll::Ready(Err(e)) => {
-                        self.state = ReaderState::Closed;
-                        return Poll::Ready(Err(e));
-                    }
-                },
-                ReaderState::Streaming(take_stream) => {
-                    let before = buf.filled().len();
-                    match Pin::new(take_stream).poll_read(cx, buf) {
-                        Poll::Pending => return Poll::Pending,
-                        Poll::Ready(Ok(())) => {
-                            let n = buf.filled().len() - before;
-                            if n > 0 {
-                                self.pos = self.pos.saturating_add(n as u64);
-                                self.remaining = self.remaining.saturating_sub(n as u64);
-                                self.reopen_attempts = 0;
-                                let cur_piece = u32::try_from(
-                                    self.file_offset.saturating_add(self.pos) / self.dpl,
-                                )
-                                .unwrap_or(self.last_piece)
-                                .min(self.last_piece);
-                                self.pin_guard.advance_to(cur_piece);
-                                return Poll::Ready(Ok(()));
-                            }
-                            if self.remaining > 0 {
-                                self.state = ReaderState::Closed;
-                                return Poll::Ready(Err(io::Error::new(
-                                    io::ErrorKind::UnexpectedEof,
-                                    "unexpected EOF on torrent range stream",
-                                )));
-                            }
-                            return Poll::Ready(Ok(()));
-                        }
-                        Poll::Ready(Err(e)) => {
-                            if is_recoverable_stream_error(&e)
-                                && self.reopen_attempts < MAX_STALL_REOPENS
-                            {
-                                self.reopen_attempts += 1;
-                                let fut = (self.reopen)(self.pos);
-                                self.state = ReaderState::Reopening(fut);
-                                continue;
-                            }
-                            self.state = ReaderState::Closed;
-                            return Poll::Ready(Err(e));
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-impl Drop for TorrentRangeReader {
-    fn drop(&mut self) {
-        if let Some(cb) = self.on_drop.take() {
-            cb();
-        }
-    }
-}
-
-pub(crate) struct PrewarmActiveGuard {
-    active: Arc<AtomicUsize>,
-    wake: Arc<Notify>,
-    gate: Arc<TorrentSeedingGate>,
-}
-
-impl PrewarmActiveGuard {
-    pub(crate) fn new(
-        active: Arc<AtomicUsize>,
-        wake: Arc<Notify>,
-        gate: Arc<TorrentSeedingGate>,
-    ) -> Self {
-        gate.reset_idle_timer();
-        active.fetch_add(1, Ordering::AcqRel);
-        Self { active, wake, gate }
-    }
-}
-
-impl Drop for PrewarmActiveGuard {
-    fn drop(&mut self) {
-        self.active.fetch_sub(1, Ordering::AcqRel);
-        self.gate.mark_idle_now();
-        self.wake.notify_one();
-    }
-}
-
-pub(crate) async fn run_prewarm(
-    handle: Arc<ManagedTorrent>,
-    file_idx: usize,
-    size_bytes: u64,
-    prewarm_bytes: u64,
-    cancel: CancellationToken,
-    _guard: PrewarmActiveGuard,
-) {
-    if size_bytes == 0 || prewarm_bytes == 0 {
-        return;
-    }
-    let head_len = prewarm_bytes.min(size_bytes);
-    if !warm_span(&handle, file_idx, 0, head_len, &cancel).await {
-        return;
-    }
-    if size_bytes > prewarm_bytes {
-        let tail_start = size_bytes.saturating_sub(prewarm_bytes);
-        let tail_len = size_bytes - tail_start;
-        let _ = warm_span(&handle, file_idx, tail_start, tail_len, &cancel).await;
-    }
-}
-
-async fn warm_span(
-    handle: &Arc<ManagedTorrent>,
-    file_idx: usize,
-    offset: u64,
-    len: u64,
-    cancel: &CancellationToken,
-) -> bool {
-    let stream_fut = handle.clone().stream(file_idx);
-    let mut stream = tokio::select! {
-        _ = cancel.cancelled() => return false,
-        res = stream_fut => match res {
-            Ok(s) => s,
-            Err(_) => return false,
-        }
-    };
-    if offset > 0 && stream.seek(io::SeekFrom::Start(offset)).await.is_err() {
-        return false;
-    }
-    let mut limited = stream.take(len);
-    let mut scratch = vec![0u8; 64 * 1024];
-    loop {
-        tokio::select! {
-            _ = cancel.cancelled() => return false,
-            res = limited.read(&mut scratch) => match res {
-                Ok(0) => return true,
-                Ok(_) => {}
-                Err(_) => return false,
-            }
-        }
+        Pin::new(&mut self.inner).poll_read(cx, buf)
     }
 }
 
