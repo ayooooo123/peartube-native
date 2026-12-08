@@ -21,17 +21,19 @@ use hyper::{Method, Request};
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::TokioExecutor;
+use peartube_native::adapters::LoopbackApi;
 use peartube_native::backend::Backend;
 use peartube_native::control_channel::{
     Control, ControlHandlers, RequestFuture, Spec, open_channel, serve_channel,
 };
 use peartube_native::control_protocol::{Body, PAIR_CANDIDATE};
+use peartube_native::external::store::ExternalStore;
 use peartube_native::http::{Api, Options};
 use peartube_native::mnemonic::derive_identity;
 use peartube_native::node::Node;
 use peartube_native::node::api::{
-    MigrateOptions, PairAcceptOptions, PairLinkCheck, PairStartOptions, PairStatus, PutMeta,
-    SearchOptions, SourceSpec, VerifyLink,
+    ApiServer as _, MigrateOptions, PairAcceptOptions, PairLinkCheck, PairStartOptions, PairStatus,
+    PutMeta, SearchOptions, SourceSpec, VerifyLink,
 };
 use peartube_native::node::core::{CoreNode, NodeSource, create_node};
 use peartube_native::node::meta_helpers::parse_hex32;
@@ -2372,9 +2374,9 @@ async fn guest_receiver_qr_link_migrates_media_across_distinct_stores() {
         .get(..16)
         .unwrap_or(&phone_id.channel_key);
     let marker = receiver_dir.join(format!(".migrated-to-{marker_prefix}"));
-    assert!(
-        marker.exists(),
-        "cross-store migration must record completion marker in receiver store"
+    wait_until!(
+        "cross-store migration completion marker written",
+        marker.exists()
     );
 
     // Delete the original receiver store completely so streaming proves bytes live in linked_dir.
@@ -2404,5 +2406,490 @@ async fn guest_receiver_qr_link_migrates_media_across_distinct_stores() {
     assert_eq!(rerun["copied"], 0, "{rerun}");
 
     backend.shutdown();
+    phone.close().await.expect("close phone");
+}
+
+/// Negative control for receiver migration scoping: a non-guest receiver on Account A with local
+/// public media followed by a normal start for Account B in a distinct store must NOT copy A's
+/// media into B or mark A's receiver store as migrated.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unrelated_account_start_does_not_migrate_prior_receiver_media() {
+    let udx = libudx::UdxRuntime::new().expect("udx");
+    let bootstrap = testnet(&udx).await;
+    let acct_a = derive_identity(PHRASE_TV_OLD).expect("account A phrase");
+    let acct_b = derive_identity(PHRASE_PHONE).expect("account B phrase");
+
+    let root = tempfile::tempdir().expect("tv root");
+    let cast_dir = root.path().join("cast");
+    let receiver_dir = root.path().join("receiver-acct-a");
+    let trackers_dir = root.path().join("trackers");
+    std::fs::create_dir_all(&cast_dir).expect("cast dir");
+    std::fs::create_dir_all(&receiver_dir).expect("receiver dir");
+    std::fs::create_dir_all(&trackers_dir).expect("trackers dir");
+
+    // Seed Account A's local public video in the receiver store.
+    {
+        let node_a = seeded(&receiver_dir, PHRASE_TV_OLD, &bootstrap).await;
+        publish(
+            &node_a,
+            "imdb:tt0000956",
+            "Account A Receiver Video",
+            &b"account-a-video-bytes".repeat(128),
+        )
+        .await;
+        node_a.close().await.expect("close seeded account A");
+    }
+
+    let (line_tx, mut line_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+    let backend = Backend::spawn(json!({ "apiPort": 0 }), move |line| {
+        if let Ok(val) = serde_json::from_str::<Value>(line.trim()) {
+            let _ = line_tx.send(val);
+        }
+    })
+    .expect("spawn backend");
+    let next_id = AtomicUsize::new(1);
+
+    async fn call_rpc(
+        backend: &Backend,
+        next_id: &AtomicUsize,
+        line_rx: &mut tokio::sync::mpsc::UnboundedReceiver<Value>,
+        method: &str,
+        params: Value,
+    ) -> Value {
+        let id = next_id.fetch_add(1, Ordering::Relaxed);
+        backend
+            .send(&json!({ "id": id, "method": method, "params": params }).to_string())
+            .expect("send rpc");
+        tokio::time::timeout(WAIT, async {
+            loop {
+                let msg = line_rx.recv().await.expect("backend channel open");
+                if msg.get("id").and_then(Value::as_u64) == Some(id as u64) {
+                    if let Some(err) = msg.get("error").and_then(Value::as_str) {
+                        panic!("backend RPC {id} ({method}) failed: {err}");
+                    }
+                    break msg.get("result").cloned().unwrap_or(Value::Null);
+                }
+            }
+        })
+        .await
+        .expect("backend RPC timeout")
+    }
+
+    let _ = call_rpc(
+        &backend,
+        &next_id,
+        &mut line_rx,
+        "init",
+        json!({ "castStorage": cast_dir.display().to_string() }),
+    )
+    .await;
+    let _ = call_rpc(
+        &backend,
+        &next_id,
+        &mut line_rx,
+        "receiverStart",
+        json!({
+            "guest": false,
+            "peerStorage": receiver_dir.display().to_string(),
+            "masterSeed": acct_a.master_seed_hex(),
+            "settings": {
+                "masterSeed": acct_a.master_seed_hex(),
+                "bootstrap": bootstrap,
+                "lan": false
+            }
+        }),
+    )
+    .await;
+
+    // Normal start for unrelated Account B in a distinct store (no guest QR link handoff).
+    let started_b = call_rpc(
+        &backend,
+        &next_id,
+        &mut line_rx,
+        "start",
+        json!({
+            "trackersDir": trackers_dir.display().to_string(),
+            "defaultFolder": "default",
+            "masterSeed": acct_b.master_seed_hex(),
+            "settings": {
+                "masterSeed": acct_b.master_seed_hex(),
+                "bootstrap": bootstrap,
+                "lan": false
+            }
+        }),
+    )
+    .await;
+    assert_eq!(started_b["channel"], acct_b.channel_key.as_str());
+
+    // Explicitly invoking migrateLocalLibrary must NOT include Account A's receiver store.
+    let mig = call_rpc(
+        &backend,
+        &next_id,
+        &mut line_rx,
+        "migrateLocalLibrary",
+        json!({}),
+    )
+    .await;
+    assert_eq!(mig["migrated"], 0, "{mig}");
+    assert_eq!(mig["copied"], 0, "{mig}");
+
+    let rows = call_rpc(
+        &backend,
+        &next_id,
+        &mut line_rx,
+        "search",
+        json!({ "id": "imdb:tt0000956" }),
+    )
+    .await;
+    assert_eq!(
+        rows.as_array().map(Vec::len),
+        Some(0),
+        "Account B must not receive Account A's receiver media: {rows}"
+    );
+    let b_prefix = acct_b.channel_key.get(..16).unwrap_or(&acct_b.channel_key);
+    assert!(
+        !receiver_dir
+            .join(format!(".migrated-to-{b_prefix}"))
+            .exists(),
+        "Account A's receiver store must not be marked migrated into Account B"
+    );
+
+    backend.shutdown();
+}
+
+/// Failed legacy-store migration (locked store open error or SHA-256 hash mismatch) must return an
+/// error, keep failed channels followed, and leave the legacy directory unmarked for retry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failed_legacy_migration_reports_error_keeps_source_followed_and_leaves_unmarked() {
+    let offline = json!([OFFLINE]);
+    let owner_dir = tempfile::tempdir().expect("owner dir");
+    let owner = seeded(owner_dir.path(), PHRASE_PHONE, &offline).await;
+    let owner_channel = owner.status().await.channel;
+    let prefix = owner_channel.get(..16).unwrap_or(&owner_channel);
+
+    // Case A: locked legacy store -> open fails -> Err returned, ghost stays followed, no marker,
+    // and retry after closing the lock holder succeeds cleanly.
+    let locked_dir = tempfile::tempdir().expect("locked legacy dir");
+    let holder = guest(locked_dir.path(), &offline).await;
+    let guest_bytes = b"retryable-legacy-guest-clip".repeat(128);
+    let guest_key = publish(
+        &holder,
+        "imdb:tt0000957",
+        "Locked Legacy Clip",
+        &guest_bytes,
+    )
+    .await;
+    owner
+        .add_source(SourceSpec::Uri(guest_key.clone()), false)
+        .await
+        .expect("follow locked guest channel");
+
+    let open_err = owner
+        .migrate_local_library(MigrateOptions {
+            legacy_dirs: vec![storage(locked_dir.path())],
+            cleanup_ghosts: true,
+            force: false,
+        })
+        .await
+        .expect_err("locked legacy store must return an error, not silent Ok");
+    assert!(
+        open_err.contains("incomplete") && open_err.contains("failed"),
+        "{open_err}"
+    );
+    assert!(
+        owner
+            .list_sources()
+            .await
+            .iter()
+            .any(|src| src.key == guest_key),
+        "failed legacy channel must stay followed"
+    );
+    let locked_marker = locked_dir.path().join(format!(".migrated-to-{prefix}"));
+    assert!(
+        !locked_marker.exists(),
+        "failed legacy store must not be marked migrated"
+    );
+
+    // Release the lock and retry: migration succeeds, unfollows ghost, and writes marker.
+    holder.close().await.expect("close lock holder");
+    let retried = owner
+        .migrate_local_library(MigrateOptions {
+            legacy_dirs: vec![storage(locked_dir.path())],
+            cleanup_ghosts: true,
+            force: false,
+        })
+        .await
+        .expect("retry after lock release succeeds");
+    assert_eq!(retried.copied, 1, "{retried:?}");
+    assert_eq!(retried.migrated, 1, "{retried:?}");
+    assert!(retried.cleaned_sources.contains(&guest_key), "{retried:?}");
+    assert!(
+        locked_marker.exists(),
+        "clean retry writes completion marker"
+    );
+
+    // Case B: SHA-256 mismatch in legacy store -> returns Err, keeps ghost followed, no marker.
+    let bad_dir = tempfile::tempdir().expect("bad hash dir");
+    let bad_guest_key = {
+        let bad_guest = guest(bad_dir.path(), &offline).await;
+        let bad_key = bad_guest.channel().primary_key();
+        let data = b"payload-with-tampered-sha256".repeat(64);
+        let published = bad_guest
+            .publish(
+                PutMeta {
+                    id: "imdb:tt0000958".to_owned(),
+                    title: "Valid Clip".to_owned(),
+                    private_entry: None,
+                    epoch: None,
+                    store: None,
+                    expected_size: Some(Some(data.len() as u64)),
+                    extra: serde_json::Map::new(),
+                },
+                NodeSource::bytes(data),
+            )
+            .await
+            .expect("publish blob");
+        let mut tampered = serde_json::to_value(&published.announce).expect("announce json");
+        tampered["id"] = json!("imdb:tt0000959");
+        tampered["title"] = json!("Tampered Hash Clip");
+        tampered["sha256"] = json!("00".repeat(32));
+        bad_guest
+            .channel()
+            .append(tampered)
+            .await
+            .expect("append tampered announce");
+        bad_guest.close().await.expect("close bad hash guest");
+        bad_key
+    };
+    owner
+        .add_source(SourceSpec::Uri(bad_guest_key.clone()), false)
+        .await
+        .expect("follow tampered guest channel");
+
+    let hash_err = owner
+        .migrate_local_library(MigrateOptions {
+            legacy_dirs: vec![storage(bad_dir.path())],
+            cleanup_ghosts: true,
+            force: false,
+        })
+        .await
+        .expect_err("SHA-256 mismatch must return Err, not clean skip");
+    assert!(
+        hash_err.contains("SHA-256 mismatch"),
+        "expected SHA-256 mismatch error, got: {hash_err}"
+    );
+    assert!(
+        owner
+            .list_sources()
+            .await
+            .iter()
+            .any(|src| src.key == bad_guest_key),
+        "channel with hash mismatch failure must remain followed"
+    );
+    assert!(
+        !bad_dir
+            .path()
+            .join(format!(".migrated-to-{prefix}"))
+            .exists(),
+        "directory with hash mismatch must not be marked complete"
+    );
+
+    owner.close().await.expect("close owner");
+}
+
+/// Candidate Account Sync opened during pre-verdict verification must NOT publish updates to the
+/// live loopback provider sync until pairing commits: rejecting leaves seeded local TorBox/indexer
+/// keys intact on disk, while accepting applies and persists the newer candidate update.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn provisional_candidate_account_does_not_overwrite_provider_keys_until_commit() {
+    let udx = libudx::UdxRuntime::new().expect("udx");
+    let bootstrap = testnet(&udx).await;
+    let phone_dir = tempfile::tempdir().expect("phone dir");
+    let phone = seeded(phone_dir.path(), PHRASE_PHONE, &bootstrap).await;
+
+    let tv_dir = tempfile::tempdir().expect("tv dir");
+    let tv_config_dir = tempfile::tempdir().expect("tv external config dir");
+    let now_ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_millis() as u64;
+
+    // Seed local TorBox + indexer keys on the TV's stable external config store.
+    let seeded_store = ExternalStore::open(tv_config_dir.path());
+    seeded_store
+        .update(&json!({
+            "debrid": [{ "id": "tb-local", "type": "torbox", "apiKey": "local-torbox-secret" }],
+            "indexers": [{
+                "id": "ix-local",
+                "type": "torznab",
+                "url": "https://local.ix.test",
+                "apiKey": "local-ix-secret"
+            }],
+            "updatedAt": now_ts
+        }))
+        .expect("seed local TV provider keys");
+    drop(seeded_store);
+
+    // Publish a deliberately NEWER candidate `external:config` on the phone that explicitly clears
+    // debrid keys and replaces the indexer.
+    let candidate_ts = now_ts + 60_000;
+    phone
+        .account_put(
+            "external:config",
+            json!({
+                "version": 1,
+                "allowExternalOverClearnet": false,
+                "shareMagnetIndex": true,
+                "tmdbApiKey": "",
+                "debrid": [],
+                "debridCleared": true,
+                "indexers": [{
+                    "id": "ix-candidate",
+                    "type": "torznab",
+                    "url": "https://candidate.ix.test",
+                    "apiKey": "candidate-ix-secret"
+                }],
+                "indexersCleared": false,
+                "updatedAt": candidate_ts
+            }),
+        )
+        .await
+        .expect("phone puts newer external:config");
+
+    let tv = guest(tv_dir.path(), &bootstrap).await;
+    let loopback = LoopbackApi::new(0);
+    loopback
+        .sync_external_storage(Some(tv_config_dir.path().to_path_buf()), Vec::new())
+        .await
+        .expect("pin external config dir");
+    let _api_url = loopback
+        .start(Arc::clone(&tv), Arc::new(|_| {}))
+        .await
+        .expect("start loopback api");
+
+    // Part 1: REJECTED pairing — wait inside verify_link until the candidate `external:config`
+    // actually replicates onto the provisional Account Sync session, assert provisional flag is
+    // active, then reject. Local provider keys must remain intact on disk!
+    let saw_replicated_config = Arc::new(AtomicBool::new(false));
+    let saw_provisional = Arc::new(AtomicBool::new(false));
+    let reject_check = {
+        let tv = Arc::downgrade(&tv);
+        let saw_cfg = Arc::clone(&saw_replicated_config);
+        let saw_prov = Arc::clone(&saw_provisional);
+        verify_link(move || {
+            let tv = tv.clone();
+            let saw_cfg = Arc::clone(&saw_cfg);
+            let saw_prov = Arc::clone(&saw_prov);
+            async move {
+                if let Some(tv) = tv.upgrade() {
+                    saw_prov.store(tv.is_account_provisional(), Ordering::Release);
+                    let got = tokio::time::timeout(Duration::from_secs(20), async {
+                        loop {
+                            if let Ok(state) = tv.account_state().await
+                                && state
+                                    .raw
+                                    .get("external:config")
+                                    .and_then(|v| v.get("value"))
+                                    .and_then(|v| v.get("updatedAt"))
+                                    .and_then(Value::as_u64)
+                                    == Some(candidate_ts)
+                            {
+                                break true;
+                            }
+                            tokio::time::sleep(POLL).await;
+                        }
+                    })
+                    .await
+                    .unwrap_or(false);
+                    saw_cfg.store(got, Ordering::Release);
+                }
+                Err("reject_candidate_provider_sync".to_owned())
+            }
+        })
+    };
+
+    let started = tv
+        .pair_start(PairStartOptions {
+            verify_link: Some(reject_check),
+            ..candidate("Provider Guard TV")
+        })
+        .await
+        .expect("start reject pair");
+    let accepted = within(
+        "phone accept reject pair",
+        phone.pair_accept(accept(qr_of(&started))),
+    )
+    .await
+    .expect("accept reject pair");
+    let approved = within(
+        "phone approve reject pair",
+        phone.pair_approve(&accepted.request_id),
+    )
+    .await
+    .expect("approve reject pair");
+    assert_eq!(approved.linked, Some(false));
+    assert_eq!(approved.rolled_back, Some(true));
+    assert!(
+        saw_provisional.load(Ordering::Acquire),
+        "Account Sync must be provisional during verify_link"
+    );
+    assert!(
+        saw_replicated_config.load(Ordering::Acquire),
+        "candidate external:config must replicate during verify_link to prove guard blocked import"
+    );
+    assert!(
+        !tv.is_account_provisional(),
+        "provisional flag must clear after rollback"
+    );
+
+    // Reopen ExternalStore from disk: seeded local TorBox + indexer keys must be 100% untouched.
+    let reopened_after_reject = ExternalStore::open(tv_config_dir.path()).get();
+    assert_eq!(reopened_after_reject.debrid.len(), 1);
+    assert_eq!(
+        reopened_after_reject.debrid[0].api_key,
+        "local-torbox-secret"
+    );
+    assert!(!reopened_after_reject.debrid_cleared);
+    assert_eq!(reopened_after_reject.indexers.len(), 1);
+    assert_eq!(reopened_after_reject.indexers[0].api_key, "local-ix-secret");
+
+    // Part 2: ACCEPTED pairing — once pairing commits, the deferred Account Sync notification
+    // publishes the candidate update and persists it to disk.
+    let started_ok = tv
+        .pair_start(candidate("Provider Guard TV"))
+        .await
+        .expect("start accept pair");
+    let accepted_ok = within(
+        "phone accept ok pair",
+        phone.pair_accept(accept(qr_of(&started_ok))),
+    )
+    .await
+    .expect("accept ok pair");
+    let approved_ok = within(
+        "phone approve ok pair",
+        phone.pair_approve(&accepted_ok.request_id),
+    )
+    .await
+    .expect("approve ok pair");
+    assert_eq!(approved_ok.linked, Some(true), "{approved_ok:?}");
+    assert!(!tv.is_account_provisional());
+
+    wait_until!(
+        "accepted candidate external:config persisted to disk",
+        ExternalStore::open(tv_config_dir.path()).get().updated_at == candidate_ts
+    );
+    let reopened_after_accept = ExternalStore::open(tv_config_dir.path()).get();
+    assert!(
+        reopened_after_accept.debrid.is_empty() && reopened_after_accept.debrid_cleared,
+        "accepted newer debrid clear must apply: {reopened_after_accept:?}"
+    );
+    assert_eq!(reopened_after_accept.indexers.len(), 1);
+    assert_eq!(
+        reopened_after_accept.indexers[0].api_key,
+        "candidate-ix-secret"
+    );
+
+    loopback.close().await;
+    tv.close().await.expect("close tv");
     phone.close().await.expect("close phone");
 }

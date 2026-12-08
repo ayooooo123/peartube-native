@@ -444,6 +444,13 @@ pub struct CastPairReply {
 // --------------------------------------------------------------------------------------------
 // State
 
+/// Completed guest-receiver QR link handoff awaiting migration into its matched destination channel.
+#[derive(Clone, Debug)]
+struct PendingGuestHandoff {
+    source_dir: String,
+    channel_key: String,
+}
+
 /// State the adapters reach back into while the app is inside an adapter call.
 struct Shared<N: Node, A> {
     node: Mutex<Option<Arc<N>>>,
@@ -451,6 +458,10 @@ struct Shared<N: Node, A> {
     cast: Mutex<Option<Arc<dyn Cast>>>,
     suspended: AtomicBool,
     live_ip: Mutex<Option<String>>,
+    /// Peer store currently serving an active guest receiver (`receiverStart({ guest: true })`).
+    guest_receiver_storage: Mutex<Option<String>>,
+    /// Guest receiver store bound to the channel key produced by a committed QR link.
+    pending_guest_handoff: Mutex<Option<PendingGuestHandoff>>,
 }
 
 pub struct App<N, F, C, L, A, K>
@@ -475,8 +486,6 @@ where
     last_default_folder: Option<String>,
     cast_storage: Option<String>,
     cast_peer_storage: Option<String>,
-    /// Actual peer store opened by `open_receiver_node`, carried forward for cross-store migration.
-    last_receiver_storage: Option<String>,
     legacy_external_storage_dirs: Vec<String>,
     last_external_migration_error: Option<String>,
     migrate_task: Option<tokio::task::JoinHandle<()>>,
@@ -527,6 +536,8 @@ where
             cast: Mutex::new(None),
             suspended: AtomicBool::new(false),
             live_ip: Mutex::new(None),
+            guest_receiver_storage: Mutex::new(None),
+            pending_guest_handoff: Mutex::new(None),
         });
         let mut app = Self {
             factory,
@@ -542,7 +553,6 @@ where
             last_default_folder: None,
             cast_storage: None,
             cast_peer_storage: None,
-            last_receiver_storage: None,
             legacy_external_storage_dirs: Vec::new(),
             last_external_migration_error: None,
             migrate_task: None,
@@ -941,11 +951,27 @@ where
             }
         });
         let pair_event_events = self.events.clone();
+        let pair_event_shared = Arc::clone(&self.shared);
         let mut on_pair_event = node.on_pair_event();
         tokio::spawn(async move {
             loop {
                 match on_pair_event.recv().await {
                     Ok(pair_event) => {
+                        if pair_event.get("type").and_then(Value::as_str) == Some("linked")
+                            && let Some(channel_key) = pair_event
+                                .get("channelKey")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|key| protocol::is_hex64(key))
+                            && let Some(source_dir) =
+                                lock(&pair_event_shared.guest_receiver_storage).clone()
+                        {
+                            *lock(&pair_event_shared.pending_guest_handoff) =
+                                Some(PendingGuestHandoff {
+                                    source_dir,
+                                    channel_key: channel_key.to_lowercase(),
+                                });
+                        }
                         if pair_event_events
                             .send(AppEvent::PairEvent { pair_event })
                             .is_err()
@@ -1084,7 +1110,6 @@ where
         let peer_dir = factory
             .peer_storage(self.cast_peer_storage.as_deref(), &storage)
             .await;
-        self.last_receiver_storage = Some(peer_dir.clone());
         factory.reclaim(&peer_dir);
         let budget =
             receiver_memory_bytes(&std::fs::read_to_string("/proc/meminfo").unwrap_or_default());
@@ -1166,6 +1191,12 @@ where
             .create(options)
             .await
             .map_err(|error| error.to_string())?;
+        if guest && node.status().await.guest {
+            *lock(&self.shared.guest_receiver_storage) = Some(peer_dir.clone());
+        } else {
+            *lock(&self.shared.guest_receiver_storage) = None;
+            *lock(&self.shared.pending_guest_handoff) = None;
+        }
         self.attach_node(node.clone(), Owner::Receiver).await;
         let cache_max_bytes = node_opts
             .as_ref()
@@ -1402,16 +1433,21 @@ where
         self.lan_wanted = options.lan;
         self.move_lan().await;
         self.start_loopback_api(node.clone(), true).await?;
-        let has_linked_identity = master_seed.is_some()
-            || options.tracker.is_some()
-            || options.mnemonic.is_some()
-            || found;
+        *lock(&self.shared.guest_receiver_storage) = None;
+        let handoff = lock(&self.shared.pending_guest_handoff).take();
         if !guest && !node.vault_status().await.locked {
+            let dest_channel = node.status().await.channel;
+            let matched_handoff = handoff.filter(|h| h.channel_key == dest_channel);
             let auto_dirs = self.start_auto_migrate_dirs(
                 &storage,
                 options.tracker.is_some(),
-                has_linked_identity,
+                matched_handoff.as_ref().map(|h| h.source_dir.as_str()),
             );
+            if let Some(matched) = matched_handoff {
+                // Keep the matched handoff available if the caller invokes `migrateLocalLibrary`
+                // directly before the 1.5 s background task runs.
+                *lock(&self.shared.pending_guest_handoff) = Some(matched);
+            }
             self.schedule_auto_migrate(&node, auto_dirs);
         }
         let discovered = node
@@ -1442,16 +1478,25 @@ where
                 if !still_current || running_node.closing() {
                     return;
                 }
-                if let Ok(res) = running_node
+                match running_node
                     .migrate_local_library(MigrateOptions {
                         legacy_dirs: auto_dirs.clone(),
                         cleanup_ghosts: true,
                         force: false,
                     })
                     .await
-                    && (res.migrated > 0 || !res.cleaned_sources.is_empty())
                 {
-                    let _ = changes.send(());
+                    Ok(res) => {
+                        if res.migrated > 0 || !res.cleaned_sources.is_empty() {
+                            let _ = changes.send(());
+                        }
+                    }
+                    Err(error) => {
+                        crate::relay::log(
+                            "library-migration failed",
+                            json!({ "error": error, "legacyDirs": auto_dirs }),
+                        );
+                    }
                 }
                 let primary = running_node.status().await.channel;
                 let marker = format!(".migrated-to-{}", primary.get(..16).unwrap_or(&primary));
@@ -1475,12 +1520,12 @@ where
     }
 
     /// Distinct legacy stores eligible for automatic post-start migration (`worklet/worker.js`
-    /// plus a distinct receiver store carried over from guest mode).
+    /// plus a distinct guest receiver store only when a QR link handed off into this channel).
     fn start_auto_migrate_dirs(
         &self,
         storage: &str,
         has_tracker: bool,
-        has_linked_identity: bool,
+        matched_guest_handoff_dir: Option<&str>,
     ) -> Vec<String> {
         let mut dirs = Vec::new();
         let mut push_dir = |candidate: String| {
@@ -1502,13 +1547,8 @@ where
         {
             push_dir(app_settings::join(trackers_dir, default_folder));
         }
-        if has_linked_identity {
-            if let Some(recv) = self.last_receiver_storage.as_deref() {
-                push_dir(recv.to_owned());
-            }
-            if let Some(peer) = self.cast_peer_storage.as_deref() {
-                push_dir(peer.to_owned());
-            }
+        if let Some(recv) = matched_guest_handoff_dir {
+            push_dir(recv.to_owned());
         }
         dirs
     }
@@ -1865,19 +1905,12 @@ where
                 legacy_dirs.push(app_settings::join(trackers_dir, folder));
             }
         }
-        if let Some(recv) = self
-            .last_receiver_storage
-            .as_deref()
-            .filter(|dir| !dir.is_empty())
+        let channel = node.status().await.channel;
+        if let Some(handoff) = lock(&self.shared.pending_guest_handoff).clone()
+            && !channel.is_empty()
+            && handoff.channel_key == channel
         {
-            legacy_dirs.push(recv.to_owned());
-        }
-        if let Some(peer) = self
-            .cast_peer_storage
-            .as_deref()
-            .filter(|dir| !dir.is_empty())
-        {
-            legacy_dirs.push(peer.to_owned());
+            legacy_dirs.push(handoff.source_dir);
         }
         let res = node
             .migrate_local_library(MigrateOptions {

@@ -754,6 +754,7 @@ impl CandidateHost {
         }
         self.emit_stage(&job, "refreshing");
         snapshot.commit();
+        self.ctx.commit_seed_switch();
         let reopen_needed =
             self.ctx.is_guest() || self.ctx.primary_key() != job.info.expected_channel_key;
         if let Some(cur) = lock(&self.state)

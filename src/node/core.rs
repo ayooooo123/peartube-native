@@ -1196,6 +1196,14 @@ impl CoreNode {
         Ok(())
     }
 
+    /// Returns true while Account Sync is holding an uncommitted candidate pairing session.
+    pub fn is_account_provisional(&self) -> bool {
+        self.inner
+            .account
+            .get()
+            .is_some_and(|account| account.is_provisional())
+    }
+
     /// Fires strictly after a candidate peer control-channel close callback finishes.
     pub fn on_pair_peer_close(&self) -> watch::Receiver<u64> {
         self.inner
@@ -2228,7 +2236,11 @@ impl PairHost for PairHostImpl {
             let identity = guard
                 .as_ref()
                 .ok_or_else(|| "Identity unavailable".to_owned())?;
-            identity.begin_seed_switch().map_err(|e| e.to_string())
+            let snapshot = identity.begin_seed_switch().map_err(|e| e.to_string())?;
+            if let Some(account) = shared.account.get() {
+                account.set_provisional(true);
+            }
+            Ok(snapshot)
         })
     }
 
@@ -2289,6 +2301,14 @@ impl PairHost for PairHostImpl {
             }
             restored
         })
+    }
+
+    fn commit_seed_switch(&self) {
+        if let Some(shared) = self.0.upgrade()
+            && let Some(account) = shared.account.get()
+        {
+            account.commit_provisional();
+        }
     }
 
     fn open_account_join(

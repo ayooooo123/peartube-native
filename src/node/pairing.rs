@@ -370,6 +370,8 @@ pub trait PairHost: Send + Sync + 'static {
     /// `rollbackSeedSwitch(tx)`: restores the snapshot; an error says the old vault did not come
     /// back.
     fn rollback_seed_switch(&self, snapshot: SeedSwitch) -> BoxFuture<'static, Result<(), String>>;
+    /// Commits a verified candidate seed switch and publishes deferred Account Sync updates.
+    fn commit_seed_switch(&self) {}
     /// Opens and joins the vault's account; the joined account key, `None` without an account.
     fn open_account_join(&self) -> BoxFuture<'static, Result<Option<String>, String>>;
     fn network(&self) -> Arc<Network>;

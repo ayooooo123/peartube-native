@@ -6,7 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
@@ -269,6 +269,9 @@ pub struct AccountSync {
     writer_sync: tokio::sync::Mutex<()>,
     state: Mutex<State>,
     last_sync_at: AtomicU64,
+    /// True while verifying an uncommitted candidate pairing seed switch: suppresses account change
+    /// notifications and blocks provider-config sync until pairing commits or rolls back.
+    provisional: AtomicBool,
     changes: watch::Sender<u64>,
     listeners: Mutex<Vec<(u64, ChangeListener)>>,
     next_listener: AtomicU64,
@@ -336,6 +339,7 @@ impl AccountSync {
             writer_sync: tokio::sync::Mutex::new(()),
             state: Mutex::new(State::default()),
             last_sync_at: AtomicU64::new(0),
+            provisional: AtomicBool::new(false),
             changes,
             listeners: Mutex::new(Vec::new()),
             next_listener: AtomicU64::new(0),
@@ -371,7 +375,26 @@ impl AccountSync {
         })
     }
 
+    /// Marks whether the currently open account session is provisional (pre-verdict pairing).
+    pub fn set_provisional(&self, value: bool) {
+        self.provisional.store(value, Ordering::Release);
+    }
+
+    /// Returns true while a provisional candidate account session is being verified.
+    pub fn is_provisional(&self) -> bool {
+        self.provisional.load(Ordering::Acquire)
+    }
+
+    /// Commits a verified candidate account session and publishes deferred change notifications.
+    pub fn commit_provisional(&self) {
+        self.provisional.store(false, Ordering::Release);
+        self.notify_change();
+    }
+
     fn notify_change(&self) {
+        if self.provisional.load(Ordering::Acquire) {
+            return;
+        }
         self.last_sync_at.store(now_ms(), Ordering::Release);
         self.changes.send_modify(|n| *n += 1);
         {
@@ -993,8 +1016,9 @@ impl AccountSync {
     }
 
     /// Reconciles Account Sync after rolling back a candidate seed switch: always closes the
-    /// candidate session (leaving its swarm/LAN topic), and if `reopen` is true reopens the
-    /// restored identity's account (a no-op for a former guest or locked vault).
+    /// candidate session (leaving its swarm/LAN topic) while still provisional, reopens the
+    /// restored identity's account if `reopen` is true (a no-op for a former guest or locked
+    /// vault), then clears the provisional gate and notifies listeners.
     pub async fn reconcile_after_rollback(
         &self,
         reopen: bool,
@@ -1002,11 +1026,14 @@ impl AccountSync {
     ) -> Result<(), String> {
         let _guard = self.lifecycle.lock().await;
         self.close_unlocked().await;
-        if reopen {
-            self.open_unlocked(prior_join).await?;
-        }
+        let res = if reopen {
+            self.open_unlocked(prior_join).await
+        } else {
+            Ok(())
+        };
+        self.provisional.store(false, Ordering::Release);
         self.notify_change();
-        Ok(())
+        res
     }
 
     /// Returns whether the currently open session was opened in join mode.

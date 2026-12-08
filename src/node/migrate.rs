@@ -123,6 +123,7 @@ async fn run_migration(shared: &Shared, opts: MigrateOptions) -> Result<MigrateR
 
     let primary = channel.primary_key();
     let mut copied = 0u64;
+    let mut failures: Vec<String> = Vec::new();
     if !closing(shared) {
         let legacy = legacy_dirs_needing_copy(
             shared.storage.path(),
@@ -134,7 +135,7 @@ async fn run_migration(shared: &Shared, opts: MigrateOptions) -> Result<MigrateR
             if closing(shared) {
                 break;
             }
-            if let Ok((dir_copied, dir_skipped)) = migrate_legacy_dir(
+            match migrate_legacy_dir(
                 shared,
                 channel,
                 Path::new(&dir),
@@ -144,8 +145,14 @@ async fn run_migration(shared: &Shared, opts: MigrateOptions) -> Result<MigrateR
             )
             .await
             {
-                copied += dir_copied;
-                skipped += dir_skipped;
+                Ok(report) => {
+                    copied += report.copied;
+                    skipped += report.skipped;
+                    failures.extend(report.failures);
+                }
+                Err(error) => {
+                    failures.push(format!("legacy folder {dir}: {error}"));
+                }
             }
         }
     }
@@ -158,13 +165,15 @@ async fn run_migration(shared: &Shared, opts: MigrateOptions) -> Result<MigrateR
     if migrated_total > 0 || !cleaned_sources.is_empty() {
         shared.changed();
     }
-    if !unread.is_empty() {
-        let parts: Vec<String> = unread
+    if !unread.is_empty() || !failures.is_empty() {
+        let mut parts: Vec<String> = unread
             .iter()
             .map(|key| format!("channel {key} could not be read"))
             .collect();
+        parts.extend(failures);
         return Err(format!(
-            "Library migration is incomplete ({migrated_total} moved, {skipped} skipped): {}",
+            "Library migration is incomplete ({migrated_total} moved, {skipped} skipped, {} failed): {}",
+            parts.len(),
             parts.join("; ")
         ));
     }
@@ -464,20 +473,31 @@ impl PutSource for LegacyCoreSource {
     fn on_hash_state(&mut self, _state: &[u8], _bytes: u64) {}
 }
 
+enum CopyOutcome {
+    Copied,
+    Skipped,
+}
+
+struct LegacyDirReport {
+    copied: u64,
+    skipped: u64,
+    failures: Vec<String>,
+}
+
 async fn copy_entry_from_legacy_store(
     shared: &Shared,
     channel: &Channel,
     old_store: &Corestore,
     op: &Value,
-) -> Result<bool, String> {
+) -> Result<CopyOutcome, String> {
     let (Some(blobs), Some(net)) = (shared.blobs.get(), shared.net.get()) else {
         return Err("Node is not open".to_owned());
     };
     let Some(entry) = announce_from_op(op) else {
-        return Ok(false);
+        return Ok(CopyOutcome::Skipped);
     };
     let Some(blob_key) = parse_hex32(&entry.blobs) else {
-        return Ok(false);
+        return Ok(CopyOutcome::Skipped);
     };
     let mut opts = StoreGetOptions::key(blob_key);
     opts.inactive = true;
@@ -489,7 +509,7 @@ async fn copy_entry_from_legacy_store(
     );
     if !has_whole_blob(&core, &entry.blob) {
         core.close();
-        return Ok(false);
+        return Ok(CopyOutcome::Skipped);
     }
     let mut extra = Map::new();
     if let Some(music) = op.get("music").filter(|music| js_truthy(music)) {
@@ -524,7 +544,10 @@ async fn copy_entry_from_legacy_store(
                 let _ = shared.storage.store().purge(&disc).await;
             }
         }
-        return Ok(false);
+        return Err(format!(
+            "SHA-256 mismatch copying {}: expected {}, got {}",
+            entry.id, entry.sha256, new_op.sha256
+        ));
     }
     let new_value = serde_json::to_value(&new_op).map_err(|error| error.to_string())?;
     let before = channel.local_length();
@@ -533,9 +556,12 @@ async fn copy_entry_from_legacy_store(
         .await
         .map_err(|error| error.to_string())?;
     if channel.local_length() <= before {
-        return Err("Library migration stopped: a copied entry did not land".to_owned());
+        return Err(format!(
+            "copied entry {} did not land in destination channel",
+            entry.id
+        ));
     }
-    Ok(true)
+    Ok(CopyOutcome::Copied)
 }
 
 async fn copy_channel_ops(
@@ -544,10 +570,10 @@ async fn copy_channel_ops(
     old_store: &Corestore,
     ops: &[Value],
     existing: &mut HashSet<String>,
-) -> (u64, u64, bool) {
+) -> (u64, u64, Vec<String>) {
     let mut copied = 0u64;
     let mut skipped = 0u64;
-    let mut had_failure = false;
+    let mut failures = Vec::new();
     for op in ops {
         if closing(shared) {
             break;
@@ -558,18 +584,15 @@ async fn copy_channel_ops(
             continue;
         }
         match copy_entry_from_legacy_store(shared, channel, old_store, op).await {
-            Ok(true) => {
+            Ok(CopyOutcome::Copied) => {
                 existing.insert(fingerprint);
                 copied += 1;
             }
-            Ok(false) => skipped += 1,
-            Err(_) => {
-                had_failure = true;
-                skipped += 1;
-            }
+            Ok(CopyOutcome::Skipped) => skipped += 1,
+            Err(reason) => failures.push(reason),
         }
     }
-    (copied, skipped, had_failure)
+    (copied, skipped, failures)
 }
 
 /// `migrateLegacyDir`: copies locally held public videos from a distinct legacy storage folder
@@ -581,18 +604,26 @@ async fn migrate_legacy_dir(
     existing: &mut HashSet<String>,
     migrated: &mut Vec<[u8; 32]>,
     force: bool,
-) -> Result<(u64, u64), String> {
+) -> Result<LegacyDirReport, String> {
     let primary = channel.primary_key();
     let marker = legacy_dir.join(format!(
         ".migrated-to-{}",
         primary.get(..16).unwrap_or(&primary)
     ));
     if !force && marker.exists() {
-        return Ok((0, 0));
+        return Ok(LegacyDirReport {
+            copied: 0,
+            skipped: 0,
+            failures: Vec::new(),
+        });
     }
     let cs_dir = legacy_dir.join("corestore");
     if !cs_dir.exists() {
-        return Ok((0, 0));
+        return Ok(LegacyDirReport {
+            copied: 0,
+            skipped: 0,
+            failures: Vec::new(),
+        });
     }
     let founded = read_founded_from_dir(legacy_dir);
     let old_store = Corestore::open_with_options(
@@ -606,35 +637,42 @@ async fn migrate_legacy_dir(
 
     let mut copied = 0u64;
     let mut skipped = 0u64;
-    let mut had_failure = false;
-    let candidates = discover_candidate_channels(&old_store, &founded, &primary).await;
-    match candidates {
+    let mut failures = Vec::new();
+    match discover_candidate_channels(&old_store, &founded, &primary).await {
         Ok(candidates) => {
             for (ns, key) in candidates {
                 if closing(shared) {
                     break;
                 }
                 let Ok(ops) = read_channel_announces(&old_store.namespace(&ns), key).await else {
-                    had_failure = true;
+                    failures.push(format!(
+                        "legacy channel {} in {} could not be read",
+                        hex_encode(&key),
+                        legacy_dir.display()
+                    ));
                     continue;
                 };
-                migrated.push(key);
-                let (c, s, failed) =
+                let (c, s, channel_failures) =
                     copy_channel_ops(shared, channel, &old_store, &ops, existing).await;
                 copied += c;
                 skipped += s;
-                if failed {
-                    had_failure = true;
+                if channel_failures.is_empty() {
+                    migrated.push(key);
+                } else {
+                    failures.extend(channel_failures);
                 }
             }
         }
-        Err(_) => {
-            had_failure = true;
+        Err(error) => {
+            failures.push(format!(
+                "discovering channels in {} failed: {error}",
+                legacy_dir.display()
+            ));
         }
     }
     old_store.close().await;
 
-    if !closing(shared) && !had_failure {
+    if !closing(shared) && failures.is_empty() {
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
@@ -653,7 +691,11 @@ async fn migrate_legacy_dir(
             }
         }
     }
-    Ok((copied, skipped))
+    Ok(LegacyDirReport {
+        copied,
+        skipped,
+        failures,
+    })
 }
 
 /// `cleanupGhostSources`: the followed source and the account's `source:<key>` record of every

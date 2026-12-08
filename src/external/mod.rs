@@ -280,6 +280,10 @@ pub trait ExternalNode: Send + Sync {
     fn private_routing(&self) -> bool;
     fn meta(&self) -> Option<Arc<dyn ExternalMeta>>;
     fn vault_locked(&self) -> BoxFuture<'static, bool>;
+    /// True while Account Sync is verifying an uncommitted candidate pairing session.
+    fn account_provisional(&self) -> bool {
+        false
+    }
     fn account_state(&self) -> BoxFuture<'static, Result<AccountState, String>>;
     fn account_put(&self, key: String, value: Value) -> BoxFuture<'static, Result<(), String>>;
     fn publish_magnets<'a>(
@@ -986,7 +990,7 @@ impl ExternalHost {
         let Some(node) = (self.node)() else {
             return;
         };
-        if node.vault_locked().await {
+        if node.account_provisional() || node.vault_locked().await {
             return;
         }
         let Ok(payload) = serde_json::to_value(self.store.export_for_sync()) else {
@@ -1001,7 +1005,7 @@ impl ExternalHost {
         let Some(node) = (self.node)() else {
             return false;
         };
-        if node.vault_locked().await {
+        if node.account_provisional() || node.vault_locked().await {
             return false;
         }
         let Ok(acc) = node.account_state().await else {

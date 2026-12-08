@@ -73,6 +73,10 @@ impl ExternalNode for CoreExternalNode {
         Box::pin(async move { node.vault_status().await.locked })
     }
 
+    fn account_provisional(&self) -> bool {
+        self.0.is_account_provisional()
+    }
+
     fn account_state(&self) -> BoxFuture<'static, Result<AccountState, String>> {
         let node = Arc::clone(&self.0);
         Box::pin(async move { node.account_state().await.map_err(|e| e.to_string()) })
