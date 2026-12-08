@@ -27,6 +27,7 @@ pub enum PieceStatus {
 struct CachedPieceMeta {
     len: u64,
     seq: u64,
+    commit_seq: u64,
 }
 
 enum DiskCmd {
@@ -46,6 +47,7 @@ type EvictListener = Arc<dyn Fn(InfoHash, u32) + Send + Sync>;
 
 struct CacheState {
     next_seq: u64,
+    next_commit_seq: u64,
     next_pin_id: u64,
     total_bytes: u64,
     max_bytes: u64,
@@ -66,6 +68,7 @@ impl CacheState {
     fn new(max_bytes: u64) -> Self {
         Self {
             next_seq: 0,
+            next_commit_seq: 0,
             next_pin_id: 0,
             total_bytes: 0,
             max_bytes,
@@ -136,8 +139,42 @@ impl PieceCache {
             .unwrap_or_default()
     }
 
+    pub fn cached_pieces_with_len(&self, ih: InfoHash) -> Vec<(u32, u64)> {
+        let st = self.state.lock();
+        let Some(set) = st.pieces_by_torrent.get(&ih) else {
+            return Vec::new();
+        };
+        set.iter()
+            .filter_map(|&p| st.entries.get(&(ih, p)).map(|m| (p, m.len)))
+            .collect()
+    }
+
     pub fn contains_piece(&self, ih: InfoHash, piece_idx: u32) -> bool {
         self.state.lock().entries.contains_key(&(ih, piece_idx))
+    }
+
+    pub fn invalidate_piece(&self, ih: InfoHash, piece_idx: u32) {
+        let mut to_remove_files = Vec::new();
+        let mut evicted_items = Vec::new();
+        let listeners: Vec<(InfoHash, EvictListener)>;
+        {
+            let mut st = self.state.lock();
+            Self::remove_entry_locked(
+                &self.cache_dir,
+                &mut st,
+                ih,
+                piece_idx,
+                true,
+                &mut to_remove_files,
+                &mut evicted_items,
+            );
+            self.total_bytes.store(st.total_bytes, Ordering::Release);
+            listeners = Self::collect_listeners(&st, &evicted_items);
+        }
+        if !to_remove_files.is_empty() {
+            let _ = self.disk_tx.send(DiskCmd::RemoveFiles(to_remove_files));
+        }
+        Self::fire_listeners(&listeners, &evicted_items);
     }
 
     fn scan_existing_cache(&self) {
@@ -177,8 +214,14 @@ impl PieceCache {
                 let len = meta.len();
                 st.next_seq += 1;
                 let seq = st.next_seq;
-                st.entries
-                    .insert((ih, piece_idx), CachedPieceMeta { len, seq });
+                st.entries.insert(
+                    (ih, piece_idx),
+                    CachedPieceMeta {
+                        len,
+                        seq,
+                        commit_seq: 0,
+                    },
+                );
                 st.pieces_by_torrent
                     .entry(ih)
                     .or_default()
@@ -378,16 +421,25 @@ impl PieceCache {
 
             st.next_seq += 1;
             let seq = st.next_seq;
-            committed_seq = seq;
-            st.entries
-                .insert((ih, piece_idx), CachedPieceMeta { len, seq });
+            st.next_commit_seq += 1;
+            let cseq = st.next_commit_seq;
+            committed_seq = cseq;
+            st.entries.insert(
+                (ih, piece_idx),
+                CachedPieceMeta {
+                    len,
+                    seq,
+                    commit_seq: cseq,
+                },
+            );
             st.pieces_by_torrent
                 .entry(ih)
                 .or_default()
                 .insert(piece_idx);
             st.total_bytes = st.total_bytes.saturating_add(len);
             st.queue.push_back((ih, piece_idx, seq));
-            st.pending_disk.insert((ih, piece_idx), (data.clone(), seq));
+            st.pending_disk
+                .insert((ih, piece_idx), (data.clone(), cseq));
             Self::insert_hot_ram(&mut st, (ih, piece_idx), data.clone(), hot_limit);
             self.total_bytes.store(st.total_bytes, Ordering::Release);
             listeners = Self::collect_listeners(&st, &evicted_items);
@@ -439,7 +491,8 @@ impl PieceCache {
                 .checked_add(out.len())
                 .context("piece slice offset overflow")?;
             if end > bytes.len() {
-                bail!("piece {piece_idx} slice out of bounds");
+                self.invalidate_piece(ih, piece_idx);
+                return Ok(false);
             }
             out.copy_from_slice(&bytes[piece_offset..end]);
             return Ok(true);
@@ -452,13 +505,15 @@ impl PieceCache {
 
         let path = Self::piece_path_in(&self.cache_dir, ih, piece_idx);
         let Ok(disk_bytes) = fs::read(&path) else {
+            self.invalidate_piece(ih, piece_idx);
             return Ok(false);
         };
         let end = piece_offset
             .checked_add(out.len())
             .context("piece slice offset overflow")?;
         if end > disk_bytes.len() {
-            bail!("disk piece {piece_idx} truncated");
+            self.invalidate_piece(ih, piece_idx);
+            return Ok(false);
         }
         out.copy_from_slice(&disk_bytes[piece_offset..end]);
 
@@ -729,7 +784,7 @@ async fn run_disk_writer(
                     let st = state.lock();
                     st.entries
                         .get(&(ih, piece_idx))
-                        .is_some_and(|m| m.seq == seq)
+                        .is_some_and(|m| m.commit_seq == seq)
                 };
                 if !still_valid {
                     continue;
@@ -975,9 +1030,17 @@ impl TorrentPieceStore {
     ) -> Arc<Self> {
         let num_pieces = metadata.layout.num_pieces as usize;
         let mut statuses = vec![PieceStatus::Needed; num_pieces];
-        for p in cache.cached_pieces_for(metadata.info_hash) {
-            if let Some(slot) = statuses.get_mut(p as usize) {
-                *slot = PieceStatus::Verified;
+        for (p, len) in cache.cached_pieces_with_len(metadata.info_hash) {
+            if metadata
+                .layout
+                .piece_size(p)
+                .is_some_and(|expected| u64::from(expected) == len)
+            {
+                if let Some(slot) = statuses.get_mut(p as usize) {
+                    *slot = PieceStatus::Verified;
+                }
+            } else {
+                cache.invalidate_piece(metadata.info_hash, p);
             }
         }
 
@@ -1287,5 +1350,78 @@ mod tests {
         assert_eq!(store2.piece_status(0), PieceStatus::Needed);
         assert_eq!(store2.piece_status(2), PieceStatus::Verified);
         assert_eq!(store2.piece_status(3), PieceStatus::Verified);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn hot_ram_hit_persists_to_disk_on_flush_and_reloads() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("hot_persist.bin");
+        let payload: Vec<u8> = (0..(64 * 1024)).map(|i| (i % 239) as u8).collect();
+        std::fs::write(&file, &payload).unwrap();
+        let created = create_torrent_bytes(&file, Some(32_768), &[]).unwrap();
+        let meta = parse_torrent_bytes(&created.torrent_bytes).unwrap();
+
+        let cache_dir = dir.path().join("pieces");
+        let cache = PieceCache::new(cache_dir.clone(), 512 * 1024).unwrap();
+        let store = TorrentPieceStore::new_streaming(meta.clone(), Arc::clone(&cache), None);
+
+        assert!(
+            store
+                .verify_and_commit(0, payload[..32_768].to_vec())
+                .unwrap()
+        );
+        // Immediate hot_ram hit before disk writer completes
+        let mut out = vec![0u8; 64];
+        assert!(store.read_slice(0, 0, &mut out).unwrap());
+        assert_eq!(out, payload[..64]);
+
+        cache.flush().await;
+        assert!(
+            cache_dir
+                .join(meta.info_hash.to_hex())
+                .join("0.bin")
+                .is_file(),
+            "hot_ram read must not suppress disk write"
+        );
+        assert!(cache.state.lock().pending_disk.is_empty());
+        drop(store);
+        drop(cache);
+
+        let cache2 = PieceCache::new(cache_dir, 512 * 1024).unwrap();
+        let store2 = TorrentPieceStore::new_streaming(meta, cache2, None);
+        assert_eq!(store2.piece_status(0), PieceStatus::Verified);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn truncated_bin_file_on_disk_invalidates_and_recovers() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("trunc.bin");
+        let payload: Vec<u8> = (0..(64 * 1024)).map(|i| (i % 233) as u8).collect();
+        std::fs::write(&file, &payload).unwrap();
+        let created = create_torrent_bytes(&file, Some(32_768), &[]).unwrap();
+        let meta = parse_torrent_bytes(&created.torrent_bytes).unwrap();
+
+        let cache_dir = dir.path().join("pieces");
+        let ih_dir = cache_dir.join(meta.info_hash.to_hex());
+        std::fs::create_dir_all(&ih_dir).unwrap();
+        // Piece 0 has a 10-byte truncated file (length mismatch on reload)
+        let p0_path = ih_dir.join("0.bin");
+        std::fs::write(&p0_path, b"short10byt").unwrap();
+        // Piece 1 has matching size on scan, then gets truncated before read_slice
+        let p1_path = ih_dir.join("1.bin");
+        std::fs::write(&p1_path, &payload[32_768..]).unwrap();
+
+        let cache = PieceCache::new(cache_dir, 512 * 1024).unwrap();
+        let store = TorrentPieceStore::new_streaming(meta, Arc::clone(&cache), None);
+        assert_eq!(store.piece_status(0), PieceStatus::Needed);
+        assert_eq!(store.piece_status(1), PieceStatus::Verified);
+
+        // Corrupt piece 1 on disk after startup, then attempt read_slice -> self-heals to Needed
+        std::fs::write(&p1_path, b"truncated").unwrap();
+        let mut out = vec![0u8; 64];
+        assert!(!store.read_slice(1, 0, &mut out).unwrap());
+        assert_eq!(store.piece_status(1), PieceStatus::Needed);
+        cache.flush().await;
+        assert!(!p1_path.exists());
     }
 }

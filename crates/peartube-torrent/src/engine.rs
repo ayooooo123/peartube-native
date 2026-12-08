@@ -283,10 +283,12 @@ impl TorrentEngine {
             }
             if !next.enabled {
                 self.cache.clear_all();
+                self.cache.flush().await;
             } else {
                 for ih in old_info_hashes {
                     self.cache.remove_torrent_cache(ih);
                 }
+                self.cache.flush().await;
                 let fresh = Self::build_session(&next, &self.cache, &self.seeding_wake).await?;
                 *self.session.write() = Some(fresh);
             }
@@ -686,4 +688,89 @@ fn compute_upload_bps(cfg: &TorrentEngineConfig) -> Option<u32> {
         return None;
     }
     Some(cfg.max_upload_kbps.saturating_mul(1000).max(MIN_UPLOAD_BPS))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn open_range_stream_rejects_invalid_ranges() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("range.mkv");
+        std::fs::write(&file, vec![0x44u8; 65_536]).unwrap();
+        let artifact = create_local_torrent(&file, Some(32_768)).await.unwrap();
+
+        let seeder = TorrentEngine::new(TorrentEngineConfig {
+            storage_dir: dir.path().join("seed_state"),
+            enabled: true,
+            dht_enabled: false,
+            lsd_enabled: false,
+            trackers_enabled: false,
+            listen_port: Some(0),
+            seeding_enabled: true,
+            seed_ratio_limit: 0.0,
+            ..TorrentEngineConfig::default()
+        })
+        .await
+        .unwrap();
+        seeder
+            .seed_local_directory(artifact.torrent_bytes.clone(), &artifact.output_folder)
+            .await
+            .unwrap();
+        let addr = seeder.listen_addr().unwrap();
+        let dial = if addr.ip().is_unspecified() {
+            SocketAddr::from(([127, 0, 0, 1], addr.port()))
+        } else {
+            addr
+        };
+        let magnet = format!("{}&x.pe={dial}", artifact.magnet);
+
+        let leecher = TorrentEngine::new(TorrentEngineConfig {
+            storage_dir: dir.path().join("leech_state"),
+            enabled: true,
+            dht_enabled: false,
+            lsd_enabled: false,
+            trackers_enabled: false,
+            listen_port: Some(0),
+            ..TorrentEngineConfig::default()
+        })
+        .await
+        .unwrap();
+        let sess = tokio::time::timeout(
+            Duration::from_secs(10),
+            leecher.resolve_magnet(&magnet, ResolveOpts::default()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        assert!(
+            leecher
+                .open_range_stream(&sess.session_id, 100, 50)
+                .await
+                .is_err()
+        );
+        assert!(
+            leecher
+                .open_range_stream(&sess.session_id, 0, sess.size_bytes)
+                .await
+                .is_err()
+        );
+        assert!(
+            leecher
+                .open_range_stream(&sess.session_id, 0, u64::MAX)
+                .await
+                .is_err()
+        );
+        assert!(
+            leecher
+                .open_range_stream("nonexistent-session", 0, 0)
+                .await
+                .is_err()
+        );
+
+        leecher.shutdown().await;
+        seeder.shutdown().await;
+    }
 }

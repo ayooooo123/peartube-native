@@ -31,7 +31,7 @@ use crate::piece_store::{LocalDiskBacking, PieceCache, PinGuard, TorrentPieceSto
 use crate::scheduler::PieceScheduler;
 use crate::tracker_http::{AnnounceParams, TrackerEvent, announce_http};
 use crate::tracker_udp::announce_udp;
-use crate::ut_metadata::MetadataCollector;
+use crate::ut_metadata::MetadataCollectorPool;
 use crate::wire::Handshake;
 
 #[derive(Debug, Clone)]
@@ -259,7 +259,6 @@ impl TorrentHandle {
         if start > end_inclusive {
             bail!("invalid range {start}-{end_inclusive}");
         }
-        let len = end_inclusive - start + 1;
         let abs_start = file_offset
             .checked_add(start)
             .context("start offset overflow")?;
@@ -272,6 +271,10 @@ impl TorrentHandle {
                 meta_rt.metadata.layout.total_length
             );
         }
+        let len = end_inclusive
+            .checked_sub(start)
+            .and_then(|d| d.checked_add(1))
+            .context("range length overflow")?;
 
         let dpl = u64::from(meta_rt.metadata.layout.piece_length.max(1));
         let first_piece = u32::try_from(abs_start / dpl)?;
@@ -802,7 +805,7 @@ impl BtSession {
             seeding_wake: Arc::clone(&self.seeding_wake),
             pause_notify: Arc::new(Notify::new()),
             meta_state: MetadataWaitState {
-                collector: Mutex::new(MetadataCollector::new(info_hash)),
+                collector: Mutex::new(MetadataCollectorPool::new(info_hash)),
                 parsed_meta: Mutex::new(parsed_meta),
                 meta: parking_lot::RwLock::new(initial_meta),
                 notify: Arc::new(Notify::new()),
@@ -935,6 +938,7 @@ async fn run_discovery_loop(sess: Arc<BtSession>, handle: Arc<TorrentHandle>) {
     let mut tracker_next: HashMap<String, Instant> = HashMap::new();
     let mut tracker_started: HashSet<String> = HashSet::new();
     let mut dht_next = Instant::now();
+    let dht_in_flight = Arc::new(AtomicBool::new(false));
     let mut lsd_next = Instant::now();
 
     loop {
@@ -959,14 +963,21 @@ async fn run_discovery_loop(sess: Arc<BtSession>, handle: Arc<TorrentHandle>) {
 
         if let Some(dht) = &sess.dht
             && now >= dht_next
+            && !dht_in_flight.swap(true, Ordering::AcqRel)
         {
+            let dht_c = Arc::clone(dht);
+            let h_c = Arc::clone(&handle);
             let port = sess.listen_addr.map(|a| a.port());
-            let peers = dht
-                .lookup_peers(handle.info_hash(), port, &[], Duration::from_secs(3))
-                .await;
-            if !peers.is_empty() {
-                handle.add_peers(&peers);
-            }
+            let flag = Arc::clone(&dht_in_flight);
+            tokio::spawn(async move {
+                let peers = dht_c
+                    .lookup_peers(h_c.info_hash(), port, &[], Duration::from_secs(3))
+                    .await;
+                if !peers.is_empty() {
+                    h_c.add_peers(&peers);
+                }
+                flag.store(false, Ordering::Release);
+            });
             dht_next = Instant::now() + Duration::from_secs(60);
         }
 
@@ -1176,6 +1187,188 @@ mod tests {
         drop(r3);
         assert_eq!(got3, payload[..32_768]);
 
+        leecher.shutdown().await;
+        seeder.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn open_range_reader_rejects_invalid_ranges_and_handles_zero_buf() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("bounds.mkv");
+        let payload = vec![0x66u8; 65_536];
+        std::fs::write(&file, &payload).unwrap();
+        let created = create_torrent_bytes(&file, Some(32_768), &[]).unwrap();
+
+        let cache = PieceCache::new(dir.path().join("cache"), 512 * 1024).unwrap();
+        let sess = BtSession::new(
+            BtSessionConfig {
+                storage_dir: dir.path().join("sess"),
+                enabled: true,
+                cache_max_bytes: 512 * 1024,
+                max_connections: 16,
+                seeding_enabled: true,
+                max_upload_bps: None,
+                seed_ratio_limit: 0.0,
+                dht_enabled: false,
+                lsd_enabled: false,
+                trackers_enabled: false,
+                listen_port: Some(0),
+                request_window: 16,
+            },
+            cache,
+            Arc::new(Notify::new()),
+        )
+        .await
+        .unwrap();
+        let handle = sess
+            .seed_local_directory(created.torrent_bytes, &created.output_folder)
+            .await
+            .unwrap();
+
+        assert!(
+            handle
+                .open_range_reader(0, 100, 50, CancellationToken::new(), || {})
+                .is_err()
+        );
+        assert!(
+            handle
+                .open_range_reader(0, 0, 65_536, CancellationToken::new(), || {})
+                .is_err()
+        );
+        assert!(
+            handle
+                .open_range_reader(0, 0, u64::MAX, CancellationToken::new(), || {})
+                .is_err()
+        );
+        assert!(
+            handle
+                .open_range_reader(65_536, 0, 0, CancellationToken::new(), || {})
+                .is_err()
+        );
+
+        let mut reader = handle
+            .open_range_reader(0, 0, 15, CancellationToken::new(), || {})
+            .unwrap();
+        let mut zero_buf = [];
+        let n = tokio::time::timeout(Duration::from_secs(2), reader.read(&mut zero_buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(n, 0);
+
+        let mut full = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), reader.read_to_end(&mut full))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(full, payload[..16]);
+        drop(reader);
+        sess.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn spoofed_metadata_size_peer_does_not_wedge_honest_peer() {
+        use tokio::io::AsyncWriteExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("honest.mkv");
+        let payload = vec![0x7Au8; 65_536];
+        std::fs::write(&file, &payload).unwrap();
+        let created = create_torrent_bytes(&file, Some(32_768), &[]).unwrap();
+
+        // Honest seeder
+        let seeder_cache = PieceCache::new(dir.path().join("s_cache"), 512 * 1024).unwrap();
+        let seeder = BtSession::new(
+            BtSessionConfig {
+                storage_dir: dir.path().join("seeder"),
+                enabled: true,
+                cache_max_bytes: 512 * 1024,
+                max_connections: 16,
+                seeding_enabled: true,
+                max_upload_bps: None,
+                seed_ratio_limit: 0.0,
+                dht_enabled: false,
+                lsd_enabled: false,
+                trackers_enabled: false,
+                listen_port: Some(0),
+                request_window: 16,
+            },
+            seeder_cache,
+            Arc::new(Notify::new()),
+        )
+        .await
+        .unwrap();
+        seeder
+            .seed_local_directory(created.torrent_bytes.clone(), &created.output_folder)
+            .await
+            .unwrap();
+        let honest_addr = SocketAddr::from(([127, 0, 0, 1], seeder.listen_addr().unwrap().port()));
+
+        // Malicious peer sends bogus metadata_size = 99999 and stalls without answering ut_metadata
+        let spoof_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let spoof_addr = spoof_listener.local_addr().unwrap();
+        let ih = created.info_hash;
+        let spoof_task = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = spoof_listener.accept().await {
+                let _ = Handshake::read_from(&mut stream).await;
+                let hs = Handshake::new(ih, [0x99; 20], false);
+                let _ = hs.write_to(&mut stream).await;
+                let ext = crate::wire::ExtHandshake {
+                    ut_metadata: Some(1),
+                    ut_pex: None,
+                    metadata_size: Some(99_999),
+                    listen_port: None,
+                    client: Some("spoofer".to_owned()),
+                    reqq: None,
+                };
+                let frame = crate::wire::PeerMessage::Extended {
+                    ext_id: crate::wire::EXT_HANDSHAKE_ID,
+                    payload: ext.encode(),
+                }
+                .encode();
+                let _ = stream.write_all(&frame).await;
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            }
+        });
+
+        let leech_cache = PieceCache::new(dir.path().join("l_cache"), 512 * 1024).unwrap();
+        let leecher = BtSession::new(
+            BtSessionConfig {
+                storage_dir: dir.path().join("leecher"),
+                enabled: true,
+                cache_max_bytes: 512 * 1024,
+                max_connections: 16,
+                seeding_enabled: false,
+                max_upload_bps: None,
+                seed_ratio_limit: 1.0,
+                dht_enabled: false,
+                lsd_enabled: false,
+                trackers_enabled: false,
+                listen_port: Some(0),
+                request_window: 16,
+            },
+            leech_cache,
+            Arc::new(Notify::new()),
+        )
+        .await
+        .unwrap();
+
+        let handle = tokio::time::timeout(
+            Duration::from_secs(10),
+            leecher.resolve_magnet(
+                &created.magnet,
+                &[spoof_addr, honest_addr],
+                &[],
+                Some(vec![0]),
+                Duration::from_secs(10),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(handle.info_hash(), ih);
+
+        spoof_task.abort();
         leecher.shutdown().await;
         seeder.shutdown().await;
     }

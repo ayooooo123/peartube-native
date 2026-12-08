@@ -8,6 +8,7 @@ use crate::metainfo::{InfoHash, TorrentMetadata, parse_info_bytes};
 
 pub const UT_METADATA_SLICE_SIZE: usize = 16_384;
 pub const MAX_METADATA_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_METADATA_CANDIDATES: usize = 4;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UtMetadataMsg {
@@ -174,6 +175,75 @@ impl MetadataCollector {
     }
 }
 
+pub struct MetadataCollectorPool {
+    info_hash: InfoHash,
+    candidates: Vec<(u64, MetadataCollector)>,
+}
+
+impl MetadataCollectorPool {
+    pub fn new(info_hash: InfoHash) -> Self {
+        Self {
+            info_hash,
+            candidates: Vec::new(),
+        }
+    }
+
+    pub fn missing_for_size(&mut self, total_size: u64) -> anyhow::Result<Vec<u32>> {
+        if total_size == 0 || total_size > MAX_METADATA_BYTES {
+            bail!("invalid metadata_size {total_size}");
+        }
+        let col = self.get_or_insert_candidate(total_size);
+        col.init_size(total_size)?;
+        Ok(col.missing_slices())
+    }
+
+    pub fn push_slice(
+        &mut self,
+        piece: u32,
+        total_size: u64,
+        data: Bytes,
+    ) -> anyhow::Result<Option<TorrentMetadata>> {
+        if total_size == 0 || total_size > MAX_METADATA_BYTES {
+            bail!("invalid metadata_size {total_size}");
+        }
+        let idx = self.ensure_candidate_idx(total_size);
+        match self.candidates[idx].1.push_slice(piece, total_size, data) {
+            Ok(Some(meta)) => {
+                self.candidates.clear();
+                Ok(Some(meta))
+            }
+            Ok(None) => Ok(None),
+            Err(e) => {
+                self.candidates.remove(idx);
+                Err(e)
+            }
+        }
+    }
+
+    fn ensure_candidate_idx(&mut self, total_size: u64) -> usize {
+        if let Some(pos) = self.candidates.iter().position(|(sz, _)| *sz == total_size) {
+            return pos;
+        }
+        if self.candidates.len() >= MAX_METADATA_CANDIDATES {
+            let evict_idx = self
+                .candidates
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, (_, c))| c.slices.iter().filter(|s| s.is_some()).count())
+                .map_or(0, |(i, _)| i);
+            self.candidates.remove(evict_idx);
+        }
+        self.candidates
+            .push((total_size, MetadataCollector::new(self.info_hash)));
+        self.candidates.len() - 1
+    }
+
+    fn get_or_insert_candidate(&mut self, total_size: u64) -> &mut MetadataCollector {
+        let idx = self.ensure_candidate_idx(total_size);
+        &mut self.candidates[idx].1
+    }
+}
+
 pub fn serve_metadata_slice(raw_info: &[u8], piece: u32) -> Option<UtMetadataMsg> {
     let idx = piece as usize;
     let start = idx.checked_mul(UT_METADATA_SLICE_SIZE)?;
@@ -271,5 +341,24 @@ mod tests {
             }
         }
         assert!(ok_meta.is_some());
+
+        // Pool isolates a spoofed/stalled metadata_size from honest peers' real metadata_size
+        let mut pool = MetadataCollectorPool::new(parsed.info_hash);
+        let spoof_missing = pool.missing_for_size(32_768).unwrap();
+        assert_eq!(spoof_missing, vec![0, 1]);
+        let real_missing = pool.missing_for_size(raw_info.len() as u64).unwrap();
+        assert_eq!(real_missing.len(), n_slices);
+        let mut pool_meta = None;
+        for p in real_missing {
+            if let UtMetadataMsg::Data {
+                piece,
+                total_size,
+                data,
+            } = serve_metadata_slice(&raw_info, p).unwrap()
+            {
+                pool_meta = pool.push_slice(piece, total_size, data).unwrap();
+            }
+        }
+        assert!(pool_meta.is_some());
     }
 }

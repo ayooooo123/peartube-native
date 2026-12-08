@@ -17,7 +17,7 @@ use crate::metainfo::{InfoHash, TorrentMetadata};
 use crate::pex::PexMessage;
 use crate::piece_store::{PieceCache, PieceStatus, TorrentPieceStore};
 use crate::scheduler::PieceScheduler;
-use crate::ut_metadata::{MetadataCollector, UtMetadataMsg, serve_metadata_slice};
+use crate::ut_metadata::{MetadataCollectorPool, UtMetadataMsg, serve_metadata_slice};
 use crate::wire::{EXT_HANDSHAKE_ID, ExtHandshake, Handshake, PeerMessage};
 
 const OUR_UT_METADATA_ID: u8 = 1;
@@ -92,7 +92,7 @@ pub struct LivePeerHandle {
 }
 
 pub struct MetadataWaitState {
-    pub collector: Mutex<MetadataCollector>,
+    pub collector: Mutex<MetadataCollectorPool>,
     pub parsed_meta: Mutex<Option<TorrentMetadata>>,
     pub meta: parking_lot::RwLock<Option<Arc<TorrentMetaRuntime>>>,
     pub notify: Arc<Notify>,
@@ -733,10 +733,10 @@ impl PeerConnState {
         };
         let missing = {
             let mut col = ctx.meta_state.collector.lock();
-            if col.init_size(total_size).is_err() {
-                return;
+            match col.missing_for_size(total_size) {
+                Ok(m) => m,
+                Err(_) => return,
             }
-            col.missing_slices()
         };
         for piece in missing {
             if self.requested_meta_slices.insert(piece) {
@@ -822,7 +822,7 @@ mod tests {
             seeding_wake: Arc::new(Notify::new()),
             pause_notify: Arc::new(Notify::new()),
             meta_state: MetadataWaitState {
-                collector: Mutex::new(MetadataCollector::new(ih)),
+                collector: Mutex::new(MetadataCollectorPool::new(ih)),
                 parsed_meta: Mutex::new(None),
                 meta: parking_lot::RwLock::new(None),
                 notify: Arc::new(Notify::new()),
@@ -862,5 +862,87 @@ mod tests {
         assert!(state.handle_message(&ctx, PeerMessage::Have(3)));
         assert_eq!(state.peer_has.len(), 4);
         assert!(state.peer_has[3]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn oversized_bitfield_bounded_before_and_after_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("bf.mkv");
+        std::fs::write(&file, vec![0x22u8; 64 * 1024]).unwrap();
+        let created = crate::metainfo::create_torrent_bytes(&file, Some(32_768), &[]).unwrap();
+        let meta = crate::metainfo::parse_torrent_bytes(&created.torrent_bytes).unwrap();
+        let ih = meta.info_hash;
+
+        let cache = PieceCache::new(dir.path().join("pieces"), 256 * 1024).unwrap();
+        let cap = Arc::new(AtomicU64::new(256 * 1024));
+        let ctx = Arc::new(TorrentContext {
+            info_hash: ih,
+            our_peer_id: [0x12; 20],
+            listen_port: None,
+            dht_enabled: false,
+            request_window: 16,
+            cache: Arc::clone(&cache),
+            cache_max_bytes: Arc::clone(&cap),
+            initial_only_files: Mutex::new(None),
+            seeding_enabled: Arc::new(AtomicBool::new(false)),
+            paused: AtomicBool::new(false),
+            removed: AtomicBool::new(false),
+            uploaded_bytes: AtomicU64::new(0),
+            downloaded_bytes: AtomicU64::new(0),
+            active_readers: AtomicUsize::new(0),
+            prewarm_active: AtomicUsize::new(0),
+            sched_wake: Arc::new(Notify::new()),
+            seeding_wake: Arc::new(Notify::new()),
+            pause_notify: Arc::new(Notify::new()),
+            meta_state: MetadataWaitState {
+                collector: Mutex::new(MetadataCollectorPool::new(ih)),
+                parsed_meta: Mutex::new(None),
+                meta: parking_lot::RwLock::new(None),
+                notify: Arc::new(Notify::new()),
+            },
+            peers: DashMap::new(),
+            known_peers: Mutex::new(Vec::new()),
+            peer_wake: Arc::new(Notify::new()),
+            rate_limiter: Arc::new(UploadRateLimiter::new(None)),
+            next_peer_id: AtomicU64::new(1),
+        });
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let handle = Arc::new(LivePeerHandle {
+            tx: tx.clone(),
+            uploaded_bytes: AtomicU64::new(0),
+            peer_id: Mutex::new(None),
+        });
+        let mut state = PeerConnState {
+            peer_id: 1,
+            out_tx: tx,
+            handle,
+            peer_choking: true,
+            am_choking: true,
+            am_interested: false,
+            peer_interested: false,
+            peer_has: Vec::new(),
+            remote_ut_metadata: None,
+            remote_ut_pex: None,
+            remote_meta_size: None,
+            sent_initial_bitfield: false,
+            requested_meta_slices: HashSet::new(),
+        };
+
+        // Pre-metadata oversized Bitfield (> MAX_BITFIELD_PIECES bits) is capped to MAX_BITFIELD_PIECES
+        let huge_bf = Bytes::from(vec![0xffu8; (MAX_BITFIELD_PIECES / 8) + 1024]);
+        assert!(state.handle_message(&ctx, PeerMessage::Bitfield(huge_bf.clone())));
+        assert_eq!(state.peer_has.len(), MAX_BITFIELD_PIECES);
+
+        // Post-metadata oversized Bitfield is capped to num_pieces (2)
+        let store = TorrentPieceStore::new_streaming(meta.clone(), cache, None);
+        let scheduler = Arc::new(PieceScheduler::new(Arc::clone(&store), cap));
+        *ctx.meta_state.meta.write() = Some(Arc::new(TorrentMetaRuntime {
+            metadata: meta,
+            store,
+            scheduler,
+        }));
+        assert!(state.handle_message(&ctx, PeerMessage::Bitfield(huge_bf)));
+        assert_eq!(state.peer_has.len(), 2);
     }
 }

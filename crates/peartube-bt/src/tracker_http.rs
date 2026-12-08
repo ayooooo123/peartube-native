@@ -246,6 +246,32 @@ mod tests {
         assert_eq!(parsed2.peers, vec!["192.168.1.10:6889".parse().unwrap()]);
     }
 
+    #[test]
+    fn https_announce_url_and_peers6_compact_parsing() {
+        let params = AnnounceParams {
+            info_hash: InfoHash([0xaa; 20]),
+            peer_id: [0xbb; 20],
+            port: 6881,
+            uploaded: 10,
+            downloaded: 20,
+            left: 30,
+            event: TrackerEvent::Started,
+            numwant: 50,
+        };
+        let url = build_http_announce_url("https://tracker.example.com/announce?pass=1", &params)
+            .unwrap();
+        assert!(url.starts_with("https://tracker.example.com/announce?pass=1&info_hash="));
+        assert!(url.contains("&compact=1&numwant=50&event=started"));
+
+        let mut peers6 = vec![0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        peers6.extend_from_slice(&6889u16.to_be_bytes());
+        let mut dict = BTreeMap::new();
+        dict.insert(b"interval".to_vec(), BValOwned::Int(300));
+        dict.insert(b"peers6".to_vec(), BValOwned::Bytes(peers6));
+        let parsed = parse_http_tracker_response(&BValOwned::Dict(dict).encode()).unwrap();
+        assert_eq!(parsed.peers, vec!["[2001:db8::1]:6889".parse().unwrap()]);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn mock_hyper_http_tracker_announce() {
         let seen_uri = Arc::new(Mutex::new(String::new()));

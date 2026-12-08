@@ -324,7 +324,13 @@ fn parse_files(info: &BVal<'_>, default_name: &str) -> anyhow::Result<(Vec<FileE
             let mut parts = Vec::with_capacity(path_parts.len());
             for seg in path_parts {
                 let s = seg.as_str().context("non-utf8 path segment in torrent")?;
-                if s == ".." || s.contains('/') || s.contains('\\') {
+                if s.is_empty()
+                    || s == "."
+                    || s == ".."
+                    || s.contains('/')
+                    || s.contains('\\')
+                    || s.contains('\0')
+                {
                     bail!("unsafe path segment in torrent: {s}");
                 }
                 parts.push(s);
