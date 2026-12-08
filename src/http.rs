@@ -2702,17 +2702,20 @@ impl<N: Node> Api<N> {
         };
         let mut encoding: Option<&'static str> = None;
         let mut asset = None;
-        if name.ends_with(".wasm") && accepts("br") {
-            if let Some(br) = self.web_asset(&format!("{name}.br")) {
-                asset = Some(br);
-                encoding = Some("br");
-            }
+        if name.ends_with(".wasm")
+            && accepts("br")
+            && let Some(br) = self.web_asset(&format!("{name}.br"))
+        {
+            asset = Some(br);
+            encoding = Some("br");
         }
-        if asset.is_none() && name.ends_with(".wasm") && accepts("gzip") {
-            if let Some(gz) = self.web_asset(&format!("{name}.gz")) {
-                asset = Some(gz);
-                encoding = Some("gzip");
-            }
+        if asset.is_none()
+            && name.ends_with(".wasm")
+            && accepts("gzip")
+            && let Some(gz) = self.web_asset(&format!("{name}.gz"))
+        {
+            asset = Some(gz);
+            encoding = Some("gzip");
         }
         let Some((asset, etag)) = asset.or_else(|| self.web_asset(name)) else {
             return plain(StatusCode::NOT_FOUND, "not found");
