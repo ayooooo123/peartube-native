@@ -3415,8 +3415,8 @@ async fn locked_matching_destination_preserves_guest_handoff_until_unlock() {
 
     let cast_dir = tempfile::tempdir().expect("cast dir");
     let (line_tx, mut line_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
-    let backend = Backend::spawn(move |line| {
-        if let Ok(val) = serde_json::from_str::<Value>(line) {
+    let backend = Backend::spawn(json!({ "apiPort": 0 }), move |line| {
+        if let Ok(val) = serde_json::from_str::<Value>(line.trim()) {
             let _ = line_tx.send(val);
         }
     })
@@ -3458,7 +3458,7 @@ async fn locked_matching_destination_preserves_guest_handoff_until_unlock() {
         &events,
         &mut line_rx,
         "init",
-        json!({ "castStorage": cast_dir.display().to_string() }),
+        json!({ "castStorage": storage(cast_dir.path()) }),
     )
     .await;
     let _ = call_backend(
@@ -3469,7 +3469,7 @@ async fn locked_matching_destination_preserves_guest_handoff_until_unlock() {
         "receiverStart",
         json!({
             "guest": true,
-            "peerStorage": receiver_dir.display().to_string(),
+            "peerStorage": storage(receiver_dir.path()),
             "settings": { "bootstrap": bootstrap, "lan": false }
         }),
     )
@@ -3501,9 +3501,9 @@ async fn locked_matching_destination_preserves_guest_handoff_until_unlock() {
     tokio::time::timeout(WAIT, async {
         loop {
             let linked = events.lock().expect("events").iter().any(|ev| {
-                ev.get("event").and_then(Value::as_str) == Some("pair")
+                ev.get("event").and_then(Value::as_str) == Some("pairEvent")
                     && ev
-                        .get("data")
+                        .get("pairEvent")
                         .and_then(|d| d.get("type"))
                         .and_then(Value::as_str)
                         == Some("linked")
@@ -3526,7 +3526,7 @@ async fn locked_matching_destination_preserves_guest_handoff_until_unlock() {
         &mut line_rx,
         "start",
         json!({
-            "trackersDir": trackers_dir.display().to_string(),
+            "trackersDir": storage(trackers_dir.path()),
             "defaultFolder": "default",
             "settings": { "bootstrap": bootstrap, "lan": false }
         }),

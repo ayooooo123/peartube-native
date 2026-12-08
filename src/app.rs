@@ -3574,7 +3574,7 @@ mod suspend_tests {
                     });
                     app.start(StartRequest {
                         trackers_dir: Some(trackers_a_str),
-                        default_folder: Some("default".to_owned()),
+                        default_folder: Some("linked".to_owned()),
                         settings: json!({
                             "lanDiscovery": false,
                             "bootstrap": ["127.0.0.1:9"]
@@ -3610,7 +3610,7 @@ mod suspend_tests {
                 Box::pin(async move {
                     app.start(StartRequest {
                         trackers_dir: Some(trackers_b_str),
-                        default_folder: Some("default".to_owned()),
+                        default_folder: Some("linked".to_owned()),
                         settings: json!({
                             "lanDiscovery": false,
                             "bootstrap": ["127.0.0.1:9"]
