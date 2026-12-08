@@ -119,6 +119,14 @@ impl BValOwned {
 }
 
 pub fn decode(input: &[u8]) -> anyhow::Result<BVal<'_>> {
+    let (val, rest, _) = parse_value(input, 0, false, false)?;
+    if !rest.is_empty() {
+        bail!("trailing bytes after bencode value ({} bytes)", rest.len());
+    }
+    Ok(val)
+}
+
+pub fn decode_strict(input: &[u8]) -> anyhow::Result<BVal<'_>> {
     let (val, rest, _) = parse_value(input, 0, true, false)?;
     if !rest.is_empty() {
         bail!("trailing bytes after bencode value ({} bytes)", rest.len());
@@ -307,15 +315,20 @@ mod tests {
 
     #[test]
     fn rejects_malformed_and_unsorted_bencode() {
-        assert!(decode(b"").is_err());
-        assert!(decode(b"i-0e").is_err());
-        assert!(decode(b"i01e").is_err());
-        assert!(decode(b"01:a").is_err());
-        assert!(decode(b"5:abc").is_err());
-        assert!(decode(b"li1e").is_err());
-        assert!(decode(b"d1:bi1e1:ai2ee").is_err());
-        assert!(decode(b"d1:ai1e1:ai2ee").is_err());
-        assert!(decode(b"i1eEXTRA").is_err());
+        assert!(decode_strict(b"").is_err());
+        assert!(decode_strict(b"i-0e").is_err());
+        assert!(decode_strict(b"i01e").is_err());
+        assert!(decode_strict(b"01:a").is_err());
+        assert!(decode_strict(b"5:abc").is_err());
+        assert!(decode_strict(b"li1e").is_err());
+        assert!(decode_strict(b"d1:bi1e1:ai2ee").is_err());
+        assert!(decode_strict(b"d1:ai1e1:ai2ee").is_err());
+        assert!(decode_strict(b"i1eEXTRA").is_err());
+
+        // External wire decode tolerates unsorted dictionary keys
+        let unsorted = decode(b"d1:bi1e1:ai2ee").unwrap();
+        assert_eq!(unsorted.dict_get(b"a").and_then(BVal::as_int), Some(2));
+        assert_eq!(unsorted.dict_get(b"b").and_then(BVal::as_int), Some(1));
     }
 
     #[test]

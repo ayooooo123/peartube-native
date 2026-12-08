@@ -14,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::bencode::{BVal, BValOwned, decode};
 use crate::metainfo::InfoHash;
-use crate::pex::decode_compact_v4;
+use crate::pex::{decode_compact_v4, decode_compact_v6};
 
 const BOOTSTRAP_NODES: &[&str] = &[
     "router.bittorrent.com:6881",
@@ -245,7 +245,11 @@ pub fn parse_get_peers_reply(values: &BTreeMap<Vec<u8>, BValOwned>) -> DhtReply 
     if let Some(BValOwned::List(items)) = values.get(b"values".as_slice()) {
         for item in items {
             if let BValOwned::Bytes(b) = item {
-                decode_compact_v4(b, &mut peers);
+                if b.len() == 6 {
+                    decode_compact_v4(b, &mut peers);
+                } else if b.len() == 18 {
+                    decode_compact_v6(b, &mut peers);
+                }
             }
         }
     }
@@ -761,6 +765,26 @@ mod tests {
         let raw_nodes = CompactNodeInfo::encode_list(&nodes);
         assert_eq!(raw_nodes.len(), 26);
         assert_eq!(CompactNodeInfo::decode_list(&raw_nodes), nodes);
+
+        // IPv4 (6-byte) and IPv6 (18-byte) values in get_peers reply
+        let mut v6_bytes = vec![0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        v6_bytes.extend_from_slice(&6882u16.to_be_bytes());
+        let mut r = BTreeMap::new();
+        r.insert(
+            b"values".to_vec(),
+            BValOwned::List(vec![
+                BValOwned::Bytes(vec![127, 0, 0, 1, 0x1a, 0xe1]),
+                BValOwned::Bytes(v6_bytes),
+            ]),
+        );
+        let parsed = parse_get_peers_reply(&r);
+        assert_eq!(
+            parsed.peers,
+            vec![
+                "127.0.0.1:6881".parse().unwrap(),
+                "[2001:db8::1]:6882".parse().unwrap(),
+            ]
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

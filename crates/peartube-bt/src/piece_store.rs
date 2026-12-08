@@ -435,7 +435,9 @@ impl PieceCache {
         };
 
         if let Some(bytes) = in_mem_hit {
-            let end = piece_offset + out.len();
+            let end = piece_offset
+                .checked_add(out.len())
+                .context("piece slice offset overflow")?;
             if end > bytes.len() {
                 bail!("piece {piece_idx} slice out of bounds");
             }
@@ -452,7 +454,9 @@ impl PieceCache {
         let Ok(disk_bytes) = fs::read(&path) else {
             return Ok(false);
         };
-        let end = piece_offset + out.len();
+        let end = piece_offset
+            .checked_add(out.len())
+            .context("piece slice offset overflow")?;
         if end > disk_bytes.len() {
             bail!("disk piece {piece_idx} truncated");
         }
@@ -908,7 +912,10 @@ impl LocalDiskBacking {
             .layout
             .piece_size(piece_idx)
             .context("invalid piece index")? as usize;
-        if piece_offset + out.len() > p_len {
+        let end = piece_offset
+            .checked_add(out.len())
+            .context("piece slice offset overflow")?;
+        if end > p_len {
             bail!("read_piece out of bounds for piece {piece_idx}");
         }
         let mut abs = p_off + piece_offset as u64;
@@ -1124,12 +1131,26 @@ impl TorrentPieceStore {
             PieceBacking::Cache(cache) => {
                 let stored = cache.commit_piece(self.info_hash, piece_idx, bytes)?;
                 if stored {
-                    self.set_piece_status(piece_idx, PieceStatus::Verified);
-                    self.piece_notify.notify_waiters();
+                    let still_cached = {
+                        let mut st = self.statuses.write();
+                        let present = cache.contains_piece(self.info_hash, piece_idx);
+                        if let Some(slot) = st.get_mut(piece_idx as usize) {
+                            *slot = if present {
+                                PieceStatus::Verified
+                            } else {
+                                PieceStatus::Needed
+                            };
+                        }
+                        present
+                    };
+                    if still_cached {
+                        self.piece_notify.notify_waiters();
+                    }
+                    Ok(still_cached)
                 } else {
                     self.set_piece_status(piece_idx, PieceStatus::Needed);
+                    Ok(false)
                 }
-                Ok(stored)
             }
             PieceBacking::Local(_) => {
                 self.set_piece_status(piece_idx, PieceStatus::Verified);

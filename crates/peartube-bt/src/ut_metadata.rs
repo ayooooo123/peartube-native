@@ -164,8 +164,10 @@ impl MetadataCollector {
         match parse_info_bytes(&assembled, self.info_hash) {
             Ok(meta) => Ok(Some(meta)),
             Err(e) => {
-                // Reset on info-hash mismatch or invalid metadata so peers can retry cleanly
-                self.slices.fill(None);
+                // Reset total_size and slices so honest peers with the real metadata_size can succeed
+                self.total_size = None;
+                self.num_slices = 0;
+                self.slices.clear();
                 Err(e)
             }
         }
@@ -248,5 +250,26 @@ mod tests {
         let meta = assembled.expect("assembled metadata");
         assert_eq!(meta.info_hash, parsed.info_hash);
         assert_eq!(meta.files.len(), 1);
+
+        // Corrupt metadata with bogus total_size must reset total_size so real metadata succeeds
+        let mut retry_collector = MetadataCollector::new(parsed.info_hash);
+        assert!(
+            retry_collector
+                .push_slice(0, 5, Bytes::from_static(b"12345"))
+                .is_err()
+        );
+        let n_slices = raw_info.len().div_ceil(UT_METADATA_SLICE_SIZE);
+        let mut ok_meta = None;
+        for p in 0..n_slices as u32 {
+            if let UtMetadataMsg::Data {
+                piece,
+                total_size,
+                data,
+            } = serve_metadata_slice(&raw_info, p).unwrap()
+            {
+                ok_meta = retry_collector.push_slice(piece, total_size, data).unwrap();
+            }
+        }
+        assert!(ok_meta.is_some());
     }
 }

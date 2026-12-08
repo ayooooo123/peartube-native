@@ -1,5 +1,5 @@
 use std::net::SocketAddr;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
 use bytes::{BufMut, BytesMut};
@@ -14,6 +14,7 @@ const UDP_MAGIC_PROTOCOL_ID: u64 = 0x417_2710_1980;
 const ACTION_CONNECT: u32 = 0;
 const ACTION_ANNOUNCE: u32 = 1;
 const ACTION_ERROR: u32 = 3;
+const MAX_UDP_ATTEMPTS: u32 = 3;
 
 pub fn encode_connect_req(transaction_id: u32) -> [u8; 16] {
     let mut buf = [0u8; 16];
@@ -128,28 +129,87 @@ pub async fn announce_udp(
     let sock = UdpSocket::bind(bind_addr).await?;
     sock.connect(remote).await?;
 
-    let total_timeout = timeout_dur.unwrap_or_else(|| Duration::from_secs(10));
-    let tx1: u32 = rand::thread_rng().r#gen();
-    let connect_pkt = encode_connect_req(tx1);
-    sock.send(&connect_pkt).await?;
+    let total_budget = timeout_dur.unwrap_or_else(|| Duration::from_secs(45));
+    let deadline = Instant::now() + total_budget;
+    let conn_id = udp_connect_with_retry(&sock, deadline, timeout_dur.is_some()).await?;
+    udp_announce_with_retry(&sock, conn_id, params, deadline, timeout_dur.is_some()).await
+}
 
+fn attempt_wait(attempt: u32, deadline: Instant, short_budget: bool) -> Option<Duration> {
+    let rem = deadline.saturating_duration_since(Instant::now());
+    if rem.is_zero() {
+        return None;
+    }
+    // BEP-15 specifies 15 * 2^n seconds; under a caller-supplied short timeout budget,
+    // cap early attempts so retries can actually run before `deadline`.
+    let bep15 = Duration::from_secs(15u64 << attempt.min(3));
+    if short_budget && attempt + 1 < MAX_UDP_ATTEMPTS {
+        let cap = (rem / 2).max(Duration::from_millis(250));
+        Some(bep15.min(cap).min(rem))
+    } else {
+        Some(bep15.min(rem))
+    }
+}
+
+async fn udp_connect_with_retry(
+    sock: &UdpSocket,
+    deadline: Instant,
+    short_budget: bool,
+) -> anyhow::Result<u64> {
     let mut recv_buf = [0u8; 4096];
-    let n = tokio::time::timeout(total_timeout, sock.recv(&mut recv_buf))
-        .await
-        .context("UDP tracker connect timed out")??;
-    let conn_id = decode_connect_resp(&recv_buf[..n], tx1)?;
+    let mut last_err: Option<anyhow::Error> = None;
+    for attempt in 0..MAX_UDP_ATTEMPTS {
+        let Some(wait) = attempt_wait(attempt, deadline, short_budget) else {
+            break;
+        };
+        let tx: u32 = rand::thread_rng().r#gen();
+        let pkt = encode_connect_req(tx);
+        sock.send(&pkt).await?;
+        match tokio::time::timeout(wait, sock.recv(&mut recv_buf)).await {
+            Ok(Ok(n)) => match decode_connect_resp(&recv_buf[..n], tx) {
+                Ok(cid) => return Ok(cid),
+                Err(e) => last_err = Some(e),
+            },
+            Ok(Err(e)) => return Err(e.into()),
+            Err(_) => {
+                last_err = Some(anyhow::anyhow!("UDP tracker connect timed out"));
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("UDP tracker connect timed out")))
+}
 
-    let (tx2, key): (u32, u32) = {
-        let mut rng = rand::thread_rng();
-        (rng.r#gen(), rng.r#gen())
-    };
-    let announce_pkt = encode_announce_req(conn_id, tx2, params, key);
-    sock.send(&announce_pkt).await?;
-
-    let n2 = tokio::time::timeout(total_timeout, sock.recv(&mut recv_buf))
-        .await
-        .context("UDP tracker announce timed out")??;
-    decode_announce_resp(&recv_buf[..n2], tx2)
+async fn udp_announce_with_retry(
+    sock: &UdpSocket,
+    conn_id: u64,
+    params: &AnnounceParams,
+    deadline: Instant,
+    short_budget: bool,
+) -> anyhow::Result<TrackerResponse> {
+    let mut recv_buf = [0u8; 4096];
+    let mut last_err: Option<anyhow::Error> = None;
+    for attempt in 0..MAX_UDP_ATTEMPTS {
+        let Some(wait) = attempt_wait(attempt, deadline, short_budget) else {
+            break;
+        };
+        let (tx, key): (u32, u32) = {
+            let mut rng = rand::thread_rng();
+            (rng.r#gen(), rng.r#gen())
+        };
+        let pkt = encode_announce_req(conn_id, tx, params, key);
+        sock.send(&pkt).await?;
+        match tokio::time::timeout(wait, sock.recv(&mut recv_buf)).await {
+            Ok(Ok(n)) => match decode_announce_resp(&recv_buf[..n], tx) {
+                Ok(resp) => return Ok(resp),
+                Err(e) => last_err = Some(e),
+            },
+            Ok(Err(e)) => return Err(e.into()),
+            Err(_) => {
+                last_err = Some(anyhow::anyhow!("UDP tracker announce timed out"));
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("UDP tracker announce timed out")))
 }
 
 #[cfg(test)]
@@ -248,6 +308,63 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(resp.peers, vec!["127.0.0.1:6882".parse().unwrap()]);
+        srv.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn udp_retries_after_dropped_connect_packet() {
+        let srv_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = srv_sock.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            let mut buf = [0u8; 1024];
+            // Drop first connect packet intentionally
+            let _ = srv_sock.recv_from(&mut buf).await.unwrap();
+
+            // Respond on retry
+            let (n1, src1) = srv_sock.recv_from(&mut buf).await.unwrap();
+            assert_eq!(n1, 16);
+            let tx1 = &buf[12..16];
+            let mut r1 = [0u8; 16];
+            r1[0..4].copy_from_slice(&0u32.to_be_bytes());
+            r1[4..8].copy_from_slice(tx1);
+            r1[8..16].copy_from_slice(&0x1122_3344_5566_7788u64.to_be_bytes());
+            srv_sock.send_to(&r1, src1).await.unwrap();
+
+            let (n2, src2) = srv_sock.recv_from(&mut buf).await.unwrap();
+            assert_eq!(n2, 98);
+            let tx2 = &buf[12..16];
+            let mut r2 = BytesMut::new();
+            r2.put_u32(1);
+            r2.extend_from_slice(tx2);
+            r2.put_u32(120);
+            r2.put_u32(0);
+            r2.put_u32(1);
+            r2.extend_from_slice(&[127, 0, 0, 1, 0x1a, 0xe3]);
+            srv_sock.send_to(&r2, src2).await.unwrap();
+        });
+
+        let params = AnnounceParams {
+            info_hash: InfoHash([0x22; 20]),
+            peer_id: [0x33; 20],
+            port: 6881,
+            uploaded: 0,
+            downloaded: 0,
+            left: 512,
+            event: TrackerEvent::Started,
+            numwant: 50,
+        };
+        let resp = tokio::time::timeout(
+            Duration::from_secs(6),
+            announce_udp(
+                &format!("udp://127.0.0.1:{port}/announce"),
+                &params,
+                Some(Duration::from_secs(4)),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(resp.peers, vec!["127.0.0.1:6883".parse().unwrap()]);
         srv.abort();
     }
 }

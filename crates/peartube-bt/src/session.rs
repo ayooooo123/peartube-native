@@ -195,10 +195,9 @@ impl TorrentHandle {
             return;
         }
         let cancel = {
-            let slot = self.prewarm_cancel.lock();
+            let mut slot = self.prewarm_cancel.lock();
             if slot.is_cancelled() {
-                on_done();
-                return;
+                *slot = self.cancel.child_token();
             }
             slot.clone()
         };
@@ -620,9 +619,7 @@ impl BtSession {
     pub fn set_seeding_enabled(&self, enabled: bool) {
         self.seeding_enabled.store(enabled, Ordering::Release);
         for item in self.torrents.iter() {
-            if enabled {
-                let _ = item;
-            }
+            item.value().ctx.sched_wake.notify_waiters();
         }
     }
 
@@ -936,6 +933,7 @@ async fn run_peer_connector(handle: Arc<TorrentHandle>, max_connections: usize) 
 
 async fn run_discovery_loop(sess: Arc<BtSession>, handle: Arc<TorrentHandle>) {
     let mut tracker_next: HashMap<String, Instant> = HashMap::new();
+    let mut tracker_started: HashSet<String> = HashSet::new();
     let mut dht_next = Instant::now();
     let mut lsd_next = Instant::now();
 
@@ -979,22 +977,27 @@ async fn run_discovery_loop(sess: Arc<BtSession>, handle: Arc<TorrentHandle>) {
             let dl = handle.ctx.downloaded_bytes.load(Ordering::Acquire);
             let ul = handle.ctx.uploaded_bytes.load(Ordering::Acquire);
             let left = total.saturating_sub(dl);
-            let params = AnnounceParams {
-                info_hash: handle.info_hash(),
-                peer_id: sess.our_peer_id,
-                port,
-                uploaded: ul,
-                downloaded: dl,
-                left,
-                event: TrackerEvent::Started,
-                numwant: 50,
-            };
 
             for tr in trackers {
                 let due = tracker_next.get(&tr).copied().unwrap_or(now);
                 if now < due {
                     continue;
                 }
+                let event = if tracker_started.contains(&tr) {
+                    TrackerEvent::None
+                } else {
+                    TrackerEvent::Started
+                };
+                let params = AnnounceParams {
+                    info_hash: handle.info_hash(),
+                    peer_id: sess.our_peer_id,
+                    port,
+                    uploaded: ul,
+                    downloaded: dl,
+                    left,
+                    event,
+                    numwant: 50,
+                };
                 let res = if tr.starts_with("http://") || tr.starts_with("https://") {
                     announce_http(&tr, &params, Some(Duration::from_secs(5))).await
                 } else if tr.starts_with("udp://") {
@@ -1004,6 +1007,7 @@ async fn run_discovery_loop(sess: Arc<BtSession>, handle: Arc<TorrentHandle>) {
                 };
                 match res {
                     Ok(resp) => {
+                        tracker_started.insert(tr.clone());
                         if !resp.peers.is_empty() {
                             handle.add_peers(&resp.peers);
                         }
@@ -1020,6 +1024,30 @@ async fn run_discovery_loop(sess: Arc<BtSession>, handle: Arc<TorrentHandle>) {
         tokio::select! {
             _ = handle.cancel.cancelled() => break,
             _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+        }
+    }
+
+    if sess.trackers_enabled.load(Ordering::Acquire) && !tracker_started.is_empty() {
+        let port = sess.listen_addr.map_or(6881, |a| a.port());
+        let total = handle.total_bytes();
+        let dl = handle.ctx.downloaded_bytes.load(Ordering::Acquire);
+        let ul = handle.ctx.uploaded_bytes.load(Ordering::Acquire);
+        let params = AnnounceParams {
+            info_hash: handle.info_hash(),
+            peer_id: sess.our_peer_id,
+            port,
+            uploaded: ul,
+            downloaded: dl,
+            left: total.saturating_sub(dl),
+            event: TrackerEvent::Stopped,
+            numwant: 0,
+        };
+        for tr in tracker_started {
+            if tr.starts_with("http://") || tr.starts_with("https://") {
+                let _ = announce_http(&tr, &params, Some(Duration::from_millis(500))).await;
+            } else if tr.starts_with("udp://") {
+                let _ = announce_udp(&tr, &params, Some(Duration::from_millis(500))).await;
+            }
         }
     }
 }

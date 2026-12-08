@@ -8,6 +8,7 @@ use crate::piece_store::{PieceStatus, TorrentPieceStore};
 
 pub const BLOCK_SIZE: u32 = 16_384;
 const BLOCK_TIMEOUT: Duration = Duration::from_secs(4);
+const MAX_CACHED_ASSEMBLIES: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BlockKey {
@@ -106,10 +107,13 @@ impl PieceScheduler {
         if let Some(r) = st.readers.get_mut(&id) {
             r.current_piece = current_piece.min(r.end_piece);
         }
+        self.prune_abandoned_assemblies_locked(&mut st);
     }
 
     pub fn unregister_reader(&self, id: u64) {
-        self.inner.lock().readers.remove(&id);
+        let mut st = self.inner.lock();
+        st.readers.remove(&id);
+        self.prune_abandoned_assemblies_locked(&mut st);
     }
 
     pub fn set_prewarm_windows(&self, file_offset: u64, file_len: u64, prewarm_bytes: u64) {
@@ -157,6 +161,7 @@ impl PieceScheduler {
         let mut st = self.inner.lock();
         st.prewarm_pieces.clear();
         st.prewarm_urgent.clear();
+        self.prune_abandoned_assemblies_locked(&mut st);
     }
 
     pub fn is_prewarm_complete(&self) -> bool {
@@ -220,6 +225,7 @@ impl PieceScheduler {
                     }
                 }
             }
+            self.prune_abandoned_assemblies_locked(&mut st);
         }
         cancels
     }
@@ -233,6 +239,7 @@ impl PieceScheduler {
     ) -> Vec<BlockKey> {
         let mut st = self.inner.lock();
         Self::expire_timeouts_locked(&mut st, now);
+        self.prune_abandoned_assemblies_locked(&mut st);
 
         let cur_in_flight = st.peer_in_flight.get(&peer_id).map_or(0, HashSet::len);
         let budget = max_window.saturating_sub(cur_in_flight);
@@ -307,6 +314,9 @@ impl PieceScheduler {
         now: Instant,
         out: &mut Vec<BlockKey>,
     ) {
+        if limit == 0 {
+            return;
+        }
         let Some(piece_len) = self.store.metadata.layout.piece_size(piece) else {
             return;
         };
@@ -315,9 +325,10 @@ impl PieceScheduler {
             .entry(piece)
             .or_insert_with(|| PieceAssembly::new(piece_len as usize));
         let num_blocks = asm.blocks.len();
+        let mut added = 0usize;
 
         for b_idx in 0..num_blocks {
-            if out.len() >= limit && limit == 0 {
+            if added >= limit {
                 break;
             }
             let begin = (b_idx as u32) * BLOCK_SIZE;
@@ -342,10 +353,49 @@ impl PieceScheduler {
             st.peer_in_flight.entry(peer_id).or_default().insert(key);
             self.store.set_piece_status(piece, PieceStatus::InFlight);
             out.push(key);
-            if out.len() >= limit {
-                break;
+            added += 1;
+        }
+    }
+
+    fn prune_abandoned_assemblies_locked(&self, st: &mut SchedulerInner) {
+        let (urgent, normal) = self.build_priority_lists(st);
+        let active_set: HashSet<u32> = urgent.into_iter().chain(normal).collect();
+        let mut reset_pieces = Vec::new();
+        st.assemblies.retain(|&piece, asm| {
+            let has_in_flight = asm.blocks.iter().any(|b| !b.requested_by.is_empty());
+            let keep = active_set.contains(&piece) || has_in_flight;
+            if !keep {
+                reset_pieces.push(piece);
+            }
+            keep
+        });
+        if st.assemblies.len() > MAX_CACHED_ASSEMBLIES {
+            let removable: Vec<u32> = st
+                .assemblies
+                .iter()
+                .filter(|(p, asm)| {
+                    !active_set.contains(p) && asm.blocks.iter().all(|b| b.requested_by.is_empty())
+                })
+                .map(|(&p, _)| p)
+                .collect();
+            for p in removable {
+                if st.assemblies.len() <= MAX_CACHED_ASSEMBLIES {
+                    break;
+                }
+                st.assemblies.remove(&p);
+                reset_pieces.push(p);
             }
         }
+        for p in reset_pieces {
+            if self.store.piece_status(p) == PieceStatus::InFlight {
+                self.store.set_piece_status(p, PieceStatus::Needed);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn assembly_count(&self) -> usize {
+        self.inner.lock().assemblies.len()
     }
 
     pub fn on_block_received(
@@ -607,6 +657,40 @@ mod tests {
 
         let seek_reqs = sched.pick_requests_for_peer(1, &all_has, 4, now);
         assert!(seek_reqs.iter().all(|k| k.piece == 2));
+        sched.unregister_reader(rid);
+        // Abandoned partial assemblies (piece 1/2/3 with no in-flight requests) must be pruned
+        sched.disconnect_peer(1);
+        sched.disconnect_peer(2);
+        sched.disconnect_peer(3);
+        let _ = sched.pick_requests_for_peer(1, &all_has, 4, now);
+        assert_eq!(sched.assembly_count(), 0);
+        cache.flush().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sequential_multi_piece_window_fills_full_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("window.mkv");
+        let total_len = 512 * 1024;
+        std::fs::write(&file, vec![0x33u8; total_len]).unwrap();
+        let created = create_torrent_bytes(&file, Some(65_536), &[]).unwrap();
+        let meta = parse_torrent_bytes(&created.torrent_bytes).unwrap();
+
+        let cache = PieceCache::new(dir.path().join("pieces"), 2 * 1024 * 1024).unwrap();
+        let cap = Arc::new(std::sync::atomic::AtomicU64::new(2 * 1024 * 1024));
+        let store = TorrentPieceStore::new_streaming(meta, Arc::clone(&cache), None);
+        let sched = PieceScheduler::new(Arc::clone(&store), cap);
+        let rid = sched.register_reader(0, 7);
+
+        let all_has = vec![true; 8];
+        let now = Instant::now();
+        // 4 pieces x 4 blocks = 16 blocks; request window = 16 must return all 16 sequentially!
+        let reqs = sched.pick_requests_for_peer(1, &all_has, 16, now);
+        assert_eq!(reqs.len(), 16);
+        assert_eq!(reqs[0..4].iter().filter(|k| k.piece == 0).count(), 4);
+        assert_eq!(reqs[4..8].iter().filter(|k| k.piece == 1).count(), 4);
+        assert_eq!(reqs[8..12].iter().filter(|k| k.piece == 2).count(), 4);
+        assert_eq!(reqs[12..16].iter().filter(|k| k.piece == 3).count(), 4);
         sched.unregister_reader(rid);
         cache.flush().await;
     }

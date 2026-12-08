@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use anyhow::{Context, bail};
 use bytes::Bytes;
-use http_body_util::{BodyExt, Empty};
+use http_body_util::{BodyExt, Empty, Limited};
 use hyper::Request;
 use hyper_rustls::HttpsConnector;
 use hyper_util::client::legacy::Client;
@@ -188,14 +188,12 @@ pub async fn announce_http(
     if !status.is_success() {
         bail!("HTTP tracker returned status {status}");
     }
-    let collected = tokio::time::timeout(dur, resp.into_body().collect())
+    let limited = Limited::new(resp.into_body(), MAX_TRACKER_BODY);
+    let collected = tokio::time::timeout(dur, limited.collect())
         .await
         .context("HTTP tracker body timed out")?
-        .context("HTTP tracker body read failed")?
+        .map_err(|e| anyhow::anyhow!("HTTP tracker body read failed: {e}"))?
         .to_bytes();
-    if collected.len() > MAX_TRACKER_BODY {
-        bail!("HTTP tracker body exceeded limit ({})", collected.len());
-    }
     parse_http_tracker_response(&collected)
 }
 

@@ -81,6 +81,7 @@ pub struct TorrentEngine {
     cache: Arc<PieceCache>,
     session: RwLock<Option<Arc<BtSession>>>,
     session_lock: AsyncMutex<()>,
+    session_ops_lock: AsyncMutex<()>,
     torrents: DashMap<InfoHash, Arc<SharedTorrent>>,
     sessions: DashMap<String, Arc<SessionEntry>>,
     next_seq: AtomicU64,
@@ -115,6 +116,7 @@ impl TorrentEngine {
             cache,
             session: RwLock::new(session),
             session_lock: AsyncMutex::new(()),
+            session_ops_lock: AsyncMutex::new(()),
             torrents: DashMap::new(),
             sessions: DashMap::new(),
             next_seq: AtomicU64::new(1),
@@ -352,126 +354,131 @@ impl TorrentEngine {
         let magnet_trackers = parse_magnet_trackers(magnet);
         let timeout = Duration::from_millis(opts.timeout_ms.max(1000));
 
+        let initial_only = Some(opts.file_idx.map_or_else(Vec::new, |i| vec![i]));
+        let resolve_fut = async {
+            let handle = sess
+                .resolve_magnet(
+                    magnet,
+                    &initial_peers,
+                    &magnet_trackers,
+                    initial_only,
+                    timeout,
+                )
+                .await?;
+
+            let metadata = handle
+                .metadata()
+                .ok_or_else(|| anyhow::anyhow!("missing resolved metadata"))?;
+            let files: Vec<TorrentFileCandidate> = metadata
+                .files
+                .iter()
+                .map(|f| TorrentFileCandidate {
+                    idx: f.idx,
+                    name: f.path.clone(),
+                    len: f.length,
+                    padding: f.padding,
+                })
+                .collect();
+
+            let picked = pick_file(&files, &opts)?;
+            let file_idx = picked.idx;
+            let filename = picked.name.clone();
+            let size_bytes = picked.len;
+            let file_offset = metadata.files.get(file_idx).map_or(0, |f| f.offset);
+
+            let _ops = self.session_ops_lock.lock().await;
+
+            // Recompute wanted files strictly from active sessions for this info_hash + picked file_idx
+            // (never inherit all-files default from an unpicked initial store).
+            let mut only_set: HashSet<usize> = HashSet::new();
+            for s in self.sessions.iter() {
+                if s.torrent.info_hash == parsed_mag.info_hash {
+                    only_set.insert(s.file_idx);
+                }
+            }
+            only_set.insert(file_idx);
+            handle.update_only_files(&only_set);
+            handle.add_peers(&initial_peers);
+            handle.add_trackers(&magnet_trackers);
+            handle.unpause();
+
+            let shared = if let Some(existing) = self
+                .torrents
+                .get(&parsed_mag.info_hash)
+                .map(|r| Arc::clone(r.value()))
+            {
+                *existing.handle.write() = Arc::clone(&handle);
+                existing.gate.reset_idle_timer();
+                existing.gate.reset_ratio_timer();
+                existing
+            } else {
+                let active_readers = Arc::new(AtomicUsize::new(0));
+                let prewarm_active = Arc::new(AtomicUsize::new(0));
+                let gate = Arc::new(TorrentSeedingGate::new(
+                    Arc::clone(&active_readers),
+                    Arc::clone(&prewarm_active),
+                    Arc::clone(&self.seeding_wake),
+                ));
+                let created = Arc::new(SharedTorrent {
+                    info_hash: parsed_mag.info_hash,
+                    handle: RwLock::new(Arc::clone(&handle)),
+                    active_readers,
+                    prewarm_active,
+                    gate,
+                    policy_lock: AsyncMutex::new(()),
+                });
+                self.torrents
+                    .insert(parsed_mag.info_hash, Arc::clone(&created));
+                created
+            };
+
+            let info_hash_hex = parsed_mag.info_hash.to_hex();
+            let seq = self.next_seq.fetch_add(1, Ordering::AcqRel);
+            let prefix: String = info_hash_hex.chars().take(32).collect();
+            let session_id = format!("{seq:016x}{prefix}");
+
+            let prewarm = cfg.prewarm_bytes.min(self.cache.cache_max_bytes() / 4);
+            if prewarm > 0 && size_bytes > 0 {
+                shared.gate.reset_idle_timer();
+                shared.prewarm_active.fetch_add(1, Ordering::AcqRel);
+                let pre_active = Arc::clone(&shared.prewarm_active);
+                let gate_cb = Arc::clone(&shared.gate);
+                handle.start_prewarm(file_offset, size_bytes, prewarm, move || {
+                    pre_active.fetch_sub(1, Ordering::AcqRel);
+                    gate_cb.mark_idle_now();
+                });
+            }
+
+            let entry = Arc::new(SessionEntry {
+                session_id: session_id.clone(),
+                torrent: shared,
+                file_idx,
+                filename: filename.clone(),
+                size_bytes,
+                file_offset,
+            });
+            self.sessions.insert(session_id.clone(), entry);
+
+            let http_url = self
+                .http_port()
+                .map(|port| format!("http://127.0.0.1:{port}/stream/{session_id}"));
+
+            Ok(ResolvedTorrentSession {
+                session_id,
+                info_hash: info_hash_hex,
+                file_idx,
+                filename,
+                size_bytes,
+                mime_type: guess_mime(&picked.name).to_owned(),
+                http_url,
+            })
+        };
+
         tokio::select! {
             _ = self.shutdown_token.cancelled() => {
                 anyhow::bail!("Torrent engine is shutting down")
             }
-            res = tokio::time::timeout(timeout, async {
-                let handle = sess
-                    .resolve_magnet(
-                        magnet,
-                        &initial_peers,
-                        &magnet_trackers,
-                        opts.file_idx.map(|i| vec![i]),
-                        timeout,
-                    )
-                    .await?;
-
-                let metadata = handle
-                    .metadata()
-                    .ok_or_else(|| anyhow::anyhow!("missing resolved metadata"))?;
-                let files: Vec<TorrentFileCandidate> = metadata
-                    .files
-                    .iter()
-                    .map(|f| TorrentFileCandidate {
-                        idx: f.idx,
-                        name: f.path.clone(),
-                        len: f.length,
-                        padding: f.padding,
-                    })
-                    .collect();
-
-                let picked = pick_file(&files, &opts)?;
-                let file_idx = picked.idx;
-                let filename = picked.name.clone();
-                let size_bytes = picked.len;
-                let file_offset = metadata
-                    .files
-                    .get(file_idx)
-                    .map_or(0, |f| f.offset);
-
-                let mut only_set: HashSet<usize> = handle.only_files().into_iter().collect();
-                for s in self.sessions.iter() {
-                    if s.torrent.info_hash == parsed_mag.info_hash {
-                        only_set.insert(s.file_idx);
-                    }
-                }
-                only_set.insert(file_idx);
-                handle.update_only_files(&only_set);
-                handle.add_peers(&initial_peers);
-                handle.add_trackers(&magnet_trackers);
-                handle.unpause();
-
-                let shared = if let Some(existing) = self
-                    .torrents
-                    .get(&parsed_mag.info_hash)
-                    .map(|r| Arc::clone(r.value()))
-                {
-                    *existing.handle.write() = Arc::clone(&handle);
-                    existing.gate.reset_idle_timer();
-                    existing.gate.reset_ratio_timer();
-                    existing
-                } else {
-                    let active_readers = Arc::new(AtomicUsize::new(0));
-                    let prewarm_active = Arc::new(AtomicUsize::new(0));
-                    let gate = Arc::new(TorrentSeedingGate::new(
-                        Arc::clone(&active_readers),
-                        Arc::clone(&prewarm_active),
-                        Arc::clone(&self.seeding_wake),
-                    ));
-                    let created = Arc::new(SharedTorrent {
-                        info_hash: parsed_mag.info_hash,
-                        handle: RwLock::new(Arc::clone(&handle)),
-                        active_readers,
-                        prewarm_active,
-                        gate,
-                        policy_lock: AsyncMutex::new(()),
-                    });
-                    self.torrents.insert(parsed_mag.info_hash, Arc::clone(&created));
-                    created
-                };
-
-                let info_hash_hex = parsed_mag.info_hash.to_hex();
-                let seq = self.next_seq.fetch_add(1, Ordering::AcqRel);
-                let prefix: String = info_hash_hex.chars().take(32).collect();
-                let session_id = format!("{seq:016x}{prefix}");
-
-                let prewarm = cfg.prewarm_bytes.min(self.cache.cache_max_bytes() / 4);
-                if prewarm > 0 && size_bytes > 0 {
-                    shared.gate.reset_idle_timer();
-                    shared.prewarm_active.fetch_add(1, Ordering::AcqRel);
-                    let pre_active = Arc::clone(&shared.prewarm_active);
-                    let gate_cb = Arc::clone(&shared.gate);
-                    handle.start_prewarm(file_offset, size_bytes, prewarm, move || {
-                        pre_active.fetch_sub(1, Ordering::AcqRel);
-                        gate_cb.mark_idle_now();
-                    });
-                }
-
-                let entry = Arc::new(SessionEntry {
-                    session_id: session_id.clone(),
-                    torrent: shared,
-                    file_idx,
-                    filename: filename.clone(),
-                    size_bytes,
-                    file_offset,
-                });
-                self.sessions.insert(session_id.clone(), entry);
-
-                let http_url = self
-                    .http_port()
-                    .map(|port| format!("http://127.0.0.1:{port}/stream/{session_id}"));
-
-                Ok(ResolvedTorrentSession {
-                    session_id,
-                    info_hash: info_hash_hex,
-                    file_idx,
-                    filename,
-                    size_bytes,
-                    mime_type: guess_mime(&picked.name).to_owned(),
-                    http_url,
-                })
-            }) => {
+            res = tokio::time::timeout(timeout, resolve_fut) => {
                 res.map_err(|_| anyhow::anyhow!("Timed out resolving torrent magnet"))?
             }
         }
@@ -564,6 +571,7 @@ impl TorrentEngine {
     }
 
     pub async fn release_session(&self, session_id: &str) -> anyhow::Result<()> {
+        let _ops = self.session_ops_lock.lock().await;
         let Some((_, entry)) = self.sessions.remove(session_id) else {
             return Ok(());
         };

@@ -25,6 +25,7 @@ const OUR_UT_PEX_ID: u8 = 2;
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(60);
 const SCHED_TICK_INTERVAL: Duration = Duration::from_millis(250);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_BITFIELD_PIECES: usize = 1_048_576;
 
 pub struct UploadRateLimiter {
     bps: AtomicU64,
@@ -337,9 +338,11 @@ async fn run_peer_session(
         peer_choking: true,
         am_choking,
         am_interested: false,
+        peer_interested: false,
         peer_has: Vec::new(),
         remote_ut_metadata: None,
         remote_ut_pex: None,
+        remote_meta_size: None,
         sent_initial_bitfield,
         requested_meta_slices: HashSet::new(),
     };
@@ -366,13 +369,19 @@ async fn run_peer_session(
             }
             _ = meta_notify.notified() => {
                 state.on_metadata_ready(&ctx);
+                state.maybe_retry_metadata(&ctx);
+                state.update_choke_state(&ctx);
                 state.maybe_schedule(&ctx);
             }
             _ = sched_wake.notified() => {
                 state.on_metadata_ready(&ctx);
+                state.maybe_retry_metadata(&ctx);
+                state.update_choke_state(&ctx);
                 state.maybe_schedule(&ctx);
             }
             _ = sched_tick.tick() => {
+                state.maybe_retry_metadata(&ctx);
+                state.update_choke_state(&ctx);
                 state.maybe_schedule(&ctx);
             }
             _ = keepalive_tick.tick() => {
@@ -395,6 +404,9 @@ async fn run_peer_session(
         meta_rt.scheduler.disconnect_peer(peer_id);
     }
     ctx.peers.remove(&peer_id);
+    if ctx.meta_state.meta.read().is_none() {
+        ctx.sched_wake.notify_waiters();
+    }
     drop(out_tx);
     writer_task.abort();
 }
@@ -406,9 +418,11 @@ struct PeerConnState {
     peer_choking: bool,
     am_choking: bool,
     am_interested: bool,
+    peer_interested: bool,
     peer_has: Vec<bool>,
     remote_ut_metadata: Option<u8>,
     remote_ut_pex: Option<u8>,
+    remote_meta_size: Option<u64>,
     sent_initial_bitfield: bool,
     requested_meta_slices: HashSet<u32>,
 }
@@ -426,10 +440,31 @@ impl PeerConnState {
                     .send(PeerOutMsg::Wire(PeerMessage::Bitfield(bf)));
             }
             let num_pieces = meta_rt.metadata.layout.num_pieces as usize;
-            if self.peer_has.len() < num_pieces {
-                self.peer_has.resize(num_pieces, false);
-            }
+            self.peer_has.resize(num_pieces, false);
             self.sent_initial_bitfield = true;
+        }
+    }
+
+    fn update_choke_state(&mut self, ctx: &TorrentContext) {
+        if ctx.is_paused() {
+            return;
+        }
+        let should_unchoke = ctx.seeding_enabled.load(Ordering::Acquire) || ctx.has_active_demand();
+        if should_unchoke && self.am_choking && self.peer_interested {
+            self.am_choking = false;
+            let _ = self.out_tx.send(PeerOutMsg::Wire(PeerMessage::Unchoke));
+        } else if !should_unchoke && !self.am_choking {
+            self.am_choking = true;
+            let _ = self.out_tx.send(PeerOutMsg::Wire(PeerMessage::Choke));
+        }
+    }
+
+    fn maybe_retry_metadata(&mut self, ctx: &TorrentContext) {
+        if ctx.meta_state.meta.read().is_some() {
+            return;
+        }
+        if let Some(meta_sz) = self.remote_meta_size {
+            self.request_missing_metadata(ctx, meta_sz);
         }
     }
 
@@ -447,6 +482,7 @@ impl PeerConnState {
                 self.maybe_schedule(ctx);
             }
             PeerMessage::Interested => {
+                self.peer_interested = true;
                 if self.am_choking
                     && !ctx.is_paused()
                     && (ctx.seeding_enabled.load(Ordering::Acquire) || ctx.has_active_demand())
@@ -455,29 +491,38 @@ impl PeerConnState {
                     let _ = self.out_tx.send(PeerOutMsg::Wire(PeerMessage::Unchoke));
                 }
             }
-            PeerMessage::NotInterested => {}
+            PeerMessage::NotInterested => {
+                self.peer_interested = false;
+            }
             PeerMessage::Have(piece_idx) => {
                 let idx = piece_idx as usize;
+                let known_pieces = ctx
+                    .meta_state
+                    .meta
+                    .read()
+                    .as_ref()
+                    .map(|m| m.metadata.layout.num_pieces as usize);
+                let max_allowed = known_pieces.unwrap_or(MAX_BITFIELD_PIECES);
+                if idx >= max_allowed {
+                    return true;
+                }
                 if idx >= self.peer_has.len() {
-                    let cap = ctx
-                        .meta_state
-                        .meta
-                        .read()
-                        .as_ref()
-                        .map_or(idx + 1, |m| m.metadata.layout.num_pieces as usize);
-                    self.peer_has.resize(cap.max(idx + 1), false);
+                    let target_len = known_pieces.unwrap_or(idx + 1);
+                    self.peer_has.resize(target_len, false);
                 }
                 self.peer_has[idx] = true;
                 self.maybe_schedule(ctx);
             }
             PeerMessage::Bitfield(bits) => {
-                let total_bits = bits.len() * 8;
+                let total_bits = bits.len().saturating_mul(8);
                 let num_pieces = ctx
                     .meta_state
                     .meta
                     .read()
                     .as_ref()
-                    .map_or(total_bits, |m| m.metadata.layout.num_pieces as usize);
+                    .map_or(total_bits.min(MAX_BITFIELD_PIECES), |m| {
+                        m.metadata.layout.num_pieces as usize
+                    });
                 self.peer_has = vec![false; num_pieces];
                 for (i, slot) in self.peer_has.iter_mut().enumerate() {
                     let byte_idx = i / 8;
@@ -578,6 +623,7 @@ impl PeerConnState {
             };
             self.remote_ut_metadata = hs.ut_metadata;
             self.remote_ut_pex = hs.ut_pex;
+            self.remote_meta_size = hs.metadata_size;
             if let Some(meta_sz) = hs.metadata_size {
                 self.request_missing_metadata(ctx, meta_sz);
             }
@@ -624,39 +670,47 @@ impl PeerConnState {
                         let mut col = ctx.meta_state.collector.lock();
                         col.push_slice(piece, total_size, data)
                     };
-                    if let Ok(Some(metadata)) = assembled {
-                        {
-                            let mut parsed = ctx.meta_state.parsed_meta.lock();
-                            if parsed.is_none() {
-                                *parsed = Some(metadata.clone());
+                    match assembled {
+                        Ok(Some(metadata)) => {
+                            {
+                                let mut parsed = ctx.meta_state.parsed_meta.lock();
+                                if parsed.is_none() {
+                                    *parsed = Some(metadata.clone());
+                                }
                             }
-                        }
-                        {
-                            let mut slot = ctx.meta_state.meta.write();
-                            if slot.is_none() {
-                                let only = ctx.initial_only_files.lock().clone();
-                                let store = TorrentPieceStore::new_streaming(
-                                    metadata.clone(),
-                                    Arc::clone(&ctx.cache),
-                                    only.as_deref(),
-                                );
-                                let scheduler = Arc::new(PieceScheduler::new(
-                                    Arc::clone(&store),
-                                    Arc::clone(&ctx.cache_max_bytes),
-                                ));
-                                *slot = Some(Arc::new(TorrentMetaRuntime {
-                                    metadata,
-                                    store,
-                                    scheduler,
-                                }));
+                            {
+                                let mut slot = ctx.meta_state.meta.write();
+                                if slot.is_none() {
+                                    let only = ctx.initial_only_files.lock().clone();
+                                    let store = TorrentPieceStore::new_streaming(
+                                        metadata.clone(),
+                                        Arc::clone(&ctx.cache),
+                                        only.as_deref(),
+                                    );
+                                    let scheduler = Arc::new(PieceScheduler::new(
+                                        Arc::clone(&store),
+                                        Arc::clone(&ctx.cache_max_bytes),
+                                    ));
+                                    *slot = Some(Arc::new(TorrentMetaRuntime {
+                                        metadata,
+                                        store,
+                                        scheduler,
+                                    }));
+                                }
                             }
+                            ctx.meta_state.notify.notify_waiters();
+                            ctx.sched_wake.notify_waiters();
                         }
-                        ctx.meta_state.notify.notify_waiters();
-                        ctx.sched_wake.notify_waiters();
+                        Ok(None) => {}
+                        Err(_) => {
+                            self.requested_meta_slices.clear();
+                            ctx.sched_wake.notify_waiters();
+                        }
                     }
                 }
                 UtMetadataMsg::Reject { piece } => {
                     self.requested_meta_slices.remove(&piece);
+                    ctx.sched_wake.notify_waiters();
                 }
             }
             return;
@@ -735,5 +789,78 @@ impl PeerConnState {
                 length: k.length,
             }));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::piece_store::PieceCache;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn have_u32_max_is_ignored_without_oom() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = PieceCache::new(dir.path().join("pieces"), 64 * 1024).unwrap();
+        let ih = InfoHash([0x44; 20]);
+        let ctx = Arc::new(TorrentContext {
+            info_hash: ih,
+            our_peer_id: [0x11; 20],
+            listen_port: None,
+            dht_enabled: false,
+            request_window: 16,
+            cache,
+            cache_max_bytes: Arc::new(AtomicU64::new(64 * 1024)),
+            initial_only_files: Mutex::new(None),
+            seeding_enabled: Arc::new(AtomicBool::new(false)),
+            paused: AtomicBool::new(false),
+            removed: AtomicBool::new(false),
+            uploaded_bytes: AtomicU64::new(0),
+            downloaded_bytes: AtomicU64::new(0),
+            active_readers: AtomicUsize::new(0),
+            prewarm_active: AtomicUsize::new(0),
+            sched_wake: Arc::new(Notify::new()),
+            seeding_wake: Arc::new(Notify::new()),
+            pause_notify: Arc::new(Notify::new()),
+            meta_state: MetadataWaitState {
+                collector: Mutex::new(MetadataCollector::new(ih)),
+                parsed_meta: Mutex::new(None),
+                meta: parking_lot::RwLock::new(None),
+                notify: Arc::new(Notify::new()),
+            },
+            peers: DashMap::new(),
+            known_peers: Mutex::new(Vec::new()),
+            peer_wake: Arc::new(Notify::new()),
+            rate_limiter: Arc::new(UploadRateLimiter::new(None)),
+            next_peer_id: AtomicU64::new(1),
+        });
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let handle = Arc::new(LivePeerHandle {
+            tx: tx.clone(),
+            uploaded_bytes: AtomicU64::new(0),
+            peer_id: Mutex::new(None),
+        });
+        let mut state = PeerConnState {
+            peer_id: 1,
+            out_tx: tx,
+            handle,
+            peer_choking: true,
+            am_choking: true,
+            am_interested: false,
+            peer_interested: false,
+            peer_has: Vec::new(),
+            remote_ut_metadata: None,
+            remote_ut_pex: None,
+            remote_meta_size: None,
+            sent_initial_bitfield: false,
+            requested_meta_slices: HashSet::new(),
+        };
+
+        assert!(state.handle_message(&ctx, PeerMessage::Have(u32::MAX)));
+        assert!(state.peer_has.is_empty());
+
+        assert!(state.handle_message(&ctx, PeerMessage::Have(3)));
+        assert_eq!(state.peer_has.len(), 4);
+        assert!(state.peer_has[3]);
     }
 }

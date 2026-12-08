@@ -1,26 +1,39 @@
+#[cfg(test)]
 use std::cmp::Reverse;
+#[cfg(test)]
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+#[cfg(test)]
 use std::fs;
+#[cfg(test)]
 use std::io::Write;
+#[cfg(test)]
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+#[cfg(test)]
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+#[cfg(test)]
 use anyhow::Context;
+#[cfg(test)]
 use bytes::Bytes;
 use parking_lot::Mutex;
+#[cfg(test)]
 use peartube_bt::InfoHash;
 use tokio::sync::Notify;
 
+#[cfg(test)]
 const MAX_HOT_RAM_BYTES: u64 = 16 * 1024 * 1024;
 
+#[cfg(test)]
 #[derive(Debug, Clone)]
 struct CachedPieceMeta {
     len: u64,
     seq: u64,
 }
 
+#[cfg(test)]
 #[derive(Debug)]
 struct LruState {
     next_seq: u64,
@@ -38,6 +51,7 @@ struct LruState {
     hot_bytes: u64,
 }
 
+#[cfg(test)]
 impl LruState {
     fn new(max_bytes: u64) -> Self {
         Self {
@@ -58,6 +72,7 @@ impl LruState {
     }
 }
 
+#[cfg(test)]
 pub struct CacheCoordinator {
     cache_dir: PathBuf,
     max_bytes: AtomicU64,
@@ -66,6 +81,7 @@ pub struct CacheCoordinator {
     state: Mutex<LruState>,
 }
 
+#[cfg(test)]
 impl CacheCoordinator {
     pub fn new(cache_dir: PathBuf, max_bytes: u64) -> anyhow::Result<Self> {
         fs::create_dir_all(&cache_dir)
@@ -531,6 +547,7 @@ impl TorrentSeedingGate {
     }
 }
 
+#[cfg(test)]
 struct Sha1State {
     h: [u32; 5],
     buf: [u8; 64],
@@ -538,6 +555,7 @@ struct Sha1State {
     total_bytes: u64,
 }
 
+#[cfg(test)]
 impl Sha1State {
     fn new() -> Self {
         Self {
@@ -635,7 +653,7 @@ impl Sha1State {
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 fn sha1_zeros(len: usize) -> [u8; 20] {
     let mut hasher = Sha1State::new();
     let zeros = [0u8; 4096];
