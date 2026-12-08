@@ -2687,7 +2687,9 @@ impl<N: Node> Api<N> {
         if_none_match: Option<&HeaderValue>,
     ) -> Response<Body> {
         let name = &path[5..];
-        let enc_hdr = accept_encoding.and_then(|value| value.to_str().ok()).unwrap_or("");
+        let enc_hdr = accept_encoding
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("");
         let accepts = |tok: &str| {
             enc_hdr.split(',').any(|part| {
                 let mut segs = part.split(';');
