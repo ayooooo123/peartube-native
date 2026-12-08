@@ -1780,6 +1780,9 @@ impl Network {
                 }
             };
             if should_refresh {
+                if let Some(lan) = lock(&self.lan).as_ref().map(|state| state.binding.clone()) {
+                    lan.join(topic);
+                }
                 let _ = self.topic_commands.send(TopicCommand::Refresh { topic });
             }
             return;
