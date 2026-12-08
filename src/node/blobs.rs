@@ -1583,6 +1583,7 @@ where
             MAX_OPEN_CORES
         };
         let limit = self.inner.slot_set.len() + cap;
+        let (_, streaming) = self.combined_stream_state();
         let mut victims = Vec::new();
         {
             let cores = lock(&self.inner.cores);
@@ -1595,7 +1596,10 @@ where
                 if cores.map.len() - victims.len() <= limit {
                     break;
                 }
-                if Some(*key) == keep || self.inner.slot_set.contains(key) {
+                if Some(*key) == keep
+                    || self.inner.slot_set.contains(key)
+                    || streaming.contains(key)
+                {
                     continue;
                 }
                 if self.is_warming(key) {
@@ -2055,6 +2059,48 @@ where
         cleared
     }
 
+    fn protected_blob_bytes(&self) -> u64 {
+        let mut total = 0u64;
+        let ledger = lock(&self.inner.ledger);
+        for meta in ledger.owned.values() {
+            total = total.saturating_add(meta.byte_length);
+        }
+        let cores = lock(&self.inner.cores);
+        for (key, entry) in &cores.map {
+            if !ledger.owned.contains_key(key)
+                && self.is_kept(key)
+                && !entry.session.is_closed()
+                && entry.session.length() > 0
+                && entry.session.byte_length() > 0
+            {
+                let blocks = self.local_blocks(key);
+                if blocks > 0 {
+                    total = total.saturating_add(entry.session.byte_length().min(scaled(
+                        blocks,
+                        entry.session.length(),
+                        entry.session.byte_length(),
+                    )));
+                }
+            }
+        }
+        for (key, meta) in &ledger.cached {
+            if !ledger.owned.contains_key(key)
+                && !cores.map.contains_key(key)
+                && self.is_kept(key)
+                && meta.blocks > 0
+                && meta.length > 0
+                && meta.byte_length > 0
+            {
+                total = total.saturating_add(meta.byte_length.min(scaled(
+                    meta.blocks,
+                    meta.length,
+                    meta.byte_length,
+                )));
+            }
+        }
+        total
+    }
+
     /// Runs one ceiling pass; serialised, so two passes never fight over the same victims.
     pub async fn enforce_cache_ceiling(&self, keep_hex: Option<[u8; 32]>) -> CacheCeiling {
         let _pass = self.inner.ceiling_pass.lock().await;
@@ -2079,14 +2125,34 @@ where
                 }
             }
         };
-        if total <= limit {
-            return CacheCeiling {
-                evicted: 0,
-                cached_bytes: total,
-            };
-        }
         let target = limit / 10 * 9;
         let (progress, streaming) = self.combined_stream_state();
+        let protected = self.protected_blob_bytes();
+        let mut disk_excess = 0u64;
+        if total <= limit {
+            let disk_cache = self.inner.host.db_disk_bytes().saturating_sub(protected);
+            if disk_cache <= limit {
+                return CacheCeiling {
+                    evicted: 0,
+                    cached_bytes: total,
+                };
+            }
+            // Logical cache is under budget, but on-disk DB size exceeds the budget (for example
+            // from uncompacted BlobDB garbage or uncounted cores). Compact first to reclaim dead
+            // `.blob` files; if still over budget, evict enough live cached bytes to bring disk
+            // usage back under target.
+            self.gc_storage(false, !streaming.is_empty()).await;
+            let disk_after = self.inner.host.db_disk_bytes().saturating_sub(protected);
+            if disk_after <= limit {
+                self.inner.host.update();
+                return CacheCeiling {
+                    evicted: 0,
+                    cached_bytes: total,
+                };
+            }
+            disk_excess = disk_after.saturating_sub(target);
+        }
+        let need_to_free = total.saturating_sub(target).max(disk_excess);
         let freshest = {
             let ledger = lock(&self.inner.ledger);
             ledger
@@ -2131,7 +2197,7 @@ where
         victims.sort_by_key(|(_, at, seq)| (*at, *seq));
         let mut evicted = 0u64;
         for (key, _, _) in victims {
-            if total <= target || self.inner.host.closing() {
+            if (total <= target && evicted >= need_to_free) || self.inner.host.closing() {
                 break;
             }
             let freed = self.clear_blob_hex(&key).await;
@@ -2143,35 +2209,58 @@ where
                 }
             }
         }
-        // One film can be larger than the whole budget: keep a window around its playhead.
-        if total > target
-            && let Some(playing) = playing
-            && !self.is_owned_blob(&playing)
-            && !self.is_kept(&playing)
-            && let Some(core) = self.open_core(&playing)
-            && !core.is_closed()
-            && core.length() > 16
-        {
+        // One film (or several concurrent streams) can be larger than the whole budget: keep a
+        // window around each active playhead.
+        if total > target || evicted < need_to_free {
+            let mut trim_targets: Vec<[u8; 32]> = Vec::new();
+            if let Some(p) = playing {
+                trim_targets.push(p);
+            }
+            for &key in &streaming {
+                if !trim_targets.contains(&key) {
+                    trim_targets.push(key);
+                }
+            }
             let keep_behind = (64 * 1024 * 1024).min((8 * 1024 * 1024).max(budget / 8));
-            let before = total;
-            self.evict_behind(
-                &playing,
-                BlobId {
-                    block_offset: 0,
-                    block_length: core.length(),
-                    byte_offset: 0,
-                    byte_length: core.byte_length(),
-                },
-                EvictOptions {
-                    playhead_byte: progress.get(&playing).copied().unwrap_or(0),
-                    keep_behind_bytes: keep_behind,
-                    keep_ahead_bytes: None,
-                    max_bytes: Some(total.saturating_sub(target)),
-                },
-            )
-            .await;
-            total = self.cached_total_bytes().await;
-            evicted += before.saturating_sub(total);
+            for key in trim_targets {
+                if (total <= target && evicted >= need_to_free) || self.inner.host.closing() {
+                    break;
+                }
+                if self.is_owned_blob(&key) || self.is_kept(&key) {
+                    continue;
+                }
+                let Some(core) = self.open_core(&key) else {
+                    continue;
+                };
+                if core.is_closed() || core.length() <= 16 {
+                    continue;
+                }
+                let remaining = total
+                    .saturating_sub(target)
+                    .max(need_to_free.saturating_sub(evicted));
+                if remaining == 0 {
+                    break;
+                }
+                let before = total;
+                self.evict_behind(
+                    &key,
+                    BlobId {
+                        block_offset: 0,
+                        block_length: core.length(),
+                        byte_offset: 0,
+                        byte_length: core.byte_length(),
+                    },
+                    EvictOptions {
+                        playhead_byte: progress.get(&key).copied().unwrap_or(0),
+                        keep_behind_bytes: keep_behind,
+                        keep_ahead_bytes: None,
+                        max_bytes: Some(remaining),
+                    },
+                )
+                .await;
+                total = self.cached_total_bytes().await;
+                evicted += before.saturating_sub(total);
+            }
         }
         if evicted > 0 {
             {

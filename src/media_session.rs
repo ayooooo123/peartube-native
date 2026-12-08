@@ -469,12 +469,11 @@ impl MediaSessionManager {
             };
 
             served = served.saturating_add(block.len() as u64);
-            if !rec.probe {
+            // Ignore small metadata/Cues/moov EOF probes so playhead tracking reflects actual
+            // sequential playback (and tracks backward seeks accurately instead of pinning at EOF).
+            if !rec.probe && (served >= 256 * 1024 || total < 2 * 1024 * 1024) {
                 let end_pos = req.offset.saturating_add(served);
-                lock(&self.progress)
-                    .entry(rec.key)
-                    .and_modify(|cur| *cur = (*cur).max(end_pos))
-                    .or_insert(end_pos);
+                lock(&self.progress).insert(rec.key, end_pos);
             }
 
             let mut off = 0usize;
@@ -491,15 +490,24 @@ impl MediaSessionManager {
     }
 
     pub fn close(&self, handle: u64) -> bool {
-        let Some(rec) = lock(&self.sessions).remove(&handle) else {
-            return false;
+        let (rec, clear_key) = {
+            let mut sessions = lock(&self.sessions);
+            let Some(rec) = sessions.remove(&handle) else {
+                return false;
+            };
+            let still_open = sessions.values().any(|s| s.key == rec.key);
+            let clear_key = if still_open { None } else { Some(rec.key) };
+            (rec, clear_key)
         };
+        if let Some(key) = clear_key {
+            lock(&self.progress).remove(&key);
+        }
         rec.cancel_all();
         true
     }
 
     pub fn abort_all(&self, only: Option<[u8; 32]>, except: Option<[u8; 32]>) {
-        let targets: Vec<Arc<OpenSession>> = {
+        let (targets, clear_keys): (Vec<Arc<OpenSession>>, Vec<[u8; 32]>) = {
             let mut map = lock(&self.sessions);
             let mut drop_ids = Vec::new();
             for (&handle, rec) in map.iter() {
@@ -511,11 +519,24 @@ impl MediaSessionManager {
                 }
                 drop_ids.push(handle);
             }
-            drop_ids
+            let targets: Vec<Arc<OpenSession>> = drop_ids
                 .into_iter()
                 .filter_map(|id| map.remove(&id))
-                .collect()
+                .collect();
+            let remaining: HashSet<[u8; 32]> = map.values().map(|s| s.key).collect();
+            let clear_keys: Vec<[u8; 32]> = targets
+                .iter()
+                .map(|s| s.key)
+                .filter(|k| !remaining.contains(k))
+                .collect();
+            (targets, clear_keys)
         };
+        if !clear_keys.is_empty() {
+            let mut progress = lock(&self.progress);
+            for key in clear_keys {
+                progress.remove(&key);
+            }
+        }
         for rec in targets {
             rec.cancel_all();
         }
