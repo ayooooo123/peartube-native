@@ -3602,54 +3602,10 @@
       "cap": 200,
       "expected": [
         {
-          "username": "tie17",
-          "slots": true,
-          "queue": 2,
-          "filename": "_x.flac",
-          "size": 1000,
-          "bitrate": 1000,
-          "sample_rate": 44100,
-          "bit_depth": 16,
-          "length": null
-        },
-        {
           "username": "tie20",
           "slots": true,
           "queue": 2,
           "filename": "(x).flac",
-          "size": 1000,
-          "bitrate": 1000,
-          "sample_rate": 44100,
-          "bit_depth": 16,
-          "length": null
-        },
-        {
-          "username": "tie19",
-          "slots": true,
-          "queue": 2,
-          "filename": "[x].flac",
-          "size": 1000,
-          "bitrate": 1000,
-          "sample_rate": 44100,
-          "bit_depth": 16,
-          "length": null
-        },
-        {
-          "username": "tie18",
-          "slots": true,
-          "queue": 2,
-          "filename": "~x.flac",
-          "size": 1000,
-          "bitrate": 1000,
-          "sample_rate": 44100,
-          "bit_depth": 16,
-          "length": null
-        },
-        {
-          "username": "tie34",
-          "slots": true,
-          "queue": 2,
-          "filename": "😀.flac",
           "size": 1000,
           "bitrate": 1000,
           "sample_rate": 44100,
@@ -3679,10 +3635,10 @@
           "length": null
         },
         {
-          "username": "tie9",
+          "username": "tie19",
           "slots": true,
           "queue": 2,
-          "filename": "a b.flac",
+          "filename": "[x].flac",
           "size": 1000,
           "bitrate": 1000,
           "sample_rate": 44100,
@@ -3690,87 +3646,10 @@
           "length": null
         },
         {
-          "username": "tie11",
+          "username": "tie17",
           "slots": true,
           "queue": 2,
-          "filename": "a_b.flac",
-          "size": 1000,
-          "bitrate": 1000,
-          "sample_rate": 44100,
-          "bit_depth": 16,
-          "length": null
-        },
-        {
-          "username": "tie10",
-          "slots": true,
-          "queue": 2,
-          "filename": "a-b.flac",
-          "size": 1000,
-          "bitrate": 1000,
-          "sample_rate": 44100,
-          "bit_depth": 16,
-          "length": null
-        },
-        {
-          "username": "tie2",
-          "slots": true,
-          "queue": 2,
-          "filename": "a.flac",
-          "size": 1000,
-          "bitrate": 1000,
-          "sample_rate": 44100,
-          "bit_depth": 16,
-          "length": null
-        },
-        {
-          "username": "tie37",
-          "slots": true,
-          "queue": 2,
-          "filename": "ａ.flac",
-          "size": 1000,
-          "bitrate": 1000,
-          "sample_rate": 44100,
-          "bit_depth": 16,
-          "length": null
-        },
-        {
-          "username": "tie3",
-          "slots": true,
-          "queue": 2,
-          "filename": "A.flac",
-          "size": 1000,
-          "bitrate": 1000,
-          "sample_rate": 44100,
-          "bit_depth": 16,
-          "length": null
-        },
-        {
-          "username": "tie35",
-          "slots": true,
-          "queue": 2,
-          "filename": "á.flac",
-          "size": 1000,
-          "bitrate": 1000,
-          "sample_rate": 44100,
-          "bit_depth": 16,
-          "length": null
-        },
-        {
-          "username": "tie36",
-          "slots": true,
-          "queue": 2,
-          "filename": "á.flac",
-          "size": 1000,
-          "bitrate": 1000,
-          "sample_rate": 44100,
-          "bit_depth": 16,
-          "length": null
-        },
-        {
-          "username": "tie12",
-          "slots": true,
-          "queue": 2,
-          "filename": "ab.flac",
+          "filename": "_x.flac",
           "size": 1000,
           "bitrate": 1000,
           "sample_rate": 44100,
@@ -3789,10 +3668,76 @@
           "length": null
         },
         {
+          "username": "tie9",
+          "slots": true,
+          "queue": 2,
+          "filename": "a b.flac",
+          "size": 1000,
+          "bitrate": 1000,
+          "sample_rate": 44100,
+          "bit_depth": 16,
+          "length": null
+        },
+        {
+          "username": "tie10",
+          "slots": true,
+          "queue": 2,
+          "filename": "a-b.flac",
+          "size": 1000,
+          "bitrate": 1000,
+          "sample_rate": 44100,
+          "bit_depth": 16,
+          "length": null
+        },
+        {
+          "username": "tie3",
+          "slots": true,
+          "queue": 2,
+          "filename": "A.flac",
+          "size": 1000,
+          "bitrate": 1000,
+          "sample_rate": 44100,
+          "bit_depth": 16,
+          "length": null
+        },
+        {
+          "username": "tie2",
+          "slots": true,
+          "queue": 2,
+          "filename": "a.flac",
+          "size": 1000,
+          "bitrate": 1000,
+          "sample_rate": 44100,
+          "bit_depth": 16,
+          "length": null
+        },
+        {
+          "username": "tie11",
+          "slots": true,
+          "queue": 2,
+          "filename": "a_b.flac",
+          "size": 1000,
+          "bitrate": 1000,
+          "sample_rate": 44100,
+          "bit_depth": 16,
+          "length": null
+        },
+        {
           "username": "tie39",
           "slots": true,
           "queue": 2,
           "filename": "ab\u0001.flac",
+          "size": 1000,
+          "bitrate": 1000,
+          "sample_rate": 44100,
+          "bit_depth": 16,
+          "length": null
+        },
+        {
+          "username": "tie12",
+          "slots": true,
+          "queue": 2,
+          "filename": "ab.flac",
           "size": 1000,
           "bitrate": 1000,
           "sample_rate": 44100,
@@ -3811,21 +3756,10 @@
           "length": null
         },
         {
-          "username": "tie27",
+          "username": "tie35",
           "slots": true,
           "queue": 2,
-          "filename": "Æ.flac",
-          "size": 1000,
-          "bitrate": 1000,
-          "sample_rate": 44100,
-          "bit_depth": 16,
-          "length": null
-        },
-        {
-          "username": "tie0",
-          "slots": true,
-          "queue": 2,
-          "filename": "b.flac",
+          "filename": "á.flac",
           "size": 1000,
           "bitrate": 1000,
           "sample_rate": 44100,
@@ -3844,10 +3778,10 @@
           "length": null
         },
         {
-          "username": "tie5",
+          "username": "tie0",
           "slots": true,
           "queue": 2,
-          "filename": "e.flac",
+          "filename": "b.flac",
           "size": 1000,
           "bitrate": 1000,
           "sample_rate": 44100,
@@ -3855,10 +3789,10 @@
           "length": null
         },
         {
-          "username": "tie4",
+          "username": "tie5",
           "slots": true,
           "queue": 2,
-          "filename": "é.flac",
+          "filename": "e.flac",
           "size": 1000,
           "bitrate": 1000,
           "sample_rate": 44100,
@@ -3921,32 +3855,10 @@
           "length": null
         },
         {
-          "username": "tie29",
-          "slots": true,
-          "queue": 2,
-          "filename": "ø.flac",
-          "size": 1000,
-          "bitrate": 1000,
-          "sample_rate": 44100,
-          "bit_depth": 16,
-          "length": null
-        },
-        {
           "username": "tie26",
           "slots": true,
           "queue": 2,
           "filename": "ss.flac",
-          "size": 1000,
-          "bitrate": 1000,
-          "sample_rate": 44100,
-          "bit_depth": 16,
-          "length": null
-        },
-        {
-          "username": "tie25",
-          "slots": true,
-          "queue": 2,
-          "filename": "ß.flac",
           "size": 1000,
           "bitrate": 1000,
           "sample_rate": 44100,
@@ -3976,10 +3888,10 @@
           "length": null
         },
         {
-          "username": "tie21",
+          "username": "tie24",
           "slots": true,
           "queue": 2,
-          "filename": "x,y.flac",
+          "filename": "x'y.flac",
           "size": 1000,
           "bitrate": 1000,
           "sample_rate": 44100,
@@ -3987,10 +3899,10 @@
           "length": null
         },
         {
-          "username": "tie22",
+          "username": "tie21",
           "slots": true,
           "queue": 2,
-          "filename": "x;y.flac",
+          "filename": "x,y.flac",
           "size": 1000,
           "bitrate": 1000,
           "sample_rate": 44100,
@@ -4009,10 +3921,21 @@
           "length": null
         },
         {
-          "username": "tie24",
+          "username": "tie22",
           "slots": true,
           "queue": 2,
-          "filename": "x'y.flac",
+          "filename": "x;y.flac",
+          "size": 1000,
+          "bitrate": 1000,
+          "sample_rate": 44100,
+          "bit_depth": 16,
+          "length": null
+        },
+        {
+          "username": "tie7",
+          "slots": true,
+          "queue": 2,
+          "filename": "Z.flac",
           "size": 1000,
           "bitrate": 1000,
           "sample_rate": 44100,
@@ -4031,10 +3954,65 @@
           "length": null
         },
         {
-          "username": "tie7",
+          "username": "tie18",
           "slots": true,
           "queue": 2,
-          "filename": "Z.flac",
+          "filename": "~x.flac",
+          "size": 1000,
+          "bitrate": 1000,
+          "sample_rate": 44100,
+          "bit_depth": 16,
+          "length": null
+        },
+        {
+          "username": "tie25",
+          "slots": true,
+          "queue": 2,
+          "filename": "ß.flac",
+          "size": 1000,
+          "bitrate": 1000,
+          "sample_rate": 44100,
+          "bit_depth": 16,
+          "length": null
+        },
+        {
+          "username": "tie36",
+          "slots": true,
+          "queue": 2,
+          "filename": "á.flac",
+          "size": 1000,
+          "bitrate": 1000,
+          "sample_rate": 44100,
+          "bit_depth": 16,
+          "length": null
+        },
+        {
+          "username": "tie27",
+          "slots": true,
+          "queue": 2,
+          "filename": "Æ.flac",
+          "size": 1000,
+          "bitrate": 1000,
+          "sample_rate": 44100,
+          "bit_depth": 16,
+          "length": null
+        },
+        {
+          "username": "tie4",
+          "slots": true,
+          "queue": 2,
+          "filename": "é.flac",
+          "size": 1000,
+          "bitrate": 1000,
+          "sample_rate": 44100,
+          "bit_depth": 16,
+          "length": null
+        },
+        {
+          "username": "tie29",
+          "slots": true,
+          "queue": 2,
+          "filename": "ø.flac",
           "size": 1000,
           "bitrate": 1000,
           "sample_rate": 44100,
@@ -4068,6 +4046,28 @@
           "slots": true,
           "queue": 2,
           "filename": "坂本.flac",
+          "size": 1000,
+          "bitrate": 1000,
+          "sample_rate": 44100,
+          "bit_depth": 16,
+          "length": null
+        },
+        {
+          "username": "tie34",
+          "slots": true,
+          "queue": 2,
+          "filename": "😀.flac",
+          "size": 1000,
+          "bitrate": 1000,
+          "sample_rate": 44100,
+          "bit_depth": 16,
+          "length": null
+        },
+        {
+          "username": "tie37",
+          "slots": true,
+          "queue": 2,
+          "filename": "ａ.flac",
           "size": 1000,
           "bitrate": 1000,
           "sample_rate": 44100,
@@ -4598,54 +4598,10 @@
       "cap": 200,
       "expected": [
         {
-          "username": "tie17",
-          "slots": true,
-          "queue": 2,
-          "filename": "_x.flac",
-          "size": 1000,
-          "bitrate": 1000,
-          "sample_rate": 44100,
-          "bit_depth": 16,
-          "length": null
-        },
-        {
           "username": "tie20",
           "slots": true,
           "queue": 2,
           "filename": "(x).flac",
-          "size": 1000,
-          "bitrate": 1000,
-          "sample_rate": 44100,
-          "bit_depth": 16,
-          "length": null
-        },
-        {
-          "username": "tie19",
-          "slots": true,
-          "queue": 2,
-          "filename": "[x].flac",
-          "size": 1000,
-          "bitrate": 1000,
-          "sample_rate": 44100,
-          "bit_depth": 16,
-          "length": null
-        },
-        {
-          "username": "tie18",
-          "slots": true,
-          "queue": 2,
-          "filename": "~x.flac",
-          "size": 1000,
-          "bitrate": 1000,
-          "sample_rate": 44100,
-          "bit_depth": 16,
-          "length": null
-        },
-        {
-          "username": "tie34",
-          "slots": true,
-          "queue": 2,
-          "filename": "😀.flac",
           "size": 1000,
           "bitrate": 1000,
           "sample_rate": 44100,
@@ -4675,10 +4631,10 @@
           "length": null
         },
         {
-          "username": "tie9",
+          "username": "tie19",
           "slots": true,
           "queue": 2,
-          "filename": "a b.flac",
+          "filename": "[x].flac",
           "size": 1000,
           "bitrate": 1000,
           "sample_rate": 44100,
@@ -4686,10 +4642,32 @@
           "length": null
         },
         {
-          "username": "tie11",
+          "username": "tie17",
           "slots": true,
           "queue": 2,
-          "filename": "a_b.flac",
+          "filename": "_x.flac",
+          "size": 1000,
+          "bitrate": 1000,
+          "sample_rate": 44100,
+          "bit_depth": 16,
+          "length": null
+        },
+        {
+          "username": "tie38",
+          "slots": true,
+          "queue": 2,
+          "filename": "a\u0001b.flac",
+          "size": 1000,
+          "bitrate": 1000,
+          "sample_rate": 44100,
+          "bit_depth": 16,
+          "length": null
+        },
+        {
+          "username": "tie9",
+          "slots": true,
+          "queue": 2,
+          "filename": "a b.flac",
           "size": 1000,
           "bitrate": 1000,
           "sample_rate": 44100,
@@ -4708,28 +4686,6 @@
           "length": null
         },
         {
-          "username": "tie2",
-          "slots": true,
-          "queue": 2,
-          "filename": "a.flac",
-          "size": 1000,
-          "bitrate": 1000,
-          "sample_rate": 44100,
-          "bit_depth": 16,
-          "length": null
-        },
-        {
-          "username": "tie37",
-          "slots": true,
-          "queue": 2,
-          "filename": "ａ.flac",
-          "size": 1000,
-          "bitrate": 1000,
-          "sample_rate": 44100,
-          "bit_depth": 16,
-          "length": null
-        },
-        {
           "username": "tie3",
           "slots": true,
           "queue": 2,
@@ -4741,10 +4697,10 @@
           "length": null
         },
         {
-          "username": "tie36",
+          "username": "tie2",
           "slots": true,
           "queue": 2,
-          "filename": "á.flac",
+          "filename": "a.flac",
           "size": 1000,
           "bitrate": 1000,
           "sample_rate": 44100,
@@ -4752,10 +4708,10 @@
           "length": null
         },
         {
-          "username": "tie35",
+          "username": "tie11",
           "slots": true,
           "queue": 2,
-          "filename": "á.flac",
+          "filename": "a_b.flac",
           "size": 1000,
           "bitrate": 1000,
           "sample_rate": 44100,
@@ -4767,17 +4723,6 @@
           "slots": true,
           "queue": 2,
           "filename": "ab\u0001.flac",
-          "size": 1000,
-          "bitrate": 1000,
-          "sample_rate": 44100,
-          "bit_depth": 16,
-          "length": null
-        },
-        {
-          "username": "tie38",
-          "slots": true,
-          "queue": 2,
-          "filename": "a\u0001b.flac",
           "size": 1000,
           "bitrate": 1000,
           "sample_rate": 44100,
@@ -4807,21 +4752,10 @@
           "length": null
         },
         {
-          "username": "tie27",
+          "username": "tie35",
           "slots": true,
           "queue": 2,
-          "filename": "Æ.flac",
-          "size": 1000,
-          "bitrate": 1000,
-          "sample_rate": 44100,
-          "bit_depth": 16,
-          "length": null
-        },
-        {
-          "username": "tie0",
-          "slots": true,
-          "queue": 2,
-          "filename": "b.flac",
+          "filename": "á.flac",
           "size": 1000,
           "bitrate": 1000,
           "sample_rate": 44100,
@@ -4840,10 +4774,10 @@
           "length": null
         },
         {
-          "username": "tie5",
+          "username": "tie0",
           "slots": true,
           "queue": 2,
-          "filename": "e.flac",
+          "filename": "b.flac",
           "size": 1000,
           "bitrate": 1000,
           "sample_rate": 44100,
@@ -4851,10 +4785,10 @@
           "length": null
         },
         {
-          "username": "tie4",
+          "username": "tie5",
           "slots": true,
           "queue": 2,
-          "filename": "é.flac",
+          "filename": "e.flac",
           "size": 1000,
           "bitrate": 1000,
           "sample_rate": 44100,
@@ -4917,32 +4851,10 @@
           "length": null
         },
         {
-          "username": "tie29",
-          "slots": true,
-          "queue": 2,
-          "filename": "ø.flac",
-          "size": 1000,
-          "bitrate": 1000,
-          "sample_rate": 44100,
-          "bit_depth": 16,
-          "length": null
-        },
-        {
           "username": "tie26",
           "slots": true,
           "queue": 2,
           "filename": "ss.flac",
-          "size": 1000,
-          "bitrate": 1000,
-          "sample_rate": 44100,
-          "bit_depth": 16,
-          "length": null
-        },
-        {
-          "username": "tie25",
-          "slots": true,
-          "queue": 2,
-          "filename": "ß.flac",
           "size": 1000,
           "bitrate": 1000,
           "sample_rate": 44100,
@@ -4972,10 +4884,10 @@
           "length": null
         },
         {
-          "username": "tie21",
+          "username": "tie24",
           "slots": true,
           "queue": 2,
-          "filename": "x,y.flac",
+          "filename": "x'y.flac",
           "size": 1000,
           "bitrate": 1000,
           "sample_rate": 44100,
@@ -4983,10 +4895,10 @@
           "length": null
         },
         {
-          "username": "tie22",
+          "username": "tie21",
           "slots": true,
           "queue": 2,
-          "filename": "x;y.flac",
+          "filename": "x,y.flac",
           "size": 1000,
           "bitrate": 1000,
           "sample_rate": 44100,
@@ -5005,10 +4917,21 @@
           "length": null
         },
         {
-          "username": "tie24",
+          "username": "tie22",
           "slots": true,
           "queue": 2,
-          "filename": "x'y.flac",
+          "filename": "x;y.flac",
+          "size": 1000,
+          "bitrate": 1000,
+          "sample_rate": 44100,
+          "bit_depth": 16,
+          "length": null
+        },
+        {
+          "username": "tie7",
+          "slots": true,
+          "queue": 2,
+          "filename": "Z.flac",
           "size": 1000,
           "bitrate": 1000,
           "sample_rate": 44100,
@@ -5027,10 +4950,65 @@
           "length": null
         },
         {
-          "username": "tie7",
+          "username": "tie18",
           "slots": true,
           "queue": 2,
-          "filename": "Z.flac",
+          "filename": "~x.flac",
+          "size": 1000,
+          "bitrate": 1000,
+          "sample_rate": 44100,
+          "bit_depth": 16,
+          "length": null
+        },
+        {
+          "username": "tie25",
+          "slots": true,
+          "queue": 2,
+          "filename": "ß.flac",
+          "size": 1000,
+          "bitrate": 1000,
+          "sample_rate": 44100,
+          "bit_depth": 16,
+          "length": null
+        },
+        {
+          "username": "tie36",
+          "slots": true,
+          "queue": 2,
+          "filename": "á.flac",
+          "size": 1000,
+          "bitrate": 1000,
+          "sample_rate": 44100,
+          "bit_depth": 16,
+          "length": null
+        },
+        {
+          "username": "tie27",
+          "slots": true,
+          "queue": 2,
+          "filename": "Æ.flac",
+          "size": 1000,
+          "bitrate": 1000,
+          "sample_rate": 44100,
+          "bit_depth": 16,
+          "length": null
+        },
+        {
+          "username": "tie4",
+          "slots": true,
+          "queue": 2,
+          "filename": "é.flac",
+          "size": 1000,
+          "bitrate": 1000,
+          "sample_rate": 44100,
+          "bit_depth": 16,
+          "length": null
+        },
+        {
+          "username": "tie29",
+          "slots": true,
+          "queue": 2,
+          "filename": "ø.flac",
           "size": 1000,
           "bitrate": 1000,
           "sample_rate": 44100,
@@ -5064,6 +5042,28 @@
           "slots": true,
           "queue": 2,
           "filename": "坂本.flac",
+          "size": 1000,
+          "bitrate": 1000,
+          "sample_rate": 44100,
+          "bit_depth": 16,
+          "length": null
+        },
+        {
+          "username": "tie34",
+          "slots": true,
+          "queue": 2,
+          "filename": "😀.flac",
+          "size": 1000,
+          "bitrate": 1000,
+          "sample_rate": 44100,
+          "bit_depth": 16,
+          "length": null
+        },
+        {
+          "username": "tie37",
+          "slots": true,
+          "queue": 2,
+          "filename": "ａ.flac",
           "size": 1000,
           "bitrate": 1000,
           "sample_rate": 44100,

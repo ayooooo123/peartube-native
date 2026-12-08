@@ -48,9 +48,8 @@ futures-util = "0.3"
 hyper = { version = "1", features = ["client", "http1", "server"] }
 hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "ring", "tls12", "webpki-tokio"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
-# The order `localeCompare` gives search hits that tie (providers/soulseek/rank.rs): the CLDR root
-# collation. ICU4X's normalizer and properties are here already, through `url`.
-icu_collator = "2"
+# Reuses ICU4X's normalizer already linked via `url` -> `idna_adapter` instead of duplicating NFKD tables.
+icu_normalizer = { version = "2", features = ["compiled_data"] }
 # The letters and digits `albumKey` keeps (`\p{L}`, `\p{N}`) are Unicode general categories. The standard
 # library has no test for them: `char::is_alphanumeric` also accepts vowel signs, which are marks.
 icu_properties = { version = "2", features = ["compiled_data"] }
@@ -59,7 +58,6 @@ peartube-soulseek = { git = "https://github.com/ayooooo123/peartube-soulseek", r
 peartube-torrent = { path = "crates/peartube-torrent", default-features = false }
 # The relay's HTTPS listener (hyper-rustls already builds it for the client).
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
-unicode-normalization = "0.1"
 url = "2"
 tempfile = "3"
 ubit = { git = "https://github.com/ayooooo123/ubit", rev = "3d1a526877453eb611e9e463735ea71f83b742f0" }

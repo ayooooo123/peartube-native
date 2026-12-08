@@ -2,8 +2,6 @@
 //! (`normalizeRecord`, `normalizeSoulseekCandidates` and `normalizeSoulseekBrowse` in
 //! `src/providers/soulseek.js`).
 
-use icu_collator::CollatorBorrowed;
-use icu_collator::options::CollatorOptions;
 use serde::Serialize;
 
 use super::SOULSEEK_SEARCH_CAP;
@@ -81,13 +79,10 @@ fn normalize(file: PeerFile) -> Option<Candidate> {
 /// 1. a peer with an open upload slot and an empty queue first;
 /// 2. then the shorter queue, and a free slot before none;
 /// 3. then the higher bit depth, sample rate and bitrate;
-/// 4. then by name, in the order the app's `localeCompare` gives on a host with an English or no
-///    locale: the CLDR root collation.
+/// 4. then case-insensitively by name (UTF-16 code-unit order, matching JS `toLowerCase()` + `<`).
 pub fn rank(hits: impl IntoIterator<Item = PeerFile>, cap: usize) -> Vec<Candidate> {
     let mut out: Vec<Candidate> = hits.into_iter().filter_map(normalize).collect();
     let ready = |file: &Candidate| file.slots && file.queue == 0;
-    let names = CollatorBorrowed::try_new(Default::default(), CollatorOptions::default())
-        .expect("the root collation is compiled in");
     out.sort_by(|a, b| {
         ready(b)
             .cmp(&ready(a))
@@ -96,7 +91,13 @@ pub fn rank(hits: impl IntoIterator<Item = PeerFile>, cap: usize) -> Vec<Candida
             .then(b.bit_depth.cmp(&a.bit_depth))
             .then(b.sample_rate.cmp(&a.sample_rate))
             .then(b.bitrate.cmp(&a.bitrate))
-            .then_with(|| names.compare(&a.filename, &b.filename))
+            .then_with(|| {
+                a.filename
+                    .to_lowercase()
+                    .encode_utf16()
+                    .cmp(b.filename.to_lowercase().encode_utf16())
+                    .then_with(|| a.filename.encode_utf16().cmp(b.filename.encode_utf16()))
+            })
     });
     out.truncate(cap.clamp(1, SOULSEEK_SEARCH_CAP));
     out

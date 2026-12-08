@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::{Notify, OnceCell, mpsc, oneshot, watch};
 
 use futures_util::future::BoxFuture;
+use icu_normalizer::DecomposingNormalizerBorrowed;
 use serde_json::{Value, json};
-use unicode_normalization::UnicodeNormalization;
 
 use crate::control_channel::{
     Control, ControlHandlers, RequestHandler, ServeHandle, Spec, open_channel, serve_channel,
@@ -168,7 +168,8 @@ fn is_accent_base(c: char) -> bool {
 pub fn fold(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut strip_marks = false;
-    for c in s.to_lowercase().nfkd() {
+    let lowered = s.to_lowercase();
+    for c in DecomposingNormalizerBorrowed::new_nfkd().normalize_iter(lowered.chars()) {
         if matches!(c, '\u{0300}'..='\u{036F}') {
             if strip_marks {
                 continue;

@@ -132,7 +132,7 @@ const ranked = [
   hit('upper', 'A\\SONG.FLAC', { slots: true }),
   hit('video', 'a\\film.mkv', { slots: true, size: 4_000_000_000 })
 ]
-// Hits equal in everything but the name: the app orders them with `localeCompare`.
+// Hits equal in everything but the name: deterministic case-insensitive UTF-16 order.
 const names = ['b.flac', 'B.flac', 'a.flac', 'A.flac', 'é.flac', 'e.flac', 'f.flac', 'Z.flac', 'z.flac', 'a b.flac', 'a-b.flac', 'a_b.flac', 'ab.flac', 'track 2.flac', 'track 10.flac',
   '01 x.flac', '1 x.flac', '_x.flac', '~x.flac', '[x].flac', '(x).flac', 'x,y.flac', 'x;y.flac', 'x.y.flac', "x'y.flac", 'ß.flac', 'ss.flac', 'Æ.flac', 'ae.flac', 'ø.flac', 'o.flac',
   '坂本.flac', 'Ωmega.flac', 'жизнь.flac', '😀.flac', 'a\u0301.flac', 'á.flac', 'ａ.flac', 'a\u0001b.flac', 'ab\u0001.flac', 'music\\a\\1.flac', 'music\\a 2\\1.flac', 'music/a/1.flac']
