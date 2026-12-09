@@ -677,11 +677,7 @@ pub fn is_strong_track_match_strict(
         3..=4 => 1,
         n => (n / 5).clamp(1, 2),
     };
-    if extra_title_tokens > max_extra_title {
-        return false;
-    }
-
-    true
+    extra_title_tokens <= max_extra_title
 }
 
 fn unescape_html_entities(raw: &str) -> String {
