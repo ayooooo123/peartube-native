@@ -459,7 +459,9 @@ impl PeerCommands {
             }
             "discover.audio" => {
                 if api.clearnet_meta_blocked() {
-                    return Err("External audio streaming is blocked in private routing mode".to_owned());
+                    return Err(
+                        "External audio streaming is blocked in private routing mode".to_owned(),
+                    );
                 }
                 let disc = opts
                     .discover

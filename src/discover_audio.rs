@@ -221,8 +221,16 @@ fn url_encode_component(raw: &str) -> String {
             b' ' => out.push_str("%20"),
             other => {
                 out.push('%');
-                out.push(char::from_digit((other >> 4) as u32, 16).unwrap_or('0').to_ascii_uppercase());
-                out.push(char::from_digit((other & 0x0f) as u32, 16).unwrap_or('0').to_ascii_uppercase());
+                out.push(
+                    char::from_digit((other >> 4) as u32, 16)
+                        .unwrap_or('0')
+                        .to_ascii_uppercase(),
+                );
+                out.push(
+                    char::from_digit((other & 0x0f) as u32, 16)
+                        .unwrap_or('0')
+                        .to_ascii_uppercase(),
+                );
             }
         }
     }
@@ -263,7 +271,16 @@ fn extract_primary_artist(raw: &str) -> String {
         return String::new();
     }
     let low = trimmed.to_ascii_lowercase();
-    for sep in [" feat.", " feat ", " ft.", " ft ", " featuring ", " & ", " x ", ", "] {
+    for sep in [
+        " feat.",
+        " feat ",
+        " ft.",
+        " ft ",
+        " featuring ",
+        " & ",
+        " x ",
+        ", ",
+    ] {
         if let Some(idx) = low.find(sep)
             && idx >= 2
             && let Some(head) = trimmed.get(..idx)
@@ -276,9 +293,32 @@ fn extract_primary_artist(raw: &str) -> String {
 
 fn meaningful_tokens(raw: &str) -> Vec<String> {
     const STOP: &[&str] = &[
-        "the", "and", "for", "with", "feat", "ft", "featuring", "official", "audio", "video",
-        "music", "lyric", "lyrics", "hd", "hq", "4k", "remaster", "remastered", "version", "edit",
-        "explicit", "clean", "topic", "vevo", "records", "album",
+        "the",
+        "and",
+        "for",
+        "with",
+        "feat",
+        "ft",
+        "featuring",
+        "official",
+        "audio",
+        "video",
+        "music",
+        "lyric",
+        "lyrics",
+        "hd",
+        "hq",
+        "4k",
+        "remaster",
+        "remastered",
+        "version",
+        "edit",
+        "explicit",
+        "clean",
+        "topic",
+        "vevo",
+        "records",
+        "album",
     ];
     let cleaned = strip_edition_parens(raw).to_ascii_lowercase();
     let mut out = Vec::new();
@@ -306,10 +346,31 @@ pub fn is_strong_track_match(
     expected_duration_sec: u64,
 ) -> bool {
     const UNWANTED: &[&str] = &[
-        "drum solo", "drum cover", "guitar cover", "bass cover", "piano cover", "vocal cover",
-        "karaoke", "instrumental", "tutorial", "how to play", "lesson", "reaction", "nightcore",
-        "sped up", "slowed", "8d audio", "remix", "mashup", "tribute", "full album", "live @",
-        "live at ", "concert", "unplugged", "acoustic cover",
+        "drum solo",
+        "drum cover",
+        "guitar cover",
+        "bass cover",
+        "piano cover",
+        "vocal cover",
+        "karaoke",
+        "instrumental",
+        "tutorial",
+        "how to play",
+        "lesson",
+        "reaction",
+        "nightcore",
+        "sped up",
+        "slowed",
+        "8d audio",
+        "remix",
+        "mashup",
+        "tribute",
+        "full album",
+        "live @",
+        "live at ",
+        "concert",
+        "unplugged",
+        "acoustic cover",
     ];
     let c_title = cand_title.trim();
     if c_title.is_empty() {
@@ -334,7 +395,8 @@ pub fn is_strong_track_match(
         }
     }
 
-    let target_low = format!("{} {}", target_artist.trim(), target_title.trim()).to_ascii_lowercase();
+    let target_low =
+        format!("{} {}", target_artist.trim(), target_title.trim()).to_ascii_lowercase();
     let cand_low = format!("{} {}", cand_artist.trim(), c_title).to_ascii_lowercase();
     for marker in UNWANTED {
         if cand_low.contains(marker) && !target_low.contains(marker) {
@@ -350,11 +412,15 @@ pub fn is_strong_track_match(
     let title_tokens = meaningful_tokens(target_title);
     if !title_tokens.is_empty() {
         for tok in &title_tokens {
-            if tok.len() >= 2 && tok.bytes().all(|b| b.is_ascii_digit()) && !cand_all.contains(tok) {
+            if tok.len() >= 2 && tok.bytes().all(|b| b.is_ascii_digit()) && !cand_all.contains(tok)
+            {
                 return false;
             }
         }
-        let hits = title_tokens.iter().filter(|t| cand_all.contains(*t)).count();
+        let hits = title_tokens
+            .iter()
+            .filter(|t| cand_all.contains(*t))
+            .count();
         let required = match title_tokens.len() {
             0..=2 => title_tokens.len(),
             3 => 2,
@@ -372,7 +438,10 @@ pub fn is_strong_track_match(
         &primary_artist
     });
     if !artist_tokens.is_empty() {
-        let hits = artist_tokens.iter().filter(|t| cand_all.contains(*t)).count();
+        let hits = artist_tokens
+            .iter()
+            .filter(|t| cand_all.contains(*t))
+            .count();
         let required = if artist_tokens.len() <= 2 {
             artist_tokens.len()
         } else {
@@ -542,7 +611,11 @@ fn pick_ubit_audio_format(
             bitrate,
         });
     }
-    cands.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| b.bitrate.cmp(&a.bitrate)));
+    cands.sort_by(|a, b| {
+        a.priority
+            .cmp(&b.priority)
+            .then_with(|| b.bitrate.cmp(&a.bitrate))
+    });
     let best = cands.into_iter().next()?;
     let final_watch = info
         .get("webpageURL")
@@ -574,11 +647,19 @@ fn parse_bandcamp_tralbum_stream(
     let (raw_attr, _) = after_marker.split_once('"')?;
     let decoded = unescape_html_entities(raw_attr);
     let root: Value = serde_json::from_str(&decoded).ok()?;
-    let artist_name = root.get("artist").and_then(Value::as_str).unwrap_or("").trim();
+    let artist_name = root
+        .get("artist")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
     let trackinfo = root.get("trackinfo").and_then(Value::as_array)?;
 
     for item in trackinfo {
-        let title = item.get("title").and_then(Value::as_str).unwrap_or("").trim();
+        let title = item
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
         let dur_sec = item
             .get("duration")
             .and_then(Value::as_f64)
@@ -698,7 +779,11 @@ async fn resolve_bandcamp(
 
     for item in results {
         let typ = item.get("type").and_then(Value::as_str).unwrap_or("");
-        let name = item.get("name").and_then(Value::as_str).unwrap_or("").trim();
+        let name = item
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
         let band = item
             .get("band_name")
             .and_then(Value::as_str)
@@ -782,7 +867,8 @@ async fn resolve_bandcamp(
 fn extract_sc_client_id_from_text(text: &str) -> Option<String> {
     let mut search = text;
     while let Some((_, tail)) = search.split_once("client_id") {
-        let trimmed = tail.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == ':' || c == '=');
+        let trimmed =
+            tail.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == ':' || c == '=');
         if let Some(q) = trimmed.chars().next().filter(|&c| c == '"' || c == '\'')
             && let Some(after_q) = trimmed.strip_prefix(q)
             && let Some((cand, _)) = after_q.split_once(q)
@@ -952,7 +1038,11 @@ async fn resolve_soundcloud(
         if !policy.is_empty() && !policy.eq_ignore_ascii_case("ALLOW") {
             continue;
         }
-        let cand_title = item.get("title").and_then(Value::as_str).unwrap_or("").trim();
+        let cand_title = item
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
         let cand_artist = item
             .pointer("/user/username")
             .and_then(Value::as_str)
@@ -1150,7 +1240,11 @@ async fn resolve_audius(
         if tid.is_empty() {
             continue;
         }
-        let cand_title = item.get("title").and_then(Value::as_str).unwrap_or("").trim();
+        let cand_title = item
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
         let cand_artist = item
             .pointer("/user/name")
             .and_then(Value::as_str)
@@ -1243,7 +1337,11 @@ async fn resolve_odysee(
     };
     let hits: Vec<Value> = serde_json::from_slice(&res.body).ok()?;
     for item in hits.iter().take(6) {
-        let name = item.get("name").and_then(Value::as_str).unwrap_or("").trim();
+        let name = item
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
         let claim_id = item
             .get("claimId")
             .and_then(Value::as_str)
@@ -1371,9 +1469,7 @@ async fn find_ytm_video_id(
                     let cand_title = cols
                         .and_then(|c| c.first())
                         .and_then(|c| {
-                            c.pointer(
-                                "/musicResponsiveListItemFlexColumnRenderer/text/runs/0/text",
-                            )
+                            c.pointer("/musicResponsiveListItemFlexColumnRenderer/text/runs/0/text")
                         })
                         .and_then(Value::as_str)
                         .unwrap_or("");
@@ -1453,7 +1549,11 @@ async fn resolve_youtube_direct(
             if let Some(arr) = formats {
                 for f in arr {
                     let url = f.get("url").and_then(Value::as_str).unwrap_or("").trim();
-                    let mime = f.get("mimeType").and_then(Value::as_str).unwrap_or("").trim();
+                    let mime = f
+                        .get("mimeType")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim();
                     if url.is_empty() || !mime.to_ascii_lowercase().starts_with("audio/") {
                         continue;
                     }
@@ -1601,10 +1701,7 @@ pub async fn resolve_audio(video: &DiscoverVideo, payload: Value) -> Result<Valu
         }
     }
     if video_id.is_empty() && artist.is_empty() && title.is_empty() {
-        return Err(HttpError::new(
-            400,
-            "videoId, artist, or title is required",
-        ));
+        return Err(HttpError::new(400, "videoId, artist, or title is required"));
     }
 
     let cache_key = if !video_id.is_empty() {
@@ -1622,17 +1719,22 @@ pub async fn resolve_audio(video: &DiscoverVideo, payload: Value) -> Result<Valu
 
     let now = now_ms();
     let has_meta = !artist.is_empty() || !title.is_empty();
-    let yt_ok = !exclude.contains(&AudioSource::YouTube) && is_source_available(AudioSource::YouTube, now);
+    let yt_ok =
+        !exclude.contains(&AudioSource::YouTube) && is_source_available(AudioSource::YouTube, now);
     let relay_ok = !exclude.contains(&AudioSource::HomeRelay)
         && is_source_available(AudioSource::HomeRelay, now);
-    let bc_ok =
-        has_meta && !exclude.contains(&AudioSource::Bandcamp) && is_source_available(AudioSource::Bandcamp, now);
-    let sc_ok =
-        has_meta && !exclude.contains(&AudioSource::SoundCloud) && is_source_available(AudioSource::SoundCloud, now);
-    let audius_ok =
-        has_meta && !exclude.contains(&AudioSource::Audius) && is_source_available(AudioSource::Audius, now);
-    let odysee_ok =
-        has_meta && !exclude.contains(&AudioSource::Odysee) && is_source_available(AudioSource::Odysee, now);
+    let bc_ok = has_meta
+        && !exclude.contains(&AudioSource::Bandcamp)
+        && is_source_available(AudioSource::Bandcamp, now);
+    let sc_ok = has_meta
+        && !exclude.contains(&AudioSource::SoundCloud)
+        && is_source_available(AudioSource::SoundCloud, now);
+    let audius_ok = has_meta
+        && !exclude.contains(&AudioSource::Audius)
+        && is_source_available(AudioSource::Audius, now);
+    let odysee_ok = has_meta
+        && !exclude.contains(&AudioSource::Odysee)
+        && is_source_available(AudioSource::Odysee, now);
 
     let mut winner: Option<ResolvedAudio> = None;
 
