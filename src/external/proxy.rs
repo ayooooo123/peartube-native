@@ -6,8 +6,8 @@
 
 use std::fmt;
 use std::io;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -21,13 +21,35 @@ use url::Url;
 
 use crate::discover_video::HlsTsSession;
 use crate::protocol::js_trim;
+use crate::virtual_webm::GuardedHttpPool;
 
-use super::http_client::{open_upstream_stream, sanitize_proxy_header_pairs};
+use super::http_client::{open_upstream_stream_with_pool, sanitize_proxy_header_pairs};
 use super::release_parser::Candidate;
 use super::store::UsenetServerConfig;
 use super::torrent::NativeTorrentResolver;
 use super::usenet::{NzbFile, ResolvedUsenet, read_nntp_stream_range};
 use super::{ExternalError, INTERNAL_STREAM_PREFIX};
+
+/// `getProxyHttpsAgent` (`src/external/http-proxy.js`): idle sockets kept per host and keep-alive
+/// idle lifetime for external Range passthrough.
+const PROXY_POOL_MAX_IDLE_PER_HOST: usize = 8;
+const PROXY_POOL_IDLE_TTL: Duration = Duration::from_secs(15);
+
+/// Shared SSRF-guarded keep-alive pools keyed by `allow_private` so consecutive external Range
+/// streams reuse TCP+TLS sessions without crossing private-address policy boundaries.
+static PROXY_POOLS: LazyLock<[Arc<GuardedHttpPool>; 2]> = LazyLock::new(|| {
+    [false, true].map(|allow_private| {
+        GuardedHttpPool::with_limits(
+            allow_private,
+            PROXY_POOL_MAX_IDLE_PER_HOST,
+            PROXY_POOL_IDLE_TTL,
+        )
+    })
+});
+
+fn proxy_pool(allow_private: bool) -> Arc<GuardedHttpPool> {
+    Arc::clone(&PROXY_POOLS[usize::from(allow_private)])
+}
 
 /// The lazily created HLS session of one resolved stream. Every clone of the resolved stream shares it, as the
 /// reference keys its sessions by the resolved object.
@@ -693,16 +715,18 @@ pub async fn serve_proxied_stream_with_torrent(
             .await
         }
         ResolvedStream::Http { url, headers, .. } => {
+            let pool = proxy_pool(allow_private_urls);
             let mut up_headers = sanitized(headers);
             if let Some(r) = range_header {
                 up_headers.push(("range".to_owned(), r.to_owned()));
             }
-            let mut upstream = match open_upstream_stream(
+            let mut upstream = match open_upstream_stream_with_pool(
                 url,
                 method.clone(),
                 up_headers.clone(),
                 Duration::from_secs(20),
                 allow_private_urls,
+                Some(&pool),
             )
             .await
             {
@@ -715,17 +739,18 @@ pub async fn serve_proxied_stream_with_torrent(
 
             let mut synthetic_head = false;
             if *method == Method::HEAD && matches!(upstream.status, 403 | 405 | 501) {
-                drop(upstream.body);
+                upstream.finish_if_clean().await;
                 let mut probe_headers = up_headers;
                 if range_header.is_none() {
                     probe_headers.push(("range".to_owned(), "bytes=0-0".to_owned()));
                 }
-                match open_upstream_stream(
+                match open_upstream_stream_with_pool(
                     url,
                     Method::GET,
                     probe_headers,
                     Duration::from_secs(20),
                     allow_private_urls,
+                    Some(&pool),
                 )
                 .await
                 {
@@ -753,7 +778,7 @@ pub async fn serve_proxied_stream_with_torrent(
                 {
                     err_headers.push(("content-range".to_owned(), cr.to_owned()));
                 }
-                drop(upstream.body);
+                drop(upstream);
                 return StreamProxyResponse {
                     status,
                     headers: err_headers,
@@ -801,7 +826,7 @@ pub async fn serve_proxied_stream_with_torrent(
             }
 
             if *method == Method::HEAD {
-                drop(upstream.body);
+                upstream.finish_if_clean().await;
                 return StreamProxyResponse {
                     status,
                     headers: out_headers,
@@ -812,7 +837,7 @@ pub async fn serve_proxied_stream_with_torrent(
             StreamProxyResponse {
                 status,
                 headers: out_headers,
-                body: ProxyBody::Stream(upstream.body.map_err(io::Error::other).boxed_unsync()),
+                body: ProxyBody::Stream(upstream.into_boxed_body()),
             }
         }
     }
@@ -864,12 +889,14 @@ mod tests {
             .expect("bind http cdn mock");
         let port = listener.local_addr().expect("addr").port();
 
+        let conn_handles = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let conn_handles_srv = Arc::clone(&conn_handles);
         let handle = tokio::spawn(async move {
             loop {
                 let Ok((stream, _)) = listener.accept().await else {
                     break;
                 };
-                tokio::spawn(async move {
+                let conn = tokio::spawn(async move {
                     let svc = service_fn(|req: Request<Incoming>| async move {
                         if req.uri().path() != "/video.mp4" {
                             return Ok::<_, std::convert::Infallible>(
@@ -908,6 +935,10 @@ mod tests {
                         .serve_connection(TokioIo::new(stream), svc)
                         .await;
                 });
+                conn_handles_srv
+                    .lock()
+                    .expect("lock conn handles")
+                    .push(conn);
             }
         });
 
@@ -947,6 +978,9 @@ mod tests {
         assert_eq!(body_bytes.as_ref(), b"56789abcde");
 
         handle.abort();
+        for conn in conn_handles.lock().expect("lock conn handles").drain(..) {
+            conn.abort();
+        }
 
         // Connection refused -> JSON 502
         let err_resp = tokio::time::timeout(
@@ -1408,6 +1442,237 @@ mod tests {
         .await
         .expect("after release timeout");
         assert_eq!(after_release.status, 404);
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn http_proxy_reuses_keep_alive_connection_across_range_requests_and_rejects_private_ssrf()
+     {
+        let tcp_accepts = Arc::new(AtomicUsize::new(0));
+        let http_requests = Arc::new(AtomicUsize::new(0));
+        let payload = Bytes::from_static(b"0123456789abcdef");
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind keep-alive range server");
+        let port = listener.local_addr().expect("addr").port();
+
+        let handle = {
+            let tcp_accepts = Arc::clone(&tcp_accepts);
+            let http_requests = Arc::clone(&http_requests);
+            let payload = payload.clone();
+            tokio::spawn(async move {
+                loop {
+                    let Ok((stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    tcp_accepts.fetch_add(1, Ordering::SeqCst);
+                    let http_requests = Arc::clone(&http_requests);
+                    let payload = payload.clone();
+                    tokio::spawn(async move {
+                        let svc = service_fn(move |req: Request<Incoming>| {
+                            let http_requests = Arc::clone(&http_requests);
+                            let payload = payload.clone();
+                            async move {
+                                http_requests.fetch_add(1, Ordering::SeqCst);
+                                let total = payload.len();
+                                let resp = if req.method() == Method::HEAD {
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header("content-type", "video/x-matroska")
+                                        .header("content-length", total.to_string())
+                                        .header("accept-ranges", "bytes")
+                                        .body(Full::new(Bytes::new()))
+                                        .expect("head resp")
+                                } else if let Some(spec) = req
+                                    .headers()
+                                    .get("range")
+                                    .and_then(|v| v.to_str().ok())
+                                    .and_then(|v| v.strip_prefix("bytes="))
+                                {
+                                    let (s, e) = spec.split_once('-').expect("range pair");
+                                    let start: usize = s.parse().expect("range start");
+                                    let end: usize = e.parse().expect("range end");
+                                    let slice = payload.slice(start..=end);
+                                    Response::builder()
+                                        .status(StatusCode::PARTIAL_CONTENT)
+                                        .header("content-type", "video/x-matroska")
+                                        .header("content-length", slice.len().to_string())
+                                        .header(
+                                            "content-range",
+                                            format!("bytes {start}-{end}/{total}"),
+                                        )
+                                        .body(Full::new(slice))
+                                        .expect("range resp")
+                                } else {
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header("content-length", total.to_string())
+                                        .body(Full::new(payload))
+                                        .expect("full resp")
+                                };
+                                Ok::<_, std::convert::Infallible>(resp)
+                            }
+                        });
+                        let _ = http1::Builder::new()
+                            .keep_alive(true)
+                            .serve_connection(TokioIo::new(stream), svc)
+                            .await;
+                    });
+                }
+            })
+        };
+
+        let resolved = ResolvedStream::Http {
+            url: format!("http://127.0.0.1:{port}/movie.mkv"),
+            headers: Vec::new(),
+            filename: "movie.mkv".to_owned(),
+            size_bytes: payload.len() as u64,
+            provider: "torbox".to_owned(),
+        };
+
+        // Positive control + connection reuse: HEAD followed by two consecutive Range GETs.
+        let head = tokio::time::timeout(
+            TEST_TIMEOUT,
+            serve_proxied_stream(&resolved, &Method::HEAD, None, true),
+        )
+        .await
+        .expect("head timeout");
+        assert_eq!(head.status, 200);
+        assert_eq!(head.header("content-length"), Some("16"));
+
+        let range1 = tokio::time::timeout(
+            TEST_TIMEOUT,
+            serve_proxied_stream(&resolved, &Method::GET, Some("bytes=0-3"), true),
+        )
+        .await
+        .expect("range1 timeout");
+        assert_eq!(range1.status, 206);
+        let bytes1 = tokio::time::timeout(TEST_TIMEOUT, range1.body.into_http_body().collect())
+            .await
+            .expect("collect1 timeout")
+            .expect("collect1")
+            .to_bytes();
+        assert_eq!(bytes1.as_ref(), b"0123");
+
+        let range2 = tokio::time::timeout(
+            TEST_TIMEOUT,
+            serve_proxied_stream(&resolved, &Method::GET, Some("bytes=4-9"), true),
+        )
+        .await
+        .expect("range2 timeout");
+        assert_eq!(range2.status, 206);
+        let bytes2 = tokio::time::timeout(TEST_TIMEOUT, range2.body.into_http_body().collect())
+            .await
+            .expect("collect2 timeout")
+            .expect("collect2")
+            .to_bytes();
+        assert_eq!(bytes2.as_ref(), b"456789");
+
+        assert_eq!(http_requests.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            tcp_accepts.load(Ordering::SeqCst),
+            1,
+            "consecutive HEAD and Range proxy requests must reuse one kept-alive TCP connection"
+        );
+
+        // SSRF check: private loopback URL must still be rejected with 403 when allow_private_urls is false
+        // and must never borrow an idle socket from the allow_private=true pool.
+        let blocked = tokio::time::timeout(
+            TEST_TIMEOUT,
+            serve_proxied_stream(&resolved, &Method::GET, Some("bytes=0-3"), false),
+        )
+        .await
+        .expect("ssrf timeout");
+        assert_eq!(blocked.status, 403);
+        assert_eq!(blocked.header("content-type"), Some("application/json"));
+        assert_eq!(
+            http_requests.load(Ordering::SeqCst),
+            3,
+            "SSRF-blocked request must never reach the private server"
+        );
+        assert_eq!(tcp_accepts.load(Ordering::SeqCst), 1);
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn proxy_pools_are_isolated_by_allow_private_policy() {
+        let public_pool = proxy_pool(false);
+        let private_pool = proxy_pool(true);
+        assert!(
+            !Arc::ptr_eq(&public_pool, &private_pool),
+            "allow_private=false and allow_private=true must never share a pool"
+        );
+        assert!(!public_pool.allow_private());
+        assert!(private_pool.allow_private());
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind pool isolation server");
+        let port = listener.local_addr().expect("addr").port();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let svc = service_fn(|_req: Request<Incoming>| async move {
+                        Ok::<_, std::convert::Infallible>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-length", "0")
+                                .body(Full::new(Bytes::new()))
+                                .expect("resp"),
+                        )
+                    });
+                    let _ = http1::Builder::new()
+                        .keep_alive(true)
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        let raw_url = format!("http://127.0.0.1:{port}/isolated.mkv");
+        let parsed = Url::parse(&raw_url).expect("parse url");
+        let resolved = ResolvedStream::Http {
+            url: raw_url,
+            headers: Vec::new(),
+            filename: "isolated.mkv".to_owned(),
+            size_bytes: 0,
+            provider: "torbox".to_owned(),
+        };
+        let head = tokio::time::timeout(
+            TEST_TIMEOUT,
+            serve_proxied_stream(&resolved, &Method::HEAD, None, true),
+        )
+        .await
+        .expect("head timeout");
+        assert_eq!(head.status, 200);
+        assert!(
+            private_pool.has_idle_for(&parsed),
+            "allow_private=true HEAD must check an idle socket into proxy_pool(true)"
+        );
+        assert!(
+            !public_pool.has_idle_for(&parsed),
+            "idle socket checked into proxy_pool(true) must never appear in proxy_pool(false)"
+        );
+
+        let direct_err = match tokio::time::timeout(
+            TEST_TIMEOUT,
+            public_pool.send_with_body(&Method::GET, &parsed, &[], Bytes::new()),
+        )
+        .await
+        .expect("direct public pool timeout")
+        .err()
+        .expect("proxy_pool(false) must reject private loopback URL")
+        {
+            crate::virtual_webm::PoolSendError::Stale(err)
+            | crate::virtual_webm::PoolSendError::Failed(err) => err,
+        };
+        assert_eq!(direct_err.status, 403);
 
         handle.abort();
     }

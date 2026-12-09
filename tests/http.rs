@@ -1658,3 +1658,139 @@ async fn identity_endpoints_never_reveal_mnemonic_and_support_generate_phrase_an
 
     server.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wasm_gz_routes_serve_get_and_head_with_gzip_mime_and_versioned_cache_control() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let full_gz = b"\x1f\x8b\x08\x00full-wasm-gz-payload".to_vec();
+    let lite_gz = b"\x1f\x8b\x08\x00lite-wasm-gz".to_vec();
+    std::fs::write(dir.path().join("peartube_web.wasm.gz"), &full_gz).expect("write full gz");
+    std::fs::write(dir.path().join("peartube_web_lite.wasm.gz"), &lite_gz).expect("write lite gz");
+
+    let api = Api::<Fake>::new(Options {
+        web_dir: Some(dir.path().to_path_buf()),
+        ..Options::default()
+    });
+    let server = tokio::time::timeout(
+        Duration::from_secs(5),
+        api.bind("127.0.0.1:0".parse().expect("addr")),
+    )
+    .await
+    .expect("bind timeout")
+    .expect("bind");
+    let addr = server.addr();
+
+    for (path, expected) in [
+        ("/web/peartube_web.wasm.gz", &full_gz),
+        ("/web/peartube_web_lite.wasm.gz", &lite_gz),
+    ] {
+        // Unversioned GET: application/gzip, no Content-Encoding, Cache-Control: no-cache.
+        let (status, headers, body) = tokio::time::timeout(
+            Duration::from_secs(5),
+            get_bytes(
+                addr,
+                path,
+                &[("host", HOST), ("accept-encoding", "br, gzip")],
+            ),
+        )
+        .await
+        .expect("unversioned GET timeout");
+        assert_eq!(status, 200);
+        assert_eq!(
+            headers.get("content-type").map(String::as_str),
+            Some("application/gzip")
+        );
+        assert_eq!(headers.get("content-encoding"), None);
+        assert_eq!(
+            headers.get("cache-control").map(String::as_str),
+            Some("no-cache")
+        );
+        assert_eq!(
+            headers.get("content-length").map(String::as_str),
+            Some(expected.len().to_string().as_str())
+        );
+        assert_eq!(body, *expected);
+
+        // Empty `?v=` still maps to no-cache, while non-empty `?v=` maps to immutable caching.
+        let (status, headers, _) = tokio::time::timeout(
+            Duration::from_secs(5),
+            get_bytes(addr, &format!("{path}?v="), &[("host", HOST)]),
+        )
+        .await
+        .expect("empty v GET timeout");
+        assert_eq!(status, 200);
+        assert_eq!(
+            headers.get("cache-control").map(String::as_str),
+            Some("no-cache")
+        );
+
+        let (status, headers, body) = tokio::time::timeout(
+            Duration::from_secs(5),
+            get_bytes(addr, &format!("{path}?v=build-782"), &[("host", HOST)]),
+        )
+        .await
+        .expect("versioned GET timeout");
+        assert_eq!(status, 200);
+        assert_eq!(
+            headers.get("content-type").map(String::as_str),
+            Some("application/gzip")
+        );
+        assert_eq!(headers.get("content-encoding"), None);
+        assert_eq!(
+            headers.get("cache-control").map(String::as_str),
+            Some("public, max-age=31536000, immutable")
+        );
+        assert_eq!(body, *expected);
+
+        // Versioned HEAD: empty body, application/gzip, Content-Length, immutable Cache-Control.
+        let (status, headers, body) = tokio::time::timeout(
+            Duration::from_secs(5),
+            request(
+                addr,
+                "HEAD",
+                &format!("{path}?v=build-782"),
+                &[("host", HOST), ("accept-encoding", "br, gzip")],
+                "",
+            ),
+        )
+        .await
+        .expect("versioned HEAD timeout");
+        assert_eq!(status, 200);
+        assert_eq!(
+            headers.get("content-type").map(String::as_str),
+            Some("application/gzip")
+        );
+        assert_eq!(headers.get("content-encoding"), None);
+        assert_eq!(
+            headers.get("cache-control").map(String::as_str),
+            Some("public, max-age=31536000, immutable")
+        );
+        assert_eq!(
+            headers.get("content-length").map(String::as_str),
+            Some(expected.len().to_string().as_str())
+        );
+        assert!(body.is_empty(), "HEAD response body must be empty");
+
+        // Unversioned HEAD: no-cache and empty body.
+        let (status, headers, body) = tokio::time::timeout(
+            Duration::from_secs(5),
+            request(addr, "HEAD", path, &[("host", HOST)], ""),
+        )
+        .await
+        .expect("unversioned HEAD timeout");
+        assert_eq!(status, 200);
+        assert_eq!(
+            headers.get("content-type").map(String::as_str),
+            Some("application/gzip")
+        );
+        assert_eq!(
+            headers.get("cache-control").map(String::as_str),
+            Some("no-cache")
+        );
+        assert!(body.is_empty());
+    }
+
+    tokio::time::timeout(Duration::from_secs(5), server.close())
+        .await
+        .expect("close timeout");
+}

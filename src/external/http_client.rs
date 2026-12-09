@@ -6,12 +6,16 @@
 //! keep-alive pool (the reference's `agent`). Cross-origin redirects strip `Authorization` and
 //! `Cookie` headers.
 
+use std::io;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
+use http_body_util::combinators::UnsyncBoxBody;
 use http_body_util::{BodyExt, Full};
-use hyper::body::Incoming;
+use hyper::body::{Body, Frame, Incoming, SizeHint};
 use hyper::header::{HeaderName, HeaderValue};
 use hyper::{Method, Request};
 use serde_json::Value;
@@ -181,6 +185,72 @@ pub struct UpstreamStream {
     pub url: String,
     pub headers: Vec<(String, String)>,
     pub body: Incoming,
+    pub(crate) recycle: Option<PoolRecycle>,
+}
+
+struct RecycledBody {
+    body: Option<Incoming>,
+    recycle: Option<PoolRecycle>,
+}
+
+impl Drop for RecycledBody {
+    fn drop(&mut self) {
+        let clean = self.body.as_ref().is_none_or(Body::is_end_stream);
+        self.body = None;
+        if clean && let Some(recycle) = self.recycle.take() {
+            recycle.checkin_if_open();
+        }
+    }
+}
+
+impl Body for RecycledBody {
+    type Data = Bytes;
+    type Error = io::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let this = self.as_mut().get_mut();
+        let Some(body) = this.body.as_mut() else {
+            return Poll::Ready(None);
+        };
+        match Pin::new(&mut *body).poll_frame(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Some(Ok(frame))) => {
+                if body.is_end_stream() {
+                    this.body = None;
+                    if let Some(recycle) = this.recycle.take() {
+                        recycle.checkin_if_open();
+                    }
+                }
+                Poll::Ready(Some(Ok(frame)))
+            }
+            Poll::Ready(None) => {
+                this.body = None;
+                if let Some(recycle) = this.recycle.take() {
+                    recycle.checkin_if_open();
+                }
+                Poll::Ready(None)
+            }
+            Poll::Ready(Some(Err(err))) => {
+                this.body = None;
+                this.recycle = None;
+                Poll::Ready(Some(Err(io::Error::other(err))))
+            }
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.as_ref().is_none_or(Body::is_end_stream)
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.body
+            .as_ref()
+            .map(Body::size_hint)
+            .unwrap_or_else(|| SizeHint::with_exact(0))
+    }
 }
 
 impl UpstreamStream {
@@ -189,6 +259,23 @@ impl UpstreamStream {
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case(name))
             .map(|(_, v)| v.as_str())
+    }
+
+    pub(crate) async fn finish_if_clean(self) {
+        if let Some(recycle) = self.recycle {
+            recycle.finish_if_clean(self.body).await;
+        }
+    }
+
+    pub(crate) fn into_boxed_body(self) -> UnsyncBoxBody<Bytes, io::Error> {
+        match self.recycle {
+            Some(recycle) => RecycledBody {
+                body: Some(self.body),
+                recycle: Some(recycle),
+            }
+            .boxed_unsync(),
+            None => self.body.map_err(io::Error::other).boxed_unsync(),
+        }
     }
 }
 
@@ -591,12 +678,67 @@ pub(crate) async fn http_json_with(
     })
 }
 
+async fn dispatch_stream_hop(
+    current: &Url,
+    method: &Method,
+    headers: &[(String, String)],
+    allow_private: bool,
+    pool: Option<&Arc<GuardedHttpPool>>,
+) -> Result<Dispatched, ExternalError> {
+    let Some(pool) = pool else {
+        let req = build_request(current, method, headers, Bytes::new())?;
+        let response = send_guarded_request(current, req, allow_private)
+            .await
+            .map_err(map_guarded_error)?;
+        return Ok(Dispatched {
+            status: response.status().as_u16(),
+            headers: collect_headers(response.headers()),
+            body: response.into_body(),
+            recycle: None,
+        });
+    };
+    let repeatable = *method == Method::GET || *method == Method::HEAD;
+    let mut retried = false;
+    loop {
+        match pool
+            .send_with_body(method, current, headers, Bytes::new())
+            .await
+        {
+            Ok(up) => {
+                return Ok(Dispatched {
+                    status: up.status,
+                    headers: up.headers,
+                    body: up.body,
+                    recycle: Some(up.recycle),
+                });
+            }
+            Err(PoolSendError::Stale(_)) if repeatable && !retried => {
+                retried = true;
+            }
+            Err(PoolSendError::Stale(err) | PoolSendError::Failed(err)) => {
+                return Err(map_pool_error(err));
+            }
+        }
+    }
+}
+
 pub async fn open_upstream_stream(
+    raw_url: &str,
+    method: Method,
+    headers: Vec<(String, String)>,
+    timeout: Duration,
+    allow_private: bool,
+) -> Result<UpstreamStream, ExternalError> {
+    open_upstream_stream_with_pool(raw_url, method, headers, timeout, allow_private, None).await
+}
+
+pub(crate) async fn open_upstream_stream_with_pool(
     raw_url: &str,
     method: Method,
     mut headers: Vec<(String, String)>,
     timeout: Duration,
     allow_private: bool,
+    pool: Option<&Arc<GuardedHttpPool>>,
 ) -> Result<UpstreamStream, ExternalError> {
     let mut current = parse_http_url(raw_url)?;
     check_url_host(&current, allow_private)?;
@@ -612,12 +754,13 @@ pub async fn open_upstream_stream(
             for (k, v) in &headers {
                 upsert_header(&mut merged_headers, k, v.clone());
             }
-            let req = build_request(&current, &method, &merged_headers, Bytes::new())?;
-            let response = send_guarded_request(&current, req, allow_private)
-                .await
-                .map_err(map_guarded_error)?;
-            let status = response.status().as_u16();
-            let resp_headers = collect_headers(response.headers());
+            let Dispatched {
+                status,
+                headers: resp_headers,
+                body,
+                recycle,
+            } = dispatch_stream_hop(&current, &method, &merged_headers, allow_private, pool)
+                .await?;
 
             if is_redirect_code(status)
                 && redirects < MAX_REDIRECTS
@@ -626,7 +769,15 @@ pub async fn open_upstream_stream(
                     .find(|(k, v)| k == "location" && !v.is_empty())
                     .map(|(_, v)| v.as_str())
             {
-                drop(response);
+                if body.is_end_stream() {
+                    drop(body);
+                    if let Some(recycle) = recycle {
+                        recycle.checkin_if_open();
+                    }
+                } else {
+                    drop(body);
+                    drop(recycle);
+                }
                 let next_url = current
                     .join(location)
                     .map_err(|_| ExternalError::bad_request("Invalid URL"))?;
@@ -644,7 +795,8 @@ pub async fn open_upstream_stream(
                 status,
                 url: current.as_str().to_owned(),
                 headers: resp_headers,
-                body: response.into_body(),
+                body,
+                recycle,
             });
         }
         Err(ExternalError::bad_gateway("Too many redirects"))
@@ -1064,5 +1216,209 @@ mod tests {
 
         handle_a.abort();
         handle_b.abort();
+    }
+
+    #[tokio::test]
+    async fn open_upstream_stream_with_pool_reuses_sockets_and_retries_stale_socket() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn read_http_request_head(
+            stream: &mut tokio::net::TcpStream,
+            pending: &mut Vec<u8>,
+        ) -> Option<String> {
+            let mut chunk = [0u8; 512];
+            loop {
+                if let Some(pos) = pending.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&pending[..pos + 4]).into_owned();
+                    pending.drain(..pos + 4);
+                    return Some(head);
+                }
+                let n = stream.read(&mut chunk).await.ok()?;
+                if n == 0 {
+                    return None;
+                }
+                pending.extend_from_slice(&chunk[..n]);
+            }
+        }
+
+        fn header_value(head: &str, name: &str) -> Option<String> {
+            head.lines().skip(1).find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                k.trim()
+                    .eq_ignore_ascii_case(name)
+                    .then(|| v.trim().to_owned())
+            })
+        }
+
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_srv = Arc::clone(&accepts);
+        let reused_req_seen = Arc::new(AtomicUsize::new(0));
+        let reused_req_seen_srv = Arc::clone(&reused_req_seen);
+        let observed_ranges = Arc::new(Mutex::new(Vec::<(usize, Option<String>)>::new()));
+        let observed_ranges_srv = Arc::clone(&observed_ranges);
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+
+        // Connection 1 frames full HTTP headers through `\r\n\r\n`, serves response 1, stays open
+        // until the complete header block of request 2 arrives on that reused socket, and then
+        // drops the connection with no response headers so the caller MUST retry on a fresh socket
+        // (Connection 2). Connection 2 frames and serves requests 2 and 3 over one keep-alive socket.
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let conn_no = accepts_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                let reused_req_seen = Arc::clone(&reused_req_seen_srv);
+                let observed_ranges = Arc::clone(&observed_ranges_srv);
+                tokio::spawn(async move {
+                    let mut pending = Vec::new();
+                    if conn_no == 1 {
+                        let Some(req1) = read_http_request_head(&mut stream, &mut pending).await
+                        else {
+                            return;
+                        };
+                        observed_ranges
+                            .lock()
+                            .expect("lock observed ranges")
+                            .push((1, header_value(&req1, "range")));
+                        if stream
+                            .write_all(
+                                b"HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\nContent-Range: bytes 0-3/12\r\n\r\nabcd",
+                            )
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                        // Wait for request 2's full header block on this reused kept-alive socket,
+                        // then close without writing headers so `send_request` fails as stale.
+                        if let Some(req2) = read_http_request_head(&mut stream, &mut pending).await
+                        {
+                            let range2 = header_value(&req2, "range");
+                            observed_ranges
+                                .lock()
+                                .expect("lock observed ranges")
+                                .push((1, range2.clone()));
+                            if range2.as_deref() == Some("bytes=4-7") {
+                                reused_req_seen.fetch_add(1, Ordering::SeqCst);
+                            }
+                        }
+                        drop(stream);
+                        return;
+                    }
+                    for body in [b"efgh", b"ijkl"] {
+                        let Some(req) = read_http_request_head(&mut stream, &mut pending).await
+                        else {
+                            break;
+                        };
+                        observed_ranges
+                            .lock()
+                            .expect("lock observed ranges")
+                            .push((conn_no, header_value(&req, "range")));
+                        let resp = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\n\r\n",
+                            body.len()
+                        );
+                        if stream.write_all(resp.as_bytes()).await.is_err()
+                            || stream.write_all(body).await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let pool = GuardedHttpPool::with_limits(true, 8, Duration::from_secs(15));
+        let url = format!("http://127.0.0.1:{port}/video.mkv");
+
+        let first = tokio::time::timeout(
+            TEST_TIMEOUT,
+            open_upstream_stream_with_pool(
+                &url,
+                Method::GET,
+                vec![("range".to_owned(), "bytes=0-3".to_owned())],
+                Duration::from_secs(5),
+                true,
+                Some(&pool),
+            ),
+        )
+        .await
+        .expect("first timeout")
+        .expect("first stream");
+        let bytes1 = tokio::time::timeout(TEST_TIMEOUT, first.into_boxed_body().collect())
+            .await
+            .expect("collect1 timeout")
+            .expect("collect1")
+            .to_bytes();
+        assert_eq!(bytes1.as_ref(), b"abcd");
+        assert_eq!(accepts.load(Ordering::SeqCst), 1);
+
+        let second = tokio::time::timeout(
+            TEST_TIMEOUT,
+            open_upstream_stream_with_pool(
+                &url,
+                Method::GET,
+                vec![("range".to_owned(), "bytes=4-7".to_owned())],
+                Duration::from_secs(5),
+                true,
+                Some(&pool),
+            ),
+        )
+        .await
+        .expect("second timeout")
+        .expect("second stream must recover from stale socket");
+        let bytes2 = tokio::time::timeout(TEST_TIMEOUT, second.into_boxed_body().collect())
+            .await
+            .expect("collect2 timeout")
+            .expect("collect2")
+            .to_bytes();
+        assert_eq!(bytes2.as_ref(), b"efgh");
+        assert_eq!(
+            reused_req_seen.load(Ordering::SeqCst),
+            1,
+            "second request must actually attempt reuse of connection 1 before retrying"
+        );
+        assert_eq!(accepts.load(Ordering::SeqCst), 2);
+
+        let third = tokio::time::timeout(
+            TEST_TIMEOUT,
+            open_upstream_stream_with_pool(
+                &url,
+                Method::GET,
+                vec![("range".to_owned(), "bytes=8-11".to_owned())],
+                Duration::from_secs(5),
+                true,
+                Some(&pool),
+            ),
+        )
+        .await
+        .expect("third timeout")
+        .expect("third stream must reuse kept-alive socket");
+        let bytes3 = tokio::time::timeout(TEST_TIMEOUT, third.into_boxed_body().collect())
+            .await
+            .expect("collect3 timeout")
+            .expect("collect3")
+            .to_bytes();
+        assert_eq!(bytes3.as_ref(), b"ijkl");
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            2,
+            "third Range request must reuse connection 2 instead of dialing a third TCP connection"
+        );
+        assert_eq!(
+            *observed_ranges.lock().expect("lock observed ranges"),
+            vec![
+                (1, Some("bytes=0-3".to_owned())),
+                (1, Some("bytes=4-7".to_owned())),
+                (2, Some("bytes=4-7".to_owned())),
+                (2, Some("bytes=8-11".to_owned())),
+            ],
+            "server must frame full HTTP headers for req1 on conn1, reused req2 on conn1, retried req2 on conn2, and reused req3 on conn2"
+        );
+
+        handle.abort();
     }
 }

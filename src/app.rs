@@ -132,6 +132,10 @@ pub struct StartRequest {
     pub peer_storage: Option<String>,
     #[serde(alias = "legacyExternalDirs")]
     pub legacy_external_storage_dirs: Vec<String>,
+    #[serde(default, rename = "keepCurrentStorage")]
+    pub keep_current_storage: bool,
+    #[serde(default, rename = "skipAutoMigrate")]
+    pub skip_auto_migrate: bool,
 }
 
 /// `normalizeSettings`: the settings form, and whether it must name a channel.
@@ -439,6 +443,27 @@ pub struct CastPairReply {
 
 // --------------------------------------------------------------------------------------------
 // State
+
+fn resolve_start_storage_dir(
+    default_storage: String,
+    explicit_storage_dir: Option<&str>,
+    keep_current_storage: bool,
+    current_storage_dir: Option<&str>,
+) -> Result<String, String> {
+    if keep_current_storage {
+        return current_storage_dir
+            .filter(|dir| !dir.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| "No active storage directory to reopen".to_owned());
+    }
+    if let Some(dir) = explicit_storage_dir
+        .map(str::trim)
+        .filter(|dir| !dir.is_empty())
+    {
+        return Ok(dir.to_owned());
+    }
+    Ok(default_storage)
+}
 
 /// Completed guest-receiver QR link handoff awaiting migration into its matched destination channel.
 #[derive(Clone, Debug)]
@@ -1344,8 +1369,6 @@ where
     pub async fn start(&mut self, request: StartRequest) -> Result<Report, String> {
         let trackers_dir = request.trackers_dir.as_deref().unwrap_or("");
         let default_folder = request.default_folder.as_deref().unwrap_or("");
-        self.last_trackers_dir = (!trackers_dir.is_empty()).then(|| trackers_dir.to_owned());
-        self.last_default_folder = (!default_folder.is_empty()).then(|| default_folder.to_owned());
         if let Some(peer) = request.peer_storage.as_deref().filter(|d| !d.is_empty()) {
             self.remember_legacy_external_dir(Some(peer));
             self.cast_peer_storage = Some(peer.to_owned());
@@ -1353,6 +1376,15 @@ where
         for dir in &request.legacy_external_storage_dirs {
             self.remember_legacy_external_dir(Some(dir));
         }
+        let settings = app_settings::normalize_app_settings(&request.settings, false, None)
+            .map_err(|error| error.to_string())?;
+        let mut options = app_settings::node_options(&settings, trackers_dir, default_folder);
+        options.storage = resolve_start_storage_dir(
+            options.storage,
+            request.storage_dir.as_deref(),
+            request.keep_current_storage,
+            self.current_storage_dir.as_deref(),
+        )?;
         let explicit_vault_key = request.vault_key.filter(|k| !k.is_empty());
         let carry_vault_key = if explicit_vault_key.is_none() {
             if let Some(node) = self.node() {
@@ -1369,18 +1401,9 @@ where
         };
         let best_effort_vault_key = explicit_vault_key.is_none() && carry_vault_key.is_some();
         let vault_key = explicit_vault_key.or(carry_vault_key);
+        self.last_trackers_dir = (!trackers_dir.is_empty()).then(|| trackers_dir.to_owned());
+        self.last_default_folder = (!default_folder.is_empty()).then(|| default_folder.to_owned());
         self.close_worker().await;
-        let settings = app_settings::normalize_app_settings(&request.settings, false, None)
-            .map_err(|error| error.to_string())?;
-        let mut options = app_settings::node_options(&settings, trackers_dir, default_folder);
-        if let Some(dir) = request
-            .storage_dir
-            .as_deref()
-            .map(str::trim)
-            .filter(|d| !d.is_empty())
-        {
-            options.storage = dir.to_owned();
-        }
         let found = request
             .settings
             .get("found")
@@ -1457,6 +1480,7 @@ where
             &options.storage,
             guest,
             options.tracker.is_some(),
+            request.skip_auto_migrate,
             &vault,
         )
         .await;
@@ -1473,6 +1497,7 @@ where
         storage: &str,
         guest: bool,
         has_tracker: bool,
+        skip_auto_migrate: bool,
         vault: &VaultStatus,
     ) {
         if let Some(prev) = self.migrate_task.take() {
@@ -1510,7 +1535,9 @@ where
             // directly before the 1.5 s background task runs.
             *lock(&self.shared.pending_guest_handoff) = Some(matched);
         }
-        self.schedule_auto_migrate(node, auto_dirs);
+        if !skip_auto_migrate {
+            self.schedule_auto_migrate(node, auto_dirs);
+        }
     }
 
     fn schedule_auto_migrate(&mut self, node: &Arc<N>, auto_dirs: Vec<String>) {
@@ -3765,6 +3792,276 @@ mod suspend_tests {
         assert!(
             node_dir.join("vault.enc").is_file(),
             "vault.enc must live in the single node directory"
+        );
+        host.shutdown();
+    }
+
+    /// `keepCurrentStorage: true` preserves the prior active storage directory even when a
+    /// different explicit `storageDir` is sent, and fails cleanly when no prior active storage
+    /// directory exists.
+    #[test]
+    fn start_keep_current_storage_preserves_active_dir_and_rejects_when_none() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cast_dir = dir.path().join("cast");
+        let active_dir = dir.path().join("active-store");
+        let override_dir = dir.path().join("ignored-override-store");
+        std::fs::create_dir_all(&cast_dir).expect("create cast dir");
+
+        let host = Arc::new(AppHost::spawn(Some(cast_dir.display().to_string())).expect("spawn"));
+        let active_str = active_dir.display().to_string();
+        let override_str = override_dir.display().to_string();
+
+        let (no_prior_err, kept_storage_dir, active_channel, reopened_channel) = done(&call(
+            &host,
+            Box::new(move |app| {
+                Box::pin(async move {
+                    let no_prior_err = crate::lifecycle::call(
+                        app,
+                        "start",
+                        json!({
+                            "storageDir": override_str,
+                            "keepCurrentStorage": true,
+                            "settings": {
+                                "lanDiscovery": false,
+                                "bootstrap": ["127.0.0.1:9"]
+                            }
+                        }),
+                    )
+                    .await
+                    .expect_err("keepCurrentStorage without prior store must error");
+
+                    let first = app
+                        .start(StartRequest {
+                            storage_dir: Some(active_str.clone()),
+                            settings: json!({
+                                "lanDiscovery": false,
+                                "bootstrap": ["127.0.0.1:9"]
+                            }),
+                            ..StartRequest::default()
+                        })
+                        .await?;
+                    let active_channel = first.status.channel.clone();
+
+                    let reopened = crate::lifecycle::call(
+                        app,
+                        "start",
+                        json!({
+                            "storageDir": override_str,
+                            "keepCurrentStorage": true,
+                            "settings": {
+                                "tracker": active_channel,
+                                "lanDiscovery": false,
+                                "bootstrap": ["127.0.0.1:9"]
+                            }
+                        }),
+                    )
+                    .await?;
+                    let kept_storage_dir = reopened
+                        .get("storageDir")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    let reopened_channel = reopened
+                        .get("channel")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    Ok((
+                        no_prior_err,
+                        kept_storage_dir,
+                        active_channel,
+                        reopened_channel,
+                    ))
+                })
+            }),
+        ))
+        .expect("keepCurrentStorage scenario");
+
+        assert!(
+            no_prior_err.contains("No active storage directory to reopen"),
+            "unexpected error when no prior storage dir exists: {no_prior_err}"
+        );
+        assert_eq!(
+            kept_storage_dir.as_deref(),
+            Some(active_dir.display().to_string().as_str()),
+            "keepCurrentStorage must reopen the prior active storage dir"
+        );
+        assert_eq!(reopened_channel, active_channel);
+        assert!(
+            !override_dir.exists(),
+            "explicit storageDir must be ignored when keepCurrentStorage is true"
+        );
+        host.shutdown();
+    }
+
+    /// `skipAutoMigrate: true` suppresses background migration scheduling after a guest QR
+    /// handoff (while preserving the handoff for explicit migration), whereas
+    /// `skipAutoMigrate: false` still schedules it.
+    #[test]
+    fn start_skip_auto_migrate_suppresses_background_migration_while_false_schedules_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cast_dir = dir.path().join("cast");
+        let guest_dir = dir.path().join("guest-receiver");
+        let linked_dir = dir.path().join("linked-account");
+        std::fs::create_dir_all(&cast_dir).expect("create cast dir");
+        std::fs::create_dir_all(guest_dir.join("corestore")).expect("create guest corestore");
+
+        let acct = crate::mnemonic::derive_identity(
+            "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+        )
+        .expect("derive account");
+        let seed = acct.master_seed_hex();
+        let channel_key = acct.channel_key.clone();
+        let guest_str = guest_dir.display().to_string();
+        let linked_str = linked_dir.display().to_string();
+
+        let host = Arc::new(AppHost::spawn(Some(cast_dir.display().to_string())).expect("spawn"));
+        let (task_when_skipped, handoff_when_skipped, task_when_enabled) = done(&call(
+            &host,
+            Box::new(move |app| {
+                Box::pin(async move {
+                    *lock(&app.shared.pending_guest_handoff) = Some(PendingGuestHandoff {
+                        source_dir: guest_str.clone(),
+                        channel_key: channel_key.clone(),
+                    });
+                    crate::lifecycle::call(
+                        app,
+                        "start",
+                        json!({
+                            "storageDir": linked_str,
+                            "masterSeed": seed,
+                            "skipAutoMigrate": true,
+                            "settings": {
+                                "masterSeed": seed,
+                                "lanDiscovery": false,
+                                "bootstrap": ["127.0.0.1:9"]
+                            }
+                        }),
+                    )
+                    .await?;
+                    let task_when_skipped = app.migrate_task.is_some();
+                    let handoff_when_skipped = lock(&app.shared.pending_guest_handoff).clone();
+
+                    crate::lifecycle::call(
+                        app,
+                        "start",
+                        json!({
+                            "keepCurrentStorage": true,
+                            "masterSeed": seed,
+                            "skipAutoMigrate": false,
+                            "settings": {
+                                "masterSeed": seed,
+                                "lanDiscovery": false,
+                                "bootstrap": ["127.0.0.1:9"]
+                            }
+                        }),
+                    )
+                    .await?;
+                    let task_when_enabled = app.migrate_task.is_some();
+                    Ok((task_when_skipped, handoff_when_skipped, task_when_enabled))
+                })
+            }),
+        ))
+        .expect("skipAutoMigrate scenario");
+
+        assert!(
+            !task_when_skipped,
+            "skipAutoMigrate: true must not schedule automatic background migration"
+        );
+        let kept_handoff =
+            handoff_when_skipped.expect("skipAutoMigrate: true must retain matching handoff");
+        assert_eq!(kept_handoff.source_dir, guest_dir.display().to_string());
+        assert_eq!(kept_handoff.channel_key, acct.channel_key);
+        assert!(
+            task_when_enabled,
+            "skipAutoMigrate: false must still schedule background migration for matched handoff"
+        );
+        host.shutdown();
+    }
+
+    /// `keepCurrentStorage: true` must preserve the exact stored path without trimming whitespace,
+    /// matching `worklet/helpers.js` when the initial default folder has trailing spaces.
+    #[test]
+    fn start_keep_current_storage_preserves_trailing_whitespace_default_folder() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cast_dir = dir.path().join("cast");
+        let trackers_dir = dir.path().join("trackers");
+        std::fs::create_dir_all(&cast_dir).expect("create cast dir");
+        std::fs::create_dir_all(&trackers_dir).expect("create trackers dir");
+
+        let expected_store = trackers_dir.join("library ");
+        let trimmed_store = trackers_dir.join("library");
+        let trackers_str = trackers_dir.display().to_string();
+
+        let host = Arc::new(AppHost::spawn(Some(cast_dir.display().to_string())).expect("spawn"));
+        let (first_storage_dir, reopened_storage_dir, first_channel, reopened_channel) =
+            done(&call(
+                &host,
+                Box::new(move |app| {
+                    Box::pin(async move {
+                        let first = app
+                            .start(StartRequest {
+                                trackers_dir: Some(trackers_str.clone()),
+                                default_folder: Some("library ".to_owned()),
+                                settings: json!({
+                                    "lanDiscovery": false,
+                                    "bootstrap": ["127.0.0.1:9"]
+                                }),
+                                ..StartRequest::default()
+                            })
+                            .await?;
+                        let first_channel = first.status.channel.clone();
+                        let first_storage_dir = first.storage_dir.clone();
+
+                        let reopened = crate::lifecycle::call(
+                            app,
+                            "start",
+                            json!({
+                                "trackersDir": trackers_str,
+                                "defaultFolder": "library ",
+                                "keepCurrentStorage": true,
+                                "settings": {
+                                    "tracker": first_channel,
+                                    "lanDiscovery": false,
+                                    "bootstrap": ["127.0.0.1:9"]
+                                }
+                            }),
+                        )
+                        .await?;
+                        let reopened_storage_dir = reopened
+                            .get("storageDir")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned);
+                        let reopened_channel = reopened
+                            .get("channel")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned();
+                        Ok((
+                            first_storage_dir,
+                            reopened_storage_dir,
+                            first_channel,
+                            reopened_channel,
+                        ))
+                    })
+                }),
+            ))
+            .expect("trailing whitespace keepCurrentStorage scenario");
+
+        let expected_str = expected_store.display().to_string();
+        assert_eq!(first_storage_dir.as_deref(), Some(expected_str.as_str()));
+        assert_eq!(
+            reopened_storage_dir.as_deref(),
+            Some(expected_str.as_str()),
+            "keepCurrentStorage must reopen the exact untrimmed storage path"
+        );
+        assert_eq!(reopened_channel, first_channel);
+        assert!(
+            expected_store.is_dir(),
+            "exact trailing-whitespace store directory must exist"
+        );
+        assert!(
+            !trimmed_store.exists(),
+            "keepCurrentStorage must not create or reopen a trimmed sibling store directory"
         );
         host.shutdown();
     }
