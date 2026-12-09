@@ -1380,33 +1380,38 @@ impl Provider {
                     && (t.mbid.as_deref().is_some_and(|id| !id.is_empty())
                         || t.discogs.as_deref().is_some_and(|id| !id.is_empty())))
         });
-        let fallback_pin =
-            if !has_tag_identity && request.release.is_none() && single.is_none() && !named_other {
-                let pin_album = album.as_deref().unwrap_or(&folder_name);
-                let key = album_key(artist.as_deref(), Some(pin_album), year);
-                let hash: String = Sha256::digest(key.as_bytes())
-                    .iter()
-                    .take(10)
-                    .map(|byte| format!("{byte:02x}"))
-                    .collect();
-                let pin_title = joined_title(&[artist.as_deref().unwrap_or_default(), pin_album]);
-                let mut obj = Map::new();
-                obj.insert("release".into(), json!(format!("album:{hash}")));
-                obj.insert(
-                    "title".into(),
-                    json!(if pin_title.is_empty() {
-                        folder_name.clone()
-                    } else {
-                        pin_title
-                    }),
-                );
-                if let Some(artist) = artist.as_deref().filter(|a| !a.is_empty()) {
-                    obj.insert("artist".into(), json!(artist));
-                }
-                Some(Value::Object(obj))
-            } else {
-                None
-            };
+        let has_caller_album_hint = !request.artist.is_empty() || !request.album.is_empty();
+        let fallback_pin = if !has_tag_identity
+            && has_caller_album_hint
+            && request.release.is_none()
+            && single.is_none()
+            && !named_other
+        {
+            let pin_album = album.as_deref().unwrap_or(&folder_name);
+            let key = album_key(artist.as_deref(), Some(pin_album), year);
+            let hash: String = Sha256::digest(key.as_bytes())
+                .iter()
+                .take(10)
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            let pin_title = joined_title(&[artist.as_deref().unwrap_or_default(), pin_album]);
+            let mut obj = Map::new();
+            obj.insert("release".into(), json!(format!("album:{hash}")));
+            obj.insert(
+                "title".into(),
+                json!(if pin_title.is_empty() {
+                    folder_name.clone()
+                } else {
+                    pin_title
+                }),
+            );
+            if let Some(artist) = artist.as_deref().filter(|a| !a.is_empty()) {
+                obj.insert("artist".into(), json!(artist));
+            }
+            Some(Value::Object(obj))
+        } else {
+            None
+        };
         {
             let mut record = job.record.lock().expect("soulseek job");
             if let Some(single) = &single {

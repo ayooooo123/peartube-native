@@ -749,6 +749,7 @@ async fn try_youtube_player_ladder(
     initial_visitor: &str,
     allow_private: bool,
     require_streams: bool,
+    abort_on_bot_check: bool,
 ) -> Result<(Value, String), HttpError> {
     let mut active_visitor = initial_visitor.to_owned();
     let mut last_err: Option<HttpError> = None;
@@ -839,7 +840,10 @@ async fn try_youtube_player_ladder(
                 403,
                 format!("YouTube video unavailable: {}", truncate_chars(reason, 180)),
             );
-            if p_status == "LOGIN_REQUIRED" && reason.to_ascii_lowercase().contains("not a bot") {
+            if abort_on_bot_check
+                && p_status == "LOGIN_REQUIRED"
+                && reason.to_ascii_lowercase().contains("not a bot")
+            {
                 return Err(err);
             }
             last_err = Some(err);
@@ -913,6 +917,7 @@ pub async fn fetch_youtube_innertube_player_with_opts(
         &initial_visitor,
         allow_private,
         opts.require_streams,
+        opts.prefer_seekable,
     )
     .await
     {
@@ -928,6 +933,7 @@ pub async fn fetch_youtube_innertube_player_with_opts(
                     &fresh_visitor,
                     allow_private,
                     opts.require_streams,
+                    opts.prefer_seekable,
                 )
                 .await
                 {
