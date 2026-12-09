@@ -57,7 +57,8 @@ case "$target" in
         neon_flag=""
         # Omit --pack-dyn-relocs=relr on 32-bit API 29 (matching android/tv/build.gradle.kts)
         # so the library never emits standard DT_RELR, which Android 10's linker rejects.
-        rustflags="-Clink-arg=-Wl,-z,max-page-size=16384,--icf=all,--gc-sections"
+        # Pin DT_SONAME because rustc omits -soname for cdylib targets and Android API 23+ honors DT_NEEDED literally.
+        rustflags="-Clink-arg=-Wl,-soname,libpeartube_native_ffi.so,-z,max-page-size=16384,--icf=all,--gc-sections"
         ;;
       *)
         triple=aarch64-linux-android
@@ -148,9 +149,13 @@ case "$target" in
     "$strip" --strip-unneeded -o "$out/$asset" "$built"
     "$bin/llvm-readelf" -l "$out/$asset" | grep -Eq '^  LOAD .*0x4000$' ||
       { echo "$asset: LOAD segments are not 16 KiB aligned" >&2; exit 1; }
-    if [ "$target" = android-armv7 ] && "$bin/llvm-readelf" -d "$out/$asset" | grep -Eq '\(RELR\)'; then
-      echo "$asset: contains DT_RELR (unsupported on Android API 29)" >&2
-      exit 1
+    if [ "$target" = android-armv7 ]; then
+      if "$bin/llvm-readelf" -d "$out/$asset" | grep -Eq '\(RELR\)'; then
+        echo "$asset: contains DT_RELR (unsupported on Android API 29)" >&2
+        exit 1
+      fi
+      "$bin/llvm-readelf" -d "$out/$asset" | grep -Eq '\(SONAME\).*\[libpeartube_native_ffi\.so\]$' ||
+        { echo "$asset: DT_SONAME is not libpeartube_native_ffi.so" >&2; exit 1; }
     fi
     "$bin/llvm-nm" -D --defined-only "$out/$asset" | only_pt_exports
     ;;
