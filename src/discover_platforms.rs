@@ -211,6 +211,7 @@ async fn fetch_youtube_visitor_id(clean_base: &str, allow_private: bool) -> Opti
             timeout_ms: YT_VISITOR_TIMEOUT_MS,
             max_bytes: 256 * 1024,
             allow_private,
+            allow_lan: false,
         },
     )
     .await
@@ -787,6 +788,7 @@ async fn try_youtube_player_ladder(
                 timeout_ms: TIMEOUT_MS,
                 max_bytes: 4 * 1024 * 1024,
                 allow_private,
+                allow_lan: false,
             },
         )
         .await
@@ -995,6 +997,7 @@ pub async fn fetch_youtube_next_meta(
             timeout_ms: 8_000,
             max_bytes: 4 * 1024 * 1024,
             allow_private,
+            allow_lan: false,
         },
     )
     .await
@@ -1138,6 +1141,7 @@ async fn odysee_rpc(
             timeout_ms: TIMEOUT_MS,
             max_bytes: 3 * 1024 * 1024,
             allow_private,
+            allow_lan: false,
         },
     )
     .await
@@ -1293,6 +1297,7 @@ pub async fn search_odysee(
             timeout_ms: TIMEOUT_MS,
             max_bytes: 1024 * 1024,
             allow_private,
+            allow_lan: false,
         },
     )
     .await
@@ -1355,6 +1360,7 @@ pub async fn search_odysee_creators(
             timeout_ms: TIMEOUT_MS,
             max_bytes: 512 * 1024,
             allow_private,
+            allow_lan: false,
         },
     )
     .await
@@ -1955,6 +1961,7 @@ pub async fn search_peertube(
             timeout_ms: TIMEOUT_MS,
             max_bytes: 2 * 1024 * 1024,
             allow_private,
+            allow_lan: false,
         },
     )
     .await
@@ -1999,6 +2006,7 @@ pub async fn search_peertube_creators(
             timeout_ms: TIMEOUT_MS,
             max_bytes: 1024 * 1024,
             allow_private,
+            allow_lan: false,
         },
     )
     .await
@@ -2132,6 +2140,7 @@ pub async fn resolve_peertube_creator(
             timeout_ms: TIMEOUT_MS,
             max_bytes: 1024 * 1024,
             allow_private,
+            allow_lan: false,
         },
     )
     .await
@@ -2249,6 +2258,7 @@ pub async fn fetch_peertube_channel_page(
             timeout_ms: TIMEOUT_MS,
             max_bytes: 2 * 1024 * 1024,
             allow_private,
+            allow_lan: false,
         },
     )
     .await
@@ -2325,6 +2335,7 @@ pub async fn resolve_peertube_video(
             timeout_ms: TIMEOUT_MS,
             max_bytes: 2 * 1024 * 1024,
             allow_private,
+            allow_lan: false,
         },
     )
     .await

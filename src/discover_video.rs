@@ -4567,6 +4567,7 @@ impl DiscoverVideo {
                 timeout_ms: 10_000,
                 max_bytes: 2 * 1024 * 1024,
                 allow_private: self.config.allow_private_urls,
+                allow_lan: false,
             },
         )
         .await

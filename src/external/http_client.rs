@@ -19,7 +19,8 @@ use url::Url;
 
 use crate::protocol::js_trim;
 use crate::ssrf::{
-    GuardedRequestError, check_url_host, private_urls_allowed, send_guarded_request,
+    GuardedRequestError, PrivatePolicy, check_url_host, check_url_host_with_policy,
+    private_urls_allowed, send_guarded_request, send_guarded_request_with_policy,
 };
 use crate::virtual_webm::{GuardedHttpPool, PoolRecycle, PoolSendError, VirtualWebmError};
 
@@ -117,6 +118,7 @@ pub struct HttpFetchOptions {
     pub timeout_ms: u64,
     pub max_bytes: usize,
     pub allow_private: bool,
+    pub allow_lan: bool,
 }
 
 impl Default for HttpFetchOptions {
@@ -128,7 +130,14 @@ impl Default for HttpFetchOptions {
             timeout_ms: DEFAULT_TIMEOUT_MS,
             max_bytes: DEFAULT_MAX_BYTES,
             allow_private: private_urls_allowed(),
+            allow_lan: false,
         }
+    }
+}
+
+impl HttpFetchOptions {
+    pub fn private_policy(&self) -> PrivatePolicy {
+        PrivatePolicy::from_flags(self.allow_private, self.allow_lan)
     }
 }
 
@@ -315,7 +324,7 @@ struct Hop<'a> {
     headers: &'a [(String, String)],
     body: &'a RequestBody,
     max_bytes: usize,
-    allow_private: bool,
+    policy: PrivatePolicy,
     /// Whether a redirect status with a `location` is followed (`redirects < MAX_REDIRECTS`).
     follow: bool,
 }
@@ -354,7 +363,7 @@ async fn dispatch(
 ) -> Result<Dispatched, ExternalError> {
     let Some(pool) = extras.pool.as_ref() else {
         let req = build_request(hop.url, hop.method, headers, payload)?;
-        let response = send_guarded_request(hop.url, req, hop.allow_private)
+        let response = send_guarded_request_with_policy(hop.url, req, hop.policy)
             .await
             .map_err(map_guarded_error)?;
         return Ok(Dispatched {
@@ -450,19 +459,20 @@ async fn follow_redirects(
     opts: HttpFetchOptions,
     extras: &FetchExtras,
 ) -> Result<HttpResponse<Vec<u8>>, ExternalError> {
+    let policy = opts.private_policy();
     let mut method = opts.method;
     let mut headers = opts.headers;
     let mut body = opts.body;
     let mut redirects = 0u8;
     loop {
-        check_url_host(&current, opts.allow_private)?;
+        check_url_host_with_policy(&current, policy)?;
         let hop = Hop {
             url: &current,
             method: &method,
             headers: &headers,
             body: &body,
             max_bytes: opts.max_bytes,
-            allow_private: opts.allow_private,
+            policy,
             follow: redirects < MAX_REDIRECTS,
         };
         let reply = send_hop_bytes(&hop, extras).await?;
@@ -515,7 +525,7 @@ pub(crate) async fn http_fetch_bytes_with(
     extras: &FetchExtras,
 ) -> Result<HttpResponse<Vec<u8>>, ExternalError> {
     let start = parse_http_url(raw_url)?;
-    check_url_host(&start, opts.allow_private)?;
+    check_url_host_with_policy(&start, opts.private_policy())?;
     let timeout_ms = opts.timeout_ms;
     tokio::time::timeout(
         Duration::from_millis(timeout_ms),
@@ -721,6 +731,45 @@ mod tests {
         )
         .await
         .expect_err("link-local must always be blocked");
+        assert_eq!(err.status, 403);
+        assert_eq!(err.code, Some("ERR_SSRF"));
+
+        let err = http_fetch(
+            "http://127.0.0.1:8080/test",
+            HttpFetchOptions {
+                allow_private: false,
+                allow_lan: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("loopback must still be blocked under allow_lan");
+        assert_eq!(err.status, 403);
+        assert_eq!(err.code, Some("ERR_SSRF"));
+
+        let err = http_fetch(
+            "http://169.254.169.254/latest/meta-data",
+            HttpFetchOptions {
+                allow_private: false,
+                allow_lan: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("link-local must still be blocked under allow_lan");
+        assert_eq!(err.status, 403);
+        assert_eq!(err.code, Some("ERR_SSRF"));
+
+        let err = http_fetch(
+            "http://10.0.40.100:8174/v1/status",
+            HttpFetchOptions {
+                allow_private: false,
+                allow_lan: false,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("LAN private IP must be blocked when allow_lan is false");
         assert_eq!(err.status, 403);
         assert_eq!(err.code, Some("ERR_SSRF"));
     }

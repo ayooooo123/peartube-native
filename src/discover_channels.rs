@@ -233,6 +233,7 @@ async fn yt_post(
                 timeout_ms: TIMEOUT_MS,
                 max_bytes: 4 * 1024 * 1024,
                 allow_private,
+                allow_lan: false,
             },
         )
         .await
@@ -785,6 +786,7 @@ pub async fn resolve_youtube_channel_id_innertube(
                 timeout_ms: TIMEOUT_MS,
                 max_bytes: 2 * 1024 * 1024,
                 allow_private,
+                allow_lan: false,
             },
         )
         .await
@@ -1127,6 +1129,7 @@ pub async fn resolve_rumble_video(
                 timeout_ms: TIMEOUT_MS,
                 max_bytes: 512 * 1024,
                 allow_private,
+                allow_lan: false,
             },
         )
         .await
@@ -1171,6 +1174,7 @@ pub async fn resolve_rumble_video(
             timeout_ms: TIMEOUT_MS,
             max_bytes: 2 * 1024 * 1024,
             allow_private,
+            allow_lan: false,
         },
     )
     .await
@@ -1411,6 +1415,7 @@ pub async fn fetch_rumble_oembed(
             timeout_ms: 4_000,
             max_bytes: 256 * 1024,
             allow_private,
+            allow_lan: false,
         },
     )
     .await

@@ -2055,6 +2055,7 @@ impl PairHost for PairHostImpl {
         writer: String,
         role: String,
         alias: String,
+        indexer: bool,
     ) -> futures_util::future::BoxFuture<'static, Result<(), String>> {
         let weak = self.0.clone();
         Box::pin(async move {
@@ -2065,7 +2066,7 @@ impl PairHost for PairHostImpl {
                 return Err("Channel unavailable".to_owned());
             };
             channel
-                .grant_writer_with_options(&writer, &role, &alias, role == "owner")
+                .grant_writer_with_options(&writer, &role, &alias, indexer)
                 .await
                 .map(|_| ())
                 .map_err(|e| e.to_string())

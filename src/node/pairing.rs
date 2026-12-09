@@ -203,6 +203,7 @@ pub trait PairHost: Send + Sync + 'static {
         writer: String,
         role: String,
         alias: String,
+        indexer: bool,
     ) -> BoxFuture<'static, Result<(), String>>;
     fn claim_with_seed(
         &self,
@@ -680,6 +681,7 @@ impl DevicePairing {
                     channel_writer_key_hex,
                     "owner".to_owned(),
                     device_name.clone(),
+                    true,
                 )
                 .await;
         }
@@ -1066,6 +1068,24 @@ mod tests {
         vault: Option<VaultIdentity>,
         primary_key: String,
         writable: bool,
+        grants: Arc<Mutex<Vec<(String, String, String, bool)>>>,
+    }
+
+    impl FakeHost {
+        fn new(
+            network: Arc<Network>,
+            primary_key: String,
+            vault: Option<VaultIdentity>,
+            writable: bool,
+        ) -> Self {
+            Self {
+                network,
+                vault,
+                primary_key,
+                writable,
+                grants: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
     }
 
     impl PairHost for FakeHost {
@@ -1089,11 +1109,16 @@ mod tests {
         }
         fn grant_writer(
             &self,
-            _writer: String,
-            _role: String,
-            _alias: String,
+            writer: String,
+            role: String,
+            alias: String,
+            indexer: bool,
         ) -> BoxFuture<'static, Result<(), String>> {
-            Box::pin(async { Ok(()) })
+            let grants = Arc::clone(&self.grants);
+            Box::pin(async move {
+                lock(&grants).push((writer, role, alias, indexer));
+                Ok(())
+            })
         }
         fn claim_with_seed(
             &self,
@@ -1157,12 +1182,12 @@ mod tests {
         follower.pair_cancel().await;
 
         // Missing or locked vault must still be refused.
-        let host_locked = Arc::new(FakeHost {
-            network: owner.net().clone(),
-            primary_key: owner_channel.clone(),
-            vault: None,
-            writable: false,
-        });
+        let host_locked = Arc::new(FakeHost::new(
+            owner.net().clone(),
+            owner_channel.clone(),
+            None,
+            false,
+        ));
         let pairing_locked = DevicePairing::create(host_locked);
         let err = pairing_locked
             .start(PairStartOptions::default())
@@ -1172,12 +1197,12 @@ mod tests {
 
         // Owner whose vault matches primary_key can still pairStart even when !channel_writable.
         let vault = derive_identity_from_seed_hex(&"42".repeat(32)).unwrap();
-        let host = Arc::new(FakeHost {
-            network: owner.net().clone(),
-            primary_key: vault.channel_key.clone(),
-            vault: Some(vault),
-            writable: false,
-        });
+        let host = Arc::new(FakeHost::new(
+            owner.net().clone(),
+            vault.channel_key.clone(),
+            Some(vault),
+            false,
+        ));
         let pairing = DevicePairing::create(host);
         let st = pairing
             .start(PairStartOptions::default())
@@ -1200,14 +1225,16 @@ mod tests {
         .await
         .unwrap();
         let vault = derive_identity_from_seed_hex(&"77".repeat(32)).unwrap();
-        let host = Arc::new(FakeHost {
-            network: node.net().clone(),
-            primary_key: vault.channel_key.clone(),
-            vault: Some(vault),
-            writable: true,
-        });
+        let host = Arc::new(FakeHost::new(
+            node.net().clone(),
+            vault.channel_key.clone(),
+            Some(vault),
+            true,
+        ));
         let pairing = DevicePairing::create(host);
-        pairing.start(PairStartOptions::default()).unwrap();
+        pairing
+            .start(PairStartOptions::default())
+            .expect("start pairing");
 
         let candidate_pub = [0xABu8; 32];
         let zero_writer = "00".repeat(32);
@@ -1241,5 +1268,71 @@ mod tests {
 
         pairing.close();
         node.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn pair_approve_grants_new_device_as_owner_with_indexer_true() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let node = create_node(json!({
+            "storage": dir.path(),
+            "bootstrap": ["127.0.0.1:9"],
+            "worklet": true,
+        }))
+        .await
+        .expect("create_node");
+        let vault = derive_identity_from_seed_hex(&"88".repeat(32)).expect("derive vault");
+        let host = Arc::new(FakeHost::new(
+            node.net().clone(),
+            vault.channel_key.clone(),
+            Some(vault),
+            true,
+        ));
+        let grants = Arc::clone(&host.grants);
+        let pairing = DevicePairing::create(host);
+        pairing
+            .start(PairStartOptions::default())
+            .expect("start pairing");
+
+        let candidate_writer = "cc".repeat(32);
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut st = lock(&pairing.state);
+            let cur = st.active.as_mut().expect("active session");
+            cur.pending = Some(PendingRequest {
+                request_id: "req-approve-indexer".to_owned(),
+                device_name: "Paired Phone".to_owned(),
+                sas_code: "1337".to_owned(),
+                candidate_pub: [0xCDu8; 32],
+                nonce_c: [0x33; 32],
+                channel_writer_key_hex: candidate_writer.clone(),
+                reply: Some(tx),
+                timer: tokio::spawn(async {}),
+            });
+        }
+
+        let res = pairing
+            .approve("req-approve-indexer")
+            .await
+            .expect("approve succeeds");
+        assert!(res.approved);
+        assert_eq!(res.device_name, "Paired Phone");
+        assert_eq!(res.sas_code, "1337");
+
+        let decision = rx.await.expect("decision delivered");
+        assert!(decision.approved);
+
+        let recorded = lock(&grants).clone();
+        assert_eq!(
+            recorded,
+            vec![(
+                candidate_writer,
+                "owner".to_owned(),
+                "Paired Phone".to_owned(),
+                true,
+            )]
+        );
+
+        pairing.close();
+        node.close().await.expect("close node");
     }
 }
