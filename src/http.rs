@@ -1704,7 +1704,9 @@ impl<N: Node> Api<N> {
             let payload = self.read_body(req.body).await?;
             let spec: SourceSpec = serde_json::from_value(payload)
                 .map_err(|error| HttpError::new(400, error.to_string()))?;
-            let source = value(node.add_source(spec, false).await.map_err(node_error)?)?;
+            let added = node.add_source(spec, false).await.map_err(node_error)?;
+            self.sync_source_add_to_account(&node, &added).await;
+            let source = value(added)?;
             self.sources_changed(&node).await;
             let sources = value(node.list_sources().await)?;
             return Ok(Some(json!({ "source": source, "sources": sources })));
@@ -1715,7 +1717,11 @@ impl<N: Node> Api<N> {
             let node = node
                 .clone()
                 .ok_or_else(|| HttpError::new(503, "Node still starting"))?;
-            let removed = value(node.remove_source(&key).await.map_err(node_error)?)?;
+            let removed_res = node.remove_source(&key).await.map_err(node_error)?;
+            if removed_res.removed {
+                self.sync_source_remove_from_account(&node, &key).await;
+            }
+            let removed = value(removed_res)?;
             self.sources_changed(&node).await;
             let mut out = object(removed);
             out.insert("sources".to_owned(), value(node.list_sources().await)?);
@@ -1792,8 +1798,9 @@ impl<N: Node> Api<N> {
                 .ok_or_else(|| HttpError::new(503, "Node still starting"))?;
             let opened = node.open_uri(&uri, true).await.map_err(node_error)?;
             match &opened {
-                crate::node::api::OpenUri::Source { .. }
-                | crate::node::api::OpenUri::Access { .. } => {
+                crate::node::api::OpenUri::Source { source }
+                | crate::node::api::OpenUri::Access { source, .. } => {
+                    self.sync_source_add_to_account(&node, source).await;
                     self.sources_changed(&node).await;
                 }
                 crate::node::api::OpenUri::Meta { .. } => {
@@ -2295,6 +2302,51 @@ impl<N: Node> Api<N> {
         if let Some(changed) = &self.options.on_sources_changed {
             changed(node.list_sources().await);
         }
+    }
+
+    async fn sync_source_add_to_account(&self, node: &N, source: &crate::node::api::Source) {
+        if source.primary {
+            return;
+        }
+        let key = source.key.trim().to_ascii_lowercase();
+        if !crate::protocol::is_hex64(&key) {
+            return;
+        }
+        let status = node.account_sync_status().await;
+        if !status.open || !status.writable || status.blind_mirror {
+            return;
+        }
+        let kind = if source.kind.trim().is_empty() {
+            "channel"
+        } else {
+            source.kind.trim()
+        };
+        let added_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+        let _ = node
+            .account_put(
+                &format!("source:{key}"),
+                json!({
+                    "key": key,
+                    "kind": kind,
+                    "alias": source.alias.trim(),
+                    "addedAt": added_at,
+                }),
+            )
+            .await;
+    }
+
+    async fn sync_source_remove_from_account(&self, node: &N, key: &str) {
+        let key = key.trim().to_ascii_lowercase();
+        if !crate::protocol::is_hex64(&key) {
+            return;
+        }
+        let status = node.account_sync_status().await;
+        if !status.open || !status.writable || status.blind_mirror {
+            return;
+        }
+        let _ = node.account_delete(&format!("source:{key}")).await;
     }
 
     async fn meta_sources_changed(&self, meta: &crate::node::meta::MetaStore) {

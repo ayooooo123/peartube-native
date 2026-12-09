@@ -1063,12 +1063,14 @@ mod tests {
     use crate::node::Node as _;
     use crate::node::core::create_node;
 
+    type RecordedGrant = (String, String, String, bool);
+
     struct FakeHost {
         network: Arc<Network>,
         vault: Option<VaultIdentity>,
         primary_key: String,
         writable: bool,
-        grants: Arc<Mutex<Vec<(String, String, String, bool)>>>,
+        grants: Arc<Mutex<Vec<RecordedGrant>>>,
     }
 
     impl FakeHost {
