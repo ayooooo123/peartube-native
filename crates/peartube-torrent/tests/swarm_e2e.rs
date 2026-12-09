@@ -1602,3 +1602,70 @@ async fn swarm_consecutive_ranges_under_seeding_disabled_do_not_thrash_pause() {
     leecher.shutdown().await;
     seeder.shutdown().await;
 }
+
+/// With seeding off, the seeding monitor must not pause a magnet that still waits for its
+/// metadata: the pause drops the peer, and the resolve then waits out its whole timeout. The
+/// proxy holds the seeder back for 4 monitor ticks of 250 ms, so a tick lands in that wait.
+#[tokio::test(flavor = "multi_thread")]
+async fn swarm_resolve_under_seeding_disabled_survives_slow_metadata() {
+    let fixture_dir = tempfile::tempdir().unwrap();
+    let seed_state_dir = tempfile::tempdir().unwrap();
+    let leech_dir = tempfile::tempdir().unwrap();
+
+    let file_path = fixture_dir.path().join("slow_metadata.mkv");
+    std::fs::write(&file_path, deterministic_bytes(256 * 1024, 91)).unwrap();
+    let artifact = create_local_torrent(&file_path, Some(65_536))
+        .await
+        .unwrap();
+    let seeder = TorrentEngine::new(seeder_engine_cfg(seed_state_dir.path()))
+        .await
+        .unwrap();
+    seeder
+        .seed_local_directory(artifact.torrent_bytes.clone(), &artifact.output_folder)
+        .await
+        .unwrap();
+    let seeder_addr = SocketAddr::from(([127, 0, 0, 1], seeder.listen_addr().unwrap().port()));
+
+    // Accept the leecher at once, but connect it to the seeder only after the delay.
+    let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy.local_addr().unwrap();
+    let proxy_task = tokio::spawn(async move {
+        while let Ok((mut inbound, _)) = proxy.accept().await {
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                if let Ok(mut outbound) = tokio::net::TcpStream::connect(seeder_addr).await {
+                    // Either side may close first; the test checks the resolve, not the copy.
+                    let _copied = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                }
+            });
+        }
+    });
+
+    let leecher = TorrentEngine::new(test_engine_cfg(leech_dir.path()))
+        .await
+        .unwrap();
+    let started = Instant::now();
+    let resolved = timeout(
+        TEST_TIMEOUT,
+        leecher.resolve_magnet(
+            &magnet_with_peer(&artifact.magnet, proxy_addr),
+            ResolveOpts {
+                timeout_ms: 8_000,
+                ..ResolveOpts::default()
+            },
+        ),
+    )
+    .await
+    .expect("resolve must end within the test limit");
+    let sess = resolved.unwrap_or_else(|err| {
+        panic!(
+            "resolve with seeding disabled failed after {:?}: {err:#}",
+            started.elapsed()
+        )
+    });
+    assert_eq!(sess.filename, "slow_metadata.mkv");
+
+    proxy_task.abort();
+    leecher.shutdown().await;
+    seeder.shutdown().await;
+}
