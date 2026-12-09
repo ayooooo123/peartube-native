@@ -2254,6 +2254,10 @@ impl DiscoverBridge for DiscoverHost {
         })
     }
 
+    fn resolve_audio<'a>(&'a self, payload: Value) -> BoxFuture<'a, Result<Value, HttpError>> {
+        Box::pin(async move { crate::discover_audio::resolve_audio(&self.video, payload).await })
+    }
+
     fn channel<'a>(&'a self, payload: Value) -> BoxFuture<'a, Result<Value, HttpError>> {
         Box::pin(async move {
             let res = self.video.channel(payload, self).await?;

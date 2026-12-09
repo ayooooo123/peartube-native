@@ -2355,6 +2355,10 @@ impl DiscoverVideo {
         }
     }
 
+    pub(crate) fn config(&self) -> &DiscoverVideoConfig {
+        &self.config
+    }
+
     fn youtube_ubit_fallback_enabled(&self) -> bool {
         self.config.youtube_api_base == DEFAULT_YT_API_BASE || !self.config.ubit_bin.is_empty()
     }
@@ -3657,7 +3661,7 @@ impl DiscoverVideo {
         Ok(resp)
     }
 
-    async fn watch_via_home_relay(
+    pub(crate) async fn watch_via_home_relay(
         &self,
         raw_url: &str,
         quality: &str,

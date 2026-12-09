@@ -307,6 +307,15 @@ pub trait DiscoverBridge: Send + Sync {
             ))
         })
     }
+    fn resolve_audio<'a>(&'a self, payload: Value) -> BoxFuture<'a, Result<Value, HttpError>> {
+        let _ = payload;
+        Box::pin(async {
+            Err(HttpError::new(
+                404,
+                "Discover audio unavailable on this peer",
+            ))
+        })
+    }
     fn channel<'a>(&'a self, payload: Value) -> BoxFuture<'a, Result<Value, HttpError>> {
         let _ = payload;
         Box::pin(async {
@@ -1491,6 +1500,16 @@ impl<N: Node> Api<N> {
                     return Ok(Some(json!({ "storyboard": null })));
                 }
                 return discover.watch(body).await.map(Some);
+            }
+            if *method == Method::POST && path == "/v1/discover/audio" {
+                if self.clearnet_meta_blocked() {
+                    return Err(HttpError::new(
+                        403,
+                        "External audio streaming is blocked in private routing mode",
+                    ));
+                }
+                let body = self.read_body(req.body).await?;
+                return discover.resolve_audio(body).await.map(Some);
             }
             if *method == Method::POST && path == "/v1/discover/channel" {
                 let body = self.read_body(req.body).await?;
