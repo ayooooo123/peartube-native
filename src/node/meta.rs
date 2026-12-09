@@ -2037,3 +2037,60 @@ impl MetaStore {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::node::core::create_node;
+    use serde_json::json;
+
+    /// A follower caches its snapshot bee at the first search, then replicates more of the
+    /// snapshot core. Reads through the cached bee must see the entries that arrived later.
+    #[tokio::test]
+    async fn cached_snapshot_bee_reads_a_snapshot_core_that_grew() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let node = create_node(json!({
+            "storage": dir.path(), "bootstrap": ["127.0.0.1:9"], "worklet": false
+        }))
+        .await
+        .expect("node");
+        let meta = node.meta();
+        let channel = meta.create_channel(None).await.expect("meta channel");
+        let list = |slug: &str| MetaList {
+            kind: "movie".to_owned(),
+            slug: slug.to_owned(),
+            title: slug.to_owned(),
+            ids: Vec::new(),
+            updated_at: 0,
+        };
+        let snapshot = meta
+            .publish_search_snapshot(&channel.key, vec![list("first")], Vec::new(), 0)
+            .await
+            .expect("publish snapshot");
+        assert!(meta.get_list("movie/first").await.is_some(), "first list");
+
+        // Grow the same snapshot core through a second writer on its named core.
+        let src = meta.require_source(&channel.key).expect("source");
+        let store = src.ns.session();
+        let name = format!("search-snap-{}", snapshot.generation);
+        let core = store.get(StoreGetOptions::name(name)).await;
+        let session = Arc::new(core.expect("snapshot core"));
+        assert_eq!(hex_encode(session.key()), snapshot.core_key);
+        let writer = Bee::from_session(&store, Arc::clone(&session))
+            .await
+            .expect("snapshot writer");
+        let mut batch = writer.batch();
+        batch.put(
+            Bytes::from_static(b"list/movie/later"),
+            Bytes::from(encode_list(&list("later")).expect("encode list")),
+        );
+        batch.flush().await.expect("grow snapshot core");
+
+        assert!(
+            meta.get_list("movie/later").await.is_some(),
+            "the cached snapshot bee kept the root it opened with"
+        );
+        session.close();
+        node.close().await.expect("close node");
+    }
+}
