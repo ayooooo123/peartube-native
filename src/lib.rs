@@ -23,6 +23,7 @@ pub mod app_settings;
 pub mod art;
 pub mod backend;
 pub mod discover;
+pub mod discover_audio;
 pub mod discover_channels;
 pub mod discover_platforms;
 pub mod discover_storyboard;

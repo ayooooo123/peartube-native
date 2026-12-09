@@ -1361,6 +1361,7 @@ impl ExternalHost {
                         headers,
                         timeout_ms: 8_000,
                         allow_private: self.allow_private_urls,
+                        allow_lan: true,
                         ..Default::default()
                     },
                 )
@@ -2295,6 +2296,7 @@ impl ExternalHost {
                     })),
                     timeout_ms: 15_000,
                     allow_private: self.allow_private_urls,
+                    allow_lan: true,
                     ..Default::default()
                 },
             )

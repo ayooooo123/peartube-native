@@ -291,6 +291,7 @@ impl DiscoverHost {
         let ubit_config_dir = storage_path.join("ubit").to_string_lossy().into_owned();
         let ubit_bin = video_cfg.ubit_bin.clone();
         video_cfg.ubit_config_dir = ubit_config_dir.clone();
+        video_cfg.storage_dir = Some(storage_path.to_path_buf());
         Arc::new(Self {
             file,
             allow_private_urls,
@@ -2251,6 +2252,10 @@ impl DiscoverBridge for DiscoverHost {
             self.backfill_creator_avatar(&res);
             Ok(res)
         })
+    }
+
+    fn resolve_audio<'a>(&'a self, payload: Value) -> BoxFuture<'a, Result<Value, HttpError>> {
+        Box::pin(async move { crate::discover_audio::resolve_audio(&self.video, payload).await })
     }
 
     fn channel<'a>(&'a self, payload: Value) -> BoxFuture<'a, Result<Value, HttpError>> {

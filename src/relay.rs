@@ -106,6 +106,7 @@ struct Inner {
     p2p_only_metadata: Arc<AtomicBool>,
     external: Arc<ExternalHost>,
     external_settings: Arc<LiveExternalSettings>,
+    backfilled_sources_account: Mutex<Option<String>>,
     retry_pending: AtomicBool,
     shutdown_state: AtomicU8,
 }
@@ -430,6 +431,7 @@ impl Relay {
                 p2p_only_metadata: p2p_only_metadata.clone(),
                 external,
                 external_settings,
+                backfilled_sources_account: Mutex::new(None),
                 retry_pending: AtomicBool::new(false),
                 shutdown_state: AtomicU8::new(RUNNING),
             }
@@ -937,11 +939,15 @@ impl Relay {
         });
         self.0.external.sync_from_account().await;
         self.0.external.apply_torrent_config().await;
+        self.sync_sources_with_account(&node).await;
         let mut acc_rx = node.on_account_change();
         let ext_sync = self.0.external.clone();
+        let relay_sync = self.clone();
+        let node_sync = node.clone();
         let account_sync = tokio::spawn(async move {
             while acc_rx.changed().await.is_ok() {
                 ext_sync.sync_from_account().await;
+                relay_sync.sync_sources_with_account(&node_sync).await;
             }
         });
         let auto_mirror: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>> =
@@ -1326,6 +1332,137 @@ impl Relay {
             );
         }
         Value::Array(list)
+    }
+
+    /// Reconciles followed channels bidirectionally with the private Account Sync Autobee:
+    /// pulls remote followed channels, removes locally followed channels that were remotely
+    /// unfollowed (tombstoned), and backfills existing local followed channels once per account.
+    async fn sync_sources_with_account(&self, node: &Arc<CoreNode>) {
+        let status = node.account_sync_status().await;
+        if !status.open || status.blind_mirror {
+            return;
+        }
+        let Ok(acc) = node.account_state().await else {
+            return;
+        };
+
+        let mut remote_by_key: HashMap<String, (String, String)> = HashMap::new();
+        for item in &acc.sources {
+            let Some(key_raw) = item.get("key").and_then(Value::as_str) else {
+                continue;
+            };
+            let key = key_raw.trim().to_ascii_lowercase();
+            if !crate::protocol::is_hex64(&key) {
+                continue;
+            }
+            let kind = item
+                .get("kind")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("channel")
+                .to_owned();
+            let alias = item
+                .get("alias")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or_default()
+                .to_owned();
+            remote_by_key.insert(key, (kind, alias));
+        }
+
+        let local_list = node.list_sources().await;
+        let mut primary_key = String::new();
+        let mut local_by_key: HashMap<String, crate::node::api::Source> = HashMap::new();
+        for src in local_list {
+            let key = src.key.trim().to_ascii_lowercase();
+            if src.primary {
+                primary_key = key;
+            } else if crate::protocol::is_hex64(&key) {
+                local_by_key.insert(key, src);
+            }
+        }
+
+        let mut local_changed = false;
+        for (key, (kind, alias)) in &remote_by_key {
+            if key == &primary_key {
+                continue;
+            }
+            let needs_add = match local_by_key.get(key) {
+                None => true,
+                Some(existing) => !alias.is_empty() && existing.alias != *alias,
+            };
+            if needs_add {
+                let spec = crate::node::api::SourceSpec::Object(crate::node::api::SourceObject {
+                    uri: None,
+                    key: Some(key.clone()),
+                    kind: Some(kind.clone()),
+                    alias: (!alias.is_empty()).then(|| alias.clone()),
+                });
+                if node.add_source(spec, false).await.is_ok() {
+                    local_changed = true;
+                }
+            }
+        }
+
+        for key in local_by_key.keys() {
+            if !remote_by_key.contains_key(key)
+                && acc.tombstones.contains_key(&format!("source:{key}"))
+                && node.remove_source(key).await.is_ok_and(|res| res.removed)
+            {
+                local_changed = true;
+            }
+        }
+
+        if status.writable && !status.account_key.is_empty() {
+            let should_backfill = {
+                let mut guard = self
+                    .0
+                    .backfilled_sources_account
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if guard.as_deref() == Some(status.account_key.as_str()) {
+                    false
+                } else {
+                    *guard = Some(status.account_key.clone());
+                    true
+                }
+            };
+            if should_backfill {
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_millis() as u64);
+                for (key, src) in &local_by_key {
+                    if remote_by_key.contains_key(key)
+                        || acc.tombstones.contains_key(&format!("source:{key}"))
+                    {
+                        continue;
+                    }
+                    let kind = if src.kind.trim().is_empty() {
+                        "channel"
+                    } else {
+                        src.kind.trim()
+                    };
+                    let _ = node
+                        .account_put(
+                            &format!("source:{key}"),
+                            json!({
+                                "key": key,
+                                "kind": kind,
+                                "alias": src.alias.trim(),
+                                "addedAt": now_ms,
+                            }),
+                        )
+                        .await;
+                }
+            }
+        }
+
+        if local_changed {
+            let updated = node.list_sources().await;
+            self.save_sources(updated);
+            self.notify("update");
+        }
     }
 
     /// `state.onSourcesChanged`: keep followed sources across restarts, then reconcile the directory.

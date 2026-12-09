@@ -166,6 +166,7 @@ impl PeerCommands {
                 | "discover.feed"
                 | "discover.browse"
                 | "discover.watch"
+                | "discover.audio"
                 | "discover.channel"
                 | "external.config.get"
                 | "external.config.put"
@@ -455,6 +456,20 @@ impl PeerCommands {
                     qualify_proxy_stream_urls(&mut res, &base);
                 }
                 Ok(res)
+            }
+            "discover.audio" => {
+                if api.clearnet_meta_blocked() {
+                    return Err(
+                        "External audio streaming is blocked in private routing mode".to_owned(),
+                    );
+                }
+                let disc = opts
+                    .discover
+                    .as_ref()
+                    .ok_or_else(|| "Discover unavailable on this peer".to_owned())?;
+                disc.resolve_audio(params)
+                    .await
+                    .map_err(|e| e.message().to_owned())
             }
             "discover.channel" => {
                 let disc = opts

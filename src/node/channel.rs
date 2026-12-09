@@ -822,6 +822,17 @@ impl Channel {
         self.view_get_raw_timeout(key).await.is_some()
     }
 
+    async fn authority_matches_channel(&self, authority: &Arc<dyn AppendAuthority>) -> bool {
+        if authority.vault_channel_key().as_deref() == Some(self.primary_key.as_str()) {
+            return true;
+        }
+        if let Some(owner_raw) = self.view_get_raw_timeout(b"meta/owner").await {
+            let owner_key = String::from_utf8_lossy(&owner_raw).trim().to_owned();
+            return authority.owner_public_key().as_deref() == Some(owner_key.as_str());
+        }
+        false
+    }
+
     /// `localRole()`: owner, the granted role, or `None`.
     pub async fn local_role(&self) -> Option<String> {
         if self.is_guest() {
@@ -848,12 +859,8 @@ impl Channel {
             return Some(role.to_owned());
         }
         let authority = lock(&self.authority).clone()?;
-        if authority.vault_channel_key().as_deref() == Some(self.primary_key.as_str()) {
-            return Some("owner".to_owned());
-        }
-        let owner_raw = self.view_get_raw_timeout(b"meta/owner").await?;
-        let owner_key = String::from_utf8_lossy(&owner_raw).trim().to_owned();
-        (authority.owner_public_key().as_deref() == Some(owner_key.as_str()))
+        self.authority_matches_channel(&authority)
+            .await
             .then(|| "owner".to_owned())
     }
 
@@ -926,15 +933,7 @@ impl Channel {
         let authority = lock(&self.authority).clone();
         let writable = self.writable();
         let can_claim = match &authority {
-            Some(authority) => {
-                let mut claim =
-                    authority.vault_channel_key().as_deref() == Some(self.primary_key.as_str());
-                if !claim && let Some(owner_raw) = self.view_get_raw_timeout(b"meta/owner").await {
-                    let owner_key = String::from_utf8_lossy(&owner_raw).trim().to_owned();
-                    claim = authority.owner_public_key().as_deref() == Some(owner_key.as_str());
-                }
-                claim
-            }
+            Some(authority) => self.authority_matches_channel(authority).await,
             None => false,
         };
         let payload =
@@ -1136,14 +1135,26 @@ impl Channel {
         if !is_hex64(&writer_key) {
             return Err(ChannelError("Writer key must be 64 hex characters".into()));
         }
-        if writer_key == self.local_key() {
+        let self_key = self.local_key();
+        if writer_key == self_key {
             return Err(ChannelError("Cannot remove this device from itself".into()));
         }
         let writers = self.list_writers().await;
-        let has_other_owner = writers.iter().any(|w| {
-            w.get("role").and_then(Value::as_str) == Some("owner")
-                && w.get("key").and_then(Value::as_str) != Some(writer_key.as_str())
-        });
+        let authority = lock(&self.authority).clone();
+        let self_can_claim = match &authority {
+            Some(authority) => {
+                self.authority_matches_channel(authority).await
+                    && !self
+                        .view_has_key_timeout(format!("revoked/{self_key}").as_bytes())
+                        .await
+            }
+            None => false,
+        };
+        let has_other_owner = self_can_claim
+            || writers.iter().any(|w| {
+                w.get("role").and_then(Value::as_str) == Some("owner")
+                    && w.get("key").and_then(Value::as_str) != Some(writer_key.as_str())
+            });
         if !has_other_owner {
             return Err(ChannelError(
                 "Cannot remove the last remaining owner device".into(),
@@ -1565,5 +1576,192 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert_eq!(landings.open_cores(), vec![(key, 1, 1000)]);
+    }
+
+    struct TestVaultAuthority(crate::mnemonic::Identity);
+
+    impl AppendAuthority for TestVaultAuthority {
+        fn vault_channel_key(&self) -> Option<String> {
+            Some(self.0.channel_key.clone())
+        }
+
+        fn owner_public_key(&self) -> Option<String> {
+            Some(self.0.owner_public_key.clone())
+        }
+
+        fn sign_claim(&self, channel: &str, writer: &str) -> Option<String> {
+            Some(self.0.sign_claim(channel, writer))
+        }
+    }
+
+    fn memory_mux_pair() -> (protomux::Mux, protomux::Mux) {
+        let ((ar, aw), (br, bw)) = protomux::memory::duplex(64);
+        let info = |initiator| protomux::StreamInfo {
+            is_initiator: initiator,
+            remote_public_key: Some(if initiator { [2; 32] } else { [1; 32] }),
+            handshake_hash: Some([7; 64]),
+        };
+        (
+            protomux::Mux::new(ar, aw, info(true)),
+            protomux::Mux::new(br, bw, info(false)),
+        )
+    }
+
+    #[tokio::test]
+    async fn linked_device_with_vault_authority_revokes_sole_owner_and_promotes_via_claim() {
+        let vault =
+            crate::mnemonic::derive_identity_from_seed_hex(&"55".repeat(32)).expect("derive vault");
+        let primary_hex = vault.channel_key.clone();
+        let primary_buf = parse_hex32(&primary_hex).expect("parse primary key");
+
+        let dir_a = tempfile::tempdir().expect("tempdir a");
+        let store_a = Corestore::open(dir_a.path()).expect("open store a");
+        let ch_a = Channel::open(
+            store_a.clone(),
+            None,
+            primary_buf,
+            Some(vault.genesis_key_pair.clone()),
+            Apply::new(&primary_hex),
+            Hooks::default(),
+            Arc::new(WakeupSwarm::new(|_, _| {})),
+            Arc::new(AtomicBool::new(false)),
+            false,
+        )
+        .await
+        .expect("open ch_a");
+        ch_a.set_authority(Arc::new(TestVaultAuthority(vault.clone())));
+        Channel::append(
+            &ch_a,
+            serde_json::json!({
+                "type": "init",
+                "owner": vault.owner_public_key,
+                "epoch": 1,
+            }),
+        )
+        .await
+        .expect("append init");
+
+        let dir_b = tempfile::tempdir().expect("tempdir b");
+        let store_b = Corestore::open(dir_b.path()).expect("open store b");
+        let ch_b = Channel::open(
+            store_b.clone(),
+            Some(primary_buf),
+            primary_buf,
+            None,
+            Apply::new(&primary_hex),
+            Hooks::default(),
+            Arc::new(WakeupSwarm::new(|_, _| {})),
+            Arc::new(AtomicBool::new(false)),
+            false,
+        )
+        .await
+        .expect("open ch_b");
+
+        // Negative control: without vault authority, removing the sole owner must be refused.
+        let (mux_ab, mux_ba) = memory_mux_pair();
+        store_a.replicate(&mux_ab);
+        ch_a.auto().wakeup.add_stream(&mux_ab);
+        store_b.replicate(&mux_ba);
+        ch_b.auto().wakeup.add_stream(&mux_ba);
+
+        for _ in 0..200 {
+            ch_b.applied().await;
+            if ch_b.view_get_raw_timeout(b"meta/owner").await.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            ch_b.view_get_raw_timeout(b"meta/owner").await.is_some(),
+            "linked device should sync meta/owner from primary"
+        );
+        let initial_writers = ch_b.list_writers().await;
+        assert_eq!(initial_writers.len(), 1);
+        assert_eq!(
+            initial_writers[0].get("key").and_then(Value::as_str),
+            Some(primary_hex.as_str())
+        );
+        assert!(!ch_b.writable());
+
+        let err_without_auth = ch_b
+            .revoke_writer(&primary_hex, false)
+            .await
+            .expect_err("device without vault authority must not remove sole owner");
+        assert!(
+            err_without_auth
+                .to_string()
+                .contains("Cannot remove the last remaining owner device"),
+            "unexpected error: {err_without_auth}"
+        );
+
+        // With vault authority, B can revoke the sole founding owner even before B is listed in
+        // list_writers(): append() attaches the signed claim, and apply.rs promotes B to owner +
+        // indexer before revoking the primary.
+        ch_b.set_authority(Arc::new(TestVaultAuthority(vault.clone())));
+        let b_key_hex = ch_b.local_key();
+        let rev = ch_b
+            .revoke_writer(&primary_hex, false)
+            .await
+            .expect("linked device with vault authority can revoke sole owner");
+        assert_eq!(rev.get("revoked").and_then(Value::as_bool), Some(true));
+
+        let _ = ch_a
+            .auto()
+            .wakeup(ch_b.local_writer(), ch_b.local_length())
+            .await;
+        for _ in 0..200 {
+            ch_a.applied().await;
+            ch_b.applied().await;
+            let writers = ch_b.list_writers().await;
+            let promoted = writers.iter().any(|w| {
+                w.get("key").and_then(Value::as_str) == Some(b_key_hex.as_str())
+                    && w.get("role").and_then(Value::as_str) == Some("owner")
+                    && w.get("indexer").and_then(Value::as_bool) == Some(true)
+            });
+            let primary_gone = !writers
+                .iter()
+                .any(|w| w.get("key").and_then(Value::as_str) == Some(primary_hex.as_str()));
+            if promoted && primary_gone {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        let writers_after = ch_b.list_writers().await;
+        assert!(
+            !writers_after
+                .iter()
+                .any(|w| w.get("key").and_then(Value::as_str) == Some(primary_hex.as_str())),
+            "primary owner must be removed after revoke: {writers_after:?}"
+        );
+        assert!(
+            writers_after.iter().any(|w| {
+                w.get("key").and_then(Value::as_str) == Some(b_key_hex.as_str())
+                    && w.get("role").and_then(Value::as_str) == Some("owner")
+                    && w.get("indexer").and_then(Value::as_bool) == Some(true)
+            }),
+            "revoking linked device must be promoted to owner + indexer: {writers_after:?}"
+        );
+        assert!(
+            ch_b.view_has_key_timeout(format!("revoked/{primary_hex}").as_bytes())
+                .await,
+            "primary must be recorded under revoked/"
+        );
+
+        // Negative control: now that A is revoked, A must NOT bypass the last-owner guard even
+        // though it still holds vault authority.
+        let revoked_err = ch_a
+            .revoke_writer(&b_key_hex, false)
+            .await
+            .expect_err("revoked device must not remove the remaining owner");
+        assert!(
+            revoked_err
+                .to_string()
+                .contains("Cannot remove the last remaining owner device"),
+            "unexpected error: {revoked_err}"
+        );
+
+        ch_b.close().await;
+        ch_a.close().await;
     }
 }

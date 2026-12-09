@@ -81,9 +81,21 @@ impl Client for NetworkClient {
         let client = self.0.clone();
         let (host, user, pass) = (host.to_owned(), user.to_owned(), pass.to_owned());
         Box::pin(blocking(move || {
-            client
-                .login(&host, port, &user, &pass)
-                .map(|state| state.logged_in)
+            let mut attempt = client.login(&host, port, &user, &pass);
+            if matches!(
+                attempt,
+                Err(ClientError::Disconnected(_) | ClientError::Io(_) | ClientError::Timeout(_))
+            ) {
+                std::thread::sleep(Duration::from_millis(400));
+                attempt = client.login(&host, port, &user, &pass);
+            }
+            let state = attempt?;
+            if state.logged_in {
+                // Give the Soulseek server a brief moment to process post-login
+                // SetWaitPort / HaveNoParent / SetStatus before the first FileSearch.
+                std::thread::sleep(Duration::from_millis(450));
+            }
+            Ok(state.logged_in)
         }))
     }
 

@@ -374,6 +374,7 @@ mod tests {
                 timeout_ms: 5_000,
                 max_bytes: 1024,
                 allow_private: true,
+                allow_lan: false,
             },
         )
         .await
@@ -391,6 +392,7 @@ mod tests {
                 timeout_ms: 5_000,
                 max_bytes: 1024,
                 allow_private: true,
+                allow_lan: false,
             },
         )
         .await

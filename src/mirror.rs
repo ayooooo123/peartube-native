@@ -2264,6 +2264,38 @@ where
         self.watch_state.forget_imported(gone).await
     }
 
+    /// Reconciles `<storage>/staging` against the live catalog so albums mirrored on this device
+    /// whose earlier channel append was dropped (e.g. locked vault or unindexed linked device)
+    /// are re-imported into the local catalog on startup without re-downloading.
+    pub async fn reconcile_staging(&self) {
+        if self.is_closed() || !self.watch_state.files.exists(&self.watch_state.staging_dir) {
+            return;
+        }
+        if self
+            .watch_state
+            .files
+            .list_entries(&self.watch_state.staging_dir)
+            .is_empty()
+        {
+            return;
+        }
+        let present: std::collections::HashSet<String> = self
+            .ctx
+            .node
+            .search(None, crate::node::api::SearchOptions::default())
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|entry| !entry.sha256.is_empty())
+            .map(|entry| entry.sha256)
+            .collect();
+        self.watch_state.forget_missing_staged(&present);
+        let staging_dir = self.watch_state.staging_dir.clone();
+        self.watch_state
+            .scan(Some(&staging_dir), &self.ctx, "staging:")
+            .await;
+    }
+
     /// Wait for the work the host started in the background (feeds, rechunk, configure-driven scans).
     pub async fn wait_idle(&self) {
         loop {

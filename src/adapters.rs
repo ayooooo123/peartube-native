@@ -436,9 +436,13 @@ impl ApiServerTrait<CoreNode> for LoopbackApi {
         let server_slot: Arc<Mutex<Option<ApiServer>>> = Arc::new(Mutex::new(None));
         let notify: Arc<dyn Fn() + Send + Sync> = {
             let slot = server_slot.clone();
+            let node = Arc::downgrade(&node);
             Arc::new(move || {
                 if let Some(server) = slot.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
                     server.notify("update");
+                }
+                if let Some(node) = node.upgrade() {
+                    node.channel().changed();
                 }
             })
         };
@@ -556,6 +560,7 @@ impl ApiServerTrait<CoreNode> for LoopbackApi {
             let mirror = mirror.clone();
             async move {
                 mirror.startup().await;
+                mirror.reconcile_staging().await;
             }
         });
 

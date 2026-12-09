@@ -1115,7 +1115,7 @@ dependencies = [
 [[package]]
 name = "peartube-soulseek"
 version = "0.1.0"
-source = "git+https://github.com/ayooooo123/peartube-soulseek?rev=4a06f70729d478e8ed2fa0803fee8f78fbf70d09#4a06f70729d478e8ed2fa0803fee8f78fbf70d09"
+source = "git+https://github.com/ayooooo123/peartube-soulseek?rev=b793c3db40cc6bb34432bf3760f99f4cddd1f14f#b793c3db40cc6bb34432bf3760f99f4cddd1f14f"
 dependencies = [
  "flate2",
  "md-5",

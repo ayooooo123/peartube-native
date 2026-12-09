@@ -135,21 +135,67 @@ pub fn address_reason(ip: &str) -> Option<&'static str> {
     None
 }
 
-pub fn refused(ip: &str, allow_private: bool) -> Option<&'static str> {
-    let reason = address_reason(ip)?;
-    if reason == "link-local" || reason == "invalid" || !allow_private {
-        Some(reason)
-    } else {
-        None
+/// Policy controlling which non-public IP ranges are allowed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PrivatePolicy {
+    /// Only public routable addresses are allowed (default).
+    #[default]
+    PublicOnly,
+    /// Allow LAN/VPN private ranges (RFC 1918, Tailscale/CGNAT `100.64/10`, IPv6 ULA `fc00::/7`),
+    /// while still refusing loopback, link-local, unspecified, reserved, and invalid addresses.
+    AllowLan,
+    /// Allow private and loopback addresses (`PEARTUBE_ALLOW_PRIVATE_URLS=1`), while still
+    /// refusing link-local and invalid addresses.
+    AllowAll,
+}
+
+impl PrivatePolicy {
+    pub fn from_flags(allow_private: bool, allow_lan: bool) -> Self {
+        if allow_private {
+            Self::AllowAll
+        } else if allow_lan {
+            Self::AllowLan
+        } else {
+            Self::PublicOnly
+        }
     }
 }
 
+pub fn refused_with_policy(ip: &str, policy: PrivatePolicy) -> Option<&'static str> {
+    let reason = address_reason(ip)?;
+    match policy {
+        PrivatePolicy::PublicOnly => Some(reason),
+        PrivatePolicy::AllowLan => {
+            if reason == "private" {
+                None
+            } else {
+                Some(reason)
+            }
+        }
+        PrivatePolicy::AllowAll => {
+            if reason == "link-local" || reason == "invalid" {
+                Some(reason)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+pub fn refused(ip: &str, allow_private: bool) -> Option<&'static str> {
+    refused_with_policy(ip, PrivatePolicy::from_flags(allow_private, false))
+}
+
+pub fn refused_ip_with_policy(ip: IpAddr, policy: PrivatePolicy) -> Option<&'static str> {
+    refused_with_policy(&ip.to_string(), policy)
+}
+
 pub fn refused_ip(ip: IpAddr, allow_private: bool) -> Option<&'static str> {
-    refused(&ip.to_string(), allow_private)
+    refused_ip_with_policy(ip, PrivatePolicy::from_flags(allow_private, false))
 }
 
 /// Checks a URL whose host is an IP literal; a name is checked when it resolves.
-pub fn check_url_host(url: &Url, allow_private: bool) -> Result<(), SsrfError> {
+pub fn check_url_host_with_policy(url: &Url, policy: PrivatePolicy) -> Result<(), SsrfError> {
     let host = url.host_str().unwrap_or_default();
     let host = host
         .strip_prefix('[')
@@ -159,18 +205,23 @@ pub fn check_url_host(url: &Url, allow_private: bool) -> Result<(), SsrfError> {
     if ipv4_parts(host).is_none() && ipv6_groups(host).is_none() {
         return Ok(());
     }
-    if let Some(reason) = refused(host, allow_private) {
+    if let Some(reason) = refused_with_policy(host, policy) {
         return Err(SsrfError::refusal(host, reason));
     }
     Ok(())
 }
 
+/// Checks a URL whose host is an IP literal; a name is checked when it resolves.
+pub fn check_url_host(url: &Url, allow_private: bool) -> Result<(), SsrfError> {
+    check_url_host_with_policy(url, PrivatePolicy::from_flags(allow_private, false))
+}
+
 /// Resolves `host:port` and checks every returned address against the SSRF rules before any
 /// socket connects.
-pub async fn resolve_guarded(
+pub async fn resolve_guarded_with_policy(
     host: &str,
     port: u16,
-    allow_private: bool,
+    policy: PrivatePolicy,
 ) -> Result<Vec<SocketAddr>, io::Error> {
     let clean = host
         .strip_prefix('[')
@@ -179,7 +230,7 @@ pub async fn resolve_guarded(
         .unwrap_or(host)
         .to_owned();
     if ipv4_parts(&clean).is_some() || ipv6_groups(&clean).is_some() {
-        if let Some(reason) = refused(&clean, allow_private) {
+        if let Some(reason) = refused_with_policy(&clean, policy) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 SsrfError::refusal(&clean, reason),
@@ -205,7 +256,7 @@ pub async fn resolve_guarded(
         ));
     }
     for addr in &addrs {
-        if let Some(reason) = refused_ip(addr.ip(), allow_private) {
+        if let Some(reason) = refused_ip_with_policy(addr.ip(), policy) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 SsrfError::refusal(&clean, reason),
@@ -213,6 +264,16 @@ pub async fn resolve_guarded(
         }
     }
     Ok(addrs)
+}
+
+/// Resolves `host:port` and checks every returned address against the SSRF rules before any
+/// socket connects.
+pub async fn resolve_guarded(
+    host: &str,
+    port: u16,
+    allow_private: bool,
+) -> Result<Vec<SocketAddr>, io::Error> {
+    resolve_guarded_with_policy(host, port, PrivatePolicy::from_flags(allow_private, false)).await
 }
 
 static TLS_CONFIG: LazyLock<Arc<tokio_rustls::rustls::ClientConfig>> = LazyLock::new(|| {
@@ -228,10 +289,25 @@ static TLS_CONFIG: LazyLock<Arc<tokio_rustls::rustls::ClientConfig>> = LazyLock:
 /// after checking both IP literals and every resolved DNS address against the SSRF rules.
 pub async fn send_guarded_request(
     url: &Url,
-    mut request: Request<Full<Bytes>>,
+    request: Request<Full<Bytes>>,
     allow_private: bool,
 ) -> Result<Response<Incoming>, GuardedRequestError> {
-    check_url_host(url, allow_private).map_err(GuardedRequestError::Ssrf)?;
+    send_guarded_request_with_policy(
+        url,
+        request,
+        PrivatePolicy::from_flags(allow_private, false),
+    )
+    .await
+}
+
+/// Opens a fresh HTTP/1.1 connection to `url` (`agent: false`: never reusing a pooled socket)
+/// after checking both IP literals and every resolved DNS address against `policy`.
+pub async fn send_guarded_request_with_policy(
+    url: &Url,
+    mut request: Request<Full<Bytes>>,
+    policy: PrivatePolicy,
+) -> Result<Response<Incoming>, GuardedRequestError> {
+    check_url_host_with_policy(url, policy).map_err(GuardedRequestError::Ssrf)?;
     let https = match url.scheme() {
         "https" => true,
         "http" => false,
@@ -243,7 +319,7 @@ pub async fn send_guarded_request(
     };
     let host = url.host_str().unwrap_or_default();
     let port = url.port().unwrap_or(if https { 443 } else { 80 });
-    let mut addrs = resolve_guarded(host, port, allow_private)
+    let mut addrs = resolve_guarded_with_policy(host, port, policy)
         .await
         .map_err(|err| {
             if let Some(ssrf) = err.get_ref().and_then(|e| e.downcast_ref::<SsrfError>()) {
@@ -376,5 +452,90 @@ mod tests {
         assert_eq!(refused("64:ff9b::a9fe:a9fe", true), Some("link-local"));
         assert_eq!(refused("127.0.0.1", true), None);
         assert_eq!(refused("127.0.0.1", false), Some("loopback"));
+    }
+
+    #[test]
+    fn allow_lan_permits_private_ranges_and_refuses_loopback_and_link_local() {
+        let lan_ips = [
+            "10.0.40.100",
+            "192.168.1.50",
+            "172.16.0.10",
+            "100.64.1.2",
+            "fd00::1",
+        ];
+        for ip in lan_ips {
+            assert_eq!(
+                refused_with_policy(ip, PrivatePolicy::PublicOnly),
+                Some("private"),
+                "{ip} must be refused under PublicOnly"
+            );
+            assert_eq!(
+                refused_with_policy(ip, PrivatePolicy::AllowLan),
+                None,
+                "{ip} must be allowed under AllowLan"
+            );
+            assert_eq!(
+                refused_with_policy(ip, PrivatePolicy::AllowAll),
+                None,
+                "{ip} must be allowed under AllowAll"
+            );
+            let url_str = if ip.contains(':') {
+                format!("http://[{ip}]:8174/v1/status")
+            } else {
+                format!("http://{ip}:8174/v1/status")
+            };
+            let url = Url::parse(&url_str).expect("valid LAN URL");
+            assert!(
+                check_url_host_with_policy(&url, PrivatePolicy::PublicOnly).is_err(),
+                "{url_str} must fail under PublicOnly"
+            );
+            assert!(
+                check_url_host_with_policy(&url, PrivatePolicy::AllowLan).is_ok(),
+                "{url_str} must pass under AllowLan"
+            );
+        }
+
+        let blocked_under_lan = [
+            ("169.254.169.254", "link-local"),
+            ("fe80::1", "link-local"),
+            ("127.0.0.1", "loopback"),
+            ("::1", "loopback"),
+            ("0.0.0.0", "unspecified"),
+            ("224.0.0.1", "reserved"),
+        ];
+        for (ip, expected) in blocked_under_lan {
+            assert_eq!(
+                refused_with_policy(ip, PrivatePolicy::AllowLan),
+                Some(expected),
+                "{ip} must still be refused under AllowLan"
+            );
+            let url_str = if ip.contains(':') {
+                format!("http://[{ip}]:8174/v1/status")
+            } else {
+                format!("http://{ip}:8174/v1/status")
+            };
+            let url = Url::parse(&url_str).expect("valid LAN URL");
+            let err = check_url_host_with_policy(&url, PrivatePolicy::AllowLan)
+                .expect_err("blocked address must fail under AllowLan");
+            assert_eq!(err.code, "ERR_SSRF");
+            assert_eq!(err.status, 403);
+        }
+
+        assert_eq!(
+            PrivatePolicy::from_flags(false, false),
+            PrivatePolicy::PublicOnly
+        );
+        assert_eq!(
+            PrivatePolicy::from_flags(false, true),
+            PrivatePolicy::AllowLan
+        );
+        assert_eq!(
+            PrivatePolicy::from_flags(true, false),
+            PrivatePolicy::AllowAll
+        );
+        assert_eq!(
+            PrivatePolicy::from_flags(true, true),
+            PrivatePolicy::AllowAll
+        );
     }
 }

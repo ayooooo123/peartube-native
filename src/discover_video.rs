@@ -98,6 +98,7 @@ pub struct DiscoverVideoConfig {
     pub allow_private_urls: bool,
     pub ubit_config_dir: String,
     pub ubit_bin: String,
+    pub storage_dir: Option<std::path::PathBuf>,
 }
 
 impl DiscoverVideoConfig {
@@ -110,6 +111,7 @@ impl DiscoverVideoConfig {
             allow_private_urls,
             ubit_config_dir: String::new(),
             ubit_bin: std::env::var("UBIT_BIN").unwrap_or_default(),
+            storage_dir: None,
         }
     }
 }
@@ -2284,6 +2286,63 @@ fn headers_allow_direct_passthrough(headers: &[(String, String)]) -> bool {
     })
 }
 
+fn absolutize_home_relay_url(raw: &str, base: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('/') {
+        format!("{base}{trimmed}")
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn rewrite_home_relay_watch_urls(data: &mut Value, base: &str) {
+    let Some(obj) = data.as_object_mut() else {
+        return;
+    };
+    for field in ["streamUrl", "thumbnail"] {
+        if let Some(raw) = obj.get(field).and_then(Value::as_str).map(str::to_owned)
+            && raw.trim().starts_with('/')
+        {
+            obj.insert(
+                field.to_owned(),
+                Value::String(absolutize_home_relay_url(&raw, base)),
+            );
+        }
+    }
+    if let Some(qualities) = obj.get_mut("qualities").and_then(Value::as_array_mut) {
+        for q in qualities {
+            if let Some(qobj) = q.as_object_mut() {
+                // `directUrl` is bound to the relay's WAN IP; always stream via the relay proxy URL.
+                qobj.remove("directUrl");
+                if let Some(raw) = qobj
+                    .get("streamUrl")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    && raw.trim().starts_with('/')
+                {
+                    qobj.insert(
+                        "streamUrl".to_owned(),
+                        Value::String(absolutize_home_relay_url(&raw, base)),
+                    );
+                }
+            }
+        }
+    }
+    if let Some(subs) = obj.get_mut("subtitles").and_then(Value::as_array_mut) {
+        for sub in subs {
+            if let Some(sobj) = sub.as_object_mut()
+                && let Some(raw) = sobj.get("url").and_then(Value::as_str).map(str::to_owned)
+                && raw.trim().starts_with('/')
+            {
+                sobj.insert(
+                    "url".to_owned(),
+                    Value::String(absolutize_home_relay_url(&raw, base)),
+                );
+            }
+        }
+    }
+}
+
 impl DiscoverVideo {
     pub fn new(config: DiscoverVideoConfig) -> Self {
         let http_pool = GuardedHttpPool::new(config.allow_private_urls);
@@ -2294,6 +2353,10 @@ impl DiscoverVideo {
             http_pool,
             storyboards: YoutubeStoryboards::default(),
         }
+    }
+
+    pub(crate) fn config(&self) -> &DiscoverVideoConfig {
+        &self.config
     }
 
     fn youtube_ubit_fallback_enabled(&self) -> bool {
@@ -3598,6 +3661,79 @@ impl DiscoverVideo {
         Ok(resp)
     }
 
+    pub(crate) async fn watch_via_home_relay(
+        &self,
+        raw_url: &str,
+        quality: &str,
+        audio_only: bool,
+    ) -> Result<Value, HttpError> {
+        let Some(storage_dir) = &self.config.storage_dir else {
+            return Err(HttpError::new(503, "Home relay unavailable"));
+        };
+        let home_relay = crate::external::store::ExternalStore::open(storage_dir)
+            .get()
+            .home_relay;
+        let base = home_relay.url.trim().trim_end_matches('/');
+        if !home_relay.enabled || base.is_empty() {
+            return Err(HttpError::new(503, "Home relay not enabled"));
+        }
+        let endpoint = format!("{base}/v1/discover/watch");
+        let mut headers = vec![("content-type".to_owned(), "application/json".to_owned())];
+        let token = home_relay.api_token.trim();
+        if !token.is_empty() {
+            headers.push(("authorization".to_owned(), format!("Bearer {token}")));
+        }
+        let res = http_fetch_bytes(
+            &endpoint,
+            HttpFetchOptions {
+                method: Method::POST,
+                headers,
+                body: RequestBody::Json(json!({
+                    "url": raw_url,
+                    "source": "youtube",
+                    "quality": quality,
+                    "audioOnly": audio_only,
+                })),
+                timeout_ms: 15_000,
+                max_bytes: 2 * 1024 * 1024,
+                allow_private: self.config.allow_private_urls,
+                allow_lan: true,
+            },
+        )
+        .await
+        .map_err(|e| HttpError::new(e.status, e.to_string()))?;
+        if !(200..300).contains(&res.status) {
+            return Err(HttpError::new(
+                res.status,
+                format!("Home relay watch answered {}", res.status),
+            ));
+        }
+        let mut data: Value = serde_json::from_slice(&res.body)
+            .map_err(|_| HttpError::new(502, "Home relay returned invalid JSON"))?;
+        rewrite_home_relay_watch_urls(&mut data, base);
+        let has_stream = data
+            .get("streamUrl")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+            || data
+                .get("qualities")
+                .and_then(Value::as_array)
+                .is_some_and(|list| {
+                    list.iter().any(|q| {
+                        q.get("streamUrl")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| !s.trim().is_empty())
+                    })
+                });
+        if !has_stream {
+            return Err(HttpError::new(
+                502,
+                "Home relay watch returned no playable stream",
+            ));
+        }
+        Ok(data)
+    }
+
     pub async fn watch(
         &self,
         payload: Value,
@@ -3622,6 +3758,10 @@ impl DiscoverVideo {
             .get("audioOnly")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let prefer_home_relay = payload
+            .get("preferHomeRelay")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let explicit_source = payload
             .get("source")
             .and_then(Value::as_str)
@@ -3640,6 +3780,18 @@ impl DiscoverVideo {
             if payload.get("storyboardOnly").is_some_and(js_truthy) {
                 let storyboard = self.youtube_storyboard(&raw_url, ops).await;
                 return Ok(json!({ "storyboard": storyboard.map(|s| s.to_json()) }));
+            }
+            if prefer_home_relay {
+                if let Ok(watched) = self
+                    .watch_via_home_relay(&raw_url, &quality, audio_only)
+                    .await
+                {
+                    return Ok(watched);
+                }
+                return Err(HttpError::new(
+                    403,
+                    "Direct YouTube is bot-checked on this network and Home Relay is unavailable",
+                ));
             }
             let can_ubit_fallback = self.youtube_ubit_fallback_enabled();
             if can_ubit_fallback {
@@ -3674,6 +3826,13 @@ impl DiscoverVideo {
                                 self.yt_direct_failed_at.store(0, Ordering::Release);
                             }
                         }
+                    }
+                    if err.status() != 400
+                        && let Ok(watched) = self
+                            .watch_via_home_relay(&raw_url, &quality, audio_only)
+                            .await
+                    {
+                        return Ok(watched);
                     }
                     Err(err)
                 }
@@ -4567,6 +4726,7 @@ impl DiscoverVideo {
                 timeout_ms: 10_000,
                 max_bytes: 2 * 1024 * 1024,
                 allow_private: self.config.allow_private_urls,
+                allow_lan: false,
             },
         )
         .await

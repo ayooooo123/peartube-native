@@ -33,6 +33,7 @@ use futures_util::FutureExt;
 use futures_util::future::Shared;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 use tokio::sync::Notify;
 
 use self::client::{Backend, Client, ClientSetup, Phase, Progress, ProgressFn};
@@ -46,7 +47,7 @@ use crate::acquire::RandomSource;
 use crate::app_settings::{js_string_or_empty, js_truthy};
 use crate::identify::js_num;
 use crate::protocol::{MAX_TITLE, is_id, is_media_file, js_trim, truncate_utf16, utf16_len};
-use crate::tags::{Tags, parse_tags};
+use crate::tags::{Tags, album_key, parse_tags};
 
 /// Maximum normalised file candidates returned by `POST /v1/providers/soulseek/search` after ranking.
 pub const SOULSEEK_SEARCH_CAP: usize = 200;
@@ -352,6 +353,12 @@ struct Request {
     /// The album release the caller named.
     release: Option<String>,
     title: String,
+    /// Optional artist hint supplied by the caller when peer tags/folders omit it.
+    #[serde(default)]
+    artist: String,
+    /// Optional album hint supplied by the caller when peer tags/folders omit it.
+    #[serde(default)]
+    album: String,
     /// The track number in the caller's id (`mb:<release>:s01e05`).
     track: Option<u32>,
 }
@@ -885,6 +892,16 @@ impl Provider {
                 .and_then(Value::as_str)
                 .map(|title| truncate_utf16(js_trim(title), MAX_TITLE))
                 .unwrap_or_default(),
+            artist: payload
+                .get("artist")
+                .and_then(Value::as_str)
+                .map(|artist| truncate_utf16(js_trim(artist), MAX_TITLE))
+                .unwrap_or_default(),
+            album: payload
+                .get("album")
+                .and_then(Value::as_str)
+                .map(|album| truncate_utf16(js_trim(album), MAX_TITLE))
+                .unwrap_or_default(),
             // A caller that names the track (`mb:<release>:s01e05`) gives its number to a lone file
             // with none of its own.
             track: track_of(&caller_id),
@@ -1335,9 +1352,11 @@ impl Provider {
         let hint = peer_folder_hint(&first_filename);
         let artist = said(named.and_then(|tags| tags.album_artist.as_deref()))
             .or_else(|| said(named.and_then(|tags| tags.artist.as_deref())))
-            .or_else(|| said(hint.as_ref().map(|hint| hint.artist.as_str())));
+            .or_else(|| said(hint.as_ref().map(|hint| hint.artist.as_str())))
+            .or_else(|| said((!request.artist.is_empty()).then_some(request.artist.as_str())));
         let album = said(named.and_then(|tags| tags.album.as_deref()))
-            .or_else(|| said(hint.as_ref().map(|hint| hint.album.as_str())));
+            .or_else(|| said(hint.as_ref().map(|hint| hint.album.as_str())))
+            .or_else(|| said((!request.album.is_empty()).then_some(request.album.as_str())));
         let year = named
             .and_then(|tags| tags.year)
             .filter(|year| *year > 0)
@@ -1350,6 +1369,48 @@ impl Provider {
                 year,
                 &request.title,
             ),
+        };
+        // When a multi-track Soulseek rip has no parseable album tags (for example `.m4a`/`.wav`/
+        // untagged files, or FLAC files with >1 MiB cover art before `VORBIS_COMMENT`), pin the
+        // folder to a deterministic `album:` release so `watch-dir` imports it as a music album
+        // rather than individual `clip:` videos.
+        let has_tag_identity = tags.iter().flatten().any(|t| {
+            t.album.as_deref().is_some_and(|a| !a.is_empty())
+                || (t.track.is_some_and(|track| track > 0)
+                    && (t.mbid.as_deref().is_some_and(|id| !id.is_empty())
+                        || t.discogs.as_deref().is_some_and(|id| !id.is_empty())))
+        });
+        let has_caller_album_hint = !request.artist.is_empty() || !request.album.is_empty();
+        let fallback_pin = if !has_tag_identity
+            && has_caller_album_hint
+            && request.release.is_none()
+            && single.is_none()
+            && !named_other
+        {
+            let pin_album = album.as_deref().unwrap_or(&folder_name);
+            let key = album_key(artist.as_deref(), Some(pin_album), year);
+            let hash: String = Sha256::digest(key.as_bytes())
+                .iter()
+                .take(10)
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            let pin_title = joined_title(&[artist.as_deref().unwrap_or_default(), pin_album]);
+            let mut obj = Map::new();
+            obj.insert("release".into(), json!(format!("album:{hash}")));
+            obj.insert(
+                "title".into(),
+                json!(if pin_title.is_empty() {
+                    folder_name.clone()
+                } else {
+                    pin_title
+                }),
+            );
+            if let Some(artist) = artist.as_deref().filter(|a| !a.is_empty()) {
+                obj.insert("artist".into(), json!(artist));
+            }
+            Some(Value::Object(obj))
+        } else {
+            None
         };
         {
             let mut record = job.record.lock().expect("soulseek job");
@@ -1386,7 +1447,8 @@ impl Provider {
         // is cancelled or gives up while it waits leaves nothing for a later scan to add.
         let place: Place = Box::new({
             let (provider, job, placed) = (self.clone(), job.clone(), placed.clone());
-            let (release, single) = (request.release.clone(), single.clone());
+            let (release, single, fallback_pin) =
+                (request.release.clone(), single.clone(), fallback_pin);
             let (caller_id, downloaded) = (request.caller_id.clone(), downloaded.clone());
             let work_dir = work_dir.to_owned();
             move || {
@@ -1406,6 +1468,7 @@ impl Provider {
                     (None, Some(single)) if !pin_path.exists() => {
                         Some(json!({ "release": single.release, "title": single.album_title }))
                     }
+                    (None, None) if !pin_path.exists() => fallback_pin.clone(),
                     _ => None,
                 };
                 if let Some(pin) = pin {
@@ -1463,6 +1526,23 @@ impl Provider {
             status: error.status,
             reason: None,
         })?;
+        let ingested_count = scanned.get("ingested").and_then(Value::as_u64).unwrap_or(0);
+        if place_and_scan.is_some()
+            && ingested_count == 0
+            && let Some(first_error) = scanned
+                .get("failed")
+                .and_then(Value::as_array)
+                .and_then(|failed| failed.first())
+                .and_then(|entry| entry.get("error"))
+                .and_then(Value::as_str)
+                .filter(|msg| !msg.is_empty())
+        {
+            return Err(SoulseekError {
+                message: format!("Import failed: {first_error}"),
+                status: None,
+                reason: None,
+            });
+        }
         let placed = placed.lock().expect("placed names").clone();
         let items = scanned
             .get("items")
@@ -1582,6 +1662,23 @@ impl Provider {
         })
     }
 
+    /// Drops the shared Soulseek client if no *other* job is actively transferring right now, so
+    /// the next `logged_in()` opens a clean server/peer session after a stall or network switch.
+    fn reset_client_if_idle(&self, caller_job_id: &str) {
+        let now = self.now();
+        let mut state = self.state();
+        let other_transferring = state.jobs.iter().any(|other| {
+            if other.id == caller_job_id {
+                return false;
+            }
+            let record = other.record.lock().expect("soulseek job");
+            record.status == "transferring" && now.saturating_sub(record.progress_at) < 15_000
+        });
+        if !other_transferring {
+            Self::close_client(&mut state);
+        }
+    }
+
     /// One file through the client, retrying transient drops while preserving `.part` resume and
     /// respecting cancellation, wake signals, and the peer watchdog.
     async fn download_one(
@@ -1599,7 +1696,9 @@ impl Provider {
             3
         };
         let mut active_client = client.clone();
-        for attempt in 0..=max_retries {
+        let mut attempt = 0usize;
+        let mut wake_kicks = 0usize;
+        loop {
             let outcome = self
                 .download_attempt(
                     &active_client,
@@ -1613,15 +1712,26 @@ impl Provider {
             let Err(err) = outcome else {
                 return outcome.map(|size| (size, active_client));
             };
+            let is_wake_recovery = err.reason == Some("wake-recovery");
             let retryable = if self.0.durable {
                 is_transient_error(&err)
             } else {
                 contains_ignore_case(&err.message, "server session disconnected")
             };
-            if attempt == max_retries || self.stopped(job) || !retryable {
+            if self.stopped(job) || !retryable {
                 return Err(err);
             }
-            let wait_ms = retry_backoff_ms(self.0.durable, attempt);
+            let wait_ms = if is_wake_recovery && wake_kicks < 3 {
+                wake_kicks += 1;
+                500
+            } else {
+                if attempt >= max_retries {
+                    return Err(err);
+                }
+                let delay = retry_backoff_ms(self.0.durable, attempt);
+                attempt += 1;
+                delay
+            };
             {
                 let mut record = job.record.lock().expect("soulseek job");
                 record.status = "queued";
@@ -1633,23 +1743,40 @@ impl Provider {
                 record.queue_place = None;
                 record.speed = 0;
                 if self.0.durable {
-                    record.note = Some(format!(
-                        "Connection paused — retrying in {}s ({}/{})…",
-                        wait_ms / 1000,
-                        attempt + 1,
-                        max_retries
-                    ));
+                    record.note = Some(if is_wake_recovery {
+                        "Reconnecting Soulseek transfer…".to_owned()
+                    } else {
+                        format!(
+                            "Connection paused — retrying in {}s ({}/{})…",
+                            wait_ms / 1000,
+                            attempt,
+                            max_retries
+                        )
+                    });
                 }
                 record.progress_at = self.now();
             }
             self.save_jobs();
             self.changed();
             self.wait_backoff(job, wait_ms).await?;
-            if let Ok(reconnected) = self.logged_in().await {
-                active_client = reconnected;
+            // Reset a potentially wedged session on stall/no-answer/wake-recovery when no other
+            // download is actively streaming, then re-authenticate (with backoff in durable mode).
+            if self.0.durable
+                && (is_wake_recovery
+                    || attempt >= 1
+                    || matches!(err.reason, Some("stalled" | "no-answer" | "no-inbound")))
+            {
+                self.reset_client_if_idle(&job.id);
             }
+            active_client = if self.0.durable {
+                self.login_with_backoff(job).await?
+            } else {
+                match self.logged_in().await {
+                    Ok(reconnected) => reconnected,
+                    Err(_) => active_client,
+                }
+            };
         }
-        unreachable!()
     }
 
     async fn download_attempt(
@@ -1663,9 +1790,11 @@ impl Provider {
     ) -> Result<u64, SoulseekError> {
         struct Watch {
             phase: Phase,
-            /// When the phase last changed or, while transferring, a byte last arrived.
+            /// When the phase last changed, queue position moved, or a byte last arrived.
             since: u64,
             answered: bool,
+            queue_place: Option<u32>,
+            last_queue_reply: Option<u64>,
             bytes: u64,
             settled: bool,
         }
@@ -1673,6 +1802,8 @@ impl Provider {
             phase: Phase::Queued,
             since: self.now(),
             answered: false,
+            queue_place: None,
+            last_queue_reply: None,
             bytes: 0,
             settled: false,
         }));
@@ -1686,13 +1817,20 @@ impl Provider {
                     if watch.settled {
                         return;
                     }
-                    if progress.phase != watch.phase || progress.bytes > watch.bytes {
-                        watch.since = now_ms();
+                    let now = now_ms();
+                    let queue_moved = progress.queue.is_some()
+                        && watch.queue_place.is_some()
+                        && progress.queue != watch.queue_place;
+                    if progress.phase != watch.phase || progress.bytes > watch.bytes || queue_moved
+                    {
+                        watch.since = now;
                     }
                     watch.phase = progress.phase;
                     watch.bytes = watch.bytes.max(progress.bytes);
                     if progress.queue.is_some() {
                         watch.answered = true;
+                        watch.queue_place = progress.queue;
+                        watch.last_queue_reply = Some(now);
                     }
                 }
                 report(progress);
@@ -1704,10 +1842,27 @@ impl Provider {
         let second = Duration::from_secs(1);
         let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + second, second);
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut wake = Box::pin(self.0.wake.notified());
         let shown = if port == 0 {
             "(none)".to_owned()
         } else {
             port.to_string()
+        };
+        let durable = self.0.durable;
+        let connect_timeout_ms = if durable {
+            self.0.no_connect_ms.min(45_000)
+        } else {
+            self.0.no_connect_ms
+        };
+        let unanswered_ms = if durable {
+            self.0.no_answer_ms.min(90_000)
+        } else {
+            self.0.no_answer_ms
+        };
+        let transfer_stall_ms = if durable {
+            self.0.no_answer_ms.min(60_000)
+        } else {
+            self.0.no_answer_ms
         };
         let outcome = loop {
             tokio::select! {
@@ -1716,26 +1871,81 @@ impl Provider {
                         peer_error(&message, username, port, &self.state().creds.secrets())
                     });
                 }
+                () = &mut wake, if durable => {
+                    wake = Box::pin(self.0.wake.notified());
+                    if self.stopped(job) {
+                        break Err(SoulseekError::plain("Cancelled"));
+                    }
+                    let (phase, idle, answered, queue_place) = {
+                        let watch = watch.lock().expect("soulseek watch");
+                        (
+                            watch.phase,
+                            self.now().saturating_sub(watch.since),
+                            watch.answered,
+                            watch.queue_place,
+                        )
+                    };
+                    let client_dead = !client.state().connected || !client.state().logged_in;
+                    let stalled_on_wake = client_dead
+                        || (idle >= 10_000
+                            && (matches!(phase, Phase::Connecting | Phase::Transferring)
+                                || (phase == Phase::Queued
+                                    && (!answered || queue_place == Some(0)))));
+                    if stalled_on_wake {
+                        break Err(SoulseekError {
+                            message: "Reconnecting stalled Soulseek transfer…".to_owned(),
+                            status: None,
+                            reason: Some("wake-recovery"),
+                        });
+                    }
+                }
                 _ = ticks.tick() => {
                     if self.stopped(job) {
                         break Err(SoulseekError::plain("Cancelled"));
                     }
-                    let (phase, idle, answered) = {
+                    let now = self.now();
+                    let (phase, idle, answered, queue_place, last_queue_reply) = {
                         let watch = watch.lock().expect("soulseek watch");
-                        (watch.phase, self.now().saturating_sub(watch.since), watch.answered)
+                        (
+                            watch.phase,
+                            now.saturating_sub(watch.since),
+                            watch.answered,
+                            watch.queue_place,
+                            watch.last_queue_reply,
+                        )
                     };
                     let minutes = js_round(self.0.no_answer_ms as f64 / 60_000.0).max(1);
-                    let failure = if phase == Phase::Connecting && idle > self.0.no_connect_ms {
+                    let failure = if phase == Phase::Connecting && idle > connect_timeout_ms {
                         Some((
                             format!("{username} was ready to send but could not connect to this relay on port {shown}."),
                             "no-inbound",
                         ))
-                    } else if phase == Phase::Queued && !answered && idle > self.0.no_answer_ms {
+                    } else if phase == Phase::Queued && !answered && idle > unanswered_ms {
                         Some((
                             format!("{username} never answered in {minutes} min: it may be offline, or unable to reach this relay on port {shown}."),
                             "no-answer",
                         ))
-                    } else if phase == Phase::Transferring && idle > self.0.no_answer_ms {
+                    } else if durable
+                        && phase == Phase::Queued
+                        && answered
+                        && queue_place == Some(0)
+                        && idle > connect_timeout_ms
+                    {
+                        Some((
+                            format!("{username} held queue spot 0 without starting the transfer."),
+                            "stalled",
+                        ))
+                    } else if durable
+                        && phase == Phase::Queued
+                        && answered
+                        && last_queue_reply
+                            .is_some_and(|at| now.saturating_sub(at) > self.0.no_answer_ms)
+                    {
+                        Some((
+                            format!("{username} stopped responding to queue checks."),
+                            "stalled",
+                        ))
+                    } else if phase == Phase::Transferring && idle > transfer_stall_ms {
                         Some((
                             format!("{username} stopped sending: no data for {minutes} min."),
                             "stalled",
@@ -1854,14 +2064,17 @@ impl Provider {
             *self.0.place_and_scan.lock().expect("soulseek host") = Some(host.clone());
         }
         let job = self.job(job_id)?;
-        let should_spawn = {
+        let (should_spawn, should_wake) = {
             let state = self.state();
             if state.closed {
                 return Some(Value::Object(job.view(self.now())));
             }
             let mut record = job.record.lock().expect("soulseek job");
-            if record.status != "failed" || record.active_runner {
-                false
+            if record.active_runner {
+                let can_kick = matches!(record.status, "queued" | "transferring");
+                (false, can_kick)
+            } else if record.status != "failed" {
+                (false, false)
             } else {
                 record.status = "queued";
                 record.phase = Phase::Queued.as_str();
@@ -1874,9 +2087,12 @@ impl Provider {
                 record.queue_place = None;
                 record.progress_at = self.now();
                 record.active_runner = true;
-                true
+                (true, false)
             }
         };
+        if should_wake {
+            self.0.wake.notify_waiters();
+        }
         if should_spawn {
             let host = place_and_scan
                 .or_else(|| self.0.place_and_scan.lock().expect("soulseek host").clone());
@@ -2988,5 +3204,259 @@ mod tests {
         let finished = provider.get_job(&job_id).expect("done");
         assert_eq!(finished["status"], "done");
         assert_eq!(calls.lock().expect("calls").len(), 2);
+    }
+
+    #[tokio::test]
+    async fn untagged_multi_track_album_writes_fallback_album_pin() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut plan = HashMap::new();
+        plan.insert(
+            "Toxicity\\01 - Prison Song.wav".to_owned(),
+            vec![Ok(b"RIFF-untagged-track-1".to_vec())],
+        );
+        plan.insert(
+            "Toxicity\\02 - Needles.wav".to_owned(),
+            vec![Ok(b"RIFF-untagged-track-2".to_vec())],
+        );
+        let mut opts = Options::new(
+            dir.path().to_string_lossy(),
+            Some(Arc::new(ScriptedDurableBackend {
+                calls,
+                script: Arc::new(Mutex::new(plan)),
+            })),
+            Arc::new(OsRandom),
+            Arc::new(|| 1_700_000_000_000),
+        );
+        opts.user = "tester".into();
+        opts.pass = "secret".into();
+        let provider = Provider::new(opts);
+
+        let result = provider
+            .mirror(
+                &json!({
+                    "username": "peer3",
+                    "artist": "System of a Down",
+                    "album": "Toxicity",
+                    "title": "System of a Down - Toxicity",
+                    "wait": true,
+                    "files": [
+                        { "filename": "Toxicity\\01 - Prison Song.wav", "size": 21 },
+                        { "filename": "Toxicity\\02 - Needles.wav", "size": 21 }
+                    ]
+                }),
+                None,
+            )
+            .await
+            .expect("mirror untagged album");
+        let folder = result["folder"].as_str().expect("folder");
+        let pin_path = dir.path().join("staging").join(folder).join(ALBUM_PIN);
+        let raw = std::fs::read_to_string(&pin_path).expect("fallback album pin should exist");
+        let pin: Value = serde_json::from_str(&raw).expect("valid pin json");
+        let release = pin["release"].as_str().expect("release");
+        assert!(release.starts_with("album:"));
+        assert_eq!(release.len(), "album:".len() + 20);
+        assert_eq!(pin["title"], "System of a Down · Toxicity");
+        assert_eq!(pin["artist"], "System of a Down");
+    }
+
+    #[tokio::test]
+    async fn zero_ingested_with_scan_failures_marks_job_failed() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut plan = HashMap::new();
+        plan.insert(
+            "System of a Down - Toxicity\\01 - Prison Song.flac".to_owned(),
+            vec![Ok(b"untagged-audio".to_vec())],
+        );
+        plan.insert(
+            "System of a Down - Toxicity\\02 - Needles.flac".to_owned(),
+            vec![Ok(b"untagged-audio".to_vec())],
+        );
+        let mut opts = Options::new(
+            dir.path().to_string_lossy(),
+            Some(Arc::new(ScriptedDurableBackend {
+                calls,
+                script: Arc::new(Mutex::new(plan)),
+            })),
+            Arc::new(OsRandom),
+            Arc::new(|| 1_700_000_000_000),
+        );
+        opts.user = "tester".into();
+        opts.pass = "secret".into();
+        let provider = Provider::new(opts);
+
+        let failing_host: PlaceAndScan = Arc::new(|place, _cancelled| {
+            Box::pin(async move {
+                place()?;
+                Ok(json!({
+                    "scanned": 2,
+                    "ingested": 0,
+                    "failed": [{ "file": "01 - Prison Song.flac", "error": "Channel write failed" }],
+                    "items": []
+                }))
+            })
+        });
+        let err = provider
+            .mirror(
+                &json!({
+                    "username": "peer4",
+                    "wait": true,
+                    "files": [
+                        { "filename": "System of a Down - Toxicity\\01 - Prison Song.flac", "size": 14 },
+                        { "filename": "System of a Down - Toxicity\\02 - Needles.flac", "size": 14 }
+                    ]
+                }),
+                Some(failing_host),
+            )
+            .await
+            .expect_err("scan failure with 0 ingested must fail job");
+        assert!(
+            err.message.contains("Channel write failed"),
+            "got: {}",
+            err.message
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wake_jobs_recovers_stalled_in_flight_durable_download() {
+        use std::sync::atomic::AtomicU64;
+
+        struct StallingOnceBackend {
+            attempts: Arc<Mutex<usize>>,
+        }
+        struct StallingOnceClient {
+            attempts: Arc<Mutex<usize>>,
+            connected: AtomicBool,
+        }
+        impl Backend for StallingOnceBackend {
+            fn client(&self, _setup: ClientSetup) -> Arc<dyn Client> {
+                Arc::new(StallingOnceClient {
+                    attempts: self.attempts.clone(),
+                    connected: AtomicBool::new(false),
+                })
+            }
+        }
+        impl Client for StallingOnceClient {
+            fn state(&self) -> ClientState {
+                let on = self.connected.load(Ordering::SeqCst);
+                ClientState {
+                    connected: on,
+                    logged_in: on,
+                    listen_port: 0,
+                }
+            }
+            fn login<'a>(
+                &'a self,
+                _host: &'a str,
+                _port: u16,
+                _user: &'a str,
+                _pass: &'a str,
+            ) -> ClientFuture<'a, bool> {
+                self.connected.store(true, Ordering::SeqCst);
+                Box::pin(async { Ok(true) })
+            }
+            fn search<'a>(&'a self, _q: &'a str, _wait: u64) -> ClientFuture<'a, Vec<PeerFile>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn browse<'a>(&'a self, _u: &'a str, _t: u64) -> ClientFuture<'a, Vec<PeerFile>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn download<'a>(
+                &'a self,
+                _user: &'a str,
+                _filename: &'a str,
+                dest: &'a Path,
+                cancel: Arc<AtomicBool>,
+                progress: ProgressFn,
+            ) -> ClientFuture<'a, u64> {
+                let attempts = self.attempts.clone();
+                let dest = dest.to_path_buf();
+                Box::pin(async move {
+                    let n = {
+                        let mut count = attempts.lock().expect("attempts");
+                        *count += 1;
+                        *count
+                    };
+                    if n == 1 {
+                        // Simulate a peer stuck in Queued(place=0) until cancelled by wake_jobs.
+                        progress(Progress {
+                            phase: Phase::Queued,
+                            bytes: 0,
+                            total: 12,
+                            queue: Some(0),
+                        });
+                        while !cancel.load(Ordering::SeqCst) {
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+                        return Err("download cancelled".to_owned());
+                    }
+                    std::fs::write(&dest, b"recovered-ok").map_err(|e| e.to_string())?;
+                    progress(Progress {
+                        phase: Phase::Completed,
+                        bytes: 12,
+                        total: 12,
+                        queue: None,
+                    });
+                    Ok(12)
+                })
+            }
+            fn close(&self) {
+                self.connected.store(false, Ordering::SeqCst);
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let clock = Arc::new(AtomicU64::new(1_700_000_000_000));
+        let attempts = Arc::new(Mutex::new(0usize));
+        let mut opts = Options::new(
+            dir.path().to_string_lossy(),
+            Some(Arc::new(StallingOnceBackend {
+                attempts: attempts.clone(),
+            })),
+            Arc::new(OsRandom),
+            {
+                let clock = clock.clone();
+                Arc::new(move || clock.load(Ordering::SeqCst))
+            },
+        );
+        opts.user = "tester".into();
+        opts.pass = "secret".into();
+        opts.durable = true;
+        let provider = Provider::new(opts);
+
+        let queued = provider
+            .mirror(
+                &json!({
+                    "username": "peer5",
+                    "title": "Stall Artist - Stall Album",
+                    "files": [{ "filename": "Stall Artist - Stall Album\\01 - Track.flac", "size": 12 }]
+                }),
+                None,
+            )
+            .await
+            .expect("queued");
+        let job_id = queued["job"]["jobId"].as_str().expect("jobId").to_owned();
+
+        // Let attempt 1 enter Queued(place=0), then advance clock past 10s idle and call wake_jobs.
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        clock.fetch_add(15_000, Ordering::SeqCst);
+        provider.wake_jobs(None);
+
+        for _ in 0..30 {
+            tokio::time::advance(Duration::from_millis(100)).await;
+            tokio::task::yield_now().await;
+            if provider
+                .get_job(&job_id)
+                .is_some_and(|j| j["status"] == "done")
+            {
+                break;
+            }
+        }
+        let finished = provider.get_job(&job_id).expect("done");
+        assert_eq!(finished["status"], "done");
+        assert_eq!(*attempts.lock().expect("attempts"), 2);
     }
 }

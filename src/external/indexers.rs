@@ -479,6 +479,7 @@ async fn query_stremio(
         HttpFetchOptions {
             timeout_ms,
             allow_private,
+            allow_lan: true,
             ..Default::default()
         },
     )
@@ -667,6 +668,7 @@ async fn query_torznab(
         HttpFetchOptions {
             timeout_ms,
             allow_private,
+            allow_lan: true,
             ..Default::default()
         },
     )
@@ -791,6 +793,7 @@ async fn query_newznab(
         HttpFetchOptions {
             timeout_ms,
             allow_private,
+            allow_lan: true,
             ..Default::default()
         },
     )
@@ -904,6 +907,7 @@ async fn query_zilean(
         HttpFetchOptions {
             timeout_ms,
             allow_private,
+            allow_lan: true,
             ..Default::default()
         },
     )
@@ -997,6 +1001,7 @@ async fn query_nyaa(
         HttpFetchOptions {
             timeout_ms,
             allow_private,
+            allow_lan: true,
             ..Default::default()
         },
     )
@@ -1184,6 +1189,7 @@ pub async fn test_indexer(
                 HttpFetchOptions {
                     timeout_ms: effective_timeout,
                     allow_private,
+                    allow_lan: true,
                     ..Default::default()
                 },
             )
@@ -1228,6 +1234,7 @@ pub async fn test_indexer(
                 HttpFetchOptions {
                     timeout_ms: effective_timeout,
                     allow_private,
+                    allow_lan: true,
                     ..Default::default()
                 },
             )
@@ -1249,6 +1256,7 @@ pub async fn test_indexer(
                 HttpFetchOptions {
                     timeout_ms: effective_timeout,
                     allow_private,
+                    allow_lan: true,
                     ..Default::default()
                 },
             )
@@ -1275,6 +1283,7 @@ pub async fn test_indexer(
                 HttpFetchOptions {
                     timeout_ms: effective_timeout,
                     allow_private,
+                    allow_lan: true,
                     ..Default::default()
                 },
             )

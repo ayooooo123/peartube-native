@@ -211,6 +211,8 @@ pub struct AccountState {
     pub album_art: Map<String, Value>,
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     pub devices: Map<String, Value>,
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub tombstones: Map<String, Value>,
     pub raw: Map<String, Value>,
 }
 
@@ -289,8 +291,14 @@ async fn applied(bee: &Autobee) {
     let _ = tokio::time::timeout(APPLIED_TIMEOUT, bee.update()).await;
 }
 
-fn group_account_records(decrypted: Vec<(String, Value, u64, u64, String)>) -> AccountState {
-    let mut out = AccountState::default();
+fn group_account_records(
+    decrypted: Vec<(String, Value, u64, u64, String)>,
+    tombstones: Map<String, Value>,
+) -> AccountState {
+    let mut out = AccountState {
+        tombstones,
+        ..AccountState::default()
+    };
     for (k, v, rev, ts, writer) in decrypted {
         out.raw.insert(
             k.clone(),
@@ -1423,6 +1431,7 @@ impl AccountSync {
             return Err(err);
         }
         let mut decrypted = Vec::new();
+        let mut tombstones = Map::new();
         let mut stream = bee.view.view().range(RangeOptions {
             gte: Some(Bytes::from_static(b"a/")),
             lt: Some(Bytes::from_static(b"a/\xff")),
@@ -1448,13 +1457,21 @@ impl AccountSync {
                 continue;
             };
             if opened.d {
+                tombstones.insert(
+                    opened.k,
+                    json!({
+                        "rev": rec.rev,
+                        "ts": rec.ts,
+                        "writer": rec.writer,
+                    }),
+                );
                 continue;
             }
             decrypted.push((opened.k, opened.v, rec.rev, rec.ts, rec.writer));
         }
         id_vault.zeroize();
         self.check_generation(expected_gen)?;
-        Ok(group_account_records(decrypted))
+        Ok(group_account_records(decrypted, tombstones))
     }
 
     /// Current sync status, safe to call while locked or in blind-mirror mode.
@@ -1618,55 +1635,64 @@ mod tests {
 
     #[test]
     fn group_account_records_separates_meta_sources() {
-        let state = group_account_records(vec![
-            (
-                "source:aaa".to_owned(),
-                json!({ "key": "aaa", "alias": "Movies" }),
-                1,
-                100,
-                "w1".to_owned(),
-            ),
-            (
-                "meta:bbb".to_owned(),
-                json!({ "key": "bbb", "title": "Meta" }),
-                2,
-                101,
-                "w1".to_owned(),
-            ),
-            (
-                "watch:tt1".to_owned(),
-                json!({ "posMs": 5000 }),
-                3,
-                102,
-                "w1".to_owned(),
-            ),
-        ]);
+        let mut tombstones = Map::new();
+        tombstones.insert("source:ccc".to_owned(), json!({ "rev": 1, "ts": 200 }));
+        let state = group_account_records(
+            vec![
+                (
+                    "source:aaa".to_owned(),
+                    json!({ "key": "aaa", "alias": "Movies" }),
+                    1,
+                    100,
+                    "w1".to_owned(),
+                ),
+                (
+                    "meta:bbb".to_owned(),
+                    json!({ "key": "bbb", "title": "Meta" }),
+                    2,
+                    101,
+                    "w1".to_owned(),
+                ),
+                (
+                    "watch:tt1".to_owned(),
+                    json!({ "posMs": 5000 }),
+                    3,
+                    102,
+                    "w1".to_owned(),
+                ),
+            ],
+            tombstones,
+        );
         assert_eq!(state.sources.len(), 1);
         assert_eq!(state.sources[0]["key"], "aaa");
         assert_eq!(state.meta_sources.len(), 1);
         assert_eq!(state.meta_sources[0]["key"], "bbb");
         assert_eq!(state.watch_history["tt1"]["posMs"], 5000);
         assert!(state.raw.contains_key("meta:bbb"));
+        assert_eq!(state.tombstones["source:ccc"]["ts"], 200);
     }
 
     #[test]
     fn group_account_records_groups_album_art() {
-        let state = group_account_records(vec![
-            (
-                "art:album:deadbeef".to_owned(),
-                json!({ "url": "https://img.example/cover.jpg", "updatedAt": 1234 }),
-                1,
-                100,
-                "w1".to_owned(),
-            ),
-            (
-                "art:mb:0123456789abcdef0123456789abcdef".to_owned(),
-                json!({ "url": "https://img.example/mb.jpg" }),
-                2,
-                101,
-                "w1".to_owned(),
-            ),
-        ]);
+        let state = group_account_records(
+            vec![
+                (
+                    "art:album:deadbeef".to_owned(),
+                    json!({ "url": "https://img.example/cover.jpg", "updatedAt": 1234 }),
+                    1,
+                    100,
+                    "w1".to_owned(),
+                ),
+                (
+                    "art:mb:0123456789abcdef0123456789abcdef".to_owned(),
+                    json!({ "url": "https://img.example/mb.jpg" }),
+                    2,
+                    101,
+                    "w1".to_owned(),
+                ),
+            ],
+            Map::new(),
+        );
         assert_eq!(state.album_art.len(), 2);
         assert_eq!(
             state.album_art["album:deadbeef"]["url"],

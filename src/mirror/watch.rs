@@ -660,6 +660,40 @@ impl WatchState {
         let identity = album_identity(&said);
         let folder = group[0].dir.as_deref().unwrap_or_default();
         let Some((release, title, artist)) = self.read_album_pin(&join(root, folder)) else {
+            if identity.is_none() && prefix == STAGED && !folder.is_empty() && group.len() >= 2 {
+                let hint = crate::providers::soulseek::place::peer_folder_hint(&format!(
+                    "{folder}/track.flac"
+                ));
+                let artist = hint
+                    .as_ref()
+                    .map(|h| h.artist.clone())
+                    .filter(|a| !a.is_empty())
+                    .unwrap_or_default();
+                let album_name = hint
+                    .as_ref()
+                    .map(|h| h.album.clone())
+                    .filter(|a| !a.is_empty())
+                    .unwrap_or_else(|| folder.to_owned());
+                let year = hint.as_ref().and_then(|h| h.year);
+                let key = album_key(
+                    (!artist.is_empty()).then_some(artist.as_str()),
+                    Some(&album_name),
+                    year,
+                );
+                let release = format!("album:{}", &sha256_hex(&key)[..20]);
+                let title = if !artist.is_empty() {
+                    truncate_utf16(&format!("{artist} · {album_name}"), MAX_TITLE)
+                } else {
+                    truncate_utf16(&album_name, MAX_TITLE)
+                };
+                return Some(Album {
+                    release,
+                    title,
+                    artist,
+                    tracks: group.len(),
+                    pinned: true,
+                });
+            }
             return identity;
         };
         let title = Some(title)
@@ -1003,6 +1037,41 @@ impl WatchState {
         }
         self.scanning.store(false, Ordering::SeqCst);
         out
+    }
+
+    /// Drops any `staging:` ledger row whose `sha256` is missing from the live catalog so the next
+    /// staging sweep self-heals albums whose earlier channel append was dropped or unindexed.
+    pub(super) fn forget_missing_staged(
+        &self,
+        present_sha256s: &std::collections::HashSet<String>,
+    ) -> usize {
+        let mut ledger = self.ledger.lock().expect("mirror ledger");
+        let stale: Vec<String> = ledger
+            .iter()
+            .filter_map(|(key, row)| {
+                if !key.starts_with(STAGED) {
+                    return None;
+                }
+                let sha = row
+                    .get("sha256")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if sha.is_empty() || !present_sha256s.contains(sha) {
+                    Some(key.clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let count = stale.len();
+        for key in stale {
+            ledger.shift_remove(&key);
+        }
+        drop(ledger);
+        if count > 0 {
+            self.save();
+        }
+        count
     }
 }
 

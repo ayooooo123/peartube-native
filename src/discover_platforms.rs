@@ -211,6 +211,7 @@ async fn fetch_youtube_visitor_id(clean_base: &str, allow_private: bool) -> Opti
             timeout_ms: YT_VISITOR_TIMEOUT_MS,
             max_bytes: 256 * 1024,
             allow_private,
+            allow_lan: false,
         },
     )
     .await
@@ -748,6 +749,7 @@ async fn try_youtube_player_ladder(
     initial_visitor: &str,
     allow_private: bool,
     require_streams: bool,
+    abort_on_bot_check: bool,
 ) -> Result<(Value, String), HttpError> {
     let mut active_visitor = initial_visitor.to_owned();
     let mut last_err: Option<HttpError> = None;
@@ -787,6 +789,7 @@ async fn try_youtube_player_ladder(
                 timeout_ms: TIMEOUT_MS,
                 max_bytes: 4 * 1024 * 1024,
                 allow_private,
+                allow_lan: false,
             },
         )
         .await
@@ -833,10 +836,17 @@ async fn try_youtube_player_ladder(
                 .pointer("/playabilityStatus/reason")
                 .and_then(Value::as_str)
                 .unwrap_or(p_status);
-            last_err = Some(HttpError::new(
+            let err = HttpError::new(
                 403,
                 format!("YouTube video unavailable: {}", truncate_chars(reason, 180)),
-            ));
+            );
+            if abort_on_bot_check
+                && p_status == "LOGIN_REQUIRED"
+                && reason.to_ascii_lowercase().contains("not a bot")
+            {
+                return Err(err);
+            }
+            last_err = Some(err);
             continue;
         }
         if require_streams && !has_playable_youtube_url(&data) {
@@ -907,6 +917,7 @@ pub async fn fetch_youtube_innertube_player_with_opts(
         &initial_visitor,
         allow_private,
         opts.require_streams,
+        opts.prefer_seekable,
     )
     .await
     {
@@ -922,6 +933,7 @@ pub async fn fetch_youtube_innertube_player_with_opts(
                     &fresh_visitor,
                     allow_private,
                     opts.require_streams,
+                    opts.prefer_seekable,
                 )
                 .await
                 {
@@ -995,6 +1007,7 @@ pub async fn fetch_youtube_next_meta(
             timeout_ms: 8_000,
             max_bytes: 4 * 1024 * 1024,
             allow_private,
+            allow_lan: false,
         },
     )
     .await
@@ -1138,6 +1151,7 @@ async fn odysee_rpc(
             timeout_ms: TIMEOUT_MS,
             max_bytes: 3 * 1024 * 1024,
             allow_private,
+            allow_lan: false,
         },
     )
     .await
@@ -1293,6 +1307,7 @@ pub async fn search_odysee(
             timeout_ms: TIMEOUT_MS,
             max_bytes: 1024 * 1024,
             allow_private,
+            allow_lan: false,
         },
     )
     .await
@@ -1355,6 +1370,7 @@ pub async fn search_odysee_creators(
             timeout_ms: TIMEOUT_MS,
             max_bytes: 512 * 1024,
             allow_private,
+            allow_lan: false,
         },
     )
     .await
@@ -1955,6 +1971,7 @@ pub async fn search_peertube(
             timeout_ms: TIMEOUT_MS,
             max_bytes: 2 * 1024 * 1024,
             allow_private,
+            allow_lan: false,
         },
     )
     .await
@@ -1999,6 +2016,7 @@ pub async fn search_peertube_creators(
             timeout_ms: TIMEOUT_MS,
             max_bytes: 1024 * 1024,
             allow_private,
+            allow_lan: false,
         },
     )
     .await
@@ -2132,6 +2150,7 @@ pub async fn resolve_peertube_creator(
             timeout_ms: TIMEOUT_MS,
             max_bytes: 1024 * 1024,
             allow_private,
+            allow_lan: false,
         },
     )
     .await
@@ -2249,6 +2268,7 @@ pub async fn fetch_peertube_channel_page(
             timeout_ms: TIMEOUT_MS,
             max_bytes: 2 * 1024 * 1024,
             allow_private,
+            allow_lan: false,
         },
     )
     .await
@@ -2325,6 +2345,7 @@ pub async fn resolve_peertube_video(
             timeout_ms: TIMEOUT_MS,
             max_bytes: 2 * 1024 * 1024,
             allow_private,
+            allow_lan: false,
         },
     )
     .await
