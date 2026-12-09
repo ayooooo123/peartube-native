@@ -1,0 +1,387 @@
+{
+  "schema_version": 1,
+  "gate": "G2",
+  "tool": "clippy",
+  "rules": [
+    "clippy::let_underscore_future",
+    "clippy::let_underscore_must_use"
+  ],
+  "total": 866,
+  "files": {
+    "crates/peartube-bt/src/dht.rs": {
+      "clippy::let_underscore_must_use": 5
+    },
+    "crates/peartube-bt/src/peer.rs": {
+      "clippy::let_underscore_must_use": 20
+    },
+    "crates/peartube-bt/src/piece_store.rs": {
+      "clippy::let_underscore_must_use": 19
+    },
+    "crates/peartube-bt/src/session.rs": {
+      "clippy::let_underscore_must_use": 5
+    },
+    "crates/peartube-bt/src/tracker_http.rs": {
+      "clippy::let_underscore_must_use": 1
+    },
+    "crates/peartube-torrent/src/cache.rs": {
+      "clippy::let_underscore_must_use": 6
+    },
+    "crates/peartube-torrent/src/engine.rs": {
+      "clippy::let_underscore_must_use": 1
+    },
+    "examples/seed_ab.rs": {
+      "clippy::let_underscore_must_use": 1
+    },
+    "ffi/src/lib.rs": {
+      "clippy::let_underscore_must_use": 7
+    },
+    "ffi/tests/abi.rs": {
+      "clippy::let_underscore_must_use": 1
+    },
+    "src/acquire.rs": {
+      "clippy::let_underscore_must_use": 7
+    },
+    "src/adapters.rs": {
+      "clippy::let_underscore_must_use": 4
+    },
+    "src/app.rs": {
+      "clippy::let_underscore_must_use": 19
+    },
+    "src/backend.rs": {
+      "clippy::let_underscore_must_use": 20
+    },
+    "src/bin/peartube-relay.rs": {
+      "clippy::let_underscore_must_use": 1
+    },
+    "src/cast/adapters.rs": {
+      "clippy::let_underscore_must_use": 4
+    },
+    "src/cast/castv2.rs": {
+      "clippy::let_underscore_must_use": 7
+    },
+    "src/cast/chromecast.rs": {
+      "clippy::let_underscore_must_use": 19
+    },
+    "src/cast/controller.rs": {
+      "clippy::let_underscore_must_use": 4
+    },
+    "src/cast/disk.rs": {
+      "clippy::let_underscore_must_use": 3
+    },
+    "src/cast/http.rs": {
+      "clippy::let_underscore_must_use": 3
+    },
+    "src/cast/mdns.rs": {
+      "clippy::let_underscore_must_use": 6
+    },
+    "src/cast/media.rs": {
+      "clippy::let_underscore_must_use": 2
+    },
+    "src/cast/pairing.rs": {
+      "clippy::let_underscore_must_use": 5
+    },
+    "src/cast/receiver.rs": {
+      "clippy::let_underscore_must_use": 2
+    },
+    "src/cast/stream_relay.rs": {
+      "clippy::let_underscore_must_use": 4
+    },
+    "src/control_channel.rs": {
+      "clippy::let_underscore_must_use": 4
+    },
+    "src/discover.rs": {
+      "clippy::let_underscore_must_use": 9
+    },
+    "src/discover/storyboard_tests.rs": {
+      "clippy::let_underscore_must_use": 2
+    },
+    "src/discover_channels.rs": {
+      "clippy::let_underscore_must_use": 3
+    },
+    "src/discover_platforms.rs": {
+      "clippy::let_underscore_must_use": 6
+    },
+    "src/discover_video.rs": {
+      "clippy::let_underscore_must_use": 22
+    },
+    "src/external/catalog.rs": {
+      "clippy::let_underscore_must_use": 13
+    },
+    "src/external/debrid.rs": {
+      "clippy::let_underscore_must_use": 2
+    },
+    "src/external/http_client.rs": {
+      "clippy::let_underscore_must_use": 1
+    },
+    "src/external/indexers.rs": {
+      "clippy::let_underscore_must_use": 1
+    },
+    "src/external/mod.rs": {
+      "clippy::let_underscore_must_use": 8
+    },
+    "src/external/proxy.rs": {
+      "clippy::let_underscore_must_use": 12
+    },
+    "src/external/similar.rs": {
+      "clippy::let_underscore_must_use": 1
+    },
+    "src/external/store.rs": {
+      "clippy::let_underscore_must_use": 1
+    },
+    "src/external/torrent.rs": {
+      "clippy::let_underscore_must_use": 3
+    },
+    "src/external/usenet.rs": {
+      "clippy::let_underscore_must_use": 22
+    },
+    "src/hiverelay/seeder.rs": {
+      "clippy::let_underscore_must_use": 6
+    },
+    "src/hrpc_server.rs": {
+      "clippy::let_underscore_must_use": 2
+    },
+    "src/http.rs": {
+      "clippy::let_underscore_must_use": 10
+    },
+    "src/identify.rs": {
+      "clippy::let_underscore_must_use": 4
+    },
+    "src/identity.rs": {
+      "clippy::let_underscore_must_use": 1
+    },
+    "src/lan/discovery.rs": {
+      "clippy::let_underscore_must_use": 5
+    },
+    "src/lan/mdns.rs": {
+      "clippy::let_underscore_must_use": 5
+    },
+    "src/lan/mdns/browse.rs": {
+      "clippy::let_underscore_must_use": 1
+    },
+    "src/magnet_index.rs": {
+      "clippy::let_underscore_must_use": 13
+    },
+    "src/media_check.rs": {
+      "clippy::let_underscore_must_use": 1
+    },
+    "src/media_session.rs": {
+      "clippy::let_underscore_must_use": 6
+    },
+    "src/meta_http.rs": {
+      "clippy::let_underscore_must_use": 3
+    },
+    "src/meta_peer.rs": {
+      "clippy::let_underscore_must_use": 1
+    },
+    "src/meta_segments.rs": {
+      "clippy::let_underscore_must_use": 10
+    },
+    "src/meta_transcode.rs": {
+      "clippy::let_underscore_must_use": 3
+    },
+    "src/mirror.rs": {
+      "clippy::let_underscore_must_use": 5
+    },
+    "src/mirror/watch.rs": {
+      "clippy::let_underscore_must_use": 3
+    },
+    "src/node/account.rs": {
+      "clippy::let_underscore_must_use": 14
+    },
+    "src/node/blobs.rs": {
+      "clippy::let_underscore_must_use": 7
+    },
+    "src/node/catalog.rs": {
+      "clippy::let_underscore_must_use": 4
+    },
+    "src/node/channel.rs": {
+      "clippy::let_underscore_must_use": 12
+    },
+    "src/node/core.rs": {
+      "clippy::let_underscore_must_use": 37
+    },
+    "src/node/meta.rs": {
+      "clippy::let_underscore_must_use": 14
+    },
+    "src/node/meta_helpers.rs": {
+      "clippy::let_underscore_must_use": 15
+    },
+    "src/node/meta_tombstones.rs": {
+      "clippy::let_underscore_must_use": 2
+    },
+    "src/node/migrate.rs": {
+      "clippy::let_underscore_must_use": 5
+    },
+    "src/node/network.rs": {
+      "clippy::let_underscore_must_use": 22
+    },
+    "src/node/pair_transport.rs": {
+      "clippy::let_underscore_must_use": 1
+    },
+    "src/node/pairing.rs": {
+      "clippy::let_underscore_must_use": 14
+    },
+    "src/node/sources.rs": {
+      "clippy::let_underscore_must_use": 8
+    },
+    "src/node/storage.rs": {
+      "clippy::let_underscore_must_use": 2
+    },
+    "src/peer_commands.rs": {
+      "clippy::let_underscore_must_use": 9
+    },
+    "src/private_overlay/dht.rs": {
+      "clippy::let_underscore_must_use": 1
+    },
+    "src/private_overlay/guard.rs": {
+      "clippy::let_underscore_must_use": 7
+    },
+    "src/private_overlay/peeroxide.rs": {
+      "clippy::let_underscore_must_use": 2
+    },
+    "src/private_overlay/swarm.rs": {
+      "clippy::let_underscore_must_use": 6
+    },
+    "src/providers/rumble.rs": {
+      "clippy::let_underscore_must_use": 4
+    },
+    "src/providers/soulseek.rs": {
+      "clippy::let_underscore_must_use": 10
+    },
+    "src/providers/soundcloud.rs": {
+      "clippy::let_underscore_must_use": 4
+    },
+    "src/providers/youtube.rs": {
+      "clippy::let_underscore_must_use": 3
+    },
+    "src/relay.rs": {
+      "clippy::let_underscore_must_use": 28
+    },
+    "src/relay/reopen_tests.rs": {
+      "clippy::let_underscore_must_use": 1
+    },
+    "src/replicate.rs": {
+      "clippy::let_underscore_must_use": 2
+    },
+    "src/search.rs": {
+      "clippy::let_underscore_must_use": 10
+    },
+    "src/settings.rs": {
+      "clippy::let_underscore_must_use": 1
+    },
+    "src/ssrf.rs": {
+      "clippy::let_underscore_must_use": 3
+    },
+    "src/suspend.rs": {
+      "clippy::let_underscore_must_use": 11
+    },
+    "src/vault.rs": {
+      "clippy::let_underscore_must_use": 1
+    },
+    "src/virtual_webm.rs": {
+      "clippy::let_underscore_must_use": 32
+    },
+    "tests/acquire_mirror.rs": {
+      "clippy::let_underscore_must_use": 3
+    },
+    "tests/art_identify.rs": {
+      "clippy::let_underscore_must_use": 3
+    },
+    "tests/backend_default.rs": {
+      "clippy::let_underscore_must_use": 1
+    },
+    "tests/blobs.rs": {
+      "clippy::let_underscore_must_use": 2
+    },
+    "tests/cast.rs": {
+      "clippy::let_underscore_must_use": 20
+    },
+    "tests/cast_default.rs": {
+      "clippy::let_underscore_must_use": 3
+    },
+    "tests/catalog_title_fixtures.rs": {
+      "clippy::let_underscore_must_use": 1
+    },
+    "tests/control_channel.rs": {
+      "clippy::let_underscore_must_use": 1
+    },
+    "tests/external_torrent.rs": {
+      "clippy::let_underscore_must_use": 9
+    },
+    "tests/external_unified.rs": {
+      "clippy::let_underscore_must_use": 8
+    },
+    "tests/hiverelay.rs": {
+      "clippy::let_underscore_must_use": 3
+    },
+    "tests/http.rs": {
+      "clippy::let_underscore_must_use": 1
+    },
+    "tests/identity_fixtures.rs": {
+      "clippy::let_underscore_must_use": 6
+    },
+    "tests/ipc.rs": {
+      "clippy::let_underscore_must_use": 2
+    },
+    "tests/ipc_hrpc.rs": {
+      "clippy::let_underscore_must_use": 3
+    },
+    "tests/js_fixtures.rs": {
+      "clippy::let_underscore_must_use": 1
+    },
+    "tests/lan_interop.rs": {
+      "clippy::let_underscore_must_use": 13
+    },
+    "tests/lan_mdns.rs": {
+      "clippy::let_underscore_must_use": 6
+    },
+    "tests/magnet_index.rs": {
+      "clippy::let_underscore_must_use": 15
+    },
+    "tests/meta_http.rs": {
+      "clippy::let_underscore_must_use": 2
+    },
+    "tests/meta_peer.rs": {
+      "clippy::let_underscore_must_use": 2
+    },
+    "tests/meta_segments.rs": {
+      "clippy::let_underscore_must_use": 6
+    },
+    "tests/meta_store.rs": {
+      "clippy::let_underscore_must_use": 4
+    },
+    "tests/network_mixed_a.rs": {
+      "clippy::let_underscore_must_use": 15
+    },
+    "tests/network_mixed_b.rs": {
+      "clippy::let_underscore_must_use": 3
+    },
+    "tests/network_mixed_c.rs": {
+      "clippy::let_underscore_must_use": 11
+    },
+    "tests/node_mixed.rs": {
+      "clippy::let_underscore_must_use": 6
+    },
+    "tests/pair_candidate.rs": {
+      "clippy::let_underscore_must_use": 11
+    },
+    "tests/private_overlay.rs": {
+      "clippy::let_underscore_must_use": 19
+    },
+    "tests/relay.rs": {
+      "clippy::let_underscore_must_use": 13
+    },
+    "tests/search_mixed.rs": {
+      "clippy::let_underscore_must_use": 7
+    },
+    "tests/settings_fixtures.rs": {
+      "clippy::let_underscore_must_use": 5
+    },
+    "tests/soulseek_provider.rs": {
+      "clippy::let_underscore_must_use": 2
+    },
+    "tests/youtube_provider.rs": {
+      "clippy::let_underscore_must_use": 2
+    }
+  }
+}
