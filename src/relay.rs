@@ -12,7 +12,8 @@ use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
@@ -2138,12 +2139,106 @@ pub async fn start_standalone_guard(
     })
 }
 
+/// Hard OS-thread deadline for relay shutdown in `peartube-relay`: slightly past the 3 s
+/// cooperative Tokio timeout so normal timeout logging fires first, while still forcing exit well
+/// before container stop timeouts (e.g. podman's 12 s SIGKILL) even if all Tokio workers are wedged.
+pub const SHUTDOWN_WATCHDOG_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Dedicated OS-thread shutdown watchdog that invokes a callback if not disarmed before `deadline`.
+///
+/// Uses a `Condvar` on its own OS thread so it fires even if every Tokio worker thread is blocked
+/// synchronously, and exits immediately without sleeping when disarmed after a clean shutdown.
+pub struct ShutdownWatchdog {
+    state: Arc<(Mutex<bool>, Condvar)>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ShutdownWatchdog {
+    pub fn arm(deadline: Duration, on_timeout: impl FnOnce() + Send + 'static) -> Self {
+        let state = Arc::new((Mutex::new(false), Condvar::new()));
+        let thread_state = Arc::clone(&state);
+        let thread = std::thread::Builder::new()
+            .name("relay-shutdown-watchdog".to_owned())
+            .spawn(move || {
+                let (lock, cvar) = &*thread_state;
+                let mut disarmed = lock.lock().unwrap_or_else(|e| e.into_inner());
+                let start = Instant::now();
+                while !*disarmed {
+                    let Some(remaining) = deadline.checked_sub(start.elapsed()) else {
+                        break;
+                    };
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    let (guard, wait_res) = cvar
+                        .wait_timeout(disarmed, remaining)
+                        .unwrap_or_else(|e| e.into_inner());
+                    disarmed = guard;
+                    if wait_res.timed_out() {
+                        break;
+                    }
+                }
+                let fired = !*disarmed;
+                drop(disarmed);
+                if fired {
+                    on_timeout();
+                }
+            })
+            .ok();
+        Self { state, thread }
+    }
+
+    pub fn disarm(mut self) {
+        self.signal_disarm();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+
+    fn signal_disarm(&self) {
+        let (lock, cvar) = &*self.state;
+        let mut disarmed = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *disarmed = true;
+        cvar.notify_all();
+    }
+}
+
+impl Drop for ShutdownWatchdog {
+    fn drop(&mut self) {
+        self.signal_disarm();
+    }
+}
+
 /// The relay process, `bin/relay.js` without its guard-only branch: listen, open the node, serve
 /// until `stop` resolves, then close what is open. Returns the exit code.
 ///
 /// `stop` counts from the open on, not only once the relay is ready: a signal that arrives while
 /// the node opens lets the open finish and then closes its node.
 pub async fn run(env: HashMap<String, String>, stop: impl Future<Output = ()>) -> i32 {
+    run_inner(env, stop, None).await
+}
+
+/// Same as [`run`], arming an OS-thread [`ShutdownWatchdog`] as soon as shutdown begins so a
+/// wedged Tokio runtime or storage lock cannot hang process teardown past `watchdog_deadline`.
+pub async fn run_with_shutdown_watchdog(
+    env: HashMap<String, String>,
+    stop: impl Future<Output = ()>,
+    watchdog_deadline: Duration,
+    on_watchdog_timeout: impl FnOnce() + Send + 'static,
+) -> i32 {
+    run_inner(
+        env,
+        stop,
+        Some((watchdog_deadline, Box::new(on_watchdog_timeout))),
+    )
+    .await
+}
+
+async fn run_inner(
+    env: HashMap<String, String>,
+    stop: impl Future<Output = ()>,
+    watchdog: Option<(Duration, Box<dyn FnOnce() + Send + 'static>)>,
+) -> i32 {
     let api_port = port(&env, "PEARTUBE_API_PORT", API_PORT);
     let relay = match Relay::listen(env).await {
         Ok(relay) => relay,
@@ -2165,7 +2260,7 @@ pub async fn run(env: HashMap<String, String>, stop: impl Future<Output = ()>) -
             log("relay ready", status);
             let relay = relay.clone();
             let heartbeat = tokio::spawn(async move {
-                let mut every = tokio::time::interval(std::time::Duration::from_secs(60));
+                let mut every = tokio::time::interval(Duration::from_secs(60));
                 every.tick().await;
                 loop {
                     every.tick().await;
@@ -2179,24 +2274,33 @@ pub async fn run(env: HashMap<String, String>, stop: impl Future<Output = ()>) -
         }
         Some(Err(error)) => {
             log("relay failed to open its node", json!({ "error": error }));
-            relay.shutdown().await;
+            let armed = watchdog.map(|(deadline, cb)| ShutdownWatchdog::arm(deadline, cb));
+            let _ = tokio::time::timeout(Duration::from_secs(3), relay.shutdown()).await;
+            if let Some(guard) = armed {
+                guard.disarm();
+            }
             return 1;
         }
         // The open goes on, on its own task: the shutdown waits for it and closes its node.
         None => None,
     };
+    let armed = watchdog.map(|(deadline, cb)| ShutdownWatchdog::arm(deadline, cb));
     if let Some(heartbeat) = heartbeat {
         heartbeat.abort();
     }
     // A stuck close must not keep the container from stopping (JS: a 3 s kill timer). Only a
     // shutdown that hangs ends as a failure; a clean one exits 0.
-    match tokio::time::timeout(std::time::Duration::from_secs(3), relay.shutdown()).await {
+    let code = match tokio::time::timeout(Duration::from_secs(3), relay.shutdown()).await {
         Ok(()) => 0,
         Err(_) => {
             log("relay shutdown timed out", json!({}));
             1
         }
+    };
+    if let Some(guard) = armed {
+        guard.disarm();
     }
+    code
 }
 
 /// `bin/relay.js`'s guard-only branch: run the forwarder until a signal or the parent leaves.
@@ -2545,5 +2649,68 @@ mod tests {
         let recovered = relay_key_pair_seed(storage.path()).expect("recovered seed");
         assert!(crate::protocol::is_hex64(&recovered));
         assert_ne!(first, recovered);
+    }
+
+    #[test]
+    fn shutdown_watchdog_disarms_promptly_without_firing() {
+        let fired = Arc::new(AtomicBool::new(false));
+        let fired_flag = Arc::clone(&fired);
+        let start = Instant::now();
+        let watchdog = ShutdownWatchdog::arm(Duration::from_secs(5), move || {
+            fired_flag.store(true, Ordering::Release);
+        });
+        watchdog.disarm();
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "disarm must wake the OS thread immediately instead of sleeping for the deadline"
+        );
+        assert!(
+            !fired.load(Ordering::Acquire),
+            "disarmed watchdog must not fire its timeout callback"
+        );
+    }
+
+    #[test]
+    fn shutdown_watchdog_fires_when_tokio_runtime_is_completely_wedged() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("single-worker runtime");
+
+        let (wedged_tx, wedged_rx) = std::sync::mpsc::channel();
+        let (unblock_tx, unblock_rx) = std::sync::mpsc::channel::<()>();
+        let (fired_tx, fired_rx) = std::sync::mpsc::channel();
+
+        // Arm the OS-thread watchdog, then synchronously wedge the runtime's ONLY Tokio worker
+        // thread so even a 10 ms `tokio::time::timeout` cannot fire.
+        let watchdog = ShutdownWatchdog::arm(Duration::from_millis(120), move || {
+            let _ = fired_tx.send(Instant::now());
+        });
+
+        let rt_thread = std::thread::spawn(move || {
+            rt.block_on(async move {
+                let _ = tokio::time::timeout(Duration::from_millis(10), async move {
+                    let _ = wedged_tx.send(());
+                    let _ = unblock_rx.recv_timeout(Duration::from_secs(5));
+                })
+                .await;
+            });
+        });
+
+        wedged_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("tokio worker entered wedged state");
+
+        let fired_at = fired_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("OS-thread watchdog must fire even while Tokio runtime is completely wedged");
+        assert!(fired_at <= Instant::now());
+
+        let _ = unblock_tx.send(());
+        watchdog.disarm();
+        rt_thread
+            .join()
+            .expect("runtime thread exits after unblock");
     }
 }

@@ -64,17 +64,21 @@ function open (storage, mnemonic, channel, masterSeed = null) {
       const epochKeyHex = id.idVault.epochKey(channel.primaryKey, nextEpoch).toString('hex')
       return { epoch: nextEpoch, epochKey: epochKeyHex, accessUri: formatAccessUri(channel.primaryKey, nextEpoch, epochKeyHex) }
     },
+    // The view of `identity()` in the app's src/index.js; this channel is never a guest.
     identity: async () => {
+      const isGuest = Boolean(channel.isGuest)
       const ep = await channel.currentChannelEpoch()
       const role = await channel.localRole()
-      const access = id.epochAccess(ep, channel.primaryKey)
+      const access = isGuest ? null : id.epochAccess(ep, channel.primaryKey)
       return {
-        channel: channel.primaryKey,
+        channel: isGuest ? '' : channel.primaryKey,
+        founded: id.foundedKey() || '',
         writer: channel.channel.local.key.toString('hex'),
         role,
-        writable: Boolean(channel.channel.writable || role === 'owner'),
+        writable: !isGuest && Boolean(channel.channel.writable || role === 'owner'),
         ...id.vaultIdentityFields(),
-        writers: await channel.listWriters(),
+        guest: isGuest,
+        writers: isGuest ? [] : await channel.listWriters(),
         epoch: ep,
         ...(access ? { epochKey: access.epochKey, accessUri: access.accessUri } : {})
       }

@@ -26,7 +26,8 @@ use crate::node::Node;
 use crate::node::api::{
     AccountDeleteResult, AccountPutResult, AccountState, AccountSyncStatus, ApiServer,
     CacheCleared, Cast, CastFactory, CastOptions, CastStatus, Claim, Clock, DiscoveredSource,
-    Epoch, FollowedSource, Identity, LanFactory, NodeFactory, OkResult, OpenUri, PairApproveResult,
+    EnsuredVault, Epoch, FollowedSource, Identity, LanFactory, MigrateOptions, MigrateResult,
+    NodeFactory, OkResult, OpenUri, PairAcceptOptions, PairAcceptResult, PairApproveResult,
     PairDenyResult, PairJoinOptions, PairJoinResult, PairStartOptions, PairStatus, PublicVaultSlot,
     ReceiverStart, Reciprocity, RecoveryPhrase, Rename, Revoke, Route, Routes, Source, SourceSpec,
     Status, Swarm, VaultRemoveSlotResult, VaultSealPendingResult, VaultSetupResult, VaultStatus,
@@ -50,6 +51,18 @@ const UPDATE_SLOW_MS: u64 = 1_500;
 const UPDATE_FAST_MS: u64 = 200;
 /// A change this soon after the last event was part of the same burst.
 const UPDATE_QUIET_MS: u64 = 3_000;
+
+/// Returns `false` only when metadata confirms the path is genuinely absent (`NotFound`),
+/// retaining non-`NotFound` I/O errors (e.g. `ENOTDIR`, `PermissionDenied`) so migration surfaces
+/// them and blocks premature source cleanup.
+fn legacy_path_may_exist(path: &std::path::Path) -> bool {
+    match std::fs::metadata(path) {
+        Ok(_) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => true,
+    }
+}
+
 /// Leave room for memtables, metadata and simultaneous old/new blobs during GC.
 fn receiver_memory_bytes(meminfo: &str) -> u64 {
     let kib = |key: &str| {
@@ -114,6 +127,7 @@ pub struct StartRequest {
     pub vault_key: Option<String>,
     pub master_seed: Option<String>,
     pub use_receiver_key: Option<Value>,
+    /// A throwaway channel that saves no seed (a TV before it links).
     pub guest: Option<Value>,
     pub peer_storage: Option<String>,
     #[serde(alias = "legacyExternalDirs")]
@@ -199,11 +213,39 @@ pub struct AccountDeleteRequest {
     pub key: String,
 }
 
-/// `pairApprove` and `pairDeny`.
+/// `pairApprove` and `pairDeny`; `reason` is the deny reason (`denied`).
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct PairRequestIdRequest {
     pub request_id: String,
+    pub reason: Option<String>,
+}
+
+/// `pairCancel`: the reason both screens show (`cancelled`).
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PairCancelRequest {
+    pub reason: Option<String>,
+}
+
+/// `migrateLocalLibrary`: extra legacy folders; `cleanupGhosts` and `force` are read as JS
+/// truthiness, and an absent `cleanupGhosts` is `true`.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct MigrateLocalLibraryRequest {
+    pub legacy_dirs: Vec<String>,
+    pub cleanup_ghosts: Value,
+    pub force: Value,
+}
+
+impl Default for MigrateLocalLibraryRequest {
+    fn default() -> Self {
+        Self {
+            legacy_dirs: Vec::new(),
+            cleanup_ghosts: Value::Bool(true),
+            force: Value::Bool(false),
+        }
+    }
 }
 
 /// `generateRecoveryPhrase`.
@@ -269,6 +311,7 @@ pub struct ReceiverStartRequest {
     pub settings: Option<Value>,
     pub vault_key: Option<String>,
     pub master_seed: Option<String>,
+    pub guest: Option<Value>,
 }
 
 /// `registerExternalLegacyDirs`: notifies the live app of newly available legacy storage paths
@@ -397,6 +440,13 @@ pub struct CastPairReply {
 // --------------------------------------------------------------------------------------------
 // State
 
+/// Completed guest-receiver QR link handoff awaiting migration into its matched destination channel.
+#[derive(Clone, Debug)]
+struct PendingGuestHandoff {
+    source_dir: String,
+    channel_key: String,
+}
+
 /// State the adapters reach back into while the app is inside an adapter call.
 struct Shared<N: Node, A> {
     node: Mutex<Option<Arc<N>>>,
@@ -404,6 +454,10 @@ struct Shared<N: Node, A> {
     cast: Mutex<Option<Arc<dyn Cast>>>,
     suspended: AtomicBool,
     live_ip: Mutex<Option<String>>,
+    /// Peer store currently serving an active guest receiver (`receiverStart({ guest: true })`).
+    guest_receiver_storage: Mutex<Option<String>>,
+    /// Guest receiver store bound to the channel key produced by a committed QR link.
+    pending_guest_handoff: Mutex<Option<PendingGuestHandoff>>,
 }
 
 pub struct App<N, F, C, L, A, K>
@@ -430,6 +484,7 @@ where
     cast_peer_storage: Option<String>,
     legacy_external_storage_dirs: Vec<String>,
     last_external_migration_error: Option<String>,
+    migrate_task: Option<tokio::task::JoinHandle<()>>,
     node_owner: Option<Owner>,
     current_storage_dir: Option<String>,
     api_url: Option<String>,
@@ -478,6 +533,8 @@ where
             cast: Mutex::new(None),
             suspended: AtomicBool::new(false),
             live_ip: Mutex::new(None),
+            guest_receiver_storage: Mutex::new(None),
+            pending_guest_handoff: Mutex::new(None),
         });
         let mut app = Self {
             factory,
@@ -495,6 +552,7 @@ where
             cast_peer_storage: None,
             legacy_external_storage_dirs: Vec::new(),
             last_external_migration_error: None,
+            migrate_task: None,
             node_owner: None,
             current_storage_dir: None,
             api_url: None,
@@ -885,9 +943,43 @@ where
         let mut on_pair = node.on_pair_change();
         tokio::spawn(async move {
             while on_pair.changed().await.is_ok() {
-                let pair = pair_node.pair_status().await;
+                let pair = Box::new(pair_node.pair_status().await);
                 if pair_events.send(AppEvent::Pair { pair }).is_err() {
                     return;
+                }
+            }
+        });
+        let pair_event_events = self.events.clone();
+        let pair_event_shared = Arc::clone(&self.shared);
+        let mut on_pair_event = node.on_pair_event();
+        tokio::spawn(async move {
+            loop {
+                match on_pair_event.recv().await {
+                    Ok(pair_event) => {
+                        if pair_event.get("type").and_then(Value::as_str) == Some("linked")
+                            && let Some(channel_key) = pair_event
+                                .get("channelKey")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|key| protocol::is_hex64(key))
+                            && let Some(source_dir) =
+                                lock(&pair_event_shared.guest_receiver_storage).clone()
+                        {
+                            *lock(&pair_event_shared.pending_guest_handoff) =
+                                Some(PendingGuestHandoff {
+                                    source_dir,
+                                    channel_key: channel_key.to_lowercase(),
+                                });
+                        }
+                        if pair_event_events
+                            .send(AppEvent::PairEvent { pair_event })
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
                 }
             }
         });
@@ -1060,12 +1152,16 @@ where
         // on a 4K film against a 1.5 GB budget, while the disk store held 323–325 MB and played the
         // same (2026-11-21). `memoryCacheBytes` still caps each cast's read-ahead window from the
         // memory budget.
+        let guest = request
+            .and_then(|req| req.guest.as_ref())
+            .is_some_and(app_settings::js_truthy);
         let mut options = json!({
             "storage": peer_dir, "worklet": true, "storageWal": false,
             "streamServer": self.stream_server,
             "memoryCacheBytes": live_bytes,
             "masterSeed": master_seed,
             "vaultKey": vault_key,
+            "guest": guest,
         });
         if let Some(obj) = options.as_object_mut() {
             if let Some(key_pair) = key_pair {
@@ -1094,6 +1190,12 @@ where
             .create(options)
             .await
             .map_err(|error| error.to_string())?;
+        if guest && node.status().await.guest {
+            *lock(&self.shared.guest_receiver_storage) = Some(peer_dir.clone());
+        } else {
+            *lock(&self.shared.guest_receiver_storage) = None;
+            *lock(&self.shared.pending_guest_handoff) = None;
+        }
         self.attach_node(node.clone(), Owner::Receiver).await;
         self.current_storage_dir = (!peer_dir.is_empty()).then_some(peer_dir);
         let cache_max_bytes = node_opts
@@ -1153,6 +1255,9 @@ where
 
     /// The old swarm's listener goes first: closing it fires an update per connection.
     async fn close_worker(&mut self) {
+        if let Some(task) = self.migrate_task.take() {
+            task.abort();
+        }
         let update_timer = self.update_timer.take();
         self.cancel(update_timer);
         let node = self.node();
@@ -1340,16 +1445,170 @@ where
         self.attach_node(node.clone(), Owner::App).await;
         self.current_storage_dir = (!options.storage.is_empty()).then(|| options.storage.clone());
         let vault = node.vault_status().await;
-        self.send(AppEvent::Vault { vault });
+        self.send(AppEvent::Vault {
+            vault: vault.clone(),
+        });
         node.set_cache_max_bytes(options.cache_max_gb * 1e9).await;
         self.lan_wanted = options.lan;
         self.move_lan().await;
         self.start_loopback_api(node.clone(), true).await?;
+        self.reconcile_post_start_migration(
+            &node,
+            &options.storage,
+            guest,
+            options.tracker.is_some(),
+            &vault,
+        )
+        .await;
         let discovered = node
             .discovered_sources()
             .await
             .map_err(|error| error.to_string())?;
         Ok(self.report(discovered).await)
+    }
+
+    async fn reconcile_post_start_migration(
+        &mut self,
+        node: &Arc<N>,
+        storage: &str,
+        guest: bool,
+        has_tracker: bool,
+        vault: &VaultStatus,
+    ) {
+        if let Some(prev) = self.migrate_task.take() {
+            prev.abort();
+        }
+        *lock(&self.shared.guest_receiver_storage) = None;
+        let handoff = lock(&self.shared.pending_guest_handoff).take();
+        if guest {
+            return;
+        }
+        let dest_channel = {
+            let ch = node.status().await.channel;
+            if ch.is_empty() {
+                vault.channel_key.clone()
+            } else {
+                ch
+            }
+        };
+        let matched_handoff = handoff.filter(|h| h.channel_key == dest_channel);
+        if vault.locked {
+            if let Some(matched) = matched_handoff {
+                // Keep a matching handoff across a locked destination start so post-unlock
+                // `migrateLocalLibrary` (and any restart) still sees the guest receiver store.
+                *lock(&self.shared.pending_guest_handoff) = Some(matched);
+            }
+            return;
+        }
+        let auto_dirs = self.start_auto_migrate_dirs(
+            storage,
+            has_tracker,
+            matched_handoff.as_ref().map(|h| h.source_dir.as_str()),
+        );
+        if let Some(matched) = matched_handoff {
+            // Keep the matched handoff available if the caller invokes `migrateLocalLibrary`
+            // directly before the 1.5 s background task runs.
+            *lock(&self.shared.pending_guest_handoff) = Some(matched);
+        }
+        self.schedule_auto_migrate(node, auto_dirs);
+    }
+
+    fn schedule_auto_migrate(&mut self, node: &Arc<N>, auto_dirs: Vec<String>) {
+        if auto_dirs.is_empty() {
+            return;
+        }
+        if let Some(prev) = self.migrate_task.take() {
+            prev.abort();
+        }
+        let shared = Arc::clone(&self.shared);
+        let running_node = Arc::clone(node);
+        let changes = self.changes.clone();
+        self.migrate_task = Some(tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+            let mut onchange = running_node.onchange();
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+            loop {
+                let still_current = lock(&shared.node)
+                    .as_ref()
+                    .is_some_and(|cur| Arc::ptr_eq(cur, &running_node));
+                if !still_current || running_node.closing() {
+                    return;
+                }
+                match running_node
+                    .migrate_local_library(MigrateOptions {
+                        legacy_dirs: auto_dirs.clone(),
+                        cleanup_ghosts: true,
+                        force: false,
+                    })
+                    .await
+                {
+                    Ok(res) => {
+                        if res.migrated > 0 || !res.cleaned_sources.is_empty() {
+                            let _ = changes.send(());
+                        }
+                    }
+                    Err(error) => {
+                        crate::relay::log(
+                            "library-migration failed",
+                            json!({ "error": error, "legacyDirs": auto_dirs }),
+                        );
+                    }
+                }
+                let primary = running_node.status().await.channel;
+                let marker = format!(".migrated-to-{}", primary.get(..16).unwrap_or(&primary));
+                let pending = !primary.is_empty()
+                    && auto_dirs.iter().any(|dir| {
+                        let path = std::path::Path::new(dir);
+                        let store_may_exist = legacy_path_may_exist(&path.join("corestore"));
+                        let marked = std::fs::metadata(path.join(&marker)).is_ok();
+                        store_may_exist && !marked
+                    });
+                if !pending {
+                    return;
+                }
+                let Some(rem) = deadline.checked_duration_since(tokio::time::Instant::now()) else {
+                    return;
+                };
+                match tokio::time::timeout(rem, onchange.changed()).await {
+                    Ok(Ok(())) => {}
+                    _ => return,
+                }
+            }
+        }));
+    }
+
+    /// Distinct legacy stores eligible for automatic post-start migration (`worklet/worker.js`
+    /// plus a distinct guest receiver store only when a QR link handed off into this channel).
+    fn start_auto_migrate_dirs(
+        &self,
+        storage: &str,
+        has_tracker: bool,
+        matched_guest_handoff_dir: Option<&str>,
+    ) -> Vec<String> {
+        let mut dirs = Vec::new();
+        let mut push_dir = |candidate: String| {
+            if !candidate.is_empty()
+                && candidate != storage
+                && !dirs.contains(&candidate)
+                && legacy_path_may_exist(&std::path::Path::new(&candidate).join("corestore"))
+            {
+                dirs.push(candidate);
+            }
+        };
+        if has_tracker
+            && let (Some(trackers_dir), Some(default_folder)) = (
+                self.last_trackers_dir.as_deref(),
+                self.last_default_folder
+                    .as_deref()
+                    .filter(|folder| *folder != "."),
+            )
+        {
+            push_dir(app_settings::join(trackers_dir, default_folder));
+        }
+        if let Some(recv) = matched_guest_handoff_dir {
+            push_dir(recv.to_owned());
+        }
+        dirs
     }
 
     /// `normalizeSettings`: the settings form as `settings.json` stores it.
@@ -1514,6 +1773,14 @@ where
             .map_err(|error| error.to_string())
     }
 
+    /// `ensureVault`: an identity with no vault on disk (a guest) gets one.
+    pub async fn ensure_vault(&mut self) -> Result<EnsuredVault, String> {
+        let node = self.current()?;
+        let res = node.ensure_vault().await.map_err(String::from)?;
+        self.update();
+        Ok(res)
+    }
+
     /// `vaultStatus`.
     pub async fn vault_status(&mut self) -> Result<VaultStatus, String> {
         let node = self.current()?;
@@ -1623,13 +1890,14 @@ where
     /// `pairStart`.
     pub async fn pair_start(&mut self, request: PairStartOptions) -> Result<PairStatus, String> {
         let node = self.current()?;
-        node.pair_start(request).await
+        node.pair_start(request).await.map_err(String::from)
     }
 
     /// `pairCancel`.
-    pub async fn pair_cancel(&mut self) -> Result<PairStatus, String> {
+    pub async fn pair_cancel(&mut self, request: PairCancelRequest) -> Result<PairStatus, String> {
         let node = self.current()?;
-        Ok(node.pair_cancel().await)
+        let reason = request.reason.as_deref().unwrap_or("cancelled");
+        Ok(node.pair_cancel(reason).await)
     }
 
     /// `pairStatus`.
@@ -1644,7 +1912,9 @@ where
         request: PairRequestIdRequest,
     ) -> Result<PairApproveResult, String> {
         let node = self.current()?;
-        node.pair_approve(&request.request_id).await
+        node.pair_approve(&request.request_id)
+            .await
+            .map_err(String::from)
     }
 
     /// `pairDeny`.
@@ -1653,13 +1923,64 @@ where
         request: PairRequestIdRequest,
     ) -> Result<PairDenyResult, String> {
         let node = self.current()?;
-        node.pair_deny(&request.request_id).await
+        let reason = request.reason.as_deref().unwrap_or("denied");
+        node.pair_deny(&request.request_id, reason)
+            .await
+            .map_err(String::from)
     }
 
     /// `pairJoin`.
     pub async fn pair_join(&mut self, request: PairJoinOptions) -> Result<PairJoinResult, String> {
         let node = self.current()?;
         node.pair_join(request).await
+    }
+
+    /// `pairAccept`: the phone read the TV's candidate QR.
+    pub async fn pair_accept(
+        &mut self,
+        request: PairAcceptOptions,
+    ) -> Result<PairAcceptResult, String> {
+        let node = self.current()?;
+        node.pair_accept(request).await.map_err(String::from)
+    }
+
+    /// `migrateLocalLibrary`, with `defaultLegacyDirs(lastTrackersDir, lastDefaultFolder, legacyDirs)`.
+    pub async fn migrate_local_library(
+        &mut self,
+        request: MigrateLocalLibraryRequest,
+    ) -> Result<MigrateResult, String> {
+        let node = self.current()?;
+        let mut legacy_dirs = request.legacy_dirs;
+        if let Some(trackers_dir) = self.last_trackers_dir.as_deref() {
+            if let Some(folder) = self
+                .last_default_folder
+                .as_deref()
+                .filter(|folder| *folder != ".")
+            {
+                legacy_dirs.push(app_settings::join(trackers_dir, folder));
+            }
+            for folder in ["default", "channels-v2", "linked"] {
+                legacy_dirs.push(app_settings::join(trackers_dir, folder));
+            }
+        }
+        let channel = node.status().await.channel;
+        if let Some(handoff) = lock(&self.shared.pending_guest_handoff).clone()
+            && !channel.is_empty()
+            && handoff.channel_key == channel
+        {
+            legacy_dirs.push(handoff.source_dir);
+        }
+        let res = node
+            .migrate_local_library(MigrateOptions {
+                legacy_dirs,
+                cleanup_ghosts: app_settings::js_truthy(&request.cleanup_ghosts),
+                force: app_settings::js_truthy(&request.force),
+            })
+            .await?;
+        if res.migrated > 0 || !res.cleaned_sources.is_empty() {
+            self.update();
+        }
+        Ok(res)
     }
 
     /// `generateRecoveryPhrase`: generates a show-once 12/24-word recovery phrase without storing it.
@@ -1971,6 +2292,7 @@ pub(crate) fn idle_status() -> Status {
         up_bps: zero(),
     };
     Status {
+        guest: false,
         tracker: String::new(),
         channel: String::new(),
         writer: String::new(),
@@ -2853,6 +3175,7 @@ mod suspend_tests {
                             settings: Some(json!({ "lanDiscovery": false })),
                             vault_key: None,
                             master_seed: None,
+                            guest: None,
                         })
                         .await?;
                     let st = app.status().await?;
@@ -3141,6 +3464,241 @@ mod suspend_tests {
         // Legacy source file remains intact.
         let legacy = crate::external::store::ExternalStore::open(&usb_dir).get();
         assert_eq!(legacy.debrid[0].api_key, "tb-keep-source");
+        host.shutdown();
+    }
+
+    /// Unrelated starts (unlocked or locked) must neither queue a delayed migration task for a
+    /// prior guest handoff nor retain it, while a locked start for the matching destination channel
+    /// keeps the handoff for post-unlock migration without scheduling a task while locked.
+    #[test]
+    fn start_handoff_scoping_clears_unrelated_and_preserves_locked_matching() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cast_dir = dir.path().join("cast");
+        let receiver_dir = dir.path().join("receiver");
+        let trackers_a = dir.path().join("trackers-a");
+        let trackers_b = dir.path().join("trackers-b");
+        std::fs::create_dir_all(&cast_dir).expect("create cast dir");
+        std::fs::create_dir_all(receiver_dir.join("corestore")).expect("create receiver corestore");
+        std::fs::create_dir_all(&trackers_a).expect("create trackers-a");
+        std::fs::create_dir_all(&trackers_b).expect("create trackers-b");
+
+        let acct_a = crate::mnemonic::derive_identity(
+            "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+        )
+        .expect("derive account A");
+        let acct_b =
+            crate::mnemonic::derive_identity("zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo wrong")
+                .expect("derive account B");
+        let recv_str = receiver_dir.display().to_string();
+        let host = Arc::new(AppHost::spawn(Some(cast_dir.display().to_string())).expect("spawn"));
+
+        // 1) Set up locked vaults for Account A and Account B in distinct tracker dirs.
+        let trackers_a_str = trackers_a.display().to_string();
+        let trackers_b_str = trackers_b.display().to_string();
+        let seed_a = acct_a.master_seed_hex();
+        let seed_b = acct_b.master_seed_hex();
+        done(&call(
+            &host,
+            Box::new(move |app| {
+                Box::pin(async move {
+                    app.start(StartRequest {
+                        trackers_dir: Some(trackers_a_str),
+                        default_folder: Some("default".to_owned()),
+                        master_seed: Some(seed_a.clone()),
+                        settings: json!({
+                            "masterSeed": seed_a,
+                            "lanDiscovery": false,
+                            "bootstrap": ["127.0.0.1:9"]
+                        }),
+                        ..StartRequest::default()
+                    })
+                    .await?;
+                    app.vault_setup(json!({ "passphrase": "pw-a", "iterations": 10_000 }))
+                        .await?;
+                    app.start(StartRequest {
+                        trackers_dir: Some(trackers_b_str),
+                        default_folder: Some("default".to_owned()),
+                        master_seed: Some(seed_b.clone()),
+                        settings: json!({
+                            "masterSeed": seed_b,
+                            "lanDiscovery": false,
+                            "bootstrap": ["127.0.0.1:9"]
+                        }),
+                        ..StartRequest::default()
+                    })
+                    .await?;
+                    app.vault_setup(json!({ "passphrase": "pw-b", "iterations": 10_000 }))
+                        .await?;
+                    Ok(())
+                })
+            }),
+        ))
+        .expect("setup locked vaults");
+
+        // 2) Unlocked unrelated start (Account B) with pending handoff for Account A: must clear
+        // handoff and must NOT queue any delayed background migration task.
+        let trackers_b_str = trackers_b.display().to_string();
+        let seed_b = acct_b.master_seed_hex();
+        let recv_for_b = recv_str.clone();
+        let ch_a = acct_a.channel_key.clone();
+        let (task_b_unlocked, handoff_b_unlocked) = done(&call(
+            &host,
+            Box::new(move |app| {
+                Box::pin(async move {
+                    *lock(&app.shared.pending_guest_handoff) = Some(PendingGuestHandoff {
+                        source_dir: recv_for_b,
+                        channel_key: ch_a,
+                    });
+                    app.start(StartRequest {
+                        trackers_dir: Some(trackers_b_str),
+                        default_folder: Some("default".to_owned()),
+                        master_seed: Some(seed_b.clone()),
+                        settings: json!({
+                            "masterSeed": seed_b,
+                            "lanDiscovery": false,
+                            "bootstrap": ["127.0.0.1:9"]
+                        }),
+                        ..StartRequest::default()
+                    })
+                    .await?;
+                    Ok((
+                        app.migrate_task.is_some(),
+                        lock(&app.shared.pending_guest_handoff).clone(),
+                    ))
+                })
+            }),
+        ))
+        .expect("unrelated unlocked start");
+        assert!(
+            !task_b_unlocked,
+            "unrelated start must not queue a delayed migration task"
+        );
+        assert!(
+            handoff_b_unlocked.is_none(),
+            "unrelated start must clear pending guest handoff"
+        );
+
+        // 3) Locked matching start (Account A) with pending handoff for Account A: must NOT queue
+        // a migration task while locked, AND must preserve the matching handoff.
+        let trackers_a_str = trackers_a.display().to_string();
+        let recv_for_a = recv_str.clone();
+        let ch_a = acct_a.channel_key.clone();
+        let (locked_a, task_a_locked, handoff_a_locked) = done(&call(
+            &host,
+            Box::new(move |app| {
+                Box::pin(async move {
+                    *lock(&app.shared.pending_guest_handoff) = Some(PendingGuestHandoff {
+                        source_dir: recv_for_a,
+                        channel_key: ch_a,
+                    });
+                    app.start(StartRequest {
+                        trackers_dir: Some(trackers_a_str),
+                        default_folder: Some("default".to_owned()),
+                        settings: json!({
+                            "lanDiscovery": false,
+                            "bootstrap": ["127.0.0.1:9"]
+                        }),
+                        ..StartRequest::default()
+                    })
+                    .await?;
+                    let locked = app.vault_status().await?.locked;
+                    Ok((
+                        locked,
+                        app.migrate_task.is_some(),
+                        lock(&app.shared.pending_guest_handoff).clone(),
+                    ))
+                })
+            }),
+        ))
+        .expect("matching locked start");
+        assert!(locked_a, "Account A destination vault must start locked");
+        assert!(
+            !task_a_locked,
+            "locked destination start must not queue background migration"
+        );
+        let kept = handoff_a_locked.expect("matching locked start must preserve handoff");
+        assert_eq!(kept.source_dir, recv_str);
+        assert_eq!(kept.channel_key, acct_a.channel_key);
+
+        // 4) Locked UNRELATED start (Account B) while Account A's handoff is pending: must clear
+        // the handoff so it cannot leak into Account B after unlock.
+        let trackers_b_str = trackers_b.display().to_string();
+        let (locked_b, task_b_locked, handoff_b_locked) = done(&call(
+            &host,
+            Box::new(move |app| {
+                Box::pin(async move {
+                    app.start(StartRequest {
+                        trackers_dir: Some(trackers_b_str),
+                        default_folder: Some("default".to_owned()),
+                        settings: json!({
+                            "lanDiscovery": false,
+                            "bootstrap": ["127.0.0.1:9"]
+                        }),
+                        ..StartRequest::default()
+                    })
+                    .await?;
+                    let locked = app.vault_status().await?.locked;
+                    Ok((
+                        locked,
+                        app.migrate_task.is_some(),
+                        lock(&app.shared.pending_guest_handoff).clone(),
+                    ))
+                })
+            }),
+        ))
+        .expect("unrelated locked start");
+        assert!(locked_b, "Account B destination vault must start locked");
+        assert!(!task_b_locked);
+        assert!(
+            handoff_b_locked.is_none(),
+            "unrelated locked start must not preserve Account A's handoff"
+        );
+
+        host.shutdown();
+    }
+
+    /// `start_auto_migrate_dirs` must skip paths whose metadata returns `NotFound` while retaining
+    /// paths whose metadata fails with a non-`NotFound` I/O error (`ENOTDIR`) so migration blocks
+    /// premature source cleanup and reports the failure.
+    #[test]
+    fn start_auto_migrate_dirs_retains_unreadable_metadata_path_and_skips_missing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cast_dir = dir.path().join("cast");
+        let current_dir = dir.path().join("current");
+        let missing_dir = dir.path().join("absent-legacy");
+        let blocker_file = dir.path().join("not-a-directory");
+        std::fs::create_dir_all(&cast_dir).expect("create cast dir");
+        std::fs::create_dir_all(&current_dir).expect("create current dir");
+        std::fs::write(&blocker_file, b"file").expect("write blocker file");
+        let unreadable_dir = blocker_file.join("legacy-store");
+
+        let host = Arc::new(AppHost::spawn(Some(cast_dir.display().to_string())).expect("spawn"));
+        let current_str = current_dir.display().to_string();
+        let missing_str = missing_dir.display().to_string();
+        let unreadable_str = unreadable_dir.display().to_string();
+        let (for_missing, for_unreadable) = done(&call(
+            &host,
+            Box::new(move |app| {
+                Box::pin(async move {
+                    let for_missing =
+                        app.start_auto_migrate_dirs(&current_str, false, Some(&missing_str));
+                    let for_unreadable =
+                        app.start_auto_migrate_dirs(&current_str, false, Some(&unreadable_str));
+                    Ok((for_missing, for_unreadable))
+                })
+            }),
+        ))
+        .expect("start_auto_migrate_dirs check");
+
+        assert!(
+            for_missing.is_empty(),
+            "genuinely absent path should be skipped: {for_missing:?}"
+        );
+        assert_eq!(
+            for_unreadable,
+            vec![unreadable_dir.display().to_string()],
+            "non-NotFound metadata error path must be retained for migration error gating"
+        );
         host.shutdown();
     }
 

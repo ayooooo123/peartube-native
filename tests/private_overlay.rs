@@ -9,7 +9,7 @@
 //! L4 fork branch that provides `createServer`/`listen`, `createRawStream`/`connectRawStream` and
 //! `suspend`/`resume` on the handle; see the comment on that test.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
@@ -1488,6 +1488,211 @@ async fn guards_and_swarms_rendezvous_and_exchange_bytes() {
     assert_eq!(swarm_a.private_routing().status(), RoutingState::Destroyed);
 }
 
+/// The app's topic sessions (`swarm.join(topic, { server, client })`): a server session puts the
+/// node's card in the topic's rendezvous slot, and a client session finds it there and dials it,
+/// with no connection and no source between the two swarms before. A client session registers
+/// nothing, and the server session's destroy takes its slot back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn topic_sessions_meet_with_no_prior_connection() {
+    let net = FakeNet::new();
+    let guard_a = create_private_guard(net.node().as_dht(), guard_options(1))
+        .await
+        .expect("guard a");
+    let guard_b = create_private_guard(net.node().as_dht(), guard_options(2))
+        .await
+        .expect("guard b");
+    let rendezvous_topics =
+        || guard_a.stats().rendezvous_topics + guard_b.stats().rendezvous_topics;
+
+    let (tx_server, _rx_server) = mpsc::unbounded_channel();
+    let (tx_client, mut rx_client) = mpsc::unbounded_channel();
+    let server = create_private_swarm(
+        net.node().as_dht(),
+        SwarmOptions {
+            key_pair: Some(key(5)),
+            allow_loopback: Some(true),
+            on_connection: Some(Arc::new(move |connection: NoiseConnection| {
+                let _ = tx_server.send(connection);
+            })),
+            ..SwarmOptions::default()
+        },
+    );
+    let client = create_private_swarm(
+        net.node().as_dht(),
+        SwarmOptions {
+            key_pair: Some(key(6)),
+            allow_loopback: Some(true),
+            on_connection: Some(Arc::new(move |connection: NoiseConnection| {
+                let _ = tx_client.send(connection);
+            })),
+            ..SwarmOptions::default()
+        },
+    );
+    let topic = [0x42; 32];
+
+    let looking = client.join(topic, false, true);
+    assert!(looking.is_client() && !looking.is_server());
+    eventually("the client swarm ready", Duration::from_secs(15), || {
+        matches!(client.private_routing().status(), RoutingState::Ready)
+    })
+    .await;
+    looking.refresh().await;
+    assert_eq!(rendezvous_topics(), 0, "a client session registers nothing");
+    assert_eq!(client.connection_count() + server.connection_count(), 0);
+
+    let serving = server.join(topic, true, false);
+    let handle = server.status(topic).expect("the joined topic's handle");
+    assert!(handle.is_server && !handle.is_client);
+    eventually(
+        "the topic's slot at a guard",
+        Duration::from_secs(15),
+        || rendezvous_topics() == 1,
+    )
+    .await;
+    eventually(
+        "the client's connection to the server",
+        Duration::from_secs(20),
+        || client.connection_count() == 1 && server.connection_count() == 1,
+    )
+    .await;
+    let found = tokio::time::timeout(Duration::from_secs(5), rx_client.recv())
+        .await
+        .expect("the client's connection")
+        .expect("connection channel");
+    assert_eq!(found.remote_public_key, key(5).public_key);
+    assert!(found.is_initiator);
+    assert!(found.topics.contains(&topic), "{:?}", found.topics);
+
+    serving.destroy();
+    assert!(server.status(topic).is_none());
+    eventually("the slot taken back", Duration::from_secs(10), || {
+        rendezvous_topics() == 0
+    })
+    .await;
+    looking.destroy();
+    assert!(client.status(topic).is_none());
+    server.destroy().await;
+    client.destroy().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn last_server_drop_and_rejoin_while_client_remains_keeps_topic_registered() {
+    let net = FakeNet::new();
+    let (guard_a, guard_b, _servers) = two_scripted_guards(&net, [1, 2], false).await;
+    let server = endpoint_swarm(&net, 15);
+    eventually(
+        "server swarm reaches Ready",
+        Duration::from_secs(15),
+        || matches!(server.private_routing().status(), RoutingState::Ready),
+    )
+    .await;
+
+    let topic = [0x67; 32];
+    // Hold the first RV_REGISTER reply at both guards so we force the drop + rejoin window
+    // while `ensure_guards_and_publish` is awaiting the first server's registration RPC.
+    guard_a.hold_rv_register.store(true, Ordering::SeqCst);
+    guard_b.hold_rv_register.store(true, Ordering::SeqCst);
+
+    // Client session holds the shared TopicEntry alive across server drop + rejoin.
+    let client_hold = server.join(topic, false, true);
+    let first_server = server.join(topic, true, false);
+    eventually(
+        "first server RV_REGISTER held at a guard",
+        Duration::from_secs(15),
+        || {
+            guard_a.rv_register_waiting.load(Ordering::SeqCst)
+                + guard_b.rv_register_waiting.load(Ordering::SeqCst)
+                == 1
+        },
+    )
+    .await;
+    let first_reg = guard_a
+        .rv_registered
+        .lock()
+        .unwrap()
+        .first()
+        .copied()
+        .or_else(|| guard_b.rv_registered.lock().unwrap().first().copied())
+        .expect("first RV_REGISTER recorded");
+
+    // Inside the held window, drop the last server and rejoin immediately while client_hold stays.
+    first_server.destroy();
+    let replacement = server.join(topic, true, false);
+
+    // Release the held reply WITHOUT calling `refresh()` so the production publish queue itself
+    // must unregister the stale slot and publish the replacement slot.
+    guard_a.hold_rv_register.store(false, Ordering::SeqCst);
+    guard_b.hold_rv_register.store(false, Ordering::SeqCst);
+
+    let all_registered = || {
+        let mut out = guard_a.rv_registered.lock().unwrap().clone();
+        out.extend(guard_b.rv_registered.lock().unwrap().iter().copied());
+        out
+    };
+    let all_unregistered = || {
+        let mut out = guard_a.rv_unregistered.lock().unwrap().clone();
+        out.extend(guard_b.rv_unregistered.lock().unwrap().iter().copied());
+        out
+    };
+    let live_slots = || {
+        let mut out: HashSet<([u8; 32], [u8; 16])> =
+            guard_a.rv_slots.lock().unwrap().iter().copied().collect();
+        out.extend(guard_b.rv_slots.lock().unwrap().iter().copied());
+        out
+    };
+
+    eventually(
+        "replacement server slot published and stale slot unregistered without refresh()",
+        Duration::from_secs(15),
+        || {
+            let regs = all_registered();
+            let unregs = all_unregistered();
+            let live = live_slots();
+            regs.len() >= 2
+                && unregs.contains(&first_reg)
+                && regs
+                    .iter()
+                    .any(|reg| *reg != first_reg && live.contains(reg))
+        },
+    )
+    .await;
+
+    let regs = all_registered();
+    let replacement_reg = regs
+        .into_iter()
+        .find(|reg| *reg != first_reg)
+        .expect("replacement registration with distinct slot_id");
+    assert_ne!(
+        replacement_reg.1, first_reg.1,
+        "rejoined server must use a distinct slot_id"
+    );
+    assert!(
+        !all_unregistered().contains(&replacement_reg),
+        "stale teardown must never unregister the replacement slot"
+    );
+    assert!(
+        live_slots().contains(&replacement_reg),
+        "replacement slot must remain registered at the guard"
+    );
+    let handle = server.status(topic).expect("topic remains tracked");
+    assert!(handle.is_server && handle.is_client);
+
+    // Dropping the replacement server while client_hold remains must unregister the replacement slot.
+    replacement.destroy();
+    let after_drop = server.status(topic).expect("client_hold keeps entry");
+    assert!(!after_drop.is_server && after_drop.is_client);
+    eventually(
+        "replacement slot unregistered after final server drop",
+        Duration::from_secs(10),
+        || live_slots().is_empty(),
+    )
+    .await;
+
+    client_hold.destroy();
+    assert!(server.status(topic).is_none());
+    server.destroy().await;
+}
+
 // ── the guard channel, typed, against the real serving guard ─────────────────────────────────
 
 static GUARD_SPEC: Spec = Spec {
@@ -2857,8 +3062,13 @@ struct Script {
     refuse: AtomicBool,
     hold_puts: AtomicBool,
     puts_waiting: AtomicUsize,
+    hold_rv_register: AtomicBool,
+    rv_register_waiting: AtomicUsize,
     hellos: AtomicUsize,
     dial_opens: Mutex<Vec<GuardDial>>,
+    rv_registered: Mutex<Vec<([u8; 32], [u8; 16])>>,
+    rv_unregistered: Mutex<Vec<([u8; 32], [u8; 16])>>,
+    rv_slots: Mutex<HashSet<([u8; 32], [u8; 16])>>,
     token: Mutex<Option<[u8; 32]>>,
     record: Mutex<Option<GuardRecord>>,
     cards: Mutex<Vec<Bytes>>,
@@ -2881,6 +3091,7 @@ fn scripted(script: Arc<Script>) -> impl Fn(fake::FakeDht, Mux, Arc<dyn Connecti
     move |node: fake::FakeDht, mux: Mux, conn: Arc<dyn Connection>| {
         *script.node.lock().unwrap() = Some(node);
         let answering = Arc::clone(&script);
+        let events = Arc::clone(&script);
         let opened = Arc::clone(&script);
         let handlers = ControlHandlers {
             handled: (1 << op::HELLO)
@@ -2888,6 +3099,7 @@ fn scripted(script: Arc<Script>) -> impl Fn(fake::FakeDht, Mux, Arc<dyn Connecti
                 | (1 << op::PUT_MUTABLE)
                 | (1 << op::GET_MUTABLE)
                 | (1 << op::RV_REGISTER)
+                | (1 << op::RV_UNREGISTER)
                 | (1 << op::RV_LOOKUP)
                 | (1 << op::DIAL_OPEN),
             on_request: Some(Arc::new(move |op_index, body, _| {
@@ -2915,6 +3127,19 @@ fn scripted(script: Arc<Script>) -> impl Fn(fake::FakeDht, Mux, Arc<dyn Connecti
                             }
                             GuardAck { status: 1 }.into()
                         }
+                        (op::RV_REGISTER, Body::GuardRvRegister(reg)) => {
+                            let key = (reg.topic, reg.slot_id);
+                            script.rv_registered.lock().unwrap().push(key);
+                            script.rv_slots.lock().unwrap().insert(key);
+                            if script.hold_rv_register.load(Ordering::SeqCst) {
+                                script.rv_register_waiting.fetch_add(1, Ordering::SeqCst);
+                                while script.hold_rv_register.load(Ordering::SeqCst) {
+                                    tokio::time::sleep(Duration::from_millis(5)).await;
+                                }
+                                script.rv_register_waiting.fetch_sub(1, Ordering::SeqCst);
+                            }
+                            GuardAck { status: 1 }.into()
+                        }
                         (op::GET_MUTABLE, _) => GuardGetResult {
                             record: script.record.lock().unwrap().clone(),
                         }
@@ -2934,6 +3159,15 @@ fn scripted(script: Arc<Script>) -> impl Fn(fake::FakeDht, Mux, Arc<dyn Connecti
                         _ => GuardAck { status: 1 }.into(),
                     })
                 })
+            })),
+            on_event: Some(Arc::new(move |op_index, body, _| {
+                if op_index == op::RV_UNREGISTER
+                    && let Body::GuardRvSlot(slot) = body
+                {
+                    let key = (slot.topic, slot.slot_id);
+                    events.rv_unregistered.lock().unwrap().push(key);
+                    events.rv_slots.lock().unwrap().remove(&key);
+                }
             })),
             on_open: Some(Arc::new(move |control| {
                 opened.controls.lock().unwrap().push(control);

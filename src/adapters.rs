@@ -222,6 +222,7 @@ struct RunningApi {
     external: Arc<ExternalHost>,
     account_sync: tokio::task::JoinHandle<()>,
     vault_unlock: tokio::task::JoinHandle<()>,
+    pair_notify: tokio::task::JoinHandle<()>,
 }
 
 type LiveApiHook = Arc<dyn Fn(Option<Arc<Api<CoreNode>>>, Option<Arc<CoreNode>>) + Send + Sync>;
@@ -729,6 +730,9 @@ impl ApiServerTrait<CoreNode> for LoopbackApi {
             }
         });
         let mut unlock_rx = node.on_vault_unlock();
+        // `peer-api.js`: a pairing change or event tells the web UI to read the pair status again.
+        let mut pair_rx = node.on_pair_change();
+        let mut pair_event_rx = node.on_pair_event();
 
         let api_node = Arc::clone(&node);
         let api = Arc::new(Api::with_node(options, node));
@@ -763,6 +767,25 @@ impl ApiServerTrait<CoreNode> for LoopbackApi {
                 unlock_acquirer.kick();
             }
         });
+        // Started after the last step that can fail, as `vault_unlock` is.
+        let pair_slot = server_slot.clone();
+        let pair_notify = tokio::spawn(async move {
+            loop {
+                let open = tokio::select! {
+                    changed = pair_rx.changed() => changed.is_ok(),
+                    event = pair_event_rx.recv() => !matches!(
+                        event,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed)
+                    ),
+                };
+                if !open {
+                    return;
+                }
+                if let Some(server) = pair_slot.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                    server.notify("pair");
+                }
+            }
+        });
         *self
             .running
             .lock()
@@ -778,6 +801,7 @@ impl ApiServerTrait<CoreNode> for LoopbackApi {
             external,
             account_sync,
             vault_unlock,
+            pair_notify,
         });
         Ok(Some(url))
     }
@@ -857,6 +881,7 @@ impl ApiServerTrait<CoreNode> for LoopbackApi {
         if let Some(running) = running {
             running.account_sync.abort();
             running.vault_unlock.abort();
+            running.pair_notify.abort();
             let server = running
                 .server
                 .lock()

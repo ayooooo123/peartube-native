@@ -266,6 +266,11 @@ impl Catalog {
         }
     }
 
+    /// Reads the node's own channel snapshot (`primaryCache.entries`) under its lock.
+    pub fn with_primary_entries<R>(&self, read: impl FnOnce(&[Item]) -> R) -> R {
+        read(&lock(&self.primary).entries)
+    }
+
     /// Bounded B-tree range read for one title `id` on an awake channel view.
     async fn read_view_range(
         &self,

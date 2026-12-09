@@ -1479,6 +1479,37 @@ where
         Ok(())
     }
 
+    /// `adoptOwned(op)`: an announce of another channel in this store whose blob core this device
+    /// wrote becomes owned here, so it plays with no byte copied. `false` when the core is not a
+    /// written core of this store; an error when the core does not open, as the app's `ready()`
+    /// throws.
+    pub async fn adopt_owned(&self, entry: &Announce) -> Result<bool, BlobsError> {
+        let Some(key) = parse_hex32(&entry.blobs) else {
+            return Ok(false);
+        };
+        self.inner.host.register_channel_blob_key(key);
+        if entry.wrapped_key.is_some() {
+            self.resolve_video_key(entry);
+        }
+        if self.is_owned_blob(&key) {
+            return Ok(true);
+        }
+        let session = self.open_key(key, true).await?;
+        let owned = session.writable() && session.length() > 0;
+        if owned {
+            self.register_owned(
+                key,
+                OwnedMeta {
+                    length: session.length(),
+                    byte_length: session.byte_length(),
+                },
+            );
+            self.inner.swarm.announce(key);
+        }
+        session.close();
+        Ok(owned)
+    }
+
     /// `onCoreWake`: remembers a core without keeping a session alive.
     pub fn on_core_wake(&self, core: &hypercore::Core) {
         if self.inner.host.closing() {
@@ -3588,7 +3619,7 @@ fn saved_hash_state(meta: &PutMeta) -> Option<(Sha256State, u64)> {
     Some((Sha256State::from_bytes(&base64_decode(text)?)?, bytes))
 }
 
-fn announce_from_op(op: &Value) -> Option<Announce> {
+pub(super) fn announce_from_op(op: &Value) -> Option<Announce> {
     if op.get("type").and_then(Value::as_str) != Some("announce") {
         return None;
     }

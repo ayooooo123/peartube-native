@@ -90,6 +90,13 @@ bodies! {
     AccountAuthAck => "account-auth-ack", true, |_v| true;
     PairRequest => "pair-request", false, |_v| true;
     PairDecision => "pair-decision", true, |_v| true;
+    // Field caps (names, errors, ciphertext) are the handlers' checks, as in the app.
+    PairCandidateOffer => "pair-candidate-offer", false, |_v| true;
+    PairCandidateOfferAck => "pair-candidate-offer-ack", true, |_v| true;
+    PairCandidateReveal => "pair-candidate-reveal", false, |_v| true;
+    PairCandidateRevealAck => "pair-candidate-reveal-ack", true, |_v| true;
+    PairCandidateDeliver => "pair-candidate-deliver", false, |_v| true;
+    PairCandidateResult => "pair-candidate-result", true, |_v| true;
     MagnetQuery => "magnet-query", false, |q| q.season <= MAX_UINT && q.episode <= MAX_UINT && q.limit <= MAX_UINT;
     MagnetRecord => "magnet-record", false, |r| int(r.file_idx) && r.season <= MAX_UINT && r.episode <= MAX_UINT && r.size_bytes <= MAX_UINT && r.seeders <= MAX_UINT && r.updated_at <= MAX_UINT;
     MagnetHits => "magnet-hits", false, |h| h.records.iter().all(|r| int(r.file_idx) && r.season <= MAX_UINT && r.episode <= MAX_UINT && r.size_bytes <= MAX_UINT && r.seeders <= MAX_UINT && r.updated_at <= MAX_UINT);
@@ -201,6 +208,29 @@ pub const PAIR: Protocol = Protocol {
         Struct::PairRequest,
         Struct::PairDecision,
     )],
+};
+/// QR-only candidate pairing. Wire field caps live in the handlers (see `crate::pairing`):
+/// names <= 128 UTF-8 bytes, errors and reasons <= 256, ciphertext <= 4096 bytes.
+pub const PAIR_CANDIDATE: Protocol = Protocol {
+    name: "peartube/pair-candidate/v1",
+    ops: &[
+        request(
+            "offer",
+            Struct::PairCandidateOffer,
+            Struct::PairCandidateOfferAck,
+        ),
+        request(
+            "reveal",
+            Struct::PairCandidateReveal,
+            Struct::PairCandidateRevealAck,
+        ),
+        request(
+            "deliver",
+            Struct::PairCandidateDeliver,
+            Struct::PairCandidateResult,
+        ),
+        event("result", Struct::PairCandidateResult),
+    ],
 };
 pub const MAGNET_INDEX: Protocol = Protocol {
     name: "peartube/magnet-index/v1",

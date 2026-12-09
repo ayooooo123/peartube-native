@@ -73,15 +73,46 @@ impl ExternalNode for CoreExternalNode {
         Box::pin(async move { node.vault_status().await.locked })
     }
 
+    fn committed_account_generation(&self) -> Option<u64> {
+        self.0.committed_account_generation()
+    }
+
     fn account_state(&self) -> BoxFuture<'static, Result<AccountState, String>> {
         let node = Arc::clone(&self.0);
         Box::pin(async move { node.account_state().await.map_err(|e| e.to_string()) })
+    }
+
+    fn account_state_committed(
+        &self,
+        expected_generation: u64,
+    ) -> BoxFuture<'static, Result<AccountState, String>> {
+        let node = Arc::clone(&self.0);
+        Box::pin(async move {
+            node.account_state_committed(expected_generation)
+                .await
+                .map_err(|e| e.to_string())
+        })
     }
 
     fn account_put(&self, key: String, value: Value) -> BoxFuture<'static, Result<(), String>> {
         let node = Arc::clone(&self.0);
         Box::pin(async move {
             node.account_put(&key, value)
+                .await
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    fn account_put_committed(
+        &self,
+        expected_generation: u64,
+        key: String,
+        value: Value,
+    ) -> BoxFuture<'static, Result<(), String>> {
+        let node = Arc::clone(&self.0);
+        Box::pin(async move {
+            node.account_put_committed(expected_generation, &key, value)
                 .await
                 .map(|_| ())
                 .map_err(|e| e.to_string())

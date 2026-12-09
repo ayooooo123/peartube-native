@@ -519,6 +519,8 @@ pub enum ParsedUri {
         lan_host: String,
         #[serde(rename = "lanPort")]
         lan_port: u16,
+        /// `candidate` for a `?m=c` (or `?mode=candidate`) QR link, else `inviter`.
+        mode: String,
     },
 }
 
@@ -665,9 +667,11 @@ fn parse_query(raw: &str) -> Query {
             Some(eq) => (&part[..eq], &part[eq + 1..]),
             None => (part, ""),
         };
-        let key = percent_decode(k).unwrap_or_else(|| k.to_owned());
-        let value = percent_decode(&v.replace('+', " ")).unwrap_or_else(|| v.to_owned());
-        out.insert(key, value);
+        match (percent_decode(k), percent_decode(&v.replace('+', " "))) {
+            (Some(key), Some(value)) => out.insert(key, value),
+            // `decodeURIComponent` throws on a bad escape in either half: the app keeps both raw.
+            _ => out.insert(k.to_owned(), v.to_owned()),
+        };
     }
     out
 }
@@ -762,11 +766,15 @@ fn parse_pair(body: &str, q: &Query) -> Result<ParsedUri, UriError> {
             lan_port = port_num as u16;
         }
     }
+    let candidate =
+        q.get("m").is_some_and(|m| m == "c") || q.get("mode").is_some_and(|m| m == "candidate");
+    let mode = if candidate { "candidate" } else { "inviter" };
     Ok(ParsedUri::Pair {
         token: token.to_owned(),
         peer_key,
         lan_host,
         lan_port,
+        mode: mode.to_owned(),
     })
 }
 
@@ -1390,5 +1398,16 @@ mod tests {
             }))),
             None
         );
+    }
+
+    /// `parseQuery`: a bad escape in either half of a pair keeps both halves raw, as the app's
+    /// `catch` does.
+    #[test]
+    fn parse_query_keeps_a_pair_raw_when_either_half_fails_to_decode() {
+        let q = parse_query("p%6B=%zz&b%zz=a+b%20c&ok%21=a+b%21");
+        assert_eq!(q.get("p%6B").map(String::as_str), Some("%zz"));
+        assert_eq!(q.get("b%zz").map(String::as_str), Some("a+b%20c"));
+        assert_eq!(q.get("ok!").map(String::as_str), Some("a b!"));
+        assert_eq!(q.len(), 3);
     }
 }

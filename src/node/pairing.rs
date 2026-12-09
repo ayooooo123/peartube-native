@@ -1,9 +1,10 @@
-//! Keet-style blind-pairing node subsystem (`peartube/pair/v1`),
-//! ported from `src/node/pairing.js`.
+//! Keet-style blind-pairing node subsystem (`peartube/pair/v1`) and its QR-only
+//! `peartube/pair-candidate/v1` halves, ported from `src/node/pairing.js`.
 //!
 //! Inviter hosts a 5-minute ephemeral invite with explicit owner approval + 4-digit SAS check code;
 //! Candidate connects over LAN/Hyperswarm, displays the same SAS code, receives the encrypted owner
-//! vault, and immediately claims ownership.
+//! vault, and immediately claims ownership. In candidate mode the TV shows a QR and the phone that
+//! reads it delivers its vault (see `pair_candidate_host` and `pair_candidate_dialer`).
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -14,16 +15,20 @@ use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use peeroxide::JoinOpts;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
-use tokio::sync::{oneshot, watch};
+use serde_json::{Value, json};
+use tokio::sync::{broadcast, oneshot, watch};
 use zeroize::Zeroize;
 
-use super::api::LanEndpoint;
+use super::api::{CodedError, LanEndpoint, present_nullable};
 use super::network::{ConnectionHandle, Network};
+use super::pair_candidate_dialer::CandidateDialer;
+use super::pair_candidate_host::CandidateHost;
+use crate::app_settings::js_string_or_empty;
 use crate::control_channel::{
     Control, ControlHandlers, RequestHandler, ServeHandle, Spec, open_channel, serve_channel,
 };
 use crate::control_protocol::Body;
+use crate::identity::SeedSwitch;
 use crate::mnemonic::{
     Identity as VaultIdentity, derive_identity_from_seed_hex, mnemonic_to_master_seed,
     validate_mnemonic,
@@ -49,24 +54,35 @@ static PAIR_SPEC: Spec = Spec {
     timed_out: "Timed out opening pairing channel",
 };
 
-fn lock<T>(cell: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(super) fn lock<T>(cell: &Mutex<T>) -> MutexGuard<'_, T> {
     cell.lock().unwrap_or_else(|error| error.into_inner())
 }
 
-fn now_ms() -> u64 {
+/// Runs a phone-side pairing step on a task of its own. A caller that goes away (an HTTP client
+/// that hangs up) then does not stop the step halfway: the step ends and cleans up after
+/// itself, as the app's promise does.
+async fn run_detached<T: Send + 'static>(
+    step: impl Future<Output = Result<T, CodedError>> + Send + 'static,
+) -> Result<T, CodedError> {
+    tokio::spawn(step)
+        .await
+        .unwrap_or_else(|error| Err(CodedError::new(format!("Pairing stopped: {error}"))))
+}
+
+pub(super) fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_millis() as u64)
 }
 
-fn parse_hex32(text: &str) -> Option<[u8; 32]> {
+pub(super) fn parse_hex32(text: &str) -> Option<[u8; 32]> {
     if !is_hex64(text) {
         return None;
     }
     hex_decode(text)?.try_into().ok()
 }
 
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+pub(super) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
@@ -77,7 +93,7 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-fn random_uuid() -> String {
+pub(super) fn random_uuid() -> String {
     let mut b: [u8; 16] = rand::random();
     b[6] = (b[6] & 0x0f) | 0x40;
     b[8] = (b[8] & 0x3f) | 0x80;
@@ -123,13 +139,38 @@ pub struct PairJoining {
     pub started_at: u64,
 }
 
+/// The phone that reached the TV's candidate QR.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PairPhoneConnected {
+    pub phone_name: String,
+    pub owner_pub: String,
+}
+
+/// The phone side of a candidate session: the TV's check code waits for the owner's approval.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PairAccepting {
+    pub request_id: String,
+    pub session_id: String,
+    pub sas_code: String,
+    pub device_name: String,
+    pub peer_key: String,
+    pub state: String,
+}
+
 /// `pairStatus()` / `pairStart()` / `pairCancel()` reply shape.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PairStatus {
     pub active: bool,
+    /// `candidate` while the TV shows its QR, `inviter` for a v1 session, else empty.
+    #[serde(default)]
+    pub mode: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qr_payload: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uri: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -137,9 +178,54 @@ pub struct PairStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    /// Candidate mode only: `null` until a phone makes its offer.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_nullable"
+    )]
+    pub phone_connected: Option<Option<PairPhoneConnected>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sas_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_request: Option<PairPendingRequest>,
     pub joining: Option<PairJoining>,
+    #[serde(default)]
+    pub accepting: Option<PairAccepting>,
+    #[serde(default)]
+    pub last_event: Option<Value>,
 }
+
+/// What a candidate link check sees after the seed switch (`verifyLink(check)`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PairLinkCheck {
+    pub channel_key: String,
+    pub account_key: String,
+    pub inviter_name: String,
+    pub session_id: String,
+}
+
+/// `verifyLink`: an extra check of a delivered vault after the TV switched to it. An `Err` rolls
+/// the switch back; its text is the reason both sides see.
+#[derive(Clone)]
+pub struct VerifyLink(
+    pub Arc<dyn Fn(PairLinkCheck) -> BoxFuture<'static, Result<(), String>> + Send + Sync>,
+);
+
+impl std::fmt::Debug for VerifyLink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("VerifyLink")
+    }
+}
+
+impl PartialEq for VerifyLink {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for VerifyLink {}
 
 /// `pairStart(opts)` options.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -147,15 +233,80 @@ pub struct PairStatus {
 pub struct PairStartOptions {
     pub ttl_ms: Option<u64>,
     pub device_name: Option<String>,
+    /// `candidate` shows the TV's QR; anything else starts a v1 inviter session.
+    pub mode: Option<String>,
+    pub reveal_timeout_ms: Option<u64>,
+    #[serde(skip)]
+    pub verify_link: Option<VerifyLink>,
 }
 
-/// `pairApprove(requestId)` reply shape.
+impl PairStartOptions {
+    /// The options of a JSON request body; fields of the wrong type count as missing.
+    pub fn from_value(body: &Value) -> Self {
+        Self {
+            ttl_ms: body.get("ttlMs").and_then(Value::as_u64),
+            device_name: Some(js_string_or_empty(body.get("deviceName")))
+                .filter(|name| !name.is_empty()),
+            mode: body.get("mode").and_then(Value::as_str).map(str::to_owned),
+            reveal_timeout_ms: body.get("revealTimeoutMs").and_then(Value::as_u64),
+            verify_link: None,
+        }
+    }
+}
+
+/// `pairApprove(requestId)` reply shape. A candidate approval also says whether the TV linked.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PairApproveResult {
     pub approved: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rolled_back: Option<bool>,
     pub device_name: String,
     pub sas_code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_key: Option<String>,
+}
+
+/// `pairAccept(opts)` options: the phone read the TV's candidate QR.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PairAcceptOptions {
+    pub uri: String,
+    pub phone_name: String,
+    pub device_name: String,
+    /// Defaults to 120 s.
+    pub timeout_ms: Option<u64>,
+}
+
+impl PairAcceptOptions {
+    /// The options of a JSON request body. The names and the link read as the app's
+    /// `String(value || '')`; a `timeoutMs` of the wrong type counts as missing.
+    pub fn from_value(body: &Value) -> Self {
+        let text = |key: &str| js_string_or_empty(body.get(key));
+        Self {
+            uri: text("uri"),
+            phone_name: text("phoneName"),
+            device_name: text("deviceName"),
+            timeout_ms: body.get("timeoutMs").and_then(Value::as_u64),
+        }
+    }
+}
+
+/// `pairAccept(opts)` reply: the check code that both screens show.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PairAcceptResult {
+    pub mode: String,
+    pub request_id: String,
+    pub session_id: String,
+    pub sas_code: String,
+    pub device_name: String,
+    pub peer_key: String,
+    pub state: String,
 }
 
 /// `pairDeny(requestId)` reply shape.
@@ -190,6 +341,12 @@ pub struct PairJoinResult {
     pub reopen_needed: bool,
 }
 
+/// Owning transaction handle for an in-progress candidate seed switch.
+pub struct SeedSwitchTx {
+    pub snapshot: SeedSwitch,
+    pub token: u64,
+}
+
 /// What [`DevicePairing`] reads from and asks of the owning node.
 pub trait PairHost: Send + Sync + 'static {
     fn closing(&self) -> bool;
@@ -198,6 +355,8 @@ pub trait PairHost: Send + Sync + 'static {
     fn primary_key(&self) -> String;
     fn channel_writable(&self) -> bool;
     fn channel_local_key(&self) -> [u8; 32];
+    /// The node runs the throwaway guest channel (`opts.guest`).
+    fn is_guest(&self) -> bool;
     fn grant_writer(
         &self,
         writer: String,
@@ -211,6 +370,22 @@ pub trait PairHost: Send + Sync + 'static {
         alias: String,
     ) -> BoxFuture<'static, Result<bool, String>>;
     fn open_and_claim_account(&self, alias: String) -> BoxFuture<'static, ()>;
+    /// `beginSeedSwitch()`: snapshots the vault and enters a token-owned provisional session.
+    fn begin_seed_switch(&self) -> BoxFuture<'static, Result<SeedSwitchTx, String>>;
+    /// `switchMasterSeed(seed)`: keeps the delivered seed as this device's vault for `token`.
+    fn switch_master_seed(
+        &self,
+        token: u64,
+        seed_hex: String,
+    ) -> BoxFuture<'static, Result<(), String>>;
+    /// `rollbackSeedSwitch(tx)`: restores the snapshot if `tx` still owns the active switch.
+    fn rollback_seed_switch(&self, tx: SeedSwitchTx) -> BoxFuture<'static, Result<(), String>>;
+    /// Commits a verified candidate seed switch owned by `tx` and publishes deferred Account Sync
+    /// updates.
+    fn commit_seed_switch(&self, tx: SeedSwitchTx) -> Result<(), String>;
+    /// Opens and joins the vault's account for `token`; the joined account key, `None` without an
+    /// account.
+    fn open_account_join(&self, token: u64) -> BoxFuture<'static, Result<Option<String>, String>>;
     fn network(&self) -> Arc<Network>;
     fn update(&self);
 }
@@ -256,9 +431,9 @@ struct State {
     served: HashMap<u64, ServeHandle>,
 }
 
-type ChangeListener = Box<dyn Fn(PairStatus) + Send + Sync>;
+type ChangeListener = Arc<dyn Fn(PairStatus) + Send + Sync>;
 
-/// Blind-pairing node subsystem (`peartube/pair/v1`).
+/// Blind-pairing node subsystem (`peartube/pair/v1` and `peartube/pair-candidate/v1`).
 pub struct DevicePairing {
     weak: Weak<DevicePairing>,
     host: Arc<dyn PairHost>,
@@ -267,6 +442,27 @@ pub struct DevicePairing {
     listeners: Mutex<Vec<(u64, ChangeListener)>>,
     next_listener: AtomicU64,
     conn_unlisten: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    events: broadcast::Sender<Value>,
+    last_event: Mutex<Option<Value>>,
+    cand_host: Arc<CandidateHost>,
+    cand_dialer: Arc<CandidateDialer>,
+}
+
+/// What the candidate halves call back into (`{ notify, emitEvent }`).
+pub(super) struct PairHooks(Weak<DevicePairing>);
+
+impl PairHooks {
+    pub(super) fn notify(&self) {
+        if let Some(pairing) = self.0.upgrade() {
+            pairing.notify();
+        }
+    }
+
+    pub(super) fn emit(&self, event: Value) {
+        if let Some(pairing) = self.0.upgrade() {
+            pairing.emit_event(event);
+        }
+    }
 }
 
 fn denied_decision(error: impl Into<String>) -> PairDecision {
@@ -282,20 +478,26 @@ impl DevicePairing {
     /// Creates the subsystem and attaches its connection listener for incoming pairing requests.
     pub fn create(host: Arc<dyn PairHost>) -> Arc<Self> {
         let (changes, _rx) = watch::channel(0u64);
-        let pairing = Arc::new_cyclic(|weak| Self {
+        let (events, _) = broadcast::channel(64);
+        let pairing = Arc::new_cyclic(|weak: &Weak<DevicePairing>| Self {
             weak: weak.clone(),
+            cand_host: CandidateHost::create(Arc::clone(&host), PairHooks(weak.clone())),
+            cand_dialer: CandidateDialer::create(Arc::clone(&host), PairHooks(weak.clone())),
             host,
             state: Mutex::new(State::default()),
             changes,
             listeners: Mutex::new(Vec::new()),
             next_listener: AtomicU64::new(0),
             conn_unlisten: Mutex::new(None),
+            events,
+            last_event: Mutex::new(None),
         });
 
         let weak_conn = pairing.weak.clone();
         let unlisten = pairing.host.network().on_connection(Arc::new(move |conn| {
             if let Some(pairing) = weak_conn.upgrade() {
                 pairing.serve_pair_on_conn(&conn);
+                pairing.cand_host.serve_on_conn(&conn);
             }
         }));
         *lock(&pairing.conn_unlisten) = Some(unlisten);
@@ -308,9 +510,12 @@ impl DevicePairing {
     }
 
     /// `onChange(fn)`: callback invoked whenever pairing state updates.
-    pub fn on_change(&self, cb: ChangeListener) -> Box<dyn Fn() + Send + Sync> {
+    pub fn on_change(
+        &self,
+        cb: Box<dyn Fn(PairStatus) + Send + Sync>,
+    ) -> Box<dyn Fn() + Send + Sync> {
         let id = self.next_listener.fetch_add(1, Ordering::AcqRel) + 1;
-        lock(&self.listeners).push((id, cb));
+        lock(&self.listeners).push((id, Arc::from(cb)));
         let weak = self.weak.clone();
         Box::new(move || {
             if let Some(pairing) = weak.upgrade() {
@@ -319,12 +524,50 @@ impl DevicePairing {
         })
     }
 
+    /// `onEvent(fn)`: every pairing step (`phoneConnected`, `sas`, `linked`, `failed`, …) with
+    /// the time it happened.
+    pub fn on_event(&self) -> broadcast::Receiver<Value> {
+        self.events.subscribe()
+    }
+
+    /// Fires strictly after a candidate peer control-channel close callback finishes.
+    pub fn on_candidate_peer_close(&self) -> watch::Receiver<u64> {
+        self.cand_host.on_peer_close_signal()
+    }
+
+    fn emit_event(&self, mut event: Value) {
+        if let Value::Object(fields) = &mut event {
+            fields.insert("at".to_owned(), json!(now_ms()));
+        }
+        *lock(&self.last_event) = Some(event.clone());
+        let _ = self.events.send(event);
+    }
+
     /// Current pairing status snapshot (`pairStatus()`).
     pub fn status(&self) -> PairStatus {
+        let accepting = self.cand_dialer.status();
+        let last_event = lock(&self.last_event).clone();
+        if let Some(host) = self.cand_host.status() {
+            return PairStatus {
+                active: true,
+                mode: "candidate".to_owned(),
+                session_id: Some(host.session_id),
+                qr_payload: Some(host.qr_payload),
+                expires_at: Some(host.expires_at),
+                state: Some(host.state.to_owned()),
+                phone_connected: Some(host.phone_connected),
+                sas_code: Some(host.sas_code),
+                joining: lock(&self.state).joining.clone(),
+                accepting,
+                last_event,
+                ..PairStatus::default()
+            };
+        }
         let st = lock(&self.state);
         match &st.active {
             Some(cur) => PairStatus {
                 active: true,
+                mode: "inviter".to_owned(),
                 session_id: Some(hex_encode(&cur.session_id)),
                 uri: Some(cur.uri.clone()),
                 code: Some(cur.code.clone()),
@@ -337,15 +580,15 @@ impl DevicePairing {
                     peer_key: hex_encode(&p.candidate_pub),
                 }),
                 joining: st.joining.clone(),
+                accepting,
+                last_event,
+                ..PairStatus::default()
             },
             None => PairStatus {
-                active: false,
-                session_id: None,
-                uri: None,
-                code: None,
-                expires_at: None,
-                pending_request: None,
                 joining: st.joining.clone(),
+                accepting,
+                last_event,
+                ..PairStatus::default()
             },
         }
     }
@@ -353,11 +596,12 @@ impl DevicePairing {
     fn notify(&self) {
         let snap = self.status();
         self.changes.send_modify(|n| *n += 1);
-        {
-            let guard = lock(&self.listeners);
-            for (_, cb) in guard.iter() {
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cb(snap.clone())));
-            }
+        let listeners: Vec<ChangeListener> = lock(&self.listeners)
+            .iter()
+            .map(|(_, cb)| Arc::clone(cb))
+            .collect();
+        for cb in listeners {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cb(snap.clone())));
         }
         self.host.update();
     }
@@ -490,6 +734,7 @@ impl DevicePairing {
                 &remote_pub,
                 &local_pub,
                 &req.nonce_c,
+                None,
             );
             let request_id = random_uuid();
             let remaining = cur.expires_at.saturating_sub(now_ms()).max(1_000);
@@ -541,8 +786,18 @@ impl DevicePairing {
             .unwrap_or_else(|_| denied_decision("Pairing session cancelled")))
     }
 
-    /// Starts a 5-minute ephemeral pairing session (`pairStart`).
-    pub fn start(&self, opts: PairStartOptions) -> Result<PairStatus, String> {
+    /// Starts a pairing session (`pairStart`): a 5-minute v1 invite, or with `mode: candidate`
+    /// the TV's QR.
+    pub fn start(&self, opts: PairStartOptions) -> Result<PairStatus, CodedError> {
+        if opts.mode.as_deref() == Some("candidate") {
+            self.end_active("Replaced by a candidate pairing session");
+            self.cand_host.start(&opts)?;
+            return Ok(self.status());
+        }
+        self.start_v1(opts).map_err(CodedError::new)
+    }
+
+    fn start_v1(&self, opts: PairStartOptions) -> Result<PairStatus, String> {
         if self.host.is_vault_locked() {
             return Err("Unlock your vault before adding a device".to_owned());
         }
@@ -551,6 +806,7 @@ impl DevicePairing {
         };
         vault.zeroize();
 
+        self.cand_host.cancel("replaced");
         self.end_active("Replaced by a new pairing session");
         let bounded_ttl = opts
             .ttl_ms
@@ -609,14 +865,47 @@ impl DevicePairing {
         Ok(self.status())
     }
 
-    /// Cancels any active pairing session (`pairCancel`).
-    pub fn cancel(&self) -> PairStatus {
+    /// Cancels every pairing session (`pairCancel(reason)`); candidate peers see `reason`.
+    pub fn cancel(&self, reason: &str) -> PairStatus {
         self.end_active("Pairing session cancelled");
+        self.cand_host.cancel(reason);
+        self.cand_dialer.cancel(reason);
         self.status()
     }
 
-    /// Approves the pending candidate pairing request (`pairApprove`).
-    pub async fn approve(&self, request_id: &str) -> Result<PairApproveResult, String> {
+    /// `pairAccept(opts)`: this phone read a TV's candidate QR.
+    pub async fn accept(&self, opts: PairAcceptOptions) -> Result<PairAcceptResult, CodedError> {
+        let dialer = Arc::clone(&self.cand_dialer);
+        run_detached(async move { dialer.accept(opts).await }).await
+    }
+
+    /// The vault locked: a TV session that no phone reached, the phone's session and the v1
+    /// session end.
+    pub fn on_vault_lock(&self) {
+        self.cand_host.on_vault_lock();
+        self.cand_dialer.on_vault_lock();
+        self.end_active("Vault locked");
+    }
+
+    fn v1_pending(&self) -> bool {
+        lock(&self.state)
+            .active
+            .as_ref()
+            .is_some_and(|cur| cur.pending.is_some())
+    }
+
+    /// Approves the pending pairing request (`pairApprove`): the v1 candidate's, else the TV
+    /// whose check code this phone shows.
+    pub async fn approve(&self, request_id: &str) -> Result<PairApproveResult, CodedError> {
+        if !self.v1_pending() && self.cand_dialer.has_accepting() {
+            let dialer = Arc::clone(&self.cand_dialer);
+            let request_id = request_id.to_owned();
+            return run_detached(async move { dialer.approve(&request_id).await }).await;
+        }
+        self.approve_v1(request_id).await.map_err(CodedError::new)
+    }
+
+    async fn approve_v1(&self, request_id: &str) -> Result<PairApproveResult, String> {
         let (
             session_id,
             mut invite_enc_key,
@@ -660,7 +949,7 @@ impl DevicePairing {
             return Err("Vault is locked".to_owned());
         };
         let mut session_key =
-            derive_pair_session_key(&invite_enc_key, &session_id, &candidate_pub, &nonce_c);
+            derive_pair_session_key(&invite_enc_key, &session_id, &candidate_pub, &nonce_c, None);
         invite_enc_key.zeroize();
 
         let primary_key = self.host.primary_key();
@@ -726,26 +1015,34 @@ impl DevicePairing {
         self.end_active("Pairing completed");
         Ok(PairApproveResult {
             approved: true,
+            linked: None,
+            reason: None,
+            rolled_back: None,
             device_name,
             sas_code,
+            channel_key: None,
         })
     }
 
-    /// Denies the pending candidate pairing request (`pairDeny`).
-    pub fn deny(&self, request_id: &str) -> Result<PairDenyResult, String> {
+    /// Denies the pending pairing request (`pairDeny(requestId, reason)`); a candidate TV sees
+    /// `reason`.
+    pub fn deny(&self, request_id: &str, reason: &str) -> Result<PairDenyResult, CodedError> {
+        if !self.v1_pending() && self.cand_dialer.has_accepting() {
+            return self.cand_dialer.deny(request_id, reason);
+        }
+        self.deny_v1(request_id).map_err(CodedError::new)
+    }
+
+    fn deny_v1(&self, request_id: &str) -> Result<PairDenyResult, String> {
         let device_name = {
             let mut st = lock(&self.state);
-            let Some(cur) = st.active.as_mut() else {
+            let pending = st.active.as_mut().and_then(|cur| {
+                cur.pending
+                    .take_if(|p| request_id.is_empty() || p.request_id == request_id)
+            });
+            let Some(mut pending) = pending else {
                 return Err("No matching pairing request waiting for approval".to_owned());
             };
-            let matches = cur
-                .pending
-                .as_ref()
-                .is_some_and(|p| request_id.is_empty() || p.request_id == request_id);
-            if !matches {
-                return Err("No matching pairing request waiting for approval".to_owned());
-            }
-            let mut pending = cur.pending.take().expect("checked above");
             pending.timer.abort();
             if let Some(reply) = pending.reply.take() {
                 let _ = reply.send(denied_decision("Pairing denied by device owner"));
@@ -856,6 +1153,10 @@ impl DevicePairing {
             .or(opts.code.as_deref())
             .unwrap_or("");
         let mut invite = parse_pair_invite(raw_input)?;
+        if invite.mode == "candidate" {
+            invite.zeroize();
+            return Err("Candidate pairing link (m=c) requires pairAccept".to_owned());
+        }
         let mut keys = derive_pair_keys(&invite.invite_secret);
         let clean_dev_name = clean_name(opts.device_name.as_deref(), "New Device");
         let timeout_ms = opts.timeout_ms.filter(|&ms| ms > 0).unwrap_or(120_000);
@@ -912,6 +1213,7 @@ impl DevicePairing {
                 &local_pub,
                 &inviter_pub,
                 &nonce_c,
+                None,
             );
             lock(&self.state).joining = Some(PairJoining {
                 sas_code: sas_code.clone(),
@@ -950,6 +1252,7 @@ impl DevicePairing {
                 &invite.session_id,
                 &local_pub,
                 &nonce_c,
+                None,
             );
             session_key = Some(sk);
             let payload = decrypt_pair_payload(&sk, &decision.nonce, &decision.ciphertext)
@@ -1051,6 +1354,8 @@ impl DevicePairing {
         if let Some(unlisten) = lock(&self.conn_unlisten).take() {
             unlisten();
         }
+        self.cand_host.close();
+        self.cand_dialer.close();
         let served = std::mem::take(&mut lock(&self.state).served);
         drop(served);
         self.end_active("Node closed");
@@ -1132,6 +1437,34 @@ mod tests {
         fn open_and_claim_account(&self, _alias: String) -> BoxFuture<'static, ()> {
             Box::pin(async {})
         }
+        fn is_guest(&self) -> bool {
+            false
+        }
+        fn begin_seed_switch(&self) -> BoxFuture<'static, Result<SeedSwitchTx, String>> {
+            Box::pin(async { Err("not supported by FakeHost".to_owned()) })
+        }
+        fn switch_master_seed(
+            &self,
+            _token: u64,
+            _seed_hex: String,
+        ) -> BoxFuture<'static, Result<(), String>> {
+            Box::pin(async { Err("not supported by FakeHost".to_owned()) })
+        }
+        fn rollback_seed_switch(
+            &self,
+            _tx: SeedSwitchTx,
+        ) -> BoxFuture<'static, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn commit_seed_switch(&self, _tx: SeedSwitchTx) -> Result<(), String> {
+            Ok(())
+        }
+        fn open_account_join(
+            &self,
+            _token: u64,
+        ) -> BoxFuture<'static, Result<Option<String>, String>> {
+            Box::pin(async { Ok(None) })
+        }
         fn network(&self) -> Arc<Network> {
             Arc::clone(&self.network)
         }
@@ -1159,7 +1492,7 @@ mod tests {
             .await
             .expect("owner node can pairStart");
         assert!(started.active);
-        owner.pair_cancel().await;
+        owner.pair_cancel("cancelled").await;
 
         // Device following a read-only foreign channel with an unlocked vault can still
         // start pairing to link another device onto its own account vault (Keet model).
@@ -1181,7 +1514,7 @@ mod tests {
             .await
             .expect("unlocked device following a foreign channel can pairStart");
         assert!(follower_started.active);
-        follower.pair_cancel().await;
+        follower.pair_cancel("cancelled").await;
 
         // Missing or locked vault must still be refused.
         let host_locked = Arc::new(FakeHost::new(

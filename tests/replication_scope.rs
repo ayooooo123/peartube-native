@@ -11,6 +11,7 @@ use corestore::{Corestore, GetOptions as StoreGetOptions};
 use peartube_native::node::Node;
 use peartube_native::node::api::{OpenUri, PutMeta, SearchOptions, SourceSpec};
 use peartube_native::node::core::{CoreNode, NodeSource, create_node};
+use peartube_native::node::network::content_bucket_topic;
 use peartube_native::node::replication::ScopedReplication;
 use protomux::{ChannelOptions, Mux, StreamInfo};
 use serde_json::{Value, json};
@@ -611,6 +612,91 @@ async fn global_search_connection_is_strictly_isolated_and_upgrades_on_follow() 
 
     searcher.close().await.expect("close searcher");
     relay.close().await.expect("close relay");
+}
+
+/// The swarm keeps a topic for a peer only when its lookup finds the peer before any connection
+/// to it exists. Here the viewer's one lookup of the bucket ends before the seeder announces it,
+/// and only the viewer's explicit dial connects them, so no swarm match names the bucket.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_explicit_peer_gets_the_scope_of_a_topic_that_it_announced_after_the_lookup() {
+    let testnet = LocalTestnet::start().await;
+    let dir_viewer = tempfile::tempdir().expect("tempdir");
+    let dir_seeder = tempfile::tempdir().expect("tempdir");
+    let viewer = create_node(json!({
+        "storage": dir_viewer.path(), "bootstrap": testnet.bootstrap,
+    }))
+    .await
+    .expect("viewer");
+    let seeder = create_node(json!({
+        "storage": dir_seeder.path(), "bootstrap": testnet.bootstrap,
+    }))
+    .await
+    .expect("seeder");
+    let sha = "ab".repeat(32);
+    let topic = content_bucket_topic(&sha).expect("bucket topic");
+    let seeder_key = seeder.peer_key();
+
+    // The viewer looks the bucket up and also announces it, so that the DHT shows when its join
+    // ran. The flush then waits for that lookup, which finds nobody.
+    assert!(viewer.net().join_content_bucket(&sha, true, true));
+    let viewer_pub = parse_hex32(&viewer.peer_key());
+    until(
+        Duration::from_secs(20),
+        "the viewer's announcement of the bucket",
+        || announces(&seeder, topic, viewer_pub),
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(20), viewer.net().swarm().flush())
+        .await
+        .expect("the viewer's lookup ends")
+        .expect("viewer flush");
+    // The seeder only announces the bucket, so it never looks it up and never finds the viewer.
+    assert!(seeder.net().join_content_bucket(&sha, true, false));
+    let seeder_pub = parse_hex32(&seeder_key);
+    until(
+        Duration::from_secs(20),
+        "the seeder's announcement of the bucket",
+        || announces(&viewer, topic, seeder_pub),
+    )
+    .await;
+
+    viewer.join_peer(&seeder_key, false).await;
+    let conn = until(
+        Duration::from_secs(20),
+        "the bucket scope on the viewer's explicit connection",
+        || async {
+            let conn = viewer
+                .net()
+                .connections()
+                .into_iter()
+                .find(|conn| conn.remote_public_key() == seeder_key)?;
+            viewer
+                .replication()
+                .conn_has_scope(conn.mux(), "bucket:ab")
+                .then_some(conn)
+        },
+    )
+    .await;
+    assert!(
+        conn.has_topic(&topic),
+        "the explicit connection records the bucket topic, as `peerInfo.topics` would"
+    );
+
+    viewer.close().await.expect("close viewer");
+    seeder.close().await.expect("close seeder");
+}
+
+/// Whether a DHT lookup from `node` finds `peer` announcing `topic`. The lookup is the DHT's, not
+/// the swarm's, so the swarm never dials what it finds.
+async fn announces(node: &CoreNode, topic: [u8; 32], peer: [u8; 32]) -> Option<()> {
+    let found = tokio::time::timeout(Duration::from_secs(5), node.net().dht().lookup(topic))
+        .await
+        .ok()?
+        .ok()?;
+    found
+        .iter()
+        .any(|result| result.peers.iter().any(|record| record.public_key == peer))
+        .then_some(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

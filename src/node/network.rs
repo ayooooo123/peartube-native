@@ -23,7 +23,6 @@ use crate::private_overlay::peeroxide::open_dht;
 use crate::private_overlay::{PrivateSwarm, SwarmOptions, create_private_swarm};
 use corestore::Corestore;
 use futures_util::future::BoxFuture;
-use libudx::UdxRuntime;
 use peeroxide::{JoinOpts, SwarmConfig, SwarmHandle};
 use peeroxide_dht::hyperdht::{HyperDhtConfig, HyperDhtHandle};
 use peeroxide_dht::rpc::DhtConfig;
@@ -48,6 +47,68 @@ pub const MAX_LOOKUPS: usize = 4;
 pub const MAX_EPHEMERAL_SOURCES: usize = 4;
 /// Opt-in coarse 256-bucket content discovery topics.
 pub const MAX_CONTENT_BUCKETS: usize = 16;
+/// Pauses before each new try of the topic lookups for an explicit peer that got no answer.
+const EXPLICIT_LOOKUP_RETRIES: [Duration; 2] = [Duration::from_secs(10), Duration::from_secs(30)];
+/// How long a caller waits for one topic lookup before it goes on without the answer.
+const LOOKUP_WAIT: Duration = Duration::from_secs(5);
+
+/// One topic lookup: the peers that announce the topic, or `None` when the lookup failed. The
+/// DHT runs the query in its own task, and the future only waits for the answer, so a lookup
+/// that nobody polls for a while still ends, and its answer waits for the next poll.
+type Lookup = std::pin::Pin<Box<dyn Future<Output = Option<HashSet<[u8; 32]>>> + Send>>;
+
+/// The peers that announce `topic`, from one DHT lookup that runs to its own end; `None` when
+/// the lookup fails.
+async fn announcers_of(dht: HyperDhtHandle, topic: [u8; 32]) -> Option<HashSet<[u8; 32]>> {
+    let results = dht.lookup(topic).await.ok()?;
+    Some(
+        results
+            .into_iter()
+            .flat_map(|res| res.peers.into_iter().map(|peer| peer.public_key))
+            .collect(),
+    )
+}
+
+/// Runs a lookup for each topic in `pending` and gives each answer to `found`. It waits up to
+/// `wait` for one lookup and then goes on to the next topic, so a lookup that does not end
+/// holds up no other topic. After each pause in `retries`, it tries the topics that got no
+/// answer again: a lookup that failed starts again, and a lookup that is still running is
+/// waited for again, so a topic never has two lookups at once. When the scan ends, it drops
+/// each lookup that is still running, with the DHT handle that the lookup holds. The scan
+/// stops when `live` returns false.
+async fn scan_lookups(
+    mut pending: Vec<[u8; 32]>,
+    wait: Duration,
+    retries: impl IntoIterator<Item = Duration>,
+    mut live: impl FnMut() -> bool,
+    mut lookup: impl FnMut([u8; 32]) -> Lookup,
+    mut found: impl FnMut([u8; 32], HashSet<[u8; 32]>),
+) {
+    let mut running: HashMap<[u8; 32], Lookup> = HashMap::new();
+    let mut retries = retries.into_iter();
+    loop {
+        let mut unanswered = Vec::new();
+        for topic in pending {
+            if !live() {
+                return;
+            }
+            let mut current = running.remove(&topic).unwrap_or_else(|| lookup(topic));
+            match tokio::time::timeout(wait, &mut current).await {
+                Ok(Some(announcers)) => found(topic, announcers),
+                Ok(None) => unanswered.push(topic),
+                Err(_) => {
+                    running.insert(topic, current);
+                    unanswered.push(topic);
+                }
+            }
+        }
+        let Some(pause) = retries.next().filter(|_| !unanswered.is_empty()) else {
+            return;
+        };
+        pending = unanswered;
+        tokio::time::sleep(pause).await;
+    }
+}
 
 /// Coarse 256-bucket content discovery topic (`00`..`ff`), keyed by the first byte of a file's SHA-256.
 pub fn content_bucket_topic(sha256_hex: &str) -> Result<[u8; 32], String> {
@@ -224,6 +285,71 @@ struct HeldTopic {
     topic: [u8; 32],
 }
 
+/// A session's hold on one topic of the swarm that routes this node, from
+/// [`Network::join_session_topic`].
+pub enum TopicJoin {
+    /// The public swarm's join runs on a task of its own: the leave goes after it.
+    Public {
+        swarm: Box<SwarmHandle>,
+        topic: [u8; 32],
+        join: tokio::task::JoinHandle<()>,
+    },
+    #[cfg(feature = "peeroxide-dht")]
+    Private(crate::private_overlay::TopicSession),
+}
+
+impl TopicJoin {
+    /// What a dial runs while it waits for the topic's peers: `sess.refresh({ client: true })`.
+    pub fn refresher(&self) -> TopicRefresh {
+        match self {
+            Self::Public { swarm, topic, .. } => TopicRefresh::Public {
+                swarm: swarm.clone(),
+                topic: *topic,
+            },
+            #[cfg(feature = "peeroxide-dht")]
+            Self::Private(session) => TopicRefresh::Private(session.clone()),
+        }
+    }
+
+    /// `sess.destroy()`: gives the topic up.
+    pub fn leave(self) {
+        match self {
+            Self::Public { swarm, topic, join } => {
+                tokio::spawn(async move {
+                    let _ = join.await;
+                    let _ = swarm.leave(topic).await;
+                });
+            }
+            #[cfg(feature = "peeroxide-dht")]
+            Self::Private(session) => session.destroy(),
+        }
+    }
+}
+
+/// [`TopicJoin::refresher`].
+#[derive(Clone)]
+pub enum TopicRefresh {
+    Public {
+        swarm: Box<SwarmHandle>,
+        topic: [u8; 32],
+    },
+    #[cfg(feature = "peeroxide-dht")]
+    Private(crate::private_overlay::TopicSession),
+}
+
+impl TopicRefresh {
+    /// One more lookup of the topic's peers.
+    pub async fn refresh(&self) {
+        match self {
+            Self::Public { swarm, topic } => {
+                let _ = swarm.refresh(*topic).await;
+            }
+            #[cfg(feature = "peeroxide-dht")]
+            Self::Private(session) => session.refresh().await,
+        }
+    }
+}
+
 /// A video's DHT topic is its Hypercore discoveryKey, the one HiveRelays and every PearTube
 /// since v0.4.32 use. Announcing it tells the DHT and the LAN that this address holds the video,
 /// so a node announces only what it published (and, as a relay, its complete cached copies) and
@@ -243,10 +369,11 @@ struct BucketEntry {
     client: bool,
 }
 
-/// One DHT topic operation for the ordered worker. The swarm actor handles its own command
-/// channel in send order, but two detached tasks would be polled in any order; this queue sends
-/// in the order `Network` committed the state change, so a release's leave reaches the actor
-/// before the next announce's join of the same topic.
+/// One swarm operation for the ordered worker: a DHT topic, or a peer named by its key. The swarm
+/// actor handles its own command channel in send order, but two detached tasks would be polled in
+/// any order; this queue sends in the order `Network` committed the state change. So a release's
+/// leave reaches the actor before the next announce's join of the same topic, and a `leavePeer`
+/// reaches it after the `joinPeer` that it undoes.
 enum TopicCommand {
     Join {
         topic: [u8; 32],
@@ -258,6 +385,14 @@ enum TopicCommand {
     },
     Leave {
         topic: [u8; 32],
+    },
+    /// `swarm.joinPeer(key)`.
+    JoinPeer {
+        key: [u8; 32],
+    },
+    /// `swarm.leavePeer(key)`.
+    LeavePeer {
+        key: [u8; 32],
     },
 }
 
@@ -590,9 +725,7 @@ async fn start_private(
         };
         for conn in network.connections() {
             if conn.0.peer == peer {
-                network
-                    .replication
-                    .grant_topics_on_conn(conn.mux(), &[topic]);
+                network.grant_late_topic(&conn, topic);
             }
         }
     });
@@ -604,7 +737,9 @@ async fn start_private(
             port,
             allow_loopback: None,
             resolve_address: None,
-            key_pair: None,
+            // The node's one identity, as in the app, where the private swarm is the node's
+            // swarm: the key that a QR or an invite names reaches this node through the overlay.
+            key_pair: Some(network.key_pair().clone()),
             firewall: None,
             on_connection: Some(hook),
             on_peer_topic: Some(topic_hook),
@@ -623,10 +758,13 @@ struct ConnectionState {
     transport: Option<libudx::UdxStreamAbort>,
     /// Raw bytes through this connection, as the route counters see them.
     bytes: Option<WireBytes>,
-    /// The topics the swarm dialed this peer for (`peerInfo.topics`); empty for LAN, private
-    /// and accepted connections.
-    topics: Vec<[u8; 32]>,
-    /// The transport pieces the mux does not own (socket handle, direct-dial runtime).
+    /// The topics that lookups found this peer on (`peerInfo.topics`): those known when the
+    /// connection opened, then each later match.
+    topics: Mutex<Vec<[u8; 32]>>,
+    /// Set once the topics this node looks up were checked against this connection's peer,
+    /// which `join_peer` named.
+    explicit_topics_checked: AtomicBool,
+    /// The transport pieces the mux does not own (the socket handle).
     _keepalive: Vec<Box<dyn Any + Send + Sync>>,
 }
 
@@ -650,9 +788,41 @@ impl ConnectionHandle {
     pub fn mux(&self) -> &Mux {
         &self.0.mux
     }
-    /// `peerInfo.topics`: what the swarm found this peer on, when it dialed it.
-    pub fn topics(&self) -> &[[u8; 32]] {
-        &self.0.topics
+    /// `peerInfo.topics`: what lookups found this peer on, when the connection opened and later.
+    pub fn topics(&self) -> Vec<[u8; 32]> {
+        lock(&self.0.topics).clone()
+    }
+    pub fn has_topic(&self, topic: &[u8; 32]) -> bool {
+        lock(&self.0.topics).contains(topic)
+    }
+    /// Records a later match, as hyperswarm's `peerInfo._topic` does, and returns whether the
+    /// connection is still open. A closed connection records nothing more.
+    pub(crate) fn add_topic(&self, topic: [u8; 32]) -> bool {
+        let mut topics = lock(&self.0.topics);
+        if self.0.closed.load(Ordering::Acquire) {
+            return false;
+        }
+        if !topics.contains(&topic) {
+            topics.push(topic);
+        }
+        true
+    }
+    /// Closes the connection when `topic` is the only topic that found its peer, as the app's
+    /// search and index cleanups do. The check and the `closed` flag change under the lock that
+    /// `add_topic` takes, so a match that a lookup records at the same time either keeps the
+    /// connection or finds it closed. The close callback runs after the lock is released.
+    pub fn close_if_only_topic(&self, topic: &[u8; 32]) -> bool {
+        {
+            let topics = lock(&self.0.topics);
+            if topics.is_empty()
+                || topics.iter().any(|found| found != topic)
+                || self.0.closed.swap(true, Ordering::AcqRel)
+            {
+                return false;
+            }
+        }
+        (self.0.close)();
+        true
     }
     /// The peer's UDP address, when the transport knows it (the `/24` diversity check).
     pub fn remote_addr(&self) -> Option<std::net::SocketAddr> {
@@ -678,7 +848,8 @@ impl ConnectionHandle {
             private: false,
             transport: None,
             bytes: None,
-            topics: Vec::new(),
+            topics: Mutex::new(Vec::new()),
+            explicit_topics_checked: AtomicBool::new(false),
             _keepalive: Vec::new(),
         }))
     }
@@ -694,7 +865,8 @@ impl ConnectionHandle {
             private: false,
             transport: None,
             bytes: None,
-            topics,
+            topics: Mutex::new(topics),
+            explicit_topics_checked: AtomicBool::new(false),
             _keepalive: Vec::new(),
         }))
     }
@@ -781,7 +953,6 @@ pub struct Network {
     weak: Weak<Network>,
     swarm: SwarmHandle,
     dht: HyperDhtHandle,
-    runtime: Arc<UdxRuntime>,
     store: Corestore,
     replication: Arc<ScopedReplication>,
     private_routing: bool,
@@ -812,6 +983,12 @@ pub struct Network {
     ephemeral_sources: Mutex<Vec<[u8; 32]>>,
     /// Opt-in coarse 256-bucket content discovery topics, oldest first.
     content_buckets: Mutex<Vec<BucketEntry>>,
+    /// The peers that `join_peer` named on the public swarm, until `leave_peer`, each with the
+    /// number of the join that named it. A LAN-first join names its peer before the deferred
+    /// dial, and that dial runs only while its own join still names the peer.
+    explicit_peers: Mutex<HashMap<[u8; 32], u64>>,
+    /// The number of the next join that names a peer in `explicit_peers`.
+    next_explicit_join: AtomicU64,
     /// LAN-only topics (`joinLanTopic`): never announced on the DHT, joined by mDNS peers.
     lan_topics: Mutex<HashMap<String, [u8; 32]>>,
     allowed: Mutex<Option<HashSet<String>>>,
@@ -946,8 +1123,6 @@ impl Network {
         let (_task, swarm, mut incoming) = peeroxide::spawn(config)
             .await
             .map_err(|error| std::io::Error::other(error.to_string()))?;
-        let runtime =
-            Arc::new(UdxRuntime::new().map_err(|error| std::io::Error::other(error.to_string()))?);
         let allowed = allowed_peers
             .filter(|peers| !peers.is_empty())
             .map(|peers| {
@@ -963,7 +1138,6 @@ impl Network {
             weak: weak.clone(),
             swarm,
             dht,
-            runtime,
             store,
             replication,
             private_routing,
@@ -986,6 +1160,8 @@ impl Network {
             overlay_disc_keys: Mutex::new(HashMap::new()),
             ephemeral_sources: Mutex::new(Vec::new()),
             content_buckets: Mutex::new(Vec::new()),
+            explicit_peers: Mutex::new(HashMap::new()),
+            next_explicit_join: AtomicU64::new(0),
             lan_topics: Mutex::new(HashMap::new()),
             allowed: Mutex::new(allowed),
             lan: Mutex::new(None),
@@ -1049,6 +1225,15 @@ impl Network {
                     }
                     TopicCommand::Leave { topic } => {
                         let _ = worker_swarm.leave(topic).await;
+                    }
+                    TopicCommand::JoinPeer { key } => {
+                        if worker_closing.load(Ordering::Acquire) {
+                            continue;
+                        }
+                        let _ = worker_swarm.join_peer(key).await;
+                    }
+                    TopicCommand::LeavePeer { key } => {
+                        let _ = worker_swarm.leave_peer(key).await;
                     }
                 }
             }
@@ -1128,7 +1313,7 @@ impl Network {
             ..WireBytes::default()
         };
         let mux = metered_mux(connection.peer.stream, &bytes);
-        self.wire(
+        let handle = self.wire(
             mux,
             peer,
             false,
@@ -1138,6 +1323,9 @@ impl Network {
             Some(bytes),
             connection.topics.clone(),
         );
+        if lock(&self.explicit_peers).contains_key(&peer) {
+            self.grant_looked_up_topics(&handle);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1168,7 +1356,8 @@ impl Network {
             _keepalive: keepalive,
             transport,
             bytes,
-            topics,
+            topics: Mutex::new(topics),
+            explicit_topics_checked: AtomicBool::new(false),
         }));
         {
             let mut connections = lock(&self.connections);
@@ -1267,10 +1456,9 @@ impl Network {
 
     /// Whether topics may be announced on the public swarm or the LAN.
     ///
-    /// A private-routed node's discovery belongs to the private overlay (`private_overlay::swarm`),
-    /// which this build does not ship. Joining the public DHT or the LAN instead would publish the
-    /// channel's discovery key, so it announces nothing: `status()` then shows no private route
-    /// bytes, because there is no private route to carry them.
+    /// A private-routed node's discovery belongs to the private overlay (`private_overlay::swarm`).
+    /// Joining the public DHT or the LAN as well would publish the channel's discovery key, so it
+    /// announces nothing there; when the overlay did not start, the node has no route at all.
     fn can_announce(&self) -> bool {
         !self.private_routing
     }
@@ -1378,26 +1566,18 @@ impl Network {
             // already-open connection when a new topic matches it. Query the DHT for peers
             // announcing `topic` and grant the topic on matching existing connections (e.g.
             // upgrading a strict search-only connection when the user later follows that relay).
-            if let Ok(Ok(results)) =
-                tokio::time::timeout(Duration::from_secs(5), net.dht.lookup(topic)).await
-            {
-                let announced: HashSet<[u8; 32]> = results
-                    .into_iter()
-                    .flat_map(|res| res.peers.into_iter().map(|peer| peer.public_key))
-                    .collect();
-                if !announced.is_empty() {
-                    let matched: Vec<Mux> = lock(&net.connections)
-                        .iter()
-                        .filter(|conn| {
-                            !conn.0.closed.load(Ordering::Acquire)
-                                && announced.contains(&conn.0.peer)
-                        })
-                        .map(|conn| conn.mux().clone())
-                        .collect();
-                    for mux in matched {
-                        net.replication.grant_topics_on_conn(&mux, &[topic]);
-                    }
-                }
+            let Some(announced) = net.announcers(topic).await else {
+                return;
+            };
+            let matched: Vec<ConnectionHandle> = lock(&net.connections)
+                .iter()
+                .filter(|conn| {
+                    !conn.0.closed.load(Ordering::Acquire) && announced.contains(&conn.0.peer)
+                })
+                .cloned()
+                .collect();
+            for conn in matched {
+                net.grant_late_topic(&conn, topic);
             }
         });
     }
@@ -1470,6 +1650,46 @@ impl Network {
         if let Some(topic) = removed {
             self.leave_lan_topic(topic);
         }
+    }
+
+    /// `ctx.net.swarm.join(topic, { server, client })` for a session that holds the topic until
+    /// it leaves: the public swarm's join, or under `privateRouting` the private overlay's, which
+    /// finds the topic's peers through the rendezvous at its guards. A private-routed node whose
+    /// overlay did not start joins nothing: the public DHT is not its route.
+    pub fn join_session_topic(
+        &self,
+        topic: [u8; 32],
+        server: bool,
+        client: bool,
+    ) -> Option<TopicJoin> {
+        if !self.can_announce() {
+            #[cfg(feature = "peeroxide-dht")]
+            if let Some(private) = lock(&self.private).clone() {
+                return Some(TopicJoin::Private(private.join(topic, server, client)));
+            }
+            return None;
+        }
+        let swarm = self.swarm.clone();
+        let join = tokio::spawn(async move {
+            let mut opts = JoinOpts::default();
+            opts.server = server;
+            opts.client = client;
+            let _ = swarm.join(topic, opts).await;
+            // Hyperswarm keeps listening once a server join has run, but peeroxide stops serving
+            // the node's key when its last server topic goes unless `listen()` ran. So a TV
+            // stays reachable by key after its QR session ends, as in the app.
+            if server && let Err(error) = swarm.listen().await {
+                crate::relay::log(
+                    "session topic listen failed",
+                    serde_json::json!({ "error": error.to_string() }),
+                );
+            }
+        });
+        Some(TopicJoin::Public {
+            swarm: Box::new(self.swarm.clone()),
+            topic,
+            join,
+        })
     }
 
     pub async fn leave_overlay_topic(&self, id: &str) {
@@ -2043,8 +2263,8 @@ impl Network {
 
     /// `joinPeer`: dial a peer by key and wire the resulting stream into replication.
     ///
-    /// Returns whether a dial was started. A private-routed node dials nothing: the public DHT is
-    /// not its route, and the private overlay that would carry the dial is not in this build.
+    /// Returns whether a dial was started. A private-routed node dials through the private
+    /// overlay only, never the public DHT, and dials nothing when the overlay did not start.
     pub fn join_peer(&self, key_hex: &str, lan_first: bool) -> bool {
         let Some((started, _)) = self.join_peer_inner(key_hex, lan_first) else {
             return false;
@@ -2052,11 +2272,13 @@ impl Network {
         started
     }
 
+    /// `join_peer` with the deferred dial of a LAN-first join, whose result says whether it asked
+    /// the swarm to dial.
     pub fn join_peer_with_handle(
         &self,
         key_hex: &str,
         lan_first: bool,
-    ) -> Option<tokio::task::JoinHandle<()>> {
+    ) -> Option<tokio::task::JoinHandle<bool>> {
         self.join_peer_inner(key_hex, lan_first)
             .and_then(|(_, h)| h)
     }
@@ -2065,7 +2287,7 @@ impl Network {
         &self,
         key_hex: &str,
         lan_first: bool,
-    ) -> Option<(bool, Option<tokio::task::JoinHandle<()>>)> {
+    ) -> Option<(bool, Option<tokio::task::JoinHandle<bool>>)> {
         let key = parse_hex32(key_hex)?;
         if key == self.peer_key() {
             return Some((false, None));
@@ -2076,22 +2298,29 @@ impl Network {
             return Some((true, None));
         }
         if lan_first && self.has_lan() {
+            // Named now, so that a `leave_peer` before the fallback cancels it. A join after that
+            // leave names the peer under a new number, so this fallback stays cancelled.
+            let join = *lock(&self.explicit_peers)
+                .entry(key)
+                .or_insert_with(|| self.next_explicit_join.fetch_add(1, Ordering::Relaxed));
             let weak = self.weak.clone();
             let handle = tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_millis(1500)).await;
-                if let Some(network) = weak.upgrade()
-                    && !network.closing.load(Ordering::Acquire)
+                let Some(network) = weak.upgrade() else {
+                    return false;
+                };
+                !network.closing.load(Ordering::Acquire)
                     && !network.has_lan_peer(&key)
-                {
-                    network.dial_public(key);
-                }
+                    && network.dial_public(key, Some(join))
             });
             return Some((true, Some(handle)));
         }
-        self.dial_public(key);
+        self.dial_public(key, None);
         Some((true, None))
     }
 
+    /// `leavePeer`: the swarm stops dialing a peer that `join_peer` named. An open connection
+    /// stays.
     pub fn leave_peer(&self, key_hex: &str) {
         let Some(key) = parse_hex32(key_hex) else {
             return;
@@ -2101,7 +2330,11 @@ impl Network {
             if let Some(private) = private {
                 private.leave_peer(key);
             }
+            return;
         }
+        let mut named = lock(&self.explicit_peers);
+        named.remove(&key);
+        let _ = self.topic_commands.send(TopicCommand::LeavePeer { key });
     }
 
     pub fn has_lan_peer(&self, peer: &[u8; 32]) -> bool {
@@ -2110,47 +2343,123 @@ impl Network {
             .any(|c| c.is_lan() && &c.0.peer == peer)
     }
 
-    /// The DHT half of `joinPeer`: connect by key and wire the stream into replication.
-    fn dial_public(&self, key: [u8; 32]) {
+    /// The DHT half of `joinPeer`: `swarm.joinPeer(key)`, so that the swarm owns the connection.
+    /// A swarm that does not know of a connection dials the peer again when a topic finds it. The
+    /// peer's swarm then takes the second connection as a reconnect and aborts the first one,
+    /// with every channel on it. The swarm also dials again after a failed dial, until
+    /// `leave_peer`. A LAN-first fallback passes the number of its join: it dials only while
+    /// that join still names the peer. Returns whether it asked the swarm to dial.
+    fn dial_public(&self, key: [u8; 32], join: Option<u64>) -> bool {
+        {
+            // The names and the worker's queue change under one lock, so the worker gets the
+            // commands for a peer in the order of the changes.
+            let mut named = lock(&self.explicit_peers);
+            match join {
+                Some(join) if named.get(&key) != Some(&join) => return false,
+                Some(_) => {}
+                None => {
+                    named
+                        .entry(key)
+                        .or_insert_with(|| self.next_explicit_join.fetch_add(1, Ordering::Relaxed));
+                }
+            }
+            let _ = self.topic_commands.send(TopicCommand::JoinPeer { key });
+        }
+        // The swarm dials nothing new for a peer that it is already connected to.
+        for connection in self.connections() {
+            if connection.0.peer == key && !connection.is_lan() && !connection.is_private() {
+                self.grant_looked_up_topics(&connection);
+            }
+        }
+        true
+    }
+
+    /// peeroxide records a topic for a peer only when its lookup finds the peer before any
+    /// connection to it exists, and it does not report a later match. A `join_peer` dial that
+    /// connects first carries no topics, so neither side would open the channels that they share.
+    /// Each topic that this node looks up is looked up again here, once for each connection to
+    /// an explicit peer, and the topic is recorded and its scope granted when the peer announces
+    /// it, as hyperswarm's `peerInfo.topics` would. `scan_lookups` gives each lookup
+    /// `LOOKUP_WAIT` and tries the topics without an answer again later. peeroxide can report a
+    /// lookup whose requests all failed as an empty result, and that result is not tried again.
+    fn grant_looked_up_topics(&self, connection: &ConnectionHandle) {
+        if connection
+            .0
+            .explicit_topics_checked
+            .swap(true, Ordering::AcqRel)
+        {
+            return;
+        }
+        let mut pending = self.looked_up_topics();
+        pending.retain(|topic| !connection.has_topic(topic));
+        if pending.is_empty() {
+            return;
+        }
+        let peer = connection.0.peer;
+        let state = Arc::downgrade(&connection.0);
         let weak = self.weak.clone();
-        let key_pair = self.swarm.key_pair().clone();
         let dht = self.dht.clone();
-        let runtime = Arc::clone(&self.runtime);
-        let closing = self.closing.clone();
-        tokio::spawn(async move {
-            if closing.load(Ordering::Acquire) {
-                return;
+        let live = {
+            let (weak, state) = (weak.clone(), state.clone());
+            move || {
+                weak.upgrade()
+                    .is_some_and(|net| !net.closing.load(Ordering::Acquire))
+                    && state
+                        .upgrade()
+                        .is_some_and(|state| !ConnectionHandle(state).destroyed())
             }
-            let connection = match dht.connect(&key_pair, key, &runtime).await {
-                Ok(connection) => connection,
-                Err(_) => return,
-            };
-            let Some(network) = weak.upgrade() else {
-                return;
-            };
-            if network.blocked(&key) {
-                return;
-            }
-            let socket = connection.socket.clone();
-            let bytes = WireBytes {
-                rx: Arc::clone(&network.wire_rx),
-                tx: Arc::clone(&network.wire_tx),
-                sent: Arc::default(),
-                transport: Some(connection.stream.abort_handle()),
-                ..WireBytes::default()
-            };
-            let mux = metered_mux(connection.stream, &bytes);
-            network.wire(
-                mux,
-                key,
-                false,
-                false,
-                Box::new(|| {}),
-                vec![Box::new(socket)],
-                Some(bytes),
-                Vec::new(),
-            );
-        });
+        };
+        tokio::spawn(scan_lookups(
+            pending,
+            LOOKUP_WAIT,
+            EXPLICIT_LOOKUP_RETRIES,
+            live,
+            move |topic| -> Lookup { Box::pin(announcers_of(dht.clone(), topic)) },
+            move |topic, announcers| {
+                if announcers.contains(&peer)
+                    && let (Some(net), Some(state)) = (weak.upgrade(), state.upgrade())
+                {
+                    net.grant_late_topic(&ConnectionHandle(state), topic);
+                }
+            },
+        ));
+    }
+
+    /// A lookup found `connection`'s peer on `topic` after the connection opened. Record the
+    /// topic, as hyperswarm's `peerInfo._topic` does, so that the search and index cleanups see
+    /// it, and open its scope on the connection. A topic that is already recorded still gets
+    /// the grant: its scope may have come back since the first match (a leave, then a new join).
+    /// A connection that a cleanup closed gets neither, though its mux can stay open.
+    fn grant_late_topic(&self, connection: &ConnectionHandle, topic: [u8; 32]) {
+        if connection.add_topic(topic) {
+            self.replication
+                .grant_topics_on_conn(connection.mux(), &[topic]);
+        }
+    }
+
+    /// The public topics that this node looks up: its overlays, the titles that it looks up and
+    /// its client content buckets.
+    fn looked_up_topics(&self) -> Vec<[u8; 32]> {
+        let mut topics: Vec<[u8; 32]> = lock(&self.overlay_disc_keys).values().copied().collect();
+        topics.extend(lock(&self.content).lookups.iter().map(|held| held.topic));
+        topics.extend(
+            lock(&self.content_buckets)
+                .iter()
+                .filter(|bucket| bucket.client)
+                .map(|bucket| bucket.topic),
+        );
+        topics.sort_unstable();
+        topics.dedup();
+        topics
+    }
+
+    /// The peers that announce `topic`, from one DHT lookup; `None` when the lookup fails or
+    /// does not end within `LOOKUP_WAIT`.
+    async fn announcers(&self, topic: [u8; 32]) -> Option<HashSet<[u8; 32]>> {
+        tokio::time::timeout(LOOKUP_WAIT, announcers_of(self.dht.clone(), topic))
+            .await
+            .ok()
+            .flatten()
     }
 
     pub fn inflight_range(&self) -> Option<(u32, u32)> {
@@ -2193,9 +2502,9 @@ impl Network {
     ///
     /// Bytes are counted where they cross the mux ([`metered_mux`]): peeroxide exposes no
     /// per-connection counters and its DHT counters never see established UDX streams. The
-    /// swarm's connections are the public route; a private-routed node has no overlay
-    /// connection to carry its bytes, so nothing is ever labelled private, and a LAN binding
-    /// hands over its connection's counters, so the LAN route counts exactly its peers.
+    /// swarm's connections are the public route; the private overlay's connections count their
+    /// own bytes and are the private route, and a LAN binding hands over its connection's
+    /// counters, so the LAN route counts exactly its peers.
     pub fn sample(&self) -> Sample {
         let mut traffic = lock(&self.traffic);
         let now = now_ms();
@@ -2609,6 +2918,230 @@ mod tests {
         );
 
         network.close().await;
+    }
+
+    /// A network whose DHT bootstrap answers nothing, with a LAN binding, so that LAN-first joins
+    /// defer their public dial.
+    async fn open_blackholed() -> (Arc<Network>, tempfile::TempDir, tokio::net::UdpSocket) {
+        let storage = tempfile::tempdir().expect("tempdir");
+        let blackhole = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("blackhole socket");
+        let network = Network::open(
+            Corestore::open(storage.path()).expect("corestore"),
+            vec![
+                blackhole
+                    .local_addr()
+                    .expect("blackhole address")
+                    .to_string(),
+            ],
+            None,
+            0,
+            None,
+            None,
+            false,
+            false,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .expect("network");
+        let lan: Arc<dyn LanBinding> = Arc::new(RecordingLan {
+            events: Mutex::new(Vec::new()),
+        });
+        network.set_lan(Some(lan)).await.expect("LAN binding");
+        (network, storage, blackhole)
+    }
+
+    /// Whether a LAN-first join's deferred dial asked the swarm to dial.
+    async fn fallback_dialed(handle: tokio::task::JoinHandle<bool>) -> bool {
+        tokio::time::timeout(Duration::from_secs(10), handle)
+            .await
+            .expect("the fallback ends")
+            .expect("the fallback task")
+    }
+
+    /// Closes `network`, and fails the test when the close stalls.
+    async fn close_within(network: &Network) {
+        tokio::time::timeout(Duration::from_secs(10), network.close())
+            .await
+            .expect("the network closes");
+    }
+
+    /// A connection that `network`'s replication serves, as `accept` attaches one, with the
+    /// remote mux that keeps it open.
+    fn scoped_test_conn(
+        network: &Network,
+        peer: [u8; 32],
+        topics: Vec<[u8; 32]>,
+    ) -> (ConnectionHandle, Mux) {
+        let ((ar, aw), (br, bw)) = protomux::memory::duplex(64);
+        let mux = Mux::new(
+            ar,
+            aw,
+            StreamInfo {
+                is_initiator: true,
+                ..StreamInfo::default()
+            },
+        );
+        let remote = Mux::new(br, bw, StreamInfo::default());
+        let conn = ConnectionHandle::for_test(peer, mux, false, topics);
+        network.replication.replicate_conn(conn.mux(), &[]);
+        (conn, remote)
+    }
+
+    /// A `leave_peer` cancels the deferred public dial of an earlier LAN-first join, through the
+    /// public API, also when a new join names the peer again before that dial is due.
+    #[tokio::test]
+    async fn leave_peer_cancels_a_pending_lan_first_fallback() {
+        let (network, _storage, _blackhole) = open_blackholed().await;
+        let peer = [55u8; 32];
+        let key = hex(&peer);
+
+        let left = network
+            .join_peer_with_handle(&key, true)
+            .expect("a LAN-first join defers its public dial");
+        network.leave_peer(&key);
+        assert!(
+            !fallback_dialed(left).await,
+            "the fallback of a left peer does not dial"
+        );
+        assert!(!lock(&network.explicit_peers).contains_key(&peer));
+
+        let stale = network
+            .join_peer_with_handle(&key, true)
+            .expect("a LAN-first join defers its public dial");
+        network.leave_peer(&key);
+        let fresh = network
+            .join_peer_with_handle(&key, true)
+            .expect("a LAN-first join defers its public dial");
+        assert!(
+            !fallback_dialed(stale).await,
+            "the fallback of the join before the leave does not dial for the new join"
+        );
+        assert!(
+            fallback_dialed(fresh).await,
+            "the fallback of the new join dials when no LAN peer connected"
+        );
+        assert!(lock(&network.explicit_peers).contains_key(&peer));
+
+        close_within(&network).await;
+    }
+
+    /// A topic that a lookup matched while no scope was registered for it gets its scope at the
+    /// next match, once the scope is back (a leave, then a new join of the topic).
+    #[tokio::test]
+    async fn a_recorded_topic_gets_its_scope_at_the_next_match() {
+        let (network, _storage, _blackhole) = open_blackholed().await;
+        let (conn, _remote) = scoped_test_conn(&network, [66u8; 32], Vec::new());
+        let topic = [77u8; 32];
+
+        network.grant_late_topic(&conn, topic);
+        assert!(conn.has_topic(&topic), "the match is recorded");
+        assert!(!network.replication.conn_has_scope(conn.mux(), "bucket:ab"));
+
+        network.replication.register_topic(topic, "bucket:ab");
+        network.grant_late_topic(&conn, topic);
+        assert!(
+            network.replication.conn_has_scope(conn.mux(), "bucket:ab"),
+            "the next match grants the scope that came back"
+        );
+
+        close_within(&network).await;
+    }
+
+    /// A cleanup that closes a connection first wins: a lookup that matches the connection
+    /// later records no topic and grants no scope on its mux, which stays open on a public
+    /// connection.
+    #[tokio::test]
+    async fn a_closed_connection_gets_no_late_scope() {
+        let (network, _storage, _blackhole) = open_blackholed().await;
+        let found_by = [88u8; 32];
+        let (conn, _remote) = scoped_test_conn(&network, [67u8; 32], vec![found_by]);
+        let topic = [77u8; 32];
+        network.replication.register_topic(topic, "bucket:ab");
+
+        assert!(
+            conn.close_if_only_topic(&found_by),
+            "the cleanup closes the connection"
+        );
+        network.grant_late_topic(&conn, topic);
+        assert!(!conn.has_topic(&topic));
+        assert!(
+            !network.replication.conn_has_scope(conn.mux(), "bucket:ab"),
+            "a closed connection gets no late scope"
+        );
+
+        close_within(&network).await;
+    }
+
+    /// The scan of an explicit peer's topics: a lookup that does not end holds up no other
+    /// topic, a lookup that ends after the wait counts at the next try with no second lookup,
+    /// a lookup that keeps failing stops after the last try, and the scan drops a lookup that
+    /// is still running when it ends.
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_lookup_holds_up_no_other_topic_and_none_runs_twice() {
+        let peer = [9u8; 32];
+        let (stalled, slow, failing, quick) = ([1u8; 32], [2u8; 32], [3u8; 32], [4u8; 32]);
+        let mut started: HashMap<[u8; 32], usize> = HashMap::new();
+        let mut found: Vec<([u8; 32], Duration)> = Vec::new();
+        let held_by_lookups = Arc::new(());
+        let begin = tokio::time::Instant::now();
+        let scan = scan_lookups(
+            vec![stalled, slow, failing, quick],
+            LOOKUP_WAIT,
+            EXPLICIT_LOOKUP_RETRIES,
+            || true,
+            |topic| -> Lookup {
+                *started.entry(topic).or_default() += 1;
+                let held = held_by_lookups.clone();
+                Box::pin(async move {
+                    let _held = held;
+                    if topic == stalled {
+                        std::future::pending::<()>().await;
+                    }
+                    if topic == slow {
+                        tokio::time::sleep(LOOKUP_WAIT * 2).await;
+                    }
+                    (topic != failing).then(|| HashSet::from([peer]))
+                })
+            },
+            |topic, announcers| {
+                if announcers.contains(&peer) {
+                    found.push((topic, begin.elapsed()));
+                }
+            },
+        );
+        tokio::time::timeout(Duration::from_secs(600), scan)
+            .await
+            .expect("the scan ends");
+
+        assert_eq!(
+            Arc::strong_count(&held_by_lookups),
+            1,
+            "the scan drops the lookup that did not end"
+        );
+        let topics: Vec<[u8; 32]> = found.iter().map(|(topic, _)| *topic).collect();
+        assert_eq!(
+            topics,
+            vec![quick, slow],
+            "the quick lookup counts at the first try, the slow one at the next"
+        );
+        assert!(
+            found[0].1 < LOOKUP_WAIT * 3,
+            "the stalled and the slow lookups held up the quick one for one wait each, not more"
+        );
+        assert_eq!(
+            started.get(&stalled),
+            Some(&1),
+            "a running lookup is not started again"
+        );
+        assert_eq!(started.get(&slow), Some(&1));
+        assert_eq!(
+            started.get(&failing),
+            Some(&3),
+            "a failing lookup gets the first try and two more"
+        );
+        assert_eq!(started.get(&quick), Some(&1));
     }
 
     #[tokio::test]

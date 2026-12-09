@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::Duration;
 
@@ -321,6 +321,10 @@ impl IdentityChannel for ChannelHandle {
         self.require().list_writers().await
     }
 
+    fn is_guest(&self) -> bool {
+        self.get().is_some_and(|channel| channel.is_guest())
+    }
+
     fn update(&mut self) {
         if let Some(channel) = self.get() {
             channel.changed();
@@ -554,6 +558,14 @@ pub struct Shared {
     pub blob_server_init: tokio::sync::Mutex<()>,
     pub stream_addr: std::net::SocketAddr,
     pub stream_window: u64,
+    /// `migrateLocalLibrary`'s `inflight` run.
+    pub migrate_inflight: Mutex<Option<super::migrate::MigrateRun>>,
+    /// Join-mode flag of the Account Sync session before a candidate seed switch started.
+    pub prior_account_join: AtomicBool,
+    /// Monotonic token generator for candidate seed-switch transactions.
+    pub seed_switch_next: AtomicU64,
+    /// Owning token of the currently in-flight candidate seed switch, if any.
+    pub active_seed_switch: Mutex<Option<u64>>,
 }
 
 impl Shared {
@@ -566,7 +578,16 @@ impl Shared {
         *slot = identity.id_vault().cloned();
         self.vault_locked
             .store(identity.is_vault_locked(), Ordering::Release);
-        *lock(&self.founded_key) = identity.founded_key().to_owned();
+        // What Account Sync reads: `foundedKey() || vaultMetadata()?.founded || ''`.
+        let founded = identity.founded_key();
+        *lock(&self.founded_key) = if founded.is_empty() {
+            identity
+                .vault_metadata()
+                .map(|meta| meta.founded)
+                .unwrap_or_default()
+        } else {
+            founded.to_owned()
+        };
         *lock(&self.access_keys) = identity.access_keys().clone();
     }
 
@@ -877,17 +898,29 @@ impl CoreNode {
         let vault_channel = lock(&self.inner.vault)
             .as_ref()
             .map(|vault| vault.channel_key.clone());
+        // A guest shows no channel and no primary source, and is never writable.
+        let guest = channel.is_guest();
+        let mut sources = self.list_sources_value();
+        if guest {
+            sources.retain(|source| !source.primary);
+        }
         Status {
-            tracker: if channel.use_primary() || channel.has_entries() {
+            guest,
+            tracker: if !guest && (channel.use_primary() || channel.has_entries()) {
                 channel.primary_key()
             } else {
                 String::new()
             },
-            channel: channel.primary_key(),
+            channel: if guest {
+                String::new()
+            } else {
+                channel.primary_key()
+            },
             writer: writer_hex.clone(),
-            writable: channel.writable()
-                || writer_hex == channel.primary_key()
-                || vault_channel.as_deref() == Some(channel.primary_key().as_str()),
+            writable: !guest
+                && (channel.writable()
+                    || writer_hex == channel.primary_key()
+                    || vault_channel.as_deref() == Some(channel.primary_key().as_str())),
             blobs: hex(&blobs.blobs_key()),
             blob_bytes,
             cached_bytes,
@@ -905,7 +938,7 @@ impl CoreNode {
             inflight_blocks: blobs.inflight_blocks().await,
             rtt: serde_json::Number::from(sample.rtt),
             retransmits: sample.retransmits,
-            sources: self.list_sources_value(),
+            sources,
             reciprocity: Reciprocity {
                 tier,
                 seeded_bytes: blob_bytes + cached_bytes,
@@ -1127,12 +1160,17 @@ impl CoreNode {
         self.inner.closing.store(true, Ordering::Release);
         let _ = self.lock_vault().await;
         // `close()` resumes a suspended store before anything else touches it; here first,
-        // because a store access blocks its thread while the store is suspended. A store that
-        // cannot reopen is closed instead, so the accesses waiting on it fail with `Closed`
-        // and the steps below cannot wait on it for good.
-        if StoreSuspension::resume(self.store()).is_err() {
-            StoreSuspension::close(self.store());
-        }
+        // because a store access blocks its thread while the store is suspended. Run it on the
+        // blocking pool so a contended store lock cannot wedge Tokio core workers or defeat the
+        // relay's cooperative shutdown timeout. A store that cannot reopen is closed instead, so
+        // accesses waiting on it fail with `Closed` and the steps below cannot wait on it.
+        let store = self.store().clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            if StoreSuspension::resume(&store).is_err() {
+                StoreSuspension::close(&store);
+            }
+        })
+        .await;
         if let Some(search) = self.inner.net.get().and_then(|net| net.search.get()) {
             search.close();
         }
@@ -1170,6 +1208,60 @@ impl CoreNode {
         self.inner.replication.close();
         self.inner.storage.close().await;
         Ok(())
+    }
+
+    /// Returns true while Account Sync is holding an uncommitted candidate pairing session.
+    pub fn is_account_provisional(&self) -> bool {
+        self.inner
+            .account
+            .get()
+            .is_some_and(|account| account.is_provisional())
+    }
+
+    /// Returns the active committed Account Sync generation, or `None` while provisional or absent.
+    pub fn committed_account_generation(&self) -> Option<u64> {
+        self.inner
+            .account
+            .get()
+            .and_then(|account| account.committed_generation())
+    }
+
+    /// Reads Account Sync state bound to a committed session generation.
+    pub async fn account_state_committed(
+        &self,
+        expected_generation: u64,
+    ) -> Result<AccountState, String> {
+        match self.inner.account.get() {
+            Some(account) => account.state_committed(expected_generation).await,
+            None => Err("Account sync is not available".to_owned()),
+        }
+    }
+
+    /// Writes an Account Sync record bound to a committed session generation.
+    pub async fn account_put_committed(
+        &self,
+        expected_generation: u64,
+        key: &str,
+        value: Value,
+    ) -> Result<AccountPutResult, String> {
+        match self.inner.account.get() {
+            Some(account) => account.put_committed(expected_generation, key, value).await,
+            None => Err("Account sync is not available".to_owned()),
+        }
+    }
+
+    /// Exposes the node's pairing subsystem for direct listener registration and inspection.
+    pub fn pairing(&self) -> Option<&Arc<super::pairing::DevicePairing>> {
+        self.inner.pairing.get()
+    }
+
+    /// Fires strictly after a candidate peer control-channel close callback finishes.
+    pub fn on_pair_peer_close(&self) -> watch::Receiver<u64> {
+        self.inner
+            .pairing
+            .get()
+            .map(|pairing| pairing.on_candidate_peer_close())
+            .unwrap_or_else(|| watch::channel(0u64).1)
     }
 
     /// `grantWriter(writer, { role, alias, indexer })`.
@@ -1295,6 +1387,10 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
         blob_server_init: tokio::sync::Mutex::new(()),
         stream_addr,
         stream_window,
+        migrate_inflight: Mutex::new(None),
+        prior_account_join: AtomicBool::new(false),
+        seed_switch_next: AtomicU64::new(1),
+        active_seed_switch: Mutex::new(None),
     });
     let node = Arc::new(CoreNode {
         inner: shared.clone(),
@@ -1306,6 +1402,7 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
         *lock(&shared.changes) = Some(sender);
     }
 
+    let guest_opt = options.get("guest").is_some_and(js_truthy);
     let identity = IdentityStore::new(IdentityContext {
         storage: PathBuf::from(&storage_path),
         mnemonic: options
@@ -1321,7 +1418,7 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
             .and_then(Value::as_str)
             .map(|text| text.to_owned()),
         best_effort_vault_key: options.get("bestEffortVaultKey").is_some_and(js_truthy),
-        guest: options.get("guest").is_some_and(js_truthy),
+        guest: guest_opt,
         channel: handle.clone(),
     })?;
     {
@@ -1344,7 +1441,6 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
     }
     let join_opt = options.get("join").is_some_and(js_truthy);
     let found_opt = options.get("found").is_some_and(js_truthy);
-    let guest_opt = options.get("guest").is_some_and(js_truthy);
     let initial_sources: Vec<SourceSpec> = options
         .get("sources")
         .and_then(Value::as_array)
@@ -1356,6 +1452,8 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
         })
         .unwrap_or_default();
 
+    // `isGuest`: a TV booted with no account opens a throwaway local Autobee in `channel:guest`.
+    // It never mints a seed or a founder.
     let is_guest = {
         let guard = shared.identity.lock().await;
         let identity = guard.as_ref().expect("identity constructed");
@@ -1532,6 +1630,7 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
         Some(replication.clone()),
     )
     .await?;
+    channel.set_guest(is_guest);
     replication.register_topic(
         hypercore::crypto::discovery_key(&channel.auto().key),
         &primary_scope,
@@ -1542,10 +1641,10 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
     if !is_guest {
         let mut guard = shared.identity.lock().await;
         let identity = guard.as_mut().expect("identity constructed");
-        if channel.writable() && identity.founded_key().is_empty() {
+        if !is_guest && channel.writable() && identity.founded_key().is_empty() {
             identity.mark_founded(&primary_hex);
         }
-        if identity.is_dirty() {
+        if !is_guest && identity.is_dirty() {
             let _ = identity.save_identity();
         }
         shared.refresh_from(identity);
@@ -1592,7 +1691,10 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
             .as_ref()
             .is_some_and(|identity| identity.founded_key() == primary_hex)
     };
-    if channel.writable() && founded_here && channel.view_get_timeout(b"meta/owner").await.is_none()
+    if !is_guest
+        && channel.writable()
+        && founded_here
+        && channel.view_get_timeout(b"meta/owner").await.is_none()
     {
         let owner = lock(&shared.vault)
             .as_ref()
@@ -2051,6 +2153,12 @@ impl PairHost for PairHostImpl {
             .unwrap_or([0u8; 32])
     }
 
+    fn is_guest(&self) -> bool {
+        self.0
+            .upgrade()
+            .is_some_and(|shared| shared.channel.get().is_some_and(|ch| ch.is_guest()))
+    }
+
     fn grant_writer(
         &self,
         writer: String,
@@ -2118,6 +2226,171 @@ impl PairHost for PairHostImpl {
             let _ = account.open().await;
             let _ = account.claim_device(&alias).await;
             shared.record_self_device_link(&alias).await;
+        })
+    }
+
+    fn begin_seed_switch(
+        &self,
+    ) -> futures_util::future::BoxFuture<'static, Result<super::pairing::SeedSwitchTx, String>>
+    {
+        let weak = self.0.clone();
+        Box::pin(async move {
+            let shared = weak.upgrade().ok_or_else(|| "Node closed".to_owned())?;
+            let guard = shared.identity.lock().await;
+            let token = {
+                let mut active = lock(&shared.active_seed_switch);
+                if active.is_some() {
+                    return Err("seed_switch_in_progress".to_owned());
+                }
+                let token = shared.seed_switch_next.fetch_add(1, Ordering::AcqRel);
+                *active = Some(token);
+                token
+            };
+            let Some(identity) = guard.as_ref() else {
+                *lock(&shared.active_seed_switch) = None;
+                return Err("Identity unavailable".to_owned());
+            };
+            let snapshot = match identity.begin_seed_switch() {
+                Ok(snapshot) => snapshot,
+                Err(error) => {
+                    *lock(&shared.active_seed_switch) = None;
+                    return Err(error.to_string());
+                }
+            };
+            if let Some(account) = shared.account.get() {
+                shared
+                    .prior_account_join
+                    .store(account.is_join_session(), Ordering::Release);
+                account.enter_provisional(token);
+            }
+            Ok(super::pairing::SeedSwitchTx { snapshot, token })
+        })
+    }
+
+    fn switch_master_seed(
+        &self,
+        token: u64,
+        mut seed_hex: String,
+    ) -> futures_util::future::BoxFuture<'static, Result<(), String>> {
+        let weak = self.0.clone();
+        Box::pin(async move {
+            let res = async {
+                let shared = weak.upgrade().ok_or_else(|| "Node closed".to_owned())?;
+                let mut guard = shared.identity.lock().await;
+                if *lock(&shared.active_seed_switch) != Some(token) {
+                    return Err("stale_seed_switch".to_owned());
+                }
+                let identity = guard
+                    .as_mut()
+                    .ok_or_else(|| "Identity unavailable".to_owned())?;
+                identity
+                    .switch_master_seed(&seed_hex)
+                    .map_err(|e| e.to_string())?;
+                shared.refresh_from(identity);
+                Ok::<(), String>(())
+            }
+            .await;
+            zeroize::Zeroize::zeroize(&mut seed_hex);
+            res
+        })
+    }
+
+    fn rollback_seed_switch(
+        &self,
+        tx: super::pairing::SeedSwitchTx,
+    ) -> futures_util::future::BoxFuture<'static, Result<(), String>> {
+        let weak = self.0.clone();
+        Box::pin(async move {
+            // A node that closed while the switch ran has no identity to restore in RAM; its
+            // files still go back, so that it starts on the old vault.
+            let Some(shared) = weak.upgrade() else {
+                return tx.snapshot.restore_files().map_err(|e| e.to_string());
+            };
+            if *lock(&shared.active_seed_switch) != Some(tx.token) {
+                return Err("stale_seed_switch".to_owned());
+            }
+            let restored = {
+                let mut guard = shared.identity.lock().await;
+                if *lock(&shared.active_seed_switch) != Some(tx.token) {
+                    return Err("stale_seed_switch".to_owned());
+                }
+                let Some(identity) = guard.as_mut() else {
+                    let res = tx.snapshot.restore_files().map_err(|e| e.to_string());
+                    let mut active = lock(&shared.active_seed_switch);
+                    if *active == Some(tx.token) {
+                        *active = None;
+                    }
+                    return res;
+                };
+                let restored = identity
+                    .rollback_seed_switch(tx.snapshot)
+                    .map_err(|e| e.to_string());
+                shared.refresh_from(identity);
+                restored
+            };
+            let account_res = if let Some(account) = shared.account.get().cloned() {
+                let prior_join = shared.prior_account_join.load(Ordering::Acquire);
+                Some(
+                    account
+                        .reconcile_after_rollback(tx.token, restored.is_ok(), prior_join)
+                        .await,
+                )
+            } else {
+                None
+            };
+            {
+                let mut active = lock(&shared.active_seed_switch);
+                if *active == Some(tx.token) {
+                    *active = None;
+                }
+            }
+            if restored.is_ok()
+                && let Some(res) = account_res
+            {
+                res?;
+            }
+            restored
+        })
+    }
+
+    fn commit_seed_switch(&self, tx: super::pairing::SeedSwitchTx) -> Result<(), String> {
+        let Some(shared) = self.0.upgrade() else {
+            return Err("Node closed".to_owned());
+        };
+        {
+            let mut active = lock(&shared.active_seed_switch);
+            if *active != Some(tx.token) {
+                return Err("stale_seed_switch".to_owned());
+            }
+            *active = None;
+        }
+        tx.snapshot.commit();
+        if let Some(account) = shared.account.get() {
+            account.commit_provisional(tx.token);
+        }
+        Ok(())
+    }
+
+    fn open_account_join(
+        &self,
+        token: u64,
+    ) -> futures_util::future::BoxFuture<'static, Result<Option<String>, String>> {
+        let weak = self.0.clone();
+        Box::pin(async move {
+            let Some(shared) = weak.upgrade() else {
+                return Ok(None);
+            };
+            if *lock(&shared.active_seed_switch) != Some(token) {
+                return Err("stale_seed_switch".to_owned());
+            }
+            let Some(account) = shared.account.get().cloned() else {
+                return Ok(None);
+            };
+            account.open_with(true).await?;
+            if *lock(&shared.active_seed_switch) != Some(token) {
+                return Err("stale_seed_switch".to_owned());
+            }
+            Ok(Some(account.status().await.account_key))
         })
     }
 
@@ -3125,6 +3398,36 @@ impl Node for CoreNode {
         serde_json::from_value(value).map_err(|error| NodeError(error.to_string()))
     }
 
+    async fn ensure_vault(&self) -> Result<EnsuredVault, CodedError> {
+        let (channel_key, account_key, owner_public_key) = {
+            let mut guard = self.inner.identity.lock().await;
+            let identity = guard
+                .as_mut()
+                .ok_or_else(|| CodedError::new("Identity unavailable"))?;
+            let keys = match identity.ensure_vault_persisted() {
+                Ok(vault) => (
+                    vault.channel_key.clone(),
+                    vault.account_key.clone(),
+                    vault.owner_public_key.clone(),
+                ),
+                Err(error) if error.message() == "vault_locked" => {
+                    return Err(CodedError::vault_locked());
+                }
+                Err(error) => return Err(CodedError::new(error.message())),
+            };
+            self.inner.refresh_from(identity);
+            keys
+        };
+        let channel = self.channel();
+        let reopen_needed = channel.is_guest() || channel.primary_key() != channel_key;
+        Ok(EnsuredVault {
+            channel_key,
+            account_key,
+            owner_public_key,
+            reopen_needed,
+        })
+    }
+
     async fn vault_status(&self) -> VaultStatus {
         let guard = self.inner.identity.lock().await;
         guard.as_ref().expect("identity constructed").vault_status()
@@ -3186,8 +3489,15 @@ impl Node for CoreNode {
             self.inner.refresh_from(identity);
             st
         };
+        // The app's `lockVault` returns before its lock listeners when no vault is configured.
+        if !st.configured {
+            return st;
+        }
         if let Some(account) = self.inner.account.get() {
             account.on_vault_lock().await;
+        }
+        if let Some(pairing) = self.inner.pairing.get() {
+            pairing.on_vault_lock();
         }
         st
     }
@@ -3265,16 +3575,16 @@ impl Node for CoreNode {
         self.inner.vault_unlocks.subscribe()
     }
 
-    async fn pair_start(&self, opts: PairStartOptions) -> Result<PairStatus, String> {
+    async fn pair_start(&self, opts: PairStartOptions) -> Result<PairStatus, CodedError> {
         match self.inner.pairing.get() {
             Some(pairing) => pairing.start(opts),
-            None => Err("Device pairing is not available".to_owned()),
+            None => Err(CodedError::new("Device pairing is not available")),
         }
     }
 
-    async fn pair_cancel(&self) -> PairStatus {
+    async fn pair_cancel(&self, reason: &str) -> PairStatus {
         match self.inner.pairing.get() {
-            Some(pairing) => pairing.cancel(),
+            Some(pairing) => pairing.cancel(reason),
             None => PairStatus::default(),
         }
     }
@@ -3286,17 +3596,28 @@ impl Node for CoreNode {
         }
     }
 
-    async fn pair_approve(&self, request_id: &str) -> Result<PairApproveResult, String> {
+    async fn pair_approve(&self, request_id: &str) -> Result<PairApproveResult, CodedError> {
         match self.inner.pairing.get() {
             Some(pairing) => pairing.approve(request_id).await,
-            None => Err("Device pairing is not available".to_owned()),
+            None => Err(CodedError::new("Device pairing is not available")),
         }
     }
 
-    async fn pair_deny(&self, request_id: &str) -> Result<PairDenyResult, String> {
+    async fn pair_deny(
+        &self,
+        request_id: &str,
+        reason: &str,
+    ) -> Result<PairDenyResult, CodedError> {
         match self.inner.pairing.get() {
-            Some(pairing) => pairing.deny(request_id),
-            None => Err("Device pairing is not available".to_owned()),
+            Some(pairing) => pairing.deny(request_id, reason),
+            None => Err(CodedError::new("Device pairing is not available")),
+        }
+    }
+
+    async fn pair_accept(&self, opts: PairAcceptOptions) -> Result<PairAcceptResult, CodedError> {
+        match self.inner.pairing.get() {
+            Some(pairing) => pairing.accept(opts).await,
+            None => Err(CodedError::new("Device pairing is not available")),
         }
     }
 
@@ -3313,6 +3634,18 @@ impl Node for CoreNode {
             .get()
             .map(|pairing| pairing.onchange())
             .unwrap_or_else(|| watch::channel(0u64).1)
+    }
+
+    fn on_pair_event(&self) -> tokio::sync::broadcast::Receiver<Value> {
+        self.inner
+            .pairing
+            .get()
+            .map(|pairing| pairing.on_event())
+            .unwrap_or_else(|| tokio::sync::broadcast::channel(1).1)
+    }
+
+    async fn migrate_local_library(&self, opts: MigrateOptions) -> Result<MigrateResult, String> {
+        super::migrate::migrate_local_library(Arc::clone(&self.inner), opts).await
     }
 
     async fn grant_writer(

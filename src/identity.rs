@@ -11,7 +11,7 @@
 use std::fmt;
 use std::fs;
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
 use zeroize::Zeroize;
@@ -49,6 +49,11 @@ pub trait Channel {
 
     /// `ctx.channel.listWriters()`.
     fn list_writers(&mut self) -> impl Future<Output = Vec<Value>>;
+
+    /// `ctx.channel.isGuest`: the node booted into a throwaway `channel:guest`.
+    fn is_guest(&self) -> bool {
+        false
+    }
 
     /// `ctx.update()`.
     fn update(&mut self);
@@ -112,6 +117,7 @@ impl From<VaultError> for IdentityError {
 /// `createIdentity(ctx)`: the vault, the saved subscriber keys and the channel calls that use them.
 pub struct Identity<C: Channel> {
     channel: C,
+    storage: PathBuf,
     file: PathBuf,
     vault_mgr: VaultManager,
     access_keys: Map<String, Value>,
@@ -128,6 +134,86 @@ impl<C: Channel> Drop for Identity<C> {
             v.zeroize();
         }
         self.current_seed_hex.zeroize();
+    }
+}
+
+/// `beginSeedSwitch()`: what a pairing switch replaces, kept until
+/// [`Identity::rollback_seed_switch`] restores it or [`SeedSwitch::commit`] drops it. Every
+/// secret in it is zeroized when it is dropped.
+pub struct SeedSwitch {
+    identity_path: PathBuf,
+    vault_path: PathBuf,
+    identity_file: Option<Vec<u8>>,
+    vault_file: Option<Vec<u8>>,
+    seed_hex: String,
+    founded: String,
+}
+
+impl SeedSwitch {
+    /// `commit()`: keep the new seed and wipe the snapshot.
+    pub fn commit(self) {}
+
+    /// Puts `vault.enc`, then `identity.json`, back with no identity loaded: the rollback on
+    /// disk for a node that closed while its switch ran, so that it starts on the old vault.
+    pub fn restore_files(self) -> Result<(), IdentityError> {
+        restore_file(&self.vault_path, self.vault_file.as_deref())?;
+        restore_file(&self.identity_path, self.identity_file.as_deref())
+    }
+}
+
+impl Drop for SeedSwitch {
+    fn drop(&mut self) {
+        if let Some(bytes) = self.identity_file.as_mut() {
+            bytes.zeroize();
+        }
+        if let Some(bytes) = self.vault_file.as_mut() {
+            bytes.zeroize();
+        }
+        self.seed_hex.zeroize();
+    }
+}
+
+fn locked_error() -> IdentityError {
+    IdentityError::new("vault_locked")
+}
+
+/// Writes `bytes` to `path` through `.tmp` and a rename, mode `0600`.
+fn write_file_0600(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut tmp = path.as_os_str().to_os_string();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut handle = options.open(&tmp)?;
+    handle.write_all(bytes)?;
+    drop(handle);
+    fs::rename(&tmp, path)
+}
+
+/// Puts a file back as a snapshot saw it: its bytes, or no file.
+fn restore_file(path: &Path, bytes: Option<&[u8]>) -> Result<(), IdentityError> {
+    let restored = match bytes {
+        Some(bytes) => write_file_0600(path, bytes),
+        None => match fs::remove_file(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            other => other,
+        },
+    };
+    restored.map_err(|e| IdentityError::new(e.to_string()))
+}
+
+/// A file's bytes, or `None` when there is no file.
+fn read_if_present(path: &Path) -> Result<Option<Vec<u8>>, IdentityError> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(IdentityError::new(e.to_string())),
     }
 }
 
@@ -351,6 +437,7 @@ impl<C: Channel> Identity<C> {
 
         Ok(Self {
             channel: ctx.channel,
+            storage: ctx.storage,
             file,
             vault_mgr,
             access_keys,
@@ -444,24 +531,7 @@ impl<C: Channel> Identity<C> {
         payload.insert("accessKeys".to_owned(), Value::Object(access_keys.clone()));
         let text = serde_json::to_string_pretty(&Value::Object(payload))
             .map_err(|e| IdentityError::new(e.to_string()))?;
-        let mut tmp = self.file.clone().into_os_string();
-        tmp.push(".tmp");
-        let tmp = PathBuf::from(tmp);
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let write = || -> std::io::Result<()> {
-            use std::io::Write;
-            let mut handle = options.open(&tmp)?;
-            handle.write_all(text.as_bytes())?;
-            drop(handle);
-            fs::rename(&tmp, &self.file)
-        };
-        write().map_err(|e| IdentityError::new(e.to_string()))
+        write_file_0600(&self.file, text.as_bytes()).map_err(|e| IdentityError::new(e.to_string()))
     }
 
     /// `saveIdentity`: tmp then rename with mode `0600`; throws when `identity.json` or
@@ -810,23 +880,100 @@ impl<C: Channel> Identity<C> {
         Some((epoch_key, access_uri))
     }
 
+    /// `beginSeedSwitch()`: snapshots `identity.json`, `vault.enc`, the seed and the founded key
+    /// before a pairing switch, so that a failed switch can put them back.
+    pub fn begin_seed_switch(&self) -> Result<SeedSwitch, IdentityError> {
+        if self.vault_mgr.is_locked() {
+            return Err(locked_error());
+        }
+        // The snapshot exists before the reads, so that its drop wipes a file read in before a
+        // later read fails.
+        let mut snapshot = SeedSwitch {
+            identity_path: self.file.clone(),
+            vault_path: self.vault_mgr.vault_file().to_path_buf(),
+            identity_file: None,
+            vault_file: None,
+            seed_hex: self.current_seed_hex.clone(),
+            founded: self.founded_key.clone(),
+        };
+        snapshot.identity_file = read_if_present(&snapshot.identity_path)?;
+        snapshot.vault_file = read_if_present(&snapshot.vault_path)?;
+        Ok(snapshot)
+    }
+
+    /// `rollback()` of a [`SeedSwitch`]. When the vault is locked now, it puts the sealed
+    /// `vault.enc` bytes back and reloads the vault locked, with no seed in RAM; else it derives
+    /// the old seed again and saves it. Then it puts `identity.json` back.
+    pub fn rollback_seed_switch(&mut self, mut snapshot: SeedSwitch) -> Result<(), IdentityError> {
+        if let Some(mut failed) = self.vault.take() {
+            failed.zeroize();
+        }
+        self.founded_key = std::mem::take(&mut snapshot.founded);
+        self.current_seed_hex.zeroize();
+        self.current_seed_hex.clear();
+        if self.vault_mgr.is_locked() {
+            restore_file(self.vault_mgr.vault_file(), snapshot.vault_file.as_deref())?;
+            self.vault_mgr = VaultManager::new(&self.storage);
+            self.access_keys.clear();
+        } else {
+            self.current_seed_hex = std::mem::take(&mut snapshot.seed_hex);
+            if !self.current_seed_hex.is_empty() {
+                self.vault = Some(derive_identity_from_seed_hex(&self.current_seed_hex)?);
+            }
+            if self.vault_mgr.is_configured() {
+                self.save_identity()?;
+            }
+        }
+        restore_file(&self.file, snapshot.identity_file.as_deref())?;
+        self.dirty = false;
+        self.channel.update();
+        Ok(())
+    }
+
+    /// `ensureVaultPersisted()`: derive a master seed when there is none and save it.
+    pub fn ensure_vault_persisted(&mut self) -> Result<&Vault, IdentityError> {
+        if self.vault_mgr.is_locked() || self.ensure_vault().is_none() {
+            return Err(locked_error());
+        }
+        if self.dirty {
+            self.save_identity()?;
+        }
+        self.channel.update();
+        self.vault.as_ref().ok_or_else(locked_error)
+    }
+
     /// `identity`: the channel, this device's writer, role and epoch key for the apps.
     /// The 12-word recovery phrase is shown strictly once at generation and never returned here.
+    /// A guest node shows no channel, no writers and no epoch access.
     pub async fn identity(&mut self, _reveal_mnemonic: bool) -> Result<Value, IdentityError> {
+        let guest = self.channel.is_guest();
         let epoch = self.channel.current_channel_epoch().await;
         let role = self.channel.local_role().await;
         let primary = self.channel.primary_key();
-        let access = self.epoch_access(epoch);
-        let writable = self.channel.writable() || role.as_deref() == Some("owner");
-        let writers = self.channel.list_writers().await;
+        let access = if guest {
+            None
+        } else {
+            self.epoch_access(epoch)
+        };
+        let writable = !guest && (self.channel.writable() || role.as_deref() == Some("owner"));
+        let writers = if guest {
+            Vec::new()
+        } else {
+            self.channel.list_writers().await
+        };
         let configured = self.vault_mgr.is_configured();
         let locked = self.vault_mgr.is_locked();
         let mut out = Map::new();
-        out.insert("channel".to_owned(), Value::String(primary));
+        let channel = if guest { String::new() } else { primary };
+        out.insert("channel".to_owned(), Value::String(channel));
+        out.insert(
+            "founded".to_owned(),
+            Value::String(self.founded_key.clone()),
+        );
         out.insert("writer".to_owned(), Value::String(self.channel.local_key()));
         out.insert("role".to_owned(), role.map_or(Value::Null, Value::String));
         out.insert("writable".to_owned(), Value::Bool(writable));
-        out.insert("guest".to_owned(), Value::Bool(self.is_guest()));
+        out.insert("guest".to_owned(), Value::Bool(guest));
         out.insert(
             "mnemonicSet".to_owned(),
             Value::Bool(!self.current_seed_hex.is_empty() || configured),

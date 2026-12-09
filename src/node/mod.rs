@@ -198,6 +198,11 @@ pub trait Node: Send + Sync + 'static {
         &self,
         reveal_mnemonic: bool,
     ) -> impl Future<Output = Result<Identity, Self::Error>> + Send;
+    /// `node.ensureVault()`: an identity with no vault on disk (a guest, or a device that never
+    /// saved one) gets one.
+    fn ensure_vault(&self) -> impl Future<Output = Result<EnsuredVault, CodedError>> + Send {
+        async { Err(CodedError::new("Vault is not available")) }
+    }
     fn vault_status(&self) -> impl Future<Output = VaultStatus> + Send {
         async {
             VaultStatus {
@@ -283,10 +288,10 @@ pub trait Node: Send + Sync + 'static {
     fn pair_start(
         &self,
         _opts: PairStartOptions,
-    ) -> impl Future<Output = Result<PairStatus, String>> + Send {
-        async { Err("Device pairing is not available".to_owned()) }
+    ) -> impl Future<Output = Result<PairStatus, CodedError>> + Send {
+        async { Err(CodedError::new("Device pairing is not available")) }
     }
-    fn pair_cancel(&self) -> impl Future<Output = PairStatus> + Send {
+    fn pair_cancel(&self, _reason: &str) -> impl Future<Output = PairStatus> + Send {
         async { PairStatus::default() }
     }
     fn pair_status(&self) -> impl Future<Output = PairStatus> + Send {
@@ -295,14 +300,22 @@ pub trait Node: Send + Sync + 'static {
     fn pair_approve(
         &self,
         _request_id: &str,
-    ) -> impl Future<Output = Result<PairApproveResult, String>> + Send {
-        async { Err("Device pairing is not available".to_owned()) }
+    ) -> impl Future<Output = Result<PairApproveResult, CodedError>> + Send {
+        async { Err(CodedError::new("Device pairing is not available")) }
     }
     fn pair_deny(
         &self,
         _request_id: &str,
-    ) -> impl Future<Output = Result<PairDenyResult, String>> + Send {
-        async { Err("Device pairing is not available".to_owned()) }
+        _reason: &str,
+    ) -> impl Future<Output = Result<PairDenyResult, CodedError>> + Send {
+        async { Err(CodedError::new("Device pairing is not available")) }
+    }
+    /// `node.pairAccept(opts)`: the phone side of a candidate (`m=c`) pairing link.
+    fn pair_accept(
+        &self,
+        _opts: PairAcceptOptions,
+    ) -> impl Future<Output = Result<PairAcceptResult, CodedError>> + Send {
+        async { Err(CodedError::new("Device pairing is not available")) }
     }
     fn pair_join(
         &self,
@@ -312,6 +325,17 @@ pub trait Node: Send + Sync + 'static {
     }
     fn on_pair_change(&self) -> watch::Receiver<u64> {
         watch::channel(0u64).1
+    }
+    /// `node.onPairEvent(fn)`: one JSON event per pairing step.
+    fn on_pair_event(&self) -> tokio::sync::broadcast::Receiver<Value> {
+        tokio::sync::broadcast::channel(1).1
+    }
+    /// `node.migrateLocalLibrary(opts)`.
+    fn migrate_local_library(
+        &self,
+        _opts: MigrateOptions,
+    ) -> impl Future<Output = Result<MigrateResult, String>> + Send {
+        async { Err("Library migration is not available".to_owned()) }
     }
     fn grant_writer(
         &self,
@@ -395,7 +419,11 @@ pub mod hash_state;
 pub mod meta;
 pub mod meta_helpers;
 pub mod meta_tombstones;
+pub mod migrate;
 pub mod network;
+pub mod pair_candidate_dialer;
+pub mod pair_candidate_host;
+pub mod pair_transport;
 pub mod pairing;
 pub mod replication;
 pub mod sources;

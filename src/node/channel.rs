@@ -481,6 +481,40 @@ impl Handlers for ChannelHandlers {
     }
 }
 
+/// `readChannelAnnounces(store, nsName, keyHex)`: opens another channel of this store from disk,
+/// read-only, and returns the announces in its view.
+pub async fn read_channel_announces(
+    ns: &Corestore,
+    key: [u8; 32],
+) -> Result<Vec<Value>, ChannelError> {
+    let handlers = Arc::new(ChannelHandlers {
+        apply: Apply::new(hex_encode(&key)),
+        key_pair: None,
+    });
+    let bee = Autobee::open(ns, Some(key), handlers).await?;
+    let _ = bee.update().await;
+    let read = view_announces(bee.view.view()).await;
+    let _ = bee.close().await;
+    read
+}
+
+async fn view_announces(view: &Bee) -> Result<Vec<Value>, ChannelError> {
+    let mut stream = view.range(RangeOptions::default());
+    let mut ops = Vec::new();
+    while let Some(entry) = stream.next().await? {
+        let key = String::from_utf8_lossy(&entry.key);
+        if is_system_view_key(&key) || key.starts_with("source/") {
+            continue;
+        }
+        if let Some(op) = decode_op(entry.value)
+            && op.get("type").and_then(Value::as_str) == Some("announce")
+        {
+            ops.push(op);
+        }
+    }
+    Ok(ops)
+}
+
 /// A unified Channel tracker.
 pub struct Channel {
     auto: Arc<Autobee>,
@@ -491,6 +525,8 @@ pub struct Channel {
     writer_sync: tokio::sync::Mutex<()>,
     landings: Arc<Landings>,
     use_primary: AtomicBool,
+    /// `isGuest`: a throwaway `channel:guest` with no role and no writers.
+    guest: AtomicBool,
     has_entries: AtomicBool,
     authority: Mutex<Option<Arc<dyn AppendAuthority>>>,
     hooks: Hooks,
@@ -557,6 +593,7 @@ impl Channel {
             writer_sync: tokio::sync::Mutex::new(()),
             landings,
             use_primary: AtomicBool::new(target.is_some()),
+            guest: AtomicBool::new(false),
             has_entries: AtomicBool::new(false),
             authority: Mutex::new(None),
             hooks,
@@ -621,6 +658,15 @@ impl Channel {
     /// `usePrimaryChannel = ...` at boot.
     pub fn set_use_primary(&self, value: bool) {
         self.use_primary.store(value, Ordering::Release);
+    }
+
+    /// `isGuest` at boot: a guest node (`opts.guest`) with no account yet.
+    pub fn set_guest(&self, value: bool) {
+        self.guest.store(value, Ordering::Release);
+    }
+
+    pub fn is_guest(&self) -> bool {
+        self.guest.load(Ordering::Acquire)
     }
 
     /// `channel.local.length`: the local writer's oplog length.
@@ -789,6 +835,9 @@ impl Channel {
 
     /// `localRole()`: owner, the granted role, or `None`.
     pub async fn local_role(&self) -> Option<String> {
+        if self.is_guest() {
+            return None;
+        }
         let writer = self.local_key();
         self.applied().await;
         if self
@@ -817,6 +866,9 @@ impl Channel {
 
     /// `listWriters()`.
     pub async fn list_writers(&self) -> Vec<Value> {
+        if self.is_guest() {
+            return Vec::new();
+        }
         self.applied().await;
         let self_hex = self.local_key();
         let primary_revoked = self
@@ -1032,6 +1084,9 @@ impl Channel {
         alias: &str,
         indexer: bool,
     ) -> Result<Value, ChannelError> {
+        if self.is_guest() {
+            return Err(ChannelError("Guest mode cannot grant writer roles".into()));
+        }
         let writer_key = writer_key.trim().to_lowercase();
         if !is_hex64(&writer_key) {
             return Err(ChannelError("Writer key must be 64 hex characters".into()));
