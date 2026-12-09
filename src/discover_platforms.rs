@@ -835,10 +835,14 @@ async fn try_youtube_player_ladder(
                 .pointer("/playabilityStatus/reason")
                 .and_then(Value::as_str)
                 .unwrap_or(p_status);
-            last_err = Some(HttpError::new(
+            let err = HttpError::new(
                 403,
                 format!("YouTube video unavailable: {}", truncate_chars(reason, 180)),
-            ));
+            );
+            if p_status == "LOGIN_REQUIRED" && reason.to_ascii_lowercase().contains("not a bot") {
+                return Err(err);
+            }
+            last_err = Some(err);
             continue;
         }
         if require_streams && !has_playable_youtube_url(&data) {

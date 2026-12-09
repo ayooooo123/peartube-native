@@ -3754,6 +3754,10 @@ impl DiscoverVideo {
             .get("audioOnly")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let prefer_home_relay = payload
+            .get("preferHomeRelay")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let explicit_source = payload
             .get("source")
             .and_then(Value::as_str)
@@ -3772,6 +3776,18 @@ impl DiscoverVideo {
             if payload.get("storyboardOnly").is_some_and(js_truthy) {
                 let storyboard = self.youtube_storyboard(&raw_url, ops).await;
                 return Ok(json!({ "storyboard": storyboard.map(|s| s.to_json()) }));
+            }
+            if prefer_home_relay {
+                if let Ok(watched) = self
+                    .watch_via_home_relay(&raw_url, &quality, audio_only)
+                    .await
+                {
+                    return Ok(watched);
+                }
+                return Err(HttpError::new(
+                    403,
+                    "Direct YouTube is bot-checked on this network and Home Relay is unavailable",
+                ));
             }
             let can_ubit_fallback = self.youtube_ubit_fallback_enabled();
             if can_ubit_fallback {
