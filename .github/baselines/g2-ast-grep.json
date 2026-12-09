@@ -1,0 +1,116 @@
+{
+  "schema_version": 1,
+  "gate": "G2",
+  "tool": "ast-grep",
+  "rules": [
+    "no-discarded-io-result"
+  ],
+  "total": 117,
+  "files": {
+    "crates/peartube-bt/src/dht.rs": {
+      "no-discarded-io-result": 2
+    },
+    "crates/peartube-bt/src/piece_store.rs": {
+      "no-discarded-io-result": 5
+    },
+    "crates/peartube-bt/src/session.rs": {
+      "no-discarded-io-result": 1
+    },
+    "crates/peartube-torrent/src/cache.rs": {
+      "no-discarded-io-result": 6
+    },
+    "src/acquire.rs": {
+      "no-discarded-io-result": 2
+    },
+    "src/bin/peartube-relay.rs": {
+      "no-discarded-io-result": 1
+    },
+    "src/cast/castv2.rs": {
+      "no-discarded-io-result": 1
+    },
+    "src/cast/chromecast.rs": {
+      "no-discarded-io-result": 4
+    },
+    "src/cast/disk.rs": {
+      "no-discarded-io-result": 2
+    },
+    "src/cast/pairing.rs": {
+      "no-discarded-io-result": 4
+    },
+    "src/cast/receiver.rs": {
+      "no-discarded-io-result": 2
+    },
+    "src/discover.rs": {
+      "no-discarded-io-result": 6
+    },
+    "src/external/proxy.rs": {
+      "no-discarded-io-result": 5
+    },
+    "src/external/store.rs": {
+      "no-discarded-io-result": 1
+    },
+    "src/external/usenet.rs": {
+      "no-discarded-io-result": 15
+    },
+    "src/magnet_index.rs": {
+      "no-discarded-io-result": 1
+    },
+    "src/media_check.rs": {
+      "no-discarded-io-result": 1
+    },
+    "src/meta_segments.rs": {
+      "no-discarded-io-result": 8
+    },
+    "src/meta_transcode.rs": {
+      "no-discarded-io-result": 1
+    },
+    "src/mirror.rs": {
+      "no-discarded-io-result": 1
+    },
+    "src/mirror/watch.rs": {
+      "no-discarded-io-result": 2
+    },
+    "src/node/blobs.rs": {
+      "no-discarded-io-result": 2
+    },
+    "src/node/catalog.rs": {
+      "no-discarded-io-result": 2
+    },
+    "src/node/meta_helpers.rs": {
+      "no-discarded-io-result": 14
+    },
+    "src/node/meta_tombstones.rs": {
+      "no-discarded-io-result": 2
+    },
+    "src/node/migrate.rs": {
+      "no-discarded-io-result": 1
+    },
+    "src/node/storage.rs": {
+      "no-discarded-io-result": 1
+    },
+    "src/providers/rumble.rs": {
+      "no-discarded-io-result": 2
+    },
+    "src/providers/soulseek.rs": {
+      "no-discarded-io-result": 8
+    },
+    "src/providers/soundcloud.rs": {
+      "no-discarded-io-result": 2
+    },
+    "src/providers/youtube.rs": {
+      "no-discarded-io-result": 2
+    },
+    "src/relay.rs": {
+      "no-discarded-io-result": 1
+    },
+    "src/settings.rs": {
+      "no-discarded-io-result": 1
+    },
+    "src/vault.rs": {
+      "no-discarded-io-result": 1
+    },
+    "src/virtual_webm.rs": {
+      "no-discarded-io-result": 7
+    }
+  }
+}
