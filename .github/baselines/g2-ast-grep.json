@@ -5,7 +5,7 @@
   "rules": [
     "no-discarded-io-result"
   ],
-  "total": 114,
+  "total": 117,
   "files": {
     "crates/peartube-bt/src/dht.rs": {
       "no-discarded-io-result": 2
@@ -73,11 +73,17 @@
     "src/node/blobs.rs": {
       "no-discarded-io-result": 2
     },
+    "src/node/catalog.rs": {
+      "no-discarded-io-result": 2
+    },
     "src/node/meta_helpers.rs": {
       "no-discarded-io-result": 14
     },
     "src/node/meta_tombstones.rs": {
       "no-discarded-io-result": 2
+    },
+    "src/node/migrate.rs": {
+      "no-discarded-io-result": 1
     },
     "src/node/storage.rs": {
       "no-discarded-io-result": 1
