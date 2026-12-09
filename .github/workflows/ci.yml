@@ -199,6 +199,7 @@ jobs:
             --rule clippy::let_underscore_must_use \
             --rule clippy::let_underscore_future \
             --exclude-prefix target/ \
+            --print-baseline \
             --baseline .github/baselines/g2-rust-clippy.json
       # The ignored tests drive the app's own JS: they run here, against the JS_REF checkout.
       - run: cargo test --workspace --no-fail-fast -- --include-ignored --test-threads=1 ${{ matrix.skip }}

@@ -108,4 +108,5 @@ jobs:
             --head "$HEAD" \
             --config sgconfig.audit.yml \
             --rule no-discarded-io-result \
+            --print-baseline \
             --baseline .github/baselines/g2-ast-grep.json
