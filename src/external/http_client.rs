@@ -1174,17 +1174,47 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+        async fn read_http_request_head(
+            stream: &mut tokio::net::TcpStream,
+            pending: &mut Vec<u8>,
+        ) -> Option<String> {
+            let mut chunk = [0u8; 512];
+            loop {
+                if let Some(pos) = pending.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&pending[..pos + 4]).into_owned();
+                    pending.drain(..pos + 4);
+                    return Some(head);
+                }
+                let n = stream.read(&mut chunk).await.ok()?;
+                if n == 0 {
+                    return None;
+                }
+                pending.extend_from_slice(&chunk[..n]);
+            }
+        }
+
+        fn header_value(head: &str, name: &str) -> Option<String> {
+            head.lines().skip(1).find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                k.trim()
+                    .eq_ignore_ascii_case(name)
+                    .then(|| v.trim().to_owned())
+            })
+        }
+
         let accepts = Arc::new(AtomicUsize::new(0));
         let accepts_srv = Arc::clone(&accepts);
         let reused_req_seen = Arc::new(AtomicUsize::new(0));
         let reused_req_seen_srv = Arc::clone(&reused_req_seen);
+        let observed_ranges = Arc::new(Mutex::new(Vec::<(usize, Option<String>)>::new()));
+        let observed_ranges_srv = Arc::clone(&observed_ranges);
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let port = listener.local_addr().expect("addr").port();
 
-        // Connection 1 stays open after response 1, waits until request 2 actually arrives on that
-        // reused socket, and then drops the connection with no response headers so the caller MUST
-        // retry on a fresh socket (Connection 2). Connection 2 then serves requests 2 and 3 over a
-        // single keep-alive socket.
+        // Connection 1 frames full HTTP headers through `\r\n\r\n`, serves response 1, stays open
+        // until the complete header block of request 2 arrives on that reused socket, and then
+        // drops the connection with no response headers so the caller MUST retry on a fresh socket
+        // (Connection 2). Connection 2 frames and serves requests 2 and 3 over one keep-alive socket.
         let handle = tokio::spawn(async move {
             loop {
                 let Ok((mut stream, _)) = listener.accept().await else {
@@ -1192,15 +1222,18 @@ mod tests {
                 };
                 let conn_no = accepts_srv.fetch_add(1, Ordering::SeqCst) + 1;
                 let reused_req_seen = Arc::clone(&reused_req_seen_srv);
+                let observed_ranges = Arc::clone(&observed_ranges_srv);
                 tokio::spawn(async move {
-                    let mut buf = [0u8; 2048];
+                    let mut pending = Vec::new();
                     if conn_no == 1 {
-                        let Ok(n1) = stream.read(&mut buf).await else {
+                        let Some(req1) = read_http_request_head(&mut stream, &mut pending).await
+                        else {
                             return;
                         };
-                        if n1 == 0 {
-                            return;
-                        }
+                        observed_ranges
+                            .lock()
+                            .expect("lock observed ranges")
+                            .push((1, header_value(&req1, "range")));
                         if stream
                             .write_all(
                                 b"HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\nContent-Range: bytes 0-3/12\r\n\r\nabcd",
@@ -1210,23 +1243,31 @@ mod tests {
                         {
                             return;
                         }
-                        // Wait for request 2 to land on this reused kept-alive socket, then close
-                        // without writing headers so `send_request` fails with a stale-socket error.
-                        if let Ok(n2) = stream.read(&mut buf).await
-                            && n2 > 0
+                        // Wait for request 2's full header block on this reused kept-alive socket,
+                        // then close without writing headers so `send_request` fails as stale.
+                        if let Some(req2) = read_http_request_head(&mut stream, &mut pending).await
                         {
-                            reused_req_seen.fetch_add(1, Ordering::SeqCst);
+                            let range2 = header_value(&req2, "range");
+                            observed_ranges
+                                .lock()
+                                .expect("lock observed ranges")
+                                .push((1, range2.clone()));
+                            if range2.as_deref() == Some("bytes=4-7") {
+                                reused_req_seen.fetch_add(1, Ordering::SeqCst);
+                            }
                         }
                         drop(stream);
                         return;
                     }
                     for body in [b"efgh", b"ijkl"] {
-                        let Ok(n) = stream.read(&mut buf).await else {
+                        let Some(req) = read_http_request_head(&mut stream, &mut pending).await
+                        else {
                             break;
                         };
-                        if n == 0 {
-                            break;
-                        }
+                        observed_ranges
+                            .lock()
+                            .expect("lock observed ranges")
+                            .push((conn_no, header_value(&req, "range")));
                         let resp = format!(
                             "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\n\r\n",
                             body.len()
@@ -1317,6 +1358,16 @@ mod tests {
             accepts.load(Ordering::SeqCst),
             2,
             "third Range request must reuse connection 2 instead of dialing a third TCP connection"
+        );
+        assert_eq!(
+            *observed_ranges.lock().expect("lock observed ranges"),
+            vec![
+                (1, Some("bytes=0-3".to_owned())),
+                (1, Some("bytes=4-7".to_owned())),
+                (2, Some("bytes=4-7".to_owned())),
+                (2, Some("bytes=8-11".to_owned())),
+            ],
+            "server must frame full HTTP headers for req1 on conn1, reused req2 on conn1, retried req2 on conn2, and reused req3 on conn2"
         );
 
         handle.abort();
