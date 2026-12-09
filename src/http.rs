@@ -771,7 +771,9 @@ impl<N: Node> Api<N> {
         }
         if matches!(method, Method::GET | Method::HEAD)
             && (path == "/web/peartube_web.wasm"
+                || path == "/web/peartube_web.wasm.gz"
                 || path == "/web/peartube_web_lite.wasm"
+                || path == "/web/peartube_web_lite.wasm.gz"
                 || path == "/web/player-worker.js")
         {
             let versioned = query(&url, "v").is_some_and(|v| !v.is_empty());
@@ -2732,8 +2734,9 @@ impl<N: Node> Api<N> {
         response
     }
 
-    /// `/web/peartube_web{,_lite}.wasm` and `/web/player-worker.js`, with Brotli > gzip > raw,
-    /// ETag, and immutable caching when versioned via `?v=`.
+    /// `/web/peartube_web{,_lite}.wasm{,.gz}` and `/web/player-worker.js`, with Brotli > gzip > raw
+    /// for `.wasm`, direct `application/gzip` serving for `.wasm.gz`, ETag, and immutable caching
+    /// when versioned via `?v=`.
     fn web_route(
         &self,
         method: &Method,
@@ -2805,7 +2808,9 @@ impl<N: Node> Api<N> {
         headers.insert(header::VARY, HeaderValue::from_static("accept-encoding"));
         headers.insert(
             header::CONTENT_TYPE,
-            HeaderValue::from_static(if name.ends_with(".wasm") {
+            HeaderValue::from_static(if name.ends_with(".gz") {
+                "application/gzip"
+            } else if name.ends_with(".wasm") {
                 "application/wasm"
             } else {
                 "text/javascript; charset=utf-8"

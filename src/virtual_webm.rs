@@ -957,6 +957,13 @@ pub(crate) struct PoolRecycle {
 }
 
 impl PoolRecycle {
+    pub(crate) fn checkin_if_open(self) {
+        if !self.keep_alive || self.sender.is_closed() {
+            return;
+        }
+        self.pool.checkin(self.key, self.sender);
+    }
+
     pub(crate) async fn finish_if_clean(self, mut body: Incoming) {
         if !self.keep_alive || self.sender.is_closed() {
             return;
