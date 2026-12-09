@@ -126,6 +126,9 @@ struct HostSession {
     valid_offers: u32,
     bad_macs: u32,
     delivering: bool,
+    /// Point of no return set under `self.state` right before `commit_seed_switch`, making final
+    /// commit strictly mutually exclusive with `cancel()` and replacement `start()`.
+    committing: bool,
     timer: Option<JoinHandle<()>>,
     peer: Option<HostPeer>,
 }
@@ -218,8 +221,15 @@ impl CandidateHost {
         if self.ctx.is_vault_locked() {
             return Err(CodedError::vault_locked());
         }
-        self.end_active(
-            None,
+        if lock(&self.state)
+            .active
+            .as_ref()
+            .is_some_and(|cur| cur.committing)
+        {
+            return Err(CodedError::new("pair_committing"));
+        }
+        self.end_active_if(
+            |cur| !cur.committing,
             "replaced",
             End {
                 close_peer: true,
@@ -252,6 +262,14 @@ impl CandidateHost {
         let join = net.join_session_topic(keys.pair_topic, true, false);
         net.join_lan_topic(HOST_LAN_TOPIC_ID, keys.pair_topic);
         let mut st = lock(&self.state);
+        if st.active.as_ref().is_some_and(|cur| cur.committing) {
+            drop(st);
+            if let Some(join) = join {
+                join.leave();
+            }
+            invite.zeroize();
+            return Err(CodedError::new("pair_committing"));
+        }
         st.next_generation += 1;
         let generation = st.next_generation;
         let weak = self.weak.clone();
@@ -282,6 +300,7 @@ impl CandidateHost {
             valid_offers: 0,
             bad_macs: 0,
             delivering: false,
+            committing: false,
             timer: Some(timer),
             peer: None,
         });
@@ -307,10 +326,10 @@ impl CandidateHost {
         })
     }
 
-    /// `cancel(reason)`: ends the session and tells the phone.
+    /// `cancel(reason)`: ends the session and tells the phone unless commit has already won.
     pub(super) fn cancel(&self, reason: &str) {
-        self.end_active(
-            None,
+        self.end_active_if(
+            |cur| !cur.committing,
             reason,
             End {
                 close_peer: true,
@@ -326,7 +345,7 @@ impl CandidateHost {
         let waiting = lock(&self.state)
             .active
             .as_ref()
-            .filter(|cur| cur.peer.is_none())
+            .filter(|cur| cur.peer.is_none() && !cur.committing)
             .map(|cur| cur.generation);
         if let Some(generation) = waiting {
             self.fail_active(generation, "vault_locked", "vault", true, false);
@@ -768,6 +787,11 @@ impl CandidateHost {
             return deliver_result(false, "replaced", rolled_back);
         }
         self.emit_stage(&job, "refreshing");
+        if let Err(reason) = self.try_begin_commit(generation) {
+            let rolled_back = self.roll_back(tx, reason).await;
+            self.fail_active(generation, reason, "refreshing", false, rolled_back);
+            return deliver_result(false, reason, rolled_back);
+        }
         if let Err(error) = self.ctx.commit_seed_switch(tx) {
             let reason = cap_pair_candidate_reason(&error);
             self.fail_active(generation, &reason, "refreshing", false, false);
@@ -775,21 +799,6 @@ impl CandidateHost {
         }
         let reopen_needed =
             self.ctx.is_guest() || self.ctx.primary_key() != job.info.expected_channel_key;
-        if let Some(cur) = lock(&self.state)
-            .active
-            .as_mut()
-            .filter(|cur| cur.generation == generation)
-        {
-            cur.state = "linked";
-        }
-        self.hooks.emit(json!({
-            "type": "linked",
-            "sessionId": job.session_id_hex,
-            "channelKey": job.info.expected_channel_key,
-            "accountKey": job.info.derived_account_key,
-            "inviterName": job.info.inviter_name,
-            "reopenNeeded": reopen_needed,
-        }));
         self.end_active(
             Some(generation),
             "",
@@ -800,7 +809,35 @@ impl CandidateHost {
                 rolled_back: false,
             },
         );
+        self.hooks.emit(json!({
+            "type": "linked",
+            "sessionId": job.session_id_hex,
+            "channelKey": job.info.expected_channel_key,
+            "accountKey": job.info.derived_account_key,
+            "inviterName": job.info.inviter_name,
+            "reopenNeeded": reopen_needed,
+        }));
+        self.hooks.notify();
         deliver_result(true, "", false)
+    }
+
+    /// Single atomic transition under `self.state`: either commit wins (`committing = true`,
+    /// blocking any later cancel/replacement from failing or overwriting this session) or
+    /// cancel/replacement/vault-lock already won (so the caller rolls back without committing).
+    fn try_begin_commit(&self, generation: u64) -> Result<(), &'static str> {
+        let mut st = lock(&self.state);
+        if self.ctx.is_vault_locked() {
+            Err("vault_locked")
+        } else if let Some(cur) = st
+            .active
+            .as_mut()
+            .filter(|cur| cur.generation == generation && !cur.committing)
+        {
+            cur.committing = true;
+            Ok(())
+        } else {
+            Err("cancelled")
+        }
     }
 
     fn is_active_generation(&self, generation: u64) -> bool {
@@ -874,7 +911,7 @@ impl CandidateHost {
         step: &'static str,
     ) {
         self.end_active_if(
-            |cur| cur.generation == generation && due(cur),
+            |cur| cur.generation == generation && !cur.committing && due(cur),
             reason,
             End {
                 close_peer: true,

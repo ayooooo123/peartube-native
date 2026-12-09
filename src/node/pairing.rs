@@ -430,7 +430,7 @@ struct State {
     served: HashMap<u64, ServeHandle>,
 }
 
-type ChangeListener = Box<dyn Fn(PairStatus) + Send + Sync>;
+type ChangeListener = Arc<dyn Fn(PairStatus) + Send + Sync>;
 
 /// Blind-pairing node subsystem (`peartube/pair/v1` and `peartube/pair-candidate/v1`).
 pub struct DevicePairing {
@@ -509,9 +509,12 @@ impl DevicePairing {
     }
 
     /// `onChange(fn)`: callback invoked whenever pairing state updates.
-    pub fn on_change(&self, cb: ChangeListener) -> Box<dyn Fn() + Send + Sync> {
+    pub fn on_change(
+        &self,
+        cb: Box<dyn Fn(PairStatus) + Send + Sync>,
+    ) -> Box<dyn Fn() + Send + Sync> {
         let id = self.next_listener.fetch_add(1, Ordering::AcqRel) + 1;
-        lock(&self.listeners).push((id, cb));
+        lock(&self.listeners).push((id, Arc::from(cb)));
         let weak = self.weak.clone();
         Box::new(move || {
             if let Some(pairing) = weak.upgrade() {
@@ -592,11 +595,12 @@ impl DevicePairing {
     fn notify(&self) {
         let snap = self.status();
         self.changes.send_modify(|n| *n += 1);
-        {
-            let guard = lock(&self.listeners);
-            for (_, cb) in guard.iter() {
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cb(snap.clone())));
-            }
+        let listeners: Vec<ChangeListener> = lock(&self.listeners)
+            .iter()
+            .map(|(_, cb)| Arc::clone(cb))
+            .collect();
+        for cb in listeners {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cb(snap.clone())));
         }
         self.host.update();
     }

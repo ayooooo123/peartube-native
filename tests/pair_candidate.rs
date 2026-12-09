@@ -3996,3 +3996,265 @@ async fn two_legacy_stores_with_uninspectable_second_path_preserves_follow_and_a
 
     owner.close().await.expect("close owner");
 }
+
+/// Cancelling or replacing a candidate QR session synchronously from the `refreshing` status
+/// boundary (right before commit) must roll back the seed switch cleanly without calling commit,
+/// without publishing candidate Account Sync updates to provider sync, and without emitting
+/// `linked`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancel_or_replace_during_refreshing_rolls_back_without_committing_or_linking() {
+    let udx = libudx::UdxRuntime::new().expect("udx");
+    let bootstrap = testnet(&udx).await;
+    let tv_dir = tempfile::tempdir().expect("tv dir");
+    let tv_config_dir = tempfile::tempdir().expect("tv config dir");
+    let phone1_dir = tempfile::tempdir().expect("phone 1 dir");
+    let phone2_dir = tempfile::tempdir().expect("phone 2 dir");
+
+    let (phrase_phone2, _, _) = generate_recovery_phrase(12);
+    let phone1 = seeded(phone1_dir.path(), PHRASE_PHONE, &bootstrap).await;
+    let phone2 = seeded(phone2_dir.path(), &phrase_phone2, &bootstrap).await;
+    let tv = seeded(tv_dir.path(), PHRASE_TV_OLD, &bootstrap).await;
+    let old_channel = tv.status().await.channel;
+    let phone2_channel = phone2.status().await.channel;
+
+    let now_ts = now_ms();
+    let seeded_store = ExternalStore::open(tv_config_dir.path());
+    seeded_store
+        .update(&json!({
+            "debrid": [{ "id": "tb-local", "type": "torbox", "apiKey": "local-torbox-secret" }],
+            "indexers": [{
+                "id": "ix-local",
+                "type": "torznab",
+                "url": "https://local.ix.test",
+                "apiKey": "local-ix-secret"
+            }],
+            "updatedAt": now_ts
+        }))
+        .expect("seed local TV provider keys");
+    drop(seeded_store);
+
+    let phone1_ts = now_ts + 60_000;
+    phone1
+        .account_put(
+            "external:config",
+            json!({
+                "version": 1,
+                "allowExternalOverClearnet": false,
+                "shareMagnetIndex": true,
+                "tmdbApiKey": "",
+                "debrid": [],
+                "debridCleared": true,
+                "indexers": [{
+                    "id": "ix-p1",
+                    "type": "torznab",
+                    "url": "https://p1.ix.test",
+                    "apiKey": "phone1-ix-secret"
+                }],
+                "indexersCleared": false,
+                "updatedAt": phone1_ts
+            }),
+        )
+        .await
+        .expect("phone1 puts newer external:config");
+
+    let phone2_ts = now_ts + 120_000;
+    phone2
+        .account_put(
+            "external:config",
+            json!({
+                "version": 1,
+                "allowExternalOverClearnet": false,
+                "shareMagnetIndex": true,
+                "tmdbApiKey": "",
+                "debrid": [],
+                "debridCleared": true,
+                "indexers": [{
+                    "id": "ix-p2",
+                    "type": "torznab",
+                    "url": "https://p2.ix.test",
+                    "apiKey": "phone2-ix-secret"
+                }],
+                "indexersCleared": false,
+                "updatedAt": phone2_ts
+            }),
+        )
+        .await
+        .expect("phone2 puts newer external:config");
+
+    let loopback = LoopbackApi::new(0);
+    loopback
+        .sync_external_storage(Some(tv_config_dir.path().to_path_buf()), Vec::new())
+        .await
+        .expect("pin external config dir");
+    let _api_url = loopback
+        .start(Arc::clone(&tv), Arc::new(|_| {}))
+        .await
+        .expect("start loopback api");
+
+    let events = record_events(&tv);
+    let pairing = Arc::clone(tv.pairing().expect("pairing subsystem"));
+
+    // Part A: synchronous `cancel()` fired directly from the `refreshing` status listener.
+    let cancelled_at_refreshing = Arc::new(AtomicBool::new(false));
+    let unsub_cancel = {
+        let pairing_cb = Arc::clone(&pairing);
+        let fired = Arc::clone(&cancelled_at_refreshing);
+        pairing.on_change(Box::new(move |snap| {
+            if snap.state.as_deref() == Some("refreshing") && !fired.swap(true, Ordering::AcqRel) {
+                let _ = pairing_cb.cancel("cancelled_during_refreshing");
+            }
+        }))
+    };
+
+    let started1 = tv
+        .pair_start(candidate("Refresh Cancel TV"))
+        .await
+        .expect("start attempt 1");
+    let accepted1 = within(
+        "phone1 accept refresh-cancel",
+        phone1.pair_accept(accept(qr_of(&started1))),
+    )
+    .await
+    .expect("accept attempt 1");
+    let approve1 = within(
+        "phone1 approve refresh-cancel",
+        phone1.pair_approve(&accepted1.request_id),
+    )
+    .await;
+    if let Ok(verdict) = approve1 {
+        assert_eq!(
+            verdict.linked,
+            Some(false),
+            "phone1 must not see linked=true after cancel during refreshing: {verdict:?}"
+        );
+    }
+    unsub_cancel();
+
+    assert!(
+        cancelled_at_refreshing.load(Ordering::Acquire),
+        "listener must have triggered cancel() at the refreshing boundary"
+    );
+    wait_until!(
+        "tv rolls back provisional state after cancel during refreshing",
+        !tv.is_account_provisional() && !tv.pair_status().await.active
+    );
+    assert!(
+        events_of(&events, "linked").is_empty(),
+        "cancelled attempt at refreshing must never emit linked"
+    );
+    assert!(
+        events_of(&events, "failed")
+            .iter()
+            .any(|ev| ev["reason"] == "cancelled_during_refreshing"),
+        "expected cancelled_during_refreshing failure event: {:?}",
+        events_of(&events, "failed")
+    );
+    assert_eq!(tv.status().await.channel, old_channel);
+    assert_eq!(
+        tv.identity(false).await.expect("identity").channel,
+        old_channel
+    );
+    let disk_after_cancel = ExternalStore::open(tv_config_dir.path()).get();
+    assert_eq!(disk_after_cancel.debrid.len(), 1, "{disk_after_cancel:?}");
+    assert_eq!(disk_after_cancel.debrid[0].api_key, "local-torbox-secret");
+    assert!(!disk_after_cancel.debrid_cleared);
+    assert_eq!(disk_after_cancel.indexers[0].api_key, "local-ix-secret");
+
+    // Part B: synchronous replacement `start()` fired directly from the `refreshing` status
+    // listener. Attempt 1 must roll back without linking or touching provider keys, while the
+    // replacement QR session stays active and links cleanly to phone2.
+    let replaced_qr: Arc<Mutex<Option<String>>> = Arc::default();
+    let unsub_replace = {
+        let pairing_cb = Arc::clone(&pairing);
+        let qr_slot = Arc::clone(&replaced_qr);
+        pairing.on_change(Box::new(move |snap| {
+            if snap.state.as_deref() == Some("refreshing") {
+                let mut slot = qr_slot.lock().expect("qr slot");
+                if slot.is_none() {
+                    let next = pairing_cb
+                        .start(candidate("Refresh Replacement TV"))
+                        .expect("replacement start during refreshing");
+                    *slot = Some(qr_of(&next));
+                }
+            }
+        }))
+    };
+
+    let started2 = tv
+        .pair_start(candidate("Refresh Replaced TV"))
+        .await
+        .expect("start attempt 2");
+    let accepted2 = within(
+        "phone1 accept refresh-replace",
+        phone1.pair_accept(accept(qr_of(&started2))),
+    )
+    .await
+    .expect("accept attempt 2");
+    let approve2 = within(
+        "phone1 approve refresh-replace",
+        phone1.pair_approve(&accepted2.request_id),
+    )
+    .await;
+    if let Ok(verdict) = approve2 {
+        assert_eq!(
+            verdict.linked,
+            Some(false),
+            "replaced attempt at refreshing must not link phone1: {verdict:?}"
+        );
+    }
+    unsub_replace();
+
+    let replacement_qr = replaced_qr
+        .lock()
+        .expect("qr slot")
+        .clone()
+        .expect("replacement start must have fired at refreshing");
+    wait_until!(
+        "tv rolls back provisional state after replacement during refreshing",
+        !tv.is_account_provisional()
+    );
+    assert!(
+        events_of(&events, "linked").is_empty(),
+        "replaced attempt at refreshing must never emit linked"
+    );
+    assert_eq!(tv.status().await.channel, old_channel);
+    assert!(
+        tv.pair_status().await.active,
+        "replacement QR session started during refreshing must remain active"
+    );
+    let disk_after_replace = ExternalStore::open(tv_config_dir.path()).get();
+    assert_eq!(disk_after_replace.debrid.len(), 1);
+    assert_eq!(disk_after_replace.debrid[0].api_key, "local-torbox-secret");
+    assert!(!disk_after_replace.debrid_cleared);
+    assert_eq!(disk_after_replace.indexers[0].api_key, "local-ix-secret");
+
+    // Complete the replacement session with phone2 and verify clean commit + provider sync.
+    let accepted3 = within(
+        "phone2 accept replacement",
+        phone2.pair_accept(accept(replacement_qr)),
+    )
+    .await
+    .expect("accept replacement");
+    let approved3 = within(
+        "phone2 approve replacement",
+        phone2.pair_approve(&accepted3.request_id),
+    )
+    .await
+    .expect("approve replacement");
+    assert_eq!(approved3.linked, Some(true), "{approved3:?}");
+    wait_until!(
+        "phone2 external:config persisted after replacement commit",
+        ExternalStore::open(tv_config_dir.path()).get().updated_at == phone2_ts
+    );
+    let linked_events = events_of(&events, "linked");
+    assert_eq!(linked_events.len(), 1, "{linked_events:?}");
+    assert_eq!(linked_events[0]["channelKey"], phone2_channel.as_str());
+    let final_disk = ExternalStore::open(tv_config_dir.path()).get();
+    assert!(final_disk.debrid.is_empty() && final_disk.debrid_cleared);
+    assert_eq!(final_disk.indexers[0].api_key, "phone2-ix-secret");
+
+    loopback.close().await;
+    tv.close().await.expect("close tv");
+    phone1.close().await.expect("close phone1");
+    phone2.close().await.expect("close phone2");
+}

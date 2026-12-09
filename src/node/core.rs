@@ -1250,6 +1250,11 @@ impl CoreNode {
         }
     }
 
+    /// Exposes the node's pairing subsystem for direct listener registration and inspection.
+    pub fn pairing(&self) -> Option<&Arc<super::pairing::DevicePairing>> {
+        self.inner.pairing.get()
+    }
+
     /// Fires strictly after a candidate peer control-channel close callback finishes.
     pub fn on_pair_peer_close(&self) -> watch::Receiver<u64> {
         self.inner
