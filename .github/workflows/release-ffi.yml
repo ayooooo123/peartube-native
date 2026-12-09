@@ -4,6 +4,7 @@ name: release-ffi
 # `ffi-<sha9>` for the built commit, holding
 #   peartube_native_ffi-android-arm64.so
 #   peartube_native_ffi-android-arm64-dev.so
+#   peartube_native_ffi-android-armv7.so
 #   peartube_native_ffi-darwin-arm64.dylib
 #   peartube_native.h
 #   ffi-manifest.json
@@ -152,6 +153,132 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  android-armv7:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        working-directory: peartube-native
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.ref || github.ref }}
+          path: peartube-native
+      # The sibling crates build at the commits STACK.lock names, so a release can be rebuilt later.
+      - id: stack
+        run: while read -r repo sha; do echo "$repo=$sha" >> "$GITHUB_OUTPUT"; done < STACK.lock
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/compact-encoding-rs
+          ref: ${{ steps.stack.outputs['compact-encoding-rs'] }}
+          path: compact-encoding-rs
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/bare-rpc-rs
+          ref: ${{ steps.stack.outputs['bare-rpc-rs'] }}
+          path: bare-rpc-rs
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/protomux-rs
+          ref: ${{ steps.stack.outputs['protomux-rs'] }}
+          path: protomux-rs
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/protomux-wakeup-rs
+          ref: ${{ steps.stack.outputs['protomux-wakeup-rs'] }}
+          path: protomux-wakeup-rs
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/hyperschema-rs
+          ref: ${{ steps.stack.outputs['hyperschema-rs'] }}
+          path: hyperschema-rs
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/hrpc-rs
+          ref: ${{ steps.stack.outputs['hrpc-rs'] }}
+          path: hrpc-rs
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/hypercore-id-encoding-rs
+          ref: ${{ steps.stack.outputs['hypercore-id-encoding-rs'] }}
+          path: hypercore-id-encoding-rs
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/hypercore-storage-rs
+          ref: ${{ steps.stack.outputs['hypercore-storage-rs'] }}
+          path: hypercore-storage-rs
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/tinyrocks-rs
+          ref: ${{ steps.stack.outputs['tinyrocks-rs'] }}
+          path: tinyrocks-rs
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/hypercore-rs
+          ref: ${{ steps.stack.outputs['hypercore-rs'] }}
+          path: hypercore-rs
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/corestore-rs
+          ref: ${{ steps.stack.outputs['corestore-rs'] }}
+          path: corestore-rs
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/hyperbee-rs
+          ref: ${{ steps.stack.outputs['hyperbee-rs'] }}
+          path: hyperbee-rs
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/hyperblobs-rs
+          ref: ${{ steps.stack.outputs['hyperblobs-rs'] }}
+          path: hyperblobs-rs
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/byte-stream-rs
+          ref: ${{ steps.stack.outputs['byte-stream-rs'] }}
+          path: byte-stream-rs
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/autobee-rs
+          ref: ${{ steps.stack.outputs['autobee-rs'] }}
+          path: autobee-rs
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/peeroxide
+          ref: ${{ steps.stack.outputs['peeroxide'] }}
+          path: peeroxide
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/mdns-sd
+          ref: ${{ steps.stack.outputs['mdns-sd'] }}
+          path: mdns-sd
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: armv7-linux-androideabi
+      # r29 is 29.0.14206865, the NDK the app ships libc++_shared.so from.
+      - uses: nttld/setup-ndk@v1
+        id: ndk
+        with:
+          ndk-version: r29
+          add-to-path: false
+      - name: Build
+        env:
+          ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
+        run: |
+          grep -q '^Pkg.Revision = 29.0.14206865$' "$ANDROID_NDK_HOME/source.properties"
+          sh ffi/build.sh android-armv7 "${{ github.workspace }}/dist"
+      # What this library was built from: the release checks it against STACK.lock.
+      - name: Stack commits
+        run: for r in compact-encoding-rs bare-rpc-rs protomux-rs protomux-wakeup-rs hyperschema-rs hrpc-rs hypercore-id-encoding-rs hypercore-storage-rs tinyrocks-rs hypercore-rs corestore-rs hyperbee-rs hyperblobs-rs byte-stream-rs autobee-rs peeroxide mdns-sd; do printf '%s %s\n' "$r" "$(git -C ../$r rev-parse HEAD)"; done > "${{ github.workspace }}/dist/stack-android-armv7.txt"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-armv7
+          path: |
+            dist/peartube_native_ffi-android-armv7.so
+            dist/stack-android-armv7.txt
+          if-no-files-found: error
+          retention-days: 7
+
   darwin:
     runs-on: macos-latest
     timeout-minutes: 90
@@ -269,7 +396,7 @@ jobs:
           retention-days: 7
 
   release:
-    needs: [android, darwin]
+    needs: [android, android-armv7, darwin]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -296,6 +423,7 @@ jobs:
           assets = [
               "peartube_native_ffi-android-arm64.so",
               "peartube_native_ffi-android-arm64-dev.so",
+              "peartube_native_ffi-android-armv7.so",
               "peartube_native_ffi-darwin-arm64.dylib",
               "peartube_native.h",
           ]
@@ -303,9 +431,9 @@ jobs:
           for name in assets:
               with open(os.path.join(dist, name), "rb") as f:
                   digests[name] = hashlib.sha256(f.read()).hexdigest()
-          stacks = [open(os.path.join(dist, "stack-%s.txt" % t)).read() for t in ("android-arm64", "darwin-arm64")]
-          if stacks[0] != stacks[1]:
-              sys.exit("the two builds used different sibling commits; run the release again")
+          stacks = [open(os.path.join(dist, "stack-%s.txt" % t)).read() for t in ("android-arm64", "android-armv7", "darwin-arm64")]
+          if len(set(stacks)) != 1:
+              sys.exit("the builds used different sibling commits; run the release again")
           stack = dict(line.split() for line in stacks[0].splitlines())
           locked = dict(line.split() for line in open("STACK.lock").read().splitlines() if line.strip())
           if stack != locked:
@@ -332,7 +460,7 @@ jobs:
             echo "tag $GITHUB_REF_NAME does not name the built commit ($tag)" >&2
             exit 1
           fi
-          notes="Pinned engine libraries for peartube-native@$commit: peartube_native_ffi-android-arm64.so, peartube_native_ffi-android-arm64-dev.so, peartube_native_ffi-darwin-arm64.dylib, peartube_native.h. Digests are in ffi-manifest.json and SHA256SUMS."
+          notes="Pinned engine libraries for peartube-native@$commit: peartube_native_ffi-android-arm64.so, peartube_native_ffi-android-arm64-dev.so, peartube_native_ffi-android-armv7.so, peartube_native_ffi-darwin-arm64.dylib, peartube_native.h. Digests are in ffi-manifest.json and SHA256SUMS."
           if ! gh release view "$tag" >/dev/null 2>&1; then
             if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null 2>&1; then
               gh release create "$tag" --prerelease --title "$tag" --notes "$notes"
@@ -344,6 +472,7 @@ jobs:
           gh release upload "$tag" \
             ../dist/peartube_native_ffi-android-arm64.so \
             ../dist/peartube_native_ffi-android-arm64-dev.so \
+            ../dist/peartube_native_ffi-android-armv7.so \
             ../dist/peartube_native_ffi-darwin-arm64.dylib \
             ../dist/peartube_native.h \
             ../dist/ffi-manifest.json \
