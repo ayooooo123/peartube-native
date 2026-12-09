@@ -197,21 +197,15 @@ pub struct NodeOptions {
     pub seed_full_metadata: bool,
 }
 
-/// `nodeOptions`: a fixed channel, a device linked by recovery phrase, or the platform's default folder.
+/// `nodeOptions`: always uses one fixed store folder (`join(trackers_dir, default_folder)`),
+/// regardless of `tracker`, `mnemonic`, or `masterSeed`.
 pub fn node_options(
     settings: &AppSettings,
     trackers_dir: &str,
     default_folder: &str,
 ) -> NodeOptions {
-    let folder = if !settings.tracker.is_empty() {
-        settings.tracker.clone()
-    } else if !settings.mnemonic.is_empty() {
-        "linked".to_owned()
-    } else {
-        default_folder.to_owned()
-    };
     NodeOptions {
-        storage: join(trackers_dir, &folder),
+        storage: join(trackers_dir, default_folder),
         tracker: (!settings.tracker.is_empty()).then(|| settings.tracker.clone()),
         mnemonic: (!settings.mnemonic.is_empty()).then(|| settings.mnemonic.clone()),
         master_seed: None,

@@ -165,6 +165,7 @@ fn open(
         mnemonic: mnemonic_of(case),
         master_seed: master_seed_of(case),
         vault_key: None,
+        best_effort_vault_key: false,
         guest: false,
         channel,
     })
@@ -394,6 +395,7 @@ fn master_seed_only_storage_and_legacy_vault_migration() {
         mnemonic: None,
         master_seed: None,
         vault_key: None,
+        best_effort_vault_key: false,
         guest: false,
         channel: channel.clone(),
     })
@@ -453,6 +455,7 @@ fn master_seed_only_storage_and_legacy_vault_migration() {
         mnemonic: None,
         master_seed: None,
         vault_key: None,
+        best_effort_vault_key: false,
         guest: false,
         channel,
     })

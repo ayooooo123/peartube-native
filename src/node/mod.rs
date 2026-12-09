@@ -231,6 +231,9 @@ pub trait Node: Send + Sync + 'static {
     fn lock_vault(&self) -> impl Future<Output = VaultStatus> + Send {
         self.vault_status()
     }
+    fn reopen_vault_key(&self) -> impl Future<Output = Option<String>> + Send {
+        async { None }
+    }
     fn add_vault_slot(
         &self,
         _slot_opts: Value,

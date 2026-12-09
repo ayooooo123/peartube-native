@@ -2343,10 +2343,10 @@ async fn guest_receiver_qr_link_migrates_media_across_distinct_stores() {
     .await;
     assert_eq!(started_linked["guest"], false);
     assert_eq!(started_linked["channel"], phone_id.channel_key.as_str());
-    let linked_dir = trackers_dir.join("linked");
+    let linked_dir = trackers_dir.join("default");
     assert!(
         linked_dir.join("corestore").exists(),
-        "linked start must open its distinct store under trackers/linked"
+        "linked start must open its distinct canonical store under trackers/default"
     );
     assert_ne!(linked_dir, receiver_dir);
 

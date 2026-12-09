@@ -5,8 +5,8 @@
 
 use bytes::Bytes;
 use compact_encoding::{Reader, Writer};
+use icu_normalizer::DecomposingNormalizerBorrowed;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use unicode_normalization::UnicodeNormalization;
 
 use crate::protocol::{ROLES, clean_text, hex_decode, hex_encode, is_hex64};
 
@@ -179,7 +179,7 @@ pub fn is_valid_prefix3(s: &str) -> bool {
 pub fn fold_text(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut pending_space = false;
-    for ch in raw.nfkd() {
+    for ch in DecomposingNormalizerBorrowed::new_nfkd().normalize_iter(raw.chars()) {
         if ('\u{0300}'..='\u{036f}').contains(&ch) {
             continue;
         }

@@ -13,13 +13,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use icu_normalizer::DecomposingNormalizerBorrowed;
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::sync::Notify;
-use unicode_normalization::UnicodeNormalization;
 use url::Url;
 
 use crate::app_settings::{js_number, js_string, js_truthy};
@@ -1072,7 +1072,8 @@ pub struct Entry {
 pub fn norm(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut in_run = false;
-    for ch in text.to_lowercase().nfkd() {
+    let lowered = text.to_lowercase();
+    for ch in DecomposingNormalizerBorrowed::new_nfkd().normalize_iter(lowered.chars()) {
         if ch.is_ascii_lowercase() || ch.is_ascii_digit() {
             out.push(ch);
             in_run = false;

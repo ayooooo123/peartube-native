@@ -54,6 +54,10 @@ use crate::protocol::{
 
 /// Never spend the last of the disk on the cache, whatever the user contributes.
 const CACHE_DISK_RESERVE: u64 = 2 * 1024 * 1024 * 1024;
+/// Extra on-disk overhead tolerated during active playback before forcing a blocking compaction.
+/// While streaming below `limit + EMERGENCY_DISK_HEADROOM`, range tombstones still bound logical
+/// cache usage and compaction runs automatically once playback goes idle.
+const EMERGENCY_DISK_HEADROOM: u64 = 2 * 1024 * 1024 * 1024;
 /// Cached blob spans remembered per core before the slice cache is dropped.
 const MAX_SLICES: usize = 512;
 /// Warm read-ahead ranges kept at once (JS: 8, oldest dropped).
@@ -79,6 +83,15 @@ fn ceiling_growth_step(max: u64) -> u64 {
     (256u64 * 1024 * 1024)
         .max(max / 50)
         .min((max / 10).max(8 * 1024 * 1024))
+}
+
+fn should_defer_streaming_gc(
+    is_streaming: bool,
+    disk_critical: bool,
+    disk_cache: u64,
+    limit: u64,
+) -> bool {
+    is_streaming && !disk_critical && disk_cache <= limit.saturating_add(EMERGENCY_DISK_HEADROOM)
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -523,6 +536,7 @@ struct Inner<C: ChannelView, S: ContentSwarm, H: BlobHost> {
     media_streams: Mutex<Option<Arc<dyn BlobStreams>>>,
     gc_queue: tokio::sync::Mutex<()>,
     ceiling_pass: tokio::sync::Mutex<()>,
+    pending_gc: AtomicBool,
     lru_pending: AtomicBool,
     last_http_view_at: AtomicU64,
     server_stop: tokio::sync::Mutex<Option<Arc<BlobServer>>>,
@@ -610,6 +624,7 @@ where
             media_streams: Mutex::new(None),
             gc_queue: tokio::sync::Mutex::new(()),
             ceiling_pass: tokio::sync::Mutex::new(()),
+            pending_gc: AtomicBool::new(false),
             lru_pending: AtomicBool::new(false),
             last_http_view_at: AtomicU64::new(0),
             server_stop: tokio::sync::Mutex::new(None),
@@ -1716,6 +1731,7 @@ where
                 reclaimed_bytes: 0,
             };
         }
+        self.inner.pending_gc.store(false, Ordering::Release);
         let before = self.inner.host.db_disk_bytes();
         self.inner.host.flush().await;
         if !self.inner.host.closing() {
@@ -2127,11 +2143,21 @@ where
         };
         let target = limit / 10 * 9;
         let (progress, streaming) = self.combined_stream_state();
+        let is_streaming = !streaming.is_empty();
+        let disk_critical = self.disk_below_reserve();
         let protected = self.protected_blob_bytes();
         let mut disk_excess = 0u64;
+        let mut compacted_this_pass = false;
         if total <= limit {
             let disk_cache = self.inner.host.db_disk_bytes().saturating_sub(protected);
             if disk_cache <= limit {
+                return CacheCeiling {
+                    evicted: 0,
+                    cached_bytes: total,
+                };
+            }
+            if should_defer_streaming_gc(is_streaming, disk_critical, disk_cache, limit) {
+                self.inner.pending_gc.store(true, Ordering::Release);
                 return CacheCeiling {
                     evicted: 0,
                     cached_bytes: total,
@@ -2141,7 +2167,8 @@ where
             // from uncompacted BlobDB garbage or uncounted cores). Compact first to reclaim dead
             // `.blob` files; if still over budget, evict enough live cached bytes to bring disk
             // usage back under target.
-            self.gc_storage(false, !streaming.is_empty()).await;
+            self.gc_storage(false, is_streaming).await;
+            compacted_this_pass = true;
             let disk_after = self.inner.host.db_disk_bytes().saturating_sub(protected);
             if disk_after <= limit {
                 self.inner.host.update();
@@ -2267,13 +2294,39 @@ where
                 let mut ceilings = lock(&self.inner.ceilings);
                 ceilings.timer = false;
             }
-            self.gc_storage(false, false).await;
+            let disk_now = self.inner.host.db_disk_bytes().saturating_sub(protected);
+            if should_defer_streaming_gc(is_streaming, disk_critical, disk_now, limit) {
+                self.inner.pending_gc.store(true, Ordering::Release);
+            } else if !compacted_this_pass {
+                self.gc_storage(false, false).await;
+            }
             self.inner.host.update();
         }
         CacheCeiling {
             evicted,
             cached_bytes: total,
         }
+    }
+
+    /// Runs a debounced storage compaction once active media playback goes idle if compaction
+    /// was deferred during streaming to avoid holding the TinyRocks write lock mid-playback.
+    pub fn on_stream_idle(&self) {
+        if self.inner.host.closing() || !self.inner.pending_gc.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        let blobs = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(CEILING_DELAY).await;
+            if blobs.inner.host.closing() {
+                return;
+            }
+            if !blobs.combined_stream_state().1.is_empty() {
+                blobs.inner.pending_gc.store(true, Ordering::Release);
+                return;
+            }
+            blobs.gc_storage(false, false).await;
+            blobs.inner.host.update();
+        });
     }
 
     /// Debounces a ceiling pass by two seconds, as the JS does.
@@ -3609,12 +3662,37 @@ fn watch_entry(entry: &Announce) -> crate::protocol::WatchEntry {
 
 #[cfg(test)]
 mod memory_ceiling_tests {
-    use super::ceiling_growth_step;
+    use super::{EMERGENCY_DISK_HEADROOM, ceiling_growth_step, should_defer_streaming_gc};
 
     #[test]
     fn small_cache_schedules_a_pass_before_exceeding_its_budget() {
         assert_eq!(ceiling_growth_step(100 * 1024 * 1024), 10 * 1024 * 1024);
         assert_eq!(ceiling_growth_step(26 * 1024 * 1024), 8 * 1024 * 1024);
         assert_eq!(ceiling_growth_step(5_000_000_000), 256 * 1024 * 1024);
+    }
+
+    #[test]
+    fn defers_blocking_compaction_during_active_streaming_within_emergency_headroom() {
+        let limit = 10 * 1024 * 1024 * 1024;
+        assert!(should_defer_streaming_gc(
+            true,
+            false,
+            limit + 512 * 1024 * 1024,
+            limit
+        ));
+        assert!(should_defer_streaming_gc(
+            true,
+            false,
+            limit + EMERGENCY_DISK_HEADROOM,
+            limit
+        ));
+        assert!(!should_defer_streaming_gc(
+            true,
+            false,
+            limit + EMERGENCY_DISK_HEADROOM + 1,
+            limit
+        ));
+        assert!(!should_defer_streaming_gc(true, true, limit + 100, limit));
+        assert!(!should_defer_streaming_gc(false, false, limit + 100, limit));
     }
 }

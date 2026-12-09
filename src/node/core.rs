@@ -779,6 +779,11 @@ impl CoreNode {
         self.blobs().register_media_streams(streams);
     }
 
+    /// Triggers any storage compaction that was deferred while a media stream was active.
+    pub fn on_stream_idle(&self) {
+        self.blobs().on_stream_idle();
+    }
+
     fn blobs(&self) -> &Blobs<Arc<Channel>, Arc<Network>, Host> {
         self.inner.blobs.get().expect("blobs open")
     }
@@ -1155,12 +1160,17 @@ impl CoreNode {
         self.inner.closing.store(true, Ordering::Release);
         let _ = self.lock_vault().await;
         // `close()` resumes a suspended store before anything else touches it; here first,
-        // because a store access blocks its thread while the store is suspended. A store that
-        // cannot reopen is closed instead, so the accesses waiting on it fail with `Closed`
-        // and the steps below cannot wait on it for good.
-        if StoreSuspension::resume(self.store()).is_err() {
-            StoreSuspension::close(self.store());
-        }
+        // because a store access blocks its thread while the store is suspended. Run it on the
+        // blocking pool so a contended store lock cannot wedge Tokio core workers or defeat the
+        // relay's cooperative shutdown timeout. A store that cannot reopen is closed instead, so
+        // accesses waiting on it fail with `Closed` and the steps below cannot wait on it.
+        let store = self.store().clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            if StoreSuspension::resume(&store).is_err() {
+                StoreSuspension::close(&store);
+            }
+        })
+        .await;
         if let Some(search) = self.inner.net.get().and_then(|net| net.search.get()) {
             search.close();
         }
@@ -1402,6 +1412,7 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
             .get("vaultKey")
             .and_then(Value::as_str)
             .map(|text| text.to_owned()),
+        best_effort_vault_key: options.get("bestEffortVaultKey").is_some_and(js_truthy),
         guest: guest_opt,
         channel: handle.clone(),
     })?;
@@ -1437,39 +1448,17 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
         .unwrap_or_default();
 
     // `isGuest`: a TV booted with no account opens a throwaway local Autobee in `channel:guest`.
-    // It never mints a seed or a founder and never reads the legacy `tracker` namespace.
-    let is_guest = guest_opt
-        && tracker_opt.is_none()
-        && shared
-            .identity
-            .lock()
-            .await
-            .as_ref()
-            .is_some_and(IdentityStore::is_guest);
-
-    let legacy_ns = if is_guest {
-        shared.storage.store().namespace("channel:guest")
-    } else {
-        shared.storage.store().namespace("tracker")
-    };
-    let (has_pre_mnemonic_local, ref_hex, legacy_local_hex) = {
-        let mut opts = corestore::GetOptions::name("local".as_bytes());
-        opts.inactive = true;
-        let probe = legacy_ns.get(opts).await?;
-        let length = probe.length();
-        let ref_hex = probe
-            .user_data("referrer")
-            .map_err(|e| NodeError(e.to_string()))?
-            .map(|bytes| hex_encode(&bytes))
-            .unwrap_or_default();
-        let local_hex = hex_encode(probe.key());
-        probe.close();
-        (length > 0, ref_hex, local_hex)
+    // It never mints a seed or a founder.
+    let is_guest = {
+        let guard = shared.identity.lock().await;
+        let identity = guard.as_ref().expect("identity constructed");
+        guest_opt && tracker_opt.is_none() && identity.is_guest()
     };
 
     let mut founder = None;
     let mut founder_channel: Option<[u8; 32]> = None;
     let mut target_key: Option<[u8; 32]> = tracker_opt.as_deref().and_then(parse_hex32);
+    let explicit_tracker = target_key.is_some();
     if !is_guest {
         let mut guard = shared.identity.lock().await;
         let identity = guard.as_mut().expect("identity constructed");
@@ -1518,8 +1507,6 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
                     None
                 };
                 target_key = chosen.as_deref().and_then(parse_hex32);
-            } else if has_pre_mnemonic_local && identity.founded_key().is_empty() {
-                identity.ensure_vault();
             } else {
                 identity.ensure_vault();
                 let founded = identity.founded_key().to_owned();
@@ -1543,55 +1530,16 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
         }
     }
 
-    let founded_key = {
-        let guard = shared.identity.lock().await;
-        guard
-            .as_ref()
-            .map(|identity| identity.founded_key().to_owned())
-            .unwrap_or_default()
+    let tracker_store = if is_guest {
+        shared.storage.store().namespace("channel:guest")
+    } else if let Some(key) = target_key.or(founder_channel) {
+        shared
+            .storage
+            .store()
+            .namespace(format!("channel:{}", hex_encode(&key)))
+    } else {
+        shared.storage.store().namespace("channel:primary")
     };
-    let mut tracker_store = legacy_ns;
-    if let Some(tk) = target_key {
-        let target_hex = hex_encode(&tk);
-        let legacy_has_other_founder = !founded_key.is_empty() && founded_key != target_hex;
-        let mut matches_legacy =
-            (!has_pre_mnemonic_local && ref_hex.is_empty() && !legacy_has_other_founder)
-                || ref_hex == target_hex
-                || legacy_local_hex == target_hex;
-        if !matches_legacy && has_pre_mnemonic_local && ref_hex.is_empty() {
-            let mut opts = corestore::GetOptions::key(tk);
-            opts.inactive = true;
-            let tb = tracker_store.get(opts).await?;
-            matches_legacy = tb
-                .user_data("autobee/local")
-                .map_err(|e| NodeError(e.to_string()))?
-                .is_some()
-                || tb
-                    .user_data("autobase/local")
-                    .map_err(|e| NodeError(e.to_string()))?
-                    .is_some();
-            tb.close();
-        }
-        if !matches_legacy {
-            tracker_store = shared
-                .storage
-                .store()
-                .namespace(format!("channel:{target_hex}"));
-        }
-    } else if let Some(founder_kp) = &founder {
-        let founder_hex = hex_encode(&founder_kp.public_key);
-        let founder_ch_hex = founder_channel.map(|k| hex_encode(&k));
-        let ref_matches_founder =
-            ref_hex == founder_hex || founder_ch_hex.as_deref() == Some(ref_hex.as_str());
-        if (!ref_hex.is_empty() && !ref_matches_founder)
-            || (has_pre_mnemonic_local && ref_hex.is_empty() && legacy_local_hex != founder_hex)
-        {
-            tracker_store = shared
-                .storage
-                .store()
-                .namespace(format!("channel:{founder_hex}"));
-        }
-    }
 
     let primary = match target_key.or(founder_channel) {
         Some(key) => key,
@@ -1685,7 +1633,7 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
     replication
         .register_bee(&primary_scope, channel.auto().clone())
         .await;
-    {
+    if !is_guest {
         let mut guard = shared.identity.lock().await;
         let identity = guard.as_mut().expect("identity constructed");
         if !is_guest && channel.writable() && identity.founded_key().is_empty() {
@@ -1700,8 +1648,6 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
     *lock(&channel_slot) = Some(channel.clone());
     let _ = shared.channel.set(channel.clone());
     channel.set_authority(Arc::new(Authority(weak.clone())));
-    // `usePrimaryChannel = !isGuest && (Boolean(targetKey) || initialSources.length === 0)`
-    channel.set_use_primary(!is_guest && (target_key.is_some() || initial_sources.is_empty()));
 
     if !is_guest && target_key.is_none() && channel.local_length() == 0 && channel.writable() {
         let owner = lock(&shared.vault)
@@ -1716,8 +1662,25 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
         channel.append(Value::Object(op)).await?;
     }
 
+    let has_local_ops = !is_guest && channel.local_length() > 1;
+    let has_view_records = !is_guest && !channel.records().await.is_empty();
+    if has_view_records {
+        channel.mark_has_entries();
+    }
+    channel.set_use_primary(
+        !is_guest
+            && (explicit_tracker
+                || target_key.is_some()
+                || initial_sources.is_empty()
+                || has_local_ops
+                || has_view_records),
+    );
+
     channel.prime().await;
-    let founded_here = {
+    if !is_guest && !channel.has_entries() && !channel.records().await.is_empty() {
+        channel.mark_has_entries();
+    }
+    let founded_here = !is_guest && {
         let guard = shared.identity.lock().await;
         guard
             .as_ref()
@@ -3445,6 +3408,13 @@ impl Node for CoreNode {
     async fn vault_status(&self) -> VaultStatus {
         let guard = self.inner.identity.lock().await;
         guard.as_ref().expect("identity constructed").vault_status()
+    }
+
+    async fn reopen_vault_key(&self) -> Option<String> {
+        let guard = self.inner.identity.lock().await;
+        guard
+            .as_ref()
+            .and_then(|identity| identity.reopen_vault_key())
     }
 
     async fn setup_vault(&self, opts: Value) -> Result<VaultSetupResult, String> {

@@ -490,24 +490,27 @@ impl MediaSessionManager {
     }
 
     pub fn close(&self, handle: u64) -> bool {
-        let (rec, clear_key) = {
+        let (rec, clear_key, now_idle) = {
             let mut sessions = lock(&self.sessions);
             let Some(rec) = sessions.remove(&handle) else {
                 return false;
             };
             let still_open = sessions.values().any(|s| s.key == rec.key);
             let clear_key = if still_open { None } else { Some(rec.key) };
-            (rec, clear_key)
+            (rec, clear_key, sessions.is_empty())
         };
         if let Some(key) = clear_key {
             lock(&self.progress).remove(&key);
         }
         rec.cancel_all();
+        if now_idle && let Some(node) = lock(&self.node).clone() {
+            node.on_stream_idle();
+        }
         true
     }
 
     pub fn abort_all(&self, only: Option<[u8; 32]>, except: Option<[u8; 32]>) {
-        let (targets, clear_keys): (Vec<Arc<OpenSession>>, Vec<[u8; 32]>) = {
+        let (targets, clear_keys, now_idle): (Vec<Arc<OpenSession>>, Vec<[u8; 32]>, bool) = {
             let mut map = lock(&self.sessions);
             let mut drop_ids = Vec::new();
             for (&handle, rec) in map.iter() {
@@ -529,7 +532,8 @@ impl MediaSessionManager {
                 .map(|s| s.key)
                 .filter(|k| !remaining.contains(k))
                 .collect();
-            (targets, clear_keys)
+            let now_idle = !targets.is_empty() && map.is_empty();
+            (targets, clear_keys, now_idle)
         };
         if !clear_keys.is_empty() {
             let mut progress = lock(&self.progress);
@@ -539,6 +543,9 @@ impl MediaSessionManager {
         }
         for rec in targets {
             rec.cancel_all();
+        }
+        if now_idle && let Some(node) = lock(&self.node).clone() {
+            node.on_stream_idle();
         }
     }
 }
