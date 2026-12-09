@@ -1875,7 +1875,10 @@ impl MetaStore {
 
         if session.length() == 0 {
             let _ = tokio::time::timeout(READ_TIMEOUT, session.update(Some(READ_TIMEOUT))).await;
-            let _ = bee.update().await;
+        }
+        // A bee keeps the root it opened with, so a cached bee must move when its core has grown.
+        if bee.head().map_or(0, |head| head.length) != session.length() {
+            bee.update().await.ok()?;
         }
         (session.length() > 0).then_some(bee)
     }
