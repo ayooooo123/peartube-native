@@ -6,7 +6,7 @@
     "clippy::let_underscore_future",
     "clippy::let_underscore_must_use"
   ],
-  "total": 822,
+  "total": 866,
   "files": {
     "crates/peartube-bt/src/dht.rs": {
       "clippy::let_underscore_must_use": 5
@@ -45,7 +45,7 @@
       "clippy::let_underscore_must_use": 4
     },
     "src/app.rs": {
-      "clippy::let_underscore_must_use": 18
+      "clippy::let_underscore_must_use": 19
     },
     "src/backend.rs": {
       "clippy::let_underscore_must_use": 20
@@ -120,7 +120,7 @@
       "clippy::let_underscore_must_use": 8
     },
     "src/external/proxy.rs": {
-      "clippy::let_underscore_must_use": 10
+      "clippy::let_underscore_must_use": 12
     },
     "src/external/similar.rs": {
       "clippy::let_underscore_must_use": 1
@@ -141,7 +141,7 @@
       "clippy::let_underscore_must_use": 2
     },
     "src/http.rs": {
-      "clippy::let_underscore_must_use": 8
+      "clippy::let_underscore_must_use": 10
     },
     "src/identify.rs": {
       "clippy::let_underscore_must_use": 4
@@ -192,10 +192,10 @@
       "clippy::let_underscore_must_use": 7
     },
     "src/node/catalog.rs": {
-      "clippy::let_underscore_must_use": 2
+      "clippy::let_underscore_must_use": 4
     },
     "src/node/channel.rs": {
-      "clippy::let_underscore_must_use": 9
+      "clippy::let_underscore_must_use": 12
     },
     "src/node/core.rs": {
       "clippy::let_underscore_must_use": 37
@@ -209,11 +209,17 @@
     "src/node/meta_tombstones.rs": {
       "clippy::let_underscore_must_use": 2
     },
+    "src/node/migrate.rs": {
+      "clippy::let_underscore_must_use": 5
+    },
     "src/node/network.rs": {
-      "clippy::let_underscore_must_use": 14
+      "clippy::let_underscore_must_use": 22
+    },
+    "src/node/pair_transport.rs": {
+      "clippy::let_underscore_must_use": 1
     },
     "src/node/pairing.rs": {
-      "clippy::let_underscore_must_use": 13
+      "clippy::let_underscore_must_use": 14
     },
     "src/node/sources.rs": {
       "clippy::let_underscore_must_use": 8
@@ -249,7 +255,7 @@
       "clippy::let_underscore_must_use": 3
     },
     "src/relay.rs": {
-      "clippy::let_underscore_must_use": 27
+      "clippy::let_underscore_must_use": 28
     },
     "src/relay/reopen_tests.rs": {
       "clippy::let_underscore_must_use": 1
@@ -273,7 +279,7 @@
       "clippy::let_underscore_must_use": 1
     },
     "src/virtual_webm.rs": {
-      "clippy::let_underscore_must_use": 27
+      "clippy::let_underscore_must_use": 32
     },
     "tests/acquire_mirror.rs": {
       "clippy::let_underscore_must_use": 3
@@ -356,8 +362,11 @@
     "tests/node_mixed.rs": {
       "clippy::let_underscore_must_use": 6
     },
+    "tests/pair_candidate.rs": {
+      "clippy::let_underscore_must_use": 11
+    },
     "tests/private_overlay.rs": {
-      "clippy::let_underscore_must_use": 17
+      "clippy::let_underscore_must_use": 19
     },
     "tests/relay.rs": {
       "clippy::let_underscore_must_use": 13
