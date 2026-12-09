@@ -266,8 +266,9 @@ fn extract_primary_artist(raw: &str) -> String {
     for sep in [" feat.", " feat ", " ft.", " ft ", " featuring ", " & ", " x ", ", "] {
         if let Some(idx) = low.find(sep)
             && idx >= 2
+            && let Some(head) = trimmed.get(..idx)
         {
-            return trimmed[..idx].trim().to_owned();
+            return head.trim().to_owned();
         }
     }
     trimmed.to_owned()
@@ -569,10 +570,9 @@ fn parse_bandcamp_tralbum_stream(
     page_url: &str,
     fallback_video_id: &str,
 ) -> Option<ResolvedAudio> {
-    let start_marker = "data-tralbum=\"";
-    let pos = html.find(start_marker)? + start_marker.len();
-    let end = html[pos..].find('"')? + pos;
-    let decoded = unescape_html_entities(&html[pos..end]);
+    let (_, after_marker) = html.split_once("data-tralbum=\"")?;
+    let (raw_attr, _) = after_marker.split_once('"')?;
+    let decoded = unescape_html_entities(raw_attr);
     let root: Value = serde_json::from_str(&decoded).ok()?;
     let artist_name = root.get("artist").and_then(Value::as_str).unwrap_or("").trim();
     let trackinfo = root.get("trackinfo").and_then(Value::as_array)?;
@@ -781,21 +781,17 @@ async fn resolve_bandcamp(
 
 fn extract_sc_client_id_from_text(text: &str) -> Option<String> {
     let mut search = text;
-    while let Some(pos) = search.find("client_id") {
-        let tail = &search[pos + 9..];
+    while let Some((_, tail)) = search.split_once("client_id") {
         let trimmed = tail.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == ':' || c == '=');
-        if let Some(q) = trimmed.chars().next().filter(|&c| c == '"' || c == '\'') {
-            let after_q = &trimmed[1..];
-            if let Some(end) = after_q.find(q) {
-                let cand = &after_q[..end];
-                if (20..=40).contains(&cand.len())
-                    && cand.bytes().all(|b| b.is_ascii_alphanumeric())
-                {
-                    return Some(cand.to_owned());
-                }
-            }
+        if let Some(q) = trimmed.chars().next().filter(|&c| c == '"' || c == '\'')
+            && let Some(after_q) = trimmed.strip_prefix(q)
+            && let Some((cand, _)) = after_q.split_once(q)
+            && (20..=40).contains(&cand.len())
+            && cand.bytes().all(|b| b.is_ascii_alphanumeric())
+        {
+            return Some(cand.to_owned());
         }
-        search = &search[pos + 9..];
+        search = tail;
     }
     None
 }

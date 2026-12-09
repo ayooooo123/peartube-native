@@ -4214,12 +4214,12 @@ mod tests {
 
     #[tokio::test]
     async fn local_announce_overlay_persists_across_reopen_and_clears_on_remove() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().expect("tempdir");
         let node = create_node(json!({
             "storage": dir.path(), "bootstrap": ["127.0.0.1:9"], "worklet": true
         }))
         .await
-        .unwrap();
+        .expect("create node");
         let announce = json!({
             "type": "announce",
             "id": "album:0123456789abcdef0123:s01e01",
@@ -4230,30 +4230,33 @@ mod tests {
             "blob": { "blockOffset": 0, "blockLength": 1, "byteOffset": 0, "byteLength": 1024 },
             "music": { "title": "Prison Song", "artist": "System of a Down" }
         });
-        node.append(announce).await.unwrap();
-        let found = node.search(None, SearchOptions::default()).await.unwrap();
+        node.append(announce).await.expect("append announce");
+        let found = node
+            .search(None, SearchOptions::default())
+            .await
+            .expect("search initial");
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].id, "album:0123456789abcdef0123:s01e01");
         let key = found[0].key.clone();
         assert!(dir.path().join("local-announces.json").exists());
-        node.close().await.unwrap();
+        node.close().await.expect("close initial");
 
         let reopened = create_node(json!({
             "storage": dir.path(), "bootstrap": ["127.0.0.1:9"], "worklet": true
         }))
         .await
-        .unwrap();
+        .expect("reopen node");
         let after_reopen = reopened
             .search(None, SearchOptions::default())
             .await
-            .unwrap();
+            .expect("search after reopen");
         assert_eq!(after_reopen.len(), 1);
-        reopened.remove(&key).await.unwrap();
+        reopened.remove(&key).await.expect("remove announce");
         let after_remove = reopened
             .search(None, SearchOptions::default())
             .await
-            .unwrap();
+            .expect("search after remove");
         assert!(after_remove.is_empty());
-        reopened.close().await.unwrap();
+        reopened.close().await.expect("close reopened");
     }
 }
