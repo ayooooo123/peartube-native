@@ -1127,12 +1127,17 @@ impl CoreNode {
         self.inner.closing.store(true, Ordering::Release);
         let _ = self.lock_vault().await;
         // `close()` resumes a suspended store before anything else touches it; here first,
-        // because a store access blocks its thread while the store is suspended. A store that
-        // cannot reopen is closed instead, so the accesses waiting on it fail with `Closed`
-        // and the steps below cannot wait on it for good.
-        if StoreSuspension::resume(self.store()).is_err() {
-            StoreSuspension::close(self.store());
-        }
+        // because a store access blocks its thread while the store is suspended. Run it on the
+        // blocking pool so a contended store lock cannot wedge Tokio core workers or defeat the
+        // relay's cooperative shutdown timeout. A store that cannot reopen is closed instead, so
+        // accesses waiting on it fail with `Closed` and the steps below cannot wait on it.
+        let store = self.store().clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            if StoreSuspension::resume(&store).is_err() {
+                StoreSuspension::close(&store);
+            }
+        })
+        .await;
         if let Some(search) = self.inner.net.get().and_then(|net| net.search.get()) {
             search.close();
         }
