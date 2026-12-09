@@ -641,7 +641,12 @@ impl TorrentEngine {
                 }
             } else {
                 let cfg = self.config.read().clone();
-                if !handle.is_paused() && should_pause_torrent(&cfg, &handle) {
+                // A magnet that waits for its metadata has no shared entry yet. A pause would drop
+                // its peers, and nothing resumes it before its resolve times out.
+                if !handle.is_paused()
+                    && handle.has_metadata()
+                    && should_pause_torrent(&cfg, &handle)
+                {
                     handle.pause();
                 }
             }
