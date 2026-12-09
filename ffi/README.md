@@ -51,13 +51,14 @@ The sibling crates build at the commits `STACK.lock` names, not at their latest
 |---|---|
 | `peartube_native_ffi-android-arm64.so` | `aarch64-linux-android`, NDK r29 (`29.0.14206865`), API 29, `engine` profile, stripped, `LOAD` segments aligned to 16 KiB (`-Wl,-z,max-page-size=16384`) |
 | `peartube_native_ffi-android-arm64-dev.so` | the same, built with the dev cargo profile (stripped) for the apps' debug builds: a debug APK never carries a release-speed engine |
+| `peartube_native_ffi-android-armv7.so` | `armv7-linux-androideabi`, NDK r29 (`29.0.14206865`), API 29 (`android/tv/build.gradle.kts` `minSdk=29`), `engine` profile, stripped, `LOAD` segments aligned to 16 KiB (`-Wl,-z,max-page-size=16384`), no `--pack-dyn-relocs=relr` |
 | `peartube_native_ffi-darwin-arm64.dylib` | `aarch64-apple-darwin`, `engine` profile, local symbols stripped, signed ad hoc, install name `@rpath/libpeartube_native_ffi.dylib` |
 | `peartube_native.h` | `ffi/include/peartube_native.h` at the same commit |
-| `ffi-manifest.json` | `commit`, `abiVersion` (the header's `PT_ABI_VERSION`), `jsRef` (`JS_REF`), `stack`: each sibling crate → the commit both builds used, `assets`: file name → sha256 |
-| `SHA256SUMS` | `sha256sum` format over the two libraries and the header |
+| `ffi-manifest.json` | `commit`, `abiVersion` (the header's `PT_ABI_VERSION`), `jsRef` (`JS_REF`), `stack`: each sibling crate → the commit all builds used, `assets`: file name → sha256 |
+| `SHA256SUMS` | `sha256sum` format over the four libraries and the header |
 
-The Android library links the C++ runtime dynamically. It needs the NDK r29
-`libc++_shared.so` beside it in `jniLibs/arm64-v8a`, the same copy the app's
+The Android libraries link the C++ runtime dynamically. Each needs the NDK r29
+`libc++_shared.so` beside it in `jniLibs/arm64-v8a` or `jniLibs/armeabi-v7a`, the same copy the app's
 worklet addons load; every other dependency (`libstdc++.so`, the platform's
 empty stub, `libdl`, `libm`, `libc`) is part of Android 10 (API 29) and later.
 The macOS library needs only the system frameworks listed above. Both carry no
@@ -73,22 +74,24 @@ install name expects, and the Android copy keeps `libpeartube_native_ffi.so`.
 gh workflow run release-ffi.yml -f ref=<commit|branch>
 ```
 
-`.github/workflows/release-ffi.yml` builds `android-arm64` on `ubuntu-latest`
-and `darwin-arm64` on `macos-latest` with `ffi/build.sh`, then creates or
-updates the prerelease `ffi-<sha9>` for the built commit and uploads the five
-assets above. A dispatch run tags the resolved commit; pushing a matching
-`ffi-<sha9>` tag runs the same workflow.
+`.github/workflows/release-ffi.yml` builds `android-arm64`, `android-arm64-dev`,
+and `android-armv7` on `ubuntu-latest` and `darwin-arm64` on `macos-latest` with
+`ffi/build.sh`, then creates or updates the prerelease `ffi-<sha9>` for the built
+commit and uploads the assets above. A dispatch run tags the resolved commit;
+pushing a matching `ffi-<sha9>` tag runs the same workflow.
 
 The same build locally (needs an NDK at `$ANDROID_NDK_HOME` or the newest under
 `$ANDROID_HOME/ndk`):
 
 ```
 sh ffi/build.sh android-arm64 /tmp/ffi-out
+sh ffi/build.sh android-armv7 /tmp/ffi-out
 sh ffi/build.sh darwin-arm64 /tmp/ffi-out
 ```
 
 Each run checks what it publishes before printing the asset: the ELF `LOAD`
-alignment, that the six `pt_*` functions are its only exports, the dylib install
+alignment, that `android-armv7` has no standard `DT_RELR` dynamic entry, that
+the eight `pt_*` functions are its only exports, the dylib install
 name, and that no build-machine home directory survived in the strings. The
 library is built without the crate's `soulseek` feature: the relay's Soulseek
 client exports a C ABI of its own, which would be exported here beside `pt_*`.

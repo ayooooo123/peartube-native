@@ -48,12 +48,16 @@ case "$target" in
     case "$target" in
       android-armv7)
         triple=armv7-linux-androideabi
-        cc=armv7a-linux-androideabi30-clang
-        bindgen_target=armv7a-linux-androideabi30
-        # Pin ARMv7-A + Thumb + NEON at API 30 so cc-rs cannot fall back to ARMv4t / API 21
-        # (which breaks ring's x25519-asm-arm.S and ubit's pthread_cond_clockwait).
-        target_flag="--target=armv7a-linux-androideabi30 -march=armv7-a -mthumb -mfpu=neon "
+        cc=armv7a-linux-androideabi29-clang
+        bindgen_target=armv7a-linux-androideabi29
+        # Pin ARMv7-A + Thumb + NEON at API 29 (matching android/tv/build.gradle.kts minSdk=29)
+        # so cc-rs cannot fall back to ARMv4t / API 21 (which breaks ring's x25519-asm-arm.S)
+        # and libc++ stays off API 30's pthread_cond_clockwait.
+        target_flag="--target=armv7a-linux-androideabi29 -march=armv7-a -mthumb -mfpu=neon "
         neon_flag=""
+        # Omit --pack-dyn-relocs=relr on 32-bit API 29 (matching android/tv/build.gradle.kts)
+        # so the library never emits standard DT_RELR, which Android 10's linker rejects.
+        rustflags="-Clink-arg=-Wl,-z,max-page-size=16384,--icf=all,--gc-sections"
         ;;
       *)
         triple=aarch64-linux-android
@@ -62,6 +66,9 @@ case "$target" in
         # Explicitly pin --target=aarch64-linux-android29 on Android so compiler-cache shims
         # (whose basename is not *android29-clang*) cannot let cc-rs downgrade __ANDROID_API__ to 21.
         target_flag="--target=aarch64-linux-android29 "
+        # Android 15 devices use 16 KiB pages; fold identical drop glue/stubs and pack relocs
+        # (matching android/app/build.gradle.kts).
+        rustflags="-Clink-arg=-Wl,-z,max-page-size=16384,--icf=all,--gc-sections,--pack-dyn-relocs=relr"
         ;;
     esac
     asset=peartube_native_ffi-$target.so
@@ -88,9 +95,6 @@ case "$target" in
     export "CC_$name=$bin/$cc" "CXX_$name=$bin/$cc++" "AR_$name=$bin/llvm-ar"
     # bindgen (rocksdb) parses headers with its own clang: without the NDK sysroot it reads the host's /usr/include.
     export "BINDGEN_EXTRA_CLANG_ARGS_$name=--sysroot=$ndk/toolchains/llvm/prebuilt/$host/sysroot --target=$bindgen_target"
-    # Android 15 devices use 16 KiB pages; fold identical drop glue/stubs and pack relocs
-    # (matching android/app/build.gradle.kts).
-    rustflags="-Clink-arg=-Wl,-z,max-page-size=16384,--icf=all,--gc-sections,--pack-dyn-relocs=relr"
     strip=$bin/llvm-strip
     built=$repo/target/$triple/$dir/libpeartube_native_ffi.so
     ;;
@@ -144,6 +148,10 @@ case "$target" in
     "$strip" --strip-unneeded -o "$out/$asset" "$built"
     "$bin/llvm-readelf" -l "$out/$asset" | grep -Eq '^  LOAD .*0x4000$' ||
       { echo "$asset: LOAD segments are not 16 KiB aligned" >&2; exit 1; }
+    if [ "$target" = android-armv7 ] && "$bin/llvm-readelf" -d "$out/$asset" | grep -Eq '\(RELR\)'; then
+      echo "$asset: contains DT_RELR (unsupported on Android API 29)" >&2
+      exit 1
+    fi
     "$bin/llvm-nm" -D --defined-only "$out/$asset" | only_pt_exports
     ;;
   darwin-arm64)
