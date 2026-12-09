@@ -291,6 +291,79 @@ fn extract_primary_artist(raw: &str) -> String {
     trimmed.to_owned()
 }
 
+fn is_part_or_number_token(tok: &str) -> bool {
+    if tok.is_empty() {
+        return false;
+    }
+    if tok.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    matches!(
+        tok,
+        "ii" | "iii" | "iv" | "v" | "vi" | "vii" | "viii" | "ix" | "x" | "pt" | "part"
+    )
+}
+
+fn title_tokens_and_parts(raw: &str) -> (Vec<String>, HashSet<String>) {
+    const TITLE_NOISE: &[&str] = &[
+        "the",
+        "a",
+        "an",
+        "and",
+        "of",
+        "feat",
+        "ft",
+        "featuring",
+        "official",
+        "audio",
+        "video",
+        "music",
+        "lyric",
+        "lyrics",
+        "hd",
+        "hq",
+        "4k",
+        "rip",
+        "remaster",
+        "remastered",
+        "version",
+        "edit",
+        "explicit",
+        "clean",
+        "topic",
+        "vevo",
+    ];
+    let cleaned = strip_edition_parens(raw)
+        .to_ascii_lowercase()
+        .replace(['\'', '\u{2019}'], "");
+    let raw_toks: Vec<&str> = cleaned
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut parts = HashSet::new();
+    for (idx, &tok) in raw_toks.iter().enumerate() {
+        if TITLE_NOISE.contains(&tok) {
+            continue;
+        }
+        // Treat "i" as Roman numeral Part I only when it is not the leading word.
+        let is_roman_one = tok == "i" && idx > 0;
+        let is_part = is_part_or_number_token(tok) || is_roman_one;
+        if tok.len() >= 2 || is_part {
+            let canonical = if tok == "pt" { "part" } else { tok };
+            let owned = canonical.to_owned();
+            if is_part {
+                parts.insert(owned.clone());
+            }
+            if seen.insert(owned.clone()) {
+                out.push(owned);
+            }
+        }
+    }
+    (out, parts)
+}
+
 fn meaningful_tokens(raw: &str) -> Vec<String> {
     const STOP: &[&str] = &[
         "the",
@@ -337,6 +410,58 @@ fn meaningful_tokens(raw: &str) -> Vec<String> {
     out
 }
 
+/// Strips a leading/trailing `"<artist> - "` segment from an unstructured upload title
+/// (e.g. SoundCloud `"System of a Down - Chop Suey"` -> `"Chop Suey"`) when the stripped
+/// half clearly matches the target artist.
+fn strip_artist_from_cand_title(cand_title: &str, artist_tokens: &[String]) -> String {
+    if artist_tokens.is_empty() {
+        return cand_title.to_owned();
+    }
+    for sep in [" - ", " – ", " — ", " | ", ": "] {
+        if let Some((left, right)) = cand_title.split_once(sep) {
+            let left_toks: HashSet<String> = meaningful_tokens(left).into_iter().collect();
+            let right_toks: HashSet<String> = meaningful_tokens(right).into_iter().collect();
+            let left_is_artist = !left_toks.is_empty()
+                && artist_tokens.iter().all(|t| left_toks.contains(t))
+                && left_toks.len() <= artist_tokens.len() + 2;
+            if left_is_artist && !right.trim().is_empty() {
+                return right.trim().to_owned();
+            }
+            let right_is_artist = !right_toks.is_empty()
+                && artist_tokens.iter().all(|t| right_toks.contains(t))
+                && right_toks.len() <= artist_tokens.len() + 2;
+            if right_is_artist && !left.trim().is_empty() {
+                return left.trim().to_owned();
+            }
+        }
+    }
+    cand_title.to_owned()
+}
+
+fn contains_word_phrase(haystack: &str, phrase: &str) -> bool {
+    let mut search = haystack;
+    while let Some(idx) = search.find(phrase) {
+        let before_ok = idx == 0
+            || search
+                .get(..idx)
+                .and_then(|s| s.chars().next_back())
+                .is_none_or(|c| !c.is_ascii_alphanumeric());
+        let after_start = idx + phrase.len();
+        let after_ok = search
+            .get(after_start..)
+            .and_then(|s| s.chars().next())
+            .is_none_or(|c| !c.is_ascii_alphanumeric());
+        if before_ok && after_ok {
+            return true;
+        }
+        match search.get(after_start..) {
+            Some(rest) if !rest.is_empty() => search = rest,
+            _ => break,
+        }
+    }
+    false
+}
+
 pub fn is_strong_track_match(
     target_artist: &str,
     target_title: &str,
@@ -345,6 +470,26 @@ pub fn is_strong_track_match(
     cand_duration_sec: u64,
     expected_duration_sec: u64,
 ) -> bool {
+    is_strong_track_match_strict(
+        target_artist,
+        target_title,
+        cand_artist,
+        cand_title,
+        cand_duration_sec,
+        expected_duration_sec,
+        false,
+    )
+}
+
+pub fn is_strong_track_match_strict(
+    target_artist: &str,
+    target_title: &str,
+    cand_artist: &str,
+    cand_title: &str,
+    cand_duration_sec: u64,
+    expected_duration_sec: u64,
+    strict_artist_field: bool,
+) -> bool {
     const UNWANTED: &[&str] = &[
         "drum solo",
         "drum cover",
@@ -352,8 +497,11 @@ pub fn is_strong_track_match(
         "bass cover",
         "piano cover",
         "vocal cover",
+        "cover",
+        "covers",
         "karaoke",
         "instrumental",
+        "instrumentals",
         "tutorial",
         "how to play",
         "lesson",
@@ -362,15 +510,32 @@ pub fn is_strong_track_match(
         "sped up",
         "slowed",
         "8d audio",
+        "8-bit",
+        "8 bit",
+        "lullaby",
         "remix",
+        "remixes",
         "mashup",
+        "medley",
+        "parody",
         "tribute",
         "full album",
-        "live @",
-        "live at ",
+        "live",
         "concert",
         "unplugged",
-        "acoustic cover",
+        "acoustic",
+        "demo",
+        "demos",
+        "reprise",
+        "excerpt",
+        "preview",
+        "snippet",
+        "teaser",
+        "orchestral",
+        "symphonic",
+        "string quartet",
+        "lo-fi",
+        "lofi",
     ];
     let c_title = cand_title.trim();
     if c_title.is_empty() {
@@ -379,14 +544,22 @@ pub fn is_strong_track_match(
     if cand_duration_sec > 0 {
         let min_dur = if (1..=60).contains(&expected_duration_sec) {
             15
+        } else if expected_duration_sec > 60 {
+            ((expected_duration_sec as f64) * 0.65).round() as u64
         } else {
             45
-        };
+        }
+        .max(if (1..=60).contains(&expected_duration_sec) {
+            15
+        } else {
+            45
+        });
         if cand_duration_sec < min_dur {
             return false;
         }
         if expected_duration_sec > 0 {
-            let max_dur = (expected_duration_sec * 2 + 60).max(expected_duration_sec + 300);
+            let max_dur = (((expected_duration_sec as f64) * 1.45).round() as u64)
+                .max(expected_duration_sec + 60);
             if cand_duration_sec > max_dur {
                 return false;
             }
@@ -399,38 +572,12 @@ pub fn is_strong_track_match(
         format!("{} {}", target_artist.trim(), target_title.trim()).to_ascii_lowercase();
     let cand_low = format!("{} {}", cand_artist.trim(), c_title).to_ascii_lowercase();
     for marker in UNWANTED {
-        if cand_low.contains(marker) && !target_low.contains(marker) {
+        if contains_word_phrase(&cand_low, marker) && !contains_word_phrase(&target_low, marker) {
             return false;
         }
     }
 
-    let cand_all: HashSet<String> = meaningful_tokens(&cand_low).into_iter().collect();
-    if cand_all.is_empty() {
-        return false;
-    }
-
-    let title_tokens = meaningful_tokens(target_title);
-    if !title_tokens.is_empty() {
-        for tok in &title_tokens {
-            if tok.len() >= 2 && tok.bytes().all(|b| b.is_ascii_digit()) && !cand_all.contains(tok)
-            {
-                return false;
-            }
-        }
-        let hits = title_tokens
-            .iter()
-            .filter(|t| cand_all.contains(*t))
-            .count();
-        let required = match title_tokens.len() {
-            0..=2 => title_tokens.len(),
-            3 => 2,
-            n => (n * 3).div_ceil(4),
-        };
-        if hits < required {
-            return false;
-        }
-    }
-
+    // 1. Artist verification.
     let primary_artist = extract_primary_artist(target_artist);
     let artist_tokens = meaningful_tokens(if primary_artist.is_empty() {
         target_artist
@@ -438,18 +585,100 @@ pub fn is_strong_track_match(
         &primary_artist
     });
     if !artist_tokens.is_empty() {
-        let hits = artist_tokens
-            .iter()
-            .filter(|t| cand_all.contains(*t))
-            .count();
-        let required = if artist_tokens.len() <= 2 {
-            artist_tokens.len()
+        if strict_artist_field {
+            let cand_artist_toks: HashSet<String> =
+                meaningful_tokens(cand_artist).into_iter().collect();
+            if cand_artist_toks.is_empty() {
+                return false;
+            }
+            if !artist_tokens.iter().all(|t| cand_artist_toks.contains(t)) {
+                return false;
+            }
+            let extra_artist = cand_artist_toks
+                .iter()
+                .filter(|t| !artist_tokens.contains(*t))
+                .count();
+            let max_extra_artist = if artist_tokens.len() <= 1 { 0 } else { 1 };
+            if extra_artist > max_extra_artist {
+                return false;
+            }
         } else {
-            artist_tokens.len().div_ceil(2)
-        };
-        if hits < required {
-            return false;
+            let cand_all: HashSet<String> = meaningful_tokens(&cand_low).into_iter().collect();
+            let hits = artist_tokens
+                .iter()
+                .filter(|t| cand_all.contains(*t))
+                .count();
+            let required = if artist_tokens.len() <= 3 {
+                artist_tokens.len()
+            } else {
+                (artist_tokens.len() * 3).div_ceil(4)
+            };
+            if hits < required {
+                return false;
+            }
         }
+    }
+
+    // 2. Symmetric title verification against candidate title ONLY (never satisfied by cand_artist).
+    let (target_t_tokens, target_parts) = title_tokens_and_parts(target_title);
+    if target_t_tokens.is_empty() {
+        return false;
+    }
+    let stripped_c_title = strip_artist_from_cand_title(c_title, &artist_tokens);
+    let (cand_t_tokens_vec, raw_cand_parts) = title_tokens_and_parts(&stripped_c_title);
+    let artist_tok_set: HashSet<&str> = artist_tokens.iter().map(String::as_str).collect();
+    let cand_t_tokens: HashSet<String> = if strict_artist_field {
+        cand_t_tokens_vec.into_iter().collect()
+    } else {
+        // For unstructured titles like "System of a Down Chop Suey" (without " - "), ignore
+        // artist tokens that were not part of the target title.
+        let target_set: HashSet<&str> = target_t_tokens.iter().map(String::as_str).collect();
+        cand_t_tokens_vec
+            .into_iter()
+            .filter(|t| target_set.contains(t.as_str()) || !artist_tok_set.contains(t.as_str()))
+            .collect()
+    };
+    if cand_t_tokens.is_empty() {
+        return false;
+    }
+
+    // Part / numeral / year symmetry in BOTH directions ("Paper Planes" != "Paper Planes II: 1903").
+    let cand_parts: HashSet<String> = raw_cand_parts
+        .into_iter()
+        .filter(|p| cand_t_tokens.contains(p))
+        .collect();
+    if target_parts != cand_parts {
+        return false;
+    }
+
+    // Forward coverage (recall): target -> candidate title.
+    let hits = target_t_tokens
+        .iter()
+        .filter(|t| cand_t_tokens.contains(*t))
+        .count();
+    let required_hits = if target_t_tokens.len() <= 4 {
+        target_t_tokens.len()
+    } else {
+        (target_t_tokens.len() * 85).div_ceil(100)
+    };
+    if hits < required_hits {
+        return false;
+    }
+
+    // Reverse precision (extra-word guard): candidate title must not introduce extra content words
+    // that turn a short title into a different song ("Home" != "Take Me Home Tonight").
+    let target_t_set: HashSet<&str> = target_t_tokens.iter().map(String::as_str).collect();
+    let extra_title_tokens = cand_t_tokens
+        .iter()
+        .filter(|t| !target_t_set.contains(t.as_str()))
+        .count();
+    let max_extra_title = match target_t_tokens.len() {
+        0..=2 => 0,
+        3..=4 => 1,
+        n => (n / 5).clamp(1, 2),
+    };
+    if extra_title_tokens > max_extra_title {
+        return false;
     }
 
     true
@@ -677,17 +906,14 @@ fn parse_bandcamp_tralbum_stream(
         if raw_url.is_empty() {
             continue;
         }
-        if !is_strong_track_match(
+        if !is_strong_track_match_strict(
             target_artist,
             target_title,
-            if artist_name.is_empty() {
-                target_artist
-            } else {
-                artist_name
-            },
+            artist_name,
             title,
             dur_sec,
             expected_duration_sec,
+            true,
         ) {
             continue;
         }
@@ -800,18 +1026,33 @@ async fn resolve_bandcamp(
             continue;
         }
         if typ == "t" {
-            if is_strong_track_match(artist, title, band, name, 0, expected_duration_sec) {
+            if is_strong_track_match_strict(
+                artist,
+                title,
+                band,
+                name,
+                0,
+                expected_duration_sec,
+                true,
+            ) {
                 track_urls.push(url.to_owned());
             }
         } else if typ == "a" && !artist_tokens.is_empty() {
             let band_tokens: HashSet<String> = meaningful_tokens(band).into_iter().collect();
-            if artist_tokens.iter().all(|t| band_tokens.contains(t)) {
+            let extra_band = band_tokens
+                .iter()
+                .filter(|t| !artist_tokens.contains(*t))
+                .count();
+            let max_extra = if artist_tokens.len() <= 1 { 0 } else { 1 };
+            if artist_tokens.iter().all(|t| band_tokens.contains(t)) && extra_band <= max_extra {
                 album_urls.push(url.to_owned());
             }
         }
     }
 
     // Track URLs go straight through `ubit` in-process extractor for clean, unified extraction.
+    // Re-verify the extracted title/author/duration so redirected album pages (where `ubit`
+    // returns trackinfo[0]) can never silently play the wrong track.
     for page_url in track_urls.iter().take(2) {
         if let Ok(info) = ubit_info(
             &cfg.ubit_bin,
@@ -820,10 +1061,42 @@ async fn resolve_bandcamp(
             Duration::from_secs(10),
         )
         .await
-            && let Some(resolved) =
-                pick_ubit_audio_format(&info, AudioSource::Bandcamp, page_url, fallback_video_id)
         {
-            return Some(resolved);
+            let extracted_title = info
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let extracted_author = info
+                .get("author")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    info.get("uploader")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or("");
+            let extracted_dur = info
+                .get("duration")
+                .and_then(Value::as_f64)
+                .map(|d| d.max(0.0) as u64)
+                .unwrap_or(0);
+            if is_strong_track_match_strict(
+                artist,
+                title,
+                extracted_author,
+                extracted_title,
+                extracted_dur,
+                expected_duration_sec,
+                true,
+            ) && let Some(resolved) =
+                pick_ubit_audio_format(&info, AudioSource::Bandcamp, page_url, fallback_video_id)
+            {
+                return Some(resolved);
+            }
         }
     }
 
@@ -1066,6 +1339,7 @@ async fn resolve_soundcloud(
             .trim();
 
         // Try unified in-process `ubit` extraction first when we have a canonical permalink.
+        // Re-verify extracted metadata so redirected or mismatched pages cannot slip through.
         if permalink.starts_with("https://")
             && let Ok(info) = ubit_info(
                 &cfg.ubit_bin,
@@ -1074,10 +1348,41 @@ async fn resolve_soundcloud(
                 Duration::from_secs(10),
             )
             .await
-            && let Some(resolved) =
-                pick_ubit_audio_format(&info, AudioSource::SoundCloud, permalink, fallback_video_id)
         {
-            return Some(resolved);
+            let extracted_title = info
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let extracted_author = info
+                .get("author")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    info.get("uploader")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or("");
+            let extracted_dur = info
+                .get("duration")
+                .and_then(Value::as_f64)
+                .map(|d| d.max(0.0) as u64)
+                .unwrap_or(0);
+            if is_strong_track_match(
+                artist,
+                title,
+                extracted_author,
+                extracted_title,
+                extracted_dur,
+                expected_duration_sec,
+            ) && let Some(resolved) =
+                pick_ubit_audio_format(&info, AudioSource::SoundCloud, permalink, fallback_video_id)
+            {
+                return Some(resolved);
+            }
         }
 
         // Direct transcoding fallback with `track_authorization` (covers HLS aac_160k tracks).
@@ -1251,13 +1556,14 @@ async fn resolve_audius(
             .unwrap_or("")
             .trim();
         let dur_sec = item.get("duration").and_then(Value::as_u64).unwrap_or(0);
-        if !is_strong_track_match(
+        if !is_strong_track_match_strict(
             artist,
             title,
             cand_artist,
             cand_title,
             dur_sec,
             expected_duration_sec,
+            true,
         ) {
             continue;
         }
@@ -1855,4 +2161,237 @@ pub async fn resolve_audio(video: &DiscoverVideo, payload: Value) -> Result<Valu
         "networkBlocked": bot_blocked,
         "error": msg,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strict_match_rejects_short_title_with_extra_words() {
+        assert!(!is_strong_track_match_strict(
+            "Edward Sharpe",
+            "Home",
+            "Edward Sharpe",
+            "Take Me Home Tonight",
+            220,
+            0,
+            true,
+        ));
+        assert!(!is_strong_track_match_strict(
+            "Daft Punk",
+            "One More Time",
+            "Daft Punk",
+            "One More Night",
+            220,
+            0,
+            true,
+        ));
+    }
+
+    #[test]
+    fn strict_match_enforces_part_and_roman_numeral_symmetry() {
+        assert!(!is_strong_track_match_strict(
+            "Mike Linden",
+            "Paper Planes",
+            "Mike Linden",
+            "Paper Planes II: 1903",
+            349,
+            0,
+            true,
+        ));
+        assert!(!is_strong_track_match_strict(
+            "Mike Linden",
+            "Paper Planes I: Kites",
+            "Mike Linden",
+            "Paper Planes II: 1903",
+            349,
+            0,
+            true,
+        ));
+        assert!(!is_strong_track_match_strict(
+            "Mike Linden",
+            "Paper Planes II: 1903",
+            "Mike Linden",
+            "Paper Planes I: Kites",
+            240,
+            0,
+            true,
+        ));
+        assert!(is_strong_track_match_strict(
+            "Mike Linden",
+            "Paper Planes II: 1903",
+            "Mike Linden",
+            "Paper Planes II: 1903",
+            349,
+            0,
+            true,
+        ));
+        // Contraction "I'm" must not be confused with Roman numeral Part I.
+        assert!(is_strong_track_match_strict(
+            "Jason Mraz",
+            "I'm Yours",
+            "Jason Mraz",
+            "Im Yours",
+            242,
+            0,
+            true,
+        ));
+    }
+
+    #[test]
+    fn strict_match_prevents_artist_bleeding_into_title_and_rejects_variants() {
+        // Artist tokens cannot satisfy a missing title token.
+        assert!(!is_strong_track_match_strict(
+            "System of a Down",
+            "System",
+            "System of a Down",
+            "Toxicity",
+            219,
+            0,
+            true,
+        ));
+        // Covers, acoustic, live, demo, tribute, and lullaby variants are rejected unless requested.
+        for bad_title in [
+            "Chop Suey (Acoustic)",
+            "Chop Suey (Live at Reading)",
+            "Chop Suey (Cover)",
+            "Chop Suey (Demo)",
+            "Chop Suey (8-Bit Lullaby)",
+        ] {
+            assert!(
+                !is_strong_track_match_strict(
+                    "System of a Down",
+                    "Chop Suey!",
+                    "System of a Down",
+                    bad_title,
+                    210,
+                    0,
+                    true,
+                ),
+                "expected rejection for {bad_title}",
+            );
+        }
+        // Strict artist field rejects tribute bands and different bands sharing a single word.
+        assert!(!is_strong_track_match_strict(
+            "Mike Linden",
+            "Paper Planes II: 1903",
+            "Mike Linden Tribute Band",
+            "Paper Planes II: 1903",
+            349,
+            0,
+            true,
+        ));
+        assert!(!is_strong_track_match_strict(
+            "Tool",
+            "Schism",
+            "Tool Shed",
+            "Schism",
+            406,
+            0,
+            true,
+        ));
+    }
+
+    #[test]
+    fn non_strict_match_accepts_authentic_soundcloud_and_odysee_uploads() {
+        assert!(is_strong_track_match(
+            "System of a Down",
+            "Chop Suey!",
+            "Patrick Drummer",
+            "System of a down - Chop Suey",
+            212,
+            0,
+        ));
+        assert!(is_strong_track_match(
+            "System of a Down",
+            "Chop Suey!",
+            "",
+            "System of a Down Chop Suey (HD Rip)",
+            210,
+            0,
+        ));
+        assert!(!is_strong_track_match(
+            "Mike Linden",
+            "Paper Planes II: 1903",
+            "JPBouvet",
+            "JP Bouvet - 7/8 Drum Solo from Mike Linden's \"Bubble & Squeak\"",
+            180,
+            0,
+        ));
+    }
+
+    #[test]
+    fn parse_bandcamp_tralbum_picks_exact_track_and_rejects_wrong_track_or_missing_artist() {
+        let tralbum = json!({
+            "artist": "Mike Linden",
+            "trackinfo": [
+                {
+                    "title": "Paper Planes I: Kites",
+                    "duration": 240.5,
+                    "file": { "mp3-128": "https://t4.bcbits.com/stream/kites?token=1" }
+                },
+                {
+                    "title": "Paper Planes II: 1903",
+                    "duration": 349.135,
+                    "file": { "mp3-128": "https://t4.bcbits.com/stream/1903?token=2" }
+                }
+            ]
+        });
+        let escaped = tralbum.to_string().replace('"', "&quot;");
+        let html = format!(r#"<html><script data-tralbum="{escaped}"></script></html>"#);
+
+        let picked = parse_bandcamp_tralbum_stream(
+            &html,
+            "Mike Linden",
+            "Paper Planes II: 1903",
+            0,
+            "https://mikelinden.bandcamp.com/album/bubble-squeak",
+            "",
+        )
+        .expect("should match exact track 2");
+        assert_eq!(
+            picked.stream_url,
+            "https://t4.bcbits.com/stream/1903?token=2"
+        );
+
+        // Must reject a song not on the album rather than falling back to track 0.
+        assert!(
+            parse_bandcamp_tralbum_stream(
+                &html,
+                "Mike Linden",
+                "Paper Planes",
+                0,
+                "https://mikelinden.bandcamp.com/album/bubble-squeak",
+                "",
+            )
+            .is_none()
+        );
+
+        // Must reject tralbum payloads with missing artist metadata.
+        let no_artist = json!({
+            "artist": "",
+            "trackinfo": [
+                {
+                    "title": "Paper Planes II: 1903",
+                    "duration": 349.135,
+                    "file": { "mp3-128": "https://t4.bcbits.com/stream/1903?token=2" }
+                }
+            ]
+        });
+        let escaped_no_artist = no_artist.to_string().replace('"', "&quot;");
+        let html_no_artist =
+            format!(r#"<html><script data-tralbum="{escaped_no_artist}"></script></html>"#);
+        assert!(
+            parse_bandcamp_tralbum_stream(
+                &html_no_artist,
+                "Mike Linden",
+                "Paper Planes II: 1903",
+                0,
+                "https://unknown.bandcamp.com/track/paper-planes-ii-1903",
+                "",
+            )
+            .is_none()
+        );
+    }
 }
