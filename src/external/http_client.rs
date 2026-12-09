@@ -1176,28 +1176,48 @@ mod tests {
 
         let accepts = Arc::new(AtomicUsize::new(0));
         let accepts_srv = Arc::clone(&accepts);
+        let reused_req_seen = Arc::new(AtomicUsize::new(0));
+        let reused_req_seen_srv = Arc::clone(&reused_req_seen);
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let port = listener.local_addr().expect("addr").port();
 
-        // Connection 1 serves one response and then closes immediately after sending it, so the
-        // client checks in an idle socket that the peer has closed before request 2.
-        // Connection 2 stays open and serves requests 2 and 3 over a single keep-alive socket.
+        // Connection 1 stays open after response 1, waits until request 2 actually arrives on that
+        // reused socket, and then drops the connection with no response headers so the caller MUST
+        // retry on a fresh socket (Connection 2). Connection 2 then serves requests 2 and 3 over a
+        // single keep-alive socket.
         let handle = tokio::spawn(async move {
             loop {
                 let Ok((mut stream, _)) = listener.accept().await else {
                     break;
                 };
                 let conn_no = accepts_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                let reused_req_seen = Arc::clone(&reused_req_seen_srv);
                 tokio::spawn(async move {
                     let mut buf = [0u8; 2048];
                     if conn_no == 1 {
-                        let _ = stream.read(&mut buf).await;
-                        let _ = stream
+                        let Ok(n1) = stream.read(&mut buf).await else {
+                            return;
+                        };
+                        if n1 == 0 {
+                            return;
+                        }
+                        if stream
                             .write_all(
                                 b"HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\nContent-Range: bytes 0-3/12\r\n\r\nabcd",
                             )
-                            .await;
-                        let _ = stream.shutdown().await;
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                        // Wait for request 2 to land on this reused kept-alive socket, then close
+                        // without writing headers so `send_request` fails with a stale-socket error.
+                        if let Ok(n2) = stream.read(&mut buf).await
+                            && n2 > 0
+                        {
+                            reused_req_seen.fetch_add(1, Ordering::SeqCst);
+                        }
+                        drop(stream);
                         return;
                     }
                     for body in [b"efgh", b"ijkl"] {
@@ -1246,9 +1266,6 @@ mod tests {
         assert_eq!(bytes1.as_ref(), b"abcd");
         assert_eq!(accepts.load(Ordering::SeqCst), 1);
 
-        // Give the peer shutdown a moment to reach the kernel socket so the pooled socket is stale.
-        tokio::time::sleep(Duration::from_millis(20)).await;
-
         let second = tokio::time::timeout(
             TEST_TIMEOUT,
             open_upstream_stream_with_pool(
@@ -1269,6 +1286,11 @@ mod tests {
             .expect("collect2")
             .to_bytes();
         assert_eq!(bytes2.as_ref(), b"efgh");
+        assert_eq!(
+            reused_req_seen.load(Ordering::SeqCst),
+            1,
+            "second request must actually attempt reuse of connection 1 before retrying"
+        );
         assert_eq!(accepts.load(Ordering::SeqCst), 2);
 
         let third = tokio::time::timeout(

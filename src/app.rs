@@ -452,7 +452,6 @@ fn resolve_start_storage_dir(
 ) -> Result<String, String> {
     if keep_current_storage {
         return current_storage_dir
-            .map(str::trim)
             .filter(|dir| !dir.is_empty())
             .map(str::to_owned)
             .ok_or_else(|| "No active storage directory to reopen".to_owned());
@@ -3975,6 +3974,94 @@ mod suspend_tests {
         assert!(
             task_when_enabled,
             "skipAutoMigrate: false must still schedule background migration for matched handoff"
+        );
+        host.shutdown();
+    }
+
+    /// `keepCurrentStorage: true` must preserve the exact stored path without trimming whitespace,
+    /// matching `worklet/helpers.js` when the initial default folder has trailing spaces.
+    #[test]
+    fn start_keep_current_storage_preserves_trailing_whitespace_default_folder() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cast_dir = dir.path().join("cast");
+        let trackers_dir = dir.path().join("trackers");
+        std::fs::create_dir_all(&cast_dir).expect("create cast dir");
+        std::fs::create_dir_all(&trackers_dir).expect("create trackers dir");
+
+        let expected_store = trackers_dir.join("library ");
+        let trimmed_store = trackers_dir.join("library");
+        let trackers_str = trackers_dir.display().to_string();
+
+        let host = Arc::new(AppHost::spawn(Some(cast_dir.display().to_string())).expect("spawn"));
+        let (first_storage_dir, reopened_storage_dir, first_channel, reopened_channel) =
+            done(&call(
+                &host,
+                Box::new(move |app| {
+                    Box::pin(async move {
+                        let first = app
+                            .start(StartRequest {
+                                trackers_dir: Some(trackers_str.clone()),
+                                default_folder: Some("library ".to_owned()),
+                                settings: json!({
+                                    "lanDiscovery": false,
+                                    "bootstrap": ["127.0.0.1:9"]
+                                }),
+                                ..StartRequest::default()
+                            })
+                            .await?;
+                        let first_channel = first.status.channel.clone();
+                        let first_storage_dir = first.storage_dir.clone();
+
+                        let reopened = crate::lifecycle::call(
+                            app,
+                            "start",
+                            json!({
+                                "trackersDir": trackers_str,
+                                "defaultFolder": "library ",
+                                "keepCurrentStorage": true,
+                                "settings": {
+                                    "tracker": first_channel,
+                                    "lanDiscovery": false,
+                                    "bootstrap": ["127.0.0.1:9"]
+                                }
+                            }),
+                        )
+                        .await?;
+                        let reopened_storage_dir = reopened
+                            .get("storageDir")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned);
+                        let reopened_channel = reopened
+                            .get("channel")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned();
+                        Ok((
+                            first_storage_dir,
+                            reopened_storage_dir,
+                            first_channel,
+                            reopened_channel,
+                        ))
+                    })
+                }),
+            ))
+            .expect("trailing whitespace keepCurrentStorage scenario");
+
+        let expected_str = expected_store.display().to_string();
+        assert_eq!(first_storage_dir.as_deref(), Some(expected_str.as_str()));
+        assert_eq!(
+            reopened_storage_dir.as_deref(),
+            Some(expected_str.as_str()),
+            "keepCurrentStorage must reopen the exact untrimmed storage path"
+        );
+        assert_eq!(reopened_channel, first_channel);
+        assert!(
+            expected_store.is_dir(),
+            "exact trailing-whitespace store directory must exist"
+        );
+        assert!(
+            !trimmed_store.exists(),
+            "keepCurrentStorage must not create or reopen a trimmed sibling store directory"
         );
         host.shutdown();
     }

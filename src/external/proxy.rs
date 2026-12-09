@@ -1596,4 +1596,84 @@ mod tests {
 
         handle.abort();
     }
+
+    #[tokio::test]
+    async fn proxy_pools_are_isolated_by_allow_private_policy() {
+        let public_pool = proxy_pool(false);
+        let private_pool = proxy_pool(true);
+        assert!(
+            !Arc::ptr_eq(&public_pool, &private_pool),
+            "allow_private=false and allow_private=true must never share a pool"
+        );
+        assert!(!public_pool.allow_private());
+        assert!(private_pool.allow_private());
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind pool isolation server");
+        let port = listener.local_addr().expect("addr").port();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let svc = service_fn(|_req: Request<Incoming>| async move {
+                        Ok::<_, std::convert::Infallible>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-length", "0")
+                                .body(Full::new(Bytes::new()))
+                                .expect("resp"),
+                        )
+                    });
+                    let _ = http1::Builder::new()
+                        .keep_alive(true)
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        let raw_url = format!("http://127.0.0.1:{port}/isolated.mkv");
+        let parsed = Url::parse(&raw_url).expect("parse url");
+        let resolved = ResolvedStream::Http {
+            url: raw_url,
+            headers: Vec::new(),
+            filename: "isolated.mkv".to_owned(),
+            size_bytes: 0,
+            provider: "torbox".to_owned(),
+        };
+        let head = tokio::time::timeout(
+            TEST_TIMEOUT,
+            serve_proxied_stream(&resolved, &Method::HEAD, None, true),
+        )
+        .await
+        .expect("head timeout");
+        assert_eq!(head.status, 200);
+        assert!(
+            private_pool.has_idle_for(&parsed),
+            "allow_private=true HEAD must check an idle socket into proxy_pool(true)"
+        );
+        assert!(
+            !public_pool.has_idle_for(&parsed),
+            "idle socket checked into proxy_pool(true) must never appear in proxy_pool(false)"
+        );
+
+        let direct_err = match tokio::time::timeout(
+            TEST_TIMEOUT,
+            public_pool.send_with_body(&Method::GET, &parsed, &[], Bytes::new()),
+        )
+        .await
+        .expect("direct public pool timeout")
+        .err()
+        .expect("proxy_pool(false) must reject private loopback URL")
+        {
+            crate::virtual_webm::PoolSendError::Stale(err)
+            | crate::virtual_webm::PoolSendError::Failed(err) => err,
+        };
+        assert_eq!(direct_err.status, 403);
+
+        handle.abort();
+    }
 }

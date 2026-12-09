@@ -18,7 +18,7 @@ use std::fmt;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -34,7 +34,7 @@ use hyper_rustls::{
 use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize, Serializer};
 use tokio::net::TcpStream;
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{Notify, broadcast, mpsc};
 use tokio_rustls::TlsConnector;
 use url::Url;
 
@@ -902,14 +902,44 @@ struct PooledConn {
 type DnsCacheKey = (String, u16);
 type DnsCacheEntry = (Vec<SocketAddr>, Instant);
 
+struct IdlePoolState {
+    queues: HashMap<PoolKey, VecDeque<PooledConn>>,
+    reaper_active: bool,
+}
+
 pub(crate) struct GuardedHttpPool {
     allow_private: bool,
     /// Idle sockets kept per host (`maxFreeSockets`).
     max_idle_per_host: usize,
     /// How long an idle socket stays usable (the agent's socket `timeout`).
     idle_ttl: Duration,
-    idle: Mutex<HashMap<PoolKey, VecDeque<PooledConn>>>,
+    idle: Mutex<IdlePoolState>,
+    reaper_notify: Arc<Notify>,
     dns_cache: Mutex<HashMap<DnsCacheKey, DnsCacheEntry>>,
+}
+
+impl Drop for GuardedHttpPool {
+    fn drop(&mut self) {
+        self.reaper_notify.notify_one();
+    }
+}
+
+async fn reap_idle_loop(weak: Weak<GuardedHttpPool>, notify: Arc<Notify>) {
+    loop {
+        let wait = {
+            let Some(pool) = weak.upgrade() else {
+                return;
+            };
+            match pool.prune_and_next_deadline() {
+                Some(wait) => wait,
+                None => return,
+            }
+        };
+        tokio::select! {
+            _ = tokio::time::sleep(wait) => {}
+            _ = notify.notified() => {}
+        }
+    }
 }
 
 /// Why a request on the pool failed before a response arrived.
@@ -1158,38 +1188,158 @@ impl GuardedHttpPool {
             allow_private,
             max_idle_per_host,
             idle_ttl,
-            idle: Mutex::new(HashMap::new()),
+            idle: Mutex::new(IdlePoolState {
+                queues: HashMap::new(),
+                reaper_active: false,
+            }),
+            reaper_notify: Arc::new(Notify::new()),
             dns_cache: Mutex::new(HashMap::new()),
         })
     }
 
-    fn checkout(&self, key: &PoolKey) -> Option<http1::SendRequest<Full<Bytes>>> {
-        let mut map = self.idle.lock().unwrap_or_else(|e| e.into_inner());
-        let queue = map.get_mut(key)?;
-        while let Some(conn) = queue.pop_back() {
-            if conn.idle_since.elapsed() <= self.idle_ttl && !conn.sender.is_closed() {
-                return Some(conn.sender);
-            }
-        }
-        map.remove(key);
-        None
+    #[cfg(test)]
+    pub(crate) fn allow_private(&self) -> bool {
+        self.allow_private
     }
 
-    fn checkin(&self, key: PoolKey, sender: http1::SendRequest<Full<Bytes>>) {
+    #[cfg(test)]
+    pub(crate) fn idle_origin_count(&self) -> usize {
+        self.idle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .queues
+            .len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_idle_for(&self, url: &Url) -> bool {
+        let key = pool_key(url);
+        self.idle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .queues
+            .get(&key)
+            .is_some_and(|queue| !queue.is_empty())
+    }
+
+    fn checkout(&self, key: &PoolKey) -> Option<http1::SendRequest<Full<Bytes>>> {
+        let mut evicted = Vec::new();
+        let (found, became_empty) = {
+            let mut state = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+            let mut found = None;
+            if let Some(queue) = state.queues.get_mut(key) {
+                while let Some(conn) = queue.pop_back() {
+                    if conn.idle_since.elapsed() <= self.idle_ttl && !conn.sender.is_closed() {
+                        found = Some(conn.sender);
+                        break;
+                    }
+                    evicted.push(conn);
+                }
+                if queue.is_empty() {
+                    state.queues.remove(key);
+                }
+            }
+            (found, state.queues.is_empty())
+        };
+        drop(evicted);
+        if became_empty {
+            self.reaper_notify.notify_one();
+        }
+        found
+    }
+
+    fn checkin(self: &Arc<Self>, key: PoolKey, sender: http1::SendRequest<Full<Bytes>>) {
         if sender.is_closed() {
             return;
         }
-        let mut map = self.idle.lock().unwrap_or_else(|e| e.into_inner());
-        let queue = map.entry(key).or_default();
-        let idle_ttl = self.idle_ttl;
-        queue.retain(|c| c.idle_since.elapsed() <= idle_ttl && !c.sender.is_closed());
-        queue.push_back(PooledConn {
-            sender,
-            idle_since: Instant::now(),
-        });
-        while queue.len() > self.max_idle_per_host {
-            queue.pop_front();
+        let mut evicted = Vec::new();
+        let spawn_reaper = {
+            let mut state = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+            let queue = state.queues.entry(key).or_default();
+            let idle_ttl = self.idle_ttl;
+            let mut idx = 0;
+            while idx < queue.len() {
+                if queue[idx].idle_since.elapsed() > idle_ttl || queue[idx].sender.is_closed() {
+                    if let Some(conn) = queue.remove(idx) {
+                        evicted.push(conn);
+                    }
+                } else {
+                    idx += 1;
+                }
+            }
+            queue.push_back(PooledConn {
+                sender,
+                idle_since: Instant::now(),
+            });
+            while queue.len() > self.max_idle_per_host {
+                if let Some(conn) = queue.pop_front() {
+                    evicted.push(conn);
+                }
+            }
+            if state.reaper_active {
+                false
+            } else {
+                state.reaper_active = true;
+                true
+            }
+        };
+        drop(evicted);
+        if spawn_reaper {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let weak = Arc::downgrade(self);
+                let notify = Arc::clone(&self.reaper_notify);
+                handle.spawn(async move {
+                    reap_idle_loop(weak, notify).await;
+                });
+            } else {
+                let mut state = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+                state.reaper_active = false;
+            }
+        } else {
+            self.reaper_notify.notify_one();
         }
+    }
+
+    fn prune_and_next_deadline(&self) -> Option<Duration> {
+        let now = Instant::now();
+        let mut evicted = Vec::new();
+        let next_wait = {
+            let mut state = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+            let idle_ttl = self.idle_ttl;
+            let mut earliest: Option<Instant> = None;
+            state.queues.retain(|_, queue| {
+                let mut idx = 0;
+                while idx < queue.len() {
+                    let expired = now.saturating_duration_since(queue[idx].idle_since) >= idle_ttl
+                        || queue[idx].sender.is_closed();
+                    if expired {
+                        if let Some(conn) = queue.remove(idx) {
+                            evicted.push(conn);
+                        }
+                    } else {
+                        if let Some(deadline) = queue[idx].idle_since.checked_add(idle_ttl) {
+                            earliest = Some(match earliest {
+                                Some(cur) => cur.min(deadline),
+                                None => deadline,
+                            });
+                        }
+                        idx += 1;
+                    }
+                }
+                !queue.is_empty()
+            });
+            if state.queues.is_empty() {
+                state.reaper_active = false;
+                None
+            } else {
+                let wait = earliest
+                    .and_then(|deadline| deadline.checked_duration_since(now))
+                    .unwrap_or(Duration::from_millis(1));
+                Some(wait.max(Duration::from_millis(1)))
+            }
+        };
+        drop(evicted);
+        next_wait
     }
 
     async fn resolve_cached(
@@ -3902,6 +4052,87 @@ mod tests {
             1,
             "concurrent & split requests for the same video cluster must deduplicate to 1 upstream fetch"
         );
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn guarded_http_pool_expires_idle_sockets_without_follow_up_requests() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let (eof_tx, eof_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let srv = tokio::spawn(async move {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buf = [0u8; 2048];
+            let Ok(n) = stream.read(&mut buf).await else {
+                return;
+            };
+            if n == 0 {
+                return;
+            }
+            if stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok",
+                )
+                .await
+                .is_err()
+            {
+                return;
+            }
+            // Hold the keep-alive socket open until the client's idle reaper closes it.
+            loop {
+                match stream.read(&mut buf).await {
+                    Ok(0) | Err(_) => {
+                        let _ = eof_tx.send(());
+                        return;
+                    }
+                    Ok(_) => {}
+                }
+            }
+        });
+
+        let pool = GuardedHttpPool::with_limits(true, 8, Duration::from_millis(50));
+        let url = Url::parse(&format!("http://127.0.0.1:{port}/one-off")).expect("url");
+        let up = tokio::time::timeout(
+            Duration::from_secs(5),
+            pool.send_with_body(&Method::GET, &url, &[], Bytes::new()),
+        )
+        .await
+        .expect("request timeout")
+        .ok()
+        .expect("pooled response");
+        assert_eq!(up.status, 200);
+        let body_bytes = tokio::time::timeout(Duration::from_secs(5), up.body.collect())
+            .await
+            .expect("collect timeout")
+            .expect("collect")
+            .to_bytes();
+        assert_eq!(body_bytes.as_ref(), b"ok");
+        up.recycle.checkin_if_open();
+        assert_eq!(pool.idle_origin_count(), 1);
+
+        // Without sending any second request, the reaper must close the idle TCP connection and
+        // evict the origin bucket from the pool map.
+        tokio::time::timeout(Duration::from_secs(5), eof_rx)
+            .await
+            .expect("idle socket was not closed after idle_ttl without a second request")
+            .expect("server eof signal");
+
+        let deadline = Instant::now()
+            .checked_add(Duration::from_secs(5))
+            .expect("deadline");
+        while pool.idle_origin_count() != 0 {
+            assert!(
+                Instant::now() < deadline,
+                "idle origin bucket remained in pool map after idle_ttl expiry"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
 
         srv.abort();
     }
