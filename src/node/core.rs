@@ -2798,6 +2798,7 @@ impl Node for CoreNode {
 
     async fn append(&self, op: Value) -> Result<(), Self::Error> {
         self.channel().append(op).await?;
+        self.channel().changed();
         Ok(())
     }
 

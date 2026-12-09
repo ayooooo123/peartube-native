@@ -33,6 +33,7 @@ use futures_util::FutureExt;
 use futures_util::future::Shared;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 use tokio::sync::Notify;
 
 use self::client::{Backend, Client, ClientSetup, Phase, Progress, ProgressFn};
@@ -46,7 +47,7 @@ use crate::acquire::RandomSource;
 use crate::app_settings::{js_string_or_empty, js_truthy};
 use crate::identify::js_num;
 use crate::protocol::{MAX_TITLE, is_id, is_media_file, js_trim, truncate_utf16, utf16_len};
-use crate::tags::{Tags, parse_tags};
+use crate::tags::{Tags, album_key, parse_tags};
 
 /// Maximum normalised file candidates returned by `POST /v1/providers/soulseek/search` after ranking.
 pub const SOULSEEK_SEARCH_CAP: usize = 200;
@@ -352,6 +353,12 @@ struct Request {
     /// The album release the caller named.
     release: Option<String>,
     title: String,
+    /// Optional artist hint supplied by the caller when peer tags/folders omit it.
+    #[serde(default)]
+    artist: String,
+    /// Optional album hint supplied by the caller when peer tags/folders omit it.
+    #[serde(default)]
+    album: String,
     /// The track number in the caller's id (`mb:<release>:s01e05`).
     track: Option<u32>,
 }
@@ -885,6 +892,16 @@ impl Provider {
                 .and_then(Value::as_str)
                 .map(|title| truncate_utf16(js_trim(title), MAX_TITLE))
                 .unwrap_or_default(),
+            artist: payload
+                .get("artist")
+                .and_then(Value::as_str)
+                .map(|artist| truncate_utf16(js_trim(artist), MAX_TITLE))
+                .unwrap_or_default(),
+            album: payload
+                .get("album")
+                .and_then(Value::as_str)
+                .map(|album| truncate_utf16(js_trim(album), MAX_TITLE))
+                .unwrap_or_default(),
             // A caller that names the track (`mb:<release>:s01e05`) gives its number to a lone file
             // with none of its own.
             track: track_of(&caller_id),
@@ -1335,9 +1352,11 @@ impl Provider {
         let hint = peer_folder_hint(&first_filename);
         let artist = said(named.and_then(|tags| tags.album_artist.as_deref()))
             .or_else(|| said(named.and_then(|tags| tags.artist.as_deref())))
-            .or_else(|| said(hint.as_ref().map(|hint| hint.artist.as_str())));
+            .or_else(|| said(hint.as_ref().map(|hint| hint.artist.as_str())))
+            .or_else(|| said((!request.artist.is_empty()).then_some(request.artist.as_str())));
         let album = said(named.and_then(|tags| tags.album.as_deref()))
-            .or_else(|| said(hint.as_ref().map(|hint| hint.album.as_str())));
+            .or_else(|| said(hint.as_ref().map(|hint| hint.album.as_str())))
+            .or_else(|| said((!request.album.is_empty()).then_some(request.album.as_str())));
         let year = named
             .and_then(|tags| tags.year)
             .filter(|year| *year > 0)
@@ -1351,6 +1370,43 @@ impl Provider {
                 &request.title,
             ),
         };
+        // When a multi-track Soulseek rip has no parseable album tags (for example `.m4a`/`.wav`/
+        // untagged files, or FLAC files with >1 MiB cover art before `VORBIS_COMMENT`), pin the
+        // folder to a deterministic `album:` release so `watch-dir` imports it as a music album
+        // rather than individual `clip:` videos.
+        let has_tag_identity = tags.iter().flatten().any(|t| {
+            t.album.as_deref().is_some_and(|a| !a.is_empty())
+                || (t.track.is_some_and(|track| track > 0)
+                    && (t.mbid.as_deref().is_some_and(|id| !id.is_empty())
+                        || t.discogs.as_deref().is_some_and(|id| !id.is_empty())))
+        });
+        let fallback_pin =
+            if !has_tag_identity && request.release.is_none() && single.is_none() && !named_other {
+                let pin_album = album.as_deref().unwrap_or(&folder_name);
+                let key = album_key(artist.as_deref(), Some(pin_album), year);
+                let hash: String = Sha256::digest(key.as_bytes())
+                    .iter()
+                    .take(10)
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect();
+                let pin_title = joined_title(&[artist.as_deref().unwrap_or_default(), pin_album]);
+                let mut obj = Map::new();
+                obj.insert("release".into(), json!(format!("album:{hash}")));
+                obj.insert(
+                    "title".into(),
+                    json!(if pin_title.is_empty() {
+                        folder_name.clone()
+                    } else {
+                        pin_title
+                    }),
+                );
+                if let Some(artist) = artist.as_deref().filter(|a| !a.is_empty()) {
+                    obj.insert("artist".into(), json!(artist));
+                }
+                Some(Value::Object(obj))
+            } else {
+                None
+            };
         {
             let mut record = job.record.lock().expect("soulseek job");
             if let Some(single) = &single {
@@ -1386,7 +1442,8 @@ impl Provider {
         // is cancelled or gives up while it waits leaves nothing for a later scan to add.
         let place: Place = Box::new({
             let (provider, job, placed) = (self.clone(), job.clone(), placed.clone());
-            let (release, single) = (request.release.clone(), single.clone());
+            let (release, single, fallback_pin) =
+                (request.release.clone(), single.clone(), fallback_pin);
             let (caller_id, downloaded) = (request.caller_id.clone(), downloaded.clone());
             let work_dir = work_dir.to_owned();
             move || {
@@ -1406,6 +1463,7 @@ impl Provider {
                     (None, Some(single)) if !pin_path.exists() => {
                         Some(json!({ "release": single.release, "title": single.album_title }))
                     }
+                    (None, None) if !pin_path.exists() => fallback_pin.clone(),
                     _ => None,
                 };
                 if let Some(pin) = pin {
@@ -1463,6 +1521,23 @@ impl Provider {
             status: error.status,
             reason: None,
         })?;
+        let ingested_count = scanned.get("ingested").and_then(Value::as_u64).unwrap_or(0);
+        if place_and_scan.is_some()
+            && ingested_count == 0
+            && let Some(first_error) = scanned
+                .get("failed")
+                .and_then(Value::as_array)
+                .and_then(|failed| failed.first())
+                .and_then(|entry| entry.get("error"))
+                .and_then(Value::as_str)
+                .filter(|msg| !msg.is_empty())
+        {
+            return Err(SoulseekError {
+                message: format!("Import failed: {first_error}"),
+                status: None,
+                reason: None,
+            });
+        }
         let placed = placed.lock().expect("placed names").clone();
         let items = scanned
             .get("items")
@@ -2988,5 +3063,117 @@ mod tests {
         let finished = provider.get_job(&job_id).expect("done");
         assert_eq!(finished["status"], "done");
         assert_eq!(calls.lock().expect("calls").len(), 2);
+    }
+
+    #[tokio::test]
+    async fn untagged_multi_track_album_writes_fallback_album_pin() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut plan = HashMap::new();
+        plan.insert(
+            "Toxicity\\01 - Prison Song.wav".to_owned(),
+            vec![Ok(b"RIFF-untagged-track-1".to_vec())],
+        );
+        plan.insert(
+            "Toxicity\\02 - Needles.wav".to_owned(),
+            vec![Ok(b"RIFF-untagged-track-2".to_vec())],
+        );
+        let mut opts = Options::new(
+            dir.path().to_string_lossy(),
+            Some(Arc::new(ScriptedDurableBackend {
+                calls,
+                script: Arc::new(Mutex::new(plan)),
+            })),
+            Arc::new(OsRandom),
+            Arc::new(|| 1_700_000_000_000),
+        );
+        opts.user = "tester".into();
+        opts.pass = "secret".into();
+        let provider = Provider::new(opts);
+
+        let result = provider
+            .mirror(
+                &json!({
+                    "username": "peer3",
+                    "artist": "System of a Down",
+                    "album": "Toxicity",
+                    "title": "System of a Down - Toxicity",
+                    "wait": true,
+                    "files": [
+                        { "filename": "Toxicity\\01 - Prison Song.wav", "size": 21 },
+                        { "filename": "Toxicity\\02 - Needles.wav", "size": 21 }
+                    ]
+                }),
+                None,
+            )
+            .await
+            .expect("mirror untagged album");
+        let folder = result["folder"].as_str().expect("folder");
+        let pin_path = dir.path().join("staging").join(folder).join(ALBUM_PIN);
+        let raw = std::fs::read_to_string(&pin_path).expect("fallback album pin should exist");
+        let pin: Value = serde_json::from_str(&raw).expect("valid pin json");
+        let release = pin["release"].as_str().expect("release");
+        assert!(release.starts_with("album:"));
+        assert_eq!(release.len(), "album:".len() + 20);
+        assert_eq!(pin["title"], "System of a Down · Toxicity");
+        assert_eq!(pin["artist"], "System of a Down");
+    }
+
+    #[tokio::test]
+    async fn zero_ingested_with_scan_failures_marks_job_failed() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut plan = HashMap::new();
+        plan.insert(
+            "System of a Down - Toxicity\\01 - Prison Song.flac".to_owned(),
+            vec![Ok(b"untagged-audio".to_vec())],
+        );
+        plan.insert(
+            "System of a Down - Toxicity\\02 - Needles.flac".to_owned(),
+            vec![Ok(b"untagged-audio".to_vec())],
+        );
+        let mut opts = Options::new(
+            dir.path().to_string_lossy(),
+            Some(Arc::new(ScriptedDurableBackend {
+                calls,
+                script: Arc::new(Mutex::new(plan)),
+            })),
+            Arc::new(OsRandom),
+            Arc::new(|| 1_700_000_000_000),
+        );
+        opts.user = "tester".into();
+        opts.pass = "secret".into();
+        let provider = Provider::new(opts);
+
+        let failing_host: PlaceAndScan = Arc::new(|place, _cancelled| {
+            Box::pin(async move {
+                place()?;
+                Ok(json!({
+                    "scanned": 2,
+                    "ingested": 0,
+                    "failed": [{ "file": "01 - Prison Song.flac", "error": "Channel write failed" }],
+                    "items": []
+                }))
+            })
+        });
+        let err = provider
+            .mirror(
+                &json!({
+                    "username": "peer4",
+                    "wait": true,
+                    "files": [
+                        { "filename": "System of a Down - Toxicity\\01 - Prison Song.flac", "size": 14 },
+                        { "filename": "System of a Down - Toxicity\\02 - Needles.flac", "size": 14 }
+                    ]
+                }),
+                Some(failing_host),
+            )
+            .await
+            .expect_err("scan failure with 0 ingested must fail job");
+        assert!(
+            err.message.contains("Channel write failed"),
+            "got: {}",
+            err.message
+        );
     }
 }
