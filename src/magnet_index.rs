@@ -978,7 +978,7 @@ impl MagnetIndex {
             let mut state = lock(&self.inner.state);
             let now = Instant::now();
             prune_refused(&mut state.refused_conns, now);
-            let from_topic = conn.topics().contains(&*MAGNET_INDEX_TOPIC);
+            let from_topic = conn.has_topic(&MAGNET_INDEX_TOPIC);
             if state.closed
                 || !state.session
                 || (!from_topic && !conn.is_lan())
@@ -1358,7 +1358,7 @@ impl Inner {
             .connections()
             .into_iter()
             .filter(|conn| {
-                conn.topics().contains(&*MAGNET_INDEX_TOPIC)
+                conn.has_topic(&MAGNET_INDEX_TOPIC)
                     && !is_refused(&state.refused_conns, conn.id(), now)
             })
             .collect()
@@ -1402,10 +1402,8 @@ impl Inner {
 
     fn close_topic_only_conns(&self) {
         for conn in self.host.connections() {
-            let topics = conn.topics();
-            let only_index = !topics.is_empty() && topics.iter().all(|t| t == &*MAGNET_INDEX_TOPIC);
-            if only_index && !conn.is_lan() && !self.host.is_source_peer(&hex_key(&conn)) {
-                conn.close();
+            if !conn.is_lan() && !self.host.is_source_peer(&hex_key(&conn)) {
+                conn.close_if_only_topic(&MAGNET_INDEX_TOPIC);
             }
         }
     }

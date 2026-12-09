@@ -6,7 +6,7 @@
 //! receives proactive opens for scopes it actually shares, and strict scopes (`search`, `meta:*`)
 //! refuse discovery-key probes for cores outside their allowed boundary.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
@@ -137,8 +137,9 @@ impl State {
         cur.to_owned()
     }
 
-    fn scopes_from_topics(&self, topics: &[[u8; 32]]) -> HashSet<String> {
-        let mut out = HashSet::new();
+    /// The scopes of `topics`, in name order, so that a grant goes in the same order each time.
+    fn scopes_from_topics(&self, topics: &[[u8; 32]]) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
         for topic in topics {
             if let Some(scopes) = self.topic_scopes.get(topic) {
                 for raw in scopes {
@@ -650,6 +651,16 @@ impl ScopedReplication {
         })
     }
 
+    /// True when the connection holds `scope_id`.
+    pub fn conn_has_scope(&self, mux: &Mux, scope_id: &str) -> bool {
+        let conn_id = mux_id(mux);
+        let st = lock(&self.state);
+        let resolved = st.resolve_scope(scope_id);
+        st.conns
+            .get(&conn_id)
+            .is_some_and(|conn| !conn.closed && conn.scopes.contains(&resolved))
+    }
+
     /// Grants `scope_id` on an already-attached connection.
     pub fn grant_scope(&self, mux: &Mux, scope_id: &str) {
         self.grant_scope_by_id(mux_id(mux), scope_id);
@@ -680,30 +691,34 @@ impl ScopedReplication {
 
     /// Grants scopes corresponding to locally discovered `topics` (Swarm / LAN / private overlay),
     /// upgrading a connection out of strict search-only mode when a non-strict scope is shared.
+    /// Each scope goes in under the same lock as the strictness that it decides, so a grant that
+    /// runs at the same time sees it; the mux work runs after the lock.
     pub fn grant_topics_on_conn(&self, mux: &Mux, topics: &[[u8; 32]]) {
         let conn_id = mux_id(mux);
-        let scopes: Vec<String> = {
+        let effects: Vec<GrantEffects> = {
             let mut st = lock(&self.state);
-            let scopes: Vec<String> = st.scopes_from_topics(topics).into_iter().collect();
-            let Some(conn) = st.conns.get_mut(&conn_id) else {
-                return;
-            };
-            if conn.closed {
-                return;
-            }
+            let scopes = st.scopes_from_topics(topics);
+            let mut effects = Vec::new();
             for scope in &scopes {
+                let Some(conn) = st.conns.get_mut(&conn_id) else {
+                    return;
+                };
+                if conn.closed {
+                    return;
+                }
                 if !is_strict_scope(scope) {
-                    if conn.strict {
-                        conn.strict = false;
-                    }
+                    conn.strict = false;
                 } else if !has_non_strict_scope(&conn.scopes) {
                     conn.strict = true;
                 }
+                if let Some(grant) = self.prepare_grant_locked(&mut st, conn_id, scope) {
+                    effects.push(grant);
+                }
             }
-            scopes
+            effects
         };
-        for scope in scopes {
-            self.grant_scope_by_id(conn_id, &scope);
+        for grant in effects {
+            self.apply_grant_effects(conn_id, grant);
         }
     }
 
@@ -1192,5 +1207,53 @@ impl ScopedReplication {
         }
         let writers = bee.writers.lock().await;
         writers.get(key).is_some() || writers.pending.contains(key)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mux_pair() -> (Mux, Mux) {
+        let ((ar, aw), (br, bw)) = protomux::memory::duplex(64);
+        let initiator = Mux::new(
+            ar,
+            aw,
+            StreamInfo {
+                is_initiator: true,
+                ..StreamInfo::default()
+            },
+        );
+        (initiator, Mux::new(br, bw, StreamInfo::default()))
+    }
+
+    /// One grant that carries a strict scope and a shared one leaves the connection open to the
+    /// shared scope. Scopes go in name order, so the bucket goes before the meta scope: the
+    /// order in which a strictness check that ran before the scopes went in left the connection
+    /// strict.
+    #[tokio::test]
+    async fn a_grant_with_a_shared_scope_leaves_the_connection_not_strict() {
+        let storage = tempfile::tempdir().expect("tempdir");
+        let replication = ScopedReplication::new(
+            Corestore::open(storage.path()).expect("corestore"),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let shared = [1u8; 32];
+        let meta = [2u8; 32];
+        replication.register_topic(shared, "bucket:ab");
+        replication.register_topic(meta, "meta:cd");
+        let (mux, _remote) = mux_pair();
+        let conn_id = replication.replicate_conn(&mux, &[]);
+        replication.grant_topics_on_conn(&mux, &[meta, shared]);
+        let strict = lock(&replication.state)
+            .conns
+            .get(&conn_id)
+            .map(|conn| conn.strict);
+        assert_eq!(
+            strict,
+            Some(false),
+            "a connection with a shared scope is not strict"
+        );
+        replication.close();
     }
 }

@@ -16,6 +16,7 @@ use crate::ipc_schema::peartube_ipc::{ArtGetReq, ArtGetRes};
 use crate::meta_http::{MetaRouteCtx, handle_meta_api_route, is_clearnet_meta_blocked, title_art};
 use crate::mirror::sources::SourcePart;
 use crate::node::Node;
+use crate::node::api::{PairAcceptOptions, PairJoinOptions, PairStartOptions};
 use crate::node::core::CoreNode;
 use crate::protocol::{encode_uri_component, is_hex64};
 use crate::providers::youtube::Picture;
@@ -193,6 +194,15 @@ impl PeerCommands {
                 | "chromecast.play"
                 | "chromecast.control"
                 | "chromecast.stop"
+                | "identity.get"
+                | "identity.ensureVault"
+                | "pair.status"
+                | "pair.start"
+                | "pair.cancel"
+                | "pair.accept"
+                | "pair.approve"
+                | "pair.deny"
+                | "pair.join"
         )
     }
 
@@ -516,6 +526,21 @@ impl PeerCommands {
                 dispatch_chromecast(&api, method, params).await
             }
 
+            "identity.get"
+            | "identity.ensureVault"
+            | "pair.status"
+            | "pair.start"
+            | "pair.cancel"
+            | "pair.accept"
+            | "pair.approve"
+            | "pair.deny"
+            | "pair.join" => {
+                let node = api
+                    .node()
+                    .ok_or_else(|| "Node unavailable on this peer".to_owned())?;
+                dispatch_identity_pair(&node, method, &params).await
+            }
+
             other => Err(format!("Unknown control method {other}")),
         }
     }
@@ -725,6 +750,56 @@ impl PeerCommands {
             }
             _ => empty,
         }
+    }
+}
+
+/// `peer-commands.js` "Identity & Pairing": the node's identity and pairing calls.
+async fn dispatch_identity_pair(
+    node: &CoreNode,
+    method: &str,
+    params: &Value,
+) -> Result<Value, String> {
+    let text_or = |key: &str, fallback: &str| {
+        params
+            .get(key)
+            .and_then(Value::as_str)
+            .unwrap_or(fallback)
+            .to_owned()
+    };
+    match method {
+        "identity.get" => serialize_val(node.identity(false).await.map_err(|e| e.to_string())?),
+        "identity.ensureVault" => serialize_val(node.ensure_vault().await.map_err(String::from)?),
+        "pair.status" => serialize_val(node.pair_status().await),
+        "pair.start" => serialize_val(
+            node.pair_start(PairStartOptions::from_value(params))
+                .await
+                .map_err(String::from)?,
+        ),
+        "pair.cancel" => serialize_val(node.pair_cancel(&text_or("reason", "cancelled")).await),
+        "pair.accept" => serialize_val(
+            node.pair_accept(PairAcceptOptions::from_value(params))
+                .await
+                .map_err(String::from)?,
+        ),
+        "pair.approve" => serialize_val(
+            node.pair_approve(&text_or("requestId", ""))
+                .await
+                .map_err(String::from)?,
+        ),
+        "pair.deny" => serialize_val(
+            node.pair_deny(&text_or("requestId", ""), &text_or("reason", "denied"))
+                .await
+                .map_err(String::from)?,
+        ),
+        "pair.join" => {
+            let opts = if params.is_null() {
+                PairJoinOptions::default()
+            } else {
+                serde_json::from_value(params.clone()).map_err(|e| e.to_string())?
+            };
+            serialize_val(node.pair_join(opts).await?)
+        }
+        other => Err(format!("Unknown control method {other}")),
     }
 }
 

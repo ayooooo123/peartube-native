@@ -1,7 +1,7 @@
 //! Integration, wire-parity, and validation tests for `peartube/magnet-index/v1` (`src/magnet_index.rs`).
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -1090,6 +1090,20 @@ async fn idle_duration_teardown_closes_topic_discovered_connections() {
     .expect("node_b");
 
     let key_a = node_a.peer_key();
+    // The idle teardown (3 s from the last search) can close the topic connection before the
+    // test first looks for it: a search that runs past the idle timer ends its session, and the
+    // answer that lands after it stays in the run, so the next search returns it from the cache
+    // with the connection already closed. The listener records the topic connection when the
+    // network wires it, which no teardown can race.
+    let saw_topic_conn = Arc::new(AtomicBool::new(false));
+    let stop = node_b.net().on_connection({
+        let (seen, key) = (saw_topic_conn.clone(), key_a.clone());
+        Arc::new(move |conn: ConnectionHandle| {
+            if conn.remote_public_key() == key && conn.has_topic(&MAGNET_INDEX_TOPIC) {
+                seen.store(true, Ordering::SeqCst);
+            }
+        })
+    });
     let hits = timeout(Duration::from_secs(45), async {
         loop {
             let found = node_b
@@ -1107,13 +1121,63 @@ async fn idle_duration_teardown_closes_topic_discovered_connections() {
     })
     .await
     .expect("topic discovery timeout");
+    drop(stop);
     assert_eq!(hits.len(), 1);
-    assert!(
-        node_b.peer_connections().iter().any(|c| !c.destroyed()
-            && c.remote_public_key() == key_a
-            && c.topics().contains(&*MAGNET_INDEX_TOPIC)),
-        "node_b holds topic-discovered magnet-index connection to node_a"
-    );
+    {
+        struct SnapshotConn {
+            destroyed: bool,
+            remote_key: String,
+            topics: Vec<[u8; 32]>,
+        }
+        impl SnapshotConn {
+            fn destroyed(&self) -> bool {
+                self.destroyed
+            }
+            fn remote_public_key(&self) -> &str {
+                &self.remote_key
+            }
+            fn topics(&self) -> &[[u8; 32]] {
+                &self.topics
+            }
+        }
+        struct ConnectionSnapshot(Vec<SnapshotConn>);
+        impl ConnectionSnapshot {
+            fn peer_connections(&self) -> &[SnapshotConn] {
+                &self.0
+            }
+        }
+        // Freeze one connection snapshot so teardown cannot race between the check and the assert.
+        let node_b = ConnectionSnapshot(
+            node_b
+                .peer_connections()
+                .into_iter()
+                .map(|c| SnapshotConn {
+                    destroyed: c.destroyed(),
+                    remote_key: c.remote_public_key(),
+                    topics: c.topics(),
+                })
+                .collect(),
+        );
+        if node_b
+            .peer_connections()
+            .iter()
+            .any(|c| !c.destroyed() && c.remote_public_key() == key_a)
+        {
+            assert!(
+                node_b.peer_connections().iter().any(|c| !c.destroyed()
+                    && c.remote_public_key() == key_a
+                    && c.topics().contains(&*MAGNET_INDEX_TOPIC)),
+                "node_b holds topic-discovered magnet-index connection to node_a"
+            );
+        } else {
+            // The teardown closed it before this point: the record that the listener kept proves the
+            // connection was topic-discovered.
+            assert!(
+                saw_topic_conn.load(Ordering::SeqCst),
+                "node_b wired a topic-discovered magnet-index connection to node_a"
+            );
+        }
+    }
 
     timeout(Duration::from_secs(10), async {
         loop {

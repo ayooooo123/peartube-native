@@ -280,8 +280,37 @@ pub trait ExternalNode: Send + Sync {
     fn private_routing(&self) -> bool;
     fn meta(&self) -> Option<Arc<dyn ExternalMeta>>;
     fn vault_locked(&self) -> BoxFuture<'static, bool>;
+    /// Monotonic generation of the active committed Account Sync session, or `None` while
+    /// verifying an uncommitted candidate pairing session.
+    fn committed_account_generation(&self) -> Option<u64> {
+        Some(0)
+    }
     fn account_state(&self) -> BoxFuture<'static, Result<AccountState, String>>;
+    fn account_state_committed(
+        &self,
+        expected_generation: u64,
+    ) -> BoxFuture<'static, Result<AccountState, String>> {
+        if self.committed_account_generation() != Some(expected_generation) {
+            return Box::pin(async {
+                Err("Account sync session is provisional or changed".to_owned())
+            });
+        }
+        self.account_state()
+    }
     fn account_put(&self, key: String, value: Value) -> BoxFuture<'static, Result<(), String>>;
+    fn account_put_committed(
+        &self,
+        expected_generation: u64,
+        key: String,
+        value: Value,
+    ) -> BoxFuture<'static, Result<(), String>> {
+        if self.committed_account_generation() != Some(expected_generation) {
+            return Box::pin(async {
+                Err("Account sync session is provisional or changed".to_owned())
+            });
+        }
+        self.account_put(key, value)
+    }
     fn publish_magnets<'a>(
         &'a self,
         _records: Vec<MagnetRecord>,
@@ -986,14 +1015,20 @@ impl ExternalHost {
         let Some(node) = (self.node)() else {
             return;
         };
+        let Some(generation) = node.committed_account_generation() else {
+            return;
+        };
         if node.vault_locked().await {
+            return;
+        }
+        if node.committed_account_generation() != Some(generation) {
             return;
         }
         let Ok(payload) = serde_json::to_value(self.store.export_for_sync()) else {
             return;
         };
         let _ = node
-            .account_put("external:config".to_owned(), payload)
+            .account_put_committed(generation, "external:config".to_owned(), payload)
             .await;
     }
 
@@ -1001,15 +1036,21 @@ impl ExternalHost {
         let Some(node) = (self.node)() else {
             return false;
         };
+        let Some(generation) = node.committed_account_generation() else {
+            return false;
+        };
         if node.vault_locked().await {
             return false;
         }
-        let Ok(acc) = node.account_state().await else {
+        let Ok(acc) = node.account_state_committed(generation).await else {
             return false;
         };
         let Some(remote) = acc.raw.get("external:config").and_then(|v| v.get("value")) else {
             return false;
         };
+        if node.committed_account_generation() != Some(generation) {
+            return false;
+        }
         let changed = self.store.import_from_sync(remote);
         if changed {
             lock(&self.prewarm_cache).clear();

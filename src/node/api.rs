@@ -9,16 +9,18 @@ use serde_json::{Number, Value};
 pub use crate::node::account::{
     AccountClaimResult, AccountDeleteResult, AccountPutResult, AccountState, AccountSyncStatus,
 };
+pub use crate::node::migrate::{MigrateOptions, MigrateResult};
 pub use crate::node::pairing::{
-    PairApproveResult, PairDenyResult, PairJoinOptions, PairJoinResult, PairJoining,
-    PairPendingRequest, PairStartOptions, PairStatus,
+    PairAcceptOptions, PairAcceptResult, PairAccepting, PairApproveResult, PairDenyResult,
+    PairJoinOptions, PairJoinResult, PairJoining, PairLinkCheck, PairPendingRequest,
+    PairPhoneConnected, PairStartOptions, PairStatus, VerifyLink,
 };
 pub use crate::vault::{
     PublicVaultSlot, VaultRemoveSlotResult, VaultSealPendingResult, VaultSetupResult, VaultStatus,
     VaultUnlockResult,
 };
 
-fn present_nullable<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+pub(crate) fn present_nullable<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
 where
     D: serde::Deserializer<'de>,
     T: Deserialize<'de>,
@@ -61,6 +63,8 @@ pub struct Reciprocity {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Status {
+    /// The node booted as a guest (`opts.guest`): a TV with no account until a phone links it.
+    pub guest: bool,
     pub tracker: String,
     pub channel: String,
     pub writer: String,
@@ -265,9 +269,12 @@ pub struct Writer {
 #[serde(rename_all = "camelCase")]
 pub struct Identity {
     pub channel: String,
+    /// The channel this device founded, or empty.
+    pub founded: String,
     pub writer: String,
     pub role: Option<String>,
     pub writable: bool,
+    pub guest: bool,
     pub mnemonic_set: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vault_configured: Option<bool>,
@@ -433,6 +440,92 @@ pub struct ReceiverCommand {
     #[serde(flatten)]
     pub fields: serde_json::Map<String, Value>,
 }
+
+/// An error with the `code` and HTTP `status` the app sets on it
+/// (`Object.assign(new Error(message), { code, status })`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CodedError {
+    pub message: String,
+    pub code: Option<String>,
+    /// `err.status || 400`.
+    pub status: u16,
+}
+
+impl CodedError {
+    /// `new Error(message)`.
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            code: None,
+            status: 400,
+        }
+    }
+
+    /// `Object.assign(new Error(code), { code })`.
+    pub fn coded(code: impl Into<String>) -> Self {
+        let code = code.into();
+        Self {
+            message: code.clone(),
+            code: Some(code),
+            status: 400,
+        }
+    }
+
+    /// `lockedVaultError()`: `vault_locked`, answered as HTTP 423.
+    pub fn vault_locked() -> Self {
+        Self {
+            status: 423,
+            ..Self::coded("vault_locked")
+        }
+    }
+}
+
+impl std::fmt::Display for CodedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for CodedError {}
+
+impl From<String> for CodedError {
+    fn from(message: String) -> Self {
+        Self::new(message)
+    }
+}
+
+impl From<crate::control_channel::ControlError> for CodedError {
+    fn from(error: crate::control_channel::ControlError) -> Self {
+        Self {
+            message: error.message,
+            code: error.code,
+            status: 400,
+        }
+    }
+}
+
+impl From<CodedError> for String {
+    fn from(error: CodedError) -> Self {
+        error.message
+    }
+}
+
+/// An error equals the message it carries.
+impl PartialEq<&str> for CodedError {
+    fn eq(&self, other: &&str) -> bool {
+        self.message == *other
+    }
+}
+
+/// `ensureVault()`: the vault this device now keeps, and whether the node must reopen on it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnsuredVault {
+    pub channel_key: String,
+    pub account_key: String,
+    pub owner_public_key: String,
+    pub reopen_needed: bool,
+}
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "event")]
 pub enum WorkerEvent {
@@ -449,7 +542,13 @@ pub enum WorkerEvent {
     #[serde(rename = "account")]
     Account,
     #[serde(rename = "pair")]
-    Pair { pair: PairStatus },
+    Pair { pair: Box<PairStatus> },
+    /// `onPairEvent`: one pairing step, as `{ type, sessionId, …, at }`.
+    #[serde(rename = "pairEvent")]
+    PairEvent {
+        #[serde(rename = "pairEvent")]
+        pair_event: Value,
+    },
     #[serde(rename = "fatal")]
     Fatal { error: String },
 }

@@ -91,6 +91,64 @@ fn json_u64(value: Option<&Value>) -> Option<u64> {
     }
 }
 
+/// `openUnlocked`'s namespace: the legacy `account` namespace while its `local` core belongs to
+/// `target` (or is still empty and no other channel was founded here), else `account:<target>`.
+/// Returns the namespace, its `local` core's key and whether that core has blocks.
+async fn select_namespace(
+    store: &Corestore,
+    founded: &str,
+    vault_channel_key: Option<&str>,
+    target: &str,
+) -> Result<(Corestore, String, bool), String> {
+    let legacy = store.namespace("account");
+    let (local_hex, has_local, ref_hex) = probe_local(&legacy).await?;
+    let legacy_has_other_founder =
+        !founded.is_empty() && vault_channel_key.is_some_and(|key| key != founded);
+    let mut matches_legacy = (!has_local && ref_hex.is_empty() && !legacy_has_other_founder)
+        || ref_hex == target
+        || local_hex == target;
+    if !matches_legacy
+        && has_local
+        && ref_hex.is_empty()
+        && let Some(key) = parse_hex32(target)
+    {
+        let mut opts = StoreGetOptions::key(key);
+        opts.inactive = true;
+        let tb = legacy.get(opts).await.map_err(|e| e.to_string())?;
+        let marked = match tb.user_data("autobee/local") {
+            Ok(Some(_)) => Ok(true),
+            Ok(None) => tb.user_data("autobase/local").map(|data| data.is_some()),
+            Err(err) => Err(err),
+        };
+        tb.close();
+        matches_legacy = marked.map_err(|e| e.to_string())?;
+    }
+    if matches_legacy {
+        return Ok((legacy, local_hex, has_local));
+    }
+    legacy.close().await;
+    let ns = store.namespace(format!("account:{target}"));
+    let (local_hex, has_local, _) = probe_local(&ns).await?;
+    Ok((ns, local_hex, has_local))
+}
+
+/// The namespace's `local` core: its key, whether it has blocks, and its `referrer` (hex, or
+/// empty).
+pub(super) async fn probe_local(ns: &Corestore) -> Result<(String, bool, String), String> {
+    let mut opts = StoreGetOptions::name("local");
+    opts.inactive = true;
+    let probe = ns.get(opts).await.map_err(|e| e.to_string())?;
+    let local_hex = hex_encode(probe.key());
+    let has_local = probe.length() > 0;
+    let referrer = probe.user_data("referrer");
+    probe.close();
+    let ref_hex = referrer
+        .map_err(|e| e.to_string())?
+        .map(|bytes| hex_encode(&bytes))
+        .unwrap_or_default();
+    Ok((local_hex, has_local, ref_hex))
+}
+
 /// `accountSyncStatus()` reply shape.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -192,6 +250,7 @@ struct State {
     wakeup: Option<Arc<WakeupSwarm>>,
     account_key: String,
     blind_mirror: bool,
+    last_join: bool,
     current_topic: Option<[u8; 32]>,
     writer_cores: HashMap<String, Session>,
     auth_peers: HashSet<u64>,
@@ -202,6 +261,12 @@ struct State {
 type ChangeListener = Box<dyn Fn() + Send + Sync>;
 
 /// Private Account Sync Autobee subsystem.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AccountEpoch {
+    generation: u64,
+    provisional_owner: Option<u64>,
+}
+
 pub struct AccountSync {
     weak: Weak<AccountSync>,
     opts: AccountOptions,
@@ -210,6 +275,10 @@ pub struct AccountSync {
     writer_sync: tokio::sync::Mutex<()>,
     state: Mutex<State>,
     last_sync_at: AtomicU64,
+    /// Monotonic account session generation and provisional flag: suppresses account change
+    /// notifications and rejects stale/provisional provider-config sync until pairing commits or
+    /// rolls back.
+    epoch: Mutex<AccountEpoch>,
     changes: watch::Sender<u64>,
     listeners: Mutex<Vec<(u64, ChangeListener)>>,
     next_listener: AtomicU64,
@@ -277,6 +346,10 @@ impl AccountSync {
             writer_sync: tokio::sync::Mutex::new(()),
             state: Mutex::new(State::default()),
             last_sync_at: AtomicU64::new(0),
+            epoch: Mutex::new(AccountEpoch {
+                generation: 1,
+                provisional_owner: None,
+            }),
             changes,
             listeners: Mutex::new(Vec::new()),
             next_listener: AtomicU64::new(0),
@@ -312,7 +385,57 @@ impl AccountSync {
         })
     }
 
+    /// Enters provisional (pre-verdict pairing) mode owned by `token` and advances the monotonic
+    /// session generation so in-flight committed operations abort.
+    pub fn enter_provisional(&self, token: u64) {
+        let mut epoch = lock(&self.epoch);
+        epoch.generation = epoch.generation.wrapping_add(1);
+        epoch.provisional_owner = Some(token);
+    }
+
+    /// Returns true while a provisional candidate account session is being verified.
+    pub fn is_provisional(&self) -> bool {
+        lock(&self.epoch).provisional_owner.is_some()
+    }
+
+    /// Returns the monotonic committed session generation, or `None` while provisional.
+    pub fn committed_generation(&self) -> Option<u64> {
+        let epoch = *lock(&self.epoch);
+        epoch
+            .provisional_owner
+            .is_none()
+            .then_some(epoch.generation)
+    }
+
+    fn check_generation(&self, expected_gen: Option<u64>) -> Result<(), String> {
+        if let Some(expected) = expected_gen {
+            let epoch = *lock(&self.epoch);
+            if epoch.provisional_owner.is_some() || epoch.generation != expected {
+                return Err("Account sync session is provisional or changed".to_owned());
+            }
+        }
+        Ok(())
+    }
+
+    /// Commits a verified candidate account session owned by `token` and publishes deferred change
+    /// notifications. Returns `false` without clearing provisional state if `token` is stale.
+    pub fn commit_provisional(&self, token: u64) -> bool {
+        {
+            let mut epoch = lock(&self.epoch);
+            if epoch.provisional_owner != Some(token) {
+                return false;
+            }
+            epoch.generation = epoch.generation.wrapping_add(1);
+            epoch.provisional_owner = None;
+        }
+        self.notify_change();
+        true
+    }
+
     fn notify_change(&self) {
+        if lock(&self.epoch).provisional_owner.is_some() {
+            return;
+        }
         self.last_sync_at.store(now_ms(), Ordering::Release);
         self.changes.send_modify(|n| *n += 1);
         {
@@ -703,6 +826,10 @@ impl AccountSync {
             st.blind_mirror = false;
             (topic, served, writer_cores, bee, wakeup, store)
         };
+        if store.is_some() {
+            let mut epoch = lock(&self.epoch);
+            epoch.generation = epoch.generation.wrapping_add(1);
+        }
         drop(served);
         if let Some(topic) = topic {
             let net = self.host.network();
@@ -726,7 +853,7 @@ impl AccountSync {
         }
     }
 
-    async fn open_unlocked(&self) -> Result<(), String> {
+    async fn open_unlocked(&self, join: bool) -> Result<(), String> {
         if self.host.closing() {
             return Ok(());
         }
@@ -784,40 +911,42 @@ impl AccountSync {
         };
         let account_wakeup = Arc::new(WakeupSwarm::new(|_, _| {}));
 
-        let ns = store.namespace("account");
-        let (local_hex, has_local) = {
-            let mut probe_opts = StoreGetOptions::name("local");
-            probe_opts.inactive = true;
-            match ns.get(probe_opts).await {
-                Ok(probe) => {
-                    let lh = hex_encode(probe.key());
-                    let hl = probe.length() > 0;
-                    probe.close();
-                    (lh, hl)
+        let vault_channel_key = id_vault.as_ref().map(|v| v.channel_key.clone());
+        let (ns, local_hex, has_local) = match select_namespace(
+            &store,
+            &founded,
+            vault_channel_key.as_deref(),
+            &target_acc_key,
+        )
+        .await
+        {
+            Ok(found) => found,
+            Err(err) => {
+                account_wakeup.destroy();
+                store.close().await;
+                if let Some(mut v) = id_vault.take() {
+                    v.zeroize();
                 }
-                Err(err) => {
-                    account_wakeup.destroy();
-                    store.close().await;
-                    if let Some(mut v) = id_vault.take() {
-                        v.zeroize();
-                    }
-                    return Err(err.to_string());
-                }
+                return Err(err);
             }
         };
 
+        // The app also requires `!identity.isGuest()` here; a guest has no vault, so
+        // `use_founder` is already false for it.
         let is_existing_founder = has_local && local_hex == target_acc_key;
-        let is_channel_founder = !self.opts.join
-            && id_vault
-                .as_ref()
-                .is_some_and(|v| !founded.is_empty() && founded == v.channel_key);
+        let founded_vault_channel =
+            !founded.is_empty() && vault_channel_key.as_deref() == Some(founded.as_str());
+        // `isNewFounder`: no `local` core yet, and not a device that pairing links (`join`).
+        // Port only: a device that founded its vault's channel is a new founder even with a
+        // `tracker`, which the native apps pass when they found a channel. The `local` check also
+        // holds for this rule, because the port marks a channel founded on any device that can
+        // write to it: a linked device that writes to the account as a joiner keeps its own core.
         let is_new_founder = !has_local
             && !self.opts.join
-            && !self.opts.has_tracker
-            && (founded.is_empty() || is_channel_founder);
-        let use_founder = !can_blind
-            && id_vault.is_some()
-            && (is_existing_founder || is_channel_founder || is_new_founder);
+            && !join
+            && (founded_vault_channel || (!self.opts.has_tracker && founded.is_empty()));
+        let use_founder =
+            !can_blind && id_vault.is_some() && (is_existing_founder || is_new_founder);
 
         let weak = self.weak.clone();
         let apply = AccountApply::new(target_acc_key.clone())
@@ -889,6 +1018,7 @@ impl AccountSync {
             st.wakeup = Some(account_wakeup);
             st.account_key = target_acc_key;
             st.blind_mirror = can_blind;
+            st.last_join = join;
             if join_topic {
                 st.current_topic = Some(topic);
             }
@@ -914,14 +1044,61 @@ impl AccountSync {
 
     /// Serialized open.
     pub async fn open(&self) -> Result<(), String> {
+        self.open_with(false).await
+    }
+
+    /// Serialized `open({ join })`: a device that pairing has just linked opens the account as a
+    /// joiner, never as its founder.
+    pub async fn open_with(&self, join: bool) -> Result<(), String> {
         let _guard = self.lifecycle.lock().await;
-        self.open_unlocked().await
+        self.open_unlocked(join).await
     }
 
     /// Called when the vault locks: closes the Account Sync store & Autobee immediately.
     pub async fn on_vault_lock(&self) {
         let _guard = self.lifecycle.lock().await;
         self.close_unlocked().await;
+    }
+
+    /// Reconciles Account Sync after rolling back a candidate seed switch: always closes the
+    /// candidate session (leaving its swarm/LAN topic) while still provisional, reopens the
+    /// restored identity's account if `reopen` is true (a no-op for a former guest or locked
+    /// vault), then clears the provisional gate and notifies listeners.
+    pub async fn reconcile_after_rollback(
+        &self,
+        token: u64,
+        reopen: bool,
+        prior_join: bool,
+    ) -> Result<(), String> {
+        let _guard = self.lifecycle.lock().await;
+        if lock(&self.epoch).provisional_owner != Some(token) {
+            return Ok(());
+        }
+        self.close_unlocked().await;
+        let res = if reopen {
+            self.open_unlocked(prior_join).await
+        } else {
+            Ok(())
+        };
+        let cleared = {
+            let mut epoch = lock(&self.epoch);
+            if epoch.provisional_owner == Some(token) {
+                epoch.generation = epoch.generation.wrapping_add(1);
+                epoch.provisional_owner = None;
+                true
+            } else {
+                false
+            }
+        };
+        if cleared {
+            self.notify_change();
+        }
+        res
+    }
+
+    /// Returns whether the currently open session was opened in join mode.
+    pub fn is_join_session(&self) -> bool {
+        lock(&self.state).last_join
     }
 
     /// Called when the vault unlocks: reopens Account Sync and drains any pending sealed deltas.
@@ -939,9 +1116,19 @@ impl AccountSync {
         self.close_unlocked().await;
     }
 
-    async fn append_op(&self, mut op: Value) -> Result<(), String> {
+    async fn append_op(&self, op: Value) -> Result<(), String> {
+        self.append_op_with_generation(op, None).await
+    }
+
+    async fn append_op_with_generation(
+        &self,
+        mut op: Value,
+        expected_gen: Option<u64>,
+    ) -> Result<(), String> {
+        self.check_generation(expected_gen)?;
         let (bee, acc_key) = {
             let st = lock(&self.state);
+            self.check_generation(expected_gen)?;
             let Some(bee) = st.bee.clone() else {
                 return Err("Account sync requires an unlocked vault".to_owned());
             };
@@ -950,6 +1137,10 @@ impl AccountSync {
         let Some(mut id_vault) = self.host.vault() else {
             return Err("Account sync requires an unlocked vault".to_owned());
         };
+        if let Err(err) = self.check_generation(expected_gen) {
+            id_vault.zeroize();
+            return Err(err);
+        }
         let writer_hex = hex_encode(bee.local.key());
         let writable = bee.writable();
         let is_claim = op.get("type").and_then(Value::as_str) == Some("claim");
@@ -962,6 +1153,7 @@ impl AccountSync {
         id_vault.zeroize();
 
         let text = serde_json::to_string(&op).map_err(|e| e.to_string())?;
+        self.check_generation(expected_gen)?;
         let before = bee.local.length();
         bee.append(vec![Bytes::from(text.into_bytes())], !writable)
             .await
@@ -1003,6 +1195,27 @@ impl AccountSync {
 
     /// Encrypts and appends a `set` op (`rev = cur + 1`).
     pub async fn put(&self, logical_key: &str, value: Value) -> Result<AccountPutResult, String> {
+        self.put_with_generation(logical_key, value, None).await
+    }
+
+    /// Encrypts and appends a `set` op bound to a committed session generation.
+    pub async fn put_committed(
+        &self,
+        expected_gen: u64,
+        logical_key: &str,
+        value: Value,
+    ) -> Result<AccountPutResult, String> {
+        self.put_with_generation(logical_key, value, Some(expected_gen))
+            .await
+    }
+
+    async fn put_with_generation(
+        &self,
+        logical_key: &str,
+        value: Value,
+        expected_gen: Option<u64>,
+    ) -> Result<AccountPutResult, String> {
+        self.check_generation(expected_gen)?;
         if self.host.is_vault_locked() {
             return Err("Vault is locked".to_owned());
         }
@@ -1010,10 +1223,15 @@ impl AccountSync {
             return Err("Vault is locked".to_owned());
         }
         self.open().await?;
+        self.check_generation(expected_gen)?;
         let Some(mut id_vault) = self.host.vault() else {
             return Err("Vault is locked".to_owned());
         };
         let acc_key = lock(&self.state).account_key.clone();
+        if let Err(err) = self.check_generation(expected_gen) {
+            id_vault.zeroize();
+            return Err(err);
+        }
         let slot_key = match derive_account_slot_key(&id_vault.account_encryption_key, logical_key)
         {
             Ok(s) => s,
@@ -1037,7 +1255,7 @@ impl AccountSync {
         id_vault.zeroize();
         let op = op.map_err(|e| e.to_string())?;
         let op_val = serde_json::to_value(&op).map_err(|e| e.to_string())?;
-        self.append_op(op_val).await?;
+        self.append_op_with_generation(op_val, expected_gen).await?;
         Ok(AccountPutResult {
             key: logical_key.to_owned(),
             slot_key,
@@ -1169,21 +1387,41 @@ impl AccountSync {
 
     /// Full decrypted account snapshot grouped by namespace.
     pub async fn state(&self) -> Result<AccountState, String> {
+        self.state_with_generation(None).await
+    }
+
+    /// Full decrypted account snapshot bound to a committed session generation.
+    pub async fn state_committed(&self, expected_gen: u64) -> Result<AccountState, String> {
+        self.state_with_generation(Some(expected_gen)).await
+    }
+
+    async fn state_with_generation(
+        &self,
+        expected_gen: Option<u64>,
+    ) -> Result<AccountState, String> {
+        self.check_generation(expected_gen)?;
         if self.host.is_vault_locked() || self.host.vault().is_none() {
             return Err("Vault is locked".to_owned());
         }
         self.open().await?;
+        self.check_generation(expected_gen)?;
         let (bee, acc_key) = {
             let st = lock(&self.state);
+            self.check_generation(expected_gen)?;
             let Some(bee) = st.bee.clone() else {
                 return Err("Account sync requires an unlocked vault".to_owned());
             };
             (bee, st.account_key.clone())
         };
         applied(&bee).await;
+        self.check_generation(expected_gen)?;
         let Some(mut id_vault) = self.host.vault() else {
             return Err("Vault is locked".to_owned());
         };
+        if let Err(err) = self.check_generation(expected_gen) {
+            id_vault.zeroize();
+            return Err(err);
+        }
         let mut decrypted = Vec::new();
         let mut stream = bee.view.view().range(RangeOptions {
             gte: Some(Bytes::from_static(b"a/")),
@@ -1215,6 +1453,7 @@ impl AccountSync {
             decrypted.push((opened.k, opened.v, rec.rev, rec.ts, rec.writer));
         }
         id_vault.zeroize();
+        self.check_generation(expected_gen)?;
         Ok(group_account_records(decrypted))
     }
 
@@ -1326,6 +1565,56 @@ impl AccountSync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `openUnlocked`'s namespace (app #735): an empty legacy `account` namespace takes the
+    /// account; one that another account's writer holds, or one on a device that founded a
+    /// channel other than its vault's, is left alone for `account:<target>`.
+    #[tokio::test]
+    async fn select_namespace_leaves_a_held_legacy_namespace_alone() {
+        let target = "ab".repeat(32);
+        let own_namespace = |store: &Corestore| store.namespace(format!("account:{target}"));
+
+        let dir = tempfile::tempdir().expect("dir");
+        let store = Corestore::open(dir.path()).expect("store");
+        let (legacy_local, _, _) = probe_local(&store.namespace("account"))
+            .await
+            .expect("probe");
+        let (_, local, has_local) = select_namespace(&store, "", None, &target)
+            .await
+            .expect("empty store");
+        assert_eq!(local, legacy_local, "an empty legacy namespace takes it");
+        assert!(!has_local);
+
+        let other = store
+            .namespace("account")
+            .get(StoreGetOptions::name("local"))
+            .await
+            .expect("legacy local core");
+        other
+            .append(&[b"another account's op"])
+            .await
+            .expect("append");
+        other.close();
+        let (own_local, _, _) = probe_local(&own_namespace(&store)).await.expect("probe");
+        let (_, local, has_local) = select_namespace(&store, "", None, &target)
+            .await
+            .expect("held legacy namespace");
+        assert_eq!(local, own_local, "a held legacy namespace is left alone");
+        assert!(!has_local);
+
+        let dir = tempfile::tempdir().expect("dir");
+        let store = Corestore::open(dir.path()).expect("store");
+        let (own_local, _, _) = probe_local(&own_namespace(&store)).await.expect("probe");
+        let (founded, vault_channel) = ("cd".repeat(32), "ef".repeat(32));
+        let (_, local, _) =
+            select_namespace(&store, &founded, Some(vault_channel.as_str()), &target)
+                .await
+                .expect("other founder");
+        assert_eq!(
+            local, own_local,
+            "another founder's legacy namespace is left alone"
+        );
+    }
 
     #[test]
     fn group_account_records_separates_meta_sources() {

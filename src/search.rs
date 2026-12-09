@@ -496,7 +496,7 @@ impl GlobalSearch {
             let mut state = lock(&self.inner.state);
             let now = Instant::now();
             prune_refused(&mut state.refused_conns, now);
-            let from_topic = conn.topics().contains(&*SEARCH_TOPIC);
+            let from_topic = conn.has_topic(&SEARCH_TOPIC);
             if state.closed
                 || !state.session
                 || (!from_topic && !conn.is_lan())
@@ -854,8 +854,7 @@ impl Inner {
             .connections()
             .into_iter()
             .filter(|conn| {
-                conn.topics().contains(&*SEARCH_TOPIC)
-                    && !is_refused(&state.refused_conns, conn.id(), now)
+                conn.has_topic(&SEARCH_TOPIC) && !is_refused(&state.refused_conns, conn.id(), now)
             })
             .collect()
     }
@@ -918,10 +917,8 @@ impl Inner {
 
     fn close_topic_only_conns(&self) {
         for conn in self.host.connections() {
-            let topics = conn.topics();
-            let only_search = !topics.is_empty() && topics.iter().all(|t| t == &*SEARCH_TOPIC);
-            if only_search && !conn.is_lan() && !self.host.is_source_peer(&hex_key(&conn)) {
-                conn.close();
+            if !conn.is_lan() && !self.host.is_source_peer(&hex_key(&conn)) {
+                conn.close_if_only_topic(&SEARCH_TOPIC);
             }
         }
     }
@@ -1434,6 +1431,9 @@ mod tests {
         conns: Mutex<Vec<ConnectionHandle>>,
         lan_topics: Mutex<HashMap<String, [u8; 32]>>,
         updates: std::sync::atomic::AtomicUsize,
+        /// A lookup that records a topic on a connection while the cleanup checks that
+        /// connection's key: the key, the connection and the topic.
+        match_during_source_check: Mutex<Option<(String, ConnectionHandle, [u8; 32])>>,
     }
 
     impl FakeHost {
@@ -1449,6 +1449,7 @@ mod tests {
                 conns: Mutex::new(Vec::new()),
                 lan_topics: Mutex::new(HashMap::new()),
                 updates: std::sync::atomic::AtomicUsize::new(0),
+                match_during_source_check: Mutex::new(None),
             })
         }
     }
@@ -1463,7 +1464,12 @@ mod tests {
         fn connections(&self) -> Vec<ConnectionHandle> {
             lock(&self.conns).clone()
         }
-        fn is_source_peer(&self, _key_hex: &str) -> bool {
+        fn is_source_peer(&self, key_hex: &str) -> bool {
+            if let Some((key, conn, topic)) = &*lock(&self.match_during_source_check)
+                && key == key_hex
+            {
+                conn.add_topic(*topic);
+            }
             false
         }
         fn public_entries(&self) -> BoxFuture<'static, Vec<Announce>> {
@@ -1768,6 +1774,35 @@ mod tests {
         assert_eq!(lock(&run).pending, 0);
         assert!(*wake_rx.borrow_and_update() >= 2);
 
+        gs.close();
+    }
+
+    /// The app's cleanup reads the live `peerInfo.topics`: ending a search closes a connection
+    /// that only the search topic found, and keeps one that a lookup also found on a topic that
+    /// it shares, also when the lookup records that topic while the cleanup runs.
+    #[tokio::test]
+    async fn ending_a_search_keeps_a_connection_that_gained_a_topic() {
+        let host = FakeHost::new().await;
+        let gs = GlobalSearch::new(host.clone());
+        let (only_search_mux, _only_search_remote) = mux_pair();
+        let (shared_mux, _shared_remote) = mux_pair();
+        let only_search =
+            ConnectionHandle::for_test([1u8; 32], only_search_mux, false, vec![*SEARCH_TOPIC]);
+        let shared = ConnectionHandle::for_test([2u8; 32], shared_mux, false, vec![*SEARCH_TOPIC]);
+        *lock(&host.match_during_source_check) =
+            Some((hex_key(&shared), shared.clone(), [7u8; 32]));
+        *lock(&host.conns) = vec![only_search.clone(), shared.clone()];
+
+        gs.inner.close_topic_only_conns();
+
+        assert!(
+            only_search.destroyed(),
+            "a connection that only the search topic found closes"
+        );
+        assert!(
+            !shared.destroyed(),
+            "a connection that gained a shared topic stays open"
+        );
         gs.close();
     }
 

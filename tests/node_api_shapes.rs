@@ -22,7 +22,7 @@ fn node_json_shapes() {
         json!({"tier":"leecher","seededBytes":0,"contributingPeers":0,"ratio":0,"inflightMax":0});
     roundtrip::<Reciprocity>(reciprocity.clone());
     roundtrip::<Status>(
-        json!({"tracker":"","channel":"","writer":"","writable":false,"blobs":"","blobBytes":0,"cachedBytes":0,"cacheMaxBytes":0,"peers":0,"lanPeers":0,"downBps":0,"upBps":0,"rxBytes":0,"txBytes":0,"routes":routes,"inflightBlocks":0,"rtt":0,"retransmits":0,"sources":[],"reciprocity":reciprocity}),
+        json!({"guest":false,"tracker":"","channel":"","writer":"","writable":false,"blobs":"","blobBytes":0,"cachedBytes":0,"cacheMaxBytes":0,"peers":0,"lanPeers":0,"downBps":0,"upBps":0,"rxBytes":0,"txBytes":0,"routes":routes,"inflightBlocks":0,"rtt":0,"retransmits":0,"sources":[],"reciprocity":reciprocity}),
     );
     roundtrip::<Source>(source.clone());
     roundtrip::<Source>(
@@ -53,10 +53,14 @@ fn node_json_shapes() {
     let writer = json!({"key":"key","role":"owner","alias":"primary","self":true});
     roundtrip::<Writer>(writer.clone());
     roundtrip::<Identity>(
-        json!({"channel":"key","writer":"key","role":null,"writable":false,"mnemonicSet":false,"writers":[writer],"epoch":1}),
+        json!({"channel":"key","founded":"","writer":"key","role":null,"writable":false,"guest":false,"mnemonicSet":false,"writers":[writer],"epoch":1}),
+    );
+    // A guest TV before a phone links it: no channel, no role, no writers.
+    roundtrip::<Identity>(
+        json!({"channel":"","founded":"","writer":"key","role":null,"writable":false,"guest":true,"mnemonicSet":false,"writers":[],"epoch":1}),
     );
     roundtrip::<Identity>(
-        json!({"channel":"key","writer":"key","role":"owner","writable":true,"mnemonicSet":true,"vaultConfigured":true,"vaultLocked":false,"writers":[],"epoch":1,"epochKey":"key","accessUri":"pear://access"}),
+        json!({"channel":"key","founded":"key","writer":"key","role":"owner","writable":true,"guest":false,"mnemonicSet":true,"vaultConfigured":true,"vaultLocked":false,"writers":[],"epoch":1,"epochKey":"key","accessUri":"pear://access"}),
     );
     roundtrip::<RecoveryPhrase>(
         json!({"mnemonic":"abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about","channelKey":"key","accountKey":"acc"}),
@@ -66,6 +70,26 @@ fn node_json_shapes() {
     );
     roundtrip::<PairPendingRequest>(
         json!({"requestId":"req-1","deviceName":"Phone","sasCode":"4242","channelWriterKey":"0000000000000000000000000000000000000000000000000000000000000000","peerKey":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}),
+    );
+    roundtrip::<PairAcceptResult>(
+        json!({"mode":"candidate","requestId":"cand-1","sessionId":"s1","sasCode":"123456","deviceName":"Living Room TV","peerKey":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","state":"sas"}),
+    );
+    // The TV after a phone made its offer: no check code on the TV side.
+    roundtrip::<PairStatus>(
+        json!({"active":true,"mode":"candidate","sessionId":"s1","qrPayload":"peartube://pair/token?pk=aa&m=c","expiresAt":1700000000000u64,"state":"offered","phoneConnected":{"phoneName":"Phone","ownerPub":"aa"},"joining":null,"accepting":null,"lastEvent":{"type":"phoneConnected","sessionId":"s1","at":1}}),
+    );
+    // The TV before an offer: `phoneConnected` is present and null.
+    roundtrip::<PairStatus>(
+        json!({"active":true,"mode":"candidate","sessionId":"s1","qrPayload":"peartube://pair/token?pk=aa&m=c","expiresAt":1,"state":"waiting","phoneConnected":null,"joining":null,"accepting":null,"lastEvent":null}),
+    );
+    roundtrip::<PairStatus>(
+        json!({"active":false,"mode":"","joining":null,"accepting":{"requestId":"cand-1","sessionId":"s1","sasCode":"123456","deviceName":"TV","peerKey":"bb","state":"sas"},"lastEvent":null}),
+    );
+    roundtrip::<EnsuredVault>(
+        json!({"channelKey":"key","accountKey":"acc","ownerPublicKey":"pk","reopenNeeded":true}),
+    );
+    roundtrip::<MigrateResult>(
+        json!({"migrated":1,"zeroCopy":1,"copied":0,"skipped":0,"cleanedSources":["key"]}),
     );
     roundtrip::<Grant>(json!({"granted":true,"writer":"key","role":"writer","alias":""}));
     roundtrip::<Revoke>(json!({"revoked":true,"writer":"key","purgeEntries":false}));
@@ -100,6 +124,7 @@ fn node_json_shapes() {
         json!({"event":"receiverCommand","command":{"seq":1,"action":"pause"}}),
         json!({"event":"account"}),
         json!({"event":"fatal","error":"failure"}),
+        json!({"event":"pairEvent","pairEvent":{"type":"linked","sessionId":"s1","at":1}}),
     ] {
         roundtrip::<WorkerEvent>(event);
     }

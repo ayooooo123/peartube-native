@@ -1184,6 +1184,11 @@ impl<N: Node> Api<N> {
                     .unwrap_or(12);
                 return Ok(Some(value(node.generate_recovery_phrase(word_count))?));
             }
+            if *method == Method::POST && path == "/v1/identity/ensure-vault" {
+                let res = value(node.ensure_vault().await.map_err(coded_error)?)?;
+                broadcast(&self.sse, "update");
+                return Ok(Some(res));
+            }
             if *method == Method::POST && path == "/v1/identity/writers" {
                 let body = self.read_body(req.body).await?;
                 let writer = text(&body, "writer");
@@ -1362,7 +1367,12 @@ impl<N: Node> Api<N> {
             let with_qr = |st: crate::node::api::PairStatus| -> Result<Value, HttpError> {
                 let qr = st
                     .active
-                    .then(|| st.uri.as_deref().filter(|u| !u.is_empty()))
+                    .then(|| {
+                        st.qr_payload
+                            .as_deref()
+                            .filter(|payload| !payload.is_empty())
+                            .or_else(|| st.uri.as_deref().filter(|u| !u.is_empty()))
+                    })
                     .flatten()
                     .map(crate::cast::qr::qr_svg);
                 let mut out = object(value(st)?);
@@ -1376,26 +1386,34 @@ impl<N: Node> Api<N> {
             }
             if *method == Method::POST && path == "/v1/pair/start" {
                 let body = self.read_body(req.body).await?;
-                let opts = crate::node::api::PairStartOptions {
-                    ttl_ms: body.get("ttlMs").and_then(Value::as_u64),
-                    device_name: body
-                        .get("deviceName")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned),
-                };
-                let st = node.pair_start(opts).await.map_err(node_error)?;
+                let opts = crate::node::api::PairStartOptions::from_value(&body);
+                let st = node.pair_start(opts).await.map_err(coded_error)?;
+                broadcast(&self.sse, "pair");
                 broadcast(&self.sse, "update");
                 return Ok(Some(with_qr(st)?));
             }
             if *method == Method::POST && path == "/v1/pair/cancel" {
-                let st = node.pair_cancel().await;
+                let body = self.read_body(req.body).await?;
+                let st = node
+                    .pair_cancel(&text_or(&body, "reason", "cancelled"))
+                    .await;
+                broadcast(&self.sse, "pair");
                 broadcast(&self.sse, "update");
                 return Ok(Some(value(st)?));
+            }
+            if *method == Method::POST && path == "/v1/pair/accept" {
+                let body = self.read_body(req.body).await?;
+                let opts = crate::node::api::PairAcceptOptions::from_value(&body);
+                let res = value(node.pair_accept(opts).await.map_err(coded_error)?)?;
+                broadcast(&self.sse, "pair");
+                broadcast(&self.sse, "update");
+                return Ok(Some(res));
             }
             if *method == Method::POST && path == "/v1/pair/approve" {
                 let body = self.read_body(req.body).await?;
                 let request_id = text(&body, "requestId");
-                let res = value(node.pair_approve(&request_id).await.map_err(node_error)?)?;
+                let res = value(node.pair_approve(&request_id).await.map_err(coded_error)?)?;
+                broadcast(&self.sse, "pair");
                 broadcast(&self.sse, "update");
                 let pair = value(node.pair_status().await)?;
                 return Ok(Some(merge(res, json!({ "pair": pair }))));
@@ -1403,7 +1421,13 @@ impl<N: Node> Api<N> {
             if *method == Method::POST && path == "/v1/pair/deny" {
                 let body = self.read_body(req.body).await?;
                 let request_id = text(&body, "requestId");
-                let res = value(node.pair_deny(&request_id).await.map_err(node_error)?)?;
+                let reason = text_or(&body, "reason", "denied");
+                let res = value(
+                    node.pair_deny(&request_id, &reason)
+                        .await
+                        .map_err(coded_error)?,
+                )?;
+                broadcast(&self.sse, "pair");
                 broadcast(&self.sse, "update");
                 let pair = with_qr(node.pair_status().await)?;
                 return Ok(Some(merge(res, json!({ "pair": pair }))));
@@ -3343,6 +3367,18 @@ fn value<T: serde::Serialize>(value: T) -> Result<Value, HttpError> {
 
 fn node_error<E: std::fmt::Display>(error: E) -> HttpError {
     HttpError::new(400, error.to_string())
+}
+
+/// An error with a `code` answers `{ error, code }` at `err.status || 400`, as `http.js` does.
+fn coded_error(error: crate::node::api::CodedError) -> HttpError {
+    match error.code {
+        Some(code) => HttpError::with_body(
+            error.status,
+            error.message.clone(),
+            json!({ "error": error.message, "code": code }),
+        ),
+        None => HttpError::new(error.status, error.message),
+    }
 }
 
 /// A node status, with `Number` fields printed as JavaScript prints them.
