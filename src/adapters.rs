@@ -559,6 +559,7 @@ impl ApiServerTrait<CoreNode> for LoopbackApi {
             let mirror = mirror.clone();
             async move {
                 mirror.startup().await;
+                mirror.reconcile_staging().await;
             }
         });
 

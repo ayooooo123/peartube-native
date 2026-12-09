@@ -6,11 +6,12 @@
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use futures_util::future::join_all;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::api::{Announce, Blob, Entry, OpenUri, SearchOptions};
 use super::channel::Channel;
@@ -102,12 +103,19 @@ struct Raw {
 
 /// Opened watch links kept at once (`MAX_WATCHES`).
 const MAX_WATCHES: usize = 32;
+const LOCAL_ANNOUNCES_FILE: &str = "local-announces.json";
+
 /// `createCatalog(ctx)`.
 pub struct Catalog {
     channel: Arc<Channel>,
     sources: Arc<Sources>,
     blobs: Arc<dyn CatalogBlobs>,
     primary: Mutex<PrimaryCache>,
+    /// Locally ingested announces for the primary channel, persisted to disk so locally downloaded
+    /// media stays visible and playable even if the primary channel view is unindexed, read-only,
+    /// or temporarily sparse on a linked mobile device.
+    local_announces: Mutex<HashMap<String, Value>>,
+    local_announces_path: Option<PathBuf>,
     ephemeral: Mutex<HashMap<String, (Value, String, String)>>,
     /// The `ephemeral` keys, oldest first (the JS `Map`'s insertion order).
     watch_order: Mutex<Vec<String>>,
@@ -118,15 +126,97 @@ impl Catalog {
         channel: Arc<Channel>,
         sources: Arc<Sources>,
         blobs: Arc<dyn CatalogBlobs>,
+        storage_dir: Option<PathBuf>,
     ) -> Arc<Self> {
+        let local_announces_path = storage_dir.map(|dir| dir.join(LOCAL_ANNOUNCES_FILE));
+        let primary_key = channel.primary_key();
+        let local_announces = local_announces_path
+            .as_deref()
+            .map(|path| load_local_announces(path, &primary_key))
+            .unwrap_or_default();
+        if !local_announces.is_empty() {
+            channel.mark_has_entries();
+            let scope = format!("channel:{primary_key}");
+            for op in local_announces.values() {
+                if let Some(blob) = op
+                    .get("blobs")
+                    .and_then(Value::as_str)
+                    .and_then(parse_hex32)
+                {
+                    blobs.register_blob_scope(blob, &scope);
+                }
+            }
+        }
         Arc::new(Self {
             channel,
             sources,
             blobs,
             primary: Mutex::new(PrimaryCache::default()),
+            local_announces: Mutex::new(local_announces),
+            local_announces_path,
             ephemeral: Mutex::new(HashMap::new()),
             watch_order: Mutex::new(Vec::new()),
         })
+    }
+
+    /// Records a locally ingested announce op in the persistent local fallback overlay.
+    pub fn record_local_announce(&self, op: &Value) {
+        let Ok(bytes) = serde_json::to_vec(op) else {
+            return;
+        };
+        let Some(decoded) = decode_op(bytes) else {
+            return;
+        };
+        if decoded.get("type").and_then(Value::as_str) != Some("announce") {
+            return;
+        }
+        let Some(id) = decoded.get("id").and_then(Value::as_str) else {
+            return;
+        };
+        let Some(blobs_hex) = decoded.get("blobs").and_then(Value::as_str) else {
+            return;
+        };
+        let offset = decoded
+            .get("blob")
+            .and_then(|blob| blob.get("blockOffset"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let writer = self.channel.local_key();
+        let key = format!("{id}/{writer}/{blobs_hex}:{offset}");
+        let primary_key = self.channel.primary_key();
+        if let Some(blob) = parse_hex32(blobs_hex) {
+            self.blobs
+                .register_blob_scope(blob, &format!("channel:{primary_key}"));
+        }
+        self.channel.mark_use_primary();
+        self.channel.mark_has_entries();
+        let snapshot = {
+            let mut local = lock(&self.local_announces);
+            local.insert(key, decoded);
+            local.clone()
+        };
+        if let Some(path) = &self.local_announces_path {
+            save_local_announces(path, &primary_key, &snapshot);
+        }
+    }
+
+    /// Removes a key from the persistent local announce overlay (on explicit delete).
+    pub fn remove_local_announce(&self, key: &str) {
+        let primary_key = self.channel.primary_key();
+        let clean = key
+            .strip_prefix(&format!("channel:{primary_key}/"))
+            .or_else(|| key.strip_prefix(&format!("tracker:{primary_key}/")))
+            .unwrap_or(key);
+        let snapshot = {
+            let mut local = lock(&self.local_announces);
+            if local.remove(clean).is_none() {
+                return;
+            }
+            local.clone()
+        };
+        if let Some(path) = &self.local_announces_path {
+            save_local_announces(path, &primary_key, &snapshot);
+        }
     }
 
     /// `refreshPrimaryCache()`: replace, never merge.
@@ -233,7 +323,9 @@ impl Catalog {
         if let Some(filter) = &filter {
             let _ = self.sources.focus(filter).await;
         }
-        let primary_used = self.channel.use_primary() || self.channel.has_entries();
+        let has_local_announces = !lock(&self.local_announces).is_empty();
+        let primary_used =
+            self.channel.use_primary() || self.channel.has_entries() || has_local_announces;
         let primary_wanted = filter
             .as_deref()
             .is_none_or(|key| key == self.channel.primary_key());
@@ -280,6 +372,22 @@ impl Catalog {
                             source_kind: "channel".to_owned(),
                         });
                     }
+                }
+            }
+            let local_items: Vec<(String, Value)> = lock(&self.local_announces)
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            for (sub, entry) in local_items {
+                if id.is_none_or(|want| entry.get("id").and_then(Value::as_str) == Some(want))
+                    && seen_keys.insert(sub.clone())
+                {
+                    raw.push(Raw {
+                        key: sub,
+                        entry,
+                        source: primary_key.clone(),
+                        source_kind: "channel".to_owned(),
+                    });
                 }
             }
         }
@@ -572,7 +680,11 @@ impl Catalog {
                     return Some(entry);
                 }
                 self.channel.applied().await;
-                let op = self.channel.view_get_timeout(sub.as_bytes()).await;
+                let op = self
+                    .channel
+                    .view_get_timeout(sub.as_bytes())
+                    .await
+                    .or_else(|| lock(&self.local_announces).get(&sub).cloned());
                 if let Some(announce) = op.as_ref().and_then(announce_from) {
                     let _ = self.blobs.resolve_video_key(&announce);
                 }
@@ -612,7 +724,11 @@ impl Catalog {
             return Some(entry);
         }
         self.channel.applied().await;
-        let op = self.channel.view_get_timeout(key.as_bytes()).await;
+        let op = self
+            .channel
+            .view_get_timeout(key.as_bytes())
+            .await
+            .or_else(|| lock(&self.local_announces).get(key).cloned());
         if let Some(announce) = op.as_ref().and_then(announce_from) {
             let _ = self.blobs.resolve_video_key(&announce);
         }
@@ -855,5 +971,47 @@ impl Raw {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_owned()
+    }
+}
+
+fn load_local_announces(path: &Path, expected_channel: &str) -> HashMap<String, Value> {
+    let Ok(bytes) = std::fs::read(path) else {
+        return HashMap::new();
+    };
+    let Ok(parsed) = serde_json::from_slice::<Value>(&bytes) else {
+        return HashMap::new();
+    };
+    if parsed.get("channel").and_then(Value::as_str) != Some(expected_channel) {
+        return HashMap::new();
+    }
+    let Some(entries) = parsed.get("entries").and_then(Value::as_object) else {
+        return HashMap::new();
+    };
+    let mut out = HashMap::with_capacity(entries.len());
+    for (key, value) in entries {
+        if let Ok(raw) = serde_json::to_vec(value)
+            && let Some(decoded) = decode_op(raw)
+            && decoded.get("type").and_then(Value::as_str) == Some("announce")
+        {
+            out.insert(key.clone(), decoded);
+        }
+    }
+    out
+}
+
+fn save_local_announces(path: &Path, channel: &str, entries: &HashMap<String, Value>) {
+    let payload = json!({
+        "channel": channel,
+        "entries": entries,
+    });
+    let Ok(bytes) = serde_json::to_vec(&payload) else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, &bytes).is_ok() {
+        let _ = std::fs::rename(&tmp, path);
     }
 }

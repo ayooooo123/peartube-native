@@ -1837,6 +1837,7 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
         channel.clone(),
         sources.clone(),
         Arc::new(BlobOps(weak.clone())),
+        (!is_guest).then(|| PathBuf::from(&storage_path)),
     );
     let _ = shared.catalog.set(catalog.clone());
     let search = crate::search::GlobalSearch::new(Arc::new(SearchOps {
@@ -2797,7 +2798,16 @@ impl Node for CoreNode {
     }
 
     async fn append(&self, op: Value) -> Result<(), Self::Error> {
-        self.channel().append(op).await?;
+        self.channel().append(op.clone()).await?;
+        match op.get("type").and_then(Value::as_str) {
+            Some("announce") => self.catalog().record_local_announce(&op),
+            Some("remove") => {
+                if let Some(key) = op.get("key").and_then(Value::as_str) {
+                    self.catalog().remove_local_announce(key);
+                }
+            }
+            _ => {}
+        }
         self.channel().changed();
         Ok(())
     }
@@ -2815,7 +2825,12 @@ impl Node for CoreNode {
         meta_or_op: Value,
         source: Option<Self::PutSource>,
     ) -> Result<Published, Self::Error> {
-        Ok(self.blobs().publish_channel(meta_or_op, source).await?)
+        let published = self.blobs().publish_channel(meta_or_op, source).await?;
+        if let Ok(value) = serde_json::to_value(&published.announce) {
+            self.catalog().record_local_announce(&value);
+        }
+        self.channel().changed();
+        Ok(published)
     }
 
     async fn remove(&self, key: &str) -> Result<(), Self::Error> {
@@ -2833,6 +2848,7 @@ impl Node for CoreNode {
         channel
             .append(json!({ "type": "remove", "key": clean }))
             .await?;
+        self.catalog().remove_local_announce(clean);
         if let Some(previous) = previous {
             let _ = self.blobs().gc_unreferenced_slot_blob(&previous).await;
             self.blobs().keep_copy(&previous.blobs, false);
@@ -3861,5 +3877,50 @@ mod tests {
             "the rotation announces published videos, not legacy slots"
         );
         node.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn local_announce_overlay_persists_across_reopen_and_clears_on_remove() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = create_node(json!({
+            "storage": dir.path(), "bootstrap": ["127.0.0.1:9"], "worklet": true
+        }))
+        .await
+        .unwrap();
+        let announce = json!({
+            "type": "announce",
+            "id": "album:0123456789abcdef0123:s01e01",
+            "title": "System of a Down · Toxicity",
+            "size": 1024,
+            "sha256": "aa".repeat(32),
+            "blobs": "bb".repeat(32),
+            "blob": { "blockOffset": 0, "blockLength": 1, "byteOffset": 0, "byteLength": 1024 },
+            "music": { "title": "Prison Song", "artist": "System of a Down" }
+        });
+        node.append(announce).await.unwrap();
+        let found = node.search(None, SearchOptions::default()).await.unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].id, "album:0123456789abcdef0123:s01e01");
+        let key = found[0].key.clone();
+        assert!(dir.path().join("local-announces.json").exists());
+        node.close().await.unwrap();
+
+        let reopened = create_node(json!({
+            "storage": dir.path(), "bootstrap": ["127.0.0.1:9"], "worklet": true
+        }))
+        .await
+        .unwrap();
+        let after_reopen = reopened
+            .search(None, SearchOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(after_reopen.len(), 1);
+        reopened.remove(&key).await.unwrap();
+        let after_remove = reopened
+            .search(None, SearchOptions::default())
+            .await
+            .unwrap();
+        assert!(after_remove.is_empty());
+        reopened.close().await.unwrap();
     }
 }
