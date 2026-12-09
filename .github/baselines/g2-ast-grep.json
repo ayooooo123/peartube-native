@@ -5,13 +5,25 @@
   "rules": [
     "no-discarded-io-result"
   ],
-  "total": 109,
+  "total": 114,
   "files": {
+    "crates/peartube-bt/src/dht.rs": {
+      "no-discarded-io-result": 2
+    },
+    "crates/peartube-bt/src/piece_store.rs": {
+      "no-discarded-io-result": 5
+    },
+    "crates/peartube-bt/src/session.rs": {
+      "no-discarded-io-result": 1
+    },
     "crates/peartube-torrent/src/cache.rs": {
-      "no-discarded-io-result": 10
+      "no-discarded-io-result": 6
     },
     "src/acquire.rs": {
       "no-discarded-io-result": 2
+    },
+    "src/bin/peartube-relay.rs": {
+      "no-discarded-io-result": 1
     },
     "src/cast/castv2.rs": {
       "no-discarded-io-result": 1
