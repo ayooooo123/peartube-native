@@ -1125,6 +1125,9 @@ async fn swarm_seeding_disabled_pauses_unfinished_and_seed_ratio_limit_pauses_fi
 
     a_cfg.seeding_enabled = true;
     a_cfg.seed_ratio_limit = 0.5;
+    // Engine A is Engine B's only source. A slow upload makes B's read last longer than the
+    // grace that A gives a live peer after it reaches the limit, as on a loaded runner.
+    a_cfg.max_upload_kbps = 512;
     engine_a.update_config(a_cfg).await.unwrap();
     let magnet_a = magnet_with_peer(&artifact.magnet, engine_a.listen_addr().unwrap());
 
