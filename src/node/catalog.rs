@@ -43,6 +43,12 @@ pub trait CatalogBlobs: Send + Sync {
     fn is_kept(&self, _blob: &[u8; 32]) -> bool {
         false
     }
+    fn is_held(&self, blob: &[u8; 32]) -> bool {
+        self.is_kept(blob)
+    }
+    fn is_pinned_key(&self, _key: &str) -> bool {
+        false
+    }
     fn set_alternates(&self, _group: Vec<super::blobs::CopyMember>) {}
     fn slot_keys(&self) -> Vec<[u8; 32]>;
     fn open_core(&self, blob: &[u8; 32]) -> bool;
@@ -269,6 +275,33 @@ impl Catalog {
     /// Reads the node's own channel snapshot (`primaryCache.entries`) under its lock.
     pub fn with_primary_entries<R>(&self, read: impl FnOnce(&[Item]) -> R) -> R {
         read(&lock(&self.primary).entries)
+    }
+
+    /// Blob core public keys referenced by the active primary, followed, and ephemeral catalogs.
+    pub fn active_catalog_blobs(&self) -> HashSet<[u8; 32]> {
+        let mut active = self.sources.active_blob_keys();
+        for item in &lock(&self.primary).entries {
+            if let Some(blobs) = item.entry.get("blobs").and_then(Value::as_str)
+                && let Some(key) = parse_hex32(blobs)
+            {
+                active.insert(key);
+            }
+        }
+        for entry in lock(&self.local_announces).values() {
+            if let Some(blobs) = entry.get("blobs").and_then(Value::as_str)
+                && let Some(key) = parse_hex32(blobs)
+            {
+                active.insert(key);
+            }
+        }
+        for (entry, _, _) in lock(&self.ephemeral).values() {
+            if let Some(blobs) = entry.get("blobs").and_then(Value::as_str)
+                && let Some(key) = parse_hex32(blobs)
+            {
+                active.insert(key);
+            }
+        }
+        active
     }
 
     /// Bounded B-tree range read for one title `id` on an awake channel view.
@@ -532,8 +565,9 @@ impl Catalog {
                 self.blobs.offer_copy(&blob);
             }
             let local = owned
-                || ((self.blobs.slot_contains(&blob) || self.blobs.is_kept(&blob))
+                || ((self.blobs.slot_contains(&blob) || self.blobs.is_held(&blob))
                     && cached >= announce.size);
+            let pinned = self.blobs.is_pinned_key(&item.key);
             let info = describe_entry(
                 &item.entry_id(),
                 &clean_text(Some(&announce.title), &announce.id),
@@ -545,6 +579,7 @@ impl Catalog {
                 size: announce.size,
                 sha256: announce.sha256.clone(),
                 local,
+                pinned: Some(pinned),
                 cached_bytes: cached,
                 private_entry,
                 epoch: announce.epoch.unwrap_or(0),
@@ -861,6 +896,7 @@ impl Catalog {
                     &clean_text(Some(&announce.title), &announce.id),
                 );
                 let magnet_url = format_watch_uri(&watch_entry(&announce), &source, "channel");
+                let pinned = self.blobs.is_pinned_key(&key);
                 Ok(OpenUri::Watch {
                     entry: Entry {
                         key,
@@ -869,6 +905,7 @@ impl Catalog {
                         size: announce.size,
                         sha256: announce.sha256.clone(),
                         local: self.blobs.owned(&blob),
+                        pinned: Some(pinned),
                         cached_bytes: cached,
                         private_entry: false,
                         epoch: 0,

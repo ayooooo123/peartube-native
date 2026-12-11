@@ -294,6 +294,15 @@ impl ScopedReplication {
         del_map_set(&mut st.topic_scopes, &topic, &resolved);
     }
 
+    /// Returns every registered scope id for `disc_key`.
+    pub fn scopes_for_discovery(&self, disc_key: &[u8; 32]) -> Vec<String> {
+        lock(&self.state)
+            .core_scopes
+            .get(disc_key)
+            .map(|scopes| scopes.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
     /// Associates a 32-byte core discovery key with `scope_id`.
     pub fn register_discovery_key(&self, disc_key: [u8; 32], scope_id: &str) {
         if scope_id.is_empty() {

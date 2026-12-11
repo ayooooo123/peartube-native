@@ -505,6 +505,33 @@ impl BlobHost for Host {
             shared.replication.register_blob_core(core, key);
         }
     }
+
+    fn known_system_discs(&self) -> super::blobs::SendFuture<'_, HashSet<[u8; 32]>> {
+        let shared = self.0.upgrade();
+        Box::pin(async move {
+            let Some(shared) = shared else {
+                return HashSet::new();
+            };
+            collect_known_system_discs(&shared).await
+        })
+    }
+
+    fn scopes_for_discovery(&self, disc: &[u8; 32]) -> Vec<String> {
+        self.0.upgrade().map_or_else(Vec::new, |shared| {
+            shared.replication.scopes_for_discovery(disc)
+        })
+    }
+}
+
+async fn collect_known_system_discs(shared: &Shared) -> HashSet<[u8; 32]> {
+    let mut discs = HashSet::new();
+    if let Some(channel) = shared.channel.get() {
+        discs.extend(channel.known_system_discs().await);
+    }
+    if let Some(sources) = shared.sources.get() {
+        discs.extend(sources.known_system_discs().await);
+    }
+    discs
 }
 
 fn dir_bytes(path: &Path) -> u64 {
@@ -924,6 +951,7 @@ impl CoreNode {
             blobs: hex(&blobs.blobs_key()),
             blob_bytes,
             cached_bytes,
+            pinned_bytes: Some(blobs.held_total_bytes()),
             cache_max_bytes: blobs.cache_max_bytes(),
             // JS `swarm.connections.size`: the swarm's own peers; LAN ones count only in lanPeers.
             peers: net
@@ -1184,6 +1212,7 @@ impl CoreNode {
             sources.flush();
         }
         if let Some(blobs) = self.inner.blobs.get() {
+            blobs.stop_all_pin_downloads();
             blobs.stop_server().await;
         }
         if let Some(pairing) = self.inner.pairing.get() {
@@ -1942,6 +1971,15 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
         (!is_guest).then(|| PathBuf::from(&storage_path)),
     );
     let _ = shared.catalog.set(catalog.clone());
+    {
+        let blobs = blobs.clone();
+        let closing = closing.clone();
+        tokio::spawn(async move {
+            if !closing.load(Ordering::Acquire) {
+                blobs.resume_pins().await;
+            }
+        });
+    }
     let search = crate::search::GlobalSearch::new(Arc::new(SearchOps {
         shared: weak.clone(),
         swarm: net.swarm().clone(),
@@ -2668,6 +2706,14 @@ impl CatalogBlobs for BlobOps {
     }
     fn is_kept(&self, blob: &[u8; 32]) -> bool {
         self.blobs().is_some_and(|blobs| blobs.is_kept(blob))
+    }
+
+    fn is_held(&self, blob: &[u8; 32]) -> bool {
+        self.blobs().is_some_and(|blobs| blobs.is_held(blob))
+    }
+
+    fn is_pinned_key(&self, key: &str) -> bool {
+        self.blobs().is_some_and(|blobs| blobs.is_pinned_key(key))
     }
 
     fn set_alternates(&self, group: Vec<super::blobs::CopyMember>) {
@@ -3816,7 +3862,103 @@ impl Node for CoreNode {
         keep_blobs_hex: Option<&str>,
     ) -> Result<CacheCleared, Self::Error> {
         let keep = keep_blobs_hex.and_then(parse_hex32);
-        Ok(self.blobs().clear_cache(key, keep).await?)
+        let mut res = self.blobs().clear_cache(key, keep).await?;
+        if key.is_none() {
+            res.reclaimed_bytes = res
+                .reclaimed_bytes
+                .saturating_add(self.meta().clear_caches());
+        }
+        Ok(res)
+    }
+
+    async fn pin(&self, key: &str, on: bool) -> Result<PinResult, CodedError> {
+        self.blobs().pin(key, on).await
+    }
+
+    async fn pins(&self) -> Vec<PinEntry> {
+        self.blobs().list_pins().await
+    }
+
+    async fn storage_breakdown(&self, opts: StorageBreakdownOptions) -> Value {
+        let blobs = self.blobs();
+        let known_system_discs = collect_known_system_discs(&self.inner).await;
+        let active_catalog_blobs = self
+            .inner
+            .catalog
+            .get()
+            .map_or_else(HashSet::new, |c| c.active_catalog_blobs());
+        let replication = Arc::clone(&self.inner.replication);
+        let ctx = super::storage_breakdown::BreakdownContext {
+            storage_dir: self.inner.storage.path(),
+            store: self.inner.storage.store().store(),
+            closing: self.inner.closing.load(Ordering::Acquire),
+            owned_blobs: blobs.owned_blobs(),
+            slot_bytes: blobs.slot_bytes(),
+            pinned_blobs: blobs.pinned_blob_keys(),
+            kept_blobs: blobs.kept_keys(),
+            open_blob_bytes: blobs.open_blob_bytes(),
+            cached_blobs: blobs.cached_blobs(),
+            last_used: blobs.last_used_keys(),
+            known_system_discs,
+            active_catalog_blobs,
+            scopes_for_discovery: Box::new(move |disc| replication.scopes_for_discovery(disc)),
+            orphan_adoption: blobs.orphan_scan_stats(),
+        };
+        super::storage_breakdown::inspect_storage_breakdown(&ctx, &opts)
+    }
+
+    async fn reclaim_legacy_storage(
+        &self,
+        legacy_dirs: Vec<String>,
+        protect_dirs: Vec<String>,
+    ) -> Result<ReclaimLegacyStorageResult, String> {
+        super::migrate::reclaim_legacy_storage(Arc::clone(&self.inner), legacy_dirs, protect_dirs)
+            .await
+    }
+
+    async fn has_blob_blocks(&self, blobs_hex: &str, block_offset: u64, block_length: u64) -> bool {
+        if block_length == 0 {
+            return false;
+        }
+        let Some(end) = block_offset.checked_add(block_length) else {
+            return false;
+        };
+        let Some(key) = parse_hex32(blobs_hex) else {
+            return false;
+        };
+        let disc = hypercore::crypto::discovery_key(&key);
+        let store = self.inner.storage.store().store();
+        let Ok(Some(handle)) = store.resume_core(&disc) else {
+            return false;
+        };
+        let Ok(Some(head)) = handle.get_head() else {
+            return false;
+        };
+        if head.length < end {
+            return false;
+        }
+        let Ok(pages) = handle.bitfield_pages() else {
+            return false;
+        };
+        let mut page_map = std::collections::HashMap::with_capacity(pages.len());
+        for (idx, bytes) in pages {
+            page_map.insert(idx, bytes);
+        }
+        let bits_per_page = hypercore::bitfield::BITS_PER_PAGE;
+        for index in block_offset..end {
+            let page_idx = index / bits_per_page;
+            let bit_in_page = (index % bits_per_page) as usize;
+            let byte_idx = bit_in_page / 8;
+            let bit_mask = 1u8 << (bit_in_page % 8);
+            let present = page_map
+                .get(&page_idx)
+                .and_then(|page| page.get(byte_idx))
+                .is_some_and(|byte| (byte & bit_mask) != 0);
+            if !present {
+                return false;
+            }
+        }
+        true
     }
 
     async fn set_cache_max_bytes(&self, bytes: f64) -> u64 {

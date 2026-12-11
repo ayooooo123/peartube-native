@@ -1471,6 +1471,7 @@ mod tests {
             size: 100,
             sha256: String::new(),
             local,
+            pinned: None,
             cached_bytes: 0,
             private_entry: false,
             epoch: 0,
