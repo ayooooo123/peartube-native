@@ -385,7 +385,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -1271,7 +1271,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -1390,7 +1390,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -1661,7 +1661,7 @@ dependencies = [
  "getrandom 0.3.4",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -1805,7 +1805,7 @@ checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 [[package]]
 name = "ubit"
 version = "0.3.3"
-source = "git+https://github.com/ayooooo123/ubit?rev=3d1a526877453eb611e9e463735ea71f83b742f0#3d1a526877453eb611e9e463735ea71f83b742f0"
+source = "git+https://github.com/ayooooo123/ubit?rev=0e52db6aa85de4a2c006d63b6151328bee2e3c9d#0e52db6aa85de4a2c006d63b6151328bee2e3c9d"
 dependencies = [
  "cc",
  "rustls",
