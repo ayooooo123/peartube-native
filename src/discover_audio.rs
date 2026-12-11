@@ -23,7 +23,7 @@ use serde_json::{Value, json};
 use crate::discover_platforms::{
     YoutubePlayerOptions, fetch_youtube_innertube_player_with_opts, is_youtube_video_id,
 };
-use crate::discover_video::DiscoverVideo;
+use crate::discover_video::{DiscoverVideo, pick_preferred_audio, value_as_u64};
 use crate::external::http_client::{HttpFetchOptions, RequestBody, http_fetch_bytes};
 use crate::http::HttpError;
 use crate::identify::ubit_info;
@@ -81,6 +81,7 @@ pub struct ResolvedAudio {
     pub duration_ms: u64,
     pub user_agent: String,
     pub content_type: String,
+    pub content_length: Option<u64>,
     pub is_hls: bool,
 }
 
@@ -94,6 +95,7 @@ impl ResolvedAudio {
             "durationMs": self.duration_ms,
             "userAgent": self.user_agent,
             "contentType": self.content_type,
+            "contentLength": self.content_length,
             "isHls": self.is_hls,
             "networkBlocked": false,
             "error": Value::Null,
@@ -631,6 +633,7 @@ fn pick_ubit_audio_format(
         duration_ms: dur_ms,
         user_agent: BROWSER_UA.to_owned(),
         content_type: best.content_type,
+        content_length: None,
         is_hls: best.is_hls,
     })
 }
@@ -711,6 +714,7 @@ fn parse_bandcamp_tralbum_stream(
             duration_ms: dur_ms,
             user_agent: BROWSER_UA.to_owned(),
             content_type: "audio/mpeg".to_owned(),
+            content_length: None,
             is_hls: false,
         });
     }
@@ -1178,6 +1182,7 @@ async fn resolve_soundcloud(
                     duration_ms: dur_ms,
                     user_agent: BROWSER_UA.to_owned(),
                     content_type: ct.to_owned(),
+                    content_length: None,
                     is_hls,
                 });
             }
@@ -1285,6 +1290,7 @@ async fn resolve_audius(
             duration_ms: dur_sec * 1000,
             user_agent: BROWSER_UA.to_owned(),
             content_type: "audio/mpeg".to_owned(),
+            content_length: None,
             is_hls: false,
         });
     }
@@ -1401,6 +1407,7 @@ async fn resolve_odysee(
             duration_ms: expected_duration_sec * 1000,
             user_agent: BROWSER_UA.to_owned(),
             content_type: "video/mp4".to_owned(),
+            content_length: None,
             is_hls: false,
         });
     }
@@ -1510,12 +1517,70 @@ async fn find_ytm_video_id(
     None
 }
 
+/// Pick the best YouTube adaptive audio format.
+///
+/// By default (`prefer_webm = false`), `audio/mp4` (AAC) wins so AVFoundation / Safari clients
+/// never receive an unplayable WebM container. Clients whose player supports fast-start WebM Opus
+/// (`oxideav-mkv` + `oxideav-opus`, e.g. Android) opt in with `preferWebm: true` so `audio/webm`
+/// (itag 251) wins over fragmented `audio/mp4` (itag 140). Within each MIME tier, selection
+/// delegates to `discover_video::pick_preferred_audio` to preserve original-language preference
+/// and DRC deprioritization before comparing bitrate.
+fn pick_best_youtube_audio_format(
+    formats: &[Value],
+    prefer_webm: bool,
+) -> Option<(String, u64, String, Option<u64>)> {
+    let mut webm: Vec<&Value> = Vec::new();
+    let mut mp4: Vec<&Value> = Vec::new();
+    let mut other: Vec<&Value> = Vec::new();
+    for f in formats {
+        let url = f.get("url").and_then(Value::as_str).unwrap_or("").trim();
+        let mime = f
+            .get("mimeType")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let lower_mime = mime.to_ascii_lowercase();
+        if url.is_empty() || !lower_mime.starts_with("audio/") {
+            continue;
+        }
+        let ct = lower_mime.split(';').next().unwrap_or("").trim();
+        match ct {
+            "audio/webm" => webm.push(f),
+            "audio/mp4" => mp4.push(f),
+            _ => other.push(f),
+        }
+    }
+    let tiers: [&[&Value]; 3] = if prefer_webm {
+        [&webm, &mp4, &other]
+    } else {
+        [&mp4, &webm, &other]
+    };
+    let picked = tiers
+        .into_iter()
+        .find_map(|tier| pick_preferred_audio(tier))?;
+    let url = picked.get("url").and_then(Value::as_str)?.trim().to_owned();
+    let ct = picked
+        .get("mimeType")
+        .and_then(Value::as_str)
+        .unwrap_or("audio/mp4")
+        .to_ascii_lowercase()
+        .split(';')
+        .next()
+        .unwrap_or("audio/mp4")
+        .trim()
+        .to_owned();
+    let dur_ms = value_as_u64(picked.get("approxDurationMs")).unwrap_or(0);
+    let content_length = value_as_u64(picked.get("contentLength")).filter(|&len| len > 0);
+    Some((url, dur_ms, ct, content_length))
+}
+
 async fn resolve_youtube_direct(
     video: &DiscoverVideo,
     video_id: &str,
     artist: &str,
     title: &str,
     expected_duration_sec: u64,
+    prefer_webm: bool,
 ) -> Option<ResolvedAudio> {
     let cfg = video.config();
     let vid = if is_youtube_video_id(video_id) {
@@ -1544,46 +1609,12 @@ async fn resolve_youtube_direct(
                 .to_owned();
             let formats = player_data
                 .pointer("/streamingData/adaptiveFormats")
-                .and_then(Value::as_array);
-            let mut best: Option<(bool, u64, String, u64, String)> = None;
-            if let Some(arr) = formats {
-                for f in arr {
-                    let url = f.get("url").and_then(Value::as_str).unwrap_or("").trim();
-                    let mime = f
-                        .get("mimeType")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .trim();
-                    if url.is_empty() || !mime.to_ascii_lowercase().starts_with("audio/") {
-                        continue;
-                    }
-                    let is_mp4 = mime.to_ascii_lowercase().starts_with("audio/mp4");
-                    let bitrate = f.get("bitrate").and_then(Value::as_u64).unwrap_or(0);
-                    let dur_ms = f
-                        .get("approxDurationMs")
-                        .and_then(|v| {
-                            v.as_u64()
-                                .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
-                        })
-                        .unwrap_or(0);
-                    let ct = mime
-                        .split(';')
-                        .next()
-                        .unwrap_or("audio/mp4")
-                        .trim()
-                        .to_owned();
-                    let replace = match &best {
-                        None => true,
-                        Some((b_mp4, b_br, _, _, _)) => {
-                            (is_mp4 && !*b_mp4) || (is_mp4 == *b_mp4 && bitrate > *b_br)
-                        }
-                    };
-                    if replace {
-                        best = Some((is_mp4, bitrate, url.to_owned(), dur_ms, ct));
-                    }
-                }
-            }
-            if let Some((_, _, stream_url, dur_ms, content_type)) = best {
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            if let Some((stream_url, dur_ms, content_type, content_length)) =
+                pick_best_youtube_audio_format(formats, prefer_webm)
+            {
                 record_success(AudioSource::YouTube);
                 return Some(ResolvedAudio {
                     source: AudioSource::YouTube,
@@ -1593,6 +1624,7 @@ async fn resolve_youtube_direct(
                     duration_ms: dur_ms,
                     user_agent: ua,
                     content_type,
+                    content_length,
                     is_hls: false,
                 });
             }
@@ -1657,6 +1689,7 @@ async fn resolve_home_relay(video: &DiscoverVideo, video_id: &str) -> Option<Res
                 duration_ms: dur_ms,
                 user_agent: String::new(),
                 content_type: "audio/mp4".to_owned(),
+                content_length: None,
                 is_hls: false,
             })
         }
@@ -1692,6 +1725,10 @@ pub async fn resolve_audio(video: &DiscoverVideo, payload: Value) -> Result<Valu
         .get("durationSec")
         .and_then(Value::as_u64)
         .unwrap_or(0);
+    let prefer_webm = payload
+        .get("preferWebm")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let mut exclude: HashSet<AudioSource> = HashSet::new();
     if let Some(arr) = payload.get("excludeSources").and_then(Value::as_array) {
         for v in arr {
@@ -1704,7 +1741,7 @@ pub async fn resolve_audio(video: &DiscoverVideo, payload: Value) -> Result<Valu
         return Err(HttpError::new(400, "videoId, artist, or title is required"));
     }
 
-    let cache_key = if !video_id.is_empty() {
+    let base_cache_key = if !video_id.is_empty() {
         video_id.clone()
     } else {
         format!(
@@ -1712,6 +1749,11 @@ pub async fn resolve_audio(video: &DiscoverVideo, payload: Value) -> Result<Valu
             artist.to_ascii_lowercase(),
             title.to_ascii_lowercase()
         )
+    };
+    let cache_key = if prefer_webm {
+        format!("{base_cache_key}|webm")
+    } else {
+        base_cache_key
     };
     if let Some(hit) = lookup_cache(&cache_key, &exclude) {
         return Ok(hit.to_json());
@@ -1742,7 +1784,15 @@ pub async fn resolve_audio(video: &DiscoverVideo, payload: Value) -> Result<Valu
         // Explicit YouTube videoId: try fast YouTube direct first if healthy, then immediately
         // race Home Relay + Bandcamp + SoundCloud concurrently on bot-check or refusal.
         if yt_ok {
-            winner = resolve_youtube_direct(video, &video_id, &artist, &title, duration_sec).await;
+            winner = resolve_youtube_direct(
+                video,
+                &video_id,
+                &artist,
+                &title,
+                duration_sec,
+                prefer_webm,
+            )
+            .await;
         }
         if winner.is_none() {
             let mut primary: Vec<Pin<Box<dyn Future<Output = Option<ResolvedAudio>> + Send + '_>>> =
@@ -1792,6 +1842,7 @@ pub async fn resolve_audio(video: &DiscoverVideo, payload: Value) -> Result<Valu
                 &artist,
                 &title,
                 duration_sec,
+                prefer_webm,
             )));
         }
         if sc_ok {
@@ -1851,8 +1902,160 @@ pub async fn resolve_audio(video: &DiscoverVideo, payload: Value) -> Result<Valu
         "durationMs": 0,
         "userAgent": "",
         "contentType": "",
+        "contentLength": Value::Null,
         "isHls": false,
         "networkBlocked": bot_blocked,
         "error": msg,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn youtube_audio_format_respects_prefer_webm_over_bitrate() {
+        let formats = vec![
+            json!({
+                "mimeType": "video/mp4; codecs=\"avc1.640028\"",
+                "bitrate": 2_500_000,
+                "url": "https://rr1.googlevideo.com/video",
+            }),
+            json!({
+                "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                "bitrate": 131_072,
+                "approxDurationMs": "245120",
+                "contentLength": "5818745",
+                "url": "https://rr1.googlevideo.com/aac128",
+            }),
+            json!({
+                "mimeType": "audio/webm; codecs=\"opus\"",
+                "bitrate": 128_000,
+                "approxDurationMs": "245000",
+                "contentLength": "5956710",
+                "url": "https://rr1.googlevideo.com/opus128",
+            }),
+        ];
+        // Opt-in WebM beats higher-bitrate fragmented MP4.
+        let webm = pick_best_youtube_audio_format(&formats, true).expect("expected webm candidate");
+        assert_eq!(webm.0, "https://rr1.googlevideo.com/opus128");
+        assert_eq!(webm.1, 245_000);
+        assert_eq!(webm.2, "audio/webm");
+        assert_eq!(webm.3, Some(5_956_710));
+
+        // Default (prefer_webm = false) keeps MP4 for AVFoundation/Safari clients.
+        let mp4 = pick_best_youtube_audio_format(&formats, false).expect("expected mp4 candidate");
+        assert_eq!(mp4.0, "https://rr1.googlevideo.com/aac128");
+        assert_eq!(mp4.1, 245_120);
+        assert_eq!(mp4.2, "audio/mp4");
+        assert_eq!(mp4.3, Some(5_818_745));
+    }
+
+    #[test]
+    fn youtube_audio_format_prefers_non_drc_original_and_falls_back_cleanly() {
+        let formats = vec![
+            json!({
+                "mimeType": "audio/webm; codecs=\"opus\"",
+                "bitrate": 160_000,
+                "isDrc": true,
+                "approxDurationMs": "245000",
+                "contentLength": 5_956_710u64,
+                "url": "https://rr1.googlevideo.com/opus160-drc",
+            }),
+            json!({
+                "mimeType": "audio/webm; codecs=\"opus\"",
+                "bitrate": 140_000,
+                "approxDurationMs": "245000",
+                "contentLength": 5_100_000u64,
+                "url": "https://rr1.googlevideo.com/opus140-orig",
+            }),
+        ];
+        let picked = pick_best_youtube_audio_format(&formats, true).expect("expected non-drc webm");
+        assert_eq!(picked.0, "https://rr1.googlevideo.com/opus140-orig");
+        assert_eq!(picked.3, Some(5_100_000));
+
+        // Other audio/* fallback + uppercase MIME normalization + invalid/zero/missing contentLength.
+        let fallback_formats = vec![
+            json!({
+                "mimeType": "AUDIO/OGG; codecs=\"vorbis\"",
+                "bitrate": 96_000,
+                "contentLength": "0",
+                "url": "https://rr1.googlevideo.com/ogg96",
+            }),
+            json!({
+                "mimeType": "AUDIO/OGG; codecs=\"vorbis\"",
+                "bitrate": 128_000,
+                "contentLength": "not-a-number",
+                "url": "https://rr1.googlevideo.com/ogg128",
+            }),
+        ];
+        let picked_other =
+            pick_best_youtube_audio_format(&fallback_formats, true).expect("expected ogg fallback");
+        assert_eq!(picked_other.0, "https://rr1.googlevideo.com/ogg128");
+        assert_eq!(picked_other.2, "audio/ogg");
+        assert_eq!(picked_other.3, None);
+
+        // Zero (string or numeric) and missing contentLength must each yield None.
+        let zero_str = vec![json!({
+            "mimeType": "audio/webm; codecs=\"opus\"",
+            "bitrate": 128_000,
+            "contentLength": "0",
+            "url": "https://rr1.googlevideo.com/zero-str",
+        })];
+        assert_eq!(
+            pick_best_youtube_audio_format(&zero_str, true)
+                .expect("expected zero-str")
+                .3,
+            None
+        );
+
+        let zero_num = vec![json!({
+            "mimeType": "audio/webm; codecs=\"opus\"",
+            "bitrate": 128_000,
+            "contentLength": 0u64,
+            "url": "https://rr1.googlevideo.com/zero-num",
+        })];
+        assert_eq!(
+            pick_best_youtube_audio_format(&zero_num, true)
+                .expect("expected zero-num")
+                .3,
+            None
+        );
+
+        let missing_len = vec![json!({
+            "mimeType": "audio/webm; codecs=\"opus\"",
+            "bitrate": 128_000,
+            "url": "https://rr1.googlevideo.com/no-len",
+        })];
+        assert_eq!(
+            pick_best_youtube_audio_format(&missing_len, true)
+                .expect("expected missing-len")
+                .3,
+            None
+        );
+    }
+
+    #[test]
+    fn resolved_audio_json_includes_content_length_and_null_when_absent() {
+        let resolved = ResolvedAudio {
+            source: AudioSource::YouTube,
+            stream_url: "https://rr1.googlevideo.com/opus160".to_owned(),
+            watch_url: "https://www.youtube.com/watch?v=abc123XYZ89".to_owned(),
+            video_id: "abc123XYZ89".to_owned(),
+            duration_ms: 245_000,
+            user_agent: "UA".to_owned(),
+            content_type: "audio/webm".to_owned(),
+            content_length: Some(5_956_710),
+            is_hls: false,
+        };
+        let payload = resolved.to_json();
+        assert_eq!(payload["contentType"], "audio/webm");
+        assert_eq!(payload["contentLength"], 5_956_710);
+
+        let no_len = ResolvedAudio {
+            content_length: None,
+            ..resolved
+        };
+        assert!(no_len.to_json()["contentLength"].is_null());
+    }
 }

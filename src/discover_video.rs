@@ -1433,7 +1433,7 @@ fn norm_text(s: &str) -> String {
     out.trim().to_owned()
 }
 
-fn value_as_u64(v: Option<&Value>) -> Option<u64> {
+pub(crate) fn value_as_u64(v: Option<&Value>) -> Option<u64> {
     match v? {
         Value::Number(n) => n.as_u64().or_else(|| {
             n.as_f64()
