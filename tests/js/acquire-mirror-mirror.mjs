@@ -22,7 +22,7 @@ const app_url = path => `"${pathToFileURL(join(APP, path)).href}"`
 const appRequire = createRequire(join(APP, 'package.json'))
 const app_pkg = name => `"${pathToFileURL(appRequire.resolve(name)).href}"`
 
-function load (file, rewrites, out) {
+function writeRewritten (file, rewrites, out) {
   let text = readFileSync(join(APP, file), 'utf8')
   for (const [from, to] of Object.entries(rewrites)) {
     if (!text.includes(`from ${from}`)) throw new Error(`unstubbed import ${from}`)
@@ -34,20 +34,36 @@ function load (file, rewrites, out) {
   if (unmapped) throw new Error(`the app's ${file} imports ${unmapped.join(', ')}: add it to the rewrites`)
   const path = join(gen, out)
   writeFileSync(path, text)
+  return path
+}
+
+function load (file, rewrites, out) {
+  const path = writeRewritten(file, rewrites, out)
   return import(`file://${path}?v=${Math.random()}`)
 }
+
+const acquireHttpPath = writeRewritten(
+  'src/acquire-http.js',
+  {
+    "'node:crypto'": stub('acquire-mirror-crypto.mjs'),
+    "'node:http'": stub('acquire-mirror-http.mjs'),
+    "'node:https'": stub('acquire-mirror-http.mjs'),
+    "'streamx'": stub('acquire-mirror-streamx.mjs'),
+    "'hypercore-byte-stream'": stub('acquire-mirror-streamx.mjs'),
+    "'./ssrf.js'": stub('acquire-mirror-plants.mjs')
+  },
+  'mirror-acquire-http.mjs'
+)
 
 const acquireRewrites = {
   "'node:fs'": stub('acquire-mirror-stubs.mjs'),
   "'node:crypto'": stub('acquire-mirror-crypto.mjs'),
-  "'node:http'": stub('acquire-mirror-http.mjs'),
-  "'node:https'": stub('acquire-mirror-http.mjs'),
   "'b4a'": stub('acquire-mirror-b4a.mjs'),
-  "'streamx'": stub('acquire-mirror-streamx.mjs'),
-  "'hypercore-byte-stream'": stub('acquire-mirror-streamx.mjs'),
   "'./protocol.js'": app_url('src/protocol.js'),
   "'./ssrf.js'": stub('acquire-mirror-plants.mjs'),
-  "'./identify.js'": stub('acquire-mirror-identify.mjs')
+  "'./identify.js'": stub('acquire-mirror-identify.mjs'),
+  "'./acquire-http.js'": `"${pathToFileURL(acquireHttpPath).href}"`,
+  "'#logger'": stub('acquire-mirror-plants.mjs')
 }
 
 const mirrorRewrites = {
@@ -63,7 +79,8 @@ const mirrorRewrites = {
   "'./providers/rumble.js'": app_url('src/providers/rumble.js'),
   "'./hiverelay.js'": stub('acquire-mirror-plants.mjs'),
   "'./traffic.js'": stub('acquire-mirror-plants.mjs'),
-  "'./art.js'": stub('acquire-mirror-plants.mjs')
+  "'./art.js'": stub('acquire-mirror-plants.mjs'),
+  "'#logger'": stub('acquire-mirror-plants.mjs')
 }
 
 const { createAcquirer } = await load('src/acquire.js', acquireRewrites, 'mirror-acquire.mjs')

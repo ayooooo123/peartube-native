@@ -17,28 +17,44 @@ const APP = process.env.PEARTUBE_APP || resolve(here, '../../../peartube')
 const gen = join(here, '.gen')
 mkdirSync(gen, { recursive: true })
 
-const source = readFileSync(join(APP, 'src/acquire.js'), 'utf8')
 const stub = name => `"${pathToFileURL(join(here, name)).href}"`
 const appUrl = path => `"${pathToFileURL(join(APP, path)).href}"`
-const rewrites = {
-  "'node:fs'": stub('acquire-mirror-stubs.mjs'),
-  "'node:crypto'": stub('acquire-mirror-crypto.mjs'),
-  "'node:http'": stub('acquire-mirror-http.mjs'),
-  "'node:https'": stub('acquire-mirror-http.mjs'),
-  "'b4a'": stub('acquire-mirror-b4a.mjs'),
-  "'streamx'": stub('acquire-mirror-streamx.mjs'),
-  "'hypercore-byte-stream'": stub('acquire-mirror-streamx.mjs'),
-  "'./protocol.js'": appUrl('src/protocol.js'),
-  "'./ssrf.js'": stub('acquire-mirror-plants.mjs'),
-  "'./identify.js'": stub('acquire-mirror-identify.mjs')
+function writePatched (file, rewrites, outName) {
+  let patched = readFileSync(join(APP, file), 'utf8')
+  for (const [from, to] of Object.entries(rewrites)) {
+    if (!patched.includes(`from ${from}`)) throw new Error(`unstubbed import ${from}`)
+    patched = patched.split(`from ${from}`).join(`from ${to}`)
+  }
+  const outPath = join(gen, outName)
+  writeFileSync(outPath, patched)
+  return outPath
 }
-let patched = source
-for (const [from, to] of Object.entries(rewrites)) {
-  if (!patched.includes(`from ${from}`)) throw new Error(`unstubbed import ${from}`)
-  patched = patched.split(`from ${from}`).join(`from ${to}`)
-}
-const modulePath = join(gen, 'acquire.mjs')
-writeFileSync(modulePath, patched)
+const acquireHttpPath = writePatched(
+  'src/acquire-http.js',
+  {
+    "'node:crypto'": stub('acquire-mirror-crypto.mjs'),
+    "'node:http'": stub('acquire-mirror-http.mjs'),
+    "'node:https'": stub('acquire-mirror-http.mjs'),
+    "'streamx'": stub('acquire-mirror-streamx.mjs'),
+    "'hypercore-byte-stream'": stub('acquire-mirror-streamx.mjs'),
+    "'./ssrf.js'": stub('acquire-mirror-plants.mjs')
+  },
+  'acquire-http.mjs'
+)
+const modulePath = writePatched(
+  'src/acquire.js',
+  {
+    "'node:fs'": stub('acquire-mirror-stubs.mjs'),
+    "'node:crypto'": stub('acquire-mirror-crypto.mjs'),
+    "'b4a'": stub('acquire-mirror-b4a.mjs'),
+    "'./protocol.js'": appUrl('src/protocol.js'),
+    "'./ssrf.js'": stub('acquire-mirror-plants.mjs'),
+    "'./identify.js'": stub('acquire-mirror-identify.mjs'),
+    "'./acquire-http.js'": `"${pathToFileURL(acquireHttpPath).href}"`,
+    "'#logger'": stub('acquire-mirror-plants.mjs')
+  },
+  'acquire.mjs'
+)
 
 const { createAcquirer } = await import(`file://${modulePath}?v=${Date.now()}`)
 
