@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
@@ -41,6 +41,7 @@ use crate::external::http_client::{
 use crate::external::proxy::{ProxyBody, StreamProxyResponse};
 use crate::http::HttpError;
 use crate::identify::ubit_info;
+use crate::ts_rebase::TsRebaser;
 use crate::virtual_webm::{
     Chapter, GuardedHttpPool, PooledUpstream, RefreshUrlsFn, RefreshedUrls, VirtualWebmError,
     VirtualWebmOptions, VirtualWebmSession, build_range_request_target,
@@ -173,6 +174,8 @@ const HLS_PREFETCH_AHEAD: usize = 3;
 const HLS_LIVE_EDGE_SEGMENTS: usize = 3;
 const HLS_LIVE_CHUNK_BYTES: usize = 256 * 1024;
 const HLS_LIVE_MAX_POLL_ERRORS: usize = 6;
+const HLS_MAX_PLAYLIST_BYTES: usize = 16 * 1024 * 1024;
+const HLS_LIVE_SNAPSHOT_STALE: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone)]
 struct HlsTsSegment {
@@ -225,17 +228,65 @@ impl Drop for HlsInflightGuard<'_> {
     }
 }
 
+struct LivePlaylistSnapshot {
+    playlist: ubit::stream::HlsTsPlaylist,
+    discontinuity_seqs: HashSet<u64>,
+    fetched_at: Instant,
+    used_once: bool,
+}
+
 pub(crate) struct HlsTsSession {
     active_playlist_url: String,
     audio_playlist_url: Option<String>,
     segments: Vec<HlsTsSegment>,
     total_size: u64,
     is_live: bool,
-    initial_playlist: ubit::stream::HlsTsPlaylist,
+    live_state: Mutex<LivePlaylistSnapshot>,
     headers: Vec<(String, String)>,
     pool: Arc<GuardedHttpPool>,
     cache: Mutex<HlsBlockCache>,
     seg_cache: Mutex<HlsSegCache>,
+}
+
+fn parse_hls_discontinuity_sequences(body: &str) -> HashSet<u64> {
+    let mut out = HashSet::new();
+    let mut media_sequence = 0u64;
+    let mut seg_idx = 0u64;
+    let mut pending_discontinuity = false;
+    for raw in body.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line == "#EXT-X-DISCONTINUITY" {
+            pending_discontinuity = true;
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("#EXT-X-MEDIA-SEQUENCE:") {
+            if let Ok(seq) = rest.trim().parse::<u64>() {
+                media_sequence = seq;
+            }
+            continue;
+        }
+        if line.starts_with('#') {
+            continue;
+        }
+        if pending_discontinuity {
+            out.insert(media_sequence.saturating_add(seg_idx));
+            pending_discontinuity = false;
+        }
+        seg_idx = seg_idx.saturating_add(1);
+    }
+    out
+}
+
+fn is_m3u8_url(url: &str) -> bool {
+    let low = url.to_ascii_lowercase();
+    let path = low.split('?').next().unwrap_or(&low);
+    path.ends_with(".m3u8")
+        || low.contains(".m3u8?")
+        || low.contains(".m3u8&")
+        || low.ends_with(".m3u8")
 }
 
 fn hls_segments_from_ubit(pl: &ubit::stream::HlsTsPlaylist) -> Vec<HlsTsSegment> {
@@ -284,7 +335,7 @@ async fn fetch_hls_playlist_text(
         ..
     } = up;
     let mut raw = Vec::new();
-    let max_bytes = 4 * 1024 * 1024usize;
+    let max_bytes = HLS_MAX_PLAYLIST_BYTES;
     loop {
         match tokio::time::timeout(STREAM_FRAME_TIMEOUT, up_body.frame()).await {
             Ok(Some(Ok(frame))) => {
@@ -366,6 +417,7 @@ impl HlsTsSession {
         }
         let parsed = ubit::stream::parse_hls_ts_segments(&active_url, &body)
             .map_err(|e| HttpError::new(e.status, e.message))?;
+        let discontinuity_seqs = parse_hls_discontinuity_sequences(&body);
         let segments = hls_segments_from_ubit(&parsed);
         let total_size = parsed.total_size;
         let is_live = parsed.is_live;
@@ -375,7 +427,12 @@ impl HlsTsSession {
             segments,
             total_size,
             is_live,
-            initial_playlist: parsed,
+            live_state: Mutex::new(LivePlaylistSnapshot {
+                playlist: parsed,
+                discontinuity_seqs,
+                fetched_at: Instant::now(),
+                used_once: false,
+            }),
             headers,
             pool,
             cache: Mutex::new(HlsBlockCache::default()),
@@ -842,6 +899,7 @@ impl HlsTsSession {
         &self,
         url: &str,
         tx: &mpsc::Sender<Result<Frame<Bytes>, io::Error>>,
+        mut rebaser: Option<&mut TsRebaser>,
     ) -> bool {
         let mut sent = 0u64;
         let mut retry_idx = 0usize;
@@ -884,7 +942,18 @@ impl HlsTsSession {
                                     skip = 0;
                                 }
                                 let n = data.len() as u64;
-                                if tx.send(Ok(Frame::data(data))).await.is_err() {
+                                let out = if let Some(ref mut rb) = rebaser {
+                                    let rebased = rb.push(&data);
+                                    if rebased.is_empty() {
+                                        sent += n;
+                                        got += n;
+                                        continue;
+                                    }
+                                    Bytes::from(rebased)
+                                } else {
+                                    data
+                                };
+                                if tx.send(Ok(Frame::data(out))).await.is_err() {
                                     return false;
                                 }
                                 sent += n;
@@ -939,10 +1008,36 @@ impl HlsTsSession {
     }
 
     async fn serve_live_loop(self: Arc<Self>, tx: mpsc::Sender<Result<Frame<Bytes>, io::Error>>) {
-        let mut current_pl = self.initial_playlist.clone();
+        let (mut current_pl, mut discontinuity_seqs, stale) = {
+            let mut guard = self.live_state.lock().unwrap_or_else(|e| e.into_inner());
+            let stale = guard.used_once || guard.fetched_at.elapsed() > HLS_LIVE_SNAPSHOT_STALE;
+            guard.used_once = true;
+            (
+                guard.playlist.clone(),
+                guard.discontinuity_seqs.clone(),
+                stale,
+            )
+        };
+        if stale
+            && let Ok(body) =
+                fetch_hls_playlist_text(&self.pool, &self.active_playlist_url, &self.headers).await
+            && let Ok(pl) = ubit::stream::parse_hls_ts_segments(&self.active_playlist_url, &body)
+        {
+            let disc = parse_hls_discontinuity_sequences(&body);
+            {
+                let mut guard = self.live_state.lock().unwrap_or_else(|e| e.into_inner());
+                guard.playlist = pl.clone();
+                guard.discontinuity_seqs = disc.clone();
+                guard.fetched_at = Instant::now();
+            }
+            current_pl = pl;
+            discontinuity_seqs = disc;
+        }
+
         let mut cached_audio_pl: Option<ubit::stream::HlsTsPlaylist> = None;
         let mut last_emitted_seq: Option<u64> = None;
         let mut mux_state = ubit::stream::LiveTsMuxState::new();
+        let mut rebaser = TsRebaser::new();
         let mut first_iter = true;
         let mut poll_errors = 0usize;
 
@@ -960,12 +1055,22 @@ impl HlsTsSession {
                 match fetch_hls_playlist_text(&self.pool, &self.active_playlist_url, &self.headers)
                     .await
                     .and_then(|body| {
+                        let disc = parse_hls_discontinuity_sequences(&body);
                         ubit::stream::parse_hls_ts_segments(&self.active_playlist_url, &body)
+                            .map(|pl| (pl, disc))
                             .map_err(|e| HttpError::new(e.status, e.message))
                     }) {
-                    Ok(pl) => {
+                    Ok((pl, disc)) => {
                         poll_errors = 0;
+                        {
+                            let mut guard =
+                                self.live_state.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.playlist = pl.clone();
+                            guard.discontinuity_seqs = disc.clone();
+                            guard.fetched_at = Instant::now();
+                        }
                         current_pl = pl;
+                        discontinuity_seqs = disc;
                     }
                     Err(err) => {
                         poll_errors += 1;
@@ -1003,6 +1108,9 @@ impl HlsTsSession {
             for seg in next_segs {
                 if tx.is_closed() {
                     return;
+                }
+                if last_emitted_seq.is_some() && discontinuity_seqs.contains(&seg.media_sequence) {
+                    rebaser.mark_discontinuity();
                 }
                 if self.audio_playlist_url.is_some() {
                     let aud_url = cached_audio_pl.as_ref().and_then(|ap| {
@@ -1042,7 +1150,12 @@ impl HlsTsSession {
                             &mut mux_state,
                         )
                     };
-                    let merged_bytes = Bytes::from(merged);
+                    let mut rebased = rebaser.push(&merged);
+                    let pending = rebaser.flush_pending();
+                    if !pending.is_empty() {
+                        rebased.extend_from_slice(&pending);
+                    }
+                    let merged_bytes = Bytes::from(rebased);
                     let mut off = 0usize;
                     while off < merged_bytes.len() {
                         let end = (off + HLS_LIVE_CHUNK_BYTES).min(merged_bytes.len());
@@ -1055,13 +1168,31 @@ impl HlsTsSession {
                         }
                         off = end;
                     }
-                } else if !self.stream_url_to_tx(&seg.url, &tx).await {
-                    return;
+                } else {
+                    if !self
+                        .stream_url_to_tx(&seg.url, &tx, Some(&mut rebaser))
+                        .await
+                    {
+                        return;
+                    }
+                    let pending = rebaser.flush_pending();
+                    if !pending.is_empty()
+                        && tx
+                            .send(Ok(Frame::data(Bytes::from(pending))))
+                            .await
+                            .is_err()
+                    {
+                        return;
+                    }
                 }
                 last_emitted_seq = Some(seg.media_sequence);
             }
 
             if !current_pl.is_live {
+                let tail = rebaser.flush();
+                if !tail.is_empty() && tx.send(Ok(Frame::data(Bytes::from(tail)))).await.is_err() {
+                    return;
+                }
                 return;
             }
         }
@@ -1073,10 +1204,14 @@ impl HlsTsSession {
         range_header: Option<&str>,
     ) -> StreamProxyResponse {
         if self.is_live {
+            let live_headers = vec![
+                ("content-type".to_owned(), "video/mp2t".to_owned()),
+                ("cache-control".to_owned(), "no-store".to_owned()),
+            ];
             if *method == Method::HEAD {
                 return StreamProxyResponse {
                     status: 200,
-                    headers: vec![("content-type".to_owned(), "video/mp2t".to_owned())],
+                    headers: live_headers,
                     body: ProxyBody::Empty,
                 };
             }
@@ -1095,7 +1230,7 @@ impl HlsTsSession {
             });
             return StreamProxyResponse {
                 status: 200,
-                headers: vec![("content-type".to_owned(), "video/mp2t".to_owned())],
+                headers: live_headers,
                 body: ProxyBody::Stream(StreamBody::new(stream).boxed_unsync()),
             };
         }
@@ -1133,7 +1268,7 @@ impl HlsTsSession {
                             }
                             continue;
                         }
-                        if !sess.stream_url_to_tx(&seg.url, &tx).await {
+                        if !sess.stream_url_to_tx(&seg.url, &tx, None).await {
                             return;
                         }
                     }
@@ -3575,6 +3710,22 @@ impl DiscoverVideo {
             .map(|s| {
                 let direct_url = (!s.url.is_empty()).then(|| s.url.clone());
                 let height = s.height;
+                let is_hls = s.hls || is_m3u8_url(&s.url);
+                let kind = if is_hls {
+                    StreamKind::HlsTs {
+                        playlist_url: s.url,
+                        audio_playlist_url: None,
+                        headers: Vec::new(),
+                        session: Arc::new(tokio::sync::Mutex::new(None)),
+                    }
+                } else {
+                    StreamKind::Http {
+                        url: s.url,
+                        content_type: "video/mp4".to_owned(),
+                        headers: Vec::new(),
+                        size_bytes: s.size_bytes,
+                    }
+                };
                 QualityItem {
                     id: s.id,
                     label: s.label,
@@ -3582,12 +3733,7 @@ impl DiscoverVideo {
                     codec: s.codec,
                     direct_url,
                     stream_url: self.register_stream(
-                        StreamKind::Http {
-                            url: s.url,
-                            content_type: "video/mp4".to_owned(),
-                            headers: Vec::new(),
-                            size_bytes: 0,
-                        },
+                        kind,
                         StreamMeta {
                             height,
                             title: raw.title.clone(),
@@ -4888,9 +5034,12 @@ mod tests {
                                 .expect("resp"))
                         }
                     });
-                    let _ = http1::Builder::new()
+                    if let Err(err) = http1::Builder::new()
                         .serve_connection(TokioIo::new(stream), svc)
-                        .await;
+                        .await
+                    {
+                        eprintln!("test server connection ended: {err}");
+                    }
                 });
             }
         });
@@ -5058,9 +5207,12 @@ mod tests {
                                 .expect("resp"))
                         }
                     });
-                    let _ = http1::Builder::new()
+                    if let Err(err) = http1::Builder::new()
                         .serve_connection(TokioIo::new(stream), svc)
-                        .await;
+                        .await
+                    {
+                        eprintln!("test server connection ended: {err}");
+                    }
                 });
             }
         });
@@ -5163,9 +5315,12 @@ mod tests {
                                 .expect("ok response"))
                         }
                     });
-                    let _ = http1::Builder::new()
+                    if let Err(err) = http1::Builder::new()
                         .serve_connection(TokioIo::new(stream), svc)
-                        .await;
+                        .await
+                    {
+                        eprintln!("test server connection ended: {err}");
+                    }
                 });
             }
         });
@@ -5437,9 +5592,12 @@ mod tests {
                                 .expect("resp"))
                         }
                     });
-                    let _ = http1::Builder::new()
+                    if let Err(err) = http1::Builder::new()
                         .serve_connection(TokioIo::new(stream), svc)
-                        .await;
+                        .await
+                    {
+                        eprintln!("test server connection ended: {err}");
+                    }
                 });
             }
         });
@@ -5680,9 +5838,12 @@ mod tests {
                                 .expect("200 resp"))
                         }
                     });
-                    let _ = http1::Builder::new()
+                    if let Err(err) = http1::Builder::new()
                         .serve_connection(TokioIo::new(stream), svc)
-                        .await;
+                        .await
+                    {
+                        eprintln!("test server connection ended: {err}");
+                    }
                 });
             }
         });
@@ -6266,9 +6427,12 @@ mod tests {
                             )
                         }
                     });
-                    let _ = http1::Builder::new()
+                    if let Err(err) = http1::Builder::new()
                         .serve_connection(TokioIo::new(stream), svc)
-                        .await;
+                        .await
+                    {
+                        eprintln!("test server connection ended: {err}");
+                    }
                 });
             }
         });
@@ -6476,9 +6640,12 @@ mod tests {
                             )
                         }
                     });
-                    let _ = http1::Builder::new()
+                    if let Err(err) = http1::Builder::new()
                         .serve_connection(TokioIo::new(stream), svc)
-                        .await;
+                        .await
+                    {
+                        eprintln!("test server connection ended: {err}");
+                    }
                 });
             }
         });
@@ -6524,6 +6691,20 @@ mod tests {
             .count();
         assert_eq!(vid_pkts, 4);
         assert_eq!(aud_pkts, 4);
+
+        // Both muxed video and audio PES timestamps are rebased from 103*90_000 down to 0..270_000.
+        let vid_pts: Vec<u64> = bytes
+            .as_chunks::<188>()
+            .0
+            .iter()
+            .filter(|p| {
+                ((((p[1] & 0x1F) as u16) << 8) | p[2] as u16) == 0x0100
+                    && (p[1] & 0x40) != 0
+                    && p[4..7] == [0x00, 0x00, 0x01]
+            })
+            .map(|p| crate::ts_rebase::read_pts33(p, 13))
+            .collect();
+        assert_eq!(vid_pts, vec![0, 90_000, 180_000, 270_000]);
 
         srv.abort();
     }
@@ -6599,9 +6780,12 @@ mod tests {
                                 .expect("resp"))
                         }
                     });
-                    let _ = http1::Builder::new()
+                    if let Err(err) = http1::Builder::new()
                         .serve_connection(TokioIo::new(stream), svc)
-                        .await;
+                        .await
+                    {
+                        eprintln!("test server connection ended: {err}");
+                    }
                 });
             }
         });
@@ -6645,6 +6829,318 @@ mod tests {
         .expect("watch should recover");
         assert_eq!(ok["title"], "Recovered Video");
         assert_eq!(innertube_hits.load(Ordering::SeqCst), 2);
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn hls_live_session_refreshes_on_reconnect_rebases_timestamps_and_sets_no_store() {
+        use std::sync::atomic::AtomicUsize;
+
+        fn make_ts_pes_pkt(pid: u16, stream_id: u8, pts: u64, cc: u8) -> Vec<u8> {
+            let mut pkt = vec![0xFFu8; 188];
+            pkt[0] = 0x47;
+            pkt[1] = 0x40 | (((pid >> 8) as u8) & 0x1F);
+            pkt[2] = (pid & 0xFF) as u8;
+            pkt[3] = 0x10 | (cc & 0x0F);
+            pkt[4] = 0x00;
+            pkt[5] = 0x00;
+            pkt[6] = 0x01;
+            pkt[7] = stream_id;
+            pkt[8] = 0x00;
+            pkt[9] = 0x00;
+            pkt[10] = 0x80;
+            pkt[11] = 0x80; // PTS only
+            pkt[12] = 5;
+            let v = pts & ((1u64 << 33) - 1);
+            pkt[13] = 0x20 | ((((v >> 30) & 0x07) as u8) << 1) | 0x01;
+            pkt[14] = ((v >> 22) & 0xFF) as u8;
+            pkt[15] = ((((v >> 15) & 0x7F) as u8) << 1) | 0x01;
+            pkt[16] = ((v >> 7) & 0xFF) as u8;
+            pkt[17] = (((v & 0x7F) as u8) << 1) | 0x01;
+            pkt
+        }
+
+        fn read_pes_pts(pkt: &[u8]) -> Option<u64> {
+            if pkt.len() < 18 || pkt[0] != 0x47 || (pkt[1] & 0x40) == 0 {
+                return None;
+            }
+            if pkt[4..7] != [0x00, 0x00, 0x01] || (pkt[11] & 0x80) == 0 {
+                return None;
+            }
+            Some(
+                ((((pkt[13] >> 1) & 0x07) as u64) << 30)
+                    | ((pkt[14] as u64) << 22)
+                    | ((((pkt[15] >> 1) & 0x7F) as u64) << 15)
+                    | ((pkt[16] as u64) << 7)
+                    | (((pkt[17] >> 1) & 0x7F) as u64),
+            )
+        }
+
+        fn make_av_seg(v_pts: u64, a_pts: u64, cc: u8) -> Vec<u8> {
+            let mut out = make_ts_pes_pkt(0x0100, 0xE0, v_pts, cc);
+            out.extend_from_slice(&make_ts_pes_pkt(0x0101, 0xC0, a_pts, cc));
+            out
+        }
+
+        // Simulate Rumble live DVR ~13h 56m in (raw broadcast PTS ~ 4,515,120,180).
+        const BASE_RAW: u64 = 4_515_119_910;
+        let poll_count = Arc::new(AtomicUsize::new(0));
+        let requested_segs = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let base = format!("http://127.0.0.1:{port}");
+
+        let polls_srv = Arc::clone(&poll_count);
+        let segs_srv = Arc::clone(&requested_segs);
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let polls = Arc::clone(&polls_srv);
+                let segs = Arc::clone(&segs_srv);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let polls = Arc::clone(&polls);
+                        let segs = Arc::clone(&segs);
+                        let path = req.uri().path().to_owned();
+                        async move {
+                            let body: Vec<u8> = if path == "/chunklist_i0_DVR.m3u8" {
+                                let n = polls.fetch_add(1, Ordering::SeqCst);
+                                if n == 0 {
+                                    // Initial snapshot (seq 10..=13), live (no ENDLIST).
+                                    "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:10\n\
+                                     #EXTINF:1.0,\n/s/10.ts\n#EXTINF:1.0,\n/s/11.ts\n#EXTINF:1.0,\n/s/12.ts\n#EXTINF:1.0,\n/s/13.ts\n"
+                                        .as_bytes()
+                                        .to_vec()
+                                } else if n == 1 {
+                                    // Poll during first GET: adds seq 14 with DISCONTINUITY + ENDLIST so first GET finishes.
+                                    "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:10\n\
+                                     #EXTINF:1.0,\n/s/10.ts\n#EXTINF:1.0,\n/s/11.ts\n#EXTINF:1.0,\n/s/12.ts\n#EXTINF:1.0,\n/s/13.ts\n\
+                                     #EXT-X-DISCONTINUITY\n#EXTINF:1.0,\n/s/14.ts\n#EXT-X-ENDLIST\n"
+                                        .as_bytes()
+                                        .to_vec()
+                                } else {
+                                    // Second GET (reconnect) MUST refresh playlist and see new live edge 20..=22!
+                                    "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:20\n\
+                                     #EXTINF:1.0,\n/s/20.ts\n#EXTINF:1.0,\n/s/21.ts\n#EXTINF:1.0,\n/s/22.ts\n#EXT-X-ENDLIST\n"
+                                        .as_bytes()
+                                        .to_vec()
+                                }
+                            } else if let Some(rest) = path.strip_prefix("/s/") {
+                                segs.lock().expect("lock").push(rest.to_owned());
+                                let seq: u64 = rest.trim_end_matches(".ts").parse().unwrap_or(10);
+                                if seq == 14 {
+                                    // Upstream encoder reset to ~0.2s on discontinuity!
+                                    make_av_seg(18_000, 18_900, (seq % 16) as u8)
+                                } else {
+                                    let v = BASE_RAW + (seq - 10) * 90_000;
+                                    make_av_seg(v, v + 270, (seq % 16) as u8)
+                                }
+                            } else {
+                                Vec::new()
+                            };
+                            Ok::<_, std::convert::Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("content-length", body.len().to_string())
+                                    .body(Full::new(Bytes::from(body)))
+                                    .expect("resp"),
+                            )
+                        }
+                    });
+                    if let Err(err) = http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await
+                    {
+                        eprintln!("test server connection ended: {err}");
+                    }
+                });
+            }
+        });
+
+        let sess = HlsTsSession::create(
+            format!("{base}/chunklist_i0_DVR.m3u8"),
+            None,
+            Vec::new(),
+            true,
+        )
+        .await
+        .expect("live session");
+        assert!(sess.is_live);
+
+        // HEAD includes cache-control: no-store.
+        let head_resp = Arc::clone(&sess).serve(&Method::HEAD, None);
+        assert_eq!(head_resp.status, 200);
+        assert!(
+            head_resp
+                .headers
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case("cache-control") && v == "no-store"),
+            "live HEAD must set cache-control: no-store, got {:?}",
+            head_resp.headers
+        );
+
+        // First GET: rebases raw 4,515,119,910+ timestamps to start at 0, preserves 270-tick A/V delta,
+        // and re-anchors cleanly across #EXT-X-DISCONTINUITY on seg 14!
+        let resp1 = Arc::clone(&sess).serve(&Method::GET, None);
+        assert_eq!(resp1.status, 200);
+        assert!(
+            resp1
+                .headers
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case("cache-control") && v == "no-store"),
+            "live GET must set cache-control: no-store"
+        );
+        let bytes1 = tokio::time::timeout(
+            Duration::from_secs(6),
+            resp1.body.into_http_body().collect(),
+        )
+        .await
+        .expect("first GET timeout")
+        .expect("collect1")
+        .to_bytes();
+
+        let pts1: Vec<u64> = bytes1
+            .as_chunks::<188>()
+            .0
+            .iter()
+            .filter_map(|p| read_pes_pts(p))
+            .collect();
+        // Live edge started at seq 11, 12, 13 (3 edge segments) + polled seq 14 (discontinuity) = 8 packets.
+        assert_eq!(pts1.len(), 8);
+        assert_eq!(
+            pts1[0], 0,
+            "first video PTS must be rebased to 0, got {}",
+            pts1[0]
+        );
+        assert_eq!(
+            pts1[1], 270,
+            "audio PTS must preserve exact +270 A/V offset"
+        );
+        assert_eq!(pts1[2], 90_000);
+        assert_eq!(pts1[3], 90_270);
+        assert_eq!(pts1[4], 180_000);
+        assert_eq!(pts1[5], 180_270);
+        // Seg 14 had discontinuity reset to 18_000 / 18_900 -> re-anchored at last_output_ts (180_270) + 3_000 = 183_270!
+        assert_eq!(pts1[6], 183_270);
+        assert_eq!(pts1[7], 184_170);
+
+        // Second GET (reconnect): MUST refresh playlist instead of serving stale initial snapshot (11..13)!
+        requested_segs.lock().expect("lock").clear();
+        let resp2 = Arc::clone(&sess).serve(&Method::GET, None);
+        let bytes2 = tokio::time::timeout(
+            Duration::from_secs(6),
+            resp2.body.into_http_body().collect(),
+        )
+        .await
+        .expect("second GET timeout")
+        .expect("collect2")
+        .to_bytes();
+
+        let segs2 = requested_segs.lock().expect("lock").clone();
+        assert_eq!(
+            segs2,
+            vec!["20.ts", "21.ts", "22.ts"],
+            "reconnect GET must refresh to new live edge instead of stale initial playlist"
+        );
+        let pts2: Vec<u64> = bytes2
+            .as_chunks::<188>()
+            .0
+            .iter()
+            .filter_map(|p| read_pes_pts(p))
+            .collect();
+        assert_eq!(
+            pts2[0], 0,
+            "reconnected live GET must also rebase timestamps to 0"
+        );
+        assert_eq!(pts2[1], 270);
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn watch_rumble_live_hls_registers_hls_ts_stream_kind() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let base = format!("http://127.0.0.1:{port}");
+        let base_srv = base.clone();
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let base_srv = base_srv.clone();
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let base_srv = base_srv.clone();
+                        async move {
+                            let path = req.uri().path();
+                            if path == "/embedJS/u3/" {
+                                let body = json!({
+                                    "title": "Live Rumble Stream",
+                                    "duration": 0,
+                                    "live": 2,
+                                    "h": 720,
+                                    "ua": {
+                                        "mp4": [],
+                                        "hls": {
+                                            "720": {
+                                                "url": format!("{base_srv}/live/720/chunklist_i0_DVR.m3u8"),
+                                                "meta": { "h": 720 }
+                                            }
+                                        }
+                                    }
+                                });
+                                return Ok::<_, std::convert::Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header("content-type", "application/json")
+                                        .body(Full::new(Bytes::from(body.to_string())))
+                                        .expect("resp"),
+                                );
+                            }
+                            Ok(Response::builder()
+                                .status(StatusCode::NOT_FOUND)
+                                .body(Full::new(Bytes::new()))
+                                .expect("resp"))
+                        }
+                    });
+                    if let Err(err) = http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await
+                    {
+                        eprintln!("test server connection ended: {err}");
+                    }
+                });
+            }
+        });
+
+        let mut cfg = DiscoverVideoConfig::new(true);
+        cfg.rumble_site_origin = base;
+        let dv = DiscoverVideo::new(cfg);
+
+        let rmb = dv
+            .watch(
+                json!({ "url": "https://rumble.com/embed/vlive777/" }),
+                &DummyOps,
+            )
+            .await
+            .expect("rumble live watch");
+        assert_eq!(rmb["isLive"], true);
+        let stream_url = rmb["streamUrl"].as_str().expect("streamUrl");
+        let token = stream_url.rsplit('/').next().expect("token in streamUrl");
+        let meta = dv
+            .describe_stream_token(token)
+            .expect("stream token metadata");
+        assert_eq!(
+            meta.kind, "hls-ts",
+            "HLS stream must register as hls-ts, not http"
+        );
+        assert!(meta.hls);
 
         srv.abort();
     }
