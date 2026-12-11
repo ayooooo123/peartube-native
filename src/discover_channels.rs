@@ -1198,54 +1198,127 @@ pub async fn resolve_rumble_video(
     let data_h = value_as_u64(data.get("h")).unwrap_or(0) as u32;
     let mut streams: Vec<DirectStream> = Vec::new();
     let mut seen_h: HashSet<u32> = HashSet::new();
+    let mut seen_hls: HashSet<u32> = HashSet::new();
 
-    let mut add_mp4 = |entry: &Value, label_height: u32| {
-        let url = entry
+    let normalize_stream_url = |entry: &Value| -> Option<String> {
+        let raw = entry
             .get("url")
             .and_then(Value::as_str)
             .unwrap_or("")
             .trim();
-        if !(url.starts_with("http://") || url.starts_with("https://")) {
-            return;
-        }
-        let h = value_as_u64(entry.pointer("/meta/h"))
-            .map(|v| v as u32)
-            .filter(|&v| v > 0)
-            .or_else(|| (label_height > 0).then_some(label_height))
-            .or_else(|| (data_h > 0).then_some(data_h))
-            .unwrap_or(480);
-        if !seen_h.insert(h) {
-            return;
-        }
-        streams.push(DirectStream {
-            id: format!("{h}p"),
-            label: if h >= 2160 {
-                format!("{h}p (4K)")
-            } else {
-                format!("{h}p")
-            },
-            height: h,
-            codec: "mp4".to_owned(),
-            url: url.to_owned(),
-            filename: format!("{embed_id}_{h}p.mp4"),
-            size_bytes: value_as_u64(entry.pointer("/meta/size")).unwrap_or(0),
-        });
+        let url = if raw.starts_with("//") {
+            format!("https:{raw}")
+        } else {
+            raw.to_owned()
+        };
+        (url.starts_with("http://") || url.starts_with("https://")).then_some(url)
     };
 
-    if let Some(ua_mp4) = data.pointer("/ua/mp4").and_then(Value::as_object) {
-        for (k, v) in ua_mp4 {
-            let label_h = k.trim().parse::<u32>().unwrap_or(0);
-            add_mp4(v, label_h);
+    {
+        let mut add_mp4 = |entry: &Value, label_height: u32| {
+            let Some(url) = normalize_stream_url(entry) else {
+                return;
+            };
+            let h = value_as_u64(entry.pointer("/meta/h"))
+                .map(|v| v as u32)
+                .filter(|&v| v > 0)
+                .or_else(|| (label_height > 0).then_some(label_height))
+                .or_else(|| (data_h > 0).then_some(data_h))
+                .unwrap_or(480);
+            if !seen_h.insert(h) {
+                return;
+            }
+            streams.push(DirectStream {
+                id: format!("{h}p"),
+                label: if h >= 2160 {
+                    format!("{h}p (4K)")
+                } else {
+                    format!("{h}p")
+                },
+                height: h,
+                codec: "mp4".to_owned(),
+                url,
+                filename: format!("{embed_id}_{h}p.mp4"),
+                size_bytes: value_as_u64(entry.pointer("/meta/size")).unwrap_or(0),
+                hls: false,
+            });
+        };
+
+        if let Some(ua_mp4) = data.pointer("/ua/mp4").and_then(Value::as_object) {
+            for (k, v) in ua_mp4 {
+                let label_h = k.trim().parse::<u32>().unwrap_or(0);
+                add_mp4(v, label_h);
+            }
+        }
+        if let Some(u_mp4) = data.pointer("/u/mp4") {
+            add_mp4(u_mp4, data_h);
         }
     }
-    if let Some(u_mp4) = data.pointer("/u/mp4") {
-        add_mp4(u_mp4, data_h);
+
+    {
+        let mut added_hls = false;
+        let mut add_hls = |entry: &Value, label_height: u32| -> bool {
+            let Some(url) = normalize_stream_url(entry) else {
+                return false;
+            };
+            let h = value_as_u64(entry.pointer("/meta/h"))
+                .map(|v| v as u32)
+                .filter(|&v| v > 0)
+                .or_else(|| (label_height > 0).then_some(label_height))
+                .or_else(|| (data_h > 0).then_some(data_h))
+                .unwrap_or(720);
+            if !seen_hls.insert(h) {
+                return false;
+            }
+            let id = if seen_h.contains(&h) {
+                format!("{h}p-hls")
+            } else {
+                format!("{h}p")
+            };
+            seen_h.insert(h);
+            streams.push(DirectStream {
+                id,
+                label: if h >= 2160 {
+                    format!("{h}p (4K)")
+                } else {
+                    format!("{h}p")
+                },
+                height: h,
+                codec: "mpegts".to_owned(),
+                url,
+                filename: String::new(),
+                size_bytes: 0,
+                hls: true,
+            });
+            true
+        };
+
+        if let Some(ua_hls) = data.pointer("/ua/hls").and_then(Value::as_object) {
+            for (k, v) in ua_hls {
+                if k.trim().eq_ignore_ascii_case("auto") {
+                    continue;
+                }
+                let label_h = k.trim().parse::<u32>().unwrap_or(0);
+                added_hls |= add_hls(v, label_h);
+            }
+            if !added_hls
+                && let Some((_, auto_entry)) = ua_hls
+                    .iter()
+                    .find(|(k, _)| k.trim().eq_ignore_ascii_case("auto"))
+            {
+                added_hls |= add_hls(auto_entry, if data_h > 0 { data_h } else { 720 });
+            }
+        }
+        if !added_hls && let Some(u_hls) = data.pointer("/u/hls") {
+            add_hls(u_hls, if data_h > 0 { data_h } else { 720 });
+        }
     }
+
     streams.sort_by_key(|b| std::cmp::Reverse(b.height));
     if streams.is_empty() {
         return Err(HttpError::new(
             502,
-            "No direct MP4 streams available for this Rumble video",
+            "No playable streams available for this Rumble video",
         ));
     }
 
@@ -1331,7 +1404,8 @@ pub async fn resolve_rumble_video(
         .filter(|s| !s.is_empty())
         .unwrap_or(raw_url)
         .to_owned();
-    let is_live = value_as_u64(data.get("live")).is_some_and(|v| v > 0);
+    let live_flag = value_as_u64(data.get("live")).unwrap_or(0);
+    let is_live = live_flag == 2 || (live_flag > 0 && dur.is_none());
 
     Ok(DirectVideoResolution {
         id: format!("rumble:{embed_id}"),
@@ -2053,9 +2127,12 @@ mod tests {
                                 .expect("resp"))
                         }
                     });
-                    let _ = http1::Builder::new()
+                    if let Err(err) = http1::Builder::new()
                         .serve_connection(TokioIo::new(stream), svc)
-                        .await;
+                        .await
+                    {
+                        eprintln!("test server connection ended: {err}");
+                    }
                 });
             }
         });
@@ -2116,9 +2193,12 @@ mod tests {
                                 .expect("resp"))
                         }
                     });
-                    let _ = http1::Builder::new()
+                    if let Err(err) = http1::Builder::new()
                         .serve_connection(TokioIo::new(stream), svc)
-                        .await;
+                        .await
+                    {
+                        eprintln!("test server connection ended: {err}");
+                    }
                 });
             }
         });
@@ -2505,5 +2585,145 @@ esac
         assert_eq!(creators[1]["id"], "rumble:user/fallbackcreator");
         assert_eq!(creators[1]["name"], "Fallback Creator");
         assert_eq!(creators[1]["avatar"], "/thumb?u=https://sp.rmbl.ws/fb.jpg");
+    }
+
+    #[tokio::test]
+    async fn resolves_live_rumble_hls_only_embedjs_and_distinguishes_past_vod_live_flag() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let origin = format!("http://127.0.0.1:{port}");
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| async move {
+                        let path = req.uri().path();
+                        let query = req.uri().query().unwrap_or("");
+                        if path == "/embedJS/u3/" {
+                            let body = if query.contains("v=vlive123") {
+                                json!({
+                                    "title": "Rumble Live Broadcast",
+                                    "duration": 0,
+                                    "live": 2,
+                                    "h": 1081,
+                                    "author": { "name": "Live Host", "url": "https://rumble.com/c/LiveHost" },
+                                    "ua": {
+                                        "mp4": [],
+                                        "hls": {
+                                            "360": { "url": "https://cdn.rmbl.ws/live/360/chunklist_i0_DVR.m3u8", "meta": { "h": 360 } },
+                                            "720": { "url": "https://cdn.rmbl.ws/live/720/chunklist_i0_DVR.m3u8", "meta": { "h": 720 } },
+                                            "1081": { "url": "https://cdn.rmbl.ws/live/1081/chunklist_i0_DVR.m3u8", "meta": { "h": 1081 } },
+                                            "auto": { "url": "https://cdn.rmbl.ws/live/playlist.m3u8" }
+                                        }
+                                    },
+                                    "u": {
+                                        "hls": { "url": "https://cdn.rmbl.ws/live/fallback.m3u8" }
+                                    }
+                                })
+                            } else if query.contains("v=vauto456") {
+                                json!({
+                                    "title": "Rumble Live Auto Only",
+                                    "duration": 0,
+                                    "live": 1,
+                                    "h": 720,
+                                    "ua": {
+                                        "mp4": [],
+                                        "hls": {
+                                            "auto": { "url": "https://cdn.rmbl.ws/live/auto.m3u8" }
+                                        }
+                                    }
+                                })
+                            } else if query.contains("v=vuhls789") {
+                                json!({
+                                    "title": "Rumble Live u.hls Fallback",
+                                    "duration": 0,
+                                    "live": 2,
+                                    "u": {
+                                        "hls": { "url": "https://cdn.rmbl.ws/live/u_hls.m3u8" }
+                                    }
+                                })
+                            } else if query.contains("v=vpastvod") {
+                                json!({
+                                    "title": "Ended Livestream VOD",
+                                    "duration": 3600,
+                                    "live": 1,
+                                    "ua": {
+                                        "mp4": {
+                                            "720": { "url": "https://cdn.rmbl.ws/vod/720.mp4", "meta": { "h": 720, "size": 9000 } }
+                                        }
+                                    }
+                                })
+                            } else {
+                                Value::Null
+                            };
+                            return Ok::<_, std::convert::Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("content-type", "application/json")
+                                    .body(Full::new(Bytes::from(body.to_string())))
+                                    .expect("resp"),
+                            );
+                        }
+                        Ok(Response::builder()
+                            .status(StatusCode::NOT_FOUND)
+                            .body(Full::new(Bytes::new()))
+                            .expect("resp"))
+                    });
+                    if let Err(err) = http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await
+                    {
+                        eprintln!("test server connection ended: {err}");
+                    }
+                });
+            }
+        });
+
+        let live = resolve_rumble_video("https://rumble.com/embed/vlive123/", &origin, true)
+            .await
+            .expect("resolve live hls-only rumble");
+        assert!(live.is_live);
+        assert_eq!(live.duration, None);
+        assert_eq!(live.streams.len(), 3);
+        assert_eq!(live.streams[0].id, "1081p");
+        assert_eq!(live.streams[0].codec, "mpegts");
+        assert!(live.streams[0].hls);
+        assert_eq!(live.streams[1].id, "720p");
+        assert!(live.streams[1].hls);
+        assert_eq!(live.streams[2].id, "360p");
+        assert!(live.streams[2].hls);
+
+        let auto_only = resolve_rumble_video("https://rumble.com/embed/vauto456/", &origin, true)
+            .await
+            .expect("resolve auto-only hls rumble");
+        assert!(auto_only.is_live);
+        assert_eq!(auto_only.streams.len(), 1);
+        assert!(auto_only.streams[0].hls);
+        assert_eq!(
+            auto_only.streams[0].url,
+            "https://cdn.rmbl.ws/live/auto.m3u8"
+        );
+
+        let u_hls = resolve_rumble_video("https://rumble.com/embed/vuhls789/", &origin, true)
+            .await
+            .expect("resolve u.hls fallback rumble");
+        assert!(u_hls.is_live);
+        assert_eq!(u_hls.streams.len(), 1);
+        assert!(u_hls.streams[0].hls);
+        assert_eq!(u_hls.streams[0].url, "https://cdn.rmbl.ws/live/u_hls.m3u8");
+
+        let past_vod = resolve_rumble_video("https://rumble.com/embed/vpastvod/", &origin, true)
+            .await
+            .expect("resolve past livestream vod");
+        assert!(
+            !past_vod.is_live,
+            "live=1 with duration>0 is an ended VOD, not live"
+        );
+        assert_eq!(past_vod.duration, Some(3600));
+        assert!(!past_vod.streams[0].hls);
+
+        srv.abort();
     }
 }

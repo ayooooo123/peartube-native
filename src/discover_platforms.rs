@@ -297,6 +297,7 @@ pub struct DirectStream {
     pub url: String,
     pub filename: String,
     pub size_bytes: u64,
+    pub hls: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1775,6 +1776,7 @@ pub async fn resolve_odysee_video(
             url: stream_url,
             filename: format!("{claim_id}.mp4"),
             size_bytes,
+            hls: false,
         }],
         subtitles: Vec::new(),
         related,
@@ -2422,6 +2424,7 @@ pub async fn resolve_peertube_video(
             url: file_url.to_owned(),
             filename: format!("{uuid}.mp4"),
             size_bytes: value_as_u64(f.get("size")).unwrap_or(0),
+            hls: false,
         });
     }
     streams.sort_by_key(|b| std::cmp::Reverse(b.height));
