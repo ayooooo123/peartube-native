@@ -28,10 +28,11 @@ use crate::node::api::{
     CacheCleared, Cast, CastFactory, CastOptions, CastStatus, Claim, Clock, DiscoveredSource,
     EnsuredVault, Epoch, FollowedSource, Identity, LanFactory, MigrateOptions, MigrateResult,
     NodeFactory, OkResult, OpenUri, PairAcceptOptions, PairAcceptResult, PairApproveResult,
-    PairDenyResult, PairJoinOptions, PairJoinResult, PairStartOptions, PairStatus, PublicVaultSlot,
-    ReceiverStart, Reciprocity, RecoveryPhrase, Rename, Revoke, Route, Routes, Source, SourceSpec,
-    Status, Swarm, VaultRemoveSlotResult, VaultSealPendingResult, VaultSetupResult, VaultStatus,
-    VaultUnlockResult,
+    PairDenyResult, PairJoinOptions, PairJoinResult, PairStartOptions, PairStatus, PinEntry,
+    PinResult, PublicVaultSlot, ReceiverStart, Reciprocity, ReclaimLegacyStorageResult,
+    RecoveryPhrase, Rename, Revoke, Route, Routes, Source, SourceSpec, StagedCopiesResult, Status,
+    StorageBreakdownOptions, Swarm, VaultRemoveSlotResult, VaultSealPendingResult,
+    VaultSetupResult, VaultStatus, VaultUnlockResult,
 };
 use crate::protocol::{self, ParsedUri};
 use crate::suspend::{Lifecycle, Parker, Suspension};
@@ -289,6 +290,29 @@ pub struct RenameWriterRequest {
 #[serde(rename_all = "camelCase", default)]
 pub struct ClearCacheRequest {
     pub key: Option<String>,
+}
+
+/// `pin`: pins or unpins one library entry in Tier 1 ("Saved on device").
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PinRequest {
+    pub key: String,
+    pub on: Option<Value>,
+}
+
+/// `reclaimLegacyStorage`: migrates owned media out of pre-unification store folders and deletes
+/// finished folders.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ReclaimLegacyStorageRequest {
+    pub legacy_dirs: Vec<String>,
+}
+
+/// `stagedCopies`: counts or deletes verified duplicate files in `<storage>/staging`.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct StagedCopiesRequest {
+    pub drop: Option<Value>,
 }
 
 /// `setCacheMax`.
@@ -2088,12 +2112,82 @@ where
         request: ClearCacheRequest,
     ) -> Result<CacheCleared, String> {
         let node = self.current()?;
-        let cleared = node
+        let mut cleared = node
             .clear_cache(request.key.as_deref(), None)
             .await
             .map_err(|error| error.to_string())?;
+        if request.key.is_none() {
+            let api = lock(&self.shared.api).clone();
+            if let Some(api) = api {
+                let extra = api.clear_aux_cache().await;
+                cleared.reclaimed_bytes = cleared.reclaimed_bytes.saturating_add(extra);
+            }
+        }
         self.update();
         Ok(cleared)
+    }
+
+    /// `pin`: pins or unpins one entry in Tier 1 ("Saved on device").
+    pub async fn pin(&mut self, request: PinRequest) -> Result<PinResult, String> {
+        let node = self.current()?;
+        let on = request.on.as_ref().is_none_or(app_settings::js_truthy);
+        let res = node
+            .pin(&request.key, on)
+            .await
+            .map_err(|error| error.message)?;
+        self.update();
+        Ok(res)
+    }
+
+    /// `pins`: lists all pinned entries with local progress.
+    pub async fn pins(&mut self) -> Result<Vec<PinEntry>, String> {
+        let node = self.current()?;
+        Ok(node.pins().await)
+    }
+
+    /// `storageBreakdown`: read-only inspection of Corestore, core buckets, and app storage folders.
+    pub async fn storage_breakdown(&mut self) -> Result<Value, String> {
+        let node = self.current()?;
+        let opts = StorageBreakdownOptions {
+            trackers_dir: self.last_trackers_dir.clone(),
+            cast_dir: self.cast_storage.clone(),
+        };
+        Ok(node.storage_breakdown(opts).await)
+    }
+
+    /// `reclaimLegacyStorage`: copies owned media from legacy folders and deletes finished folders.
+    pub async fn reclaim_legacy_storage(
+        &mut self,
+        request: ReclaimLegacyStorageRequest,
+    ) -> Result<ReclaimLegacyStorageResult, String> {
+        let node = self.current()?;
+        let mut protect_dirs = Vec::new();
+        if let Some(cast_dir) = self.cast_storage.clone() {
+            protect_dirs.push(cast_dir);
+        }
+        let res = node
+            .reclaim_legacy_storage(request.legacy_dirs, protect_dirs)
+            .await?;
+        if res.migrated > 0 || res.removed > 0 {
+            self.update();
+        }
+        Ok(res)
+    }
+
+    /// `stagedCopies`: inspects or deletes verified duplicate files in `<storage>/staging`.
+    pub async fn staged_copies(
+        &mut self,
+        request: StagedCopiesRequest,
+    ) -> Result<Option<StagedCopiesResult>, String> {
+        let drop = request
+            .drop
+            .as_ref()
+            .is_some_and(|v| v.as_bool() == Some(true));
+        let api = lock(&self.shared.api).clone();
+        let Some(api) = api else {
+            return Ok(None);
+        };
+        api.staged_copies(drop).await
     }
 
     /// `setCacheMax`: the playback cache ceiling, applied without reopening the node.
@@ -2327,6 +2421,7 @@ pub(crate) fn idle_status() -> Status {
         blobs: String::new(),
         blob_bytes: 0,
         cached_bytes: 0,
+        pinned_bytes: None,
         cache_max_bytes: 0,
         peers: 0,
         lan_peers: 0,

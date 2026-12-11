@@ -49,6 +49,15 @@ impl Default for MigrateOptions {
     }
 }
 
+/// Per-legacy-folder migration outcome used by `reclaimLegacyStorage`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LegacyDirMigration {
+    pub dir: String,
+    pub complete: bool,
+    pub locked: u64,
+}
+
 /// What `migrateLocalLibrary` moved into the running channel.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -58,6 +67,18 @@ pub struct MigrateResult {
     pub copied: u64,
     pub skipped: u64,
     pub cleaned_sources: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dirs: Vec<LegacyDirMigration>,
+}
+
+/// Outcome of `reclaimLegacyStorage`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReclaimLegacyStorageResult {
+    pub migrated: u64,
+    pub removed: u64,
+    pub freed_bytes: u64,
+    pub kept: u64,
 }
 
 /// The running `migrateLocalLibrary` (`inflight`): a call while it runs gets its result.
@@ -133,6 +154,7 @@ async fn run_migration(shared: &Shared, opts: MigrateOptions) -> Result<MigrateR
     let mut copied = 0u64;
     let mut failures: Vec<String> = Vec::new();
     let mut any_store_unreadable = false;
+    let mut dirs: Vec<LegacyDirMigration> = Vec::new();
     if !closing(shared) {
         let legacy = legacy_dirs_needing_copy(
             shared.storage.path(),
@@ -160,10 +182,20 @@ async fn run_migration(shared: &Shared, opts: MigrateOptions) -> Result<MigrateR
                     failed_channels.extend(report.failed_channels);
                     any_store_unreadable |= report.store_unreadable;
                     failures.extend(report.failures);
+                    dirs.push(LegacyDirMigration {
+                        dir: dir.clone(),
+                        complete: report.complete,
+                        locked: report.locked,
+                    });
                 }
                 Err(error) => {
                     any_store_unreadable = true;
                     failures.push(format!("legacy folder {dir}: {error}"));
+                    dirs.push(LegacyDirMigration {
+                        dir: dir.clone(),
+                        complete: false,
+                        locked: 0,
+                    });
                 }
             }
         }
@@ -204,6 +236,7 @@ async fn run_migration(shared: &Shared, opts: MigrateOptions) -> Result<MigrateR
         copied,
         skipped,
         cleaned_sources,
+        dirs,
     })
 }
 
@@ -530,6 +563,8 @@ enum CopyOutcome {
 struct LegacyDirReport {
     copied: u64,
     skipped: u64,
+    locked: u64,
+    complete: bool,
     failures: Vec<String>,
     failed_channels: HashSet<[u8; 32]>,
     store_unreadable: bool,
@@ -621,16 +656,22 @@ async fn copy_channel_ops(
     old_store: &Corestore,
     ops: &[Value],
     existing: &mut HashSet<String>,
-) -> (u64, u64, Vec<String>) {
+) -> (u64, u64, u64, Vec<String>) {
     let mut copied = 0u64;
     let mut skipped = 0u64;
+    let mut locked = 0u64;
     let mut failures = Vec::new();
     for op in ops {
         if closing(shared) {
             break;
         }
         let fingerprint = entry_fingerprint(op);
-        if existing.contains(&fingerprint) || op.get("wrappedKey").is_some_and(js_truthy) {
+        if op.get("wrappedKey").is_some_and(js_truthy) {
+            locked += 1;
+            skipped += 1;
+            continue;
+        }
+        if existing.contains(&fingerprint) {
             skipped += 1;
             continue;
         }
@@ -643,7 +684,7 @@ async fn copy_channel_ops(
             Err(reason) => failures.push(reason),
         }
     }
-    (copied, skipped, failures)
+    (copied, skipped, locked, failures)
 }
 
 /// `migrateLegacyDir`: copies locally held public videos from a distinct legacy storage folder
@@ -665,7 +706,12 @@ async fn migrate_legacy_dir(
         && path_exists(&marker)
             .map_err(|error| format!("inspecting migration marker {}: {error}", marker.display()))?
     {
-        return Ok(LegacyDirReport::default());
+        let (locked, holds_active) = read_migration_marker(&marker);
+        return Ok(LegacyDirReport {
+            locked,
+            complete: !holds_active,
+            ..LegacyDirReport::default()
+        });
     }
     let cs_dir = legacy_dir.join("corestore");
     if !path_exists(&cs_dir)
@@ -683,8 +729,27 @@ async fn migrate_legacy_dir(
     )
     .map_err(|error| error.to_string())?;
 
+    let holds_active = parse_hex32(&primary).is_some_and(|key| {
+        let disc = hypercore::crypto::discovery_key(&key);
+        old_store
+            .store()
+            .get_infos(
+                &[disc],
+                hypercore::storage::InfoOptions {
+                    auth: false,
+                    head: true,
+                    hints: false,
+                },
+            )
+            .ok()
+            .and_then(|v| v.into_iter().next().flatten())
+            .and_then(|info| info.head)
+            .is_some_and(|head| head.length > 0)
+    });
+
     let mut copied = 0u64;
     let mut skipped = 0u64;
+    let mut locked = 0u64;
     let mut failures = Vec::new();
     let mut failed_channels = HashSet::new();
     let mut store_unreadable = false;
@@ -703,10 +768,11 @@ async fn migrate_legacy_dir(
                     ));
                     continue;
                 };
-                let (c, s, channel_failures) =
+                let (c, s, l, channel_failures) =
                     copy_channel_ops(shared, channel, &old_store, &ops, existing).await;
                 copied += c;
                 skipped += s;
+                locked += l;
                 if channel_failures.is_empty() {
                     if !closing(shared) {
                         migrated.push(key);
@@ -727,6 +793,7 @@ async fn migrate_legacy_dir(
     }
     old_store.close().await;
 
+    let mut complete = false;
     if !closing(shared) && failures.is_empty() {
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -736,6 +803,8 @@ async fn migrate_legacy_dir(
             "to": primary,
             "at": now_ms,
             "copied": copied,
+            "locked": locked,
+            "holdsActive": holds_active,
         });
         if let Ok(bytes) = serde_json::to_vec(&payload) {
             let _ = std::fs::write(&marker, bytes);
@@ -745,13 +814,121 @@ async fn migrate_legacy_dir(
                 let _ = std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(0o600));
             }
         }
+        complete = !holds_active;
     }
     Ok(LegacyDirReport {
         copied,
         skipped,
+        locked,
+        complete,
         failures,
         failed_channels,
         store_unreadable,
+    })
+}
+
+fn read_migration_marker(marker: &Path) -> (u64, bool) {
+    let Ok(raw) = std::fs::read_to_string(marker) else {
+        return (0, true);
+    };
+    let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
+        return (0, true);
+    };
+    let locked = parsed.get("locked").and_then(Value::as_u64).unwrap_or(0);
+    let holds_active = parsed
+        .get("holdsActive")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    (locked, holds_active)
+}
+
+/// Copies owned media out of pre-unification legacy store folders, then deletes each folder whose
+/// copy completed with zero private/locked entries left behind and no overlap with the active or
+/// protected folders (`reclaimLegacyStorage`).
+pub async fn reclaim_legacy_storage(
+    shared: Arc<Shared>,
+    legacy_dirs: Vec<String>,
+    protect_dirs: Vec<String>,
+) -> Result<ReclaimLegacyStorageResult, String> {
+    let res = migrate_local_library(
+        Arc::clone(&shared),
+        MigrateOptions {
+            legacy_dirs: legacy_dirs.clone(),
+            cleanup_ghosts: true,
+            force: false,
+        },
+    )
+    .await?;
+    let mut guarded: Vec<PathBuf> = Vec::new();
+    guarded.push(resolve(shared.storage.path()));
+    for dir in protect_dirs {
+        if !dir.is_empty() {
+            guarded.push(resolve(Path::new(&dir)));
+        }
+    }
+    let overlaps = |dir: &Path| {
+        guarded
+            .iter()
+            .any(|g| g == dir || g.starts_with(dir) || dir.starts_with(g))
+    };
+    let primary = shared
+        .channel
+        .get()
+        .map(|c| c.primary_key())
+        .unwrap_or_default();
+    let marker_name = format!(".migrated-to-{}", primary.get(..16).unwrap_or(&primary));
+
+    // Include already-marked legacy dirs that `legacy_dirs_needing_copy` skipped.
+    let mut candidates: Vec<LegacyDirMigration> = res.dirs;
+    let mut seen: HashSet<PathBuf> = candidates
+        .iter()
+        .map(|d| resolve(Path::new(&d.dir)))
+        .collect();
+    for raw in legacy_dirs.into_iter().filter(|s| !s.is_empty()) {
+        let dir = resolve(Path::new(&raw));
+        if !seen.insert(dir.clone()) || overlaps(&dir) {
+            continue;
+        }
+        let marker = dir.join(&marker_name);
+        if path_exists(&marker).unwrap_or(false) {
+            let (locked, holds_active) = read_migration_marker(&marker);
+            candidates.push(LegacyDirMigration {
+                dir: dir.display().to_string(),
+                complete: !holds_active,
+                locked,
+            });
+        }
+    }
+
+    let mut removed = 0u64;
+    let mut kept = 0u64;
+    let mut freed_bytes = 0u64;
+    for entry in candidates {
+        let dir = resolve(Path::new(&entry.dir));
+        let is_root = dir.parent().is_none() || dir.parent() == Some(dir.as_path());
+        if !entry.complete || entry.locked > 0 || overlaps(&dir) || is_root {
+            kept += 1;
+            continue;
+        }
+        let bytes = super::safe_dir_scan::safe_dir_stats(&dir, 12).bytes;
+        match std::fs::remove_dir_all(&dir) {
+            Ok(()) => {
+                removed += 1;
+                freed_bytes = freed_bytes.saturating_add(bytes);
+            }
+            Err(_) => {
+                kept += 1;
+            }
+        }
+    }
+    if res.migrated > 0 || removed > 0 {
+        shared.changed();
+    }
+    Ok(ReclaimLegacyStorageResult {
+        migrated: res.migrated,
+        removed,
+        freed_bytes,
+        kept,
     })
 }
 

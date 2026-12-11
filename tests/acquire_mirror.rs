@@ -1050,6 +1050,7 @@ impl Node for FakeNode {
             blobs: String::new(),
             blob_bytes: 0,
             cached_bytes: 0,
+            pinned_bytes: None,
             cache_max_bytes: 0,
             peers: 0,
             lan_peers: 0,

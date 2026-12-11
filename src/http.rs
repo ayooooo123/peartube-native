@@ -1865,7 +1865,13 @@ impl<N: Node> Api<N> {
             // A body the app cannot parse reads as `{}`: clearing is the common case.
             let body = self.read_body(req.body).await.unwrap_or(Value::Null);
             let key = body.get("key").and_then(Value::as_str);
-            let cleared = node.clear_cache(key, None).await.map_err(node_error)?;
+            let mut cleared = node.clear_cache(key, None).await.map_err(node_error)?;
+            if key.is_none()
+                && let Some(external) = &self.options.external
+            {
+                let extra = external.clear_cache().await;
+                cleared.reclaimed_bytes = cleared.reclaimed_bytes.saturating_add(extra);
+            }
             return Ok(Some(value(cleared)?));
         }
         if *method == Method::POST && path == "/v1/acquire" {

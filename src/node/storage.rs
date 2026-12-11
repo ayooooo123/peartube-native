@@ -8,10 +8,97 @@
 use std::path::{Path, PathBuf};
 
 use corestore::Corestore;
+use hypercore::bitfield::BITS_PER_PAGE;
+use hypercore::storage::Store;
 
 use super::api::StoreSuspension;
 
 use super::blobs::BlobsError;
+
+/// Version of the `hypercore-storage` row layout readable without migration.
+pub const STORE_VERSION: u64 = 2;
+
+/// Non-migrating, read-only stats for a single Hypercore in RocksDB/TinyRocks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CoreStats {
+    pub length: u64,
+    pub byte_length: u64,
+    pub blocks: u64,
+}
+
+fn flat_full_roots(length: u64) -> Vec<u64> {
+    let mut roots = Vec::new();
+    let mut rem = length;
+    let mut offset = 0u64;
+    while rem > 0 {
+        let mut factor = 1u64;
+        while factor.saturating_mul(2) <= rem {
+            factor *= 2;
+        }
+        roots.push(offset + factor - 1);
+        offset += 2 * factor;
+        rem -= factor;
+    }
+    roots
+}
+
+fn count_bitfield_page_bits(page: &[u8], page_index: u64, total_length: u64) -> u64 {
+    let Some(start_bit) = page_index.checked_mul(BITS_PER_PAGE) else {
+        return 0;
+    };
+    if start_bit >= total_length {
+        return 0;
+    }
+    let max_bits = ((page.len() as u64) * 8).min(total_length - start_bit);
+    let full_bytes = (max_bits >> 3) as usize;
+    let mut count = 0u64;
+    for &byte in page.iter().take(full_bytes) {
+        count += u64::from(byte.count_ones());
+    }
+    let rem_bits = (max_bits & 7) as u32;
+    if rem_bits > 0
+        && let Some(&byte) = page.get(full_bytes)
+    {
+        let mask = ((1u16 << rem_bits) - 1) as u8;
+        count += u64::from((byte & mask).count_ones());
+    }
+    count
+}
+
+/// Reads length, byte length and local block count directly from `hypercore-storage`
+/// without opening a `Corestore` session (zero `store.watch`, replication, or ghost-core side effects).
+pub fn read_core_stats_from_store(store: &Store, discovery_key: &[u8; 32]) -> Option<CoreStats> {
+    if store.is_closed() {
+        return None;
+    }
+    let handle = store.resume_core(discovery_key).ok()??;
+    let head = handle.get_head().ok()?;
+    let length = head.map_or(0, |h| h.length);
+    if length == 0 {
+        return Some(CoreStats::default());
+    }
+    let root_indices = flat_full_roots(length);
+    let roots = handle.get_tree_nodes(&root_indices).ok()?;
+    let mut byte_length = 0u64;
+    for root in roots {
+        let node = root?;
+        byte_length = byte_length.saturating_add(node.size);
+    }
+    let max_pages = length.div_ceil(BITS_PER_PAGE);
+    let pages = handle.bitfield_pages().ok()?;
+    let mut blocks = 0u64;
+    for (page_index, page) in pages {
+        if page_index >= max_pages {
+            break;
+        }
+        blocks = blocks.saturating_add(count_bitfield_page_bits(&page, page_index, length));
+    }
+    Some(CoreStats {
+        length,
+        byte_length,
+        blocks,
+    })
+}
 
 /// Where the Corestore lives.
 pub struct Storage {
@@ -72,6 +159,11 @@ impl Storage {
     /// `blobGarbageCollectionPolicy: 1` (a full wipe with no live blobs left), else policy 2.
     pub fn compact(&self, relocate_blobs: bool) {
         let _ = self.store.store().compact(relocate_blobs);
+    }
+
+    /// Non-migrating read-only core stats directly from `hypercore-storage`.
+    pub fn read_core_stats(&self, discovery_key: &[u8; 32]) -> Option<CoreStats> {
+        read_core_stats_from_store(self.store.store(), discovery_key)
     }
 }
 

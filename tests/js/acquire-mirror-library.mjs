@@ -34,7 +34,8 @@ for (const [from, to] of Object.entries({
   "'./providers/rumble.js'": app('src/providers/rumble.js'),
   "'./hiverelay.js'": plant,
   "'./traffic.js'": plant,
-  "'./art.js'": plant
+  "'./art.js'": plant,
+  "'#logger'": plant
 })) {
   if (!source.includes(`from ${from}`)) throw new Error(`unstubbed import ${from}`)
   source = source.split(`from ${from}`).join(`from ${to}`)

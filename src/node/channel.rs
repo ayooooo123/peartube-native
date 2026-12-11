@@ -481,6 +481,45 @@ impl Handlers for ChannelHandlers {
     }
 }
 
+pub(crate) async fn collect_autobee_discs(bee: &Arc<Autobee>, out: &mut HashSet<[u8; 32]>) {
+    out.insert(hypercore::crypto::discovery_key(&bee.key));
+    out.insert(*bee.bootstrap.discovery_key());
+    out.insert(*bee.local.discovery_key());
+    {
+        let system = bee.system.lock().await;
+        out.insert(hypercore::crypto::discovery_key(&system.bee.key()));
+        if let Ok(cores) = system.bee.cores(false).await {
+            for key in cores {
+                out.insert(hypercore::crypto::discovery_key(&key));
+            }
+        }
+    }
+    out.insert(hypercore::crypto::discovery_key(&bee.view.view().key()));
+    if let Ok(cores) = bee.view.view().cores(false).await {
+        for key in cores {
+            out.insert(hypercore::crypto::discovery_key(&key));
+        }
+    }
+    out.insert(hypercore::crypto::discovery_key(
+        &bee.working_view.view().key(),
+    ));
+    if let Ok(cores) = bee.working_view.view().cores(false).await {
+        for key in cores {
+            out.insert(hypercore::crypto::discovery_key(&key));
+        }
+    }
+    let writers = bee.writers.lock().await;
+    for key in writers.keys() {
+        out.insert(hypercore::crypto::discovery_key(&key));
+        if let Some(writer) = writers.get(&key) {
+            out.insert(*writer.core.discovery_key());
+        }
+    }
+    for key in writers.pending.as_slice() {
+        out.insert(hypercore::crypto::discovery_key(key));
+    }
+}
+
 /// `readChannelAnnounces(store, nsName, keyHex)`: opens another channel of this store from disk,
 /// read-only, and returns the announces in its view.
 pub async fn read_channel_announces(
@@ -614,6 +653,20 @@ impl Channel {
     /// channel's apply hook.
     pub fn landings(&self) -> Arc<Landings> {
         self.landings.clone()
+    }
+
+    /// Discovery keys of the channel's own Autobee, writer, and landed cores (never volunteer cache).
+    pub async fn known_system_discs(&self) -> HashSet<[u8; 32]> {
+        let mut discs = HashSet::new();
+        discs.insert(hypercore::crypto::discovery_key(&self.primary_buf));
+        collect_autobee_discs(&self.auto, &mut discs).await;
+        for session in lock(&self.writer_cores).values() {
+            discs.insert(*session.discovery_key());
+        }
+        for key in lock(&self.landings.open).keys() {
+            discs.insert(hypercore::crypto::discovery_key(key));
+        }
+        discs
     }
 
     /// Installs the vault-backed authority once identity exists.

@@ -839,6 +839,38 @@ impl Sources {
         Removed { removed: true }
     }
 
+    /// Discovery keys of all followed source Autobees and their writer/view cores.
+    pub async fn known_system_discs(&self) -> HashSet<[u8; 32]> {
+        let records: Vec<Arc<SourceRecord>> = lock(&self.records).values().cloned().collect();
+        let mut discs = HashSet::new();
+        for record in records {
+            if let Some(key) = parse_hex32(&record.key) {
+                discs.insert(hypercore::crypto::discovery_key(&key));
+            }
+            let bee = lock(&record.bee).clone();
+            if let Some(bee) = bee {
+                super::channel::collect_autobee_discs(&bee, &mut discs).await;
+            }
+        }
+        discs
+    }
+
+    /// Blob core public keys referenced by cached entries across followed sources.
+    pub fn active_blob_keys(&self) -> HashSet<[u8; 32]> {
+        let records: Vec<Arc<SourceRecord>> = lock(&self.records).values().cloned().collect();
+        let mut out = HashSet::new();
+        for record in records {
+            for item in &lock(&record.cache).entries {
+                if let Some(blobs) = item.entry.get("blobs").and_then(Value::as_str)
+                    && let Some(key) = parse_hex32(blobs)
+                {
+                    out.insert(key);
+                }
+            }
+        }
+        out
+    }
+
     /// `listSources()`.
     pub fn list(&self, primary: Option<Source>) -> Vec<Source> {
         let mut list = Vec::new();

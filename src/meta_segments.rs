@@ -1330,6 +1330,22 @@ impl SegmentsDiskCache {
         }
     }
 
+    /// Deletes every cached segments record file and resets the LRU index, returning bytes freed.
+    pub fn clear(&self) -> u64 {
+        let items: Vec<(String, usize)> = {
+            let mut st = lock(&self.state);
+            st.total_bytes = 0;
+            st.order.drain(..).collect()
+        };
+        let mut freed = 0u64;
+        for (hash, size) in items {
+            if fs::remove_file(self.entry_path(&hash)).is_ok() {
+                freed = freed.saturating_add(size as u64);
+            }
+        }
+        freed
+    }
+
     fn key_hash(cache_key: &str) -> Option<String> {
         art_hash_hex(cache_key.as_bytes()).ok()
     }

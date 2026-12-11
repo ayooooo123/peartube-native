@@ -379,6 +379,20 @@ impl MetaStore {
         self.caches.limits()
     }
 
+    /// Clears all metadata disk caches (artwork, cards, details, segments, and any legacy
+    /// `art-cache` folder) and returns total bytes reclaimed on disk.
+    pub fn clear_caches(&self) -> u64 {
+        let mut freed = self
+            .caches
+            .clear_caches()
+            .saturating_add(self.segments_cache.clear());
+        freed = freed.saturating_add(super::safe_dir_scan::purge_dir_contents_safe(
+            &self.deps.storage_dir.join("art-cache"),
+            8,
+        ));
+        freed
+    }
+
     pub fn segments_cache(&self) -> &Arc<SegmentsDiskCache> {
         &self.segments_cache
     }

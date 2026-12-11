@@ -36,17 +36,20 @@ use bytes::{Bytes, BytesMut};
 use corestore::{Corestore, GetOptions as StoreGetOptions};
 use hyperbee::{Bee, RangeOptions};
 use hyperblobs::{BlobId, Blobs as Hyperblobs};
+use hypercore::storage::InfoOptions;
 use hypercore::{CoreError, CoreEvent, GetOptions, RequestBag, Session};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
 use crate::mnemonic::{unwrap_video_key, wrap_video_key};
 use crate::node::PutSource;
 use crate::node::api::{
-    Announce, Blob, CacheCeiling, CacheCleared, EntryHealth, Published, PutMeta, RechunkResult,
-    StorageGc, SyncResult,
+    Announce, Blob, CacheCeiling, CacheCleared, CodedError, EntryHealth, PinEntry, PinResult,
+    Published, PutMeta, RechunkResult, StorageGc, SyncResult,
 };
 use crate::node::hash_state::{SHA256_STATE_BYTES, Sha256State, base64_decode};
+use crate::node::storage::{STORE_VERSION, read_core_stats_from_store};
 use crate::protocol::{
     BLOB_BLOCK_SIZE, BlobSize, clean_text, decode_op, format_watch_uri, is_hex64,
     is_system_view_key, is_uniform_512,
@@ -58,6 +61,17 @@ const CACHE_DISK_RESERVE: u64 = 2 * 1024 * 1024 * 1024;
 /// While streaming below `limit + EMERGENCY_DISK_HEADROOM`, range tombstones still bound logical
 /// cache usage and compaction runs automatically once playback goes idle.
 const EMERGENCY_DISK_HEADROOM: u64 = 2 * 1024 * 1024 * 1024;
+/// Minimum average block size for an unnamed read-only core to be adopted as volunteer media cache.
+/// Small-block cores (index/log data) stay untouched.
+const ORPHAN_MIN_AVG_BLOCK: u64 = 32 * 1024;
+/// Maximum concurrent Tier-1 pin download tasks.
+const PIN_CONCURRENCY: usize = 3;
+/// Wait for a peer before retrying a pin download.
+const PIN_PEER_WAIT: Duration = Duration::from_secs(30);
+/// Abort a stalled pin range download after no progress for this long.
+const PIN_STALL_MS: u64 = 120_000;
+/// Retry delay when a pin download cannot finish yet.
+const PIN_RETRY_DELAY: Duration = Duration::from_secs(60);
 /// Cached blob spans remembered per core before the slice cache is dropped.
 const MAX_SLICES: usize = 512;
 /// Warm read-ahead ranges kept at once (JS: 8, oldest dropped).
@@ -264,6 +278,100 @@ pub trait BlobHost: Send + Sync {
     fn register_channel_blob_key(&self, _key: [u8; 32]) {}
     /// Registers an opened blob core under `watch:<hex>` plus its known scopes.
     fn register_blob_core(&self, _core: &hypercore::Core, _key: [u8; 32]) {}
+    /// Discovery keys of known channel/system cores (excluded from volunteer cache adoption).
+    fn known_system_discs(&self) -> SendFuture<'_, HashSet<[u8; 32]>> {
+        Box::pin(async { HashSet::new() })
+    }
+    /// Replication scope ids registered for `disc` (search/meta scopes stay out of volunteer cache).
+    fn scopes_for_discovery(&self, _disc: &[u8; 32]) -> Vec<String> {
+        Vec::new()
+    }
+}
+
+/// Diagnostic stats from the last `adopt_orphan_cores` scan (reported by `storageBreakdown`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrphanScanStats {
+    pub at: u64,
+    pub force: bool,
+    pub cores: u64,
+    pub named: u64,
+    pub old_version: u64,
+    pub no_info: u64,
+    pub authored: u64,
+    pub empty: u64,
+    pub tracked: u64,
+    pub system: u64,
+    pub scoped: u64,
+    pub no_stats: u64,
+    pub small_blocks: u64,
+    pub adopted: u64,
+}
+
+struct OrphanMeta {
+    named: bool,
+    version: u64,
+    key: Option<[u8; 32]>,
+    writable: bool,
+    length: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PinBlob {
+    block_offset: u64,
+    block_length: u64,
+    #[serde(default)]
+    byte_length: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PinRecord {
+    key: String,
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    title: String,
+    blobs: String,
+    blob: PinBlob,
+    #[serde(default)]
+    size: u64,
+    #[serde(default)]
+    channel: String,
+    #[serde(default)]
+    at: u64,
+}
+
+#[derive(Default)]
+struct PinState {
+    by_key: HashMap<String, PinRecord>,
+    by_blob: HashMap<[u8; 32], HashSet<String>>,
+    queue: Vec<String>,
+    jobs: HashMap<String, tokio::task::JoinHandle<()>>,
+    retry_scheduled: bool,
+}
+
+impl PinState {
+    fn index(&mut self, key: &str, blob_key: [u8; 32]) {
+        self.by_blob
+            .entry(blob_key)
+            .or_default()
+            .insert(key.to_owned());
+    }
+
+    fn unindex(&mut self, key: &str, blob_key: [u8; 32]) {
+        let empty = match self.by_blob.get_mut(&blob_key) {
+            Some(set) => {
+                set.remove(key);
+                set.is_empty()
+            }
+            None => false,
+        };
+        if empty {
+            self.by_blob.remove(&blob_key);
+        }
+    }
 }
 
 /// How the storage engine should compact. The engine maps this to RocksDB exactly as the JS
@@ -523,6 +631,10 @@ struct Inner<C: ChannelView, S: ContentSwarm, H: BlobHost> {
     /// last connection. Only their `peartube/bulk-busy` claims count.
     source_peers: Mutex<HashSet<[u8; 32]>>,
     kept: Mutex<Vec<[u8; 32]>>,
+    pins: Mutex<PinState>,
+    hex_gates: Mutex<HashMap<[u8; 32], Weak<tokio::sync::Mutex<()>>>>,
+    clearing_hex: Mutex<HashSet<[u8; 32]>>,
+    pending_keep: Mutex<HashSet<[u8; 32]>>,
     meters: Mutex<Vec<([u8; 32], Meter)>>,
     alternates: Mutex<Vec<(String, Vec<CopyMember>)>>,
     failovers: Mutex<HashMap<String, CopyMember>>,
@@ -536,6 +648,9 @@ struct Inner<C: ChannelView, S: ContentSwarm, H: BlobHost> {
     media_streams: Mutex<Option<Arc<dyn BlobStreams>>>,
     gc_queue: tokio::sync::Mutex<()>,
     ceiling_pass: tokio::sync::Mutex<()>,
+    lru_hydration: tokio::sync::Mutex<()>,
+    orphan_scan_done: AtomicBool,
+    orphan_scan_stats: Mutex<Option<OrphanScanStats>>,
     pending_gc: AtomicBool,
     lru_pending: AtomicBool,
     last_http_view_at: AtomicU64,
@@ -611,6 +726,10 @@ where
             block_counts: Mutex::new(HashMap::new()),
             source_peers: Mutex::new(HashSet::new()),
             kept: Mutex::new(Vec::new()),
+            pins: Mutex::new(PinState::default()),
+            hex_gates: Mutex::new(HashMap::new()),
+            clearing_hex: Mutex::new(HashSet::new()),
+            pending_keep: Mutex::new(HashSet::new()),
             meters: Mutex::new(Vec::new()),
             alternates: Mutex::new(Vec::new()),
             failovers: Mutex::new(HashMap::new()),
@@ -624,6 +743,9 @@ where
             media_streams: Mutex::new(None),
             gc_queue: tokio::sync::Mutex::new(()),
             ceiling_pass: tokio::sync::Mutex::new(()),
+            lru_hydration: tokio::sync::Mutex::new(()),
+            orphan_scan_done: AtomicBool::new(false),
+            orphan_scan_stats: Mutex::new(None),
             pending_gc: AtomicBool::new(false),
             lru_pending: AtomicBool::new(false),
             last_http_view_at: AtomicU64::new(0),
@@ -646,7 +768,9 @@ where
         }
         blobs.load_lru();
         blobs.load_kept();
+        blobs.load_pins();
         blobs.hydrate_owned().await?;
+        let _ = blobs.hydrate_cached_lru().await;
         Ok(blobs)
     }
 
@@ -673,8 +797,84 @@ where
     pub fn is_owned_blob(&self, key: &[u8; 32]) -> bool {
         self.inner.slot_set.contains(key) || lock(&self.inner.ledger).owned.contains_key(key)
     }
+
     pub fn is_kept(&self, key: &[u8; 32]) -> bool {
         lock(&self.inner.kept).contains(key)
+    }
+
+    pub fn is_pinned_key(&self, key: &str) -> bool {
+        lock(&self.inner.pins).by_key.contains_key(key)
+    }
+
+    pub fn is_pinned_blob(&self, key: &[u8; 32]) -> bool {
+        lock(&self.inner.pins).by_blob.contains_key(key)
+    }
+
+    /// Protected from volunteer cache eviction and `clearCache`: kept copy or user pin.
+    pub fn is_held(&self, key: &[u8; 32]) -> bool {
+        self.is_kept(key) || self.is_pinned_blob(key)
+    }
+
+    pub fn kept_keys(&self) -> HashSet<[u8; 32]> {
+        lock(&self.inner.kept).iter().copied().collect()
+    }
+
+    pub fn pinned_blob_keys(&self) -> HashSet<[u8; 32]> {
+        lock(&self.inner.pins).by_blob.keys().copied().collect()
+    }
+
+    pub fn last_used_keys(&self) -> HashSet<[u8; 32]> {
+        lock(&self.inner.ledger).last_used.keys().copied().collect()
+    }
+
+    pub fn orphan_scan_stats(&self) -> Option<OrphanScanStats> {
+        lock(&self.inner.orphan_scan_stats).clone()
+    }
+
+    /// Open non-slot blob cores' `(local_bytes, signed_bytes)` for read-only breakdown.
+    pub fn open_blob_bytes(&self) -> HashMap<[u8; 32], (u64, u64)> {
+        let cores = lock(&self.inner.cores);
+        let mut out = HashMap::new();
+        for (key, entry) in &cores.map {
+            if self.inner.slot_set.contains(key)
+                || entry.session.is_closed()
+                || entry.session.length() == 0
+            {
+                continue;
+            }
+            let len = entry.session.length();
+            let byte_len = entry.session.byte_length();
+            let blocks = self.local_blocks(key);
+            let local = if blocks > 0 {
+                byte_len.min(scaled(blocks, len, byte_len))
+            } else {
+                0
+            };
+            out.insert(*key, (local, byte_len));
+        }
+        out
+    }
+
+    /// Shared slot cores' `(local_bytes, signed_bytes)` for read-only breakdown.
+    pub fn slot_bytes(&self) -> HashMap<[u8; 32], (u64, u64)> {
+        let mut out = HashMap::new();
+        for slot in &self.inner.slots {
+            if slot.session.is_closed() || slot.session.length() == 0 {
+                continue;
+            }
+            let len = slot.session.length();
+            let byte_len = slot.session.byte_length();
+            let blocks = self.local_blocks(&slot.key);
+            let local = if blocks >= len {
+                byte_len
+            } else if blocks > 0 {
+                scaled(blocks, len, byte_len)
+            } else {
+                0
+            };
+            out.insert(slot.key, (local, byte_len));
+        }
+        out
     }
 
     pub fn keep_copy(&self, hex_key: &str, on: bool) {
@@ -684,22 +884,23 @@ where
         let Some(key) = parse_hex32(hex_key) else {
             return;
         };
-        let payload = {
-            let mut kept = lock(&self.inner.kept);
-            let has = kept.contains(&key);
-            if has == on {
-                return;
-            }
-            if on {
-                kept.push(key);
-            } else {
-                kept.retain(|k| *k != key);
-            }
-            let list: Vec<Value> = kept.iter().map(|k| Value::String(hex(k))).collect();
-            Value::Array(list).to_string()
-        };
+        let mut kept = lock(&self.inner.kept);
+        let has = kept.contains(&key);
+        if has == on {
+            return;
+        }
+        let mut next = kept.clone();
+        if on {
+            next.push(key);
+        } else {
+            next.retain(|k| *k != key);
+        }
+        let list: Vec<Value> = next.iter().map(|k| Value::String(hex(k))).collect();
+        let payload = Value::Array(list).to_string();
         let path = self.inner.storage.join("kept-copies.json");
-        write_private(&path, payload.as_bytes());
+        if write_private_atomic(&path, payload.as_bytes()).is_ok() {
+            *kept = next;
+        }
     }
 
     fn load_kept(&self) {
@@ -719,6 +920,745 @@ where
                 kept.push(key);
             }
         }
+    }
+
+    fn load_pins(&self) {
+        let path = self.inner.storage.join("pins.json");
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return;
+        };
+        let Ok(list) = serde_json::from_str::<Vec<PinRecord>>(&text) else {
+            return;
+        };
+        let mut pins = lock(&self.inner.pins);
+        for record in list {
+            if record.key.is_empty() || !is_hex64(&record.blobs) {
+                continue;
+            }
+            let Some(blob_key) = parse_hex32(&record.blobs) else {
+                continue;
+            };
+            pins.index(&record.key, blob_key);
+            pins.by_key.insert(record.key.clone(), record);
+        }
+    }
+
+    fn commit_pin(&self, key: &str, next_record: Option<PinRecord>) -> Result<(), std::io::Error> {
+        let mut pins = lock(&self.inner.pins);
+        let mut next_values: Vec<&PinRecord> = pins
+            .by_key
+            .iter()
+            .filter(|(k, _)| k.as_str() != key)
+            .map(|(_, v)| v)
+            .collect();
+        if let Some(ref record) = next_record {
+            next_values.push(record);
+        }
+        let payload = serde_json::to_vec(&next_values).map_err(std::io::Error::other)?;
+        let path = self.inner.storage.join("pins.json");
+        write_private_atomic(&path, &payload)?;
+        if let Some(prev) = pins.by_key.remove(key)
+            && let Some(prev_blob) = parse_hex32(&prev.blobs)
+        {
+            pins.unindex(key, prev_blob);
+        }
+        if let Some(record) = next_record {
+            if let Some(blob_key) = parse_hex32(&record.blobs) {
+                pins.index(&record.key, blob_key);
+            }
+            pins.by_key.insert(key.to_owned(), record);
+        }
+        Ok(())
+    }
+
+    /// Total local bytes of non-owned pinned and kept copies ("Saved on device").
+    pub fn held_total_bytes(&self) -> u64 {
+        let mut held_keys: HashSet<[u8; 32]> = lock(&self.inner.kept).iter().copied().collect();
+        held_keys.extend(lock(&self.inner.pins).by_blob.keys().copied());
+        let cores = lock(&self.inner.cores);
+        let ledger = lock(&self.inner.ledger);
+        let mut total = 0u64;
+        for key in held_keys {
+            if self.inner.slot_set.contains(&key) || ledger.owned.contains_key(&key) {
+                continue;
+            }
+            if let Some(entry) = cores.map.get(&key)
+                && !entry.session.is_closed()
+                && entry.session.length() > 0
+                && entry.session.byte_length() > 0
+            {
+                let blocks = self.local_blocks(&key);
+                if blocks > 0 {
+                    total = total.saturating_add(entry.session.byte_length().min(scaled(
+                        blocks,
+                        entry.session.length(),
+                        entry.session.byte_length(),
+                    )));
+                }
+                continue;
+            }
+            if let Some(meta) = ledger.cached.get(&key)
+                && meta.blocks > 0
+                && meta.length > 0
+                && meta.byte_length > 0
+            {
+                total = total.saturating_add(meta.byte_length.min(scaled(
+                    meta.blocks,
+                    meta.length,
+                    meta.byte_length,
+                )));
+            }
+        }
+        total
+    }
+
+    fn queue_pin_download(&self, key: &str) {
+        if self.inner.host.closing() {
+            return;
+        }
+        {
+            let mut pins = lock(&self.inner.pins);
+            if pins.jobs.contains_key(key) || pins.queue.iter().any(|k| k == key) {
+                return;
+            }
+            pins.queue.push(key.to_owned());
+        }
+        self.pump_pins();
+    }
+
+    fn retry_pin_later(&self, key: String) {
+        if self.inner.host.closing() {
+            return;
+        }
+        let schedule = {
+            let mut pins = lock(&self.inner.pins);
+            if !pins.by_key.contains_key(&key) {
+                return;
+            }
+            if !pins.queue.contains(&key) {
+                pins.queue.push(key);
+            }
+            if pins.retry_scheduled {
+                false
+            } else {
+                pins.retry_scheduled = true;
+                true
+            }
+        };
+        if !schedule {
+            return;
+        }
+        let blobs = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(PIN_RETRY_DELAY).await;
+            lock(&blobs.inner.pins).retry_scheduled = false;
+            blobs.pump_pins();
+        });
+    }
+
+    fn pump_pins(&self) {
+        while !self.inner.host.closing() {
+            let next = {
+                let mut pins = lock(&self.inner.pins);
+                if pins.jobs.len() >= PIN_CONCURRENCY || pins.queue.is_empty() {
+                    break;
+                }
+                let key = pins.queue.remove(0);
+                pins.by_key.get(&key).cloned().map(|rec| (key, rec))
+            };
+            let Some((key, record)) = next else {
+                continue;
+            };
+            let Some(blob_key) = parse_hex32(&record.blobs) else {
+                continue;
+            };
+            if self.is_owned_blob(&blob_key) {
+                continue;
+            }
+            let blobs = self.clone();
+            let job_key = key.clone();
+            let handle = tokio::spawn(async move {
+                let done = blobs.run_pin_download(&record, blob_key).await;
+                lock(&blobs.inner.pins).jobs.remove(&job_key);
+                if !done && !blobs.inner.host.closing() {
+                    blobs.retry_pin_later(job_key);
+                }
+                blobs.pump_pins();
+            });
+            lock(&self.inner.pins).jobs.insert(key, handle);
+        }
+    }
+
+    async fn run_pin_download(&self, record: &PinRecord, blob_key: [u8; 32]) -> bool {
+        let start = record.blob.block_offset;
+        let len = record.blob.block_length;
+        if len == 0 {
+            return true;
+        }
+        let Some(end) = start.checked_add(len) else {
+            return true;
+        };
+        let owned = self.is_owned_blob(&blob_key);
+        let holds = self.holds_all(&blob_key);
+        self.inner.swarm.want(blob_key, owned, holds);
+        let Ok(core) = self.blob_core(&blob_key).await else {
+            return false;
+        };
+        if self.inner.host.closing() {
+            return true;
+        }
+        if core.length() >= end && core.count_local(start, end) >= len {
+            return true;
+        }
+        if core.core().peer_count() == 0 {
+            let ch = (!record.channel.is_empty()).then_some(record.channel.as_str());
+            self.inner.swarm.refresh_overlay(ch);
+            if !Self::wait_for_peer(&core, PIN_PEER_WAIT).await {
+                return false;
+            }
+        }
+        if self.inner.host.closing() {
+            return true;
+        }
+        let bag = RequestBag::new();
+        let download = core.download_with_bag(start, Some(end), true, bag.clone());
+        let stall_budget = Duration::from_millis(PIN_STALL_MS);
+        let ok = match tokio::time::timeout(stall_budget, download).await {
+            Ok(Ok(done)) => done,
+            _ => {
+                bag.destroy("pin download stalled");
+                false
+            }
+        };
+        if ok {
+            self.sync_block_counter(&core).await;
+            self.record_cached(
+                blob_key,
+                core.length(),
+                core.byte_length(),
+                self.local_blocks(&blob_key),
+            );
+            if self.cache_max_bytes() == 0 && self.disk_below_reserve() {
+                self.schedule_ceiling(None);
+            }
+            self.inner.host.update();
+        }
+        ok
+    }
+
+    fn stop_pin_download(&self, key: &str) {
+        let handle = {
+            let mut pins = lock(&self.inner.pins);
+            pins.queue.retain(|k| k != key);
+            pins.jobs.remove(key)
+        };
+        if let Some(handle) = handle {
+            handle.abort();
+        }
+    }
+
+    /// Cancels every active pin download job on node close.
+    pub fn stop_all_pin_downloads(&self) {
+        let handles: Vec<tokio::task::JoinHandle<()>> = {
+            let mut pins = lock(&self.inner.pins);
+            pins.queue.clear();
+            pins.jobs.drain().map(|(_, h)| h).collect()
+        };
+        for handle in handles {
+            handle.abort();
+        }
+    }
+
+    /// `pin(key, on)`: pins an entry into Tier 1 ("Saved on device") or unpins it back to cache.
+    pub async fn pin(&self, key: &str, on: bool) -> Result<PinResult, CodedError> {
+        if key.is_empty() {
+            return Err(CodedError::new("key required"));
+        }
+        if !on {
+            let prev = lock(&self.inner.pins).by_key.get(key).cloned();
+            let Some(prev) = prev else {
+                return Ok(PinResult { pinned: false });
+            };
+            self.commit_pin(key, None)
+                .map_err(|e| CodedError::new(e.to_string()))?;
+            self.stop_pin_download(key);
+            if let Some(blob_key) = parse_hex32(&prev.blobs)
+                && !self.is_held(&blob_key)
+            {
+                self.touch_cached(Some(blob_key));
+            }
+            self.inner.host.update();
+            self.schedule_ceiling(None);
+            return Ok(PinResult { pinned: false });
+        }
+        let Some(entry) = self.inner.host.find_announce(key).await else {
+            return Err(CodedError {
+                message: "This item is not in your library any more".to_owned(),
+                code: None,
+                status: 404,
+            });
+        };
+        let Some(blob_key) = parse_hex32(&entry.blobs) else {
+            return Err(CodedError {
+                message: "This item is not in your library any more".to_owned(),
+                code: None,
+                status: 404,
+            });
+        };
+        if !self.is_owned_blob(&blob_key) && !self.is_pinned_key(key) {
+            let open = self.open_core(&blob_key);
+            let have = self.entry_cached_bytes(open.as_ref(), &entry).await;
+            let need = entry.size.saturating_sub(have);
+            if let Some(floor) = self.cache_floor_bytes() {
+                let room = floor.saturating_add(self.cached_total_bytes().await);
+                if need > room {
+                    return Err(CodedError {
+                        message: "Not enough free space to keep this on device".to_owned(),
+                        code: None,
+                        status: 507,
+                    });
+                }
+            }
+        }
+        let existing_at = lock(&self.inner.pins).by_key.get(key).map(|p| p.at);
+        let channel = entry
+            .extra
+            .get("channel")
+            .and_then(Value::as_str)
+            .filter(|s| is_hex64(s))
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        let record = PinRecord {
+            key: key.to_owned(),
+            id: entry.id.clone(),
+            title: clean_text(Some(&entry.title), &entry.id),
+            blobs: entry.blobs.clone(),
+            blob: PinBlob {
+                block_offset: entry.blob.block_offset,
+                block_length: entry.blob.block_length,
+                byte_length: entry.blob.byte_length,
+            },
+            size: entry.size,
+            channel,
+            at: existing_at.unwrap_or_else(|| self.inner.host.now_ms()),
+        };
+        self.commit_pin(key, Some(record))
+            .map_err(|e| CodedError::new(e.to_string()))?;
+        self.queue_pin_download(key);
+        self.inner.host.update();
+        Ok(PinResult { pinned: true })
+    }
+
+    /// `pins()`: lists all pinned downloads with local byte progress, newest first.
+    pub async fn list_pins(&self) -> Vec<PinEntry> {
+        let records: Vec<PinRecord> = lock(&self.inner.pins).by_key.values().cloned().collect();
+        let mut out = Vec::with_capacity(records.len());
+        for rec in records {
+            let local_bytes = if let Some(blob_key) = parse_hex32(&rec.blobs) {
+                if self.is_owned_blob(&blob_key) {
+                    rec.size
+                } else {
+                    let open = self.open_core(&blob_key);
+                    let synth = Announce {
+                        kind: "announce".into(),
+                        id: rec.id.clone(),
+                        title: rec.title.clone(),
+                        size: rec.size,
+                        sha256: String::new(),
+                        blobs: rec.blobs.clone(),
+                        blob: Blob {
+                            block_offset: rec.blob.block_offset,
+                            block_length: rec.blob.block_length,
+                            byte_offset: 0,
+                            byte_length: rec.blob.byte_length,
+                            extra: Map::new(),
+                        },
+                        music: None,
+                        epoch: None,
+                        wrapped_key: None,
+                        extra: Map::new(),
+                    };
+                    self.entry_cached_bytes(open.as_ref(), &synth).await
+                }
+            } else {
+                0
+            };
+            out.push(PinEntry {
+                key: rec.key,
+                id: rec.id,
+                title: rec.title,
+                size: rec.size,
+                local_bytes,
+                at: rec.at,
+            });
+        }
+        out.sort_by_key(|a| std::cmp::Reverse(a.at));
+        out
+    }
+
+    /// Resumes incomplete pins on boot and follows republished entries to their new blob core.
+    pub async fn resume_pins(&self) {
+        let records: Vec<PinRecord> = lock(&self.inner.pins).by_key.values().cloned().collect();
+        for rec in records {
+            if self.inner.host.closing() || !self.is_pinned_key(&rec.key) {
+                continue;
+            }
+            if let Some(entry) = self.inner.host.find_announce(&rec.key).await
+                && is_hex64(&entry.blobs)
+                && entry.blobs != rec.blobs
+            {
+                let old_blob = parse_hex32(&rec.blobs);
+                let updated = PinRecord {
+                    blobs: entry.blobs.clone(),
+                    blob: PinBlob {
+                        block_offset: entry.blob.block_offset,
+                        block_length: entry.blob.block_length,
+                        byte_length: entry.blob.byte_length,
+                    },
+                    size: entry.size,
+                    ..rec.clone()
+                };
+                if self.commit_pin(&rec.key, Some(updated)).is_ok()
+                    && let Some(old) = old_blob
+                    && !self.is_held(&old)
+                {
+                    self.touch_cached(Some(old));
+                }
+            }
+            self.queue_pin_download(&rec.key);
+        }
+    }
+
+    fn hex_gate(&self, key: [u8; 32]) -> Arc<tokio::sync::Mutex<()>> {
+        let mut gates = lock(&self.inner.hex_gates);
+        if let Some(existing) = gates.get(&key).and_then(Weak::upgrade) {
+            return existing;
+        }
+        gates.retain(|_, w| w.strong_count() > 0);
+        let gate = Arc::new(tokio::sync::Mutex::new(()));
+        gates.insert(key, Arc::downgrade(&gate));
+        gate
+    }
+
+    fn schedule_lru_flush(&self) {
+        if self.inner.host.closing() {
+            return;
+        }
+        if self.inner.lru_pending.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let inner = self.inner.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(LRU_WRITE_DELAY).await;
+            inner.lru_pending.store(false, Ordering::Release);
+            Blobs::from_inner(inner).write_lru();
+        });
+    }
+
+    fn prune_stale_cache_entry(&self, key: &[u8; 32]) {
+        let disc = self.blob_disc(key);
+        let held = self.is_held(key);
+        let removed_lru = {
+            let mut ledger = lock(&self.inner.ledger);
+            ledger.cached.remove(key);
+            ledger.cached_by_discovery.remove(&disc);
+            !held && ledger.last_used.remove(key).is_some()
+        };
+        if removed_lru {
+            self.schedule_lru_flush();
+        }
+    }
+
+    /// Reads cores listed in `cache-lru.json` directly from `hypercore-storage` without opening
+    /// `Corestore` sessions, so `cached_total_bytes`, the ceiling, and `clear_cache` include
+    /// cached videos no longer in the active catalog without triggering replication.
+    pub async fn hydrate_cached_lru(&self) -> u64 {
+        let _guard = self.inner.lru_hydration.lock().await;
+        if self.inner.host.closing() || self.inner.store.store().is_closed() {
+            return 0;
+        }
+        let candidates: Vec<[u8; 32]> = {
+            let cores = lock(&self.inner.cores);
+            let ledger = lock(&self.inner.ledger);
+            ledger
+                .last_used
+                .keys()
+                .copied()
+                .filter(|k| {
+                    !self.inner.slot_set.contains(k)
+                        && !ledger.owned.contains_key(k)
+                        && !cores.map.contains_key(k)
+                        && !ledger.cached.contains_key(k)
+                })
+                .collect()
+        };
+        if candidates.is_empty() {
+            return 0;
+        }
+        let store = self.inner.store.store();
+        let info_opts = InfoOptions {
+            auth: false,
+            head: true,
+            hints: false,
+        };
+        let mut hydrated = 0u64;
+        for batch in candidates.chunks(256) {
+            if self.inner.host.closing() || store.is_closed() {
+                break;
+            }
+            let discs: Vec<[u8; 32]> = batch.iter().map(|k| self.blob_disc(k)).collect();
+            let Ok(infos) = store.get_infos(&discs, info_opts) else {
+                continue;
+            };
+            for (idx, &key) in batch.iter().enumerate() {
+                if self.inner.host.closing() {
+                    break;
+                }
+                let Some(info) = infos.get(idx).and_then(|o| o.as_ref()) else {
+                    self.prune_stale_cache_entry(&key);
+                    continue;
+                };
+                if info.core.version < STORE_VERSION {
+                    continue;
+                }
+                let length = info.head.as_ref().map_or(0, |h| h.length);
+                if length == 0 {
+                    self.record_cached(key, 0, 0, 0);
+                    continue;
+                }
+                if let Some(stats) = read_core_stats_from_store(store, &discs[idx]) {
+                    self.record_cached(key, stats.length, stats.byte_length, stats.blocks);
+                    if stats.blocks > 0 {
+                        hydrated += 1;
+                    }
+                }
+            }
+        }
+        if hydrated > 0 {
+            self.inner.host.update();
+        }
+        hydrated
+    }
+
+    /// Adopts unnamed read-only media cores on disk that no ledger tracks into the volunteer cache,
+    /// so `cached_total_bytes`, the cache ceiling, and `clear_cache` can account for and evict them.
+    /// Named cores, writable cores, system/channel cores, search/meta cores, and small-block
+    /// index/log cores stay untouched.
+    pub async fn adopt_orphan_cores(&self, force: bool) -> u64 {
+        if !force && self.inner.orphan_scan_done.load(Ordering::Acquire) {
+            return 0;
+        }
+        let store = self.inner.store.store();
+        if self.inner.host.closing() || store.is_closed() {
+            return 0;
+        }
+        self.inner.orphan_scan_done.store(true, Ordering::Release);
+        let mut stats = OrphanScanStats {
+            at: self.inner.host.now_ms(),
+            force,
+            ..OrphanScanStats::default()
+        };
+        let known_system = self.inner.host.known_system_discs().await;
+        let Ok(all_discs) = store.cores() else {
+            *lock(&self.inner.orphan_scan_stats) = Some(stats);
+            return 0;
+        };
+        let info_opts = InfoOptions {
+            auth: true,
+            head: true,
+            hints: false,
+        };
+        let mut adopted = 0u64;
+        let mut legacy_unnamed: Vec<([u8; 32], [u8; 32])> = Vec::new();
+        for batch in all_discs.chunks(256) {
+            if self.inner.host.closing() || store.is_closed() {
+                break;
+            }
+            stats.cores += batch.len() as u64;
+            let Ok(infos) = store.get_infos(batch, info_opts) else {
+                stats.no_info += batch.len() as u64;
+                continue;
+            };
+            let summaries: Vec<Option<OrphanMeta>> = infos
+                .into_iter()
+                .map(|opt| {
+                    opt.map(|info| OrphanMeta {
+                        named: info.core.alias.is_some(),
+                        version: info.core.version,
+                        key: info.auth.as_ref().map(|a| a.key),
+                        writable: info.auth.as_ref().is_some_and(|a| a.key_pair.is_some()),
+                        length: info.head.as_ref().map_or(0, |h| h.length),
+                    })
+                })
+                .collect();
+            adopted += self.adopt_orphan_batch(
+                store,
+                batch,
+                &summaries,
+                &known_system,
+                force.then_some(&mut legacy_unnamed),
+                &mut stats,
+            );
+        }
+        if force && !legacy_unnamed.is_empty() && !self.inner.host.closing() {
+            adopted += self
+                .adopt_legacy_orphans(&legacy_unnamed, &known_system)
+                .await;
+        }
+        stats.adopted = adopted;
+        *lock(&self.inner.orphan_scan_stats) = Some(stats);
+        if adopted > 0 {
+            self.inner.host.update();
+        }
+        adopted
+    }
+
+    async fn adopt_legacy_orphans(
+        &self,
+        legacy_unnamed: &[([u8; 32], [u8; 32])],
+        known_system: &HashSet<[u8; 32]>,
+    ) -> u64 {
+        let mut adopted = 0u64;
+        for &(disc, key) in legacy_unnamed {
+            if self.inner.host.closing() || self.inner.store.store().is_closed() {
+                break;
+            }
+            if self.is_owned_blob(&key)
+                || self.is_held(&key)
+                || self.inner.slot_set.contains(&key)
+                || known_system.contains(&disc)
+                || self.is_tracked_cache_core(&key)
+            {
+                continue;
+            }
+            let scopes = self.inner.host.scopes_for_discovery(&disc);
+            if scopes
+                .iter()
+                .any(|s| s == "search" || s == "magnet-index" || s.starts_with("meta:"))
+            {
+                continue;
+            }
+            let _gate = self.hex_gate(key).lock_owned().await;
+            if self.inner.host.closing()
+                || self.inner.store.store().is_closed()
+                || self.is_owned_blob(&key)
+                || self.is_held(&key)
+                || self.is_tracked_cache_core(&key)
+            {
+                continue;
+            }
+            let Ok(core) = self.open_key(key, true).await else {
+                continue;
+            };
+            let length = core.length();
+            let byte_length = core.byte_length();
+            if !core.writable()
+                && length > 0
+                && byte_length > 0
+                && byte_length / length >= ORPHAN_MIN_AVG_BLOCK
+            {
+                let blocks = core.count_local(0, length);
+                if blocks > 0 {
+                    self.record_cached(key, length, byte_length, blocks);
+                    adopted += 1;
+                }
+            }
+            core.close();
+        }
+        adopted
+    }
+
+    fn adopt_orphan_batch(
+        &self,
+        store: &hypercore::storage::Store,
+        discs: &[[u8; 32]],
+        infos: &[Option<OrphanMeta>],
+        known_system: &HashSet<[u8; 32]>,
+        mut legacy_unnamed: Option<&mut Vec<([u8; 32], [u8; 32])>>,
+        stats: &mut OrphanScanStats,
+    ) -> u64 {
+        let mut adopted = 0u64;
+        for (idx, disc) in discs.iter().enumerate() {
+            let Some(info) = infos.get(idx).and_then(|o| o.as_ref()) else {
+                stats.no_info += 1;
+                continue;
+            };
+            if info.named {
+                stats.named += 1;
+                continue;
+            }
+            if info.version < STORE_VERSION {
+                stats.old_version += 1;
+                if let Some(legacy) = legacy_unnamed.as_deref_mut()
+                    && !info.writable
+                    && let Some(key) = info.key
+                {
+                    legacy.push((*disc, key));
+                }
+                continue;
+            }
+            let Some(key) = info.key else {
+                stats.no_info += 1;
+                continue;
+            };
+            if info.length == 0 {
+                stats.empty += 1;
+                continue;
+            }
+            if self.is_owned_blob(&key) || self.is_held(&key) || self.inner.slot_set.contains(&key)
+            {
+                stats.tracked += 1;
+                continue;
+            }
+            if known_system.contains(disc) {
+                stats.system += 1;
+                continue;
+            }
+            let scopes = self.inner.host.scopes_for_discovery(disc);
+            if scopes
+                .iter()
+                .any(|s| s == "search" || s == "magnet-index" || s.starts_with("meta:"))
+            {
+                stats.scoped += 1;
+                continue;
+            }
+            if info.writable {
+                stats.authored += 1;
+                continue;
+            }
+            if self.is_tracked_cache_core(&key) {
+                stats.tracked += 1;
+                continue;
+            }
+            let Some(core_stats) = read_core_stats_from_store(store, disc) else {
+                stats.no_stats += 1;
+                continue;
+            };
+            if core_stats.blocks == 0 || core_stats.length == 0 {
+                stats.no_stats += 1;
+                continue;
+            }
+            if core_stats.byte_length / core_stats.length < ORPHAN_MIN_AVG_BLOCK {
+                stats.small_blocks += 1;
+                continue;
+            }
+            if self.is_tracked_cache_core(&key) || self.is_held(&key) {
+                continue;
+            }
+            self.record_cached(
+                key,
+                core_stats.length,
+                core_stats.byte_length,
+                core_stats.blocks,
+            );
+            adopted += 1;
+        }
+        adopted
+    }
+
+    fn is_tracked_cache_core(&self, key: &[u8; 32]) -> bool {
+        lock(&self.inner.cores).map.contains_key(key)
+            || lock(&self.inner.ledger).cached.contains_key(key)
     }
 
     fn meter(&self, key: [u8; 32], byte_length: u64, from: Option<[u8; 32]>) {
@@ -1128,15 +2068,7 @@ where
             let seq = ledger.next_use_seq;
             ledger.last_used.insert(key, (at, seq));
         }
-        if self.inner.lru_pending.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        let inner = self.inner.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(LRU_WRITE_DELAY).await;
-            inner.lru_pending.store(false, Ordering::Release);
-            Blobs::from_inner(inner).write_lru();
-        });
+        self.schedule_lru_flush();
     }
 
     /// `recordCached`: the ledger entry the estimate reads for a core this node does not own.
@@ -1735,7 +2667,11 @@ where
         let before = self.inner.host.db_disk_bytes();
         self.inner.host.flush().await;
         if !self.inner.host.closing() {
-            let has_local_blobs = !lock(&self.inner.ledger).owned.is_empty()
+            let has_local_blobs = {
+                let ledger = lock(&self.inner.ledger);
+                !ledger.owned.is_empty() || ledger.cached.values().any(|meta| meta.blocks > 0)
+            } || !lock(&self.inner.kept).is_empty()
+                || !lock(&self.inner.pins).by_blob.is_empty()
                 || self
                     .inner
                     .slots
@@ -1825,6 +2761,7 @@ where
         if entry.blob.block_length == 0 && entry.blob.byte_length != 0 {
             return Ok(());
         }
+        let _gate = self.hex_gate(key).lock_owned().await;
         if self.is_owned_blob(&key) && !self.inner.slot_set.contains(&key) {
             if self.has_live_blob_reference(&key, None).await? {
                 return Ok(());
@@ -1871,14 +2808,14 @@ where
 
     /// Drains spent blocks behind the playhead, oldest first, and reclaims the space once.
     pub async fn evict_behind(&self, key: &[u8; 32], blob: BlobId, opts: EvictOptions) -> u64 {
+        if blob.block_length <= 16 || self.is_owned_blob(key) || self.is_held(key) {
+            return 0;
+        }
+        let _gate = self.hex_gate(*key).lock_owned().await;
         let Some(session) = self.open_core(key).filter(|s| !s.is_closed()) else {
             return 0;
         };
-        if blob.block_length <= 16
-            || self.is_owned_blob(key)
-            || self.is_kept(key)
-            || session.writable()
-        {
+        if self.is_owned_blob(key) || self.is_held(key) || session.writable() {
             return 0;
         }
         let bs = 4096.max(
@@ -1978,7 +2915,7 @@ where
         };
         for (key, session) in open {
             if self.is_owned_blob(&key)
-                || self.is_kept(&key)
+                || self.is_held(&key)
                 || session.length() == 0
                 || session.byte_length() == 0
             {
@@ -2006,7 +2943,7 @@ where
         };
         for (key, meta) in closed {
             if self.is_owned_blob(&key)
-                || self.is_kept(&key)
+                || self.is_held(&key)
                 || meta.blocks == 0
                 || meta.length == 0
                 || meta.byte_length == 0
@@ -2022,7 +2959,45 @@ where
 
     /// `clearBlobHex`: closes the session, clears every block and fixes the ledger.
     pub async fn clear_blob_hex(&self, key: &[u8; 32]) -> u64 {
-        if self.is_owned_blob(key) {
+        self.clear_blob_hex_guarded(key, None, false, 0).await
+    }
+
+    async fn clear_blob_hex_guarded(
+        &self,
+        key: &[u8; 32],
+        keep_blobs_hex: Option<[u8; 32]>,
+        check_active: bool,
+        max_touch_seq: u64,
+    ) -> u64 {
+        if self.inner.host.closing()
+            || self.is_owned_blob(key)
+            || self.is_held(key)
+            || Some(*key) == keep_blobs_hex
+            || lock(&self.inner.pending_keep).contains(key)
+        {
+            return 0;
+        }
+        let _gate = self.hex_gate(*key).lock_owned().await;
+        if self.inner.host.closing()
+            || self.inner.store.store().is_closed()
+            || self.is_owned_blob(key)
+            || self.is_held(key)
+            || Some(*key) == keep_blobs_hex
+            || lock(&self.inner.pending_keep).contains(key)
+        {
+            return 0;
+        }
+        if max_touch_seq > 0 {
+            let seq = lock(&self.inner.ledger)
+                .last_used
+                .get(key)
+                .map(|(_, seq)| *seq)
+                .unwrap_or(0);
+            if seq > max_touch_seq {
+                return 0;
+            }
+        }
+        if check_active && (self.combined_stream_state().1.contains(key) || self.is_warming(key)) {
             return 0;
         }
         let is_slot = self.inner.slot_set.contains(key);
@@ -2030,6 +3005,26 @@ where
             let open = lock(&self.inner.cores).map.remove(key);
             if let Some(entry) = open {
                 entry.session.close();
+            }
+            // Pre-check storage metadata so stale keys never create ghost cores on disk.
+            let disc = self.blob_disc(key);
+            let info_opts = InfoOptions {
+                auth: false,
+                head: true,
+                hints: false,
+            };
+            let Ok(infos) = self.inner.store.store().get_infos(&[disc], info_opts) else {
+                return 0;
+            };
+            let Some(info) = infos.into_iter().next().flatten() else {
+                self.prune_stale_cache_entry(key);
+                return 0;
+            };
+            if info.core.version >= STORE_VERSION
+                && info.head.as_ref().is_none_or(|h| h.length == 0)
+            {
+                self.prune_stale_cache_entry(key);
+                return 0;
             }
         }
         let core = if is_slot {
@@ -2046,7 +3041,11 @@ where
     }
 
     async fn clear_open_core(&self, key: &[u8; 32], core: &Arc<Session>, is_slot: bool) -> u64 {
-        if core.writable() || core.length() == 0 {
+        if core.writable() || self.is_owned_blob(key) || self.is_held(key) {
+            return 0;
+        }
+        if core.length() == 0 {
+            self.prune_stale_cache_entry(key);
             return 0;
         }
         let blocks = if is_slot {
@@ -2061,7 +3060,9 @@ where
             cleared = core
                 .byte_length()
                 .min(scaled(blocks, core.length(), core.byte_length()));
+            lock(&self.inner.clearing_hex).insert(*key);
             let _ = core.clear(0, core.length()).await;
+            lock(&self.inner.clearing_hex).remove(key);
             if is_slot {
                 self.sync_block_counter(core).await;
             }
@@ -2071,55 +3072,28 @@ where
             lock(&counter.slices).clear();
         }
         self.record_cached(*key, core.length(), core.byte_length(), 0);
-        lock(&self.inner.ledger).last_used.remove(key);
+        if !self.is_held(key) && lock(&self.inner.ledger).last_used.remove(key).is_some() {
+            self.schedule_lru_flush();
+        }
         cleared
     }
 
     fn protected_blob_bytes(&self) -> u64 {
         let mut total = 0u64;
-        let ledger = lock(&self.inner.ledger);
-        for meta in ledger.owned.values() {
-            total = total.saturating_add(meta.byte_length);
-        }
-        let cores = lock(&self.inner.cores);
-        for (key, entry) in &cores.map {
-            if !ledger.owned.contains_key(key)
-                && self.is_kept(key)
-                && !entry.session.is_closed()
-                && entry.session.length() > 0
-                && entry.session.byte_length() > 0
-            {
-                let blocks = self.local_blocks(key);
-                if blocks > 0 {
-                    total = total.saturating_add(entry.session.byte_length().min(scaled(
-                        blocks,
-                        entry.session.length(),
-                        entry.session.byte_length(),
-                    )));
-                }
+        {
+            let ledger = lock(&self.inner.ledger);
+            for meta in ledger.owned.values() {
+                total = total.saturating_add(meta.byte_length);
             }
         }
-        for (key, meta) in &ledger.cached {
-            if !ledger.owned.contains_key(key)
-                && !cores.map.contains_key(key)
-                && self.is_kept(key)
-                && meta.blocks > 0
-                && meta.length > 0
-                && meta.byte_length > 0
-            {
-                total = total.saturating_add(meta.byte_length.min(scaled(
-                    meta.blocks,
-                    meta.length,
-                    meta.byte_length,
-                )));
-            }
-        }
-        total
+        total.saturating_add(self.held_total_bytes())
     }
 
     /// Runs one ceiling pass; serialised, so two passes never fight over the same victims.
     pub async fn enforce_cache_ceiling(&self, keep_hex: Option<[u8; 32]>) -> CacheCeiling {
         let _pass = self.inner.ceiling_pass.lock().await;
+        let _ = self.hydrate_cached_lru().await;
+        let _ = self.adopt_orphan_cores(false).await;
         let budget = self.cache_max_bytes();
         let mut total = self.cached_total_bytes().await;
         // Even when a relay sets cacheMaxBytes=0, never let foreign cached slices choke the disk below CACHE_DISK_RESERVE and brick RocksDB with ENOSPC.
@@ -2147,7 +3121,6 @@ where
         let disk_critical = self.disk_below_reserve();
         let protected = self.protected_blob_bytes();
         let mut disk_excess = 0u64;
-        let mut compacted_this_pass = false;
         if total <= limit {
             let disk_cache = self.inner.host.db_disk_bytes().saturating_sub(protected);
             if disk_cache <= limit {
@@ -2168,7 +3141,6 @@ where
             // `.blob` files; if still over budget, evict enough live cached bytes to bring disk
             // usage back under target.
             self.gc_storage(false, is_streaming).await;
-            compacted_this_pass = true;
             let disk_after = self.inner.host.db_disk_bytes().saturating_sub(protected);
             if disk_after <= limit {
                 self.inner.host.update();
@@ -2180,21 +3152,89 @@ where
             disk_excess = disk_after.saturating_sub(target);
         }
         let need_to_free = total.saturating_sub(target).max(disk_excess);
+        let playing = self.resolve_playing_key(keep_hex);
+        let pass_touch_seq = lock(&self.inner.ledger).next_use_seq;
+        let victims = self.collect_ceiling_victims(playing, &streaming);
+        let mut evicted = 0u64;
+        for key in victims {
+            if (total <= target && evicted >= need_to_free) || self.inner.host.closing() {
+                break;
+            }
+            let freed = self
+                .clear_blob_hex_guarded(&key, playing, true, pass_touch_seq)
+                .await;
+            if freed > 0 {
+                evicted += freed;
+                total = total.saturating_sub(freed);
+                if !self.inner.slot_set.contains(&key) {
+                    self.inner.swarm.leave(key);
+                }
+            }
+        }
+        // One film (or several concurrent streams) can be larger than the whole budget: keep a
+        // window around each active playhead.
+        if total > target || evicted < need_to_free {
+            let trimmed = self
+                .trim_active_streams(
+                    playing,
+                    &streaming,
+                    &progress,
+                    budget,
+                    target,
+                    need_to_free,
+                    &mut total,
+                    evicted,
+                )
+                .await;
+            evicted += trimmed;
+        }
+        if evicted > 0 {
+            {
+                let mut ceilings = lock(&self.inner.ceilings);
+                ceilings.timer = false;
+            }
+            self.write_lru();
+            let disk_now = self.inner.host.db_disk_bytes().saturating_sub(protected);
+            if should_defer_streaming_gc(is_streaming, disk_critical, disk_now, limit) {
+                self.inner.pending_gc.store(true, Ordering::Release);
+            } else {
+                self.gc_storage(false, false).await;
+            }
+            self.inner.host.update();
+        }
+        CacheCeiling {
+            evicted,
+            cached_bytes: total,
+        }
+    }
+
+    fn resolve_playing_key(&self, keep_hex: Option<[u8; 32]>) -> Option<[u8; 32]> {
+        if keep_hex.is_some() {
+            return keep_hex;
+        }
+        // Restrict recency protection to open cores in `cores.map` so cold-boot idle cores remain
+        // eligible for ceiling eviction.
         let freshest = {
+            let cores = lock(&self.inner.cores);
             let ledger = lock(&self.inner.ledger);
             ledger
                 .last_used
                 .iter()
+                .filter(|(key, _)| cores.map.contains_key(*key))
                 .max_by_key(|(_, (at, seq))| (*at, u64::MAX - *seq))
-                .map(|(key, _)| *key)
+                .map(|(key, (at, _))| (*key, *at))
         };
         let now = self.inner.host.now_ms();
-        let recent = freshest.is_some_and(|key| {
-            let ledger = lock(&self.inner.ledger);
-            let at = ledger.last_used.get(&key).map(|(at, _)| *at).unwrap_or(0);
-            now.saturating_sub(at) < RECENT_WINDOW_MS
-        });
-        let playing = keep_hex.or(if recent { freshest } else { None });
+        freshest
+            .filter(|(_, at)| now.saturating_sub(*at) < RECENT_WINDOW_MS)
+            .map(|(key, _)| key)
+    }
+
+    fn collect_ceiling_victims(
+        &self,
+        playing: Option<[u8; 32]>,
+        streaming: &HashSet<[u8; 32]>,
+    ) -> Vec<[u8; 32]> {
         let (open_keys, cached_keys, last_used) = {
             let cores = lock(&self.inner.cores);
             let ledger = lock(&self.inner.ledger);
@@ -2213,7 +3253,7 @@ where
         }
         let mut victims: Vec<([u8; 32], u64, u64)> = keys
             .into_iter()
-            .filter(|key| !self.is_owned_blob(key) && !self.is_kept(key))
+            .filter(|key| !self.is_owned_blob(key) && !self.is_held(key))
             .filter(|key| Some(*key) != playing && !streaming.contains(key))
             .filter(|key| !self.is_warming(key))
             .map(|key| {
@@ -2222,90 +3262,74 @@ where
             })
             .collect();
         victims.sort_by_key(|(_, at, seq)| (*at, *seq));
-        let mut evicted = 0u64;
-        for (key, _, _) in victims {
-            if (total <= target && evicted >= need_to_free) || self.inner.host.closing() {
+        victims.into_iter().map(|(key, _, _)| key).collect()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn trim_active_streams(
+        &self,
+        playing: Option<[u8; 32]>,
+        streaming: &HashSet<[u8; 32]>,
+        progress: &HashMap<[u8; 32], u64>,
+        budget: u64,
+        target: u64,
+        need_to_free: u64,
+        total: &mut u64,
+        already_evicted: u64,
+    ) -> u64 {
+        let mut trim_targets: Vec<[u8; 32]> = Vec::new();
+        if let Some(p) = playing {
+            trim_targets.push(p);
+        }
+        for &key in streaming {
+            if !trim_targets.contains(&key) {
+                trim_targets.push(key);
+            }
+        }
+        let keep_behind = (64 * 1024 * 1024).min((8 * 1024 * 1024).max(budget / 8));
+        let mut trimmed = 0u64;
+        for key in trim_targets {
+            if (*total <= target && already_evicted + trimmed >= need_to_free)
+                || self.inner.host.closing()
+            {
                 break;
             }
-            let freed = self.clear_blob_hex(&key).await;
-            if freed > 0 {
-                evicted += freed;
-                total = total.saturating_sub(freed);
-                if !self.inner.slot_set.contains(&key) {
-                    self.inner.swarm.leave(key);
-                }
+            if self.is_owned_blob(&key) || self.is_held(&key) {
+                continue;
             }
+            let Some(core) = self.open_core(&key) else {
+                continue;
+            };
+            if core.is_closed() || core.length() <= 16 {
+                continue;
+            }
+            let remaining = total
+                .saturating_sub(target)
+                .max(need_to_free.saturating_sub(already_evicted + trimmed));
+            if remaining == 0 {
+                break;
+            }
+            let before = *total;
+            self.evict_behind(
+                &key,
+                BlobId {
+                    block_offset: 0,
+                    block_length: core.length(),
+                    byte_offset: 0,
+                    byte_length: core.byte_length(),
+                },
+                EvictOptions {
+                    playhead_byte: progress.get(&key).copied().unwrap_or(0),
+                    keep_behind_bytes: keep_behind,
+                    keep_ahead_bytes: None,
+                    max_bytes: Some(remaining),
+                },
+            )
+            .await;
+            *total = self.cached_total_bytes().await;
+            trimmed += before.saturating_sub(*total);
         }
-        // One film (or several concurrent streams) can be larger than the whole budget: keep a
-        // window around each active playhead.
-        if total > target || evicted < need_to_free {
-            let mut trim_targets: Vec<[u8; 32]> = Vec::new();
-            if let Some(p) = playing {
-                trim_targets.push(p);
-            }
-            for &key in &streaming {
-                if !trim_targets.contains(&key) {
-                    trim_targets.push(key);
-                }
-            }
-            let keep_behind = (64 * 1024 * 1024).min((8 * 1024 * 1024).max(budget / 8));
-            for key in trim_targets {
-                if (total <= target && evicted >= need_to_free) || self.inner.host.closing() {
-                    break;
-                }
-                if self.is_owned_blob(&key) || self.is_kept(&key) {
-                    continue;
-                }
-                let Some(core) = self.open_core(&key) else {
-                    continue;
-                };
-                if core.is_closed() || core.length() <= 16 {
-                    continue;
-                }
-                let remaining = total
-                    .saturating_sub(target)
-                    .max(need_to_free.saturating_sub(evicted));
-                if remaining == 0 {
-                    break;
-                }
-                let before = total;
-                self.evict_behind(
-                    &key,
-                    BlobId {
-                        block_offset: 0,
-                        block_length: core.length(),
-                        byte_offset: 0,
-                        byte_length: core.byte_length(),
-                    },
-                    EvictOptions {
-                        playhead_byte: progress.get(&key).copied().unwrap_or(0),
-                        keep_behind_bytes: keep_behind,
-                        keep_ahead_bytes: None,
-                        max_bytes: Some(remaining),
-                    },
-                )
-                .await;
-                total = self.cached_total_bytes().await;
-                evicted += before.saturating_sub(total);
-            }
-        }
-        if evicted > 0 {
-            {
-                let mut ceilings = lock(&self.inner.ceilings);
-                ceilings.timer = false;
-            }
-            let disk_now = self.inner.host.db_disk_bytes().saturating_sub(protected);
-            if should_defer_streaming_gc(is_streaming, disk_critical, disk_now, limit) {
-                self.inner.pending_gc.store(true, Ordering::Release);
-            } else if !compacted_this_pass {
-                self.gc_storage(false, false).await;
-            }
-            self.inner.host.update();
-        }
-        CacheCeiling {
-            evicted,
-            cached_bytes: total,
-        }
+        trimmed
     }
 
     /// Runs a debounced storage compaction once active media playback goes idle if compaction
@@ -2376,7 +3400,13 @@ where
             let blobs = self.clone();
             tokio::spawn(async move {
                 tokio::time::sleep(CEILING_BOOT_DELAY).await;
-                blobs.inner.host.refresh_catalog().await;
+                if blobs.inner.host.closing() {
+                    return;
+                }
+                let _ = tokio::join!(
+                    blobs.inner.host.refresh_catalog(),
+                    blobs.hydrate_cached_lru()
+                );
                 blobs.schedule_ceiling(None);
             });
         }
@@ -2390,78 +3420,7 @@ where
         keep_blobs_hex: Option<[u8; 32]>,
     ) -> Result<CacheCleared, BlobsError> {
         if let Some(key) = key {
-            let Some(entry) = self.inner.host.find_announce(key).await else {
-                return Ok(CacheCleared {
-                    cleared_bytes: 0,
-                    reclaimed_bytes: 0,
-                });
-            };
-            let Some(blobs) = parse_hex32(&entry.blobs) else {
-                return Ok(CacheCleared {
-                    cleared_bytes: 0,
-                    reclaimed_bytes: 0,
-                });
-            };
-            if self.is_owned_blob(&blobs) {
-                return Ok(CacheCleared {
-                    cleared_bytes: 0,
-                    reclaimed_bytes: 0,
-                });
-            }
-            self.abort_all_streams(Some(blobs), None);
-            self.forget_warm(&blobs);
-            let is_slot = self.inner.slot_set.contains(&blobs);
-            if !is_slot {
-                let open = lock(&self.inner.cores).map.remove(&blobs);
-                if let Some(open) = open {
-                    open.session.close();
-                }
-            }
-            let core = if is_slot {
-                self.open_core(&blobs)
-            } else {
-                self.open_key(blobs, true).await.ok().map(Arc::new)
-            };
-            let Some(core) = core else {
-                return Ok(CacheCleared {
-                    cleared_bytes: 0,
-                    reclaimed_bytes: 0,
-                });
-            };
-            let mut cleared = 0u64;
-            let mut reclaimed = 0u64;
-            if !core.is_closed() {
-                cleared = self.entry_cached_bytes(Some(&core), &entry).await;
-                if cleared > 0
-                    && entry.blob.block_length > 0
-                    && core.length() > entry.blob.block_offset
-                {
-                    core.clear(
-                        entry.blob.block_offset,
-                        core.length()
-                            .min(entry.blob.block_offset + entry.blob.block_length),
-                    )
-                    .await?;
-                    if is_slot {
-                        self.sync_block_counter(&core).await;
-                    }
-                    let remaining = if core.length() > 0 {
-                        core.count_local(0, core.length())
-                    } else {
-                        0
-                    };
-                    self.record_cached(blobs, core.length(), core.byte_length(), remaining);
-                    reclaimed = self.gc_storage(false, false).await.reclaimed_bytes;
-                    self.inner.host.update();
-                }
-            }
-            if !is_slot {
-                core.close();
-            }
-            return Ok(CacheCleared {
-                cleared_bytes: cleared,
-                reclaimed_bytes: reclaimed,
-            });
+            return self.clear_cache_entry(key).await;
         }
         self.abort_all_streams(None, keep_blobs_hex);
         {
@@ -2473,30 +3432,154 @@ where
             });
         }
         self.inner.host.refresh_catalog().await;
+        let _ = self.hydrate_cached_lru().await;
+        let _ = self.adopt_orphan_cores(true).await;
         let mut cleared = 0u64;
         let all: Vec<[u8; 32]> = {
             let cores = lock(&self.inner.cores);
             let ledger = lock(&self.inner.ledger);
-            let mut keys: Vec<[u8; 32]> = cores.map.keys().copied().collect();
-            for key in ledger.cached.keys() {
-                if !cores.map.contains_key(key) {
-                    keys.push(*key);
+            let mut seen = HashSet::new();
+            let mut keys: Vec<[u8; 32]> = Vec::new();
+            for &key in cores
+                .map
+                .keys()
+                .chain(ledger.cached.keys())
+                .chain(ledger.last_used.keys())
+            {
+                if seen.insert(key) {
+                    keys.push(key);
                 }
             }
             keys
         };
         for blobs in all {
-            if Some(blobs) == keep_blobs_hex || self.is_kept(&blobs) {
+            if Some(blobs) == keep_blobs_hex || self.is_owned_blob(&blobs) || self.is_held(&blobs) {
                 continue;
             }
             cleared += self.clear_blob_hex(&blobs).await;
         }
-        let reclaimed = if cleared > 0 {
-            self.gc_storage(true, false).await.reclaimed_bytes
-        } else {
-            0
-        };
+        self.write_lru();
+        // Always compact on full Clear Cache even when `cleared == 0`, so dead `.blob` files from
+        // earlier evictions or tombstoned cores leave the disk immediately.
+        let reclaimed = self.gc_storage(true, false).await.reclaimed_bytes;
         self.inner.host.update();
+        Ok(CacheCleared {
+            cleared_bytes: cleared,
+            reclaimed_bytes: reclaimed,
+        })
+    }
+
+    async fn clear_cache_entry(&self, key: &str) -> Result<CacheCleared, BlobsError> {
+        let Some(entry) = self.inner.host.find_announce(key).await else {
+            return Ok(CacheCleared {
+                cleared_bytes: 0,
+                reclaimed_bytes: 0,
+            });
+        };
+        let Some(blobs) = parse_hex32(&entry.blobs) else {
+            return Ok(CacheCleared {
+                cleared_bytes: 0,
+                reclaimed_bytes: 0,
+            });
+        };
+        if self.is_owned_blob(&blobs) || self.is_held(&blobs) {
+            return Ok(CacheCleared {
+                cleared_bytes: 0,
+                reclaimed_bytes: 0,
+            });
+        }
+        self.abort_all_streams(Some(blobs), None);
+        self.forget_warm(&blobs);
+        let _gate = self.hex_gate(blobs).lock_owned().await;
+        if self.inner.host.closing()
+            || self.inner.store.store().is_closed()
+            || self.is_owned_blob(&blobs)
+            || self.is_held(&blobs)
+            || lock(&self.inner.pending_keep).contains(&blobs)
+        {
+            return Ok(CacheCleared {
+                cleared_bytes: 0,
+                reclaimed_bytes: 0,
+            });
+        }
+        let is_slot = self.inner.slot_set.contains(&blobs);
+        if !is_slot {
+            let open = lock(&self.inner.cores).map.remove(&blobs);
+            if let Some(open) = open {
+                open.session.close();
+            }
+            let disc = self.blob_disc(&blobs);
+            let info_opts = InfoOptions {
+                auth: false,
+                head: true,
+                hints: false,
+            };
+            let Ok(infos) = self.inner.store.store().get_infos(&[disc], info_opts) else {
+                return Ok(CacheCleared {
+                    cleared_bytes: 0,
+                    reclaimed_bytes: 0,
+                });
+            };
+            let Some(info) = infos.into_iter().next().flatten() else {
+                self.prune_stale_cache_entry(&blobs);
+                return Ok(CacheCleared {
+                    cleared_bytes: 0,
+                    reclaimed_bytes: 0,
+                });
+            };
+            if info.core.version >= STORE_VERSION
+                && info.head.as_ref().is_none_or(|h| h.length == 0)
+            {
+                self.prune_stale_cache_entry(&blobs);
+                return Ok(CacheCleared {
+                    cleared_bytes: 0,
+                    reclaimed_bytes: 0,
+                });
+            }
+        }
+        let core = if is_slot {
+            self.open_core(&blobs)
+        } else {
+            self.open_key(blobs, true).await.ok().map(Arc::new)
+        };
+        let Some(core) = core else {
+            return Ok(CacheCleared {
+                cleared_bytes: 0,
+                reclaimed_bytes: 0,
+            });
+        };
+        let mut cleared = 0u64;
+        let mut reclaimed = 0u64;
+        if !core.is_closed() && !core.writable() {
+            cleared = self.entry_cached_bytes(Some(&core), &entry).await;
+            if cleared > 0 && entry.blob.block_length > 0 && core.length() > entry.blob.block_offset
+            {
+                lock(&self.inner.clearing_hex).insert(blobs);
+                let clear_res = core
+                    .clear(
+                        entry.blob.block_offset,
+                        core.length()
+                            .min(entry.blob.block_offset + entry.blob.block_length),
+                    )
+                    .await;
+                lock(&self.inner.clearing_hex).remove(&blobs);
+                clear_res?;
+                if is_slot {
+                    self.sync_block_counter(&core).await;
+                }
+                let remaining = if core.length() > 0 {
+                    core.count_local(0, core.length())
+                } else {
+                    0
+                };
+                self.record_cached(blobs, core.length(), core.byte_length(), remaining);
+                reclaimed = self.gc_storage(false, false).await.reclaimed_bytes;
+                self.inner.host.update();
+            }
+        }
+        if !is_slot {
+            core.close();
+        }
         Ok(CacheCleared {
             cleared_bytes: cleared,
             reclaimed_bytes: reclaimed,
@@ -3577,24 +4660,29 @@ fn destroy_bags(bags: &[RequestBag]) {
 }
 
 fn write_private(path: &std::path::Path, bytes: &[u8]) {
+    let _ = write_private_atomic(path, bytes).ok();
+}
+
+fn write_private_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = path.with_extension("tmp");
     #[cfg(unix)]
     {
         use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
-        if let Ok(mut file) = std::fs::OpenOptions::new()
+        let mut file = std::fs::OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(true)
             .mode(0o600)
-            .open(path)
-        {
-            let _ = file.write_all(bytes);
-        }
+            .open(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_data()?;
     }
     #[cfg(not(unix))]
     {
-        let _ = std::fs::write(path, bytes);
+        std::fs::write(&tmp, bytes)?;
     }
+    std::fs::rename(&tmp, path)
 }
 
 async fn slot_has_blocks(slot: &Session, entry: &Announce) -> bool {
