@@ -11,6 +11,7 @@ use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use bytes::Bytes;
+use futures_util::StreamExt;
 use http_body_util::combinators::UnsyncBoxBody;
 use http_body_util::{BodyExt, Empty, Full, StreamBody};
 use hyper::Method;
@@ -27,7 +28,7 @@ use super::http_client::{open_upstream_stream_with_pool, sanitize_proxy_header_p
 use super::release_parser::Candidate;
 use super::store::UsenetServerConfig;
 use super::torrent::NativeTorrentResolver;
-use super::usenet::{NzbFile, ResolvedUsenet, read_nntp_stream_range};
+use super::usenet::{MAX_USENET_SPAN, NzbFile, ResolvedUsenet, nntp_range_stream, nntp_yenc_sizes};
 use super::{ExternalError, INTERNAL_STREAM_PREFIX};
 
 /// `getProxyHttpsAgent` (`src/external/http-proxy.js`): idle sockets kept per host and keep-alive
@@ -497,12 +498,19 @@ fn upsert_header(headers: &mut Vec<(String, String)>, name: &str, value: String)
 async fn serve_nntp_range(
     server: &UsenetServerConfig,
     file: &NzbFile,
-    total: u64,
     content_type: &'static str,
     method: &Method,
     range_header: Option<&str>,
     allow_private_urls: bool,
 ) -> StreamProxyResponse {
+    let timeout = Duration::from_secs(15);
+    // The true decoded size and part size come from the first article's yEnc headers. The NZB
+    // <segment bytes> size the posted articles, so they cannot frame or seek the decoded stream.
+    let (total, part_size) = match nntp_yenc_sizes(server, file, allow_private_urls, timeout).await
+    {
+        Ok(sizes) => sizes,
+        Err(err) => return StreamProxyResponse::json_error(502, &err.message),
+    };
     let parsed_range = match range_header {
         Some(h) => parse_byte_range(h, total),
         None if total > 0 => Some((0, total - 1)),
@@ -516,14 +524,17 @@ async fn serve_nntp_range(
         };
     };
 
+    // Cap one response at 8 MiB; the player requests the next range after this 206.
+    let end = end.min(start.saturating_add(MAX_USENET_SPAN - 1));
     let len = end - start + 1;
-    let status = if range_header.is_some() { 206 } else { 200 };
+    let partial = range_header.is_some() || end < total - 1;
+    let status = if partial { 206 } else { 200 };
     let mut headers = vec![
         ("content-type".to_owned(), content_type.to_owned()),
         ("accept-ranges".to_owned(), "bytes".to_owned()),
         ("content-length".to_owned(), len.to_string()),
     ];
-    if status == 206 {
+    if partial {
         headers.push((
             "content-range".to_owned(),
             format!("bytes {start}-{end}/{total}"),
@@ -538,22 +549,23 @@ async fn serve_nntp_range(
         };
     }
 
-    match read_nntp_stream_range(
-        server,
-        file,
+    let stream = nntp_range_stream(
+        server.clone(),
+        file.clone(),
         start,
         end,
         allow_private_urls,
-        Duration::from_secs(15),
+        timeout,
+        part_size,
     )
-    .await
-    {
-        Ok(bytes) => StreamProxyResponse {
-            status,
-            headers,
-            body: ProxyBody::Bytes(Bytes::from(bytes)),
-        },
-        Err(err) => StreamProxyResponse::json_error(502, &err.message),
+    .map(|result| match result {
+        Ok(bytes) => Ok::<_, io::Error>(Frame::data(bytes)),
+        Err(err) => Err(io::Error::other(err.message)),
+    });
+    StreamProxyResponse {
+        status,
+        headers,
+        body: ProxyBody::Stream(StreamBody::new(stream).boxed_unsync()),
     }
 }
 
@@ -681,16 +693,10 @@ pub async fn serve_proxied_stream_with_torrent(
             )
             .await
         }
-        ResolvedStream::Nntp {
-            server,
-            file,
-            size_bytes,
-            ..
-        } => {
+        ResolvedStream::Nntp { server, file, .. } => {
             serve_nntp_range(
                 server,
                 file,
-                *size_bytes,
                 content_type,
                 method,
                 range_header,

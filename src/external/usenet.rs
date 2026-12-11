@@ -7,6 +7,8 @@ use std::sync::{Arc, LazyLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use bytes::Bytes;
+use futures_util::stream::{Stream, unfold};
 use hyper::Method;
 use hyper_rustls::ConfigBuilderExt;
 use serde_json::{Value, json};
@@ -26,6 +28,10 @@ use super::{ExternalError, TestResult};
 const VIDEO_EXTS: [&str; 8] = [
     ".mkv", ".mp4", ".m4v", ".mov", ".avi", ".webm", ".ts", ".m2ts",
 ];
+
+/// One streamed response is capped at 8 MiB (as `virtual_webm` does); the player requests the
+/// next range after each 206, so a whole-file request never buffers the file in memory.
+pub const MAX_USENET_SPAN: u64 = 8 * 1024 * 1024;
 
 static NNTP_TLS_CONFIG: LazyLock<Arc<tokio_rustls::rustls::ClientConfig>> = LazyLock::new(|| {
     let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
@@ -601,56 +607,116 @@ pub async fn resolve_usenet_candidate(
     })
 }
 
-pub async fn read_nntp_stream_range(
+/// Fetches the first article and reads the true decoded size from `=ybegin size=` and the part
+/// size from `=ypart begin/end`. The NZB `<segment bytes>` values size the posted articles, not
+/// the decoded bytes, so framing and seeking must use these instead.
+pub async fn nntp_yenc_sizes(
     server: &UsenetServerConfig,
     file: &NzbFile,
+    allow_private: bool,
+    timeout: Duration,
+) -> Result<(u64, u64), ExternalError> {
+    let first = file
+        .segments
+        .first()
+        .ok_or_else(|| ExternalError::bad_gateway("NZB contained no segments"))?;
+    let raw = fetch_nntp_article(server, &first.message_id, allow_private, timeout).await?;
+    let decoded = decode_yenc(&raw);
+    // `=ypart end` is the 1-based last byte, so `end - begin` is the decoded part length.
+    let part_size = decoded.end.saturating_sub(decoded.begin).max(1);
+    let total_size = if decoded.total_size > 0 {
+        decoded.total_size
+    } else {
+        // Defensive fallback when a poster omits `=ybegin size=`: still streamable, framed from
+        // the encoded sum rather than failing the request outright.
+        file.total_bytes
+    };
+    Ok((total_size, part_size))
+}
+
+struct NntpStreamState {
+    server: UsenetServerConfig,
+    segments: Vec<NzbSegment>,
+    allow_private: bool,
+    timeout: Duration,
+    /// The next byte offset still owed, from `start` upward. Advances after every emit so the
+    /// overshoot check compares against the cursor, never the fixed `start`.
+    pos: u64,
+    end: u64,
+    next_index: usize,
+}
+
+/// Streams the decoded bytes of `[start, end]` one article at a time. Each article is decoded and
+/// its overlap with the range is emitted immediately, so memory stays bounded by a single article
+/// instead of the whole requested range. Seeks start at `start / part_size` and correct drift
+/// against each article's `=ypart begin`.
+pub fn nntp_range_stream(
+    server: UsenetServerConfig,
+    file: NzbFile,
     start: u64,
     end: u64,
     allow_private: bool,
     timeout: Duration,
-) -> Result<Vec<u8>, ExternalError> {
-    let mut out = Vec::new();
-    let mut offset: u64 = 0;
-
-    for seg in &file.segments {
-        let raw = fetch_nntp_article(server, &seg.message_id, allow_private, timeout).await?;
-        let decoded = decode_yenc(&raw);
-        let seg_len = decoded.bytes.len() as u64;
-        let seg_start = if decoded.begin > 0 {
-            decoded.begin
-        } else {
-            offset
-        };
-        if seg_len == 0 {
-            continue;
+    part_size: u64,
+) -> impl Stream<Item = Result<Bytes, ExternalError>> + Send {
+    let segments = file.segments;
+    let first_index = usize::try_from(start / part_size.max(1))
+        .unwrap_or(usize::MAX)
+        .min(segments.len().saturating_sub(1));
+    let state = NntpStreamState {
+        server,
+        segments,
+        allow_private,
+        timeout,
+        pos: start,
+        end,
+        next_index: first_index,
+    };
+    unfold(state, move |mut st| async move {
+        while let Some(seg) = st.segments.get(st.next_index).cloned() {
+            let decoded =
+                match fetch_nntp_article(&st.server, &seg.message_id, st.allow_private, st.timeout)
+                    .await
+                {
+                    Ok(raw) => decode_yenc(&raw),
+                    Err(err) => return Some((Err(err), st)),
+                };
+            let seg_start = decoded.begin;
+            let seg_end = decoded.end; // 0-based exclusive
+            if seg_end <= st.pos {
+                // Entirely before what is still owed.
+                st.next_index += 1;
+                continue;
+            }
+            if seg_start > st.end {
+                // Entirely after the requested range.
+                return None;
+            }
+            if seg_start > st.pos && st.next_index > 0 {
+                // The estimate overshot; step back one part and refetch.
+                st.next_index -= 1;
+                continue;
+            }
+            let from = seg_start.max(st.pos);
+            let to = seg_end.min(st.end.saturating_add(1));
+            if from < to {
+                let chunk =
+                    decoded.bytes[(from - seg_start) as usize..(to - seg_start) as usize].to_vec();
+                st.pos = to;
+                st.next_index += 1;
+                return Some((Ok(Bytes::from(chunk)), st));
+            }
+            st.next_index += 1;
         }
-        let seg_end = seg_start + seg_len - 1;
-        offset = seg_end + 1;
-        if seg_end < start {
-            continue;
-        }
-        if seg_start > end {
-            break;
-        }
-        let slice_from = start.saturating_sub(seg_start) as usize;
-        let slice_to = ((end - seg_start + 1) as usize).min(decoded.bytes.len());
-        if slice_from < slice_to
-            && let Some(chunk) = decoded.bytes.get(slice_from..slice_to)
-        {
-            out.extend_from_slice(chunk);
-        }
-        if seg_end >= end {
-            break;
-        }
-    }
-
-    Ok(out)
+        None
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use bytes::Bytes;
+    use futures_util::StreamExt;
     use http_body_util::Full;
     use hyper::body::Incoming;
     use hyper::server::conn::http1;
@@ -825,30 +891,50 @@ mod tests {
         // Verify dot-unstuffing preserved trailing "." line after =yend
         assert!(article.ends_with(b"\n."));
 
+        // The NZB <segment bytes> are the *encoded* article sizes (larger than the decoded
+        // parts), so they must not frame the stream. The decoded size comes from =ybegin size=.
         let file = NzbFile {
             subject: "test".to_owned(),
             filename: "test.mkv".to_owned(),
             segments: vec![
                 NzbSegment {
-                    bytes: 10,
+                    bytes: 400,
                     number: 1,
                     message_id: "seg1@test".to_owned(),
                 },
                 NzbSegment {
-                    bytes: 10,
+                    bytes: 400,
                     number: 2,
                     message_id: "seg2@test".to_owned(),
                 },
             ],
-            total_bytes: 20,
+            total_bytes: 800,
         };
-        let slice = tokio::time::timeout(
+        let (total, part_size) = tokio::time::timeout(
             TEST_TIMEOUT,
-            read_nntp_stream_range(&server, &file, 6, 13, true, Duration::from_secs(3)),
+            nntp_yenc_sizes(&server, &file, true, Duration::from_secs(3)),
         )
         .await
-        .expect("range timeout")
-        .expect("read range");
+        .expect("sizes timeout")
+        .expect("yenc sizes");
+        assert_eq!(total, 20, "decoded size comes from =ybegin size=");
+        assert_eq!(part_size, 10);
+
+        // Stream a mid-file range; part-based seeking skips ahead without decoding the whole file.
+        let stream = nntp_range_stream(
+            server.clone(),
+            file.clone(),
+            6,
+            13,
+            true,
+            Duration::from_secs(3),
+            part_size,
+        );
+        futures_util::pin_mut!(stream);
+        let mut slice = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            slice.extend_from_slice(&chunk.expect("stream chunk"));
+        }
         assert_eq!(slice, b"6789ABCD");
 
         handle.abort();

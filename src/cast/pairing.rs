@@ -97,10 +97,31 @@ impl ReceiverIdentity {
         fs::create_dir_all(dir)?;
         fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
         let file = Self::file(dir);
-        let existing = fs::read(&file)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Self>(&bytes).ok())
-            .filter(ReceiverIdentity::is_valid);
+        let existing = match fs::read(&file) {
+            Ok(bytes) => match serde_json::from_slice::<Self>(&bytes) {
+                Ok(id) if ReceiverIdentity::is_valid(&id) => Some(id),
+                _ => {
+                    crate::external::store::quarantine_corrupt_file(&file);
+                    return Err(PairingError::Identity(
+                        "corrupt receiver.json quarantined; never silently generates new identity/seed on first read, repeat read, or fresh restart".to_owned(),
+                    ));
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if crate::external::store::find_quarantine_backup(&file).is_some() {
+                    return Err(PairingError::Identity(
+                        "receiver.json was quarantined earlier; refusing to regenerate identity/seed on repeat read or fresh restart".to_owned(),
+                    ));
+                }
+                None
+            }
+            Err(_) => {
+                crate::external::store::quarantine_corrupt_file(&file);
+                return Err(PairingError::Identity(
+                    "unreadable receiver.json quarantined; never silently generates new identity/seed on first read, repeat read, or fresh restart".to_owned(),
+                ));
+            }
+        };
         let identity = match existing {
             Some(mut identity) => {
                 let clean = clean_name(Some(name), "PearTube TV");
@@ -323,5 +344,43 @@ mod tests {
             & 0o777;
         assert_eq!(mode, 0o600);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_receiver_quarantines_and_never_regenerates_on_first_repeat_or_fresh_open() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = ReceiverIdentity::file(dir.path());
+        let corrupt = b"{ this is not valid receiver json ";
+        fs::write(&file, corrupt).expect("write corrupt receiver");
+
+        // First read, repeat read, and fresh open all fail loudly instead of minting a new seed.
+        assert!(
+            ReceiverIdentity::load_or_create(dir.path(), "Kitchen TV").is_err(),
+            "first read must fail"
+        );
+        assert!(
+            ReceiverIdentity::load_or_create(dir.path(), "Kitchen TV").is_err(),
+            "repeat read must fail"
+        );
+        assert!(
+            ReceiverIdentity::load_or_create(dir.path(), "Den TV").is_err(),
+            "fresh open must fail"
+        );
+
+        // No live receiver.json was regenerated; the corrupt bytes are preserved in a backup.
+        assert!(
+            !file.exists(),
+            "corrupt receiver.json must not be silently overwritten"
+        );
+        let backups: Vec<_> = fs::read_dir(dir.path())
+            .expect("read dir")
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains("corrupt"))
+            .collect();
+        assert!(
+            !backups.is_empty(),
+            "a .corrupt-* backup must preserve the original bytes"
+        );
+        assert_eq!(fs::read(backups[0].path()).expect("read backup"), corrupt);
     }
 }
