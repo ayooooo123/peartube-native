@@ -1117,11 +1117,9 @@ async fn apply_incremental_keys(
             continue;
         }
         if let Some(op) = op
-            && op.get("type").and_then(Value::as_str) == Some("announce")
+            && let Some(announce) = super::catalog::announce_from(&op)
         {
-            if let Some(announce) = super::catalog::announce_from(&op)
-                && let Some(blob_key) = parse_hex32(&announce.blobs)
-            {
+            if let Some(blob_key) = parse_hex32(&announce.blobs) {
                 replication.register_key(blob_key, &scope_id);
             }
             let item = Item {
@@ -1208,7 +1206,7 @@ async fn scan_view_full(
             }
         } else if !is_system_view_key(&sub)
             && let Some(op) = decode_op(node.value)
-            && op.get("type").and_then(Value::as_str) == Some("announce")
+            && super::catalog::announce_from(&op).is_some()
         {
             entries.push(Item { sub, entry: op });
         }

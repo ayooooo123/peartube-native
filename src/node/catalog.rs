@@ -692,38 +692,35 @@ impl Catalog {
             .map(|item| item.entry.clone())
     }
 
+    fn streamable_entry(&self, op: Value) -> Option<Value> {
+        let announce = announce_from(&op)?;
+        let _ = self.blobs.resolve_video_key(&announce);
+        Some(op)
+    }
+
     /// `findEntry(key)`: one record, with the shared `channel:<hex>/<sub>` form.
     pub async fn find_entry(&self, key: &str) -> Option<Value> {
         if let Some((entry, _, _)) = lock(&self.ephemeral).get(key) {
-            return Some(entry.clone());
+            return announce_from(entry).map(|_| entry.clone());
         }
         if let Some((channel, sub)) = split_key(key) {
             if channel == self.channel.primary_key() {
                 if let Some(entry) = self.primary_cached_entry(&sub) {
-                    if let Some(announce) = announce_from(&entry) {
-                        let _ = self.blobs.resolve_video_key(&announce);
-                    }
-                    return Some(entry);
+                    return self.streamable_entry(entry);
                 }
                 self.channel.applied().await;
                 let op = self
                     .channel
                     .view_get_timeout(sub.as_bytes())
                     .await
-                    .or_else(|| lock(&self.local_announces).get(&sub).cloned());
-                if let Some(announce) = op.as_ref().and_then(announce_from) {
-                    let _ = self.blobs.resolve_video_key(&announce);
-                }
-                return op;
+                    .or_else(|| lock(&self.local_announces).get(&sub).cloned())?;
+                return self.streamable_entry(op);
             }
             let record = self.sources.get(&channel)?;
             if record.hydrated()
                 && let Some(entry) = record.entry_by_sub(&sub)
             {
-                if let Some(announce) = announce_from(&entry) {
-                    let _ = self.blobs.resolve_video_key(&announce);
-                }
-                return Some(entry);
+                return self.streamable_entry(entry);
             }
             let bee = self.sources.wake(&channel, true).await?;
             let mut node = bee.view.view().get(sub.as_bytes()).await.ok().flatten();
@@ -738,27 +735,18 @@ impl Catalog {
             {
                 op = record.entry_by_sub(&sub);
             }
-            if let Some(announce) = op.as_ref().and_then(announce_from) {
-                let _ = self.blobs.resolve_video_key(&announce);
-            }
-            return op;
+            return op.and_then(|op| self.streamable_entry(op));
         }
         if let Some(entry) = self.primary_cached_entry(key) {
-            if let Some(announce) = announce_from(&entry) {
-                let _ = self.blobs.resolve_video_key(&announce);
-            }
-            return Some(entry);
+            return self.streamable_entry(entry);
         }
         self.channel.applied().await;
         let op = self
             .channel
             .view_get_timeout(key.as_bytes())
             .await
-            .or_else(|| lock(&self.local_announces).get(key).cloned());
-        if let Some(announce) = op.as_ref().and_then(announce_from) {
-            let _ = self.blobs.resolve_video_key(&announce);
-        }
-        op
+            .or_else(|| lock(&self.local_announces).get(key).cloned())?;
+        self.streamable_entry(op)
     }
 
     /// `openUri(uri)`. The Rust API keeps the caller's `joinSource` flag for its own callers

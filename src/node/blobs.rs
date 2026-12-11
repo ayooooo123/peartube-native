@@ -2378,6 +2378,9 @@ where
             let Some(announce) = announce_from_op(&op) else {
                 continue;
             };
+            if !super::catalog::is_streamable_announce(&announce) {
+                continue;
+            }
             if announce.wrapped_key.is_some() {
                 self.resolve_video_key(&announce);
             }
@@ -3700,12 +3703,13 @@ where
                 Ok(announce)
             }
             Err(err) => {
-                if named {
+                if named && session.length() > 0 && session.byte_length() > 0 {
                     session.close();
                     return Err(err);
                 }
-                self.inner.store.purge(session.discovery_key()).await?;
+                let discovery = *session.discovery_key();
                 session.close();
+                self.inner.store.purge_with(&discovery, true).await?;
                 Err(err)
             }
         }
@@ -3973,7 +3977,9 @@ where
             let Some(op) = decode_op(&value) else {
                 continue;
             };
-            if let Some(announce) = announce_from_op(&op) {
+            if let Some(announce) = announce_from_op(&op)
+                && super::catalog::is_streamable_announce(&announce)
+            {
                 existing.insert(format!(
                     "{}/{}:{}",
                     announce.id, announce.blobs, announce.blob.block_offset
@@ -4009,6 +4015,9 @@ where
             let Some(announce) = announce_from_op(&op) else {
                 continue;
             };
+            if !super::catalog::is_streamable_announce(&announce) {
+                continue;
+            }
             let slice = format!(
                 "{}/{}:{}",
                 announce.id, announce.blobs, announce.blob.block_offset

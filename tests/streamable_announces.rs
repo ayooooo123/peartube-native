@@ -2,21 +2,28 @@
 //! excluded from catalog search and catalog-cache hydration and rejected by `put` /
 //! `publish_channel`, while genuine remote uncached P2P entries remain visible and streamable.
 
+use std::collections::HashSet;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use corestore::{Corestore, GetOptions as StoreGetOptions};
+use hypercore::storage::Alias;
 use peartube_native::node::Node;
 use peartube_native::node::api::{Announce, PutMeta, SearchOptions, SourceObject, SourceSpec};
 use peartube_native::node::apply::Apply;
+use peartube_native::node::blobs::{
+    BlobHost, Blobs, ChannelView, Compact, ContentSwarm, SendFuture, ViewEntries,
+};
 use peartube_native::node::catalog::{Catalog, CatalogBlobs};
 use peartube_native::node::channel::{Channel, Hooks};
 use peartube_native::node::core::{NodeSource, create_node};
 use peartube_native::node::replication::ScopedReplication;
 use peartube_native::node::sources::{Sources, SourcesDeps};
+use protomux::{Mux, StreamInfo};
 use serde_json::{Map, Value, json};
 
 const HEX_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -561,6 +568,21 @@ fn put_and_publish_channel_reject_empty_and_invalid_announces() {
             .await
             .expect("close timeout")
             .expect("close node");
+
+        // Verify the named empty upload actually removed its Corestore alias on disk.
+        let store = Corestore::open(&storage.join("corestore")).expect("reopen corestore");
+        let empty_alias = Alias {
+            namespace: *store.namespace_key(),
+            name: "job:empty-regression".to_owned(),
+        };
+        assert_eq!(
+            store
+                .storage()
+                .get_alias(&empty_alias)
+                .expect("read empty alias"),
+            None,
+            "named empty put must purge its Corestore alias"
+        );
     });
 }
 
@@ -782,15 +804,18 @@ fn catalog_search_never_probes_or_marks_local_zero_size_kept_blob() {
         // reaches Catalog::collect's raw probe and emit loops even outside catalog-cache.json.
         tokio::time::timeout(
             TIMEOUT,
-            channel.append(make_announce(
-                "mb:soadtox000001:s01e04",
-                "Zero Kept Oplog Trap",
-                0,
-                HEX_A,
-                json!(HEX_D),
-                0,
-                0,
-            )),
+            Channel::append(
+                &channel,
+                make_announce(
+                    "mb:soadtox000001:s01e04",
+                    "Zero Kept Oplog Trap",
+                    0,
+                    HEX_A,
+                    json!(HEX_D),
+                    0,
+                    0,
+                ),
+            ),
         )
         .await
         .expect("channel append timeout")
@@ -831,6 +856,1051 @@ fn catalog_search_never_probes_or_marks_local_zero_size_kept_blob() {
         tokio::time::timeout(TIMEOUT, channel.close())
             .await
             .expect("channel close timeout");
+    });
+}
+
+#[test]
+fn named_empty_put_with_expected_size_purges_core_while_partial_preserves_resume() {
+    block_on(async {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let storage = dir.path().join("node");
+        let node = tokio::time::timeout(
+            TIMEOUT,
+            create_node(json!({
+                "storage": storage.display().to_string(),
+                "bootstrap": ["127.0.0.1:9"],
+                "lanDiscovery": false,
+                "worklet": true,
+                "streamServer": false,
+            })),
+        )
+        .await
+        .expect("create_node timeout")
+        .expect("create node");
+
+        // 1. Named empty upload with positive expected_size fails with Truncated AND must purge
+        // its empty named core and alias.
+        let empty_expected_err = tokio::time::timeout(
+            TIMEOUT,
+            node.put(
+                PutMeta {
+                    id: "mb:soadtrunc0001:s01e01".to_owned(),
+                    title: "Empty Truncated".to_owned(),
+                    store: Some("job:empty-with-expected".to_owned()),
+                    expected_size: Some(Some(4096)),
+                    private_entry: None,
+                    epoch: None,
+                    extra: Map::new(),
+                },
+                NodeSource::bytes(Vec::new()),
+            ),
+        )
+        .await
+        .expect("empty expected put timeout")
+        .expect_err("empty upload with positive expected_size must fail");
+        assert!(
+            empty_expected_err
+                .to_string()
+                .contains("Truncated transfer"),
+            "unexpected error for empty upload with expected_size: {empty_expected_err}"
+        );
+
+        // 2. Positive control: a nonempty partial named upload fails with Truncated AND MUST
+        // keep its Corestore alias and written bytes so a retry can resume cleanly.
+        let full_payload: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
+        let partial_err = tokio::time::timeout(
+            TIMEOUT,
+            node.put(
+                PutMeta {
+                    id: "mb:soadtrunc0001:s01e02".to_owned(),
+                    title: "Partial Resumable".to_owned(),
+                    store: Some("job:partial-resume".to_owned()),
+                    expected_size: Some(Some(full_payload.len() as u64)),
+                    private_entry: None,
+                    epoch: None,
+                    extra: Map::new(),
+                },
+                NodeSource::bytes(full_payload[..2048].to_vec()),
+            ),
+        )
+        .await
+        .expect("partial put timeout")
+        .expect_err("partial upload must fail with Truncated");
+        assert!(
+            partial_err.to_string().contains("Truncated transfer"),
+            "unexpected error for partial upload: {partial_err}"
+        );
+
+        tokio::time::timeout(TIMEOUT, node.close())
+            .await
+            .expect("close timeout")
+            .expect("close node");
+
+        // Inspect Corestore directly on disk to confirm alias/core removal vs preservation.
+        {
+            let store = Corestore::open(&storage.join("corestore")).expect("open corestore");
+            let ns = *store.namespace_key();
+            let empty_alias = Alias {
+                namespace: ns,
+                name: "job:empty-with-expected".to_owned(),
+            };
+            assert_eq!(
+                store
+                    .storage()
+                    .get_alias(&empty_alias)
+                    .expect("get empty alias"),
+                None,
+                "named empty upload with positive expected_size must remove its Corestore alias"
+            );
+
+            let partial_alias = Alias {
+                namespace: ns,
+                name: "job:partial-resume".to_owned(),
+            };
+            let partial_disc = store
+                .storage()
+                .get_alias(&partial_alias)
+                .expect("get partial alias")
+                .expect("nonempty partial upload must keep its Corestore alias");
+            let reopened = tokio::time::timeout(
+                TIMEOUT,
+                store.get(StoreGetOptions::name("job:partial-resume")),
+            )
+            .await
+            .expect("reopen partial core timeout")
+            .expect("reopen partial core");
+            assert_eq!(
+                *reopened.discovery_key(),
+                partial_disc,
+                "alias must point to the partial resumable core"
+            );
+            assert!(
+                reopened.length() > 0,
+                "partial core must retain written blocks"
+            );
+            assert_eq!(
+                reopened.byte_length(),
+                2048,
+                "partial core must retain its 2048 written bytes"
+            );
+            reopened.close();
+        }
+
+        // Reopen node and resume the preserved partial named upload to completion.
+        let resumed_node = tokio::time::timeout(
+            TIMEOUT,
+            create_node(json!({
+                "storage": storage.display().to_string(),
+                "bootstrap": ["127.0.0.1:9"],
+                "lanDiscovery": false,
+                "worklet": true,
+                "streamServer": false,
+            })),
+        )
+        .await
+        .expect("reopen node timeout")
+        .expect("reopen node");
+
+        let resumed = tokio::time::timeout(
+            TIMEOUT,
+            resumed_node.put(
+                PutMeta {
+                    id: "mb:soadtrunc0001:s01e02".to_owned(),
+                    title: "Partial Resumable".to_owned(),
+                    store: Some("job:partial-resume".to_owned()),
+                    expected_size: Some(Some(full_payload.len() as u64)),
+                    private_entry: None,
+                    epoch: None,
+                    extra: Map::new(),
+                },
+                NodeSource::bytes(full_payload.clone()),
+            ),
+        )
+        .await
+        .expect("resumed put timeout")
+        .expect("resumed partial upload must succeed");
+        assert_eq!(resumed.size, full_payload.len() as u64);
+
+        tokio::time::timeout(TIMEOUT, resumed_node.close())
+            .await
+            .expect("close resumed node timeout")
+            .expect("close resumed node");
+    });
+}
+
+#[test]
+fn find_entry_filters_unstreamable_and_preserves_remote_uncached() {
+    block_on(async {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let storage = dir.path().join("node");
+        let node = tokio::time::timeout(
+            TIMEOUT,
+            create_node(json!({
+                "storage": storage.display().to_string(),
+                "bootstrap": ["127.0.0.1:9"],
+                "lanDiscovery": false,
+                "worklet": true,
+                "streamServer": true,
+            })),
+        )
+        .await
+        .expect("create_node timeout")
+        .expect("create node");
+
+        let status = tokio::time::timeout(TIMEOUT, node.status())
+            .await
+            .expect("status timeout");
+        let primary = status.channel;
+        let writer = status.writer;
+
+        let zero_op = make_announce(
+            "mb:soadfind00001:s01e01",
+            "Zero Direct Lookup",
+            0,
+            HEX_A,
+            json!(HEX_C),
+            0,
+            0,
+        );
+        let zero_block_op = make_announce(
+            "mb:soadfind00001:s01e02",
+            "Zero Block Direct Lookup",
+            1024,
+            HEX_A,
+            json!(HEX_D),
+            0,
+            1024,
+        );
+        let valid_remote_op = make_announce(
+            "mb:soadfind00001:s01e03",
+            "Valid Remote Direct Lookup",
+            28_500_000,
+            HEX_A,
+            json!(HEX_B),
+            55,
+            28_500_000,
+        );
+        for op in [zero_op, zero_block_op, valid_remote_op] {
+            tokio::time::timeout(TIMEOUT, node.append(op))
+                .await
+                .expect("append timeout")
+                .expect("append");
+        }
+
+        let zero_sub = format!("mb:soadfind00001:s01e01/{writer}/{HEX_C}:0");
+        let zero_block_sub = format!("mb:soadfind00001:s01e02/{writer}/{HEX_D}:0");
+        let valid_sub = format!("mb:soadfind00001:s01e03/{writer}/{HEX_B}:0");
+
+        // Check both before and after primary cache population, in unprefixed and channel: forms.
+        for _ in 0..2 {
+            for bad_key in [
+                zero_sub.clone(),
+                format!("channel:{primary}/{zero_sub}"),
+                zero_block_sub.clone(),
+                format!("channel:{primary}/{zero_block_sub}"),
+            ] {
+                let found = tokio::time::timeout(TIMEOUT, node.find_entry(&bad_key))
+                    .await
+                    .expect("find bad timeout")
+                    .expect("find bad");
+                assert!(
+                    found.is_none(),
+                    "find_entry must reject unstreamable key {bad_key}: {found:?}"
+                );
+            }
+            for good_key in [valid_sub.clone(), format!("channel:{primary}/{valid_sub}")] {
+                let found = tokio::time::timeout(TIMEOUT, node.find_entry(&good_key))
+                    .await
+                    .expect("find valid timeout")
+                    .expect("find valid")
+                    .expect("valid remote uncached P2P row must resolve in find_entry");
+                assert_eq!(
+                    found.get("id").and_then(Value::as_str),
+                    Some("mb:soadfind00001:s01e03")
+                );
+                assert_eq!(found.get("blobs").and_then(Value::as_str), Some(HEX_B));
+            }
+            // Populate primary cache via search and re-check the cached find_entry path.
+            let results =
+                tokio::time::timeout(TIMEOUT, node.search(None, SearchOptions::default()))
+                    .await
+                    .expect("search timeout")
+                    .expect("search");
+            assert_eq!(results.len(), 1);
+        }
+
+        tokio::time::timeout(TIMEOUT, node.close())
+            .await
+            .expect("close timeout")
+            .expect("close node");
+    });
+}
+
+fn memory_mux_pair() -> (Mux, Mux) {
+    struct ChanRead(tokio::sync::mpsc::UnboundedReceiver<Bytes>);
+    struct ChanWrite(tokio::sync::mpsc::UnboundedSender<Bytes>);
+
+    impl protomux::FrameRead for ChanRead {
+        async fn read(&mut self) -> std::io::Result<Option<Bytes>> {
+            Ok(self.0.recv().await)
+        }
+    }
+    impl protomux::FrameWrite for ChanWrite {
+        async fn write(&mut self, frame: Bytes) -> std::io::Result<()> {
+            self.0
+                .send(frame)
+                .map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "closed"))
+        }
+
+        async fn close(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let (tx_a, rx_b) = tokio::sync::mpsc::unbounded_channel();
+    let (tx_b, rx_a) = tokio::sync::mpsc::unbounded_channel();
+    let a = Mux::new(
+        ChanRead(rx_a),
+        ChanWrite(tx_a),
+        StreamInfo {
+            is_initiator: true,
+            handshake_hash: Some([9u8; 64]),
+            remote_public_key: Some([4u8; 32]),
+        },
+    );
+    let b = Mux::new(
+        ChanRead(rx_b),
+        ChanWrite(tx_b),
+        StreamInfo {
+            is_initiator: false,
+            handshake_hash: Some([9u8; 64]),
+            remote_public_key: Some([3u8; 32]),
+        },
+    );
+    (a, b)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sources_live_full_and_incremental_refresh_filter_unstreamable() {
+    let writer_dir = tempfile::tempdir().expect("writer tempdir");
+    let follower_dir = tempfile::tempdir().expect("follower tempdir");
+    let writer_root = Corestore::open(writer_dir.path()).expect("writer corestore");
+    let follower_store = Corestore::open(follower_dir.path()).expect("follower corestore");
+    let closing = Arc::new(AtomicBool::new(false));
+    let writer_rep = ScopedReplication::new(writer_root.clone(), closing.clone());
+    let follower_rep = ScopedReplication::new(follower_store.clone(), closing.clone());
+
+    // Create a writable source channel in its own Corestore and replicate it to the follower
+    // over an in-memory Protomux link so Sources runs both scan_view_full and incremental diff.
+    let writer_ns = writer_root.namespace("tracker");
+    let writer_probe = tokio::time::timeout(TIMEOUT, writer_ns.get(StoreGetOptions::name("local")))
+        .await
+        .expect("writer probe timeout")
+        .expect("writer probe");
+    let source_primary = *writer_probe.key();
+    let source_disc = hypercore::crypto::discovery_key(&source_primary);
+    writer_probe.close();
+    let source_hex = hex_encode(&source_primary);
+    let scope_id = format!("channel:{source_hex}");
+    let writer_wakeup = writer_rep.wakeup_for(&scope_id);
+    let writer_channel = tokio::time::timeout(
+        TIMEOUT,
+        Channel::open(
+            writer_ns,
+            None,
+            source_primary,
+            None,
+            Apply::new(source_hex.clone()),
+            Hooks::default(),
+            writer_wakeup,
+            closing.clone(),
+            true,
+        ),
+    )
+    .await
+    .expect("writer channel open timeout")
+    .expect("writer channel open");
+    writer_channel.mark_use_primary();
+    let writer_hex = writer_channel.local_key();
+
+    // Batch 1 (exercising scan_view_full on first live refresh):
+    // 1 zero-byte, 1 zero-block, 1 valid remote uncached P2P entry.
+    for op in [
+        make_announce(
+            "mb:soadlive00001:s01e01",
+            "Live Full Zero",
+            0,
+            HEX_A,
+            json!(HEX_C),
+            0,
+            0,
+        ),
+        make_announce(
+            "mb:soadlive00001:s01e02",
+            "Live Full Zero Block",
+            4096,
+            HEX_A,
+            json!(HEX_D),
+            0,
+            4096,
+        ),
+        make_announce(
+            "mb:soadlive00001:s01e03",
+            "Live Full Valid",
+            12_000_000,
+            HEX_A,
+            json!(HEX_B),
+            24,
+            12_000_000,
+        ),
+    ] {
+        tokio::time::timeout(TIMEOUT, Channel::append(&writer_channel, op))
+            .await
+            .expect("batch1 append timeout")
+            .expect("batch1 append");
+    }
+    tokio::time::timeout(TIMEOUT, writer_channel.applied())
+        .await
+        .expect("batch1 applied timeout");
+    writer_rep.register_topic(source_disc, &scope_id);
+    tokio::time::timeout(
+        TIMEOUT,
+        writer_rep.register_bee(&scope_id, writer_channel.auto().clone()),
+    )
+    .await
+    .expect("writer register_bee timeout");
+
+    let cache_file = follower_dir.path().join("catalog-cache.json");
+    let sources = Sources::new(
+        Arc::new(SourcesDeps {
+            store: follower_store.clone(),
+            replication: follower_rep.clone(),
+            closing: closing.clone(),
+            update: Arc::new(|| {}),
+            join_topic: Arc::new(|_| {}),
+            leave_topic: Arc::new(|_| {}),
+            make_apply: Arc::new(|key| Apply::new(key.to_owned())),
+            flush: Arc::new(|| Box::pin(async {})),
+            release_landing: Arc::new(|_, _| Box::pin(async {})),
+            cache_file: cache_file.clone(),
+            worklet: true,
+            cap: 4,
+            max_active: Some(4),
+        }),
+        &[SourceSpec::Object(SourceObject {
+            uri: None,
+            key: Some(source_hex.clone()),
+            kind: Some("channel".to_owned()),
+            alias: Some("Live Source".to_owned()),
+        })],
+    );
+
+    // Wake the followed source and attach an in-memory Protomux connection between writer & follower.
+    let woken = tokio::time::timeout(TIMEOUT, sources.wake(&source_hex, true))
+        .await
+        .expect("wake timeout");
+    assert!(woken.is_some(), "followed source must wake");
+
+    let (writer_mux, follower_mux) = memory_mux_pair();
+    writer_rep.replicate_conn(&writer_mux, &[source_disc]);
+    follower_rep.replicate_conn(&follower_mux, &[source_disc]);
+    writer_mux.ready();
+    follower_mux.ready();
+
+    // First refresh runs scan_view_full once the replicated view lands.
+    let deadline1 = Instant::now() + TIMEOUT;
+    loop {
+        let ok = tokio::time::timeout(TIMEOUT, sources.refresh(&source_hex, true))
+            .await
+            .expect("full refresh timeout");
+        if ok && sources.list(None)[0].entries == Some(1) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline1,
+            "timed out waiting for initial live full refresh: {:?}",
+            sources.list(None)
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let listed_after_full = sources.list(None);
+    assert_eq!(listed_after_full.len(), 1);
+    assert_eq!(
+        listed_after_full[0].entries,
+        Some(1),
+        "scan_view_full must only count the 1 streamable entry"
+    );
+    sources.flush();
+    let saved_full: Value =
+        serde_json::from_str(&std::fs::read_to_string(&cache_file).expect("read cache1"))
+            .expect("parse cache1");
+    let saved_full_entries = saved_full["channels"][&source_hex]["entries"]
+        .as_array()
+        .expect("cache1 entries array");
+    assert_eq!(
+        saved_full_entries.len(),
+        1,
+        "catalog-cache.json must only persist streamable entries after full scan: {saved_full_entries:?}"
+    );
+    assert_eq!(
+        saved_full_entries[0][1]["id"].as_str(),
+        Some("mb:soadlive00001:s01e03")
+    );
+
+    // Batch 2 (exercising try_incremental_diff -> apply_incremental_keys):
+    // 1 new zero-byte announce + 1 new valid remote uncached announce.
+    for op in [
+        make_announce(
+            "mb:soadlive00001:s01e04",
+            "Live Inc Zero",
+            0,
+            HEX_A,
+            json!(HEX_E),
+            0,
+            0,
+        ),
+        make_announce(
+            "mb:soadlive00001:s01e05",
+            "Live Inc Valid",
+            16_000_000,
+            HEX_A,
+            json!(HEX_B),
+            32,
+            16_000_000,
+        ),
+    ] {
+        tokio::time::timeout(TIMEOUT, Channel::append(&writer_channel, op))
+            .await
+            .expect("batch2 append timeout")
+            .expect("batch2 append");
+    }
+    tokio::time::timeout(TIMEOUT, writer_channel.applied())
+        .await
+        .expect("batch2 applied timeout");
+    tokio::time::timeout(
+        TIMEOUT,
+        writer_rep.sync_bee_cores(&scope_id, writer_channel.auto()),
+    )
+    .await
+    .expect("writer sync_bee_cores timeout");
+
+    let deadline2 = Instant::now() + TIMEOUT;
+    loop {
+        let ok = tokio::time::timeout(TIMEOUT, sources.refresh(&source_hex, true))
+            .await
+            .expect("incremental refresh timeout");
+        if ok && sources.list(None)[0].entries == Some(2) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline2,
+            "timed out waiting for incremental refresh: {:?}",
+            sources.list(None)
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let listed_after_inc = sources.list(None);
+    assert_eq!(
+        listed_after_inc[0].entries,
+        Some(2),
+        "apply_incremental_keys must ignore zero-byte announces and count only the 2 streamable entries"
+    );
+    sources.flush();
+    let saved_inc: Value =
+        serde_json::from_str(&std::fs::read_to_string(&cache_file).expect("read cache2"))
+            .expect("parse cache2");
+    let saved_inc_entries = saved_inc["channels"][&source_hex]["entries"]
+        .as_array()
+        .expect("cache2 entries array");
+    assert_eq!(
+        saved_inc_entries.len(),
+        2,
+        "catalog-cache.json must only persist the 2 streamable entries after incremental sync: {saved_inc_entries:?}"
+    );
+    let persisted_ids: HashSet<&str> = saved_inc_entries
+        .iter()
+        .filter_map(|pair| pair[1]["id"].as_str())
+        .collect();
+    assert_eq!(
+        persisted_ids,
+        HashSet::from(["mb:soadlive00001:s01e03", "mb:soadlive00001:s01e05"])
+    );
+
+    // Also verify Catalog::find_entry on the followed source rejects unstreamable rows and
+    // preserves valid remote uncached rows.
+    let primary_store = follower_store.namespace("tracker-primary");
+    let primary_probe =
+        tokio::time::timeout(TIMEOUT, primary_store.get(StoreGetOptions::name("local")))
+            .await
+            .expect("primary probe timeout")
+            .expect("primary probe");
+    let primary_key = *primary_probe.key();
+    primary_probe.close();
+    let primary_hex = hex_encode(&primary_key);
+    let primary_wakeup = follower_rep.wakeup_for(&format!("channel:{primary_hex}"));
+    let primary_channel = tokio::time::timeout(
+        TIMEOUT,
+        Channel::open(
+            primary_store,
+            None,
+            primary_key,
+            None,
+            Apply::new(primary_hex),
+            Hooks::default(),
+            primary_wakeup,
+            closing.clone(),
+            true,
+        ),
+    )
+    .await
+    .expect("primary open timeout")
+    .expect("primary open");
+    let trap_blobs = Arc::new(TrapCatalogBlobs {
+        kept_zero_blob: hex_key_bytes(HEX_C),
+        probed: Mutex::new(Vec::new()),
+        cached_checked: Mutex::new(Vec::new()),
+    });
+    let catalog = Catalog::new(primary_channel.clone(), sources.clone(), trap_blobs, None);
+
+    let bad_followed_key =
+        format!("channel:{source_hex}/mb:soadlive00001:s01e04/{writer_hex}/{HEX_E}:0");
+    assert!(
+        tokio::time::timeout(TIMEOUT, catalog.find_entry(&bad_followed_key))
+            .await
+            .expect("find bad followed timeout")
+            .is_none(),
+        "followed find_entry must reject unstreamable row"
+    );
+    let good_followed_key =
+        format!("channel:{source_hex}/mb:soadlive00001:s01e05/{writer_hex}/{HEX_B}:0");
+    let found_followed = tokio::time::timeout(TIMEOUT, catalog.find_entry(&good_followed_key))
+        .await
+        .expect("find good followed timeout")
+        .expect("followed find_entry must preserve valid remote uncached row");
+    assert_eq!(
+        found_followed.get("id").and_then(Value::as_str),
+        Some("mb:soadlive00001:s01e05")
+    );
+
+    let record = sources.get(&source_hex).expect("source record");
+    tokio::time::timeout(TIMEOUT, sources.hibernate(&record))
+        .await
+        .expect("hibernate timeout");
+    tokio::time::timeout(TIMEOUT, primary_channel.close())
+        .await
+        .expect("primary close timeout");
+    tokio::time::timeout(TIMEOUT, writer_channel.close())
+        .await
+        .expect("writer close timeout");
+}
+
+#[derive(Debug)]
+struct FakeChannelError(String);
+
+impl std::fmt::Display for FakeChannelError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for FakeChannelError {}
+
+struct FakeChannelView {
+    primary: [u8; 32],
+    writer: [u8; 32],
+    entries: Mutex<ViewEntries>,
+    appended: Mutex<Vec<Value>>,
+}
+
+#[derive(Clone)]
+struct FakeChannelHandle(Arc<FakeChannelView>);
+
+impl ChannelView for FakeChannelHandle {
+    type Error = FakeChannelError;
+
+    fn local_writer(&self) -> [u8; 32] {
+        self.0.writer
+    }
+
+    fn primary_key(&self) -> [u8; 32] {
+        self.0.primary
+    }
+
+    fn current_epoch(&self) -> SendFuture<'_, u64> {
+        Box::pin(async { 0 })
+    }
+
+    fn local_role(&self) -> SendFuture<'_, String> {
+        Box::pin(async { "owner".to_owned() })
+    }
+
+    fn update(&self) -> SendFuture<'_, Result<(), Self::Error>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn entries(&self) -> SendFuture<'_, Result<ViewEntries, Self::Error>> {
+        let entries = self
+            .0
+            .entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        Box::pin(async move { Ok(entries) })
+    }
+
+    fn append(&self, op: &Value) -> SendFuture<'_, Result<(), Self::Error>> {
+        let op = op.clone();
+        self.0
+            .appended
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(op);
+        Box::pin(async { Ok(()) })
+    }
+
+    fn mark_has_entries(&self) {}
+
+    fn sync_writer_cores(&self) -> SendFuture<'_, ()> {
+        Box::pin(async {})
+    }
+}
+
+struct FakeSwarm {
+    announced: Mutex<Vec<[u8; 32]>>,
+}
+
+#[derive(Clone)]
+struct FakeSwarmHandle(Arc<FakeSwarm>);
+
+impl ContentSwarm for FakeSwarmHandle {
+    fn announce(&self, key: [u8; 32]) {
+        self.0
+            .announced
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(key);
+    }
+
+    fn want(&self, _key: [u8; 32], _owned: bool, _holds_all: bool) {}
+
+    fn leave(&self, _key: [u8; 32]) {}
+
+    fn down_bps(&self) -> f64 {
+        0.0
+    }
+
+    fn up_bps(&self) -> f64 {
+        0.0
+    }
+
+    fn inflight_range(&self) -> Option<(u32, u32)> {
+        None
+    }
+}
+
+struct FakeBlobHost {
+    registered_channel_blobs: Mutex<Vec<[u8; 32]>>,
+}
+
+#[derive(Clone)]
+struct FakeBlobHostHandle(Arc<FakeBlobHost>);
+
+impl BlobHost for FakeBlobHostHandle {
+    fn closing(&self) -> bool {
+        false
+    }
+
+    fn update(&self) {}
+
+    fn now_ms(&self) -> u64 {
+        1_700_000_000_000
+    }
+
+    fn has_vault(&self) -> bool {
+        false
+    }
+
+    fn epoch_key(&self, _channel_hex: &str, _epoch: u64) -> Option<[u8; 32]> {
+        None
+    }
+
+    fn access_key(&self, _channel_hex: &str, _epoch: u64) -> Option<[u8; 32]> {
+        None
+    }
+
+    fn find_announce(&self, _key: &str) -> SendFuture<'_, Option<Announce>> {
+        Box::pin(async { None })
+    }
+
+    fn ephemeral_announces(&self) -> SendFuture<'_, Vec<Announce>> {
+        Box::pin(async { Vec::new() })
+    }
+
+    fn refresh_catalog(&self) -> SendFuture<'_, ()> {
+        Box::pin(async {})
+    }
+
+    fn db_disk_bytes(&self) -> u64 {
+        0
+    }
+
+    fn free_bytes(&self) -> Option<u64> {
+        None
+    }
+
+    fn flush(&self) -> SendFuture<'_, ()> {
+        Box::pin(async {})
+    }
+
+    fn compact(&self, _policy: Compact) -> SendFuture<'_, ()> {
+        Box::pin(async {})
+    }
+
+    fn register_channel_blob_key(&self, key: [u8; 32]) {
+        self.0
+            .registered_channel_blobs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(key);
+    }
+}
+
+#[test]
+fn blobs_hydrate_owned_and_legacy_backfill_skip_unstreamable_announces() {
+    block_on(async {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Corestore::open(dir.path()).expect("corestore");
+        let primary = [0x11; 32];
+        let writer = [0x22; 32];
+        let writer_hex = hex_encode(&writer);
+
+        // Create two real writable cores in Corestore so hydrate_owned would otherwise mark both
+        // owned if it did not check is_streamable_announce first.
+        let valid_core = tokio::time::timeout(
+            TIMEOUT,
+            store.get(StoreGetOptions::name("video:hydrate-valid")),
+        )
+        .await
+        .expect("valid core timeout")
+        .expect("valid core");
+        tokio::time::timeout(TIMEOUT, valid_core.append(&[b"audio-payload".as_slice()]))
+            .await
+            .expect("valid core append timeout")
+            .expect("valid core append");
+        let valid_key = *valid_core.key();
+        let valid_hex = hex_encode(&valid_key);
+        valid_core.close();
+
+        let bad_core = tokio::time::timeout(
+            TIMEOUT,
+            store.get(StoreGetOptions::name("video:hydrate-bad")),
+        )
+        .await
+        .expect("bad core timeout")
+        .expect("bad core");
+        tokio::time::timeout(TIMEOUT, bad_core.append(&[b"nonempty-trap".as_slice()]))
+            .await
+            .expect("bad core append timeout")
+            .expect("bad core append");
+        let bad_key = *bad_core.key();
+        let bad_hex = hex_encode(&bad_key);
+        bad_core.close();
+
+        let zero_size_announce = make_announce(
+            "mb:soadhyd000001:s01e01",
+            "Hydrate Zero Size",
+            0,
+            HEX_A,
+            json!(bad_hex),
+            0,
+            0,
+        );
+        let zero_block_announce = make_announce(
+            "mb:soadhyd000001:s01e02",
+            "Hydrate Zero Block",
+            1024,
+            HEX_A,
+            json!(HEX_D),
+            0,
+            1024,
+        );
+        let valid_announce = make_announce(
+            "mb:soadhyd000001:s01e03",
+            "Hydrate Valid",
+            13,
+            HEX_A,
+            json!(valid_hex),
+            1,
+            13,
+        );
+
+        let channel = Arc::new(FakeChannelView {
+            primary,
+            writer,
+            entries: Mutex::new(vec![
+                (
+                    format!("mb:soadhyd000001:s01e01/{writer_hex}/{bad_hex}:0").into_bytes(),
+                    serde_json::to_vec(&zero_size_announce).expect("json"),
+                ),
+                (
+                    format!("mb:soadhyd000001:s01e02/{writer_hex}/{HEX_D}:0").into_bytes(),
+                    serde_json::to_vec(&zero_block_announce).expect("json"),
+                ),
+                (
+                    format!("mb:soadhyd000001:s01e03/{writer_hex}/{valid_hex}:0").into_bytes(),
+                    serde_json::to_vec(&valid_announce).expect("json"),
+                ),
+            ]),
+            appended: Mutex::new(Vec::new()),
+        });
+        let swarm = Arc::new(FakeSwarm {
+            announced: Mutex::new(Vec::new()),
+        });
+        let host = Arc::new(FakeBlobHost {
+            registered_channel_blobs: Mutex::new(Vec::new()),
+        });
+
+        let blobs = tokio::time::timeout(
+            TIMEOUT,
+            Blobs::open(
+                dir.path().to_path_buf(),
+                store.clone(),
+                FakeChannelHandle(channel.clone()),
+                FakeSwarmHandle(swarm.clone()),
+                FakeBlobHostHandle(host.clone()),
+                true,
+            ),
+        )
+        .await
+        .expect("Blobs::open timeout")
+        .expect("Blobs::open");
+
+        // Part A: hydrate_owned must register and own only the valid announce's blob key.
+        tokio::time::timeout(TIMEOUT, blobs.hydrate_owned())
+            .await
+            .expect("hydrate_owned timeout")
+            .expect("hydrate_owned");
+        {
+            let registered = host
+                .registered_channel_blobs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let unique: HashSet<[u8; 32]> = registered.iter().copied().collect();
+            assert_eq!(
+                unique,
+                HashSet::from([valid_key]),
+                "hydrate_owned must register only the valid streamable blob key: {registered:?}"
+            );
+            assert!(!registered.contains(&bad_key));
+            assert!(!registered.contains(&hex_key_bytes(HEX_D)));
+        }
+        assert!(
+            blobs.is_owned_blob(&valid_key),
+            "valid announce blob core must be marked owned"
+        );
+        assert!(
+            !blobs.is_owned_blob(&bad_key),
+            "zero-size announce must never be marked owned even if its core has blocks"
+        );
+
+        // Part B: sync_local_channel must skip zero-byte, zero-block, and invalid-blob entries
+        // in the legacy Hyperbee while still backfilling valid entries.
+        let legacy_store = store.namespace("channel");
+        let legacy_bee = tokio::time::timeout(TIMEOUT, hyperbee::Bee::open(&legacy_store, None))
+            .await
+            .expect("legacy bee open timeout")
+            .expect("legacy bee open");
+        let legacy_zero = make_announce(
+            "mb:soadleg000001:s01e01",
+            "Legacy Zero",
+            0,
+            HEX_A,
+            json!(HEX_C),
+            0,
+            0,
+        );
+        let legacy_zero_block = make_announce(
+            "mb:soadleg000001:s01e02",
+            "Legacy Zero Block",
+            4096,
+            HEX_A,
+            json!(HEX_D),
+            0,
+            4096,
+        );
+        let legacy_bad_blobs = make_announce(
+            "mb:soadleg000001:s01e03",
+            "Legacy Bad Blobs",
+            4096,
+            HEX_A,
+            json!("not-hex64"),
+            1,
+            4096,
+        );
+        let legacy_valid = make_announce(
+            "mb:soadleg000001:s01e04",
+            "Legacy Valid",
+            4096,
+            HEX_A,
+            json!(HEX_B),
+            1,
+            4096,
+        );
+        let mut batch = legacy_bee.batch();
+        batch.put(
+            b"entry/mb:soadleg000001:s01e01".as_slice(),
+            serde_json::to_vec(&legacy_zero).expect("json"),
+        );
+        batch.put(
+            b"entry/mb:soadleg000001:s01e02".as_slice(),
+            serde_json::to_vec(&legacy_zero_block).expect("json"),
+        );
+        batch.put(
+            b"entry/mb:soadleg000001:s01e03".as_slice(),
+            serde_json::to_vec(&legacy_bad_blobs).expect("json"),
+        );
+        batch.put(
+            b"entry/mb:soadleg000001:s01e04".as_slice(),
+            serde_json::to_vec(&legacy_valid).expect("json"),
+        );
+        tokio::time::timeout(TIMEOUT, batch.flush())
+            .await
+            .expect("legacy flush timeout")
+            .expect("legacy flush");
+        tokio::time::timeout(TIMEOUT, legacy_bee.close())
+            .await
+            .expect("legacy bee close timeout");
+
+        let sync = tokio::time::timeout(TIMEOUT, blobs.sync_local_channel())
+            .await
+            .expect("sync_local_channel timeout")
+            .expect("sync_local_channel");
+        assert_eq!(
+            sync.backfilled, 1,
+            "sync_local_channel must only backfill the 1 valid legacy announce"
+        );
+        assert_eq!(
+            sync.total, 2,
+            "sync_local_channel total must only count streamable existing + backfilled entries"
+        );
+        {
+            let appended = channel.appended.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(
+                appended.len(),
+                1,
+                "only 1 valid legacy announce must be appended: {appended:?}"
+            );
+            assert_eq!(
+                appended[0].get("id").and_then(Value::as_str),
+                Some("mb:soadleg000001:s01e04")
+            );
+            let announced = swarm.announced.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(
+                *announced,
+                vec![hex_key_bytes(HEX_B)],
+                "only the valid legacy announce blob key may be announced"
+            );
+        }
     });
 }
 
