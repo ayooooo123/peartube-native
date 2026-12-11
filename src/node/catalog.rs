@@ -173,10 +173,25 @@ impl Catalog {
         let Some(decoded) = decode_op(bytes) else {
             return;
         };
+        if decoded.get("type").and_then(Value::as_str) != Some("announce") {
+            return;
+        }
+        let writer = self.channel.local_key();
         let Some(announce) = announce_from(&decoded) else {
+            if let (Some(id), Some(blobs_hex)) = (
+                decoded.get("id").and_then(Value::as_str),
+                decoded.get("blobs").and_then(Value::as_str),
+            ) {
+                let offset = decoded
+                    .get("blob")
+                    .and_then(|blob| blob.get("blockOffset"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let key = format!("{id}/{writer}/{blobs_hex}:{offset}");
+                self.remove_local_announce(&key);
+            }
             return;
         };
-        let writer = self.channel.local_key();
         let key = format!(
             "{}/{}/{}:{}",
             announce.id, writer, announce.blobs, announce.blob.block_offset

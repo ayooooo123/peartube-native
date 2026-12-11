@@ -1904,6 +1904,225 @@ fn blobs_hydrate_owned_and_legacy_backfill_skip_unstreamable_announces() {
     });
 }
 
+#[test]
+fn unstreamable_same_key_replacement_evicts_local_overlay_across_refresh_and_restart() {
+    block_on(async {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let storage = dir.path().join("node");
+        let node = tokio::time::timeout(
+            TIMEOUT,
+            create_node(json!({
+                "storage": storage.display().to_string(),
+                "bootstrap": ["127.0.0.1:9"],
+                "lanDiscovery": false,
+                "worklet": true,
+                "streamServer": true,
+            })),
+        )
+        .await
+        .expect("create_node timeout")
+        .expect("create node");
+
+        let status = tokio::time::timeout(TIMEOUT, node.status())
+            .await
+            .expect("status timeout");
+        let primary = status.channel;
+        let writer = status.writer;
+
+        let replaced_id = "mb:soadrepl00001:s01e01";
+        let survivor_id = "mb:soadrepl00001:s01e02";
+        let replaced_sub = format!("{replaced_id}/{writer}/{HEX_B}:0");
+        let survivor_sub = format!("{survivor_id}/{writer}/{HEX_C}:0");
+
+        // 1. Append two valid streamable rows so both enter the Autobee view and local overlay.
+        let initial_valid = make_announce(
+            replaced_id,
+            "Replaced Track",
+            12_000_000,
+            HEX_A,
+            json!(HEX_B),
+            24,
+            12_000_000,
+        );
+        let survivor_valid = make_announce(
+            survivor_id,
+            "Survivor Track",
+            18_000_000,
+            HEX_A,
+            json!(HEX_C),
+            36,
+            18_000_000,
+        );
+        for op in [initial_valid, survivor_valid] {
+            tokio::time::timeout(TIMEOUT, node.append(op))
+                .await
+                .expect("initial append timeout")
+                .expect("initial append");
+        }
+
+        // Positive control: before replacement, both rows appear in search and find_entry.
+        let before = tokio::time::timeout(TIMEOUT, node.search(None, SearchOptions::default()))
+            .await
+            .expect("before search timeout")
+            .expect("before search");
+        assert_eq!(before.len(), 2, "expected both initial rows: {before:?}");
+        assert!(
+            tokio::time::timeout(TIMEOUT, node.find_entry(&replaced_sub))
+                .await
+                .expect("before find timeout")
+                .expect("before find")
+                .is_some(),
+            "positive control: valid row must resolve before replacement"
+        );
+
+        // 2. Append an unstreamable zero-size replacement with the EXACT same
+        // (id, writer, blobs, blockOffset) key.
+        let unstreamable_replacement =
+            make_announce(replaced_id, "Replaced Track", 0, HEX_A, json!(HEX_B), 0, 0);
+        tokio::time::timeout(TIMEOUT, node.append(unstreamable_replacement))
+            .await
+            .expect("replacement append timeout")
+            .expect("replacement append");
+
+        // Verify local-announces.json evicted ONLY the replaced key while keeping survivor.
+        let overlay_raw =
+            std::fs::read_to_string(storage.join("local-announces.json")).expect("read overlay");
+        let overlay: Value = serde_json::from_str(&overlay_raw).expect("parse overlay");
+        let overlay_entries = overlay
+            .get("entries")
+            .and_then(Value::as_object)
+            .expect("overlay entries");
+        assert!(
+            !overlay_entries.contains_key(&replaced_sub),
+            "replaced key must be evicted from local-announces.json: {overlay_entries:?}"
+        );
+        assert!(
+            overlay_entries.contains_key(&survivor_sub),
+            "unrelated survivor key must stay in local-announces.json: {overlay_entries:?}"
+        );
+
+        // 3. After refresh (full search, ID search, find_entry), replaced key must stay gone
+        // while survivor stays visible and resolvable.
+        let after_full = tokio::time::timeout(TIMEOUT, node.search(None, SearchOptions::default()))
+            .await
+            .expect("after full search timeout")
+            .expect("after full search");
+        assert_eq!(
+            after_full.len(),
+            1,
+            "stale replaced row must not reappear in full search: {after_full:?}"
+        );
+        assert_eq!(after_full[0].id, survivor_id);
+
+        let after_by_id = tokio::time::timeout(
+            TIMEOUT,
+            node.search(Some(replaced_id), SearchOptions::default()),
+        )
+        .await
+        .expect("after id search timeout")
+        .expect("after id search");
+        assert!(
+            after_by_id.is_empty(),
+            "stale replaced row must not reappear in ID search: {after_by_id:?}"
+        );
+
+        for key in [
+            replaced_sub.clone(),
+            format!("channel:{primary}/{replaced_sub}"),
+        ] {
+            let found = tokio::time::timeout(TIMEOUT, node.find_entry(&key))
+                .await
+                .expect("after find replaced timeout")
+                .expect("after find replaced");
+            assert!(
+                found.is_none(),
+                "find_entry must reject replaced key {key}: {found:?}"
+            );
+        }
+        assert!(
+            tokio::time::timeout(TIMEOUT, node.find_entry(&survivor_sub))
+                .await
+                .expect("after find survivor timeout")
+                .expect("after find survivor")
+                .is_some(),
+            "survivor must still resolve after refresh"
+        );
+
+        tokio::time::timeout(TIMEOUT, node.close())
+            .await
+            .expect("close timeout")
+            .expect("close node");
+
+        // 4. Restart the node from the same storage directory and re-verify full search,
+        // ID search, and find_entry.
+        let restarted = tokio::time::timeout(
+            TIMEOUT,
+            create_node(json!({
+                "storage": storage.display().to_string(),
+                "bootstrap": ["127.0.0.1:9"],
+                "lanDiscovery": false,
+                "worklet": true,
+                "streamServer": true,
+            })),
+        )
+        .await
+        .expect("restarted create_node timeout")
+        .expect("restarted create_node");
+
+        let restarted_full =
+            tokio::time::timeout(TIMEOUT, restarted.search(None, SearchOptions::default()))
+                .await
+                .expect("restarted full search timeout")
+                .expect("restarted full search");
+        assert_eq!(
+            restarted_full.len(),
+            1,
+            "stale replaced row must stay absent after restart: {restarted_full:?}"
+        );
+        assert_eq!(restarted_full[0].id, survivor_id);
+
+        let restarted_by_id = tokio::time::timeout(
+            TIMEOUT,
+            restarted.search(Some(replaced_id), SearchOptions::default()),
+        )
+        .await
+        .expect("restarted id search timeout")
+        .expect("restarted id search");
+        assert!(
+            restarted_by_id.is_empty(),
+            "stale replaced row must stay absent in ID search after restart: {restarted_by_id:?}"
+        );
+
+        for key in [
+            replaced_sub.clone(),
+            format!("channel:{primary}/{replaced_sub}"),
+        ] {
+            let found = tokio::time::timeout(TIMEOUT, restarted.find_entry(&key))
+                .await
+                .expect("restarted find replaced timeout")
+                .expect("restarted find replaced");
+            assert!(
+                found.is_none(),
+                "find_entry must stay None for replaced key {key} after restart: {found:?}"
+            );
+        }
+        let found_survivor = tokio::time::timeout(TIMEOUT, restarted.find_entry(&survivor_sub))
+            .await
+            .expect("restarted find survivor timeout")
+            .expect("restarted find survivor")
+            .expect("survivor must still resolve after restart");
+        assert_eq!(
+            found_survivor.get("id").and_then(Value::as_str),
+            Some(survivor_id)
+        );
+
+        tokio::time::timeout(TIMEOUT, restarted.close())
+            .await
+            .expect("restarted close timeout")
+            .expect("restarted close");
+    });
+}
+
 fn hex_encode(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
