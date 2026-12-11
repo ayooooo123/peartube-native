@@ -102,7 +102,9 @@ async fn replicate_readonly_core(
     reader_store.replicate(&mb);
 
     tokio::time::timeout(Duration::from_secs(15), async {
-        let _ = r.update(Some(Duration::from_secs(10))).await;
+        r.update(Some(Duration::from_secs(10)))
+            .await
+            .expect("update replicated core");
         r.download(0, Some(blocks.len() as u64), true)
             .await
             .expect("download replicated blocks");
@@ -243,7 +245,10 @@ impl BlobHost for DiskHost {
     fn flush(&self) -> SendFuture<'_, ()> {
         let store = self.0.store.clone();
         Box::pin(async move {
-            let _ = tokio::task::spawn_blocking(move || store.store().flush()).await;
+            tokio::task::spawn_blocking(move || store.store().flush())
+                .await
+                .expect("flush task")
+                .expect("flush store");
         })
     }
     fn compact(&self, policy: Compact) -> SendFuture<'_, ()> {
@@ -251,7 +256,10 @@ impl BlobHost for DiskHost {
         let relocate = policy.full && !policy.streaming && !policy.has_local_blobs;
         let store = self.0.store.clone();
         Box::pin(async move {
-            let _ = tokio::task::spawn_blocking(move || store.store().compact(relocate)).await;
+            tokio::task::spawn_blocking(move || store.store().compact(relocate))
+                .await
+                .expect("compact task")
+                .expect("compact store");
         })
     }
 }
