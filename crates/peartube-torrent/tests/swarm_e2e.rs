@@ -1119,13 +1119,17 @@ async fn swarm_seeding_disabled_pauses_unfinished_and_seed_ratio_limit_pauses_fi
     drop(r_rest);
     assert_eq!(got_rest, payload[131_072..]);
 
-    // Part 2: Finished torrent with seeding_enabled=true, seed_ratio_limit=0.5 seeds Engine B
-    // and then pauses once uploaded_bytes >= 0.5 * total_bytes.
+    // Part 2: Finished torrent with seeding_enabled=true seeds Engine B and then pauses once
+    // uploaded_bytes >= seed_ratio_limit * total_bytes. Engine A is Engine B's only source.
+    // A limit that A reaches during B's read pauses A after a 250 ms grace and cuts B off, so
+    // the limit stays off (0.0) until B has the whole file. A slow upload makes B's read last
+    // longer than that grace, as on a loaded runner.
     seeder.shutdown().await;
 
     a_cfg.seeding_enabled = true;
-    a_cfg.seed_ratio_limit = 0.5;
-    engine_a.update_config(a_cfg).await.unwrap();
+    a_cfg.seed_ratio_limit = 0.0;
+    a_cfg.max_upload_kbps = 512;
+    engine_a.update_config(a_cfg.clone()).await.unwrap();
     let magnet_a = magnet_with_peer(&artifact.magnet, engine_a.listen_addr().unwrap());
 
     let mut b_cfg = test_engine_cfg(leech_b_dir.path());
@@ -1152,7 +1156,10 @@ async fn swarm_seeding_disabled_pauses_unfinished_and_seed_ratio_limit_pauses_fi
         .unwrap();
     drop(r_b);
     assert_eq!(got_b, payload);
-    engine_b.shutdown().await;
+
+    // Engine B stays connected while A reaches the limit.
+    a_cfg.seed_ratio_limit = 0.5;
+    engine_a.update_config(a_cfg).await.unwrap();
 
     timeout(TEST_TIMEOUT, async {
         while engine_a.is_session_paused(&sess_a.session_id) != Some(true) {
@@ -1161,6 +1168,7 @@ async fn swarm_seeding_disabled_pauses_unfinished_and_seed_ratio_limit_pauses_fi
     })
     .await
     .expect("finished torrent should pause after reaching seed_ratio_limit=0.5");
+    engine_b.shutdown().await;
 
     // Verify Engine C cannot resolve from paused Engine A.
     let engine_c = TorrentEngine::new(test_engine_cfg(leech_c_dir.path()))
