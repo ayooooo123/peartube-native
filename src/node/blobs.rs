@@ -143,6 +143,9 @@ pub enum BlobsError {
         expected: u64,
         got: u64,
     },
+    EmptyStream {
+        id: String,
+    },
     MissingLocalBlock,
     HashOutOfStep {
         id: String,
@@ -185,6 +188,7 @@ impl std::fmt::Display for BlobsError {
                     "Truncated transfer for {id}: expected {expected} bytes, got {got}"
                 )
             }
+            Self::EmptyStream { id } => write!(f, "Empty media stream for {id}"),
             Self::MissingLocalBlock => write!(f, "Missing local block during rechunk"),
             Self::HashOutOfStep { id, hashed, size } => {
                 write!(f, "Hash is out of step for {id}: {hashed} of {size} bytes")
@@ -3655,6 +3659,16 @@ where
         };
         match started {
             Ok(announce) => {
+                if announce.size == 0
+                    || session.length() == 0
+                    || session.byte_length() == 0
+                    || !super::catalog::is_streamable_announce(&announce)
+                {
+                    let discovery = *session.discovery_key();
+                    session.close();
+                    self.inner.store.purge_with(&discovery, true).await?;
+                    return Err(BlobsError::EmptyStream { id: meta.id });
+                }
                 let key = *session.key();
                 self.register_owned(
                     key,
@@ -3903,6 +3917,9 @@ where
                     .ok_or(BlobsError::InvalidAnnounce)?
             }
         };
+        if !super::catalog::is_streamable_announce(&op) {
+            return Err(BlobsError::InvalidAnnounce);
+        }
         self.append_op(&op).await?;
         let blobs = parse_hex32(&op.blobs).unwrap_or_default();
         if self.is_owned_blob(&blobs) {

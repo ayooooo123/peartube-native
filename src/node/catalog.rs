@@ -173,24 +173,16 @@ impl Catalog {
         let Some(decoded) = decode_op(bytes) else {
             return;
         };
-        if decoded.get("type").and_then(Value::as_str) != Some("announce") {
-            return;
-        }
-        let Some(id) = decoded.get("id").and_then(Value::as_str) else {
+        let Some(announce) = announce_from(&decoded) else {
             return;
         };
-        let Some(blobs_hex) = decoded.get("blobs").and_then(Value::as_str) else {
-            return;
-        };
-        let offset = decoded
-            .get("blob")
-            .and_then(|blob| blob.get("blockOffset"))
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
         let writer = self.channel.local_key();
-        let key = format!("{id}/{writer}/{blobs_hex}:{offset}");
+        let key = format!(
+            "{}/{}/{}:{}",
+            announce.id, writer, announce.blobs, announce.blob.block_offset
+        );
         let primary_key = self.channel.primary_key();
-        if let Some(blob) = parse_hex32(blobs_hex) {
+        if let Some(blob) = parse_hex32(&announce.blobs) {
             self.blobs
                 .register_blob_scope(blob, &format!("channel:{primary_key}"));
         }
@@ -254,11 +246,8 @@ impl Catalog {
         };
         let scope = format!("channel:{primary_key}");
         for item in &entries {
-            if let Some(blob) = item
-                .entry
-                .get("blobs")
-                .and_then(Value::as_str)
-                .and_then(parse_hex32)
+            if let Some(announce) = announce_from(&item.entry)
+                && let Some(blob) = parse_hex32(&announce.blobs)
             {
                 self.blobs.register_blob_scope(blob, &scope);
             }
@@ -331,13 +320,9 @@ impl Catalog {
                 continue;
             }
             if let Some(op) = decode_op(node.value)
-                && op.get("type").and_then(Value::as_str) == Some("announce")
+                && let Some(announce) = announce_from(&op)
             {
-                if let Some(blob) = op
-                    .get("blobs")
-                    .and_then(Value::as_str)
-                    .and_then(parse_hex32)
-                {
+                if let Some(blob) = parse_hex32(&announce.blobs) {
                     self.blobs.register_blob_scope(blob, &scope);
                 }
                 let full = match prefix {
@@ -487,10 +472,10 @@ impl Catalog {
         let mut disk_to_probe: Vec<[u8; 32]> = Vec::new();
         let mut seen_blobs: HashSet<[u8; 32]> = HashSet::new();
         for item in &raw {
-            let Some(blob_hex) = item.entry.get("blobs").and_then(Value::as_str) else {
+            let Some(announce) = announce_from(&item.entry) else {
                 continue;
             };
-            let Some(blob) = parse_hex32(blob_hex) else {
+            let Some(blob) = parse_hex32(&announce.blobs) else {
                 continue;
             };
             if !seen_blobs.insert(blob) || self.blobs.owned(&blob) {
@@ -561,11 +546,12 @@ impl Catalog {
             } else {
                 self.blobs.entry_cached_bytes(&blob, &announce).await
             };
-            if !owned && cached > 0 && cached >= announce.size {
+            if !owned && announce.size > 0 && cached > 0 && cached >= announce.size {
                 self.blobs.offer_copy(&blob);
             }
             let local = owned
                 || ((self.blobs.slot_contains(&blob) || self.blobs.is_held(&blob))
+                    && announce.size > 0
                     && cached >= announce.size);
             let pinned = self.blobs.is_pinned_key(&item.key);
             let info = describe_entry(
@@ -950,12 +936,22 @@ impl Catalog {
     }
 }
 
-/// `announce` records decode into the API type.
-fn announce_from(value: &Value) -> Option<Announce> {
+/// Returns true when an announce points to a valid 64-hex blob core with non-zero size and blocks.
+pub(crate) fn is_streamable_announce(announce: &Announce) -> bool {
+    announce.kind == "announce"
+        && is_hex64(&announce.blobs)
+        && announce.size > 0
+        && announce.blob.block_length > 0
+        && announce.blob.byte_length > 0
+}
+
+/// `announce` records decode into the API type only when structurally streamable.
+pub(crate) fn announce_from(value: &Value) -> Option<Announce> {
     if value.get("type").and_then(Value::as_str) != Some("announce") {
         return None;
     }
-    serde_json::from_value(value.clone()).ok()
+    let announce: Announce = serde_json::from_value(value.clone()).ok()?;
+    is_streamable_announce(&announce).then_some(announce)
 }
 
 fn watch_entry(entry: &Announce) -> WatchEntry {
@@ -1033,7 +1029,7 @@ fn load_local_announces(path: &Path, expected_channel: &str) -> HashMap<String, 
     for (key, value) in entries {
         if let Ok(raw) = serde_json::to_vec(value)
             && let Some(decoded) = decode_op(raw)
-            && decoded.get("type").and_then(Value::as_str) == Some("announce")
+            && announce_from(&decoded).is_some()
         {
             out.insert(key.clone(), decoded);
         }
@@ -1055,5 +1051,90 @@ fn save_local_announces(path: &Path, channel: &str, entries: &HashMap<String, Va
     let tmp = path.with_extension("json.tmp");
     if std::fs::write(&tmp, &bytes).is_ok() {
         let _ = std::fs::rename(&tmp, path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{announce_from, is_streamable_announce};
+    use crate::protocol::decode_op;
+    use serde_json::json;
+
+    const HEX_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const HEX_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    fn valid_announce_json() -> serde_json::Value {
+        json!({
+            "type": "announce",
+            "id": "mb:soadsteal0001:s01e01",
+            "title": "System of a Down · Steal This Album!",
+            "size": 28_500_000,
+            "sha256": HEX_A,
+            "blobs": HEX_B,
+            "blob": {
+                "blockOffset": 0,
+                "blockLength": 55,
+                "byteOffset": 0,
+                "byteLength": 28_500_000
+            }
+        })
+    }
+
+    #[test]
+    fn is_streamable_announce_rejects_empty_and_invalid_blobs_but_keeps_valid() {
+        let valid = announce_from(&valid_announce_json()).expect("valid announce");
+        assert!(is_streamable_announce(&valid));
+
+        let mut zero_size = valid.clone();
+        zero_size.size = 0;
+        assert!(!is_streamable_announce(&zero_size));
+
+        let mut zero_blocks = valid.clone();
+        zero_blocks.blob.block_length = 0;
+        assert!(!is_streamable_announce(&zero_blocks));
+
+        let mut zero_bytes = valid.clone();
+        zero_bytes.blob.byte_length = 0;
+        assert!(!is_streamable_announce(&zero_bytes));
+
+        let mut bad_blobs = valid.clone();
+        bad_blobs.blobs = "not-hex64".to_owned();
+        assert!(!is_streamable_announce(&bad_blobs));
+
+        let mut upper_blobs = valid.clone();
+        upper_blobs.blobs = "B".repeat(64);
+        assert!(!is_streamable_announce(&upper_blobs));
+
+        let mut wrong_kind = valid;
+        wrong_kind.kind = "remove".to_owned();
+        assert!(!is_streamable_announce(&wrong_kind));
+    }
+
+    #[test]
+    fn decode_op_preserves_oplog_determinism_while_announce_from_filters_unstreamable() {
+        let zero_byte = json!({
+            "type": "announce",
+            "id": "mb:soadtox000001:s01e01",
+            "title": "Toxicity",
+            "size": 0,
+            "sha256": HEX_A,
+            "blobs": HEX_B,
+            "blob": {
+                "blockOffset": 0,
+                "blockLength": 0,
+                "byteOffset": 0,
+                "byteLength": 0
+            }
+        });
+        let raw = serde_json::to_vec(&zero_byte).expect("serialize");
+        let decoded = decode_op(raw).expect("decode_op must still accept historical oplog entries");
+        assert_eq!(
+            decoded.get("type").and_then(|v| v.as_str()),
+            Some("announce")
+        );
+        assert!(
+            announce_from(&decoded).is_none(),
+            "announce_from must reject zero-byte / zero-block announces"
+        );
     }
 }

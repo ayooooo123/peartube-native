@@ -360,10 +360,16 @@ impl Sources {
             else {
                 continue;
             };
-            if entry.get("type").and_then(Value::as_str) == Some("announce") {
+            let Ok(encoded) = serde_json::to_vec(entry) else {
+                continue;
+            };
+            let Some(op) = decode_op(encoded) else {
+                continue;
+            };
+            if super::catalog::announce_from(&op).is_some() {
                 items.push(Item {
                     sub: sub.to_owned(),
-                    entry: entry.clone(),
+                    entry: op,
                 });
             }
         }
@@ -437,10 +443,7 @@ impl Sources {
                 .entries
                 .iter()
                 .filter_map(|item| {
-                    item.entry
-                        .get("blobs")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
+                    super::catalog::announce_from(&item.entry).map(|announce| announce.blobs)
                 })
                 .collect()
         };
@@ -714,11 +717,8 @@ impl Sources {
             };
         let scope_id = format!("channel:{}", record.key);
         for item in &entries {
-            if let Some(blob_key) = item
-                .entry
-                .get("blobs")
-                .and_then(Value::as_str)
-                .and_then(parse_hex32)
+            if let Some(announce) = super::catalog::announce_from(&item.entry)
+                && let Some(blob_key) = parse_hex32(&announce.blobs)
             {
                 self.deps.replication.register_key(blob_key, &scope_id);
             }
@@ -1119,10 +1119,8 @@ async fn apply_incremental_keys(
         if let Some(op) = op
             && op.get("type").and_then(Value::as_str) == Some("announce")
         {
-            if let Some(blob_key) = op
-                .get("blobs")
-                .and_then(Value::as_str)
-                .and_then(parse_hex32)
+            if let Some(announce) = super::catalog::announce_from(&op)
+                && let Some(blob_key) = parse_hex32(&announce.blobs)
             {
                 replication.register_key(blob_key, &scope_id);
             }
