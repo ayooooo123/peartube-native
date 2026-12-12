@@ -1028,7 +1028,7 @@ async fn try_youtube_player_ladder(
                 if seen_incompatible {
                     return Err(HttpError::new(
                         415,
-                        "No compatible non-WebM YouTube audio format found for this video",
+                        "No compatible YouTube audio format found for this video",
                     ));
                 }
                 return Err(err);
@@ -1037,17 +1037,22 @@ async fn try_youtube_player_ladder(
             continue;
         }
         if require_streams && !has_playable_youtube_url(&data, stream_req) {
-            // Distinguish caller format incompatibility (e.g. WebM-only reply when preferWebm=false)
-            // from provider failures so incompatible tracks do not trip the shared cooldown.
-            let incompatible_only = stream_req == YoutubeStreamRequirement::AudioNoWebmOrHls
-                && has_playable_youtube_url(&data, YoutubeStreamRequirement::AudioAnyOrHls);
+            // Distinguish caller format incompatibility (e.g. WebM-only reply when preferWebm=false,
+            // or muxed-only video response without adaptive audio/HLS) from provider outages so
+            // incompatible tracks do not trip the shared YouTube cooldown.
+            let incompatible_only =
+                matches!(
+                    stream_req,
+                    YoutubeStreamRequirement::AudioAnyOrHls
+                        | YoutubeStreamRequirement::AudioNoWebmOrHls
+                ) && has_playable_youtube_url(&data, YoutubeStreamRequirement::DirectAny);
             if incompatible_only {
                 seen_incompatible = true;
             }
             last_err = Some(if incompatible_only {
                 HttpError::new(
                     415,
-                    "No compatible non-WebM YouTube audio format found for this video",
+                    "No compatible YouTube audio format found for this video",
                 )
             } else {
                 HttpError::new(
@@ -1075,7 +1080,7 @@ async fn try_youtube_player_ladder(
     if seen_incompatible {
         return Err(HttpError::new(
             415,
-            "No compatible non-WebM YouTube audio format found for this video",
+            "No compatible YouTube audio format found for this video",
         ));
     }
     Err(last_err.unwrap_or_else(|| HttpError::new(502, "YouTube player unavailable")))

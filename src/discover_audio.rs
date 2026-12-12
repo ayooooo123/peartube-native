@@ -299,8 +299,6 @@ const EDITION_ALLOWLIST: &[&str] = &[
     "standard",
     "edition",
     "deluxe",
-    "stereo",
-    "mono",
     "topic",
     "vevo",
 ];
@@ -375,14 +373,25 @@ fn merge_credit_multisets(base: &[String], extra: &[String]) -> Vec<String> {
         if seg.is_empty() {
             continue;
         }
-        if let Some((_, count)) = extra_counts.iter_mut().find(|(s, _)| *s == seg.as_str()) {
+        if let Some((_, count)) = extra_counts.iter_mut().find(|(s, _)| {
+            *s == seg.as_str()
+                || strip_trailing_channel_suffixes(s, seg) == seg.as_str()
+                || strip_trailing_channel_suffixes(seg, s) == *s
+        }) {
             *count += 1;
         } else {
             extra_counts.push((seg.as_str(), 1));
         }
     }
     for (seg, needed) in extra_counts {
-        let have = out.iter().filter(|s| s.as_str() == seg).count();
+        let have = out
+            .iter()
+            .filter(|s| {
+                s.as_str() == seg
+                    || strip_trailing_channel_suffixes(s, seg) == seg
+                    || strip_trailing_channel_suffixes(seg, s) == s.as_str()
+            })
+            .count();
         for _ in have..needed {
             out.push(seg.to_owned());
         }
@@ -953,6 +962,7 @@ fn evaluate_track_match(
     let (clean_c_title, cand_title_featured) =
         extract_featured_artists_from_title(&stripped_c_title);
 
+    let featured_only_target = core_target_segs.is_empty() && !target_title_featured.is_empty();
     let cand_artist_empty = cand_artist.trim().is_empty();
     let cand_all_segs = if cand_artist_empty {
         let mut inferred = infer_artist_from_title(c_title, &target_artist_id, &target_all_segs);
@@ -976,8 +986,12 @@ fn evaluate_track_match(
                 && (inferred_id == target_artist_id
                     || strip_trailing_channel_suffixes(&inferred_id, &target_artist_id)
                         == target_artist_id);
-            let artist_ok =
-                exact_inferred || matches_core_credits(&combined, &target_all_segs, true);
+            let artist_ok = if featured_only_target {
+                combined.len() > target_all_segs.len()
+                    && matches_core_credits(&combined, &target_all_segs, false)
+            } else {
+                exact_inferred || matches_core_credits(&combined, &target_all_segs, true)
+            };
             if !artist_ok {
                 return None;
             }
@@ -998,8 +1012,12 @@ fn evaluate_track_match(
                 && (cand_artist_id == target_artist_id
                     || strip_trailing_channel_suffixes(&cand_artist_id, &target_artist_id)
                         == target_artist_id);
-            let artist_ok =
-                exact_full_artist || matches_core_credits(&combined, &target_all_segs, true);
+            let artist_ok = if featured_only_target {
+                combined.len() > target_all_segs.len()
+                    && matches_core_credits(&combined, &target_all_segs, false)
+            } else {
+                exact_full_artist || matches_core_credits(&combined, &target_all_segs, true)
+            };
             if !artist_ok {
                 return None;
             }
@@ -2885,6 +2903,51 @@ mod tests {
             "Song (Clean)",
             "Artist",
             "Song (Clean)",
+            200,
+            200,
+        ));
+        // Channel-suffixed artist metadata ("Linkin Park Official") + artist-prefixed title
+        // ("Linkin Park - Faint") must normalize equivalent credits before merging.
+        assert!(is_strong_track_match(
+            "Linkin Park",
+            "Faint",
+            "Linkin Park Official",
+            "Linkin Park - Faint",
+            162,
+            162,
+        ));
+        // Title-only request with featured artist must require an additional primary artist
+        // rather than letting the featured guest replace the primary artist.
+        assert!(is_strong_track_match(
+            "",
+            "Bad Blood (feat. Kendrick Lamar)",
+            "Taylor Swift, Kendrick Lamar",
+            "Bad Blood",
+            200,
+            200,
+        ));
+        assert!(!is_strong_track_match(
+            "",
+            "Bad Blood (feat. Kendrick Lamar)",
+            "Kendrick Lamar",
+            "Bad Blood",
+            200,
+            200,
+        ));
+        // Mono vs Stereo qualifiers must stay distinct during matching and ranking.
+        assert!(!is_strong_track_match(
+            "Artist",
+            "Song (Mono)",
+            "Artist",
+            "Song (Stereo)",
+            200,
+            200,
+        ));
+        assert!(is_strong_track_match(
+            "Artist",
+            "Song (Mono)",
+            "Artist",
+            "Song (Mono)",
             200,
             200,
         ));
