@@ -370,13 +370,6 @@ fn strip_feat_prefix(raw: &str) -> Option<&str> {
     None
 }
 
-fn has_unwanted_variant_marker(raw: &str) -> bool {
-    let norm = normalize_phrase_space(raw);
-    UNWANTED_VARIANT_MARKERS
-        .iter()
-        .any(|m| count_word_phrase(&norm, m) > 0)
-}
-
 fn push_unique_segs(dest: &mut Vec<String>, segs: impl IntoIterator<Item = String>) {
     for seg in segs {
         if !seg.is_empty() && !dest.contains(&seg) {
@@ -402,7 +395,6 @@ fn extract_featured_artists_from_title(raw: &str) -> (String, Vec<String>) {
                     && !guest.contains(" - ")
                     && !guest.contains(" – ")
                     && !guest.contains(" — ")
-                    && !has_unwanted_variant_marker(guest)
                 {
                     let segs = split_artist_segments(&guest.to_lowercase(), false, true);
                     if !segs.is_empty() {
@@ -437,7 +429,6 @@ fn extract_featured_artists_from_title(raw: &str) -> (String, Vec<String>) {
             && !tail_t.contains(" - ")
             && !tail_t.contains(" – ")
             && !tail_t.contains(" — ")
-            && !has_unwanted_variant_marker(tail_t)
         {
             let segs = split_artist_segments(&tail_t.to_lowercase(), false, true);
             if !segs.is_empty() {
@@ -919,9 +910,6 @@ pub fn is_strong_track_match(
         return false;
     }
 
-    let target_artist_low = target_artist.trim().to_lowercase();
-    let cand_artist_low = cand_artist.trim().to_lowercase();
-
     // 1. Normalize artist credits and extract featured artists from both artist & title fields.
     let primary_artist = extract_primary_artist(target_artist);
     let effective_primary = if primary_artist.is_empty() {
@@ -930,9 +918,9 @@ pub fn is_strong_track_match(
         &primary_artist
     };
     let target_artist_id = normalize_artist_identity(target_artist);
-    // Require ALL requested artist credits (including explicitly requested featured guests
-    // such as "Taylor Swift feat. Kendrick Lamar" or "Bad Blood (feat. Kendrick Lamar)")
-    // so solo recordings never replace duets.
+    // Require equivalent combined artist credits in both directions (preserving artist-field
+    // multiplicity such as "Years & Years") so solo recordings and duets never substitute
+    // for each other, regardless of whether featured guests appear in artist or title fields.
     let core_target_segs = split_artist_segments(&target_artist_id, false, true);
 
     // Strip an artist prefix from both target and candidate titles BEFORE extracting featured
@@ -944,20 +932,27 @@ pub fn is_strong_track_match(
         effective_primary,
         &core_target_segs,
     );
-    let stripped_c_title =
-        strip_artist_from_cand_title(c_title, target_artist, effective_primary, &core_target_segs);
     let (clean_t_title, target_title_featured) =
         extract_featured_artists_from_title(&stripped_t_title);
+    let mut target_all_segs = core_target_segs.clone();
+    push_unique_segs(&mut target_all_segs, target_title_featured.iter().cloned());
+
+    let mut stripped_c_title =
+        strip_artist_from_cand_title(c_title, target_artist, effective_primary, &core_target_segs);
+    if stripped_c_title == c_title && target_all_segs.len() > core_target_segs.len() {
+        stripped_c_title = strip_artist_from_cand_title(
+            c_title,
+            target_artist,
+            effective_primary,
+            &target_all_segs,
+        );
+    }
     let (clean_c_title, cand_title_featured) =
         extract_featured_artists_from_title(&stripped_c_title);
 
-    let mut target_all_segs = Vec::new();
-    push_unique_segs(&mut target_all_segs, core_target_segs.iter().cloned());
-    push_unique_segs(&mut target_all_segs, target_title_featured.iter().cloned());
-
     let cand_artist_empty = cand_artist.trim().is_empty();
-    let effective_cand_artist = if cand_artist_empty {
-        let mut inferred = infer_artist_from_title(c_title, &target_artist_id, &core_target_segs);
+    let cand_all_segs = if cand_artist_empty {
+        let mut inferred = infer_artist_from_title(c_title, &target_artist_id, &target_all_segs);
         if inferred.is_empty() && !cand_title_featured.is_empty() {
             let primary_id = normalize_artist_identity(effective_primary);
             let primary_segs = split_artist_segments(&primary_id, false, true);
@@ -966,75 +961,56 @@ pub fn is_strong_track_match(
         if (!target_artist_id.is_empty() || !target_all_segs.is_empty()) && inferred.is_empty() {
             return false;
         }
-        let mut cand_all_segs = Vec::new();
-        push_unique_segs(
-            &mut cand_all_segs,
-            split_artist_segments(&inferred.to_lowercase(), false, true),
-        );
-        push_unique_segs(&mut cand_all_segs, cand_title_featured.iter().cloned());
+        let mut combined = split_artist_segments(&inferred.to_lowercase(), false, true);
+        push_unique_segs(&mut combined, cand_title_featured.iter().cloned());
         if !target_artist_id.is_empty() || !target_all_segs.is_empty() {
             let inferred_id = normalize_artist_identity(&inferred);
             let exact_inferred = !target_artist_id.is_empty()
+                && target_title_featured.is_empty()
+                && cand_title_featured.is_empty()
                 && (inferred_id == target_artist_id
                     || strip_trailing_channel_suffixes(&inferred_id, &target_artist_id)
                         == target_artist_id);
-            let artist_ok = if target_title_featured.is_empty() {
-                exact_inferred || matches_core_credits(&cand_all_segs, &target_all_segs, false)
-            } else {
-                (exact_inferred
-                    && matches_core_credits(&cand_all_segs, &target_title_featured, false))
-                    || matches_core_credits(&cand_all_segs, &target_all_segs, false)
-            };
+            let artist_ok =
+                exact_inferred || matches_core_credits(&combined, &target_all_segs, true);
             if !artist_ok {
                 return false;
             }
         }
-        inferred
+        combined
     } else {
+        let artist_haystack = strip_channel_topic_suffix(cand_artist);
+        let haystack_clean = artist_haystack.to_lowercase();
+        let mut combined = split_artist_segments(&haystack_clean, false, true);
+        push_unique_segs(&mut combined, cand_title_featured.iter().cloned());
         if !target_artist_id.is_empty() || !target_all_segs.is_empty() {
-            // Verify target artist against combined candidate artist + title featured credits.
-            let artist_haystack = strip_channel_topic_suffix(cand_artist);
-            let haystack_clean = artist_haystack.to_lowercase();
             let cand_artist_id = normalize_artist_identity(artist_haystack);
             let exact_full_artist = !target_artist_id.is_empty()
+                && target_title_featured.is_empty()
+                && cand_title_featured.is_empty()
                 && (cand_artist_id == target_artist_id
                     || strip_trailing_channel_suffixes(&cand_artist_id, &target_artist_id)
                         == target_artist_id);
-            let mut cand_all_segs = Vec::new();
-            push_unique_segs(
-                &mut cand_all_segs,
-                split_artist_segments(&haystack_clean, false, true),
-            );
-            push_unique_segs(&mut cand_all_segs, cand_title_featured.iter().cloned());
-            let artist_ok = if target_title_featured.is_empty() {
-                exact_full_artist || matches_core_credits(&cand_all_segs, &target_all_segs, false)
-            } else {
-                (exact_full_artist
-                    && matches_core_credits(&cand_all_segs, &target_title_featured, false))
-                    || matches_core_credits(&cand_all_segs, &target_all_segs, false)
-            };
+            let artist_ok =
+                exact_full_artist || matches_core_credits(&combined, &target_all_segs, true);
             if !artist_ok {
                 return false;
             }
         }
-        cand_artist_low.clone()
+        combined
     };
 
-    // Never accept an unrequested featured guest explicitly named in the candidate title
-    // when the target requested a solo recording.
-    if !cand_title_featured.is_empty()
-        && !matches_core_credits(&target_all_segs, &cand_title_featured, false)
-    {
-        return false;
-    }
-
-    let stripped_t_norm = normalize_phrase_space(&stripped_t_title);
-    let stripped_c_norm = normalize_phrase_space(&stripped_c_title);
-    let target_artist_norm = normalize_phrase_space(&target_artist_low);
-    let cand_artist_norm = normalize_phrase_space(&effective_cand_artist);
+    // Check recording-variant markers on the pure song titles (after removing artist prefixes
+    // and verified featured-artist credits) and on the combined artist credit lists so an artist
+    // whose name contains a marker word (e.g. "Little Mix") never causes false rejections when
+    // featured in the title vs artist column, while actual "(Mix)" / "(Remix)" variants still fail.
+    let clean_t_norm = normalize_phrase_space(&clean_t_title);
+    let clean_c_norm = normalize_phrase_space(&clean_c_title);
+    let target_artist_norm = normalize_phrase_space(&target_all_segs.join(" "));
+    let cand_artist_norm = normalize_phrase_space(&cand_all_segs.join(" "));
     for marker in UNWANTED_VARIANT_MARKERS {
-        let title_unwanted = count_word_phrase(&stripped_c_norm, marker)
-            != count_word_phrase(&stripped_t_norm, marker);
+        let title_unwanted =
+            count_word_phrase(&clean_c_norm, marker) != count_word_phrase(&clean_t_norm, marker);
         let artist_unwanted = count_word_phrase(&cand_artist_norm, marker)
             != count_word_phrase(&target_artist_norm, marker);
         if title_unwanted || artist_unwanted {
@@ -2076,7 +2052,8 @@ mod tests {
         ];
         let collab_artist = extract_ytm_artist_from_runs(&collab_runs);
         assert_eq!(collab_artist, "V, IU");
-        assert!(is_strong_track_match(
+        // Solo request "V" must NOT accept a duet "V, IU"; exact duet "V, IU" matches.
+        assert!(!is_strong_track_match(
             "V",
             "Slow Dancing",
             &collab_artist,
@@ -2738,6 +2715,40 @@ mod tests {
             "Bad Blood (feat. Kendrick Lamar)",
             200,
             200,
+        ));
+        assert!(!is_strong_track_match(
+            "Taylor Swift",
+            "Bad Blood",
+            "Taylor Swift, Kendrick Lamar",
+            "Bad Blood",
+            200,
+            200,
+        ));
+        // Featured artist whose name contains a variant word ("Little Mix") must match across
+        // artist and title fields while still rejecting actual "(Mix)" recording variants.
+        assert!(is_strong_track_match(
+            "Nathan Dawe",
+            "No Time for Tears (feat. Little Mix)",
+            "Nathan Dawe, Little Mix",
+            "No Time for Tears",
+            196,
+            196,
+        ));
+        assert!(is_strong_track_match(
+            "Nathan Dawe, Little Mix",
+            "No Time for Tears",
+            "Nathan Dawe",
+            "No Time for Tears (feat. Little Mix)",
+            196,
+            196,
+        ));
+        assert!(!is_strong_track_match(
+            "Nathan Dawe",
+            "No Time for Tears (feat. Little Mix)",
+            "Nathan Dawe, Little Mix",
+            "No Time for Tears (Mix)",
+            196,
+            196,
         ));
         assert!(is_strong_track_match(
             "Years & Years",
