@@ -1278,6 +1278,7 @@ fn evaluate_track_match_with_meta(
         if !target_artist_id.is_empty() || !target_all_segs.is_empty() {
             let exact_inferred = !target_artist_id.is_empty()
                 && target_featured.is_empty()
+                && stripped_t_prefix_raw.is_empty()
                 && cand_featured.is_empty()
                 && stripped_c_prefix_raw.is_empty()
                 && (inferred_norm == target_artist_id
@@ -1296,10 +1297,30 @@ fn evaluate_track_match_with_meta(
         let artist_haystack = strip_channel_topic_suffix(cand_artist);
         let cand_artist_id = normalize_artist_identity(artist_haystack);
         let (artist_primary, artist_featured) = split_artist_primary_and_featured(&cand_artist_id);
-        let cand_primary_raw = if !prefix_primary.is_empty() {
-            merge_credit_multisets(&prefix_primary, &artist_primary)
+        let single_linked_identity = target_artist_id.is_empty()
+            && target_all_segs.is_empty()
+            && cand_single_linked_artist
+            && artist_featured.is_empty()
+            && !cand_artist_id.is_empty();
+        let effective_artist_primary = if single_linked_identity {
+            vec![cand_artist_id.clone()]
         } else {
             artist_primary
+        };
+        let effective_prefix_primary = if single_linked_identity
+            && !stripped_c_prefix_raw.is_empty()
+            && (stripped_c_prefix_raw == cand_artist_id
+                || strip_trailing_channel_suffixes(&stripped_c_prefix_raw, &cand_artist_id)
+                    == cand_artist_id)
+        {
+            vec![cand_artist_id.clone()]
+        } else {
+            prefix_primary
+        };
+        let cand_primary_raw = if !effective_prefix_primary.is_empty() {
+            merge_credit_multisets(&effective_prefix_primary, &effective_artist_primary)
+        } else {
+            effective_artist_primary
         };
         let cand_featured = merge_credit_multisets(
             &merge_credit_multisets(&artist_featured, &prefix_featured),
@@ -1311,6 +1332,7 @@ fn evaluate_track_match_with_meta(
         if !target_artist_id.is_empty() || !target_all_segs.is_empty() {
             let exact_full_artist = !target_artist_id.is_empty()
                 && target_featured.is_empty()
+                && stripped_t_prefix_raw.is_empty()
                 && cand_featured.is_empty()
                 && stripped_c_prefix_raw.is_empty()
                 && (cand_artist_id == target_artist_id
@@ -1321,7 +1343,7 @@ fn evaluate_track_match_with_meta(
             if !artist_ok {
                 return None;
             }
-        } else if !cand_featured.is_empty() || (!cand_single_linked_artist && combined.len() > 1) {
+        } else if !cand_featured.is_empty() || combined.len() > 1 {
             return None;
         }
         combined
@@ -2042,6 +2064,7 @@ pub async fn resolve_audio(video: &DiscoverVideo, payload: Value) -> Result<Valu
     let yt_ok =
         !exclude.contains(&AudioSource::YouTube) && is_source_available(AudioSource::YouTube, now);
     let relay_ok = !exclude.contains(&AudioSource::HomeRelay)
+        && video.is_home_relay_configured()
         && is_source_available(AudioSource::HomeRelay, now);
 
     let metadata_derived = !is_youtube_video_id(&video_id);
@@ -3689,6 +3712,36 @@ mod tests {
                 .map(|m| m.video_id)
                 .as_deref(),
             Some("earfquake12")
+        );
+        // A requested duet in target title prefix must never resolve to a solo candidate,
+        // and a single-linked artist whose title prefix adds a second artist must still be
+        // rejected on title-only searches.
+        assert!(!is_strong_track_match(
+            "Artist",
+            "Artist, Guest - Song",
+            "Artist",
+            "Song",
+            200,
+            200,
+        ));
+        assert!(!is_strong_track_match(
+            "Artist",
+            "Song",
+            "Artist",
+            "Artist, Guest - Song",
+            200,
+            200,
+        ));
+        let prefix_duet_item = make_ytm_item(
+            "badbloodD12",
+            "Taylor Swift, Kendrick Lamar - Bad Blood",
+            "Taylor Swift",
+            "3:20",
+        );
+        let prefix_duet_root = serde_json::json!({ "contents": [prefix_duet_item] });
+        assert_eq!(
+            pick_best_ytm_video_id(&prefix_duet_root, "", "Bad Blood", 0),
+            None
         );
         // Parenthesized guest credits in artist fields (including "(with ...)") must be parsed
         // as featured credits, parenthesized artist credits must strip prefixes symmetrically,

@@ -3661,6 +3661,16 @@ impl DiscoverVideo {
         Ok(resp)
     }
 
+    pub(crate) fn is_home_relay_configured(&self) -> bool {
+        let Some(storage_dir) = &self.config.storage_dir else {
+            return false;
+        };
+        let home_relay = crate::external::store::ExternalStore::open(storage_dir)
+            .get()
+            .home_relay;
+        home_relay.enabled && !home_relay.url.trim().is_empty()
+    }
+
     pub(crate) async fn watch_via_home_relay(
         &self,
         raw_url: &str,
