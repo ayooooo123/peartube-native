@@ -675,7 +675,7 @@ fn extract_ytm_artist_from_runs(runs: &[Value]) -> String {
         })
         .collect();
     if !artist_runs.is_empty() {
-        return artist_runs.join(" ");
+        return artist_runs.join(", ");
     }
     // Fallback when runs omit browse metadata: split on bullet separators ("•" / "·"),
     // skip a leading type tag ("Song", "Video"), and return the artist segment only.
@@ -699,28 +699,30 @@ fn extract_ytm_artist_from_runs(runs: &[Value]) -> String {
 }
 
 fn extract_ytm_duration_from_runs(runs: &[Value]) -> u64 {
-    for r in runs {
-        let Some(text) = r.get("text").and_then(Value::as_str) else {
+    // Parse the trailing clock segment (e.g. "Song • Artist • 3:00 • 0:30" -> 30s) so an
+    // album or title that happens to look like a timestamp cannot override the real duration.
+    let joined = runs
+        .iter()
+        .filter_map(|r| r.get("text").and_then(Value::as_str))
+        .collect::<Vec<_>>()
+        .join("");
+    for seg in joined.split(['•', '·']).rev() {
+        let s = seg.trim();
+        if !s.contains(':') {
             continue;
-        };
-        for part in text.split(['•', '·', ' ']) {
-            let s = part.trim();
-            if !s.contains(':') {
-                continue;
-            }
-            let nums: Option<Vec<u64>> = s.split(':').map(|p| p.parse::<u64>().ok()).collect();
-            if let Some(parts) = nums {
-                let sec = match parts.as_slice() {
-                    [m, s] if *s < 60 => m.saturating_mul(60).saturating_add(*s),
-                    [h, m, s] if *m < 60 && *s < 60 => h
-                        .saturating_mul(3600)
-                        .saturating_add(m.saturating_mul(60))
-                        .saturating_add(*s),
-                    _ => 0,
-                };
-                if sec > 0 {
-                    return sec;
-                }
+        }
+        let nums: Option<Vec<u64>> = s.split(':').map(|p| p.parse::<u64>().ok()).collect();
+        if let Some(parts) = nums {
+            let sec = match parts.as_slice() {
+                [m, s] if *s < 60 => m.saturating_mul(60).saturating_add(*s),
+                [h, m, s] if *m < 60 && *s < 60 => h
+                    .saturating_mul(3600)
+                    .saturating_add(m.saturating_mul(60))
+                    .saturating_add(*s),
+                _ => 0,
+            };
+            if sec > 0 {
+                return sec;
             }
         }
     }
@@ -1113,9 +1115,10 @@ pub async fn resolve_audio(video: &DiscoverVideo, payload: Value) -> Result<Valu
         video_id.clone()
     } else {
         format!(
-            "{}|{}",
+            "{}|{}|{}",
             artist.to_ascii_lowercase(),
-            title.to_ascii_lowercase()
+            title.to_ascii_lowercase(),
+            duration_sec
         )
     };
     let cache_key = if prefer_webm {
@@ -1533,6 +1536,63 @@ mod tests {
             187,
             187,
         ));
+        // Multiple separate YTM artist runs ("V" + "IU") must keep segment boundaries.
+        let collab_runs = vec![
+            json!({"text": "Song"}),
+            json!({"text": " • "}),
+            json!({
+                "text": "V",
+                "navigationEndpoint": {
+                    "browseEndpoint": {
+                        "browseId": "UC1234567890abcdef1234",
+                        "browseEndpointContextSupportedConfigs": {
+                            "browseEndpointContextMusicConfig": {
+                                "pageType": "MUSIC_PAGE_TYPE_ARTIST"
+                            }
+                        }
+                    }
+                }
+            }),
+            json!({"text": " & "}),
+            json!({
+                "text": "IU",
+                "navigationEndpoint": {
+                    "browseEndpoint": {
+                        "browseId": "UC9999999999abcdef1234",
+                        "browseEndpointContextSupportedConfigs": {
+                            "browseEndpointContextMusicConfig": {
+                                "pageType": "MUSIC_PAGE_TYPE_ARTIST"
+                            }
+                        }
+                    }
+                }
+            }),
+            json!({"text": " • "}),
+            json!({"text": "3:00"}),
+            json!({"text": " • "}),
+            json!({"text": "0:30"}),
+        ];
+        let collab_artist = extract_ytm_artist_from_runs(&collab_runs);
+        assert_eq!(collab_artist, "V, IU");
+        assert!(is_strong_track_match(
+            "V",
+            "Slow Dancing",
+            &collab_artist,
+            "Slow Dancing",
+            187,
+            187,
+        ));
+        // Trailing duration ("0:30") must win over an album named "3:00".
+        assert_eq!(extract_ytm_duration_from_runs(&collab_runs), 30);
+        assert!(!is_strong_track_match(
+            "V",
+            "Slow Dancing",
+            &collab_artist,
+            "Slow Dancing",
+            extract_ytm_duration_from_runs(&collab_runs),
+            180,
+        ));
+
         // Short 30-second snippet must be rejected against a 3-minute target.
         let short_runs = vec![
             json!({"text": "Song"}),
