@@ -337,10 +337,34 @@ pub fn clear_youtube_player_cache() {
     }
 }
 
-fn has_playable_youtube_url(data: &Value, allow_hls: bool) -> bool {
+fn has_playable_youtube_url(data: &Value, audio_only: bool) -> bool {
     let Some(sd) = data.get("streamingData") else {
         return false;
     };
+    if audio_only {
+        let has_audio = sd
+            .get("adaptiveFormats")
+            .and_then(Value::as_array)
+            .is_some_and(|list| {
+                list.iter().any(|f| {
+                    let has_url = f
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .is_some_and(|u| !u.trim().is_empty());
+                    let is_audio = f
+                        .get("mimeType")
+                        .and_then(Value::as_str)
+                        .is_some_and(|m| m.trim().to_ascii_lowercase().starts_with("audio/"));
+                    has_url && is_audio
+                })
+            });
+        let has_hls = sd
+            .get("hlsManifestUrl")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_some_and(|u| u.starts_with("https://") || u.starts_with("http://"));
+        return has_audio || has_hls;
+    }
     let has_direct = |key: &str| {
         sd.get(key).and_then(Value::as_array).is_some_and(|list| {
             list.iter().any(|f| {
@@ -350,13 +374,7 @@ fn has_playable_youtube_url(data: &Value, allow_hls: bool) -> bool {
             })
         })
     };
-    has_direct("adaptiveFormats")
-        || has_direct("formats")
-        || (allow_hls
-            && sd
-                .get("hlsManifestUrl")
-                .and_then(Value::as_str)
-                .is_some_and(|u| !u.is_empty()))
+    has_direct("adaptiveFormats") || has_direct("formats")
 }
 
 pub const DEFAULT_YT_API_BASE: &str = "https://www.youtube.com";
@@ -3243,8 +3261,8 @@ mod tests {
             "https://rr1.googlevideo.com/videoplayback?itag=248&cpn=existing"
         );
 
-        // HLS-only payloads are playable only when allow_hls is enabled (audio path),
-        // never for watch_youtube direct format resolution.
+        // Audio path requires an audio/* adaptive stream or an HTTP(S) HLS manifest;
+        // video-only responses must fall through the client ladder instead of returning None.
         let hls_only = json!({
             "streamingData": {
                 "adaptiveFormats": [],
@@ -3253,6 +3271,27 @@ mod tests {
         });
         assert!(!has_playable_youtube_url(&hls_only, false));
         assert!(has_playable_youtube_url(&hls_only, true));
+        let video_only = json!({
+            "streamingData": {
+                "adaptiveFormats": [{
+                    "itag": 248,
+                    "mimeType": "video/webm; codecs=\"vp9\"",
+                    "url": "https://rr1.googlevideo.com/videoplayback?itag=248"
+                }]
+            }
+        });
+        assert!(has_playable_youtube_url(&video_only, false));
+        assert!(!has_playable_youtube_url(&video_only, true));
+        let audio_adaptive = json!({
+            "streamingData": {
+                "adaptiveFormats": [{
+                    "itag": 251,
+                    "mimeType": "audio/webm; codecs=\"opus\"",
+                    "url": "https://rr1.googlevideo.com/videoplayback?itag=251"
+                }]
+            }
+        });
+        assert!(has_playable_youtube_url(&audio_adaptive, true));
 
         srv.abort();
     }
