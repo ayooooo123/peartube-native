@@ -678,7 +678,8 @@ fn infer_artist_from_title(
         {
             return true;
         }
-        let segs = split_artist_segments(&side.to_lowercase(), false, true);
+        let side_stripped = strip_trailing_channel_suffixes(side, target_artist_id);
+        let segs = split_artist_segments(&side_stripped, false, true);
         matches_core_credits(&segs, core_target_segs, false)
     };
     for seg in &atomic_segs {
@@ -702,12 +703,18 @@ fn strip_artist_from_cand_title(
     }
     let matched_artist_segs = |raw_seg: &str| -> Option<Vec<String>> {
         let seg_id = normalize_artist_identity(raw_seg);
-        let cleaned_seg_id = normalize_artist_identity(&strip_edition_parens(raw_seg));
-        let seg_segs = split_artist_segments(&cleaned_seg_id, false, true);
+        let cleaned_raw = strip_edition_parens(raw_seg);
+        let cleaned_seg_id = normalize_artist_identity(&cleaned_raw);
+        let stripped_seg_id = strip_trailing_channel_suffixes(&cleaned_raw, &full_artist_id);
+        let seg_segs = split_artist_segments(&stripped_seg_id, false, true);
         if (!full_artist_id.is_empty()
-            && (seg_id == full_artist_id || cleaned_seg_id == full_artist_id))
+            && (seg_id == full_artist_id
+                || cleaned_seg_id == full_artist_id
+                || stripped_seg_id == full_artist_id))
             || (!primary_artist_id.is_empty()
-                && (seg_id == primary_artist_id || cleaned_seg_id == primary_artist_id))
+                && (seg_id == primary_artist_id
+                    || cleaned_seg_id == primary_artist_id
+                    || stripped_seg_id == primary_artist_id))
             || matches_core_credits(&seg_segs, core_target_segs, true)
         {
             Some(seg_segs)
@@ -956,6 +963,49 @@ fn evaluate_track_match(
         extract_featured_artists_from_title(&stripped_c_title);
 
     let featured_only_target = core_target_segs.is_empty() && !target_title_featured.is_empty();
+    let roles_compatible = |primary_segs: &[String], combined: &[String]| -> bool {
+        if featured_only_target {
+            return if !cand_title_featured.is_empty() {
+                let has_distinct_primary = primary_segs.iter().any(|p| {
+                    !target_title_featured
+                        .iter()
+                        .any(|g| credits_equivalent(p, g))
+                });
+                has_distinct_primary
+                    && matches_core_credits(&cand_title_featured, &target_title_featured, false)
+            } else {
+                combined.len() > target_all_segs.len()
+                    && combined
+                        .first()
+                        .is_some_and(|p| !target_all_segs.iter().any(|g| credits_equivalent(p, g)))
+                    && combined
+                        .get(1..)
+                        .is_some_and(|rest| matches_core_credits(rest, &target_all_segs, false))
+            };
+        }
+        if !cand_title_featured.is_empty() {
+            if !target_title_featured.is_empty() {
+                if !matches_core_credits(primary_segs, &core_target_segs, false)
+                    || !matches_core_credits(&cand_title_featured, &target_title_featured, true)
+                {
+                    return false;
+                }
+            } else if let Some(lead) = core_target_segs.first()
+                && !matches_core_credits(primary_segs, std::slice::from_ref(lead), false)
+            {
+                return false;
+            }
+        } else if !target_title_featured.is_empty()
+            && let Some(lead) = core_target_segs.first()
+            && !primary_segs
+                .first()
+                .is_some_and(|cand_lead| strip_trailing_channel_suffixes(cand_lead, lead) == *lead)
+        {
+            return false;
+        }
+        matches_core_credits(combined, &target_all_segs, true)
+    };
+
     let cand_artist_empty = cand_artist.trim().is_empty();
     let cand_all_segs = if cand_artist_empty {
         let mut inferred = infer_artist_from_title(c_title, &target_artist_id, &target_all_segs);
@@ -967,7 +1017,8 @@ fn evaluate_track_match(
         if (!target_artist_id.is_empty() || !target_all_segs.is_empty()) && inferred.is_empty() {
             return None;
         }
-        let inferred_segs = split_artist_segments(&inferred.to_lowercase(), false, true);
+        let inferred_stripped = strip_trailing_channel_suffixes(&inferred, &target_artist_id);
+        let inferred_segs = split_artist_segments(&inferred_stripped, false, true);
         let with_prefix = merge_credit_multisets(&inferred_segs, &stripped_c_prefix_segs);
         let combined = merge_credit_multisets(&with_prefix, &cand_title_featured);
         if !target_artist_id.is_empty() || !target_all_segs.is_empty() {
@@ -979,19 +1030,7 @@ fn evaluate_track_match(
                 && (inferred_id == target_artist_id
                     || strip_trailing_channel_suffixes(&inferred_id, &target_artist_id)
                         == target_artist_id);
-            let artist_ok = if featured_only_target {
-                if !cand_title_featured.is_empty() {
-                    !with_prefix.is_empty()
-                        && matches_core_credits(&cand_title_featured, &target_title_featured, false)
-                } else {
-                    combined.len() > target_all_segs.len()
-                        && combined
-                            .get(1..)
-                            .is_some_and(|rest| matches_core_credits(rest, &target_all_segs, false))
-                }
-            } else {
-                exact_inferred || matches_core_credits(&combined, &target_all_segs, true)
-            };
+            let artist_ok = exact_inferred || roles_compatible(&with_prefix, &combined);
             if !artist_ok {
                 return None;
             }
@@ -999,8 +1038,8 @@ fn evaluate_track_match(
         combined
     } else {
         let artist_haystack = strip_channel_topic_suffix(cand_artist);
-        let haystack_clean = artist_haystack.to_lowercase();
-        let artist_segs = split_artist_segments(&haystack_clean, false, true);
+        let haystack_stripped = strip_trailing_channel_suffixes(artist_haystack, &target_artist_id);
+        let artist_segs = split_artist_segments(&haystack_stripped, false, true);
         let with_prefix = merge_credit_multisets(&artist_segs, &stripped_c_prefix_segs);
         let combined = merge_credit_multisets(&with_prefix, &cand_title_featured);
         if !target_artist_id.is_empty() || !target_all_segs.is_empty() {
@@ -1012,19 +1051,7 @@ fn evaluate_track_match(
                 && (cand_artist_id == target_artist_id
                     || strip_trailing_channel_suffixes(&cand_artist_id, &target_artist_id)
                         == target_artist_id);
-            let artist_ok = if featured_only_target {
-                if !cand_title_featured.is_empty() {
-                    !with_prefix.is_empty()
-                        && matches_core_credits(&cand_title_featured, &target_title_featured, false)
-                } else {
-                    combined.len() > target_all_segs.len()
-                        && combined
-                            .get(1..)
-                            .is_some_and(|rest| matches_core_credits(rest, &target_all_segs, false))
-                }
-            } else {
-                exact_full_artist || matches_core_credits(&combined, &target_all_segs, true)
-            };
+            let artist_ok = exact_full_artist || roles_compatible(&with_prefix, &combined);
             if !artist_ok {
                 return None;
             }
@@ -2964,6 +2991,32 @@ mod tests {
             "Bad Blood (feat. Taylor Swift)",
             200,
             200,
+        ));
+        assert!(!is_strong_track_match(
+            "",
+            "Bad Blood (feat. Kendrick Lamar)",
+            "Kendrick Lamar",
+            "Bad Blood (feat. Kendrick Lamar)",
+            200,
+            200,
+        ));
+        // Reversed primary vs featured roles must not match.
+        assert!(!is_strong_track_match(
+            "Taylor Swift",
+            "Bad Blood (feat. Kendrick Lamar)",
+            "Kendrick Lamar",
+            "Bad Blood (feat. Taylor Swift)",
+            200,
+            200,
+        ));
+        // Artist names ending in X ("Lil Nas X") must strip channel suffixes before splitting " x ".
+        assert!(is_strong_track_match(
+            "Lil Nas X",
+            "Old Town Road",
+            "Lil Nas X Official",
+            "Lil Nas X - Old Town Road",
+            157,
+            157,
         ));
         // Mono/Stereo and Single/Album qualifiers must stay distinct during matching and ranking.
         assert!(!is_strong_track_match(
