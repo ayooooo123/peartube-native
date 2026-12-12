@@ -191,6 +191,77 @@ fn store_cache(key: &str, audio: &ResolvedAudio) {
     }
 }
 
+const UNWANTED_VARIANT_MARKERS: &[&str] = &[
+    "drum solo",
+    "drum cover",
+    "guitar cover",
+    "bass cover",
+    "piano cover",
+    "vocal cover",
+    "cover",
+    "covers",
+    "karaoke",
+    "instrumental",
+    "instrumentals",
+    "stems",
+    "stem",
+    "clicktrack",
+    "click track",
+    "backing track",
+    "multitrack",
+    "acapella",
+    "a cappella",
+    "tutorial",
+    "how to play",
+    "lesson",
+    "reaction",
+    "nightcore",
+    "sped up",
+    "slowed",
+    "8d audio",
+    "8-bit",
+    "8 bit",
+    "lullaby",
+    "remix",
+    "remixes",
+    "remixed",
+    "mixed",
+    "mix",
+    "re-mix",
+    "re mix",
+    "rework",
+    "reworked",
+    "beat edit",
+    "club mix",
+    "dub mix",
+    "vip mix",
+    "extended mix",
+    "radio edit",
+    "bootleg",
+    "flip",
+    "mashup",
+    "medley",
+    "parody",
+    "tribute",
+    "full album",
+    "live",
+    "concert",
+    "unplugged",
+    "acoustic",
+    "demo",
+    "demos",
+    "reprise",
+    "excerpt",
+    "preview",
+    "snippet",
+    "teaser",
+    "orchestral",
+    "symphonic",
+    "string quartet",
+    "lo-fi",
+    "lofi",
+];
+
 fn strip_edition_parens(raw: &str) -> String {
     const NOISE: &[&str] = &[
         "official", "audio", "video", "lyric", "remaster", "explicit", "clean", "hd", "hq", "4k",
@@ -205,7 +276,7 @@ fn strip_edition_parens(raw: &str) -> String {
             let close = if open == '(' { ')' } else { ']' };
             if let Some(rel_end) = chars[i + 1..].iter().position(|&c| c == close) {
                 let inner: String = chars[i + 1..i + 1 + rel_end].iter().collect();
-                let low = inner.to_ascii_lowercase();
+                let low = inner.to_lowercase();
                 let has_part_marker = low.contains(['#', '♯', '♭'])
                     || low.split(|c: char| !c.is_alphanumeric()).any(|t| {
                         matches!(
@@ -236,7 +307,11 @@ fn strip_edition_parens(raw: &str) -> String {
                                 .ok()
                                 .is_none_or(|y| !(1900..=2099).contains(&y)))
                     });
-                if !has_part_marker && NOISE.iter().any(|k| low.contains(k)) {
+                let has_variant_marker = UNWANTED_VARIANT_MARKERS
+                    .iter()
+                    .any(|m| count_word_phrase(&low, m) > 0);
+                if !has_part_marker && !has_variant_marker && NOISE.iter().any(|k| low.contains(k))
+                {
                     out.push(' ');
                     i += rel_end + 2;
                     continue;
@@ -257,10 +332,10 @@ const COLLAB_DELIMS: &[&str] = &[
     " featuring ",
     " with ",
     " and ",
-    " & ",
+    "&",
     " x ",
     " / ",
-    ", ",
+    ",",
     ";",
     "•",
     "·",
@@ -497,32 +572,63 @@ fn strip_artist_from_cand_title(
     cand_title.to_owned()
 }
 
-fn contains_word_phrase(haystack: &str, phrase: &str) -> bool {
+fn count_word_phrase(haystack: &str, phrase: &str) -> usize {
+    let mut count = 0;
     let mut search = haystack;
     while let Some(idx) = search.find(phrase) {
         let before_ok = idx == 0
             || search
                 .get(..idx)
                 .and_then(|s| s.chars().next_back())
-                .is_none_or(|c| !c.is_ascii_alphanumeric());
+                .is_none_or(|c| !c.is_alphanumeric());
         let after_start = idx + phrase.len();
         let after_ok = search
             .get(after_start..)
             .and_then(|s| s.chars().next())
-            .is_none_or(|c| !c.is_ascii_alphanumeric());
+            .is_none_or(|c| !c.is_alphanumeric());
         if before_ok && after_ok {
-            return true;
+            count += 1;
         }
         match search.get(after_start..) {
             Some(rest) if !rest.is_empty() => search = rest,
             _ => break,
         }
     }
-    false
+    count
 }
 
-fn split_artist_segments(raw: &str) -> Vec<String> {
+fn strip_channel_topic_suffix(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    for suffix in [" - topic", " – topic", " — topic"] {
+        if let Some(cut) = trimmed.len().checked_sub(suffix.len())
+            && cut > 0
+            && trimmed
+                .get(cut..)
+                .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix))
+            && let Some(head) = trimmed.get(..cut)
+        {
+            return head.trim();
+        }
+    }
+    trimmed
+}
+
+fn split_artist_segments(raw: &str, split_title_seps: bool) -> Vec<String> {
     let mut segs = vec![raw.to_owned()];
+    if split_title_seps {
+        for sep in [" - ", " – ", " — ", " | ", ": "] {
+            let mut next = Vec::new();
+            for seg in segs {
+                for part in seg.split(sep) {
+                    let p = part.trim();
+                    if !p.is_empty() {
+                        next.push(p.to_owned());
+                    }
+                }
+            }
+            segs = next;
+        }
+    }
     for delim in COLLAB_DELIMS {
         let mut next = Vec::new();
         for seg in segs {
@@ -539,7 +645,7 @@ fn split_artist_segments(raw: &str) -> Vec<String> {
 }
 
 fn normalize_artist_identity(raw: &str) -> String {
-    strip_edition_parens(raw)
+    strip_edition_parens(strip_channel_topic_suffix(raw))
         .to_lowercase()
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -554,76 +660,6 @@ pub fn is_strong_track_match(
     cand_duration_sec: u64,
     expected_duration_sec: u64,
 ) -> bool {
-    const UNWANTED: &[&str] = &[
-        "drum solo",
-        "drum cover",
-        "guitar cover",
-        "bass cover",
-        "piano cover",
-        "vocal cover",
-        "cover",
-        "covers",
-        "karaoke",
-        "instrumental",
-        "instrumentals",
-        "stems",
-        "stem",
-        "clicktrack",
-        "click track",
-        "backing track",
-        "multitrack",
-        "acapella",
-        "a cappella",
-        "tutorial",
-        "how to play",
-        "lesson",
-        "reaction",
-        "nightcore",
-        "sped up",
-        "slowed",
-        "8d audio",
-        "8-bit",
-        "8 bit",
-        "lullaby",
-        "remix",
-        "remixes",
-        "remixed",
-        "mixed",
-        "mix",
-        "re-mix",
-        "re mix",
-        "rework",
-        "reworked",
-        "beat edit",
-        "club mix",
-        "dub mix",
-        "vip mix",
-        "extended mix",
-        "radio edit",
-        "bootleg",
-        "flip",
-        "mashup",
-        "medley",
-        "parody",
-        "tribute",
-        "full album",
-        "live",
-        "concert",
-        "unplugged",
-        "acoustic",
-        "demo",
-        "demos",
-        "reprise",
-        "excerpt",
-        "preview",
-        "snippet",
-        "teaser",
-        "orchestral",
-        "symphonic",
-        "string quartet",
-        "lo-fi",
-        "lofi",
-    ];
     let c_title = cand_title.trim();
     if c_title.is_empty() {
         return false;
@@ -665,44 +701,53 @@ pub fn is_strong_track_match(
         &primary_artist
     };
     let artist_tokens = meaningful_tokens(effective_primary);
+    let primary_raw_low = strip_edition_parens(effective_primary).to_lowercase();
+    let primary_raw_toks: Vec<&str> = primary_raw_low
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
     let target_artist_id = normalize_artist_identity(target_artist);
     if !artist_tokens.is_empty() {
         // Verify target artist against the candidate's artist metadata when present.
         // Compare exact whitespace-normalized identity first (preserving punctuation like
         // "AC/DC" and "Simon & Garfunkel" while rejecting "DJ, V" against "DJ V"), then
-        // require all primary artist tokens within a single collaboration segment.
-        let artist_haystack = if cand_artist.trim().is_empty() {
+        // require a matching collaboration segment (exact segment match for single-token
+        // primary artists so "Simon & Garfunkel" cannot match "Paul Simon").
+        let cand_artist_empty = cand_artist.trim().is_empty();
+        let artist_haystack = if cand_artist_empty {
             cand_low.as_str()
         } else {
-            cand_artist.trim()
+            strip_channel_topic_suffix(cand_artist)
         };
         let haystack_clean = strip_edition_parens(artist_haystack).to_lowercase();
         let cand_artist_id = normalize_artist_identity(artist_haystack);
         let exact_full_artist = !target_artist_id.is_empty() && cand_artist_id == target_artist_id;
-        let is_single_letter_artist =
-            artist_tokens.len() == 1 && artist_tokens[0].chars().count() == 1;
+        let is_single_token_artist = artist_tokens.len() == 1;
         let required = if artist_tokens.len() <= 3 {
             artist_tokens.len()
         } else {
             (artist_tokens.len() * 3).div_ceil(4)
         };
         let segment_matches = exact_full_artist
-            || split_artist_segments(&haystack_clean).iter().any(|seg| {
-                let toks: Vec<&str> = seg
-                    .split(|c: char| !c.is_alphanumeric())
-                    .filter(|t| !t.is_empty())
-                    .collect();
-                if is_single_letter_artist {
-                    toks.len() == 1 && toks[0] == artist_tokens[0].as_str()
-                } else {
-                    let seg_set: HashSet<&str> = toks.into_iter().collect();
-                    let hits = artist_tokens
-                        .iter()
-                        .filter(|t| seg_set.contains(t.as_str()))
-                        .count();
-                    hits >= required
-                }
-            });
+            || split_artist_segments(&haystack_clean, cand_artist_empty)
+                .iter()
+                .any(|seg| {
+                    let toks: Vec<&str> = seg
+                        .split(|c: char| !c.is_alphanumeric())
+                        .filter(|t| !t.is_empty())
+                        .collect();
+                    if is_single_token_artist {
+                        toks == primary_raw_toks
+                            || (toks.len() == 1 && toks[0] == artist_tokens[0].as_str())
+                    } else {
+                        let seg_set: HashSet<&str> = toks.into_iter().collect();
+                        let hits = artist_tokens
+                            .iter()
+                            .filter(|t| seg_set.contains(t.as_str()))
+                            .count();
+                        hits >= required
+                    }
+                });
         if !segment_matches {
             return false;
         }
@@ -721,11 +766,11 @@ pub fn is_strong_track_match(
         strip_artist_from_cand_title(c_title, target_artist, effective_primary, &artist_tokens);
     let stripped_t_low = stripped_t_title.to_lowercase();
     let stripped_c_low = stripped_c_title.to_lowercase();
-    for marker in UNWANTED {
-        let title_unwanted = contains_word_phrase(&stripped_c_low, marker)
-            && !contains_word_phrase(&stripped_t_low, marker);
-        let artist_unwanted = contains_word_phrase(&cand_artist_low, marker)
-            && !contains_word_phrase(&target_artist_low, marker);
+    for marker in UNWANTED_VARIANT_MARKERS {
+        let title_unwanted =
+            count_word_phrase(&stripped_c_low, marker) > count_word_phrase(&stripped_t_low, marker);
+        let artist_unwanted = count_word_phrase(&cand_artist_low, marker)
+            > count_word_phrase(&target_artist_low, marker);
         if title_unwanted || artist_unwanted {
             return false;
         }
@@ -1890,6 +1935,73 @@ mod tests {
             "Slow Dancing",
             187,
             187,
+        ));
+        assert!(!is_strong_track_match(
+            "DJ V",
+            "Slow Dancing",
+            "DJ M,V",
+            "Slow Dancing",
+            187,
+            187,
+        ));
+        assert!(!is_strong_track_match(
+            "DJ V",
+            "Slow Dancing",
+            "DJ M&V",
+            "Slow Dancing",
+            187,
+            187,
+        ));
+        // Single-token primary artist must not match a different performer's full name.
+        assert!(!is_strong_track_match(
+            "Simon & Garfunkel",
+            "The Sound of Silence",
+            "Paul Simon",
+            "The Sound of Silence",
+            185,
+            185,
+        ));
+        assert!(is_strong_track_match(
+            "Simon & Garfunkel",
+            "The Sound of Silence",
+            "Simon & Garfunkel - Topic",
+            "The Sound of Silence",
+            185,
+            185,
+        ));
+        // Official edition parens must never erase variant markers like "(Official Remix)".
+        assert!(!is_strong_track_match(
+            "Linkin Park",
+            "Faint",
+            "Linkin Park",
+            "Faint - Linkin Park (Official Remix)",
+            162,
+            162,
+        ));
+        assert!(is_strong_track_match(
+            "Linkin Park",
+            "Faint",
+            "Linkin Park",
+            "Faint - Linkin Park (Official Audio)",
+            162,
+            162,
+        ));
+        // Repeated variant markers (e.g. "Live and Let Die (Live)") must be rejected.
+        assert!(!is_strong_track_match(
+            "Wings",
+            "Live and Let Die",
+            "Wings",
+            "Live and Let Die (Live)",
+            193,
+            193,
+        ));
+        assert!(is_strong_track_match(
+            "Wings",
+            "Live and Let Die",
+            "Wings",
+            "Live and Let Die",
+            193,
+            193,
         ));
         // Prefixed artist titles (including collaborations) containing variant words must not mask "(Mix)".
         assert!(!is_strong_track_match(
