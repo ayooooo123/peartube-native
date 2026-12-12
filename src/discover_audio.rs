@@ -776,26 +776,14 @@ pub fn is_strong_track_match(
         return false;
     }
     if cand_duration_sec > 0 {
-        let min_floor = if (1..=60).contains(&expected_duration_sec) {
-            15
-        } else {
-            45
-        };
-        let min_dur = if expected_duration_sec > 60 {
-            (((expected_duration_sec as f64) * 0.65).round() as u64).max(min_floor)
-        } else {
-            min_floor
-        };
-        if cand_duration_sec < min_dur {
-            return false;
-        }
         if expected_duration_sec > 0 {
+            let min_dur = (((expected_duration_sec as f64) * 0.65).round() as u64).max(1);
             let max_dur = (((expected_duration_sec as f64) * 1.45).round() as u64)
-                .max(expected_duration_sec + 60);
-            if cand_duration_sec > max_dur {
+                .max(expected_duration_sec + 5);
+            if cand_duration_sec < min_dur || cand_duration_sec > max_dur {
                 return false;
             }
-        } else if cand_duration_sec > 900 {
+        } else if !(45..=900).contains(&cand_duration_sec) {
             return false;
         }
     }
@@ -886,6 +874,14 @@ pub fn is_strong_track_match(
     // Compare meaningful title tokens directly with multiplicity so repeated words
     // (e.g. "Piano Man - Piano Version") or extra unparenthesized qualifiers never match.
     target_t_tokens == cand_t_tokens
+}
+
+fn extract_ytm_text_from_runs(runs: &[Value]) -> String {
+    runs.iter()
+        .filter_map(|r| r.get("text").and_then(Value::as_str))
+        .collect::<String>()
+        .trim()
+        .to_owned()
 }
 
 fn extract_ytm_artist_from_runs(runs: &[Value]) -> String {
@@ -1028,10 +1024,11 @@ async fn find_ytm_video_id(
                     let cand_title = cols
                         .and_then(|c| c.first())
                         .and_then(|c| {
-                            c.pointer("/musicResponsiveListItemFlexColumnRenderer/text/runs/0/text")
+                            c.pointer("/musicResponsiveListItemFlexColumnRenderer/text/runs")
                         })
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
+                        .and_then(Value::as_array)
+                        .map(|runs| extract_ytm_text_from_runs(runs))
+                        .unwrap_or_default();
                     let meta_runs = cols
                         .and_then(|c| c.get(1))
                         .and_then(|c| {
@@ -1048,7 +1045,7 @@ async fn find_ytm_video_id(
                         artist,
                         title,
                         &cand_artist,
-                        cand_title,
+                        &cand_title,
                         cand_duration_sec,
                         expected_duration_sec,
                     ) {
@@ -2294,6 +2291,40 @@ mod tests {
             "Piano Man - Piano Version",
             339,
             339,
+        ));
+        // Split YTM title runs must be concatenated before matching so variants are not dropped.
+        let split_title_runs = vec![
+            serde_json::json!({ "text": "Piano Man" }),
+            serde_json::json!({ "text": " - Piano Version" }),
+        ];
+        assert_eq!(
+            extract_ytm_text_from_runs(&split_title_runs),
+            "Piano Man - Piano Version"
+        );
+        assert!(!is_strong_track_match(
+            "Billy Joel",
+            "Piano Man",
+            "Billy Joel",
+            &extract_ytm_text_from_runs(&split_title_runs),
+            339,
+            339,
+        ));
+        // Short tracks (e.g. 10s intro) must accept exact duration and reject 60s mismatches.
+        assert!(is_strong_track_match(
+            "Daft Punk",
+            "Intro",
+            "Daft Punk",
+            "Intro",
+            10,
+            10,
+        ));
+        assert!(!is_strong_track_match(
+            "Daft Punk",
+            "Intro",
+            "Daft Punk",
+            "Intro",
+            60,
+            10,
         ));
         assert!(is_strong_track_match(
             "Years & Years",
