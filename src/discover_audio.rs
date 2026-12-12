@@ -994,7 +994,19 @@ async fn find_ytm_video_id(
         return None;
     }
     let root: Value = serde_json::from_slice(&res.body).ok()?;
-    let mut stack = vec![&root];
+    pick_best_ytm_video_id(&root, artist, title, expected_duration_sec)
+}
+
+fn pick_best_ytm_video_id(
+    root: &Value,
+    artist: &str,
+    title: &str,
+    expected_duration_sec: u64,
+) -> Option<String> {
+    let target_punct_title = normalize_artist_identity(&strip_edition_parens(title));
+    let mut best: Option<((u8, u8, u64, usize), String)> = None;
+    let mut order_idx = 0usize;
+    let mut stack = vec![root];
     while let Some(node) = stack.pop() {
         if let Some(obj) = node.as_object() {
             if let Some(item) = obj.get("musicResponsiveListItemRenderer") {
@@ -1033,20 +1045,35 @@ async fn find_ytm_video_id(
                         cand_duration_sec,
                         expected_duration_sec,
                     ) {
-                        return Some(vid.to_owned());
+                        let cand_punct_title =
+                            normalize_artist_identity(&strip_edition_parens(&cand_title));
+                        let exact_title_rank = u8::from(cand_punct_title != target_punct_title);
+                        let dur_known_rank =
+                            u8::from(expected_duration_sec > 0 && cand_duration_sec == 0);
+                        let dur_diff = if expected_duration_sec > 0 && cand_duration_sec > 0 {
+                            cand_duration_sec.abs_diff(expected_duration_sec)
+                        } else {
+                            u64::MAX
+                        };
+                        let rank = (exact_title_rank, dur_known_rank, dur_diff, order_idx);
+                        if best.as_ref().is_none_or(|(best_rank, _)| rank < *best_rank) {
+                            best = Some((rank, vid.to_owned()));
+                        }
                     }
+                    order_idx += 1;
                 }
             }
             for v in obj.values() {
                 stack.push(v);
             }
         } else if let Some(arr) = node.as_array() {
-            for v in arr {
+            // Push in reverse so stack.pop() visits search results in forward order.
+            for v in arr.iter().rev() {
                 stack.push(v);
             }
         }
     }
-    None
+    best.map(|(_, vid)| vid)
 }
 
 /// Pick the best YouTube adaptive audio format.
@@ -2337,6 +2364,60 @@ mod tests {
             200,
             200,
         ));
+        // Exact punctuation + duration match must win regardless of YTM result order
+        // (e.g. Pink Floyd "In the Flesh?" 3:16 vs "In the Flesh" 4:15).
+        let make_ytm_item = |vid: &str, t: &str, a: &str, dur: &str| {
+            serde_json::json!({
+                "musicResponsiveListItemRenderer": {
+                    "playlistItemData": { "videoId": vid },
+                    "flexColumns": [
+                        { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": t }] } } },
+                        {
+                            "musicResponsiveListItemFlexColumnRenderer": {
+                                "text": {
+                                    "runs": [
+                                        {
+                                            "text": a,
+                                            "navigationEndpoint": {
+                                                "browseEndpoint": {
+                                                    "browseEndpointContextSupportedConfigs": {
+                                                        "browseEndpointContextMusicConfig": {
+                                                            "pageType": "MUSIC_PAGE_TYPE_ARTIST"
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        },
+                                        { "text": " • " },
+                                        { "text": dur }
+                                    ]
+                                }
+                            }
+                        }
+                    ]
+                }
+            })
+        };
+        let item_q = make_ytm_item("fleshQ12345", "In the Flesh?", "Pink Floyd", "3:16");
+        let item_plain = make_ytm_item("fleshP12345", "In the Flesh", "Pink Floyd", "4:15");
+        let order_a = serde_json::json!({ "contents": [item_plain.clone(), item_q.clone()] });
+        let order_b = serde_json::json!({ "contents": [item_q, item_plain] });
+        assert_eq!(
+            pick_best_ytm_video_id(&order_a, "Pink Floyd", "In the Flesh?", 196).as_deref(),
+            Some("fleshQ12345")
+        );
+        assert_eq!(
+            pick_best_ytm_video_id(&order_b, "Pink Floyd", "In the Flesh?", 196).as_deref(),
+            Some("fleshQ12345")
+        );
+        assert_eq!(
+            pick_best_ytm_video_id(&order_a, "Pink Floyd", "In the Flesh", 255).as_deref(),
+            Some("fleshP12345")
+        );
+        assert_eq!(
+            pick_best_ytm_video_id(&order_b, "Pink Floyd", "In the Flesh", 255).as_deref(),
+            Some("fleshP12345")
+        );
         assert!(is_strong_track_match(
             "Years & Years",
             "King",
