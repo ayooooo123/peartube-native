@@ -277,7 +277,7 @@ fn is_part_or_number_token(tok: &str) -> bool {
     )
 }
 
-fn title_tokens_and_parts(raw: &str) -> (Vec<String>, HashSet<String>) {
+fn title_tokens_and_parts(raw: &str) -> (Vec<String>, Vec<String>) {
     const TITLE_NOISE: &[&str] = &[
         "the",
         "a",
@@ -309,7 +309,7 @@ fn title_tokens_and_parts(raw: &str) -> (Vec<String>, HashSet<String>) {
     let cleaned = strip_edition_parens(raw).to_lowercase();
     let mut out = Vec::new();
     let mut seen = HashSet::new();
-    let mut parts = HashSet::new();
+    let mut parts = Vec::new();
     let all_tokens: Vec<&str> = cleaned
         .split(|c: char| !c.is_alphanumeric())
         .filter(|tok| !tok.is_empty())
@@ -329,7 +329,7 @@ fn title_tokens_and_parts(raw: &str) -> (Vec<String>, HashSet<String>) {
             || is_part;
         if keep {
             if is_part {
-                parts.insert(tok.to_owned());
+                parts.push(tok.to_owned());
             }
             if seen.insert(tok.to_owned()) {
                 out.push(tok.to_owned());
@@ -412,17 +412,31 @@ fn strip_artist_from_cand_title(cand_title: &str, artist_tokens: &[String]) -> S
     }
     for sep in [" - ", " – ", " — ", " | ", ": "] {
         if let Some((left, right)) = cand_title.split_once(sep) {
-            let left_toks: HashSet<String> = meaningful_tokens(left).into_iter().collect();
-            let right_toks: HashSet<String> = meaningful_tokens(right).into_iter().collect();
+            // Tokenize every alphanumeric token (including single-letter numerals like I/V/X)
+            // so segments like "Bach: I" are never misidentified as a pure artist prefix.
+            let left_low = strip_edition_parens(left).to_lowercase();
+            let left_toks: Vec<&str> = left_low
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|t| !t.is_empty())
+                .collect();
             let left_is_artist = !left_toks.is_empty()
                 && left_toks.len() == artist_tokens.len()
-                && artist_tokens.iter().all(|t| left_toks.contains(t));
+                && artist_tokens
+                    .iter()
+                    .all(|t| left_toks.contains(&t.as_str()));
             if left_is_artist && !right.trim().is_empty() {
                 return right.trim().to_owned();
             }
+            let right_low = strip_edition_parens(right).to_lowercase();
+            let right_toks: Vec<&str> = right_low
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|t| !t.is_empty())
+                .collect();
             let right_is_artist = !right_toks.is_empty()
                 && right_toks.len() == artist_tokens.len()
-                && artist_tokens.iter().all(|t| right_toks.contains(t));
+                && artist_tokens
+                    .iter()
+                    .all(|t| right_toks.contains(&t.as_str()));
             if right_is_artist && !left.trim().is_empty() {
                 return left.trim().to_owned();
             }
@@ -496,9 +510,17 @@ pub fn is_strong_track_match(
         "lullaby",
         "remix",
         "remixes",
+        "remixed",
         "re-mix",
         "re mix",
+        "rework",
+        "reworked",
         "beat edit",
+        "club mix",
+        "dub mix",
+        "vip mix",
+        "extended mix",
+        "radio edit",
         "bootleg",
         "flip",
         "mashup",
@@ -629,11 +651,12 @@ pub fn is_strong_track_match(
     let (cand_t_tokens_vec, raw_cand_parts) = title_tokens_and_parts(&stripped_c_title);
     let artist_tok_set: HashSet<&str> = artist_tokens.iter().map(String::as_str).collect();
     let target_set: HashSet<&str> = target_t_tokens.iter().map(String::as_str).collect();
+    let cand_parts_set: HashSet<&str> = raw_cand_parts.iter().map(String::as_str).collect();
     let cand_t_tokens: HashSet<String> = cand_t_tokens_vec
         .into_iter()
         .filter(|t| {
             target_set.contains(t.as_str())
-                || raw_cand_parts.contains(t.as_str())
+                || cand_parts_set.contains(t.as_str())
                 || !artist_tok_set.contains(t.as_str())
         })
         .collect();
@@ -1643,6 +1666,32 @@ mod tests {
             "Bach: Suite II - Prelude",
             240,
             240,
+        ));
+        assert!(!is_strong_track_match(
+            "Bach",
+            "Bach: I - Prelude",
+            "Bach",
+            "Bach: V - Prelude",
+            240,
+            240,
+        ));
+        // Ordered part identifiers prevent swapped numeric associations ("Suite 1 Part 2" vs "Suite 2 Part 1").
+        assert!(!is_strong_track_match(
+            "Bach",
+            "Suite 1 Part 2",
+            "Bach",
+            "Suite 2 Part 1",
+            200,
+            200,
+        ));
+        // Remixed variant markers (e.g. "Remixed") must be rejected when absent from the target.
+        assert!(!is_strong_track_match(
+            "Daft Punk",
+            "One More Time",
+            "Daft Punk",
+            "One More Time (Remixed)",
+            320,
+            320,
         ));
         // Mixed artist separators must select the earliest separator ("V, IU & SUGA" -> "V").
         assert_eq!(extract_primary_artist("V, IU & SUGA"), "V");
