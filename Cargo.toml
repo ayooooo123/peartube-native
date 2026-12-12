@@ -60,7 +60,7 @@ peartube-torrent = { path = "crates/peartube-torrent", default-features = false 
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 url = "2"
 tempfile = "3"
-ubit = { git = "https://github.com/ayooooo123/ubit", rev = "3d1a526877453eb611e9e463735ea71f83b742f0" }
+ubit = { git = "https://github.com/ayooooo123/ubit", rev = "0e52db6aa85de4a2c006d63b6151328bee2e3c9d" }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs", "process"] }
