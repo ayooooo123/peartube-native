@@ -213,6 +213,9 @@ const UNWANTED_VARIANT_MARKERS: &[&str] = &[
     "acapella",
     "a cappella",
     "a capella",
+    "vocals only",
+    "vocal only",
+    "drumless",
     "tutorial",
     "how to play",
     "lesson",
@@ -277,12 +280,18 @@ fn normalize_phrase_space(raw: &str) -> String {
 }
 
 fn strip_edition_parens(raw: &str) -> String {
-    const NOISE: &[&str] = &[
+    // Strip parenthetical/bracketed qualifiers ONLY when every token inside is an
+    // allowlisted release/edition word or a 4-digit year (1900..=2099). Never drop
+    // meaningful qualifiers such as "(Official Vocals Only)", "(Official Remix)",
+    // "(C# Minor - Remastered)", or "(Part II - Remastered)".
+    const EDITION_ALLOWLIST: &[&str] = &[
         "official",
         "audio",
         "video",
+        "music",
         "lyric",
         "lyrics",
+        "visualizer",
         "remaster",
         "remastered",
         "explicit",
@@ -290,9 +299,17 @@ fn strip_edition_parens(raw: &str) -> String {
         "hd",
         "hq",
         "4k",
-        "feat",
-        "ft",
-        "featuring",
+        "version",
+        "album",
+        "single",
+        "digital",
+        "standard",
+        "edition",
+        "deluxe",
+        "stereo",
+        "mono",
+        "topic",
+        "vevo",
     ];
     let mut out = String::with_capacity(raw.len());
     let chars: Vec<char> = raw.chars().collect();
@@ -305,41 +322,18 @@ fn strip_edition_parens(raw: &str) -> String {
                 let inner: String = chars[i + 1..i + 1 + rel_end].iter().collect();
                 let low = inner.to_lowercase();
                 let norm = normalize_phrase_space(&inner);
-                let has_part_marker = low.contains(['#', '♯', '♭'])
-                    || norm.split_whitespace().any(|t| {
-                        matches!(
-                            t,
-                            "part"
-                                | "pt"
-                                | "no"
-                                | "op"
-                                | "movement"
-                                | "mvmt"
-                                | "major"
-                                | "minor"
-                                | "sharp"
-                                | "flat"
-                                | "i"
-                                | "ii"
-                                | "iii"
-                                | "iv"
-                                | "v"
-                                | "vi"
-                                | "vii"
-                                | "viii"
-                                | "ix"
-                                | "x"
-                        ) || (!t.is_empty()
-                            && t.bytes().all(|b| b.is_ascii_digit())
-                            && t.parse::<u32>()
-                                .ok()
-                                .is_none_or(|y| !(1900..=2099).contains(&y)))
+                let toks: Vec<&str> = norm.split_whitespace().collect();
+                let all_allowlisted = !low.contains(['#', '♯', '♭'])
+                    && !toks.is_empty()
+                    && toks.iter().all(|t| {
+                        EDITION_ALLOWLIST.contains(t)
+                            || (t.len() == 4
+                                && t.bytes().all(|b| b.is_ascii_digit())
+                                && t.parse::<u32>()
+                                    .ok()
+                                    .is_some_and(|y| (1900..=2099).contains(&y)))
                     });
-                let has_variant_marker = UNWANTED_VARIANT_MARKERS
-                    .iter()
-                    .any(|m| count_word_phrase(&norm, m) > 0);
-                let has_noise_word = NOISE.iter().any(|k| count_word_phrase(&norm, k) > 0);
-                if !has_part_marker && !has_variant_marker && has_noise_word {
+                if all_allowlisted {
                     out.push(' ');
                     i += rel_end + 2;
                     continue;
@@ -596,19 +590,33 @@ fn strip_artist_from_cand_title(
     cand_title: &str,
     full_artist: &str,
     primary_artist: &str,
+    core_target_segs: &[String],
 ) -> String {
     let full_artist_id = normalize_artist_identity(full_artist);
     let primary_artist_id = normalize_artist_identity(primary_artist);
-    if full_artist_id.is_empty() && primary_artist_id.is_empty() {
+    if full_artist_id.is_empty() && primary_artist_id.is_empty() && core_target_segs.is_empty() {
         return cand_title.to_owned();
     }
     let matches_artist = |raw_seg: &str| -> bool {
         let seg_id = normalize_artist_identity(raw_seg);
         let cleaned_seg_id = normalize_artist_identity(&strip_edition_parens(raw_seg));
-        (!full_artist_id.is_empty()
+        if (!full_artist_id.is_empty()
             && (seg_id == full_artist_id || cleaned_seg_id == full_artist_id))
             || (!primary_artist_id.is_empty()
                 && (seg_id == primary_artist_id || cleaned_seg_id == primary_artist_id))
+        {
+            return true;
+        }
+        if core_target_segs.is_empty() {
+            return false;
+        }
+        let seg_segs = split_artist_segments(&cleaned_seg_id, false, true);
+        seg_segs.len() == core_target_segs.len()
+            && core_target_segs.iter().all(|t_seg| {
+                seg_segs
+                    .iter()
+                    .any(|c_seg| strip_trailing_channel_suffixes(c_seg, t_seg) == *t_seg)
+            })
     };
     for sep in [" - ", " – ", " — ", " | ", ": "] {
         if let Some((left, right)) = cand_title.split_once(sep) {
@@ -836,9 +844,14 @@ pub fn is_strong_track_match(
     // Strip an artist prefix from both target and candidate titles BEFORE checking variant
     // markers so an artist name containing a marker word (e.g. "Little Mix - Black Magic" or
     // "Little Mix feat. Jason Derulo - Secret Love Song") never masks "(Mix)" in the title.
-    let stripped_t_title =
-        strip_artist_from_cand_title(target_title, target_artist, effective_primary);
-    let stripped_c_title = strip_artist_from_cand_title(c_title, target_artist, effective_primary);
+    let stripped_t_title = strip_artist_from_cand_title(
+        target_title,
+        target_artist,
+        effective_primary,
+        &core_target_segs,
+    );
+    let stripped_c_title =
+        strip_artist_from_cand_title(c_title, target_artist, effective_primary, &core_target_segs);
     let stripped_t_norm = normalize_phrase_space(&stripped_t_title);
     let stripped_c_norm = normalize_phrase_space(&stripped_c_title);
     let target_artist_norm = normalize_phrase_space(&target_artist_low);
@@ -2226,6 +2239,30 @@ mod tests {
             "Faint (Official Mash-Up)",
             162,
             162,
+        ));
+        assert!(!is_strong_track_match(
+            "Linkin Park",
+            "Faint",
+            "Linkin Park",
+            "Faint (Official Vocals Only)",
+            162,
+            162,
+        ));
+        assert!(is_strong_track_match(
+            "V & IU",
+            "Love wins all",
+            "",
+            "V, IU - Love wins all",
+            271,
+            271,
+        ));
+        assert!(is_strong_track_match(
+            "V & IU",
+            "Love wins all",
+            "V, IU",
+            "V, IU - Love wins all",
+            271,
+            271,
         ));
         // Variant-word band names ("Live") must not strip "- Live" suffix from candidate title.
         assert!(!is_strong_track_match(
