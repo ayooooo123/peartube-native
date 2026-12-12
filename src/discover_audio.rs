@@ -533,11 +533,13 @@ fn extract_primary_artist(raw: &str) -> String {
         return String::new();
     }
     let low = trimmed.to_ascii_lowercase();
+    // Prioritize explicit collaboration/featuring delimiters over standalone " x " so artist
+    // names ending in X (e.g. "Lil Nas X feat. Billy Ray Cyrus") never split at " x ".
     let earliest = PRIMARY_ARTIST_DELIMS
         .iter()
         .filter_map(|sep| low.find(sep).filter(|&idx| idx >= 1))
-        .chain(find_collab_x_sep(&low))
-        .min();
+        .min()
+        .or_else(|| find_collab_x_sep(&low));
     if let Some(idx) = earliest
         && let Some(head) = trimmed.get(..idx)
         && !head.trim().is_empty()
@@ -1011,7 +1013,7 @@ fn evaluate_track_match(
     // Strip an artist prefix from both target and candidate titles BEFORE extracting featured
     // credits or checking variant markers so an artist name containing a marker word (e.g.
     // "Little Mix - Black Magic") never masks "(Mix)" in the title.
-    let (stripped_t_title, _) = strip_artist_from_cand_title(
+    let (stripped_t_title, stripped_t_prefix_raw) = strip_artist_from_cand_title(
         target_title,
         target_artist,
         effective_primary,
@@ -1021,9 +1023,20 @@ fn evaluate_track_match(
         extract_featured_artists_from_title(&stripped_t_title);
     let (target_artist_primary, target_artist_featured) =
         split_artist_primary_and_featured(&target_artist_id);
-    let target_featured = merge_credit_multisets(&target_artist_featured, &target_title_featured);
-    let target_primary = remove_overlapping_guests(&target_artist_primary, &target_featured);
-    let target_all_segs = merge_credit_multisets(&core_target_segs, &target_title_featured);
+    let (t_prefix_primary, t_prefix_featured) =
+        split_artist_primary_and_featured(&stripped_t_prefix_raw);
+    let target_featured = merge_credit_multisets(
+        &merge_credit_multisets(&target_artist_featured, &t_prefix_featured),
+        &target_title_featured,
+    );
+    let target_primary_raw = if !t_prefix_primary.is_empty() {
+        merge_credit_multisets(&t_prefix_primary, &target_artist_primary)
+    } else {
+        target_artist_primary
+    };
+    let target_primary = remove_overlapping_guests(&target_primary_raw, &target_featured);
+    let mut target_all_segs = target_primary.clone();
+    target_all_segs.extend(target_featured.iter().cloned());
 
     let (mut stripped_c_title, mut stripped_c_prefix_raw) =
         strip_artist_from_cand_title(c_title, target_artist, effective_primary, &core_target_segs);
@@ -1100,7 +1113,9 @@ fn evaluate_track_match(
             &merge_credit_multisets(&inferred_featured, &prefix_featured),
             &cand_title_featured,
         );
-        let combined = merge_credit_multisets(&cand_primary_raw, &cand_featured);
+        let cand_primary = remove_overlapping_guests(&cand_primary_raw, &cand_featured);
+        let mut combined = cand_primary;
+        combined.extend(cand_featured.iter().cloned());
         if !target_artist_id.is_empty() || !target_all_segs.is_empty() {
             let inferred_id = normalize_artist_identity(&inferred);
             let exact_inferred = !target_artist_id.is_empty()
@@ -1127,7 +1142,9 @@ fn evaluate_track_match(
             &merge_credit_multisets(&artist_featured, &prefix_featured),
             &cand_title_featured,
         );
-        let combined = merge_credit_multisets(&cand_primary_raw, &cand_featured);
+        let cand_primary = remove_overlapping_guests(&cand_primary_raw, &cand_featured);
+        let mut combined = cand_primary;
+        combined.extend(cand_featured.iter().cloned());
         if !target_artist_id.is_empty() || !target_all_segs.is_empty() {
             let cand_artist_id = normalize_artist_identity(artist_haystack);
             let exact_full_artist = !target_artist_id.is_empty()
@@ -1170,20 +1187,25 @@ fn evaluate_track_match(
     if remaining_paren_qualifiers(&clean_t_title) != remaining_paren_qualifiers(&clean_c_title) {
         return None;
     }
-    let (target_t_tokens, target_parts) = title_tokens_and_parts(&clean_t_title);
-    let (cand_t_tokens, raw_cand_parts) = title_tokens_and_parts(&clean_c_title);
     let target_punct_title = normalize_punct_title(&clean_t_title);
     let cand_punct_title = normalize_punct_title(&clean_c_title);
-    if target_t_tokens.is_empty() || cand_t_tokens.is_empty() {
-        // Allow exact punctuation-only / symbol-only titles (e.g. "?" or "❤️") when both
-        // titles produce no alphanumeric tokens and match verbatim after normalization.
-        if target_t_tokens.is_empty()
-            && cand_t_tokens.is_empty()
+    // Detect symbol/punctuation-only titles BEFORE musical-key expansion ("#" -> "sharp")
+    // so "#" never matches "Sharp", while exact symbol titles ("?", "❤️", "#") match verbatim.
+    let target_has_alnum = clean_t_title.chars().any(char::is_alphanumeric);
+    let cand_has_alnum = clean_c_title.chars().any(char::is_alphanumeric);
+    if !target_has_alnum || !cand_has_alnum {
+        if !target_has_alnum
+            && !cand_has_alnum
             && !target_punct_title.is_empty()
             && target_punct_title == cand_punct_title
         {
             return Some(true);
         }
+        return None;
+    }
+    let (target_t_tokens, target_parts) = title_tokens_and_parts(&clean_t_title);
+    let (cand_t_tokens, raw_cand_parts) = title_tokens_and_parts(&clean_c_title);
+    if target_t_tokens.is_empty() || cand_t_tokens.is_empty() {
         return None;
     }
     if target_parts != raw_cand_parts {
@@ -1350,7 +1372,7 @@ async fn find_ytm_video_id(
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>()
         .join(" ");
-    if query.len() < 2 {
+    if query.is_empty() {
         return None;
     }
     let res = http_fetch_bytes(
@@ -1784,9 +1806,11 @@ pub async fn resolve_audio(video: &DiscoverVideo, payload: Value) -> Result<Valu
         && is_source_available(AudioSource::HomeRelay, now);
 
     let metadata_derived = !is_youtube_video_id(&video_id);
+    // Allow YTM search whenever either direct YouTube OR Home Relay is eligible, so a
+    // direct YouTube bot-check cooldown never blocks healthy Home Relay metadata playback.
     let (resolved_vid, ytm_exact_punct_title) = if !metadata_derived {
         (video_id.clone(), true)
-    } else if yt_ok {
+    } else if yt_ok || relay_ok {
         let cfg = video.config();
         match find_ytm_video_id(cfg.allow_private_urls, &artist, &title, duration_sec).await {
             Some(picked) => (picked.video_id, picked.exact_punct_title),
@@ -3141,7 +3165,8 @@ mod tests {
             157,
             157,
         ));
-        // Punctuation-only / symbol-only titles ("?", "❤️") must match verbatim while rejecting mismatches.
+        // Punctuation-only / symbol-only titles ("?", "❤️", "#") must match verbatim while
+        // rejecting symbol-to-word collisions ("#" vs "Sharp") and mismatches ("?" vs "!").
         assert!(is_strong_track_match(
             "Artist", "?", "Artist", "?", 180, 180
         ));
@@ -3150,6 +3175,43 @@ mod tests {
         ));
         assert!(is_strong_track_match(
             "Artist", "❤️", "Artist", "❤️", 180, 180
+        ));
+        assert!(!is_strong_track_match(
+            "Artist", "#", "Artist", "Sharp", 180, 180
+        ));
+        assert!(is_strong_track_match(
+            "Artist", "#", "Artist", "#", 180, 180
+        ));
+        // Target title prefixes must preserve explicit roles, and primary-artist parsing
+        // must prioritize explicit delimiters over " x " ("Lil Nas X feat. Billy Ray Cyrus").
+        assert!(!is_strong_track_match(
+            "Kendrick Lamar, Taylor Swift",
+            "Taylor Swift feat. Kendrick Lamar - Bad Blood",
+            "Kendrick Lamar feat. Taylor Swift",
+            "Bad Blood",
+            200,
+            200,
+        ));
+        assert_eq!(
+            extract_primary_artist("Lil Nas X feat. Billy Ray Cyrus"),
+            "Lil Nas X"
+        );
+        assert!(is_strong_track_match(
+            "Lil Nas X feat. Billy Ray Cyrus",
+            "Old Town Road",
+            "Lil Nas X",
+            "Lil Nas X - Old Town Road (feat. Billy Ray Cyrus)",
+            157,
+            157,
+        ));
+        // Redundant featured credits in the artist field must be reflexive (match themselves).
+        assert!(is_strong_track_match(
+            "Artist, Guest feat. Guest",
+            "Song",
+            "Artist, Guest feat. Guest",
+            "Song",
+            200,
+            200,
         ));
         // Mono/Stereo and Single/Album qualifiers must stay distinct during matching and ranking.
         assert!(!is_strong_track_match(
