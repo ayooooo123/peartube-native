@@ -1009,12 +1009,38 @@ fn evaluate_track_match(
     // Strip an artist prefix from both target and candidate titles BEFORE extracting featured
     // credits or checking variant markers so an artist name containing a marker word (e.g.
     // "Little Mix - Black Magic") never masks "(Mix)" in the title.
-    let (stripped_t_title, stripped_t_prefix_raw) = strip_artist_from_cand_title(
+    let (mut stripped_t_title, mut stripped_t_prefix_raw) = strip_artist_from_cand_title(
         target_title,
         target_artist,
         effective_primary,
         &core_target_segs,
     );
+    if stripped_t_prefix_raw.is_empty() && !core_target_segs.is_empty() {
+        let cand_artist_id_hint = normalize_artist_identity(cand_artist);
+        let cand_artist_segs_hint = split_artist_segments(&cand_artist_id_hint, false, true);
+        let (cand_pre_stripped, cand_pre_prefix) = strip_artist_from_cand_title(
+            c_title,
+            target_artist,
+            effective_primary,
+            &core_target_segs,
+        );
+        let cand_prefix_segs_hint = split_artist_segments(&cand_pre_prefix, false, true);
+        let (_, cand_title_feat_hint) = extract_featured_artists_from_title(&cand_pre_stripped);
+        let cand_hint_segs = merge_credit_multisets(
+            &merge_credit_multisets(&cand_artist_segs_hint, &cand_prefix_segs_hint),
+            &cand_title_feat_hint,
+        );
+        if cand_hint_segs.len() > core_target_segs.len()
+            && matches_core_credits(&cand_hint_segs, &core_target_segs, false)
+        {
+            (stripped_t_title, stripped_t_prefix_raw) = strip_artist_from_cand_title(
+                target_title,
+                target_artist,
+                effective_primary,
+                &cand_hint_segs,
+            );
+        }
+    }
     let (clean_t_title, target_title_featured) =
         extract_featured_artists_from_title(&stripped_t_title);
     let (target_artist_primary, target_artist_featured) =
@@ -1080,7 +1106,7 @@ fn evaluate_track_match(
             let cand_primary = remove_overlapping_guests(cand_primary_raw, cand_featured);
             if featured_only_target {
                 return if !cand_featured.is_empty() {
-                    !cand_primary.is_empty()
+                    cand_primary.len() == 1
                         && matches_core_credits(cand_featured, &target_featured, true)
                 } else {
                     combined.len() > target_all_segs.len()
@@ -1117,10 +1143,18 @@ fn evaluate_track_match(
 
     let cand_artist_empty = cand_artist.trim().is_empty();
     let cand_all_segs = if cand_artist_empty {
-        let mut inferred = infer_artist_from_title(c_title, &target_artist_id, &target_all_segs);
+        let mut inferred = if !stripped_c_prefix_raw.is_empty() {
+            stripped_c_prefix_raw.clone()
+        } else {
+            infer_artist_from_title(c_title, &target_artist_id, &target_all_segs)
+        };
         if inferred.is_empty() && !cand_title_featured.is_empty() {
-            let primary_id = normalize_artist_identity(effective_primary);
-            let primary_segs = split_artist_segments(&primary_id, false, true);
+            let primary_id = normalize_artist_identity(reconciled_primary);
+            let primary_segs = if !target_primary.is_empty() {
+                target_primary.clone()
+            } else {
+                split_artist_segments(&primary_id, false, true)
+            };
             inferred = infer_artist_from_title(c_title, &primary_id, &primary_segs);
         }
         if (!target_artist_id.is_empty() || !target_all_segs.is_empty()) && inferred.is_empty() {
@@ -3221,7 +3255,41 @@ mod tests {
             200,
             200,
         ));
-        // Featured-only title requests must reject candidates with extra featured guests.
+        assert!(is_strong_track_match(
+            "Kendrick Lamar, Taylor Swift",
+            "Taylor Swift feat. Kendrick Lamar - Bad Blood",
+            "",
+            "Taylor Swift - Bad Blood (feat. Kendrick Lamar)",
+            200,
+            200,
+        ));
+        // Combined artist prefixes must match symmetrically in both directions.
+        assert!(is_strong_track_match(
+            "Artist",
+            "Artist, Guest - Song",
+            "Artist",
+            "Song (feat. Guest)",
+            200,
+            200,
+        ));
+        assert!(is_strong_track_match(
+            "Artist",
+            "Song (feat. Guest)",
+            "Artist",
+            "Artist, Guest - Song",
+            200,
+            200,
+        ));
+        // Featured-only title requests must reject candidates with extra featured guests,
+        // including when credits repeat across artist and title fields.
+        assert!(!is_strong_track_match(
+            "",
+            "Bad Blood (feat. Kendrick Lamar)",
+            "Taylor Swift, Kendrick Lamar, Another Guest",
+            "Bad Blood (feat. Kendrick Lamar)",
+            200,
+            200,
+        ));
         assert!(!is_strong_track_match(
             "",
             "Bad Blood (feat. Kendrick Lamar)",
