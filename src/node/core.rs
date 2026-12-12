@@ -455,7 +455,14 @@ impl BlobHost for Host {
         let shared = self.0.upgrade();
         Box::pin(async move {
             if let Some(shared) = shared {
-                let _ = tokio::task::spawn_blocking(move || shared.storage.flush()).await;
+                let _flushed = tokio::task::spawn_blocking(move || {
+                    if let Err(err) = shared.local_db.flush_cf() {
+                        eprintln!("local-db: cf_flush during storage flush failed: {err}");
+                    }
+                    shared.storage.flush();
+                })
+                .await
+                .is_ok();
             }
         })
     }
