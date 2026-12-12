@@ -439,6 +439,18 @@ pub trait Node: Send + Sync + 'static {
     fn meta(&self) -> Option<std::sync::Arc<meta::MetaStore>> {
         None
     }
+    /// Persists active DHT routing-table nodes to `<storage>/dht-nodes.json` before suspend/close.
+    fn flush_dht_cache(&self) -> impl Future<Output = ()> + Send {
+        async {}
+    }
+    /// Suspends the node's local blob HTTP server (aborts active streams & closes idle sockets).
+    fn suspend_blob_server(&self) -> impl Future<Output = ()> + Send {
+        async {}
+    }
+    /// Resumes the node's local blob HTTP server after [`Self::suspend_blob_server`].
+    fn resume_blob_server(&self) -> impl Future<Output = ()> + Send {
+        async {}
+    }
     fn close(&self) -> impl Future<Output = Result<(), Self::Error>> + Send;
 }
 
@@ -447,6 +459,7 @@ pub mod blobs;
 pub mod catalog;
 pub mod channel;
 pub mod core;
+pub mod dht_cache;
 pub mod factory;
 pub mod hash_state;
 pub mod meta;

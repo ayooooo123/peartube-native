@@ -11,6 +11,7 @@
 use std::any::Any;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
@@ -1009,6 +1010,8 @@ pub struct Network {
     up_bps: Mutex<f64>,
     inflight: Mutex<Option<(u32, u32)>>,
     closing: Arc<AtomicBool>,
+    /// Directory where `<storage>/dht-nodes.json` is persisted (`None` under private routing or custom bootstrap).
+    dht_cache_dir: Option<PathBuf>,
     /// Global search (`search`), set once the catalog exists; the swarm's suspend ends its lookup.
     pub search: std::sync::OnceLock<crate::search::GlobalSearch>,
     /// P2P public magnet index (`peartube/magnet-index/v1`), set on open; suspend ends its lookup.
@@ -1066,12 +1069,13 @@ impl Network {
             bootstrap,
             base,
             port,
-            relay_through,
+            relay_through.into_iter().collect(),
             allowed_peers,
             private_routing,
             announce_cache,
             closing,
             key_pair,
+            None,
         )
         .await
     }
@@ -1084,15 +1088,20 @@ impl Network {
         bootstrap: Vec<String>,
         base: Option<String>,
         port: u16,
-        relay_through: Option<[u8; 32]>,
+        relay_through: Vec<[u8; 32]>,
         allowed_peers: Option<Vec<String>>,
         private_routing: bool,
         announce_cache: bool,
         closing: Arc<AtomicBool>,
         key_pair: Option<peeroxide::KeyPair>,
+        storage_dir: Option<PathBuf>,
     ) -> Result<Arc<Self>, std::io::Error> {
         replication.register_topic(*SEARCH_TOPIC, "search");
         replication.register_topic(*MAGNET_INDEX_TOPIC, "search");
+        let has_custom_bootstrap = !bootstrap.is_empty();
+        let dht_cache_dir = (!private_routing && !has_custom_bootstrap)
+            .then_some(storage_dir)
+            .flatten();
         // Resolve before choosing the bind: wildcard Noise addresses omit loopback interfaces.
         let bootstrap = resolve_bind_bootstrap(resolve_bootstrap(bootstrap)).await;
         let host = base.unwrap_or_else(|| {
@@ -1107,7 +1116,12 @@ impl Network {
         let mut config = SwarmConfig::default();
         config.max_parallel = 16;
         config.eager = true;
-        config.relay_through = relay_through;
+        config.defer_random_punch = true;
+        config.relay_through = relay_through.first().copied();
+        config.relay_through_list = relay_through;
+        if let Some(cache_dir) = &dht_cache_dir {
+            config.nodes = super::dht_cache::load_dht_nodes(cache_dir);
+        }
         config.dht = HyperDhtConfig::default();
         if let Some(key_pair) = key_pair {
             config.key_pair = Some(key_pair);
@@ -1178,6 +1192,7 @@ impl Network {
             up_bps: Mutex::new(0.0),
             inflight: Mutex::new(None),
             closing,
+            dht_cache_dir,
             search: std::sync::OnceLock::new(),
             magnet_index: std::sync::OnceLock::new(),
         });
@@ -1300,7 +1315,7 @@ impl Network {
     }
 
     fn accept(&self, connection: peeroxide::SwarmConnection) {
-        if self.blocked(connection.remote_public_key()) {
+        if self.closing.load(Ordering::Acquire) || self.blocked(connection.remote_public_key()) {
             return;
         }
         let peer = *connection.remote_public_key();
@@ -1340,6 +1355,23 @@ impl Network {
         mut bytes: Option<WireBytes>,
         topics: Vec<[u8; 32]>,
     ) -> ConnectionHandle {
+        if self.closing.load(Ordering::Acquire) {
+            close();
+            let transport = bytes.as_mut().and_then(|bytes| bytes.transport.take());
+            return ConnectionHandle(Arc::new(ConnectionState {
+                peer,
+                mux,
+                closed: AtomicBool::new(true),
+                close: Box::new(|| {}),
+                lan,
+                private,
+                _keepalive: keepalive,
+                transport,
+                bytes,
+                topics: Mutex::new(topics),
+                explicit_topics_checked: AtomicBool::new(true),
+            }));
+        }
         self.replication.replicate_conn(&mux, &topics);
         let transport = bytes.as_mut().and_then(|bytes| bytes.transport.take());
         if lan && let Some(bytes) = &bytes {
@@ -2187,6 +2219,10 @@ impl Network {
                 (connection.close)();
                 return;
             };
+            if network.closing.load(Ordering::Acquire) {
+                (connection.close)();
+                return;
+            }
             // `allowedPeers` filters a LAN peer as it arrives, not in Hyperswarm's firewall: a
             // rejected key there is banned for life, and a LAN key is a real peer on this network.
             if let Some(key) = connection.remote_public_key
@@ -2207,13 +2243,15 @@ impl Network {
                 Some(connection.bytes),
                 connection.topics,
             );
-            if direct_unscoped {
+            if direct_unscoped && !network.closing.load(Ordering::Acquire) {
                 network.replication.grant_non_strict_scopes(&mux_for_direct);
             }
         }));
         let topic_weak = self.weak.clone();
         let topic_closer = binding.on_peer_topic(Arc::new(move |mux, topic| {
-            if let Some(network) = topic_weak.upgrade() {
+            if let Some(network) = topic_weak.upgrade()
+                && !network.closing.load(Ordering::Acquire)
+            {
                 network.replication.grant_topics_on_conn(&mux, &[topic]);
             }
         }));
@@ -2580,8 +2618,41 @@ impl Network {
         }
     }
 
-    /// `close()`: drop every connection, the LAN binding and the swarm.
+    /// Persists up to 64 active DHT routing-table nodes to `<storage>/dht-nodes.json`
+    /// for faster cold restarts. Skipped under private routing or custom bootstrap.
+    pub async fn flush_dht_cache(&self) {
+        let Some(cache_dir) = self.dht_cache_dir.as_ref() else {
+            return;
+        };
+        let nodes = match tokio::time::timeout(
+            Duration::from_secs(2),
+            self.swarm.dht_nodes(super::dht_cache::MAX_DHT_NODES),
+        )
+        .await
+        {
+            Ok(nodes) => nodes,
+            Err(_) => {
+                eprintln!("dht-cache: timed out reading swarm routing table");
+                return;
+            }
+        };
+        if nodes.is_empty() {
+            return;
+        }
+        let dir = cache_dir.clone();
+        if let Err(err) = tokio::task::spawn_blocking(move || {
+            super::dht_cache::save_dht_nodes(&dir, &nodes);
+        })
+        .await
+        {
+            eprintln!("dht-cache: save task failed: {err}");
+        }
+    }
+
+    /// `close()`: flush DHT cache, drop every connection, the LAN binding and the swarm.
     pub async fn close(&self) {
+        self.closing.store(true, Ordering::Release);
+        self.flush_dht_cache().await;
         for connection in self.connections() {
             connection.close();
         }
@@ -3279,5 +3350,50 @@ mod tests {
             ])))),
             given
         );
+    }
+
+    /// Late connections arriving after `closing` is set must be closed immediately
+    /// without wiring replication or registering into `connections`.
+    #[tokio::test]
+    async fn wire_drops_connections_when_closing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Corestore::open(dir.path()).expect("open corestore");
+        let closing = Arc::new(AtomicBool::new(false));
+        let network = Network::open(
+            store,
+            vec!["127.0.0.1:9".to_owned()],
+            Some("127.0.0.1".to_owned()),
+            0,
+            None,
+            None,
+            false,
+            false,
+            closing.clone(),
+        )
+        .await
+        .expect("open network");
+        closing.store(true, Ordering::Release);
+
+        let closed = Arc::new(AtomicBool::new(false));
+        let closed_cb = Arc::clone(&closed);
+        let ((ar, aw), (_br, _bw)) = protomux::memory::duplex(16);
+        let mux = Mux::new(ar, aw, StreamInfo::default());
+        let handle = network.wire(
+            mux,
+            [7u8; 32],
+            true,
+            false,
+            Box::new(move || closed_cb.store(true, Ordering::Release)),
+            Vec::new(),
+            None,
+            Vec::new(),
+        );
+        assert!(closed.load(Ordering::Acquire), "close callback must fire");
+        assert!(handle.destroyed(), "returned handle must already be closed");
+        assert!(
+            network.connections().is_empty(),
+            "closing network must not register late connections"
+        );
+        network.close().await;
     }
 }

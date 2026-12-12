@@ -19,8 +19,10 @@ use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 mod engine;
 mod test_support;
@@ -43,6 +45,24 @@ pub const PT_ERR_PANIC: i32 = 6;
 const MAX_CONFIG_BYTES: usize = 1 << 20;
 /// Mirrors `PT_MAX_LINE_BYTES`.
 const MAX_LINE_BYTES: usize = 16 << 20;
+/// Bounded wall-clock wait when joining the FFI output thread during `pt_shutdown`.
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(15);
+
+struct SignalOnDrop(Option<mpsc::SyncSender<()>>);
+
+impl SignalOnDrop {
+    fn new(tx: mpsc::SyncSender<()>) -> Self {
+        Self(Some(tx))
+    }
+}
+
+impl Drop for SignalOnDrop {
+    fn drop(&mut self) {
+        if let Some(tx) = self.0.take() {
+            let _sent = tx.try_send(()).is_ok();
+        }
+    }
+}
 
 /// The host callback; called on the output thread with borrowed bytes.
 type LineCallback = unsafe extern "C" fn(*mut c_void, *const u8, usize);
@@ -159,6 +179,7 @@ struct Handle {
     engine: Box<dyn engine::Engine>,
     bridge: Arc<Bridge>,
     output: Mutex<Option<JoinHandle<()>>>,
+    output_done: Mutex<Option<mpsc::Receiver<()>>>,
 }
 
 static HANDLES: LazyLock<Mutex<HashMap<u64, Arc<Handle>>>> =
@@ -236,10 +257,13 @@ pub unsafe extern "C" fn pt_init(
         };
 
         let thread_bridge = Arc::clone(&bridge);
+        let (done_tx, done_rx) = mpsc::sync_channel(1);
         let output = match thread::Builder::new()
             .name("peartube-ffi-output".into())
-            .spawn(move || thread_bridge.run())
-        {
+            .spawn(move || {
+                let _done = SignalOnDrop::new(done_tx);
+                thread_bridge.run();
+            }) {
             Ok(output) => output,
             Err(_) => {
                 let _ = catch_unwind(AssertUnwindSafe(|| engine.shutdown()));
@@ -254,6 +278,7 @@ pub unsafe extern "C" fn pt_init(
                 engine,
                 bridge,
                 output: Mutex::new(Some(output)),
+                output_done: Mutex::new(Some(done_rx)),
             }),
         );
         // SAFETY: `out_handle` was checked non-null; the header makes the caller
@@ -311,10 +336,13 @@ pub unsafe extern "C" fn pt_init_bytes(
         };
 
         let thread_bridge = Arc::clone(&bridge);
+        let (done_tx, done_rx) = mpsc::sync_channel(1);
         let output = match thread::Builder::new()
             .name("peartube-ffi-output".into())
-            .spawn(move || thread_bridge.run())
-        {
+            .spawn(move || {
+                let _done = SignalOnDrop::new(done_tx);
+                thread_bridge.run();
+            }) {
             Ok(output) => output,
             Err(_) => {
                 let _ = catch_unwind(AssertUnwindSafe(|| engine.shutdown()));
@@ -329,6 +357,7 @@ pub unsafe extern "C" fn pt_init_bytes(
                 engine,
                 bridge,
                 output: Mutex::new(Some(output)),
+                output_done: Mutex::new(Some(done_rx)),
             }),
         );
         // SAFETY: `out_handle` was checked non-null; the header makes the caller
@@ -431,11 +460,28 @@ pub unsafe extern "C" fn pt_shutdown(handle: *mut c_void) {
         // `join` returns no callback can run, which is the header's promise.
         handle.bridge.close();
         let output = lock(&handle.output).take();
+        let output_done = lock(&handle.output_done).take();
         if let Some(output) = output {
             // `shortcut: shutdown from inside the line callback skips the join
             // instead of deadlocking; the header forbids that call.`
             if output.thread().id() != thread::current().id() {
-                let _ = output.join();
+                let finished = match output_done {
+                    Some(rx) => match rx.recv_timeout(SHUTDOWN_TIMEOUT) {
+                        Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => true,
+                        Err(mpsc::RecvTimeoutError::Timeout) => false,
+                    },
+                    None => true,
+                };
+                if finished {
+                    if let Err(err) = output.join() {
+                        eprintln!("ffi: pt_shutdown output thread panicked: {err:?}");
+                    }
+                } else {
+                    eprintln!(
+                        "ffi: pt_shutdown output thread join timed out after {}s; detaching",
+                        SHUTDOWN_TIMEOUT.as_secs()
+                    );
+                }
             }
         }
     }));

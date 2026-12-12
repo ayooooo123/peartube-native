@@ -660,6 +660,14 @@ pub trait ApiServer<N: crate::node::Node>: Send + Sync {
     }
     /// A notification only queues an event for the API's stream, so it is synchronous.
     fn notify(&self, event: &str);
+    /// Suspends the HTTP API server (closes idle/active sockets without discarding state).
+    fn suspend(&self) -> impl Future<Output = ()> + Send {
+        async {}
+    }
+    /// Resumes the HTTP API server after [`Self::suspend`].
+    fn resume_server(&self) -> impl Future<Output = ()> + Send {
+        async {}
+    }
     /// Called when the mobile host returns to foreground so paused/backing-off jobs can resume.
     fn resume(&self) {}
     /// `mirror.stagedCopies({ drop })`: inspects or removes verified duplicate staged files.

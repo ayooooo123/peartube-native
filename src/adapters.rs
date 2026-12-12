@@ -858,6 +858,46 @@ impl ApiServerTrait<CoreNode> for LoopbackApi {
         }
     }
 
+    async fn suspend(&self) {
+        let task = {
+            let running = self
+                .running
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            running.as_ref().and_then(|running| {
+                running
+                    .server
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .as_ref()
+                    .map(|server| server.suspend())
+            })
+        };
+        if let Some(task) = task {
+            task.await;
+        }
+    }
+
+    async fn resume_server(&self) {
+        let task = {
+            let running = self
+                .running
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            running.as_ref().and_then(|running| {
+                running
+                    .server
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .as_ref()
+                    .map(|server| server.resume())
+            })
+        };
+        if let Some(task) = task {
+            task.await;
+        }
+    }
+
     fn resume(&self) {
         if let Some(running) = self
             .running

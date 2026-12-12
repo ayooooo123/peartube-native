@@ -109,6 +109,7 @@ pub struct Backend {
     bytes_ingress: Option<Arc<Mutex<BytesIngress>>>,
     suspension: Suspension,
     thread: Mutex<Option<JoinHandle<()>>>,
+    done: Mutex<Option<mpsc::Receiver<()>>>,
 }
 
 impl Backend {
@@ -235,9 +236,11 @@ impl Backend {
         let loop_commands = commands.clone();
         let (ready_tx, ready_rx) =
             mpsc::sync_channel::<Result<Arc<Mutex<BytesIngress>>, String>>(1);
+        let (done_tx, done_rx) = mpsc::sync_channel(1);
         let thread = thread::Builder::new()
             .name("peartube-backend".into())
             .spawn(move || {
+                let _done = crate::app::SignalOnDrop::new(done_tx);
                 let runtime = match runtime() {
                     Ok(runtime) => runtime,
                     Err(err) => {
@@ -394,6 +397,7 @@ impl Backend {
             bytes_ingress: Some(ingress),
             suspension,
             thread: Mutex::new(Some(thread)),
+            done: Mutex::new(Some(done_rx)),
         })
     }
 
@@ -427,9 +431,11 @@ impl Backend {
         .map_err(|e| BackendError(e.to_string()))?;
         let parker = suspension.parker();
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+        let (done_tx, done_rx) = mpsc::sync_channel(1);
         let thread = thread::Builder::new()
             .name("peartube-backend".into())
             .spawn(move || {
+                let _done = crate::app::SignalOnDrop::new(done_tx);
                 let runtime = match runtime() {
                     Ok(runtime) => {
                         let _ = ready_tx.send(Ok(()));
@@ -526,6 +532,7 @@ impl Backend {
             bytes_ingress: None,
             suspension,
             thread: Mutex::new(Some(thread)),
+            done: Mutex::new(Some(done_rx)),
         })
     }
 
@@ -570,14 +577,16 @@ impl Backend {
         }
     }
     /// Resumes a suspended store first (as `close()` does), so a loop blocked in a store access
-    /// reaches the shutdown.
+    /// reaches the shutdown. Bounded by [`crate::app::SHUTDOWN_TIMEOUT`] so shutdown never hangs.
     pub fn shutdown(&self) {
-        self.suspension.release();
+        let deadline = std::time::Instant::now() + crate::app::SHUTDOWN_TIMEOUT;
+        self.suspension
+            .release_with_timeout(crate::app::SHUTDOWN_TIMEOUT);
         let _ = self.commands.send(Command::Shutdown);
-        if let Some(handle) = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take()
-            && handle.thread().id() != thread::current().id()
-        {
-            let _ = handle.join();
+        if let Some(handle) = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            let done = self.done.lock().unwrap_or_else(|e| e.into_inner()).take();
+            crate::app::join_with_timeout(handle, done, remaining, "backend");
         }
     }
 }
