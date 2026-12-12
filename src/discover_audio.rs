@@ -592,28 +592,40 @@ fn meaningful_tokens(raw: &str) -> Vec<String> {
     out
 }
 
+fn matches_core_credits(
+    cand_segs: &[String],
+    core_target_segs: &[String],
+    exact_len: bool,
+) -> bool {
+    if core_target_segs.is_empty() {
+        return false;
+    }
+    if exact_len && cand_segs.len() != core_target_segs.len() {
+        return false;
+    }
+    let mut used = vec![false; cand_segs.len()];
+    for t_seg in core_target_segs {
+        if let Some(pos) = cand_segs.iter().enumerate().position(|(i, c_seg)| {
+            !used[i] && strip_trailing_channel_suffixes(c_seg, t_seg) == *t_seg
+        }) {
+            used[pos] = true;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
 fn infer_artist_from_title(cand_title: &str, core_target_segs: &[String]) -> String {
     let cleaned_title = strip_edition_parens(cand_title);
     for sep in [" - ", " – ", " — ", " | ", ": "] {
         if let Some((left, right)) = cleaned_title.split_once(sep) {
             let left_segs = split_artist_segments(&left.to_lowercase(), false, true);
-            if !core_target_segs.is_empty()
-                && core_target_segs.iter().all(|t_seg| {
-                    left_segs
-                        .iter()
-                        .any(|c_seg| strip_trailing_channel_suffixes(c_seg, t_seg) == *t_seg)
-                })
-            {
+            if matches_core_credits(&left_segs, core_target_segs, false) {
                 return left.trim().to_owned();
             }
             let right_segs = split_artist_segments(&right.to_lowercase(), false, true);
-            if !core_target_segs.is_empty()
-                && core_target_segs.iter().all(|t_seg| {
-                    right_segs
-                        .iter()
-                        .any(|c_seg| strip_trailing_channel_suffixes(c_seg, t_seg) == *t_seg)
-                })
-            {
+            if matches_core_credits(&right_segs, core_target_segs, false) {
                 return right.trim().to_owned();
             }
         }
@@ -642,16 +654,8 @@ fn strip_artist_from_cand_title(
         {
             return true;
         }
-        if core_target_segs.is_empty() {
-            return false;
-        }
         let seg_segs = split_artist_segments(&cleaned_seg_id, false, true);
-        seg_segs.len() == core_target_segs.len()
-            && core_target_segs.iter().all(|t_seg| {
-                seg_segs
-                    .iter()
-                    .any(|c_seg| strip_trailing_channel_suffixes(c_seg, t_seg) == *t_seg)
-            })
+        matches_core_credits(&seg_segs, core_target_segs, true)
     };
     for sep in [" - ", " – ", " — ", " | ", ": "] {
         if let Some((left, right)) = cand_title.split_once(sep) {
@@ -869,12 +873,7 @@ pub fn is_strong_track_match(
                 || strip_trailing_channel_suffixes(&cand_artist_id, &target_artist_id)
                     == target_artist_id);
         let cand_segs = split_artist_segments(&haystack_clean, cand_artist_empty, true);
-        let all_core_match = !core_target_segs.is_empty()
-            && core_target_segs.iter().all(|t_seg| {
-                cand_segs
-                    .iter()
-                    .any(|c_seg| strip_trailing_channel_suffixes(c_seg, t_seg) == *t_seg)
-            });
+        let all_core_match = matches_core_credits(&cand_segs, &core_target_segs, false);
         if !exact_full_artist && !all_core_match {
             return false;
         }
@@ -946,25 +945,18 @@ pub fn is_strong_track_match(
         .iter()
         .filter(|t| cand_t_tokens.contains(*t))
         .count();
-    let required_hits = if target_t_tokens.len() <= 4 {
-        target_t_tokens.len()
-    } else {
-        (target_t_tokens.len() * 85).div_ceil(100)
-    };
-    if hits < required_hits {
+    if hits < target_t_tokens.len() {
         return false;
     }
 
+    // After edition cleanup and artist-prefix removal, reject any extra meaningful
+    // title token (e.g. "One More Time - Piano Version") so unparenthesized variants
+    // never substitute for the requested recording.
     let extra_title_tokens = cand_t_tokens
         .iter()
         .filter(|t| !target_set.contains(t.as_str()))
         .count();
-    let max_extra_title = match target_t_tokens.len() {
-        0..=2 => 0,
-        3..=4 => 1,
-        n => (n / 5).clamp(1, 2),
-    };
-    extra_title_tokens <= max_extra_title
+    extra_title_tokens == 0
 }
 
 fn extract_ytm_artist_from_runs(runs: &[Value]) -> String {
@@ -2325,6 +2317,30 @@ mod tests {
             "One More Time (Official Piano Version)",
             320,
             320,
+        ));
+        assert!(!is_strong_track_match(
+            "Daft Punk",
+            "One More Time",
+            "Daft Punk",
+            "One More Time - Piano Version",
+            320,
+            320,
+        ));
+        assert!(!is_strong_track_match(
+            "Years & Years",
+            "King",
+            "Years",
+            "King",
+            215,
+            215,
+        ));
+        assert!(is_strong_track_match(
+            "Years & Years",
+            "King",
+            "Years & Years - Topic",
+            "King",
+            215,
+            215,
         ));
         // Variant-word band names ("Live") must not strip "- Live" suffix from candidate title.
         assert!(!is_strong_track_match(
