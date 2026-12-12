@@ -32,6 +32,7 @@ for (const [from, to] of Object.entries({
   "'./providers/youtube.js'": app('src/providers/youtube.js'),
   "'./providers/soundcloud.js'": app('src/providers/soundcloud.js'),
   "'./providers/rumble.js'": app('src/providers/rumble.js'),
+  "'./state-file.js'": app('src/state-file.js'),
   "'./hiverelay.js'": plant,
   "'./traffic.js'": plant,
   "'./art.js'": plant,

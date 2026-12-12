@@ -55,6 +55,15 @@ const acquireHttpPath = writeRewritten(
   'mirror-acquire-http.mjs'
 )
 
+const mirrorAcquireCopyPath = writeRewritten(
+  'src/acquire-copy.js',
+  {
+    "'./acquire-http.js'": `"${pathToFileURL(acquireHttpPath).href}"`,
+    "'#logger'": stub('acquire-mirror-plants.mjs')
+  },
+  'mirror-acquire-copy.mjs'
+)
+
 const acquireRewrites = {
   "'node:fs'": stub('acquire-mirror-stubs.mjs'),
   "'node:crypto'": stub('acquire-mirror-crypto.mjs'),
@@ -63,6 +72,8 @@ const acquireRewrites = {
   "'./ssrf.js'": stub('acquire-mirror-plants.mjs'),
   "'./identify.js'": stub('acquire-mirror-identify.mjs'),
   "'./acquire-http.js'": `"${pathToFileURL(acquireHttpPath).href}"`,
+  "'./acquire-copy.js'": `"${pathToFileURL(mirrorAcquireCopyPath).href}"`,
+  "'./state-file.js'": stub('acquire-mirror-state-file.mjs'),
   "'#logger'": stub('acquire-mirror-plants.mjs')
 }
 
@@ -77,6 +88,7 @@ const mirrorRewrites = {
   "'./providers/youtube.js'": app_url('src/providers/youtube.js'),
   "'./providers/soundcloud.js'": app_url('src/providers/soundcloud.js'),
   "'./providers/rumble.js'": app_url('src/providers/rumble.js'),
+  "'./state-file.js'": stub('acquire-mirror-state-file.mjs'),
   "'./hiverelay.js'": stub('acquire-mirror-plants.mjs'),
   "'./traffic.js'": stub('acquire-mirror-plants.mjs'),
   "'./art.js'": stub('acquire-mirror-plants.mjs'),

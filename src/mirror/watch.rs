@@ -545,7 +545,10 @@ impl WatchState {
     fn save(&self) {
         let text = {
             let ledger = self.ledger.lock().expect("mirror ledger");
-            serde_json::to_string_pretty(&*ledger).unwrap_or_default()
+            // `writeJsonState` appends a trailing newline; keep the bytes byte-equal to the app's.
+            let mut text = serde_json::to_string_pretty(&*ledger).unwrap_or_default();
+            text.push('\n');
+            text
         };
         let _ = self.files.write_atomic(&self.state_file, &text);
     }
