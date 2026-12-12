@@ -279,38 +279,48 @@ fn normalize_phrase_space(raw: &str) -> String {
         .join(" ")
 }
 
+const EDITION_ALLOWLIST: &[&str] = &[
+    "official",
+    "audio",
+    "video",
+    "music",
+    "lyric",
+    "lyrics",
+    "visualizer",
+    "remaster",
+    "remastered",
+    "explicit",
+    "clean",
+    "hd",
+    "hq",
+    "4k",
+    "version",
+    "album",
+    "single",
+    "digital",
+    "standard",
+    "edition",
+    "deluxe",
+    "stereo",
+    "mono",
+    "topic",
+    "vevo",
+];
+
+fn is_edition_year_token(tok: &str) -> bool {
+    tok.len() == 4
+        && tok.bytes().all(|b| b.is_ascii_digit())
+        && tok
+            .parse::<u32>()
+            .ok()
+            .is_some_and(|y| (1900..=2099).contains(&y))
+}
+
 fn strip_edition_parens(raw: &str) -> String {
     // Strip parenthetical/bracketed qualifiers ONLY when every token inside is an
     // allowlisted release/edition word or a 4-digit year (1900..=2099). Never drop
-    // meaningful qualifiers such as "(Official Vocals Only)", "(Official Remix)",
-    // "(C# Minor - Remastered)", or "(Part II - Remastered)".
-    const EDITION_ALLOWLIST: &[&str] = &[
-        "official",
-        "audio",
-        "video",
-        "music",
-        "lyric",
-        "lyrics",
-        "visualizer",
-        "remaster",
-        "remastered",
-        "explicit",
-        "clean",
-        "hd",
-        "hq",
-        "4k",
-        "version",
-        "album",
-        "single",
-        "digital",
-        "standard",
-        "edition",
-        "deluxe",
-        "stereo",
-        "mono",
-        "topic",
-        "vevo",
-    ];
+    // meaningful qualifiers such as "(Official Vocals Only)", "(Official Piano Version)",
+    // "(Official Remix)", "(C# Minor - Remastered)", or "(Part II - Remastered)".
     let mut out = String::with_capacity(raw.len());
     let chars: Vec<char> = raw.chars().collect();
     let mut i = 0;
@@ -325,14 +335,9 @@ fn strip_edition_parens(raw: &str) -> String {
                 let toks: Vec<&str> = norm.split_whitespace().collect();
                 let all_allowlisted = !low.contains(['#', '♯', '♭'])
                     && !toks.is_empty()
-                    && toks.iter().all(|t| {
-                        EDITION_ALLOWLIST.contains(t)
-                            || (t.len() == 4
-                                && t.bytes().all(|b| b.is_ascii_digit())
-                                && t.parse::<u32>()
-                                    .ok()
-                                    .is_some_and(|y| (1900..=2099).contains(&y)))
-                    });
+                    && toks
+                        .iter()
+                        .all(|t| EDITION_ALLOWLIST.contains(t) || is_edition_year_token(t));
                 if all_allowlisted {
                     out.push(' ');
                     i += rel_end + 2;
@@ -344,6 +349,35 @@ fn strip_edition_parens(raw: &str) -> String {
         i += 1;
     }
     out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn remaining_paren_qualifiers(raw: &str) -> Vec<Vec<String>> {
+    let cleaned = strip_edition_parens(raw);
+    let chars: Vec<char> = cleaned.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let open = chars[i];
+        if open == '(' || open == '[' {
+            let close = if open == '(' { ')' } else { ']' };
+            if let Some(rel_end) = chars[i + 1..].iter().position(|&c| c == close) {
+                let inner: String = chars[i + 1..i + 1 + rel_end].iter().collect();
+                let normalized_keys = inner.replace(['#', '♯'], " sharp ").replace('♭', " flat ");
+                let toks: Vec<String> = normalize_phrase_space(&normalized_keys)
+                    .split_whitespace()
+                    .filter(|t| !EDITION_ALLOWLIST.contains(t) && !is_edition_year_token(t))
+                    .map(str::to_owned)
+                    .collect();
+                if !toks.is_empty() {
+                    out.push(toks);
+                }
+                i += rel_end + 2;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
 }
 
 const PRIMARY_ARTIST_DELIMS: &[&str] = &[
@@ -559,8 +593,9 @@ fn meaningful_tokens(raw: &str) -> Vec<String> {
 }
 
 fn infer_artist_from_title(cand_title: &str, core_target_segs: &[String]) -> String {
+    let cleaned_title = strip_edition_parens(cand_title);
     for sep in [" - ", " – ", " — ", " | ", ": "] {
-        if let Some((left, right)) = cand_title.split_once(sep) {
+        if let Some((left, right)) = cleaned_title.split_once(sep) {
             let left_segs = split_artist_segments(&left.to_lowercase(), false, true);
             if !core_target_segs.is_empty()
                 && core_target_segs.iter().all(|t_seg| {
@@ -796,7 +831,6 @@ pub fn is_strong_track_match(
 
     let target_artist_low = target_artist.trim().to_lowercase();
     let cand_artist_low = cand_artist.trim().to_lowercase();
-    let cand_low = format!("{} {}", cand_artist.trim(), c_title).to_lowercase();
 
     // 1. Artist verification.
     let primary_artist = extract_primary_artist(target_artist);
@@ -818,8 +852,13 @@ pub fn is_strong_track_match(
         // "V, IU" while rejecting "Earth, Wind & Fire (Unofficial Orchestra)" and
         // "Simon & Garfunkel (Unofficial Orchestra)".
         let cand_artist_empty = cand_artist.trim().is_empty();
+        let cleaned_title_fallback = if cand_artist_empty {
+            strip_edition_parens(c_title)
+        } else {
+            String::new()
+        };
         let artist_haystack = if cand_artist_empty {
-            cand_low.as_str()
+            cleaned_title_fallback.as_str()
         } else {
             strip_channel_topic_suffix(cand_artist)
         };
@@ -872,6 +911,13 @@ pub fn is_strong_track_match(
     }
 
     // 2. Symmetric title verification against candidate title ONLY.
+    // Require any meaningful parenthetical qualifiers remaining after allowlisted edition
+    // cleanup (e.g. "(Official Piano Version)", "(Part II)") to match before token tolerance.
+    if remaining_paren_qualifiers(&stripped_t_title)
+        != remaining_paren_qualifiers(&stripped_c_title)
+    {
+        return false;
+    }
     let (target_t_tokens, target_parts) = title_tokens_and_parts(&stripped_t_title);
     if target_t_tokens.is_empty() {
         return false;
@@ -2263,6 +2309,22 @@ mod tests {
             "V, IU - Love wins all",
             271,
             271,
+        ));
+        assert!(is_strong_track_match(
+            "V & IU",
+            "Love wins all",
+            "",
+            "Love wins all - V, IU (Official Audio)",
+            271,
+            271,
+        ));
+        assert!(!is_strong_track_match(
+            "Daft Punk",
+            "One More Time",
+            "Daft Punk",
+            "One More Time (Official Piano Version)",
+            320,
+            320,
         ));
         // Variant-word band names ("Live") must not strip "- Live" suffix from candidate title.
         assert!(!is_strong_track_match(
