@@ -1112,7 +1112,7 @@ fn evaluate_track_match(
         cand_title,
         cand_duration_sec,
         expected_duration_sec,
-        false,
+        &[],
     )
 }
 
@@ -1123,7 +1123,7 @@ fn evaluate_track_match_with_meta(
     cand_title: &str,
     cand_duration_sec: u64,
     expected_duration_sec: u64,
-    cand_single_linked_artist: bool,
+    cand_linked_artists: &[String],
 ) -> Option<bool> {
     let c_title = cand_title.trim();
     if c_title.is_empty() {
@@ -1312,22 +1312,29 @@ fn evaluate_track_match_with_meta(
         let artist_haystack = strip_channel_topic_suffix(cand_artist);
         let cand_artist_id = normalize_artist_identity(artist_haystack);
         let (artist_primary, artist_featured) = split_artist_primary_and_featured(&cand_artist_id);
-        let single_linked_identity = target_primary.is_empty()
-            && cand_single_linked_artist
+        let preserve_linked_boundaries = target_primary.is_empty()
+            && !cand_linked_artists.is_empty()
             && artist_featured.is_empty()
-            && !cand_artist_id.is_empty();
-        let effective_artist_primary = if single_linked_identity {
-            vec![cand_artist_id.clone()]
+            && cand_linked_artists.iter().all(|a| {
+                let norm = normalize_artist_identity(a);
+                !norm.is_empty() && split_artist_primary_and_featured(&norm).1.is_empty()
+            });
+        let effective_artist_primary = if preserve_linked_boundaries {
+            cand_linked_artists
+                .iter()
+                .map(|a| normalize_artist_identity(a))
+                .collect()
         } else {
             artist_primary
         };
-        let effective_prefix_primary = if single_linked_identity
+        let effective_prefix_primary = if preserve_linked_boundaries
+            && cand_linked_artists.len() == 1
             && !stripped_c_prefix_raw.is_empty()
             && (stripped_c_prefix_raw == cand_artist_id
                 || strip_trailing_channel_suffixes(&stripped_c_prefix_raw, &cand_artist_id)
                     == cand_artist_id)
         {
-            vec![cand_artist_id.clone()]
+            effective_artist_primary.clone()
         } else {
             prefix_primary
         };
@@ -1365,8 +1372,9 @@ fn evaluate_track_match_with_meta(
 
     // Check recording-variant markers on the pure song titles (after removing artist prefixes
     // and verified featured-artist credits) and on the known artist credit lists. When the
-    // request omits a primary artist, compare only known featured credits so legitimate artist
-    // names containing a marker word (e.g. "Little Mix") are not penalized on title-only queries.
+    // request omits a primary artist, compare only reconciled guest credits (including flat
+    // credits after the primary artist) so legitimate artist names containing a marker word
+    // (e.g. "Little Mix") are neither penalized as primary nor dropped as flat guests.
     let clean_t_norm = normalize_phrase_space(&clean_t_title);
     let clean_c_norm = normalize_phrase_space(&clean_c_title);
     let target_artist_norm = if target_primary.is_empty() {
@@ -1375,7 +1383,13 @@ fn evaluate_track_match_with_meta(
         normalize_phrase_space(&target_all_segs.join(" "))
     };
     let cand_artist_norm = if target_primary.is_empty() {
-        normalize_phrase_space(&cand_featured_for_markers.join(" "))
+        if !cand_featured_for_markers.is_empty() {
+            normalize_phrase_space(&cand_featured_for_markers.join(" "))
+        } else if !target_featured.is_empty() && cand_all_segs.len() > 1 {
+            normalize_phrase_space(&cand_all_segs[1..].join(" "))
+        } else {
+            String::new()
+        }
     } else {
         normalize_phrase_space(&cand_all_segs.join(" "))
     };
@@ -1465,23 +1479,32 @@ fn extract_ytm_text_from_runs(runs: &[Value]) -> String {
 #[derive(Debug, Default)]
 struct YtmArtistMeta {
     text: String,
-    single_linked_artist: bool,
+    linked_artists: Vec<String>,
+}
+
+fn is_artist_separator_piece(piece: &str) -> bool {
+    let trimmed = piece.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    matches!(low.as_str(), "," | "&" | "and" | "x" | "/" | ";")
 }
 
 fn extract_ytm_artist_meta_from_runs(runs: &[Value]) -> YtmArtistMeta {
     // Partition runs into bullet-delimited ("•" / "·") segments so separate linked artist
     // segments ("Song • Taylor Swift • Kendrick Lamar • 3:20") and partially linked segments
-    // (linked "V" + " & " + unlinked "IU") preserve every credited artist while tracking
-    // single linked artist identities (e.g. "Tyler, The Creator").
+    // (linked "V" + " & " + unlinked "IU") preserve every credited artist while retaining
+    // individual linked artist boundaries (e.g. ["Tyler, The Creator", "Kali Uchis"]).
     struct RunSeg<'a> {
-        linked_artist_count: usize,
-        has_unlinked_nonspace: bool,
+        linked_artist_pieces: Vec<String>,
+        has_unlinked_artist: bool,
         has_non_artist_link: bool,
         pieces: Vec<&'a str>,
     }
     let mut segments: Vec<RunSeg<'_>> = vec![RunSeg {
-        linked_artist_count: 0,
-        has_unlinked_nonspace: false,
+        linked_artist_pieces: Vec::new(),
+        has_unlinked_artist: false,
         has_non_artist_link: false,
         pieces: Vec::new(),
     }];
@@ -1506,8 +1529,8 @@ fn extract_ytm_artist_meta_from_runs(runs: &[Value]) -> YtmArtistMeta {
         for (idx, piece) in raw.split(['•', '·']).enumerate() {
             if idx > 0 {
                 segments.push(RunSeg {
-                    linked_artist_count: 0,
-                    has_unlinked_nonspace: false,
+                    linked_artist_pieces: Vec::new(),
+                    has_unlinked_artist: false,
                     has_non_artist_link: false,
                     pieces: Vec::new(),
                 });
@@ -1516,13 +1539,13 @@ fn extract_ytm_artist_meta_from_runs(runs: &[Value]) -> YtmArtistMeta {
                 && let Some(cur) = segments.last_mut()
             {
                 if is_artist_link && !piece.trim().is_empty() {
-                    cur.linked_artist_count += 1;
+                    cur.linked_artist_pieces.push(piece.trim().to_owned());
                     cur.pieces.push(piece);
                 } else if is_non_artist_link && !piece.trim().is_empty() {
                     cur.has_non_artist_link = true;
                 } else if !is_non_artist_link {
-                    if !piece.trim().is_empty() {
-                        cur.has_unlinked_nonspace = true;
+                    if !is_artist_separator_piece(piece) {
+                        cur.has_unlinked_artist = true;
                     }
                     cur.pieces.push(piece);
                 }
@@ -1548,16 +1571,16 @@ fn extract_ytm_artist_meta_from_runs(runs: &[Value]) -> YtmArtistMeta {
         out.trim().to_owned()
     };
     let mut linked_texts = Vec::new();
-    let mut total_linked_runs = 0usize;
-    let mut any_unlinked_nonspace = false;
+    let mut all_linked_artists = Vec::new();
+    let mut any_unlinked_artist = false;
     for seg in &segments {
-        if seg.linked_artist_count > 0 {
+        if !seg.linked_artist_pieces.is_empty() {
             let joined = join_segment(&seg.pieces);
             if !joined.is_empty() {
                 linked_texts.push(joined);
-                total_linked_runs += seg.linked_artist_count;
-                if seg.has_unlinked_nonspace {
-                    any_unlinked_nonspace = true;
+                all_linked_artists.extend(seg.linked_artist_pieces.iter().cloned());
+                if seg.has_unlinked_artist {
+                    any_unlinked_artist = true;
                 }
             }
         }
@@ -1565,7 +1588,11 @@ fn extract_ytm_artist_meta_from_runs(runs: &[Value]) -> YtmArtistMeta {
     if !linked_texts.is_empty() {
         return YtmArtistMeta {
             text: linked_texts.join(", "),
-            single_linked_artist: total_linked_runs == 1 && !any_unlinked_nonspace,
+            linked_artists: if any_unlinked_artist {
+                Vec::new()
+            } else {
+                all_linked_artists
+            },
         };
     }
     for seg in &segments {
@@ -1582,7 +1609,7 @@ fn extract_ytm_artist_meta_from_runs(runs: &[Value]) -> YtmArtistMeta {
         }
         return YtmArtistMeta {
             text: s,
-            single_linked_artist: false,
+            linked_artists: Vec::new(),
         };
     }
     YtmArtistMeta::default()
@@ -1739,7 +1766,7 @@ fn pick_best_ytm_video_id(
                         &cand_title,
                         cand_duration_sec,
                         expected_duration_sec,
-                        cand_artist_meta.single_linked_artist,
+                        &cand_artist_meta.linked_artists,
                     ) {
                         let exact_title_rank = u8::from(!exact_punct_title);
                         let dur_known_rank =
@@ -1998,16 +2025,20 @@ async fn resolve_home_relay(
     video: &DiscoverVideo,
     video_id: &str,
     prefer_webm: bool,
-) -> Option<ResolvedAudio> {
+) -> Option<(ResolvedAudio, String)> {
     if !is_youtube_video_id(video_id) {
         return None;
     }
+    let relay_cfg = video.active_home_relay_config()?;
     let watch_url = format!("https://www.youtube.com/watch?v={video_id}");
-    match video.watch_via_home_relay(&watch_url, "audio", true).await {
+    match video
+        .watch_via_home_relay_with_config(&relay_cfg, &watch_url, "audio", true)
+        .await
+    {
         Ok(data) => {
             let resolved = parse_home_relay_audio(&data, video_id, &watch_url, prefer_webm)?;
             record_success(AudioSource::HomeRelay);
-            Some(resolved)
+            Some((resolved, relay_cfg.signature))
         }
         Err(_) => {
             record_failure(AudioSource::HomeRelay);
@@ -2077,7 +2108,7 @@ pub async fn resolve_audio(video: &DiscoverVideo, payload: Value) -> Result<Valu
         return Err(HttpError::new(400, "videoId, artist, or title is required"));
     }
 
-    let active_relay_sig = video.active_home_relay_signature();
+    let active_relay_sig = video.active_home_relay_config().map(|c| c.signature);
     let cache_key = build_audio_cache_key(&video_id, &artist, &title, duration_sec, prefer_webm);
     if let Some(hit) = lookup_cache(&cache_key, &exclude, active_relay_sig.as_deref()) {
         return Ok(hit.to_json());
@@ -2106,12 +2137,21 @@ pub async fn resolve_audio(video: &DiscoverVideo, payload: Value) -> Result<Valu
     };
 
     let mut winner: Option<ResolvedAudio> = None;
+    let mut winner_relay_sig: Option<String> = None;
     if is_youtube_video_id(&resolved_vid) {
         if yt_ok {
             winner = resolve_youtube_direct(video, &resolved_vid, prefer_webm).await;
         }
-        if winner.is_none() && relay_ok {
-            winner = resolve_home_relay(video, &resolved_vid, prefer_webm).await;
+        if winner.is_none()
+            && !exclude.contains(&AudioSource::HomeRelay)
+            && is_source_available(AudioSource::HomeRelay, now)
+        {
+            if let Some((audio, used_sig)) =
+                resolve_home_relay(video, &resolved_vid, prefer_webm).await
+            {
+                winner = Some(audio);
+                winner_relay_sig = Some(used_sig);
+            }
         }
     }
 
@@ -2125,7 +2165,7 @@ pub async fn resolve_audio(video: &DiscoverVideo, payload: Value) -> Result<Valu
             || resolved_duration_matches(resolved_dur_sec, duration_sec, ytm_exact_punct_title)
         {
             record_success(audio.source);
-            store_cache(&cache_key, &audio, active_relay_sig.as_deref());
+            store_cache(&cache_key, &audio, winner_relay_sig.as_deref());
             return Ok(audio.to_json());
         }
     }
@@ -3798,6 +3838,51 @@ mod tests {
             211,
             0,
         ));
+        // Featured-only requests with marker words in the guest ("Little Mix") must also match
+        // flat-credit candidates, and multiple linked artists ("Tyler, The Creator" & "Kali Uchis")
+        // must preserve individual artist boundaries.
+        assert!(is_strong_track_match(
+            "",
+            "No Time for Tears (feat. Little Mix)",
+            "Nathan Dawe, Little Mix",
+            "No Time for Tears",
+            196,
+            196,
+        ));
+        let multi_linked_tyler = serde_json::json!({
+            "contents": [{
+                "musicResponsiveListItemRenderer": {
+                    "playlistItemData": { "videoId": "seeYouLink1" },
+                    "flexColumns": [
+                        { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "See You Again" }] } } },
+                        {
+                            "musicResponsiveListItemFlexColumnRenderer": {
+                                "text": {
+                                    "runs": [
+                                        { "text": "Tyler, The Creator", "navigationEndpoint": { "browseEndpoint": { "browseId": "UC3333333333333333333333", "browseEndpointContextSupportedConfigs": { "browseEndpointContextMusicConfig": { "pageType": "MUSIC_PAGE_TYPE_ARTIST" } } } } },
+                                        { "text": " & " },
+                                        { "text": "Kali Uchis", "navigationEndpoint": { "browseEndpoint": { "browseId": "UC4444444444444444444444", "browseEndpointContextSupportedConfigs": { "browseEndpointContextMusicConfig": { "pageType": "MUSIC_PAGE_TYPE_ARTIST" } } } } },
+                                        { "text": " • " },
+                                        { "text": "3:00" }
+                                    ]
+                                }
+                            }
+                        }
+                    ]
+                }
+            }]
+        });
+        assert_eq!(
+            pick_best_ytm_video_id(
+                &multi_linked_tyler,
+                "",
+                "See You Again (feat. Kali Uchis)",
+                0
+            )
+            .map(|m| m.video_id)
+            .as_deref(),
+            Some("seeYouLink1")
+        );
         // Relay cache entries must bind to the active relay configuration and reject stale entries
         // when the relay is disabled or changed.
         let relay_key = "relay-cache-binding-test";

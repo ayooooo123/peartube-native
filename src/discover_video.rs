@@ -1375,6 +1375,13 @@ struct TokenStore {
     subs: VecDeque<SubTokenEntry>,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct HomeRelayConfigSnapshot {
+    pub(crate) base_url: String,
+    pub(crate) api_token: String,
+    pub(crate) signature: String,
+}
+
 pub struct DiscoverVideo {
     config: DiscoverVideoConfig,
     tokens: Mutex<TokenStore>,
@@ -3661,16 +3668,22 @@ impl DiscoverVideo {
         Ok(resp)
     }
 
-    pub(crate) fn active_home_relay_signature(&self) -> Option<String> {
+    pub(crate) fn active_home_relay_config(&self) -> Option<HomeRelayConfigSnapshot> {
         let storage_dir = self.config.storage_dir.as_ref()?;
         let home_relay = crate::external::store::ExternalStore::open(storage_dir)
             .get()
             .home_relay;
-        let base = home_relay.url.trim().trim_end_matches('/');
+        let base = home_relay.url.trim().trim_end_matches('/').to_owned();
         if !home_relay.enabled || base.is_empty() {
             return None;
         }
-        Some(format!("{base}|{}", home_relay.api_token.trim()))
+        let api_token = home_relay.api_token.trim().to_owned();
+        let signature = format!("{base}|{api_token}");
+        Some(HomeRelayConfigSnapshot {
+            base_url: base,
+            api_token,
+            signature,
+        })
     }
 
     pub(crate) async fn watch_via_home_relay(
@@ -3679,21 +3692,27 @@ impl DiscoverVideo {
         quality: &str,
         audio_only: bool,
     ) -> Result<Value, HttpError> {
-        let Some(storage_dir) = &self.config.storage_dir else {
-            return Err(HttpError::new(503, "Home relay unavailable"));
-        };
-        let home_relay = crate::external::store::ExternalStore::open(storage_dir)
-            .get()
-            .home_relay;
-        let base = home_relay.url.trim().trim_end_matches('/');
-        if !home_relay.enabled || base.is_empty() {
-            return Err(HttpError::new(503, "Home relay not enabled"));
-        }
-        let endpoint = format!("{base}/v1/discover/watch");
+        let cfg = self
+            .active_home_relay_config()
+            .ok_or_else(|| HttpError::new(503, "Home relay not enabled"))?;
+        self.watch_via_home_relay_with_config(&cfg, raw_url, quality, audio_only)
+            .await
+    }
+
+    pub(crate) async fn watch_via_home_relay_with_config(
+        &self,
+        cfg: &HomeRelayConfigSnapshot,
+        raw_url: &str,
+        quality: &str,
+        audio_only: bool,
+    ) -> Result<Value, HttpError> {
+        let endpoint = format!("{}/v1/discover/watch", cfg.base_url);
         let mut headers = vec![("content-type".to_owned(), "application/json".to_owned())];
-        let token = home_relay.api_token.trim();
-        if !token.is_empty() {
-            headers.push(("authorization".to_owned(), format!("Bearer {token}")));
+        if !cfg.api_token.is_empty() {
+            headers.push((
+                "authorization".to_owned(),
+                format!("Bearer {}", cfg.api_token),
+            ));
         }
         let res = http_fetch_bytes(
             &endpoint,
@@ -3722,7 +3741,7 @@ impl DiscoverVideo {
         }
         let mut data: Value = serde_json::from_slice(&res.body)
             .map_err(|_| HttpError::new(502, "Home relay returned invalid JSON"))?;
-        rewrite_home_relay_watch_urls(&mut data, base);
+        rewrite_home_relay_watch_urls(&mut data, &cfg.base_url);
         let has_stream = data
             .get("streamUrl")
             .and_then(Value::as_str)
