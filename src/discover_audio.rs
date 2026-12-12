@@ -289,8 +289,6 @@ const EDITION_ALLOWLIST: &[&str] = &[
     "visualizer",
     "remaster",
     "remastered",
-    "explicit",
-    "clean",
     "hd",
     "hq",
     "4k",
@@ -563,8 +561,6 @@ fn title_tokens_and_parts(raw: &str) -> (Vec<String>, Vec<String>) {
         "remaster",
         "remastered",
         "version",
-        "explicit",
-        "clean",
         "topic",
         "vevo",
         "records",
@@ -696,43 +692,50 @@ fn strip_artist_from_cand_title(
     full_artist: &str,
     primary_artist: &str,
     core_target_segs: &[String],
-) -> String {
+) -> (String, Vec<String>) {
     let full_artist_id = normalize_artist_identity(full_artist);
     let primary_artist_id = normalize_artist_identity(primary_artist);
     if full_artist_id.is_empty() && primary_artist_id.is_empty() && core_target_segs.is_empty() {
-        return cand_title.to_owned();
+        return (cand_title.to_owned(), Vec::new());
     }
-    let matches_artist = |raw_seg: &str| -> bool {
+    let matched_artist_segs = |raw_seg: &str| -> Option<Vec<String>> {
         let seg_id = normalize_artist_identity(raw_seg);
         let cleaned_seg_id = normalize_artist_identity(&strip_edition_parens(raw_seg));
+        let seg_segs = split_artist_segments(&cleaned_seg_id, false, true);
         if (!full_artist_id.is_empty()
             && (seg_id == full_artist_id || cleaned_seg_id == full_artist_id))
             || (!primary_artist_id.is_empty()
                 && (seg_id == primary_artist_id || cleaned_seg_id == primary_artist_id))
+            || matches_core_credits(&seg_segs, core_target_segs, true)
         {
-            return true;
+            Some(seg_segs)
+        } else {
+            None
         }
-        let seg_segs = split_artist_segments(&cleaned_seg_id, false, true);
-        matches_core_credits(&seg_segs, core_target_segs, true)
     };
     for sep in [" - ", " – ", " — ", " | ", ": "] {
         if let Some((left, right)) = cand_title.split_once(sep) {
             // Preserve punctuation in artist-segment matching so "+44" never strips "44 - ...",
             // and never strip a right-hand suffix that matches an unwanted variant marker
             // (e.g. band "Live" must not strip "- Live" from "Lightning Crashes - Live").
-            if matches_artist(left) && !right.trim().is_empty() {
-                return right.trim().to_owned();
+            if !right.trim().is_empty()
+                && let Some(segs) = matched_artist_segs(left)
+            {
+                return (right.trim().to_owned(), segs);
             }
             let right_norm = normalize_phrase_space(right);
             let right_is_variant_marker = UNWANTED_VARIANT_MARKERS
                 .iter()
                 .any(|m| count_word_phrase(&right_norm, m) > 0);
-            if !right_is_variant_marker && matches_artist(right) && !left.trim().is_empty() {
-                return left.trim().to_owned();
+            if !right_is_variant_marker
+                && !left.trim().is_empty()
+                && let Some(segs) = matched_artist_segs(right)
+            {
+                return (left.trim().to_owned(), segs);
             }
         }
     }
-    cand_title.to_owned()
+    (cand_title.to_owned(), Vec::new())
 }
 
 fn count_word_phrase(haystack: &str, phrase: &str) -> usize {
@@ -927,7 +930,7 @@ fn evaluate_track_match(
     // Strip an artist prefix from both target and candidate titles BEFORE extracting featured
     // credits or checking variant markers so an artist name containing a marker word (e.g.
     // "Little Mix - Black Magic") never masks "(Mix)" in the title.
-    let stripped_t_title = strip_artist_from_cand_title(
+    let (stripped_t_title, _) = strip_artist_from_cand_title(
         target_title,
         target_artist,
         effective_primary,
@@ -937,10 +940,10 @@ fn evaluate_track_match(
         extract_featured_artists_from_title(&stripped_t_title);
     let target_all_segs = merge_credit_multisets(&core_target_segs, &target_title_featured);
 
-    let mut stripped_c_title =
+    let (mut stripped_c_title, mut stripped_c_prefix_segs) =
         strip_artist_from_cand_title(c_title, target_artist, effective_primary, &core_target_segs);
-    if stripped_c_title == c_title && target_all_segs.len() > core_target_segs.len() {
-        stripped_c_title = strip_artist_from_cand_title(
+    if stripped_c_prefix_segs.is_empty() && target_all_segs.len() > core_target_segs.len() {
+        (stripped_c_title, stripped_c_prefix_segs) = strip_artist_from_cand_title(
             c_title,
             target_artist,
             effective_primary,
@@ -962,12 +965,14 @@ fn evaluate_track_match(
             return None;
         }
         let inferred_segs = split_artist_segments(&inferred.to_lowercase(), false, true);
-        let combined = merge_credit_multisets(&inferred_segs, &cand_title_featured);
+        let with_prefix = merge_credit_multisets(&inferred_segs, &stripped_c_prefix_segs);
+        let combined = merge_credit_multisets(&with_prefix, &cand_title_featured);
         if !target_artist_id.is_empty() || !target_all_segs.is_empty() {
             let inferred_id = normalize_artist_identity(&inferred);
             let exact_inferred = !target_artist_id.is_empty()
                 && target_title_featured.is_empty()
                 && cand_title_featured.is_empty()
+                && stripped_c_prefix_segs.is_empty()
                 && (inferred_id == target_artist_id
                     || strip_trailing_channel_suffixes(&inferred_id, &target_artist_id)
                         == target_artist_id);
@@ -982,12 +987,14 @@ fn evaluate_track_match(
         let artist_haystack = strip_channel_topic_suffix(cand_artist);
         let haystack_clean = artist_haystack.to_lowercase();
         let artist_segs = split_artist_segments(&haystack_clean, false, true);
-        let combined = merge_credit_multisets(&artist_segs, &cand_title_featured);
+        let with_prefix = merge_credit_multisets(&artist_segs, &stripped_c_prefix_segs);
+        let combined = merge_credit_multisets(&with_prefix, &cand_title_featured);
         if !target_artist_id.is_empty() || !target_all_segs.is_empty() {
             let cand_artist_id = normalize_artist_identity(artist_haystack);
             let exact_full_artist = !target_artist_id.is_empty()
                 && target_title_featured.is_empty()
                 && cand_title_featured.is_empty()
+                && stripped_c_prefix_segs.is_empty()
                 && (cand_artist_id == target_artist_id
                     || strip_trailing_channel_suffixes(&cand_artist_id, &target_artist_id)
                         == target_artist_id);
@@ -1665,6 +1672,11 @@ pub async fn resolve_audio(video: &DiscoverVideo, payload: Value) -> Result<Valu
         }
     }
 
+    let failure_vid = if metadata_derived {
+        ""
+    } else {
+        resolved_vid.as_str()
+    };
     let bot_blocked = is_youtube_bot_blocked(now_ms());
     let msg = if bot_blocked {
         "YouTube is bot-checking this network — switch network or VPN, or play from your library / Soulseek."
@@ -1675,7 +1687,7 @@ pub async fn resolve_audio(video: &DiscoverVideo, payload: Value) -> Result<Valu
         "source": Value::Null,
         "streamUrl": "",
         "watchUrl": "",
-        "videoId": resolved_vid,
+        "videoId": failure_vid,
         "durationMs": 0,
         "userAgent": "",
         "contentType": "",
@@ -2840,6 +2852,52 @@ mod tests {
             186,
             186,
         ));
+        // Combined artist prefixes in candidate title must preserve guest credits even when
+        // the candidate artist column lists only the primary artist.
+        assert!(is_strong_track_match(
+            "Nathan Dawe",
+            "No Time for Tears (feat. Little Mix)",
+            "Nathan Dawe",
+            "Nathan Dawe, Little Mix - No Time for Tears",
+            196,
+            196,
+        ));
+        assert!(!is_strong_track_match(
+            "Nathan Dawe",
+            "No Time for Tears (feat. Little Mix)",
+            "Other Performer",
+            "Nathan Dawe, Little Mix - No Time for Tears",
+            196,
+            196,
+        ));
+        // Clean vs Explicit qualifiers must NOT be stripped into identical titles during
+        // matching or ranking.
+        assert!(!is_strong_track_match(
+            "Artist",
+            "Song (Clean)",
+            "Artist",
+            "Song (Explicit)",
+            200,
+            200,
+        ));
+        assert!(is_strong_track_match(
+            "Artist",
+            "Song (Clean)",
+            "Artist",
+            "Song (Clean)",
+            200,
+            200,
+        ));
+        let explicit_item = make_ytm_item("expl1234567", "Song (Explicit)", "Artist", "3:20");
+        let clean_item = make_ytm_item("clen1234567", "Song (Clean)", "Artist", "3:20");
+        let clean_order = serde_json::json!({ "contents": [explicit_item, clean_item] });
+        assert_eq!(
+            pick_best_ytm_video_id(&clean_order, "Artist", "Song (Clean)", 200),
+            Some(YtmCandidateMatch {
+                video_id: "clen1234567".to_owned(),
+                exact_punct_title: true,
+            })
+        );
         // Ranking must reuse the matcher's cleaned-title punctuation check for combined prefixes.
         let combined_prefix_item = make_ytm_item(
             "tears123456",
