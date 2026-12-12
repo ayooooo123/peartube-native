@@ -30,6 +30,16 @@ use crate::protocol::{clean_text, decode_op, hex_encode, is_hex64, is_system_vie
 
 /// A read waits at most this long for the view to apply (channel.js `applied`).
 const APPLIED_TIMEOUT: Duration = Duration::from_secs(1);
+
+async fn bounded_update<E: std::fmt::Display>(
+    limit: Duration,
+    update: impl Future<Output = Result<(), E>>,
+) -> Result<(), String> {
+    match tokio::time::timeout(limit, update).await {
+        Ok(result) => result.map_err(|error| error.to_string()),
+        Err(_) => Ok(()),
+    }
+}
 /// A write polls the local core at this cadence until it is durable.
 const WRITE_POLL: Duration = Duration::from_millis(500);
 /// The roles a grant may name.
@@ -531,9 +541,11 @@ pub async fn read_channel_announces(
         key_pair: None,
     });
     let bee = Autobee::open(ns, Some(key), handlers).await?;
-    let _ = bee.update().await;
-    let read = view_announces(bee.view.view()).await;
-    let _ = bee.close().await;
+    let read = match bee.update().await {
+        Ok(()) => view_announces(bee.view.view()).await,
+        Err(error) => Err(ChannelError(error.to_string())),
+    };
+    bee.close().await?;
     read
 }
 
@@ -751,12 +763,7 @@ impl Channel {
     /// benign budget expiry. The migrator uses this so a real update failure stops migration
     /// instead of trusting a stale view.
     pub async fn try_applied(&self) -> Result<(), String> {
-        let update = self.auto.update();
-        match tokio::time::timeout(APPLIED_TIMEOUT, update).await {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(error)) => Err(error.to_string()),
-            Err(_elapsed) => Ok(()),
-        }
+        bounded_update(APPLIED_TIMEOUT, self.auto.update()).await
     }
 
     /// `syncWriterCores`: hold an inactive core per linked device, straight from the
@@ -1491,6 +1498,14 @@ impl ChannelView for Channel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn migration_update_distinguishes_rejection_from_budget_expiry() {
+        let rejected = bounded_update(APPLIED_TIMEOUT, async { Err("view failed") }).await;
+        assert_eq!(rejected, Err("view failed".to_owned()));
+        let pending = std::future::pending::<Result<(), String>>();
+        assert_eq!(bounded_update(APPLIED_TIMEOUT, pending).await, Ok(()));
+    }
     use autobee::types::Head;
 
     fn landing(system: Option<[u8; 32]>, view: Option<[u8; 32]>) -> Changes {

@@ -423,8 +423,10 @@ impl MirrorFiles for LocalMirrorFiles {
                 Ok(Some(text))
             },
         )
-        .ok()
-        .flatten()
+        .unwrap_or_else(|error| {
+            eprintln!("mirror watch load failed: {}", error.message());
+            None
+        })
     }
 
     fn write_state(&self, path: &str, text: &str) -> Result<(), String> {
@@ -2398,6 +2400,21 @@ mod tests {
             "save must refuse"
         );
         assert!(!path.exists(), "save must not recreate the live file");
+        let backup = crate::external::store::find_quarantine_backup(&path)
+            .expect("scan")
+            .expect("backup");
+        assert_eq!(LocalMirrorFiles.read_state(key), None);
+        assert!(LocalMirrorFiles.write_state(key, "{}").is_err());
+        std::fs::write(&path, "{}").expect("restore");
+        assert_eq!(LocalMirrorFiles.read_state(key).as_deref(), Some("{}"));
+        LocalMirrorFiles
+            .write_state(key, "{\"a\":1}\n")
+            .expect("after repair");
+        assert_eq!(std::fs::read(&path).expect("saved"), b"{\"a\":1}\n");
+        assert_eq!(
+            std::fs::read(backup).expect("retained backup"),
+            b"{ not json "
+        );
     }
 
     /// A missing state writes and reads back the exact bytes given.

@@ -27,8 +27,8 @@ use super::channel::{Channel, read_channel_announces};
 use super::core::Shared;
 use super::meta_helpers::parse_hex32;
 use crate::app_settings::js_truthy;
-use crate::protocol::{hex_encode, is_hex64};
-use crate::vault::VaultManager;
+use crate::external::store::{StateRead, read_state_bytes, write_json_state};
+use crate::protocol::{hex_encode, is_hex64, js_trim};
 
 /// `migrateLocalLibrary(opts)`: `legacyDirs` are storage folders of older installs.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -473,49 +473,46 @@ fn legacy_dirs_needing_copy(
 /// valid empty sentinel; a present-but-unreadable or corrupt one is an error, so the caller never
 /// mistakes a read failure for "zero candidates" and never reclaims the dir.
 fn read_founded_from_dir(dir: &Path) -> Result<String, String> {
-    let identity = dir.join("identity.json");
-    match std::fs::read_to_string(&identity) {
-        Ok(raw) => match serde_json::from_str::<Value>(&raw) {
-            Ok(parsed) => {
-                if let Some(founded) = parsed.get("founded").and_then(Value::as_str)
-                    && is_hex64(founded)
-                {
-                    return Ok(founded.to_lowercase());
+    fn read_key(path: &Path, vault: bool) -> Result<String, String> {
+        let StateRead::Loaded { bytes, .. } =
+            read_state_bytes(path).map_err(|err| err.message())?
+        else {
+            return Ok(String::new());
+        };
+        let value: Value = serde_json::from_slice(&bytes).map_err(|err| err.to_string())?;
+        if !value.is_object() {
+            return Err("expected an object".to_owned());
+        }
+        if vault
+            && (value["v"] != crate::vault::VAULT_VERSION
+                || !value["nonce"].as_str().map(js_trim).is_some_and(|nonce| {
+                    nonce.len() == 48 && nonce.bytes().all(|b| b.is_ascii_hexdigit())
+                })
+                || value["ct"].as_str().is_none_or(str::is_empty))
+        {
+            return Err("invalid vault envelope".to_owned());
+        }
+        match value.get("founded") {
+            None => Ok(String::new()),
+            Some(Value::String(key)) if key.is_empty() => Ok(String::new()),
+            Some(Value::String(key)) => {
+                let key = js_trim(key).to_ascii_lowercase();
+                if is_hex64(&key) {
+                    Ok(key)
+                } else {
+                    Err("invalid founded key".to_owned())
                 }
-                // Valid legacy format without a usable founded key: fall through to the vault.
             }
-            Err(_) => {
-                return Err(format!(
-                    "identity.json in {} is corrupt; not treating it as zero candidates",
-                    dir.display()
-                ));
-            }
-        },
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => {
-            return Err(format!(
-                "identity.json in {} is unreadable: {e}",
-                dir.display()
-            ));
+            Some(_) => Err("invalid founded key".to_owned()),
         }
     }
-    let mgr = VaultManager::new(dir);
-    if let Some(meta) = mgr.metadata() {
-        return Ok(if is_hex64(&meta.founded) {
-            meta.founded.to_lowercase()
-        } else {
-            String::new()
-        });
-    }
-    let vault_file = dir.join("vault.enc");
-    match std::fs::metadata(&vault_file) {
-        Ok(_) => Err(format!(
-            "vault.enc in {} is corrupt; not treating it as zero candidates",
-            dir.display()
-        )),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
-        Err(e) => Err(format!("vault.enc in {} is unreadable: {e}", dir.display())),
-    }
+
+    // Even when identity supplies the preferred key, an unreadable vault blocks reclaim.
+    let identity = read_key(&dir.join("identity.json"), false)
+        .map_err(|err| format!("legacy identity.json read failed: {err}"))?;
+    let vault = read_key(&dir.join("vault.enc"), true)
+        .map_err(|err| format!("legacy vault.enc read failed: {err}"))?;
+    Ok(if identity.is_empty() { vault } else { identity })
 }
 
 fn has_whole_blob(core: &Session, blob: &Blob) -> bool {
@@ -600,7 +597,6 @@ impl PutSource for LegacyCoreSource {
 
 enum CopyOutcome {
     Copied,
-    Skipped,
     /// The announce's blob core does not hold every block locally, so nothing was copied; the
     /// dir must not be certified complete (or reclaimed) on the strength of this entry.
     Incomplete,
@@ -627,10 +623,10 @@ async fn copy_entry_from_legacy_store(
         return Err("Node is not open".to_owned());
     };
     let Some(entry) = announce_from_op(op) else {
-        return Ok(CopyOutcome::Skipped);
+        return Ok(CopyOutcome::Incomplete);
     };
     let Some(blob_key) = parse_hex32(&entry.blobs) else {
-        return Ok(CopyOutcome::Skipped);
+        return Ok(CopyOutcome::Incomplete);
     };
     let mut opts = StoreGetOptions::key(blob_key);
     opts.inactive = true;
@@ -728,8 +724,10 @@ async fn copy_channel_ops(
                 existing.insert(fingerprint);
                 copied += 1;
             }
-            Ok(CopyOutcome::Skipped) => skipped += 1,
-            Ok(CopyOutcome::Incomplete) => incomplete += 1,
+            Ok(CopyOutcome::Incomplete) => {
+                skipped += 1;
+                incomplete += 1;
+            }
             Err(reason) => failures.push(reason),
         }
     }
@@ -877,33 +875,16 @@ async fn migrate_legacy_dir(
             "locked": locked,
             "holdsActive": holds_active,
         });
-        match serde_json::to_vec(&payload) {
-            Ok(bytes) => {
-                if let Err(error) = std::fs::write(&marker, &bytes) {
-                    failures.push(format!(
-                        "writing migration marker {} failed: {error}",
-                        marker.display()
-                    ));
-                }
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    if let Err(error) =
-                        std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(0o600))
-                    {
-                        failures.push(format!(
-                            "setting permissions on {} failed: {error}",
-                            marker.display()
-                        ));
-                    }
-                }
-            }
+        let mut bytes = payload.to_string();
+        bytes.push('\n');
+        match write_json_state(&marker, bytes.as_bytes()) {
+            Ok(()) => complete = !holds_active,
             Err(error) => failures.push(format!(
-                "serializing migration marker {} failed: {error}",
-                marker.display()
+                "writing migration marker {} failed: {}",
+                marker.display(),
+                error.message()
             )),
         }
-        complete = !holds_active;
     }
     Ok(LegacyDirReport {
         copied,
@@ -928,7 +909,7 @@ fn read_migration_marker(marker: &Path, primary: &str) -> Option<(u64, bool)> {
     if parsed.get("to").and_then(Value::as_str) != Some(primary) {
         return None;
     }
-    let locked = parsed.get("locked").and_then(Value::as_u64)?;
+    let locked = parsed.get("locked")?.as_u64().filter(|n| *n < 1 << 53)?;
     let holds_active = parsed.get("holdsActive").and_then(Value::as_bool)?;
     Some((locked, holds_active))
 }
@@ -970,36 +951,22 @@ pub async fn reclaim_legacy_storage(
     let marker_name = format!(".migrated-to-{}", primary.get(..16).unwrap_or(&primary));
 
     // Include already-marked legacy dirs that `legacy_dirs_needing_copy` skipped.
-    let mut candidates: Vec<LegacyDirMigration> = res.dirs;
-    let mut seen: HashSet<PathBuf> = candidates
-        .iter()
-        .map(|d| resolve(Path::new(&d.dir)))
-        .collect();
-    for raw in legacy_dirs.into_iter().filter(|s| !s.is_empty()) {
-        let dir = resolve(Path::new(&raw));
-        if !seen.insert(dir.clone()) || overlaps(&dir) {
-            continue;
-        }
-        let marker = dir.join(&marker_name);
-        if path_exists(&marker).unwrap_or(false)
-            && let Some((locked, holds_active)) = read_migration_marker(&marker, &primary)
-        {
-            candidates.push(LegacyDirMigration {
-                dir: dir.display().to_string(),
-                complete: !holds_active,
-                locked,
-            });
-        }
-        // An unversioned pre-fix marker is skipped: it needs a fresh scan before reclaim.
-    }
-
+    // A concurrent migration can return a shared result for a different set of directories.
+    // Only the caller's directories with a current, safe marker can be removed.
+    let mut seen = HashSet::new();
     let mut removed = 0u64;
     let mut kept = 0u64;
     let mut freed_bytes = 0u64;
-    for entry in candidates {
-        let dir = resolve(Path::new(&entry.dir));
-        let is_root = dir.parent().is_none() || dir.parent() == Some(dir.as_path());
-        if !entry.complete || entry.locked > 0 || overlaps(&dir) || is_root {
+    for raw in legacy_dirs.into_iter().filter(|s| !s.is_empty()) {
+        let dir = resolve(Path::new(&raw));
+        if !seen.insert(dir.clone()) || overlaps(&dir) || dir.parent().is_none() {
+            continue;
+        }
+        let scan = res.dirs.iter().find(|entry| Path::new(&entry.dir) == dir);
+        if closing(&shared)
+            || scan.is_some_and(|entry| !entry.complete || entry.locked > 0)
+            || read_migration_marker(&dir.join(&marker_name), &primary) != Some((0, false))
+        {
             kept += 1;
             continue;
         }
@@ -1249,5 +1216,30 @@ mod tests {
         )
         .expect("write identity");
         assert_eq!(read_founded_from_dir(dir.path()).expect("founded"), founded);
+
+        let vault = dir.path().join("vault.enc");
+        std::fs::write(&vault, r#"{"v":1,"nonce":"bad","ct":"x"}"#).expect("bad vault");
+        assert!(read_founded_from_dir(dir.path()).is_err());
+        let meta =
+            serde_json::json!({"v":1,"nonce":"ff".repeat(24),"ct":"x","founded":"CD".repeat(32)});
+        std::fs::write(&vault, meta.to_string()).expect("valid vault");
+        assert_eq!(
+            read_founded_from_dir(dir.path()).expect("preferred"),
+            founded
+        );
+        for bad in [
+            "null",
+            "[]",
+            r#"{"founded":42}"#,
+            r#"{"founded":"invalid"}"#,
+        ] {
+            std::fs::write(dir.path().join("identity.json"), bad).expect("bad shape");
+            assert!(read_founded_from_dir(dir.path()).is_err(), "{bad}");
+        }
+        std::fs::write(dir.path().join("identity.json"), "{}").expect("empty identity");
+        assert_eq!(
+            read_founded_from_dir(dir.path()).expect("vault"),
+            "cd".repeat(32)
+        );
     }
 }

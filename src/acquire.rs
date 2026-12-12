@@ -666,7 +666,10 @@ impl JobFiles for LocalJobFiles {
                 Ok(Some(text))
             },
         )
-        .unwrap_or_default()
+        .unwrap_or_else(|error| {
+            eprintln!("jobs load failed: {}", error.message());
+            None
+        })
     }
 
     fn write_jobs(&self, json: &str) -> Result<(), String> {
@@ -1754,7 +1757,9 @@ where
             body.push('\n');
             body
         };
-        let _ = self.files.write_jobs(&body);
+        if let Err(error) = self.files.write_jobs(&body) {
+            eprintln!("jobs save failed: {error}");
+        }
     }
 
     fn with_job<R>(&self, id: &str, f: impl FnOnce(&mut Job) -> R) -> Option<R> {
@@ -2740,6 +2745,29 @@ mod job_files_tests {
             !files.file.exists(),
             "non-list jobs.json must be moved aside"
         );
+    }
+
+    #[test]
+    fn invalid_job_rows_block_the_whole_list_until_a_valid_reload() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("jobs.json");
+        let original = br#"[{"jobId":"keep"},null]"#;
+        std::fs::write(&path, original).expect("corrupt row");
+        for _ in 0..2 {
+            let files = LocalJobFiles::new(&path);
+            assert_eq!(files.read_jobs(), None);
+            assert!(files.write_jobs("[]\n").is_err());
+            assert!(!path.exists());
+        }
+        let backup = crate::external::store::find_quarantine_backup(&path)
+            .expect("scan")
+            .expect("backup");
+        std::fs::write(&path, "[]\n").expect("restore");
+        let files = LocalJobFiles::new(&path);
+        assert_eq!(files.read_jobs().as_deref(), Some("[]\n"));
+        files.write_jobs("[{}]\n").expect("save after repair");
+        assert_eq!(std::fs::read(backup).expect("backup"), original);
+        assert_eq!(std::fs::read(&path).expect("saved"), b"[{}]\n");
     }
 
     /// A missing jobs.json reads as none and writes exactly the bytes given.

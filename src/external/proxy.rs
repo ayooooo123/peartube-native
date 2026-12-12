@@ -1038,7 +1038,7 @@ mod tests {
                 let y = yenc.clone();
                 tokio::spawn(async move {
                     let mut reader = BufReader::new(stream);
-                    let _ = reader.get_mut().write_all(b"200 Ready\r\n").await;
+                    reader.get_mut().write_all(b"200 Ready\r\n").await.ok();
                     let mut line = String::new();
                     loop {
                         line.clear();
@@ -1167,7 +1167,7 @@ mod tests {
                 let y = yenc.clone();
                 tokio::spawn(async move {
                     let mut reader = BufReader::new(stream);
-                    let _ = reader.get_mut().write_all(b"200 Ready\r\n").await;
+                    reader.get_mut().write_all(b"200 Ready\r\n").await.ok();
                     let mut line = String::new();
                     loop {
                         line.clear();
@@ -1179,11 +1179,11 @@ mod tests {
                         }
                         let cmd = line.trim_end();
                         if cmd == "BODY <seg1>" {
-                            let _ = reader.get_mut().write_all(b"222 body\r\n").await;
-                            let _ = reader.get_mut().write_all(y.as_bytes()).await;
-                            let _ = reader.get_mut().write_all(b"\r\n.\r\n").await;
+                            reader.get_mut().write_all(b"222 body\r\n").await.ok();
+                            reader.get_mut().write_all(y.as_bytes()).await.ok();
+                            reader.get_mut().write_all(b"\r\n.\r\n").await.ok();
                         } else if cmd == "QUIT" {
-                            let _ = reader.get_mut().write_all(b"205 bye\r\n").await;
+                            reader.get_mut().write_all(b"205 bye\r\n").await.ok();
                             break;
                         }
                     }
@@ -1228,6 +1228,20 @@ mod tests {
         let len_str = total.to_string();
         assert_eq!(whole.header("content-length"), Some(len_str.as_str()));
         assert!(whole.header("content-range").is_none());
+
+        let capped = tokio::time::timeout(
+            TEST_TIMEOUT,
+            serve_proxied_stream(&resolved, &Method::GET, Some("bytes=0-"), true),
+        )
+        .await
+        .expect("range timeout");
+        assert_eq!(capped.status, 206);
+        let content_range = format!("bytes 0-{}/{total}", MAX_USENET_SPAN - 1);
+        assert_eq!(capped.header("content-range"), Some(content_range.as_str()));
+        assert_eq!(
+            capped.header("content-length"),
+            Some(MAX_USENET_SPAN.to_string().as_str())
+        );
 
         handle.abort();
     }

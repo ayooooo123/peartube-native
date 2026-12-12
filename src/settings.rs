@@ -498,7 +498,10 @@ impl Settings {
                 .ok_or_else(|| "settings.json must be an object".to_owned())
         }) {
             Ok(saved) => saved,
-            Err(_) => Map::new(),
+            Err(error) => {
+                eprintln!("settings load failed: {}", error.message());
+                Map::new()
+            }
         };
         // Files from before channels: `tracker` was this key, and the blob server had its own LAN port.
         let tracker = saved.remove("tracker");
@@ -1100,6 +1103,21 @@ mod tests {
         assert_eq!(err.status(), 500);
         assert!(!err.message().is_empty());
         assert!(!file.exists(), "save must not recreate the live file");
+        let backup = crate::external::store::find_quarantine_backup(&file)
+            .expect("scan")
+            .expect("backup");
+        let mut fresh = Settings::new(dir.path(), HashMap::new());
+        assert!(fresh.update(&json!({"lan":false})).is_err());
+        std::fs::write(&file, "{}").expect("restore");
+        let mut recovered = Settings::new(dir.path(), HashMap::new());
+        recovered
+            .update(&json!({"lan":true}))
+            .expect("after recovery");
+        assert_eq!(
+            std::fs::read(backup).expect("retained backup"),
+            b"{ not json "
+        );
+        assert_eq!(Settings::new(dir.path(), HashMap::new()).get("lan"), true);
     }
 
     /// A missing settings.json boots on defaults and a save writes the file with a trailing newline.

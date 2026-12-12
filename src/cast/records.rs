@@ -44,7 +44,10 @@ impl SavedReceivers {
                 serde_json::from_slice::<Vec<Value>>(bytes).map_err(|err| err.to_string())
             }) {
                 Ok(items) => items,
-                Err(_) => return out,
+                Err(error) => {
+                    eprintln!("cast receivers load failed: {}", error.message());
+                    return out;
+                }
             };
         for item in items {
             let Ok(record) = serde_json::from_value::<SavedReceiver>(item) else {
@@ -421,5 +424,21 @@ mod tests {
         assert!(!file.exists(), "corrupt file must be moved aside");
         assert!(loaded.save(dir.path()).is_err(), "save must refuse");
         assert!(!file.exists(), "save must not recreate the live file");
+        let backup = crate::external::store::find_quarantine_backup(&file)
+            .expect("scan")
+            .expect("backup");
+        assert!(SavedReceivers::load(dir.path()).save(dir.path()).is_err());
+        std::fs::write(&file, "[]").expect("restore");
+        let mut recovered = SavedReceivers::load(dir.path());
+        recovered.set(SavedReceiver {
+            id: "tv".to_owned(),
+            ..Default::default()
+        });
+        recovered.save(dir.path()).expect("after repair");
+        assert!(SavedReceivers::load(dir.path()).get("tv").is_some());
+        assert_eq!(
+            std::fs::read(backup).expect("retained backup"),
+            b"{ not json "
+        );
     }
 }

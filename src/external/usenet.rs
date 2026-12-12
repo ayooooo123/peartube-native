@@ -1,7 +1,6 @@
 //! Usenet NZB parser, yEnc decoder, SSRF-guarded NNTP reader, and HTTP bridge adapter
 //! (`src/external/usenet.js`).
 
-use std::borrow::Cow;
 use std::io;
 use std::pin::Pin;
 use std::sync::{Arc, LazyLock};
@@ -9,7 +8,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
-use futures_util::stream::{Stream, unfold};
+use futures_util::stream::{Stream, try_unfold};
 use hyper::Method;
 use hyper_rustls::ConfigBuilderExt;
 use serde_json::{Value, json};
@@ -136,7 +135,9 @@ pub fn parse_nzb(xml: &str) -> Vec<NzbFile> {
             });
         }
         segments.sort_by_key(|s| s.number);
-        let total_bytes = segments.iter().map(|s| s.bytes).sum();
+        let total_bytes = segments
+            .iter()
+            .fold(0u64, |sum, s| sum.saturating_add(s.bytes));
         if !segments.is_empty() {
             files.push(NzbFile {
                 subject,
@@ -227,14 +228,11 @@ pub fn decode_yenc(raw: &[u8]) -> YencDecoded {
 
 /// NNTP dot-unstuffing: a body line sent as `..foo` is the literal line `.foo`. The `.` terminator
 /// itself is handled by the caller before unstuffing.
-fn un_dot_stuff(line: &[u8]) -> Cow<'_, [u8]> {
-    if let Some(rest) = line.strip_prefix(b"..") {
-        let mut v = Vec::with_capacity(rest.len() + 1);
-        v.push(b'.');
-        v.extend_from_slice(rest);
-        Cow::Owned(v)
+fn un_dot_stuff(line: &[u8]) -> &[u8] {
+    if line.starts_with(b"..") {
+        &line[1..]
     } else {
-        Cow::Borrowed(line)
+        line
     }
 }
 
@@ -274,17 +272,8 @@ impl YencStreamDecoder {
             }
             return Vec::new();
         }
-        if line.starts_with(b"=ypart ") {
-            self.saw_part = true;
-            if let Some(b) = parse_yenc_param(line, b"begin") {
-                self.begin = b.saturating_sub(1);
-            }
-            if let Some(e) = parse_yenc_param(line, b"end") {
-                self.end = e;
-            }
-            return Vec::new();
-        }
         if line.starts_with(b"=yend ") {
+            self.in_body = false;
             return Vec::new();
         }
         if !self.in_body {
@@ -306,12 +295,21 @@ impl YencStreamDecoder {
         out
     }
 
-    /// After the `.` terminator, fills in the span for a single-part article that omitted `=ypart`.
-    fn finalize(&mut self) {
-        if !self.saw_part {
-            self.begin = 0;
-            self.end = self.decoded_len;
+    fn part_header(&mut self, line: &[u8]) -> Result<(), ExternalError> {
+        let start = parse_yenc_param(line, b"begin").and_then(|b| b.checked_sub(1));
+        let end = parse_yenc_param(line, b"end");
+        if let (Some(start), Some(end)) = (start, end)
+            && !self.saw_part
+            && self.decoded_len == 0
+            && start < end
+            && end <= self.total_size
+        {
+            self.saw_part = true;
+            self.begin = start;
+            self.end = end;
+            return Ok(());
         }
+        Err(ExternalError::bad_gateway("Invalid yEnc part span"))
     }
 }
 
@@ -434,34 +432,33 @@ async fn read_nntp_line(
     timeout: Duration,
 ) -> Result<Vec<u8>, ExternalError> {
     let mut line = Vec::with_capacity(256);
-    let eof = tokio::time::timeout(timeout, async {
+    tokio::time::timeout(timeout, async {
         loop {
             let available = reader.fill_buf().await?;
             if available.is_empty() {
-                return Ok::<_, io::Error>(true);
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "NNTP connection closed",
+                ));
             }
-            if let Some(i) = available.iter().position(|&b| b == b'\n') {
-                line.extend_from_slice(&available[..i]);
-                reader.consume(i + 1);
-                return Ok(false);
-            }
-            line.extend_from_slice(available);
-            let n = available.len();
-            reader.consume(n);
-            if line.len() > MAX_NNTP_LINE {
+            let newline = available.iter().position(|&b| b == b'\n');
+            let n = newline.unwrap_or(available.len());
+            if n > MAX_NNTP_LINE - line.len() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "NNTP line exceeds the maximum supported length",
                 ));
+            }
+            line.extend_from_slice(&available[..n]);
+            reader.consume(n + usize::from(newline.is_some()));
+            if newline.is_some() {
+                return Ok(());
             }
         }
     })
     .await
     .map_err(|_| ExternalError::gateway_timeout("NNTP read timed out"))?
     .map_err(|e| ExternalError::bad_gateway(format!("NNTP read failed: {e}")))?;
-    if eof && line.is_empty() {
-        return Err(ExternalError::bad_gateway("NNTP connection closed"));
-    }
     if line.ends_with(b"\r") {
         line.pop();
     }
@@ -539,8 +536,7 @@ pub async fn test_nntp_server(
     timeout: Duration,
 ) -> Result<TestResult, ExternalError> {
     let (mut reader, greeting) = nntp_connect_and_auth(server, allow_private, timeout).await?;
-    let _ = write_nntp_cmd(&mut reader, b"QUIT\r\n", Duration::from_secs(2)).await;
-    let _ = reader.get_mut().shutdown().await;
+    close_nntp_article(&mut reader).await;
     Ok(TestResult {
         ok: true,
         detail: greeting.chars().take(120).collect(),
@@ -553,23 +549,9 @@ pub async fn fetch_nntp_article(
     allow_private: bool,
     timeout: Duration,
 ) -> Result<Vec<u8>, ExternalError> {
-    check_no_crlf(message_id, "messageId")?;
-    let (mut reader, _) = nntp_connect_and_auth(server, allow_private, timeout).await?;
-    let id = if message_id.starts_with('<') {
-        message_id.to_owned()
-    } else {
-        format!("<{message_id}>")
-    };
-    let cmd = format!("BODY {id}\r\n");
-    write_nntp_cmd(&mut reader, cmd.as_bytes(), timeout).await?;
-    let status = read_nntp_line(&mut reader, timeout).await?;
-    if !status.starts_with(b"222") {
-        return Err(ExternalError::bad_gateway(format!(
-            "NNTP BODY failed: {}",
-            String::from_utf8_lossy(&status)
-        )));
-    }
-
+    let mut reader = open_nntp_article(server, message_id, allow_private, timeout)
+        .await?
+        .reader;
     let mut body = Vec::new();
     let mut first = true;
     loop {
@@ -577,15 +559,19 @@ pub async fn fetch_nntp_article(
         if line == b"." {
             break;
         }
+        let data = un_dot_stuff(&line);
+        if body.len() + usize::from(!first) + data.len() > MAX_USENET_SPAN as usize {
+            return Err(ExternalError::bad_gateway(
+                "NNTP article exceeds the buffer limit",
+            ));
+        }
         if !first {
             body.push(b'\n');
         }
         first = false;
-        body.extend_from_slice(&un_dot_stuff(&line));
+        body.extend_from_slice(data);
     }
-
-    let _ = write_nntp_cmd(&mut reader, b"QUIT\r\n", Duration::from_secs(2)).await;
-    let _ = reader.get_mut().shutdown().await;
+    close_nntp_article(&mut reader).await;
     Ok(body)
 }
 
@@ -598,8 +584,10 @@ struct ArticleReader {
 
 /// Best-effort graceful teardown of one article socket; drop still closes it if this is skipped.
 async fn close_nntp_article(reader: &mut BufReader<NntpStream>) {
-    let _ = write_nntp_cmd(reader, b"QUIT\r\n", Duration::from_secs(2)).await;
-    let _ = reader.get_mut().shutdown().await;
+    let limit = Duration::from_secs(2);
+    if write_nntp_cmd(reader, b"QUIT\r\n", limit).await.is_ok() {
+        drop(tokio::time::timeout(limit, reader.get_mut().shutdown()).await);
+    }
 }
 
 /// Connects, authenticates, and issues `BODY <id>`, returning the reader positioned at the first
@@ -632,146 +620,66 @@ async fn open_nntp_article(
     })
 }
 
-/// Reads the `=ybegin`/`=ypart` headers, returning the decoded span once known, without buffering
-/// the body. The reader is left positioned at the first data line. For a single-part article that
-/// omits `=ypart`, the first data line has already been decoded (so `decoder.decoded_len > 0`) and
-/// `seg_end_known` is `false`. Returns `None` when the article terminates before any body data.
-async fn read_article_span(
-    art: &mut ArticleReader,
-    timeout: Duration,
-) -> Result<Option<(u64, u64, bool)>, ExternalError> {
-    loop {
-        let line = read_nntp_line(&mut art.reader, timeout).await?;
-        if line == b"." {
-            return Ok(None);
+impl ArticleReader {
+    /// A single segment can omit `=ypart`. Do not wait for its first data line to answer HEAD.
+    async fn headers(&mut self, multipart: bool, timeout: Duration) -> Result<(), ExternalError> {
+        loop {
+            let line = read_nntp_line(&mut self.reader, timeout).await?;
+            if line == b"." {
+                return Err(ExternalError::bad_gateway("Missing yEnc header"));
+            }
+            if line.starts_with(b"=ybegin ") {
+                self.decoder.feed_line(&line);
+                if self.decoder.total_size == 0 {
+                    return Err(ExternalError::bad_gateway("Missing yEnc decoded size"));
+                }
+                self.decoder.end = self.decoder.total_size;
+                break;
+            }
         }
-        let unstuffed = un_dot_stuff(&line);
-        let before = art.decoder.decoded_len;
-        art.decoder.feed_line(&unstuffed);
-        if art.decoder.saw_part {
-            return Ok(Some((art.decoder.begin, art.decoder.end, true)));
+        if multipart {
+            let line = read_nntp_line(&mut self.reader, timeout).await?;
+            if !line.starts_with(b"=ypart ") {
+                return Err(ExternalError::bad_gateway(
+                    "NNTP multipart part is missing =ypart",
+                ));
+            }
+            self.decoder.part_header(&line)?;
         }
-        if art.decoder.decoded_len > before {
-            // The first data line: a single-part article without `=ypart`.
-            return Ok(Some((0, 0, false)));
-        }
-    }
-}
-
-/// An article located by `locate_start_article`, open and ready to stream.
-struct LocatedArticle {
-    art: ArticleReader,
-    seg_start: u64,
-    seg_end: u64,
-    seg_end_known: bool,
-    next_index: usize,
-}
-
-/// Opens the article whose decoded span contains `start`, reading only yEnc headers (never the
-/// body). Walks monotonically backward from the `start / part_size` estimate when it overshoots,
-/// then monotonically forward to the covering article; a part that starts past `start` (a gap) is
-/// an incomplete range. Returns `None` when `start` is past the end of the file.
-async fn locate_start_article(
-    server: &UsenetServerConfig,
-    segments: &[NzbSegment],
-    start: u64,
-    part_size: u64,
-    allow_private: bool,
-    timeout: Duration,
-) -> Result<Option<LocatedArticle>, ExternalError> {
-    let len = segments.len();
-    if len == 0 {
-        return Err(ExternalError::bad_gateway("NZB contained no segments"));
-    }
-    if len == 1 {
-        // A single part needs no seek. The streaming loop itself reads `=ybegin` (and an optional
-        // `=ypart`) before the data, so a ypart-less article is decoded without losing its first
-        // line. Start with the span unknown; the loop infers it from the headers or the terminator.
-        let art =
-            open_nntp_article(server, &segments[0].message_id, allow_private, timeout).await?;
-        return Ok(Some(LocatedArticle {
-            art,
-            seg_start: 0,
-            seg_end: 0,
-            seg_end_known: false,
-            next_index: 1,
-        }));
+        Ok(())
     }
 
-    let mut idx = usize::try_from(start / part_size.max(1))
-        .unwrap_or(usize::MAX)
-        .min(len - 1);
-    let mut art =
-        open_nntp_article(server, &segments[idx].message_id, allow_private, timeout).await?;
-    let mut span = read_article_span(&mut art, timeout)
-        .await?
-        .ok_or_else(|| ExternalError::bad_gateway("NNTP multipart contains an empty part"))?;
-    if !span.2 {
-        close_nntp_article(&mut art.reader).await;
-        return Err(ExternalError::bad_gateway(
-            "NNTP multipart part is missing =ypart",
-        ));
-    }
-    let (mut s, mut e) = (span.0, span.1);
-
-    // Walk backward while this article starts after `start` (the estimate overshot).
-    while s > start && idx > 0 {
-        close_nntp_article(&mut art.reader).await;
-        idx -= 1;
-        art = open_nntp_article(server, &segments[idx].message_id, allow_private, timeout).await?;
-        span = read_article_span(&mut art, timeout)
-            .await?
-            .ok_or_else(|| ExternalError::bad_gateway("NNTP multipart contains an empty part"))?;
-        if !span.2 {
-            close_nntp_article(&mut art.reader).await;
-            return Err(ExternalError::bad_gateway(
-                "NNTP multipart part is missing =ypart",
-            ));
-        }
-        s = span.0;
-        e = span.1;
-    }
-    if s > start {
-        close_nntp_article(&mut art.reader).await;
-        return Err(ExternalError::bad_gateway(
-            "NNTP range starts before the first part",
-        ));
-    }
-
-    // Walk forward while this article ends at or before `start`.
-    while e <= start {
-        close_nntp_article(&mut art.reader).await;
-        idx += 1;
-        if idx >= len {
-            return Ok(None);
-        }
-        art = open_nntp_article(server, &segments[idx].message_id, allow_private, timeout).await?;
-        span = read_article_span(&mut art, timeout)
-            .await?
-            .ok_or_else(|| ExternalError::bad_gateway("NNTP multipart contains an empty part"))?;
-        if !span.2 {
-            close_nntp_article(&mut art.reader).await;
-            return Err(ExternalError::bad_gateway(
-                "NNTP multipart part is missing =ypart",
-            ));
-        }
-        s = span.0;
-        e = span.1;
-        if s > start {
-            close_nntp_article(&mut art.reader).await;
-            return Err(ExternalError::bad_gateway(
-                "NNTP range falls in a gap between parts",
-            ));
+    async fn chunk(&mut self, timeout: Duration) -> Result<Option<(u64, Bytes)>, ExternalError> {
+        loop {
+            let line = read_nntp_line(&mut self.reader, timeout).await?;
+            let decoder = &mut self.decoder;
+            if line == b"." || line.starts_with(b"=yend ") {
+                if decoder.decoded_len != decoder.end - decoder.begin {
+                    return Err(ExternalError::bad_gateway(
+                        "NNTP article is shorter than its yEnc header declares",
+                    ));
+                }
+                return Ok(None);
+            }
+            if line.starts_with(b"=ypart ") {
+                decoder.part_header(&line)?;
+                continue;
+            }
+            if line.starts_with(b"=ybegin ") {
+                return Err(ExternalError::bad_gateway("Duplicate yEnc header"));
+            }
+            let base = decoder.begin + decoder.decoded_len;
+            let data = decoder.feed_line(un_dot_stuff(&line));
+            if decoder.decoded_len > decoder.end - decoder.begin {
+                return Err(ExternalError::bad_gateway(
+                    "NNTP data exceeds its yEnc span",
+                ));
+            }
+            if !data.is_empty() {
+                return Ok(Some((base, Bytes::from(data))));
+            }
         }
     }
-
-    Ok(Some(LocatedArticle {
-        art,
-        seg_start: s,
-        seg_end: e,
-        seg_end_known: true,
-        next_index: idx + 1,
-    }))
 }
 
 pub async fn resolve_usenet_candidate(
@@ -925,25 +833,9 @@ pub async fn nntp_yenc_sizes(
         .first()
         .ok_or_else(|| ExternalError::bad_gateway("NZB contained no segments"))?;
     let mut art = open_nntp_article(server, &first.message_id, allow_private, timeout).await?;
-    let span = read_article_span(&mut art, timeout).await?;
-    let total_size = art.decoder.total_size;
-    let part_size = match span {
-        // `=ypart end` is the 1-based last byte, so `end - begin` is the decoded part length.
-        Some((begin, end, true)) => end.saturating_sub(begin).max(1),
-        // A single-part article without `=ypart`: the part is the whole file.
-        Some((_, _, false)) => total_size.max(1),
-        // Empty first article: fall through to the encoded sum as the only available size.
-        None => 0,
-    };
+    art.headers(file.segments.len() > 1, timeout).await?;
     close_nntp_article(&mut art.reader).await;
-    let total_size = if total_size > 0 {
-        total_size
-    } else {
-        // Defensive fallback when a poster omits `=ybegin size=`: still streamable, framed from
-        // the encoded sum rather than failing the request outright.
-        file.total_bytes
-    };
-    Ok((total_size, part_size))
+    Ok((art.decoder.total_size, art.decoder.end - art.decoder.begin))
 }
 
 struct NntpStreamState {
@@ -951,22 +843,44 @@ struct NntpStreamState {
     segments: Vec<NzbSegment>,
     allow_private: bool,
     timeout: Duration,
-    part_size: u64,
-    /// The next byte offset still owed, from `start` upward (0-based, whole-file).
     pos: u64,
-    /// Inclusive end of the requested range.
     end: u64,
-    /// Index of the next segment to open once the current article finishes.
     next_index: usize,
-    /// True once `locate_start_article` has run for this range.
-    located: bool,
-    /// The open article being streamed, if any.
+    seeking_back: bool,
     art: Option<ArticleReader>,
-    /// Decoded span of the open article (whole-file coords); `seg_end` is valid only when
-    /// `seg_end_known` is true (a ypart-less single part infers it at the `.` terminator).
-    seg_start: u64,
-    seg_end: u64,
-    seg_end_known: bool,
+}
+
+impl NntpStreamState {
+    async fn open_next(&mut self) -> Result<ArticleReader, ExternalError> {
+        loop {
+            let segment = self.segments.get(self.next_index).ok_or_else(|| {
+                ExternalError::bad_gateway("NNTP segments end before the requested range")
+            })?;
+            let mut art = open_nntp_article(
+                &self.server,
+                &segment.message_id,
+                self.allow_private,
+                self.timeout,
+            )
+            .await?;
+            art.headers(self.segments.len() > 1, self.timeout).await?;
+            if art.decoder.begin > self.pos {
+                if self.seeking_back && self.next_index > 0 {
+                    self.next_index -= 1;
+                    continue;
+                }
+                return Err(ExternalError::bad_gateway(
+                    "NNTP range falls in a gap between parts",
+                ));
+            }
+            // Once we move forward, an overshoot is a gap, never a reason to seek back again.
+            self.seeking_back = false;
+            self.next_index += 1;
+            if art.decoder.end > self.pos {
+                return Ok(art);
+            }
+        }
+    }
 }
 
 /// Streams the decoded bytes of `[start, end]`. Each article is decoded incrementally and its
@@ -983,169 +897,53 @@ pub fn nntp_range_stream(
     part_size: u64,
 ) -> impl Stream<Item = Result<Bytes, ExternalError>> + Send {
     let segments = file.segments;
+    let next_index = usize::try_from(start / part_size.max(1))
+        .unwrap_or(usize::MAX)
+        .min(segments.len().saturating_sub(1));
     let state = NntpStreamState {
         server,
         segments,
         allow_private,
         timeout,
-        part_size,
         pos: start,
         end,
-        next_index: 0,
-        located: false,
+        next_index,
+        seeking_back: true,
         art: None,
-        seg_start: 0,
-        seg_end: 0,
-        seg_end_known: false,
     };
-    unfold(state, move |mut st| async move {
-        loop {
-            if !st.located {
-                st.located = true;
-                match locate_start_article(
-                    &st.server,
-                    &st.segments,
-                    st.pos,
-                    st.part_size,
-                    st.allow_private,
-                    st.timeout,
-                )
-                .await
-                {
-                    Ok(Some(loc)) => {
-                        st.next_index = loc.next_index;
-                        st.seg_start = loc.seg_start;
-                        st.seg_end = loc.seg_end;
-                        st.seg_end_known = loc.seg_end_known;
-                        st.art = Some(loc.art);
-                    }
-                    Ok(None) => return None,
-                    Err(err) => return Some((Err(err), st)),
-                }
-                continue;
-            }
-
-            if st.art.is_none() {
-                if st.pos > st.end {
-                    return None;
-                }
-                let seg = st.segments.get(st.next_index).cloned()?;
-                match open_nntp_article(&st.server, &seg.message_id, st.allow_private, st.timeout)
-                    .await
-                {
-                    Ok(mut art) => match read_article_span(&mut art, st.timeout).await {
-                        Ok(Some((s, e, known))) => {
-                            if !known {
-                                close_nntp_article(&mut art.reader).await;
-                                return Some((
-                                    Err(ExternalError::bad_gateway(
-                                        "NNTP multipart part is missing =ypart",
-                                    )),
-                                    st,
-                                ));
-                            }
-                            if e <= st.pos {
-                                // Entirely before what is still owed (defensive; ordered parts
-                                // never do this).
-                                close_nntp_article(&mut art.reader).await;
-                                st.next_index += 1;
-                                continue;
-                            }
-                            if s > st.pos {
-                                // A hole between the previous part and this one: the range cannot
-                                // be filled contiguously.
-                                close_nntp_article(&mut art.reader).await;
-                                return Some((
-                                    Err(ExternalError::bad_gateway(
-                                        "NNTP range falls in a gap between parts",
-                                    )),
-                                    st,
-                                ));
-                            }
-                            st.seg_start = s;
-                            st.seg_end = e;
-                            st.seg_end_known = known;
-                            st.art = Some(art);
-                            st.next_index += 1;
-                        }
-                        Ok(None) => {
-                            close_nntp_article(&mut art.reader).await;
-                            st.next_index += 1;
-                        }
-                        Err(err) => {
-                            close_nntp_article(&mut art.reader).await;
-                            return Some((Err(err), st));
-                        }
-                    },
-                    Err(err) => return Some((Err(err), st)),
-                }
-                continue;
-            }
-
-            // Read one body line and decode it into a bounded chunk.
-            let line = {
-                let art = st.art.as_mut().expect("art present");
-                match read_nntp_line(&mut art.reader, st.timeout).await {
-                    Ok(line) => line,
-                    Err(err) => {
-                        st.art = None;
-                        return Some((Err(err), st));
-                    }
-                }
+    // `try_unfold` drops the socket and terminates on the first error, even if polled again.
+    try_unfold(state, |mut st| async move {
+        while st.pos <= st.end {
+            let mut art = match st.art.take() {
+                Some(art) => art,
+                None => st.open_next().await?,
             };
-            if line == b"." {
-                let mut art = st.art.take().expect("art present");
-                art.decoder.finalize();
-                let decoded_len = art.decoder.decoded_len;
-                if !st.seg_end_known {
-                    st.seg_end = art.decoder.end;
-                    st.seg_end_known = true;
-                }
-                let declared = st.seg_end.saturating_sub(st.seg_start);
-                close_nntp_article(&mut art.reader).await;
-                if decoded_len < declared {
-                    return Some((
-                        Err(ExternalError::bad_gateway(
-                            "NNTP article is shorter than its yEnc part header declares",
-                        )),
-                        st,
+            while let Some((base, data)) = art.chunk(st.timeout).await? {
+                if base > st.pos {
+                    return Err(ExternalError::bad_gateway(
+                        "NNTP range falls in a gap between parts",
                     ));
                 }
-                continue;
-            }
-
-            let art = st.art.as_mut().expect("art present");
-            let unstuffed = un_dot_stuff(&line);
-            let c0 = art.decoder.decoded_len;
-            let chunk = art.decoder.feed_line(&unstuffed);
-            let c1 = art.decoder.decoded_len;
-            if art.decoder.saw_part && !st.seg_end_known {
-                st.seg_start = art.decoder.begin;
-                st.seg_end = art.decoder.end;
-                st.seg_end_known = true;
-            }
-            if chunk.is_empty() {
-                continue;
-            }
-
-            // Whole-file span of this chunk is `[seg_start + c0, seg_start + c1)`; emit its
-            // overlap with the owed range. The slice indices are in-bounds because
-            // `pos <= emit_from <= emit_to <= seg_start + c1`.
-            let base = st.seg_start + c0;
-            let emit_from = base.max(st.pos);
-            let emit_to = (st.seg_start + c1).min(st.end.saturating_add(1));
-            if emit_from < emit_to {
-                let slice = &chunk[(emit_from - base) as usize..(emit_to - base) as usize];
-                st.pos = emit_to;
-                if emit_to > st.end {
-                    // Range fully delivered: close this article; the next step ends the stream.
-                    let mut art = st.art.take().expect("art present");
+                let from = st.pos - base;
+                if from >= data.len() as u64 {
+                    continue;
+                }
+                let len = (data.len() as u64 - from).min(st.end.saturating_add(1) - st.pos);
+                if len == 0 {
+                    return Err(ExternalError::bad_gateway("Invalid NNTP range end"));
+                }
+                let chunk = data.slice(from as usize..(from + len) as usize);
+                st.pos += len;
+                if st.pos <= st.end {
+                    st.art = Some(art);
+                } else {
                     close_nntp_article(&mut art.reader).await;
                 }
-                return Some((Ok(Bytes::copy_from_slice(slice)), st));
+                return Ok(Some((chunk, st)));
             }
-            // The chunk is entirely before the owed offset; keep decoding this article.
+            close_nntp_article(&mut art.reader).await;
         }
+        Ok(None)
     })
 }
 
@@ -1270,7 +1068,11 @@ mod tests {
                 let s2 = seg2_yenc.clone();
                 tokio::spawn(async move {
                     let mut reader = BufReader::new(stream);
-                    let _ = reader.get_mut().write_all(b"200 Mock NNTP Ready\r\n").await;
+                    let _ = reader
+                        .get_mut()
+                        .write_all(b"200 Mock NNTP Ready\r\n")
+                        .await
+                        .ok();
                     let mut line = String::new();
                     loop {
                         line.clear();
@@ -1282,36 +1084,40 @@ mod tests {
                         }
                         let cmd = line.trim_end();
                         if cmd == "AUTHINFO USER alice" {
-                            let _ = reader.get_mut().write_all(b"381 Pass required\r\n").await;
+                            let _ = reader
+                                .get_mut()
+                                .write_all(b"381 Pass required\r\n")
+                                .await
+                                .ok();
                         } else if cmd == "AUTHINFO PASS secret" {
-                            let _ = reader.get_mut().write_all(b"281 Auth ok\r\n").await;
+                            let _ = reader.get_mut().write_all(b"281 Auth ok\r\n").await.ok();
                         } else if cmd == "BODY <seg1@test>" {
-                            let _ = reader.get_mut().write_all(b"222 body\r\n").await;
+                            let _ = reader.get_mut().write_all(b"222 body\r\n").await.ok();
                             // Also inject a dot-stuffed line at start of an ignored header-less body?
                             // Better: send yEnc lines, dot-stuffing any line starting with '.'
                             for raw_l in s1.split(|&b| b == b'\n') {
                                 let l = raw_l.strip_suffix(b"\r").unwrap_or(raw_l);
                                 if l.starts_with(b".") {
-                                    let _ = reader.get_mut().write_all(b".").await;
+                                    let _ = reader.get_mut().write_all(b".").await.ok();
                                 }
-                                let _ = reader.get_mut().write_all(l).await;
-                                let _ = reader.get_mut().write_all(b"\r\n").await;
+                                let _ = reader.get_mut().write_all(l).await.ok();
+                                let _ = reader.get_mut().write_all(b"\r\n").await.ok();
                             }
-                            let _ = reader.get_mut().write_all(b"..\r\n").await;
-                            let _ = reader.get_mut().write_all(b".\r\n").await;
+                            let _ = reader.get_mut().write_all(b"..\r\n").await.ok();
+                            let _ = reader.get_mut().write_all(b".\r\n").await.ok();
                         } else if cmd == "BODY <seg2@test>" {
-                            let _ = reader.get_mut().write_all(b"222 body\r\n").await;
+                            let _ = reader.get_mut().write_all(b"222 body\r\n").await.ok();
                             for raw_l in s2.split(|&b| b == b'\n') {
                                 let l = raw_l.strip_suffix(b"\r").unwrap_or(raw_l);
-                                let _ = reader.get_mut().write_all(l).await;
-                                let _ = reader.get_mut().write_all(b"\r\n").await;
+                                let _ = reader.get_mut().write_all(l).await.ok();
+                                let _ = reader.get_mut().write_all(b"\r\n").await.ok();
                             }
-                            let _ = reader.get_mut().write_all(b".\r\n").await;
+                            let _ = reader.get_mut().write_all(b".\r\n").await.ok();
                         } else if cmd == "QUIT" {
-                            let _ = reader.get_mut().write_all(b"205 Bye\r\n").await;
+                            let _ = reader.get_mut().write_all(b"205 Bye\r\n").await.ok();
                             break;
                         } else {
-                            let _ = reader.get_mut().write_all(b"500 Unknown\r\n").await;
+                            let _ = reader.get_mut().write_all(b"500 Unknown\r\n").await.ok();
                         }
                     }
                 });
@@ -1568,7 +1374,11 @@ mod tests {
                 let done = done.clone();
                 tokio::spawn(async move {
                     let mut reader = BufReader::new(stream);
-                    let _ = reader.get_mut().write_all(b"200 Mock NNTP Ready\r\n").await;
+                    let _ = reader
+                        .get_mut()
+                        .write_all(b"200 Mock NNTP Ready\r\n")
+                        .await
+                        .ok();
                     let mut line = String::new();
                     loop {
                         line.clear();
@@ -1580,36 +1390,44 @@ mod tests {
                         }
                         let cmd = line.trim_end();
                         if cmd == "AUTHINFO USER alice" {
-                            let _ = reader.get_mut().write_all(b"381 Pass required\r\n").await;
+                            let _ = reader
+                                .get_mut()
+                                .write_all(b"381 Pass required\r\n")
+                                .await
+                                .ok();
                         } else if cmd == "AUTHINFO PASS secret" {
-                            let _ = reader.get_mut().write_all(b"281 Auth ok\r\n").await;
+                            let _ = reader.get_mut().write_all(b"281 Auth ok\r\n").await.ok();
                         } else if let Some(id) =
                             cmd.strip_prefix("BODY <").and_then(|s| s.strip_suffix('>'))
                         {
                             match articles.iter().find(|(mid, _)| mid == id) {
                                 Some((_, body)) => {
-                                    let _ = reader.get_mut().write_all(b"222 body\r\n").await;
-                                    let _ = reader.get_mut().write_all(body).await;
+                                    let _ = reader.get_mut().write_all(b"222 body\r\n").await.ok();
+                                    let _ = reader.get_mut().write_all(body).await.ok();
                                     if close_after_body {
                                         break;
                                     }
                                 }
                                 None => {
-                                    let _ = reader
+                                    if reader
                                         .get_mut()
                                         .write_all(b"430 no such article\r\n")
-                                        .await;
+                                        .await
+                                        .is_err()
+                                    {
+                                        break;
+                                    }
                                 }
                             }
                         } else if cmd == "QUIT" {
-                            let _ = reader.get_mut().write_all(b"205 Bye\r\n").await;
+                            let _ = reader.get_mut().write_all(b"205 Bye\r\n").await.ok();
                             break;
                         } else {
-                            let _ = reader.get_mut().write_all(b"500 Unknown\r\n").await;
+                            let _ = reader.get_mut().write_all(b"500 Unknown\r\n").await.ok();
                         }
                     }
                     if let Some(tx) = done {
-                        let _ = tx.send(()).await;
+                        let _ = tx.send(()).await.ok();
                     }
                 });
             }
@@ -1919,11 +1737,75 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn nntp_terminal_errors_and_success_release_the_socket() {
+        let mut long = b"=ybegin size=10 name=test\r\n".to_vec();
+        long.resize(long.len() + MAX_NNTP_LINE + 1, b'X');
+        long.extend_from_slice(b"\r\n.\r\n");
+        let bad_span = b"=ybegin size=10 name=test\r\n=ypart begin=18446744073709551615 end=18446744073709551615\r\nXX\r\n.\r\n".to_vec();
+        let mut short = encode_yenc_single(b"01234", 10);
+        short.extend_from_slice(b".\r\n");
+        let mut good = encode_yenc_single(b"0123456789", 10);
+        good.extend_from_slice(b".\r\n");
+        for (body, expected) in [
+            (long, "maximum"),
+            (bad_span, "span"),
+            (short, "shorter"),
+            (good, ""),
+        ] {
+            let (tx, mut rx) = mpsc::channel(1);
+            let conns = Arc::new(AtomicUsize::new(0));
+            let port = spawn_nntp_mock(NntpMock {
+                articles: vec![("part".to_owned(), body)],
+                conns: conns.clone(),
+                close_after_body: false,
+                done: Some(tx),
+            })
+            .await;
+            let file = NzbFile {
+                subject: "test".to_owned(),
+                filename: "test.mkv".to_owned(),
+                segments: vec![NzbSegment {
+                    bytes: 100,
+                    number: 1,
+                    message_id: "part".to_owned(),
+                }],
+                total_bytes: 100,
+            };
+            let items = tokio::time::timeout(
+                TEST_TIMEOUT,
+                collect_range(local_server(port), file, 0, 9, 10),
+            )
+            .await
+            .expect("terminal result");
+            if expected.is_empty() {
+                assert_eq!(items, vec![Ok(Bytes::from_static(b"0123456789"))]);
+            } else {
+                let error = items
+                    .last()
+                    .expect("item")
+                    .as_ref()
+                    .expect_err("terminal error");
+                assert!(error.message.contains(expected), "{error:?}");
+            }
+            tokio::time::timeout(TEST_TIMEOUT, rx.recv())
+                .await
+                .expect("socket not released")
+                .expect("handler");
+            assert_eq!(conns.load(Ordering::Relaxed), 1);
+        }
+    }
+
+    #[tokio::test]
     async fn nntp_range_stream_drop_closes_socket() {
         // Two parts so the range is not satisfied by the first chunk: the first `next()` leaves the
         // first article's socket open, and dropping the stream must close it (no QUIT).
+        // Withhold both terminators. A reader that buffers the entire BODY cannot emit.
         let mut body0 = encode_yenc_test(b"0123456789", 1, 20);
-        body0.extend_from_slice(b".\r\n");
+        let trailer = body0
+            .windows(6)
+            .position(|w| w == b"=yend ")
+            .expect("trailer");
+        body0.truncate(trailer);
         let mut body1 = encode_yenc_test(b"abcdefghij", 11, 20);
         body1.extend_from_slice(b".\r\n");
         let conns = Arc::new(AtomicUsize::new(0));
@@ -1956,10 +1838,9 @@ mod tests {
             Duration::from_secs(3),
             10,
         ));
-        let first = stream
-            .as_mut()
-            .next()
+        let first = tokio::time::timeout(TEST_TIMEOUT, stream.as_mut().next())
             .await
+            .expect("first bytes must arrive before BODY finishes")
             .expect("first item")
             .expect("chunk ok");
         assert_eq!(first.as_ref(), b"0123456789");

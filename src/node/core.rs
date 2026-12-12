@@ -102,34 +102,10 @@ impl From<String> for NodeError {
     }
 }
 
-/// Test-only injection for the relay's reopen-and-retry claim path. `fail_nth(n)` makes the n-th
-/// (1-based) `claim_with_seed`/`claim_with_mnemonic` call fail with `injected claim failure`, so
-/// the relay route can be exercised against a real reopened node. Compiled only under `cfg(test)`.
+/// Only the test's freshly derived channel can consume this one-shot append failure.
 #[cfg(test)]
-pub(crate) mod claim_hook {
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static CLAIM_CALLS: AtomicU64 = AtomicU64::new(0);
-    static FAIL_NTH_CLAIM: AtomicU64 = AtomicU64::new(0);
-
-    /// Reset the call counter and fail the n-th claim call (1-based); `0` disables injection.
-    pub fn fail_nth(n: u64) {
-        CLAIM_CALLS.store(0, Ordering::SeqCst);
-        FAIL_NTH_CLAIM.store(n, Ordering::SeqCst);
-    }
-
-    pub fn fail() -> Option<super::NodeError> {
-        let call = CLAIM_CALLS.fetch_add(1, Ordering::SeqCst) + 1;
-        let fail_at = FAIL_NTH_CLAIM.load(Ordering::SeqCst);
-        if fail_at != 0 && call == fail_at {
-            // Disarm after the injected failure so it cannot leak into a later test.
-            FAIL_NTH_CLAIM.store(0, Ordering::SeqCst);
-            Some(super::NodeError("injected claim failure".into()))
-        } else {
-            None
-        }
-    }
-}
+pub(crate) static FAIL_CLAIM_APPEND: std::sync::LazyLock<Mutex<HashSet<String>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashSet::new()));
 
 impl From<corestore::Error> for NodeError {
     fn from(error: corestore::Error) -> Self {
@@ -335,6 +311,10 @@ impl IdentityChannel for ChannelHandle {
     }
 
     async fn append(&mut self, op: Value) -> Result<(), String> {
+        #[cfg(test)]
+        if op["type"] == "claim" && lock(&FAIL_CLAIM_APPEND).remove(&self.require().primary_key()) {
+            return Err("injected claim failure".to_owned());
+        }
         self.require()
             .append(op)
             .await
@@ -3771,10 +3751,6 @@ impl Node for CoreNode {
     }
 
     async fn claim_with_seed(&self, master_seed: &str, alias: &str) -> Result<Claim, Self::Error> {
-        #[cfg(test)]
-        if let Some(error) = claim_hook::fail() {
-            return Err(error);
-        }
         let value = {
             let mut guard = self.inner.identity.lock().await;
             let identity = guard.as_mut().expect("identity constructed");
@@ -3857,10 +3833,6 @@ impl Node for CoreNode {
     }
 
     async fn claim_with_mnemonic(&self, mnemonic: &str, alias: &str) -> Result<Claim, Self::Error> {
-        #[cfg(test)]
-        if let Some(error) = claim_hook::fail() {
-            return Err(error);
-        }
         let value = {
             let mut guard = self.inner.identity.lock().await;
             let identity = guard.as_mut().expect("identity constructed");

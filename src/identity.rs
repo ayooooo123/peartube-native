@@ -391,8 +391,7 @@ fn resolve_setup_slot(opts: &Value) -> Value {
 }
 
 impl<C: Channel> Identity<C> {
-    /// Reads `vault.enc` (if configured) and `identity.json`; an unreadable or nonsensical
-    /// `identity.json` is treated as empty.
+    /// Reads `vault.enc` (if configured) and refuses an unreadable or corrupt `identity.json`.
     pub fn new(ctx: IdentityContext<C>) -> Result<Self, IdentityError> {
         let file = ctx.storage.join("identity.json");
         let mut vault_mgr = VaultManager::new(&ctx.storage);
@@ -607,7 +606,8 @@ impl<C: Channel> Identity<C> {
             .map_err(|e| IdentityError::new(e.to_string()))?;
         // `writeJsonState` writes a trailing newline; keep the bytes byte-equal to the app's.
         text.push('\n');
-        write_file_0600(&self.file, text.as_bytes()).map_err(|e| IdentityError::new(e.to_string()))
+        crate::external::store::write_json_state(&self.file, text.as_bytes())
+            .map_err(|error| IdentityError::new(error.message()))
     }
 
     /// `saveIdentity`: tmp then rename with mode `0600`; throws when `identity.json` or

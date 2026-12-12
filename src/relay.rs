@@ -1246,80 +1246,60 @@ impl Relay {
         Ok(())
     }
 
-    async fn recover_mnemonic(
-        &self,
-        mut secret: String,
-        alias: String,
-    ) -> Result<Value, HttpError> {
-        use zeroize::Zeroize;
-        let node = self
-            .0
-            .api
-            .node()
-            .ok_or_else(|| HttpError::new(503, "Node still starting"))?;
-        let mut trimmed = secret.trim().to_lowercase();
+    async fn recover_mnemonic(&self, secret: String, alias: String) -> Result<Value, HttpError> {
+        use zeroize::Zeroizing;
+        let secret = Zeroizing::new(secret);
+        let trimmed = Zeroizing::new(secret.trim().to_lowercase());
         let is_seed = crate::protocol::is_hex64(&trimmed);
-        let claim = if is_seed {
-            node.claim_with_seed(&trimmed, &alias)
-                .await
-                .map_err(|e| HttpError::new(400, e.to_string()))
-        } else {
-            node.claim_with_mnemonic(&secret, &alias)
-                .await
-                .map_err(|e| HttpError::new(400, e.to_string()))
-        };
-        let claim = match claim {
-            Ok(claim) => claim,
-            Err(err) => {
-                trimmed.zeroize();
-                secret.zeroize();
-                return Err(err);
+        let claim_current = || async {
+            let node = self
+                .0
+                .api
+                .node()
+                .ok_or_else(|| HttpError::new(503, "Node still starting"))?;
+            if is_seed {
+                node.claim_with_seed(&trimmed, &alias).await
+            } else {
+                node.claim_with_mnemonic(&secret, &alias).await
             }
+            .map_err(|error| HttpError::new(400, error.to_string()))
         };
+        let claim = claim_current().await?;
         if claim.reopen_needed {
             // Finish reopening if the client leaves. The later claim may need a peer;
             // leave that wait with the request so it can release the identity lock.
             let patch = json!({ "channel": claim.channel });
             let relay = self.clone();
-            let reopen = http::finish_node_change(async move {
-                let _ = relay.0.settings.lock().await.update(&patch);
+            http::finish_node_change(async move {
+                relay
+                    .0
+                    .settings
+                    .lock()
+                    .await
+                    .update(&patch)
+                    .map_err(|error| error.to_string())?;
                 relay.reopen().await
             })
-            .await;
-            let reopen = match reopen {
-                Ok(Ok(())) => Ok(()),
-                Ok(Err(e)) => Err(HttpError::new(500, e)),
-                Err(e) => Err(e),
-            };
-            if let Err(err) = reopen {
-                trimmed.zeroize();
-                secret.zeroize();
-                return Err(err);
-            }
-            if let Some(node) = self.0.api.node() {
-                let retry = if is_seed {
-                    node.claim_with_seed(&trimmed, &alias).await
-                } else {
-                    node.claim_with_mnemonic(&secret, &alias).await
-                };
-                if let Err(err) = retry {
-                    trimmed.zeroize();
-                    secret.zeroize();
-                    return Err(HttpError::new(400, err.to_string()));
-                }
+            .await?
+            .map_err(|error| HttpError::new(500, error))?;
+            if claim_current().await?.reopen_needed {
+                return Err(HttpError::new(
+                    500,
+                    "Reopened node did not adopt the channel",
+                ));
             }
         }
-        trimmed.zeroize();
-        secret.zeroize();
+        drop(trimmed);
+        drop(secret);
         self.notify("update");
-        match self.0.api.node() {
-            Some(node) => node
-                .identity(false)
-                .await
-                .map(|id| serde_json::to_value(id).unwrap_or(Value::Null))
-                .map_err(|e| HttpError::new(500, e.to_string())),
-            None => Ok(serde_json::to_value(claim).unwrap_or(Value::Null)),
-        }
+        self.0
+            .api
+            .node()
+            .ok_or_else(|| HttpError::new(503, "Node still starting"))?
+            .identity(false)
+            .await
+            .map(|id| serde_json::to_value(id).unwrap_or(Value::Null))
+            .map_err(|e| HttpError::new(500, e.to_string()))
     }
 
     fn saved_sources(&self) -> Value {

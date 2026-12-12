@@ -70,7 +70,10 @@ impl MediaCheck {
         // saves refuse to overwrite it.
         let verdicts =
             crate::external::store::load_json_state(&file, HashMap::new, verdicts_from_bytes)
-                .unwrap_or_default();
+                .unwrap_or_else(|error| {
+                    eprintln!("media check load failed: {}", error.message());
+                    HashMap::new()
+                });
         Arc::new(Self {
             node,
             traffic,
@@ -104,7 +107,9 @@ impl MediaCheck {
         // `writeJsonState` appends a trailing newline; keep the bytes byte-equal to the app's.
         let mut text = json!({ "version": 1, "checked": checked }).to_string();
         text.push('\n');
-        let _ = crate::external::store::write_json_state(&self.file, text.as_bytes());
+        if let Err(error) = crate::external::store::write_json_state(&self.file, text.as_bytes()) {
+            eprintln!("media check save failed: {}", error.message());
+        }
     }
 
     async fn pass(&self) -> Value {
@@ -217,7 +222,49 @@ impl MirrorPlugin<CoreNode> for MediaCheck {
 
 #[cfg(test)]
 mod tests {
-    use super::verdicts_from_bytes;
+    use super::*;
+
+    #[tokio::test]
+    async fn media_check_saves_only_after_recovery_or_on_first_run() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let node = crate::node::core::create_node(json!({
+            "storage":dir.path(),"bootstrap":["127.0.0.1:9"],"worklet":true,"streamServer":false
+        }))
+        .await
+        .expect("node");
+        let open = || {
+            MediaCheck::new(
+                node.clone(),
+                TrafficGate::new(Default::default()),
+                dir.path().to_owned(),
+                true,
+            )
+        };
+        let file = dir.path().join(FILE);
+        let first = open();
+        lock(&first.verdicts).insert("a:0".to_owned(), true);
+        first.save();
+        assert!(open().is_media("a:0"));
+        let original = std::fs::read(&file).expect("first save");
+        std::fs::write(&file, "[]").expect("bad schema");
+        for _ in 0..2 {
+            let failed = open();
+            lock(&failed.verdicts).insert("b:0".to_owned(), true);
+            failed.save();
+            assert!(!file.exists());
+        }
+        let backup = crate::external::store::find_quarantine_backup(&file)
+            .expect("scan")
+            .expect("backup");
+        std::fs::write(&file, original).expect("repair");
+        let restored = open();
+        assert!(restored.is_media("a:0"));
+        lock(&restored.verdicts).insert("b:0".to_owned(), true);
+        restored.save();
+        assert!(open().is_media("b:0"));
+        assert_eq!(std::fs::read(backup).expect("retained backup"), b"[]");
+        node.close().await.expect("close");
+    }
 
     /// `validate` in `src/mirror.js`: version 1 and a `checked` object, else the file is corrupt.
     #[test]

@@ -1339,6 +1339,30 @@ async fn cache_clear_dispatches_the_exact_selector_and_rejects_null_and_oversize
         );
     }
 
+    for body in ["{", "[]", "{}", r#"{"key":" ","all":true}"#, r#"{"all":1}"#] {
+        let (status, _, _) = request(addr, "POST", "/v1/cache/clear", host, body).await;
+        assert_eq!(status, 400, "{body}");
+    }
+    let mut at_limit = String::with_capacity(peartube_native::http::MAX_BODY);
+    at_limit.push_str(r#"{"key":"scoped","all":true}"#);
+    at_limit.extend(std::iter::repeat_n(
+        ' ',
+        peartube_native::http::MAX_BODY - at_limit.len(),
+    ));
+    for body in [at_limit.as_str(), r#"{"key":null,"all":true}"#] {
+        let (status, _, _) = request(addr, "POST", "/v1/cache/clear", host, body).await;
+        assert_eq!(status, 200);
+    }
+    assert_eq!(
+        *fake.clear_calls.lock().unwrap(),
+        vec![
+            (Some("k1".to_owned()), None),
+            (None, None),
+            (Some("scoped".to_owned()), None),
+            (None, None)
+        ]
+    );
+
     server.close().await;
 }
 

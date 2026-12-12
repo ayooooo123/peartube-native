@@ -1311,20 +1311,17 @@ where
     /// The old swarm's listener goes first: closing it fires an update per connection.
     async fn close_worker(&mut self) {
         let migrate = self.migrate_task.take();
-        let tasks = self.node_tasks.drain(..).collect::<Vec<_>>();
-        for task in &tasks {
-            task.abort();
-        }
-        if let Some(task) = &migrate {
+        for task in self.node_tasks.iter().chain(&migrate) {
             task.abort();
         }
         // Wait for every forwarder and the migration run to observe the abort before the node
         // state is cleared, so an in-flight pair-event forwarder cannot revive a dead node.
-        for task in tasks {
-            drop(task.await);
-        }
-        if let Some(task) = migrate {
-            drop(task.await);
+        for task in self.node_tasks.drain(..).chain(migrate) {
+            if let Err(error) = task.await
+                && !error.is_cancelled()
+            {
+                eprintln!("node task failed: {error}");
+            }
         }
         let update_timer = self.update_timer.take();
         self.cancel(update_timer);
@@ -3283,6 +3280,51 @@ mod suspend_tests {
             weak.upgrade().is_none(),
             "the old node must be fully released when close_worker returns"
         );
+        host.shutdown();
+    }
+
+    #[test]
+    fn close_waits_for_an_event_already_in_a_forwarder_poll() {
+        let host = Arc::new(AppHost::spawn(None).expect("host"));
+        let (entered, running) = std_mpsc::channel();
+        let (release, resume) = std_mpsc::channel();
+        let (sent, event) = std_mpsc::channel();
+        done(&call(
+            &host,
+            Box::new(move |app| {
+                Box::pin(async move {
+                    let events = app.events.clone();
+                    app.node_tasks.push(tokio::spawn(async move {
+                        // Model the synchronous section between receiving and forwarding a pair event.
+                        entered.send(()).expect("enter poll");
+                        resume.recv_timeout(LONG).expect("release poll");
+                        events.send(AppEvent::Account).expect("forward event");
+                        sent.send(()).expect("sent");
+                    }));
+                    Ok(())
+                })
+            }),
+        ))
+        .expect("attach");
+        done(&running);
+        let (starting, started) = std_mpsc::channel();
+        let closed = call(
+            &host,
+            Box::new(move |app| {
+                Box::pin(async move {
+                    starting.send(()).expect("start close");
+                    app.close_worker().await;
+                    Ok(())
+                })
+            }),
+        );
+        done(&started);
+        assert!(blocked(&closed), "close retired a running forwarder");
+        release.send(()).expect("release");
+        done(&closed).expect("close");
+        event
+            .try_recv()
+            .expect("old event must finish before close returns");
         host.shutdown();
     }
 

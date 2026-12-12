@@ -550,7 +550,9 @@ impl WatchState {
             text.push('\n');
             text
         };
-        let _ = self.files.write_state(&self.state_file, &text);
+        if let Err(error) = self.files.write_state(&self.state_file, &text) {
+            eprintln!("mirror watch save failed: {error}");
+        }
     }
 
     pub(super) fn watch_dir(&self) -> Option<String> {

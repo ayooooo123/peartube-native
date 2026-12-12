@@ -1025,48 +1025,27 @@ fn inspect_config_file(file: &Path) -> ConfigFileState {
         return ConfigFileState::Uninitialized;
     }
 
-    let (bytes, identity) = match read_state_bytes(file) {
-        // A quarantined file must stay blocked: a fresh read must not fall through to the default
-        // and silently overwrite the quarantined bytes.
-        Ok(StateRead::Missing) => return ConfigFileState::Uninitialized,
-        Ok(StateRead::Loaded { bytes, identity }) => (bytes, identity),
-        Err(_) => return ConfigFileState::Corrupt,
-    };
-
-    // `readJsonState(..., { allowEmpty: true })`: an empty or whitespace-only file is the
-    // first-run default, not corrupt.
-    let is_blank = std::str::from_utf8(&bytes)
-        .map(|text| text.trim().is_empty())
-        .unwrap_or(false);
-    if is_blank {
-        unblock_path(file);
-        return ConfigFileState::Uninitialized;
-    }
-
-    let corrupt = |bytes: &[u8], identity: &FileIdentity| {
-        // The bytes failed validation: move them aside (durably) and keep the path blocked.
-        let _ = quarantine_state_file(file, identity, bytes);
+    let loaded = load_json_state(
+        file,
+        || ConfigFileState::Uninitialized,
+        |bytes| {
+            let text = std::str::from_utf8(bytes).map_err(|error| error.to_string())?;
+            if js_trim(text).is_empty() {
+                return Ok(ConfigFileState::Uninitialized);
+            }
+            let value: Value = serde_json::from_str(text).map_err(|error| error.to_string())?;
+            if !value.is_object() {
+                return Err("external config must be an object".to_owned());
+            }
+            let cfg = merge_update(&ExternalConfig::default(), &value, false)
+                .map_err(|error| error.message)?;
+            Ok(ConfigFileState::Loaded(Box::new(cfg)))
+        },
+    );
+    loaded.unwrap_or_else(|error| {
+        eprintln!("external config load failed: {}", error.message());
         ConfigFileState::Corrupt
-    };
-
-    let raw_text = match std::str::from_utf8(&bytes) {
-        Ok(text) => text,
-        Err(_) => return corrupt(&bytes, &identity),
-    };
-    let raw_val = match serde_json::from_str::<Value>(raw_text) {
-        Ok(value) => value,
-        Err(_) => return corrupt(&bytes, &identity),
-    };
-    if !raw_val.is_object() {
-        return corrupt(&bytes, &identity);
-    }
-    match merge_update(&ExternalConfig::default(), &raw_val, false) {
-        Ok(cfg) => {
-            unblock_path(file);
-            ConfigFileState::Loaded(Box::new(cfg))
-        }
-        Err(_) => corrupt(&bytes, &identity),
-    }
+    })
 }
 
 // ==== Durable state-file quarantine (shared by every production state-file writer) ====
@@ -1206,18 +1185,18 @@ pub(crate) fn find_quarantine_backup(path: &Path) -> Result<Option<PathBuf>, Sta
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(StateReadError::unreadable(e)),
     };
-    let mut matches: Vec<PathBuf> = entries
-        .filter_map(|entry| entry.ok())
-        .map(|entry| entry.path())
-        .filter(|entry| {
-            entry
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with(&prefix))
-        })
-        .collect();
-    matches.sort();
-    Ok(matches.pop())
+    let mut newest = None;
+    for entry in entries {
+        let entry = entry.map_err(StateReadError::unreadable)?;
+        if entry
+            .file_name()
+            .as_encoded_bytes()
+            .starts_with(prefix.as_bytes())
+        {
+            newest = newest.max(Some(entry.path()));
+        }
+    }
+    Ok(newest)
 }
 
 /// The raw bytes of a state file that exists and was readable, with its identity.
@@ -1243,6 +1222,9 @@ pub(crate) fn read_state_bytes(path: &Path) -> Result<StateRead, StateReadError>
                     block_path(path);
                     Err(StateReadError::Quarantined { backup })
                 }
+                None if blocked_paths().contains(path) => Err(StateReadError::Quarantined {
+                    backup: path.to_path_buf(),
+                }),
                 None => Ok(StateRead::Missing),
             };
         }
@@ -1336,50 +1318,35 @@ pub(crate) fn quarantine_state_file(
     let timestamp = now_ms();
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
 
-    // A concurrent process may already have replaced the file we read; never move a replacement.
+    // Publish the exact bytes before moving anything. Even a crash with a file in staging
+    // must not let the next open mistake a missing live path for first run.
+    let backup = write_unique_backup(path, timestamp, raw_bytes)?;
+    sync_dir_with_quarantine(dir, &backup)?;
     match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            let current = FileIdentity::of(&meta);
-            if !same_file_identity(&current, expected) {
-                let backup = write_unique_backup(path, timestamp, raw_bytes)?;
-                sync_dir_with_quarantine(dir, &backup)?;
-                return Ok(Some(backup));
-            }
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            // The file vanished; still preserve the corrupt bytes we read.
-            let backup = write_unique_backup(path, timestamp, raw_bytes)?;
-            sync_dir_with_quarantine(dir, &backup)?;
-            return Ok(Some(backup));
-        }
-        Err(e) => return Err(StateReadError::unreadable(e)),
+        Ok(meta) if same_file_identity(&FileIdentity::of(&meta), expected) => {}
+        Ok(_) => return Ok(Some(backup)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Some(backup)),
+        Err(error) => return Err(StateReadError::unreadable(error)),
     }
 
-    // Move the corrupt file into an exclusive staging directory, prove we moved the right file,
-    // then publish it to a uniquely reserved backup name.
     let stage_dir = create_exclusive_stage_dir(path)?;
     let staged = stage_dir.join("data");
-    if let Err(e) = fs::rename(path, &staged) {
-        let _ = fs::remove_dir(&stage_dir);
-        return Err(StateReadError::unreadable(e));
-    }
-    match fs::symlink_metadata(&staged) {
-        Ok(meta) => {
-            let moved = FileIdentity::of(&meta);
-            if !same_file_identity(&moved, expected) {
-                restore_staged_to_live(&staged, &stage_dir, path);
-                let backup = write_unique_backup(path, timestamp, raw_bytes)?;
-                sync_dir_with_quarantine(dir, &backup)?;
-                return Ok(Some(backup));
-            }
+    if let Err(error) = fs::rename(path, &staged) {
+        fs::remove_dir(&stage_dir).ok();
+        if error.kind() == std::io::ErrorKind::NotFound {
+            return Ok(Some(backup));
         }
-        Err(e) => {
-            let _ = fs::remove_dir_all(&stage_dir);
-            return Err(StateReadError::unreadable(e));
-        }
+        return Err(StateReadError::unreadable(error));
     }
-
-    let backup = publish_staged_backup(&staged, &stage_dir, path, timestamp)?;
+    // An in-place repair can retain the inode. Never discard an unverified staged file.
+    let unchanged = fs::symlink_metadata(&staged)
+        .is_ok_and(|meta| same_file_identity(&FileIdentity::of(&meta), expected))
+        && fs::read(&staged).is_ok_and(|bytes| bytes == raw_bytes);
+    if !unchanged {
+        restore_staged_to_live(&staged, path, timestamp)?;
+    }
+    fs::remove_file(&staged).map_err(StateReadError::unreadable)?;
+    fs::remove_dir(&stage_dir).map_err(StateReadError::unreadable)?;
     sync_dir_with_quarantine(dir, &backup)?;
     Ok(Some(backup))
 }
@@ -1422,15 +1389,14 @@ fn create_exclusive_stage_dir(path: &Path) -> Result<PathBuf, StateReadError> {
         let mut os = path.as_os_str().to_os_string();
         os.push(format!(".quarantine-stage-{}-{seq}", std::process::id()));
         let stage = PathBuf::from(os);
-        match fs::create_dir(&stage) {
-            Ok(()) => {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = fs::set_permissions(&stage, fs::Permissions::from_mode(0o700));
-                }
-                return Ok(stage);
-            }
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&stage) {
+            Ok(()) => return Ok(stage),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(StateReadError::unreadable(e)),
         }
@@ -1482,78 +1448,28 @@ fn write_raw_exclusive(dest: &Path, bytes: &[u8]) -> std::io::Result<()> {
         file.sync_all()
     })();
     if let Err(e) = result {
-        let _ = fs::remove_file(dest);
+        fs::remove_file(dest).ok();
         return Err(e);
     }
     Ok(())
 }
 
-/// Publishes the staged file to a uniquely reserved `<path>.corrupt-<ts>` name (hard link, or an
-/// exclusive copy where hard links are unsupported), then removes the staging directory.
-fn publish_staged_backup(
+/// Never replace a newer live file. Preserve both replacements if a second writer won the race.
+fn restore_staged_to_live(
     staged: &Path,
-    stage_dir: &Path,
     path: &Path,
     timestamp: u64,
-) -> Result<PathBuf, StateReadError> {
-    let base = format!("{}.corrupt-{timestamp}", path.display());
-    for i in 0..=10_000u32 {
-        let candidate = if i == 0 {
-            PathBuf::from(&base)
-        } else {
-            PathBuf::from(format!("{base}-{i}"))
-        };
-        match fs::hard_link(staged, &candidate) {
-            Ok(()) => {
-                cleanup_stage(staged, stage_dir);
-                return Ok(candidate);
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(_) => {
-                let bytes = match fs::read(staged) {
-                    Ok(bytes) => bytes,
-                    Err(e) => {
-                        cleanup_stage(staged, stage_dir);
-                        return Err(StateReadError::unreadable(e));
-                    }
-                };
-                match write_raw_exclusive(&candidate, &bytes) {
-                    Ok(()) => {
-                        cleanup_stage(staged, stage_dir);
-                        return Ok(candidate);
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                    Err(e) => {
-                        cleanup_stage(staged, stage_dir);
-                        return Err(StateReadError::unreadable(e));
-                    }
-                }
-            }
-        }
-    }
-    Err(StateReadError::corrupt(
-        path,
-        None,
-        "Could not allocate unique quarantine path",
-    ))
-}
-
-fn cleanup_stage(staged: &Path, stage_dir: &Path) {
-    let _ = fs::remove_file(staged);
-    let _ = fs::remove_dir(stage_dir);
-}
-
-/// Puts a displaced (replacement) file back after a concurrent replacement was detected, without
-/// overwriting a newer live file. The corrupt bytes we read are preserved separately by the caller.
-fn restore_staged_to_live(staged: &Path, stage_dir: &Path, path: &Path) {
+) -> Result<(), StateReadError> {
     match fs::hard_link(staged, path) {
-        Ok(()) => cleanup_stage(staged, stage_dir),
-        Err(_) => {
-            // Another writer already installed a newer live file; drop the displaced one (the bytes
-            // we read are preserved in a backup by the caller).
-            cleanup_stage(staged, stage_dir);
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            let bytes = fs::read(staged).map_err(StateReadError::unreadable)?;
+            write_unique_backup(path, timestamp, &bytes)?;
         }
+        Err(error) => return Err(StateReadError::unreadable(error)),
     }
+    sync_parent_dir(path.parent().unwrap_or_else(|| Path::new(".")))
+        .map_err(StateReadError::unreadable)
 }
 
 /// Refuses a write when `path` is quarantined (a `.corrupt-*` backup exists, or this process
@@ -1634,7 +1550,7 @@ pub(crate) fn write_json_state(path: &Path, bytes: &[u8]) -> Result<(), StateRea
     })();
 
     if let Err(e) = write {
-        let _ = fs::remove_file(&tmp);
+        fs::remove_file(&tmp).ok();
         return Err(StateReadError::unreadable(e));
     }
     unblock_path(path);
@@ -1712,6 +1628,10 @@ fn merge_legacy_candidates(
 }
 
 fn write_atomic_0600(path: &Path, text: &str) -> Result<(), ExternalError> {
+    // Patch and sync can run long after open. Check the current target, not only the cached state.
+    if matches!(inspect_config_file(path), ConfigFileState::Corrupt) {
+        return Err(ExternalError::new(500, "External config needs recovery"));
+    }
     write_json_state(path, text.as_bytes()).map_err(|err| {
         ExternalError::new(
             500,
@@ -2816,6 +2736,69 @@ mod tests {
             fs::read(&backup).expect("read backup"),
             original,
             "the bytes that failed validation are preserved"
+        );
+    }
+
+    #[test]
+    fn patch_and_sync_refuse_late_corruption_until_a_valid_reload() {
+        for sync_first in [false, true] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let store = ExternalStore::open(dir.path());
+            let file = store.file_path();
+            let patch = json!({"ranking":{"maxResolution":"720p"},"updatedAt":100});
+            store.update(&patch).expect("initial write");
+            let original = fs::read(file).expect("saved config");
+            let next = json!({"ranking":{"maxResolution":"1080p"},"updatedAt":200});
+            fs::write(file, b"[]").expect("corrupt after open");
+            if sync_first {
+                assert!(!store.import_from_sync(&next));
+            } else {
+                assert_eq!(store.update(&next).expect_err("corrupt patch").status, 500);
+            }
+            assert_eq!(store.get().ranking.max_resolution, "720p");
+            assert!(!file.exists());
+            let backup = find_quarantine_backup(file).expect("scan").expect("backup");
+            unblock_path(file);
+            let fresh = ExternalStore::open(dir.path());
+            assert!(fresh.update(&next).is_err());
+            assert!(!fresh.import_from_sync(&next));
+            assert!(!file.exists());
+            assert_eq!(fs::read(&backup).expect("backup bytes"), b"[]");
+            fs::write(file, &original).expect("repair");
+            let recovered = ExternalStore::open(dir.path());
+            assert!(recovered.import_from_sync(&next));
+            assert_eq!(
+                ExternalStore::open(dir.path()).get().ranking.max_resolution,
+                "1080p"
+            );
+            assert_eq!(fs::read(backup).expect("retained backup"), b"[]");
+        }
+    }
+
+    #[test]
+    fn in_place_repair_and_competing_publication_preserve_each_version() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("state.json");
+        fs::write(&file, b"bad").expect("original");
+        let StateRead::Loaded { bytes, identity } = read_state_bytes(&file).expect("read") else {
+            unreachable!("expected live file")
+        };
+        fs::write(&file, b"{}").expect("repair in place");
+        let backup = quarantine_state_file(&file, &identity, &bytes)
+            .expect("preserve")
+            .expect("backup");
+        assert_eq!(fs::read(backup).expect("original"), b"bad");
+        assert_eq!(fs::read(&file).expect("live"), b"{}");
+
+        let staged = dir.path().join("staged");
+        fs::write(&staged, b"first").expect("first replacement");
+        let existing = write_unique_backup(&file, 42, b"previous").expect("collision");
+        restore_staged_to_live(&staged, &file, 42).expect("competing writers");
+        assert_eq!(fs::read(&file).expect("newest live"), b"{}");
+        assert_eq!(fs::read(existing).expect("existing backup"), b"previous");
+        assert_eq!(
+            fs::read(dir.path().join("state.json.corrupt-42-1")).expect("displaced"),
+            b"first"
         );
     }
 
