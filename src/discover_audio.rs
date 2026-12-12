@@ -242,7 +242,7 @@ fn extract_primary_artist(raw: &str) -> String {
         return String::new();
     }
     let low = trimmed.to_ascii_lowercase();
-    for sep in [
+    let earliest = [
         " feat.",
         " feat ",
         " ft.",
@@ -251,14 +251,15 @@ fn extract_primary_artist(raw: &str) -> String {
         " & ",
         " x ",
         ", ",
-    ] {
-        if let Some(idx) = low.find(sep)
-            && idx >= 1
-            && let Some(head) = trimmed.get(..idx)
-            && !head.trim().is_empty()
-        {
-            return head.trim().to_owned();
-        }
+    ]
+    .iter()
+    .filter_map(|sep| low.find(sep).filter(|&idx| idx >= 1))
+    .min();
+    if let Some(idx) = earliest
+        && let Some(head) = trimmed.get(..idx)
+        && !head.trim().is_empty()
+    {
+        return head.trim().to_owned();
     }
     trimmed.to_owned()
 }
@@ -414,14 +415,14 @@ fn strip_artist_from_cand_title(cand_title: &str, artist_tokens: &[String]) -> S
             let left_toks: HashSet<String> = meaningful_tokens(left).into_iter().collect();
             let right_toks: HashSet<String> = meaningful_tokens(right).into_iter().collect();
             let left_is_artist = !left_toks.is_empty()
-                && artist_tokens.iter().all(|t| left_toks.contains(t))
-                && left_toks.len() <= artist_tokens.len() + 2;
+                && left_toks.len() == artist_tokens.len()
+                && artist_tokens.iter().all(|t| left_toks.contains(t));
             if left_is_artist && !right.trim().is_empty() {
                 return right.trim().to_owned();
             }
             let right_is_artist = !right_toks.is_empty()
-                && artist_tokens.iter().all(|t| right_toks.contains(t))
-                && right_toks.len() <= artist_tokens.len() + 2;
+                && right_toks.len() == artist_tokens.len()
+                && artist_tokens.iter().all(|t| right_toks.contains(t));
             if right_is_artist && !left.trim().is_empty() {
                 return left.trim().to_owned();
             }
@@ -630,17 +631,17 @@ pub fn is_strong_track_match(
     let target_set: HashSet<&str> = target_t_tokens.iter().map(String::as_str).collect();
     let cand_t_tokens: HashSet<String> = cand_t_tokens_vec
         .into_iter()
-        .filter(|t| target_set.contains(t.as_str()) || !artist_tok_set.contains(t.as_str()))
+        .filter(|t| {
+            target_set.contains(t.as_str())
+                || raw_cand_parts.contains(t.as_str())
+                || !artist_tok_set.contains(t.as_str())
+        })
         .collect();
     if cand_t_tokens.is_empty() {
         return false;
     }
 
-    let cand_parts: HashSet<String> = raw_cand_parts
-        .into_iter()
-        .filter(|p| cand_t_tokens.contains(p))
-        .collect();
-    if target_parts != cand_parts {
+    if target_parts != raw_cand_parts {
         return false;
     }
 
@@ -1089,6 +1090,27 @@ async fn resolve_home_relay(
     }
 }
 
+fn build_audio_cache_key(
+    video_id: &str,
+    artist: &str,
+    title: &str,
+    duration_sec: u64,
+    prefer_webm: bool,
+) -> String {
+    if is_youtube_video_id(video_id) {
+        json!(["vid", video_id, prefer_webm]).to_string()
+    } else {
+        json!([
+            "meta",
+            artist.to_lowercase(),
+            title.to_lowercase(),
+            duration_sec,
+            prefer_webm
+        ])
+        .to_string()
+    }
+}
+
 /// Resolves the authentic YouTube audio stream directly or via the configured Home Relay.
 pub async fn resolve_audio(video: &DiscoverVideo, payload: Value) -> Result<Value, HttpError> {
     let video_id = payload
@@ -1129,21 +1151,7 @@ pub async fn resolve_audio(video: &DiscoverVideo, payload: Value) -> Result<Valu
         return Err(HttpError::new(400, "videoId, artist, or title is required"));
     }
 
-    let base_cache_key = if is_youtube_video_id(&video_id) {
-        video_id.clone()
-    } else {
-        format!(
-            "{}|{}|{}",
-            artist.to_ascii_lowercase(),
-            title.to_ascii_lowercase(),
-            duration_sec
-        )
-    };
-    let cache_key = if prefer_webm {
-        format!("{base_cache_key}|webm")
-    } else {
-        base_cache_key
-    };
+    let cache_key = build_audio_cache_key(&video_id, &artist, &title, duration_sec, prefer_webm);
     if let Some(hit) = lookup_cache(&cache_key, &exclude) {
         return Ok(hit.to_json());
     }
@@ -1618,7 +1626,8 @@ mod tests {
             187,
             187,
         ));
-        // Identical artist-prefixed titles must match symmetrically.
+        // Identical artist-prefixed titles must match symmetrically, while distinct movements
+        // with extra words before the separator must NOT be stripped into false matches.
         assert!(is_strong_track_match(
             "Bach",
             "Bach: Goldberg Variations",
@@ -1627,6 +1636,38 @@ mod tests {
             240,
             240,
         ));
+        assert!(!is_strong_track_match(
+            "Bach",
+            "Bach: Suite I - Prelude",
+            "Bach",
+            "Bach: Suite II - Prelude",
+            240,
+            240,
+        ));
+        // Mixed artist separators must select the earliest separator ("V, IU & SUGA" -> "V").
+        assert_eq!(extract_primary_artist("V, IU & SUGA"), "V");
+        assert!(!is_strong_track_match(
+            "V, IU & SUGA",
+            "Slow Dancing",
+            "IU",
+            "Slow Dancing",
+            187,
+            187,
+        ));
+        // Artist token matching a Roman numeral ("V") must NOT strip part "V" from titles.
+        assert!(!is_strong_track_match(
+            "V",
+            "Suite Part",
+            "V",
+            "Suite Part V",
+            200,
+            200,
+        ));
+        // Structured metadata cache keys must never collide on delimiter characters or invalid IDs.
+        assert_ne!(
+            build_audio_cache_key("unknown", "A|B", "C", 180, false),
+            build_audio_cache_key("unknown", "A", "B|C", 180, false)
+        );
         // Trailing duration ("0:30") must win over an album named "3:00".
         assert_eq!(extract_ytm_duration_from_runs(&collab_runs), 30);
         assert!(!is_strong_track_match(
