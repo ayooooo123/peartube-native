@@ -206,31 +206,36 @@ fn strip_edition_parens(raw: &str) -> String {
             if let Some(rel_end) = chars[i + 1..].iter().position(|&c| c == close) {
                 let inner: String = chars[i + 1..i + 1 + rel_end].iter().collect();
                 let low = inner.to_ascii_lowercase();
-                let has_part_marker = low.split(|c: char| !c.is_alphanumeric()).any(|t| {
-                    matches!(
-                        t,
-                        "part"
-                            | "pt"
-                            | "no"
-                            | "op"
-                            | "movement"
-                            | "mvmt"
-                            | "i"
-                            | "ii"
-                            | "iii"
-                            | "iv"
-                            | "v"
-                            | "vi"
-                            | "vii"
-                            | "viii"
-                            | "ix"
-                            | "x"
-                    ) || (!t.is_empty()
-                        && t.bytes().all(|b| b.is_ascii_digit())
-                        && t.parse::<u32>()
-                            .ok()
-                            .is_none_or(|y| !(1900..=2099).contains(&y)))
-                });
+                let has_part_marker = low.contains(['#', '♯', '♭'])
+                    || low.split(|c: char| !c.is_alphanumeric()).any(|t| {
+                        matches!(
+                            t,
+                            "part"
+                                | "pt"
+                                | "no"
+                                | "op"
+                                | "movement"
+                                | "mvmt"
+                                | "major"
+                                | "minor"
+                                | "sharp"
+                                | "flat"
+                                | "i"
+                                | "ii"
+                                | "iii"
+                                | "iv"
+                                | "v"
+                                | "vi"
+                                | "vii"
+                                | "viii"
+                                | "ix"
+                                | "x"
+                        ) || (!t.is_empty()
+                            && t.bytes().all(|b| b.is_ascii_digit())
+                            && t.parse::<u32>()
+                                .ok()
+                                .is_none_or(|y| !(1900..=2099).contains(&y)))
+                    });
                 if !has_part_marker && NOISE.iter().any(|k| low.contains(k)) {
                     out.push(' ');
                     i += rel_end + 2;
@@ -244,25 +249,33 @@ fn strip_edition_parens(raw: &str) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+const COLLAB_DELIMS: &[&str] = &[
+    " feat.",
+    " feat ",
+    " ft.",
+    " ft ",
+    " featuring ",
+    " with ",
+    " and ",
+    " & ",
+    " x ",
+    " / ",
+    ", ",
+    ";",
+    "•",
+    "·",
+];
+
 fn extract_primary_artist(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return String::new();
     }
     let low = trimmed.to_ascii_lowercase();
-    let earliest = [
-        " feat.",
-        " feat ",
-        " ft.",
-        " ft ",
-        " featuring ",
-        " & ",
-        " x ",
-        ", ",
-    ]
-    .iter()
-    .filter_map(|sep| low.find(sep).filter(|&idx| idx >= 1))
-    .min();
+    let earliest = COLLAB_DELIMS
+        .iter()
+        .filter_map(|sep| low.find(sep).filter(|&idx| idx >= 1))
+        .min();
     if let Some(idx) = earliest
         && let Some(head) = trimmed.get(..idx)
         && !head.trim().is_empty()
@@ -429,27 +442,35 @@ fn meaningful_tokens(raw: &str) -> Vec<String> {
 
 fn strip_artist_from_cand_title(
     cand_title: &str,
+    full_artist: &str,
     primary_artist: &str,
     artist_tokens: &[String],
 ) -> String {
     if artist_tokens.is_empty() {
         return cand_title.to_owned();
     }
-    let full_artist_low = strip_edition_parens(primary_artist).to_lowercase();
-    let full_artist_tokens: Vec<&str> = full_artist_low
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|t| !t.is_empty())
-        .collect();
+    let collect_toks = |s: &str| -> Vec<String> {
+        strip_edition_parens(s)
+            .to_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned)
+            .collect()
+    };
+    let full_artist_tokens = collect_toks(full_artist);
+    let primary_artist_tokens = collect_toks(primary_artist);
     let matches_artist = |toks: &[&str]| -> bool {
         if toks.is_empty() {
             return false;
         }
-        let exact_meaningful = toks.len() == artist_tokens.len()
-            && artist_tokens.iter().all(|t| toks.contains(&t.as_str()));
-        let exact_full = !full_artist_tokens.is_empty()
-            && toks.len() == full_artist_tokens.len()
-            && full_artist_tokens.iter().all(|t| toks.contains(t));
-        exact_meaningful || exact_full
+        let exact_match = |expected: &[String]| -> bool {
+            !expected.is_empty()
+                && toks.len() == expected.len()
+                && expected.iter().all(|t| toks.contains(&t.as_str()))
+        };
+        exact_match(&full_artist_tokens)
+            || exact_match(&primary_artist_tokens)
+            || exact_match(artist_tokens)
     };
     for sep in [" - ", " – ", " — ", " | ", ": "] {
         if let Some((left, right)) = cand_title.split_once(sep) {
@@ -502,20 +523,7 @@ fn contains_word_phrase(haystack: &str, phrase: &str) -> bool {
 
 fn split_artist_segments(raw: &str) -> Vec<String> {
     let mut segs = vec![raw.to_owned()];
-    for delim in [
-        ", ",
-        ";",
-        "•",
-        "·",
-        " feat. ",
-        " feat ",
-        " ft. ",
-        " ft ",
-        " featuring ",
-        " & ",
-        " x ",
-        " / ",
-    ] {
+    for delim in COLLAB_DELIMS {
         let mut next = Vec::new();
         for seg in segs {
             for part in seg.split(delim) {
@@ -528,6 +536,14 @@ fn split_artist_segments(raw: &str) -> Vec<String> {
         segs = next;
     }
     segs
+}
+
+fn normalize_artist_identity(raw: &str) -> String {
+    strip_edition_parens(raw)
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 pub fn is_strong_track_match(
@@ -649,28 +665,20 @@ pub fn is_strong_track_match(
         &primary_artist
     };
     let artist_tokens = meaningful_tokens(effective_primary);
-    let full_target_artist_tokens = meaningful_tokens(target_artist);
+    let target_artist_id = normalize_artist_identity(target_artist);
     if !artist_tokens.is_empty() {
         // Verify target artist against the candidate's artist metadata when present.
-        // Check exact full artist identity first (preserving punctuation like "AC/DC" and
-        // duo names like "Simon & Garfunkel"), then require all tokens within a single
-        // collaboration segment (split consistently on ", ", " feat. ", " ft. ", " & ", " x ",
-        // " / ", etc. — never bare "/" inside "AC/DC").
+        // Compare exact whitespace-normalized identity first (preserving punctuation like
+        // "AC/DC" and "Simon & Garfunkel" while rejecting "DJ, V" against "DJ V"), then
+        // require all primary artist tokens within a single collaboration segment.
         let artist_haystack = if cand_artist.trim().is_empty() {
             cand_low.as_str()
         } else {
             cand_artist.trim()
         };
         let haystack_clean = strip_edition_parens(artist_haystack).to_lowercase();
-        let whole_toks: Vec<&str> = haystack_clean
-            .split(|c: char| !c.is_alphanumeric())
-            .filter(|t| !t.is_empty())
-            .collect();
-        let exact_full_artist = !full_target_artist_tokens.is_empty()
-            && whole_toks.len() == full_target_artist_tokens.len()
-            && full_target_artist_tokens
-                .iter()
-                .all(|t| whole_toks.contains(&t.as_str()));
+        let cand_artist_id = normalize_artist_identity(artist_haystack);
+        let exact_full_artist = !target_artist_id.is_empty() && cand_artist_id == target_artist_id;
         let is_single_letter_artist =
             artist_tokens.len() == 1 && artist_tokens[0].chars().count() == 1;
         let required = if artist_tokens.len() <= 3 {
@@ -701,11 +709,16 @@ pub fn is_strong_track_match(
     }
 
     // Strip an artist prefix from both target and candidate titles BEFORE checking variant
-    // markers so an artist name containing a marker word (e.g. "Little Mix - Black Magic")
-    // never masks a "(Mix)" variant in the candidate title.
-    let stripped_t_title =
-        strip_artist_from_cand_title(target_title, effective_primary, &artist_tokens);
-    let stripped_c_title = strip_artist_from_cand_title(c_title, effective_primary, &artist_tokens);
+    // markers so an artist name containing a marker word (e.g. "Little Mix - Black Magic" or
+    // "Little Mix feat. Jason Derulo - Secret Love Song") never masks "(Mix)" in the title.
+    let stripped_t_title = strip_artist_from_cand_title(
+        target_title,
+        target_artist,
+        effective_primary,
+        &artist_tokens,
+    );
+    let stripped_c_title =
+        strip_artist_from_cand_title(c_title, target_artist, effective_primary, &artist_tokens);
     let stripped_t_low = stripped_t_title.to_lowercase();
     let stripped_c_low = stripped_c_title.to_lowercase();
     for marker in UNWANTED {
@@ -1862,7 +1875,23 @@ mod tests {
             187,
             187,
         ));
-        // Prefixed artist titles containing variant words must not mask "(Mix)".
+        assert!(!is_strong_track_match(
+            "DJ V",
+            "Slow Dancing",
+            "DJ, V",
+            "Slow Dancing",
+            187,
+            187,
+        ));
+        assert!(!is_strong_track_match(
+            "DJ V",
+            "Slow Dancing",
+            "DJ M feat.V",
+            "Slow Dancing",
+            187,
+            187,
+        ));
+        // Prefixed artist titles (including collaborations) containing variant words must not mask "(Mix)".
         assert!(!is_strong_track_match(
             "Little Mix",
             "Little Mix - Black Magic",
@@ -1871,12 +1900,28 @@ mod tests {
             211,
             211,
         ));
-        // Musical accidentals (C Minor vs C# Minor / C Sharp Minor) must not match.
+        assert!(!is_strong_track_match(
+            "Little Mix feat. Jason Derulo",
+            "Little Mix feat. Jason Derulo - Secret Love Song",
+            "Little Mix feat. Jason Derulo",
+            "Little Mix feat. Jason Derulo - Secret Love Song (Mix)",
+            249,
+            249,
+        ));
+        // Musical accidentals (C Minor vs C# Minor / C Sharp Minor / parenthesized keys) must not match.
         assert!(!is_strong_track_match(
             "Chopin",
             "Prelude in C Minor",
             "Chopin",
             "Prelude in C# Minor",
+            180,
+            180,
+        ));
+        assert!(!is_strong_track_match(
+            "Chopin",
+            "Prelude (C Minor - Remastered)",
+            "Chopin",
+            "Prelude (C# Minor - Remastered)",
             180,
             180,
         ));
