@@ -470,6 +470,32 @@ impl BlobHost for Host {
         })
     }
 
+    fn compact_core_blocks(
+        &self,
+        data_pointer: u64,
+        start_block: u64,
+        end_block: u64,
+        policy: Compact,
+    ) -> super::blobs::SendFuture<'_, ()> {
+        let shared = self.0.upgrade();
+        let relocate = policy.full && !policy.streaming && !policy.has_local_blobs;
+        Box::pin(async move {
+            if let Some(shared) = shared
+                && let Err(err) = tokio::task::spawn_blocking(move || {
+                    shared.storage.compact_core_blocks(
+                        data_pointer,
+                        start_block,
+                        end_block,
+                        relocate,
+                    );
+                })
+                .await
+            {
+                eprintln!("storage: compact_core_blocks task failed: {err}");
+            }
+        })
+    }
+
     fn register_owned_disc(&self, disc: [u8; 32]) {
         if let Some(shared) = self.0.upgrade()
             && let Some(channel) = shared.channel.get()
@@ -484,6 +510,7 @@ impl BlobHost for Host {
         if let Some(shared) = self.0.upgrade()
             && let Some(channel) = shared.channel.get()
         {
+            shared.watch_core_anomalies(core);
             shared
                 .replication
                 .register_core(core, &format!("channel:{}", channel.primary_key()));
@@ -593,9 +620,60 @@ pub struct Shared {
     pub seed_switch_next: AtomicU64,
     /// Owning token of the currently in-flight candidate seed switch, if any.
     pub active_seed_switch: Mutex<Option<u64>>,
+    /// Core keys that already have a live anomaly telemetry watcher task.
+    watched_anomaly_cores: Arc<Mutex<HashSet<[u8; 32]>>>,
 }
 
 impl Shared {
+    /// Subscribes once per core key to `CoreEvent::{Conflict, VerificationError, InvalidRequest}`
+    /// and logs warnings with the core's hex key and message.
+    fn watch_core_anomalies(&self, core: &hypercore::Core) {
+        let key = *core.key();
+        if !lock(&self.watched_anomaly_cores).insert(key) {
+            return;
+        }
+        let mut events = core.events();
+        let watched = Arc::clone(&self.watched_anomaly_cores);
+        let key_hex = hex(&key);
+        tokio::spawn(async move {
+            loop {
+                match events.recv().await {
+                    Ok(hypercore::CoreEvent::Conflict { length, fork }) => {
+                        eprintln!(
+                            "hypercore anomaly [conflict] key={key_hex} length={length} fork={fork}"
+                        );
+                    }
+                    Ok(hypercore::CoreEvent::VerificationError { from, message }) => {
+                        let peer = from
+                            .as_ref()
+                            .map(|k| hex(k))
+                            .unwrap_or_else(|| "unknown".to_owned());
+                        eprintln!(
+                            "hypercore anomaly [verification-error] key={key_hex} peer={peer} message={message}"
+                        );
+                    }
+                    Ok(hypercore::CoreEvent::InvalidRequest {
+                        from,
+                        count,
+                        message,
+                    }) => {
+                        let peer = from
+                            .as_ref()
+                            .map(|k| hex(k))
+                            .unwrap_or_else(|| "unknown".to_owned());
+                        eprintln!(
+                            "hypercore anomaly [invalid-request] key={key_hex} peer={peer} count={count} message={message}"
+                        );
+                    }
+                    Ok(hypercore::CoreEvent::Close) => break,
+                    Ok(_) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            lock(&watched).remove(&key);
+        });
+    }
     /// Copies the vault and saved access keys out for the synchronous callers.
     fn refresh_from(&self, identity: &IdentityStore<ChannelHandle>) {
         let mut slot = lock(&self.vault);
@@ -1420,6 +1498,7 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
         prior_account_join: AtomicBool::new(false),
         seed_switch_next: AtomicU64::new(1),
         active_seed_switch: Mutex::new(None),
+        watched_anomaly_cores: Arc::new(Mutex::new(HashSet::new())),
     });
     let node = Arc::new(CoreNode {
         inner: shared.clone(),
@@ -1667,6 +1746,8 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
     replication
         .register_bee(&primary_scope, channel.auto().clone())
         .await;
+    shared.watch_core_anomalies(channel.auto().bootstrap.core());
+    shared.watch_core_anomalies(&channel.auto().local);
     if !is_guest {
         let mut guard = shared.identity.lock().await;
         let identity = guard.as_mut().expect("identity constructed");
@@ -1741,12 +1822,7 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
         .and_then(Value::as_str)
         .map(|text| text.to_owned());
     let dht_port = options.get("dhtPort").and_then(Value::as_u64).unwrap_or(0) as u16;
-    let relay_through = options
-        .get("relayThrough")
-        .and_then(Value::as_array)
-        .and_then(|keys| keys.first())
-        .and_then(Value::as_str)
-        .and_then(parse_hex32);
+    let relay_through = parse_relay_through_list(options.get("relayThrough"));
     let private_routing = options.get("privateRouting").is_some_and(js_truthy);
     // A relay's job (bin/relay.js): announce the complete copies this node caches, not only
     // what it published.
@@ -1773,6 +1849,7 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
         announce_cache,
         closing.clone(),
         key_pair,
+        Some(PathBuf::from(&storage_path)),
     )
     .await?;
     if channel.use_primary() {
@@ -4010,9 +4087,47 @@ impl Node for CoreNode {
         Some(Arc::clone(self.meta()))
     }
 
+    async fn flush_dht_cache(&self) {
+        self.net().flush_dht_cache().await;
+    }
+
+    async fn suspend_blob_server(&self) {
+        if let Some(blobs) = self.inner.blobs.get() {
+            blobs.suspend_server().await;
+        }
+    }
+
+    async fn resume_blob_server(&self) {
+        if let Some(blobs) = self.inner.blobs.get() {
+            blobs.resume_server().await;
+        }
+    }
+
     async fn close(&self) -> Result<(), Self::Error> {
         CoreNode::close(self).await
     }
+}
+
+fn parse_relay_through_list(value: Option<&Value>) -> Vec<[u8; 32]> {
+    let mut out = Vec::new();
+    match value {
+        Some(Value::Array(keys)) => {
+            for key in keys {
+                if let Some(parsed) = key.as_str().and_then(parse_hex32)
+                    && !out.contains(&parsed)
+                {
+                    out.push(parsed);
+                }
+            }
+        }
+        Some(Value::String(key)) => {
+            if let Some(parsed) = parse_hex32(key) {
+                out.push(parsed);
+            }
+        }
+        _ => {}
+    }
+    out
 }
 
 fn api_meta(meta: super::api::PutMeta) -> BlobPutMeta {
@@ -4400,5 +4515,19 @@ mod tests {
             .expect("search after remove");
         assert!(after_remove.is_empty());
         reopened.close().await.expect("close reopened");
+    }
+
+    #[test]
+    fn relay_through_list_parses_all_valid_unique_keys() {
+        let k1 = "11".repeat(32);
+        let k2 = "22".repeat(32);
+        let parsed =
+            parse_relay_through_list(Some(&json!([k1, "not-hex", k2, k1.to_uppercase(), 123])));
+        assert_eq!(parsed, vec![[0x11u8; 32], [0x22u8; 32]]);
+        assert_eq!(
+            parse_relay_through_list(Some(&json!(k2))),
+            vec![[0x22u8; 32]]
+        );
+        assert!(parse_relay_through_list(None).is_empty());
     }
 }

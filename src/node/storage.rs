@@ -111,6 +111,8 @@ pub struct Storage {
 impl Storage {
     /// `createStorage(ctx)`: `corestore/` under the node folder, with the cores it already holds.
     pub fn open(path: impl AsRef<Path>, worklet: bool, wal: bool) -> Result<Self, BlobsError> {
+        // Split large Hypercore replication want ranges into bounded 4096-block chunks.
+        hypercore::enable_small_wants(true);
         let path = path.as_ref().to_path_buf();
         let store = Corestore::open_with_options(
             &path.join("corestore"),
@@ -159,6 +161,46 @@ impl Storage {
     /// `blobGarbageCollectionPolicy: 1` (a full wipe with no live blobs left), else policy 2.
     pub fn compact(&self, relocate_blobs: bool) {
         let _ = self.store.store().compact(relocate_blobs);
+    }
+
+    /// Targeted range compaction for a single core's cleared half-open block span
+    /// (`data_pointer`, `[start_block, end_block)`). Converts to inclusive bounds for
+    /// `hypercore-storage`'s `compact_core_blocks` and falls back to full compaction on error.
+    pub fn compact_core_blocks(
+        &self,
+        data_pointer: u64,
+        start_block: u64,
+        end_block: u64,
+        relocate_blobs: bool,
+    ) {
+        if end_block <= start_block {
+            self.compact(relocate_blobs);
+            return;
+        }
+        let inclusive_end = end_block - 1;
+        if let Err(err) = self.store.store().compact_core_blocks(
+            data_pointer,
+            start_block,
+            inclusive_end,
+            relocate_blobs,
+        ) {
+            eprintln!(
+                "storage: compact_core_blocks(dp={data_pointer}, {start_block}..={inclusive_end}) failed, falling back to full compact: {err}"
+            );
+            if let Err(fallback_err) = self.store.store().compact(relocate_blobs) {
+                eprintln!("storage: fallback compact failed: {fallback_err}");
+            }
+        }
+    }
+
+    /// Targeted raw key-range compaction, falling back to full compaction on error.
+    pub fn compact_range(&self, start: &[u8], end: &[u8], relocate_blobs: bool) {
+        if let Err(err) = self.store.store().compact_range(start, end, relocate_blobs) {
+            eprintln!("storage: compact_range failed, falling back to full compact: {err}");
+            if let Err(fallback_err) = self.store.store().compact(relocate_blobs) {
+                eprintln!("storage: fallback compact failed: {fallback_err}");
+            }
+        }
     }
 
     /// Non-migrating read-only core stats directly from `hypercore-storage`.

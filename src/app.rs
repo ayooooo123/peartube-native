@@ -42,6 +42,55 @@ pub use crate::node::api::WorkerEvent as AppEvent;
 
 /// Longest a `suspend` waits before the peers are dropped.
 const MAX_LINGER_MS: u64 = 5_000;
+/// Bounded wall-clock teardown budget for shutdown across worker, backend, and FFI.
+pub(crate) const SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// RAII guard that notifies a `sync_channel(1)` waiter when a worker thread exits (even on panic).
+pub(crate) struct SignalOnDrop(Option<std_mpsc::SyncSender<()>>);
+
+impl SignalOnDrop {
+    pub(crate) fn new(tx: std_mpsc::SyncSender<()>) -> Self {
+        Self(Some(tx))
+    }
+}
+
+impl Drop for SignalOnDrop {
+    fn drop(&mut self) {
+        if let Some(tx) = self.0.take() {
+            let _sent = tx.try_send(()).is_ok();
+        }
+    }
+}
+
+/// Waits up to `timeout` for a thread guarded by [`SignalOnDrop`] to finish before joining;
+/// logs a warning and detaches on timeout so shutdown never hangs indefinitely.
+pub(crate) fn join_with_timeout(
+    handle: JoinHandle<()>,
+    done: Option<std_mpsc::Receiver<()>>,
+    timeout: std::time::Duration,
+    label: &str,
+) {
+    if handle.thread().id() == thread::current().id() {
+        return;
+    }
+    let finished = match done {
+        Some(rx) => match rx.recv_timeout(timeout) {
+            Ok(()) | Err(std_mpsc::RecvTimeoutError::Disconnected) => true,
+            Err(std_mpsc::RecvTimeoutError::Timeout) => false,
+        },
+        None => true,
+    };
+    if finished {
+        if let Err(err) = handle.join() {
+            eprintln!("{label}: worker thread panicked on shutdown: {err:?}");
+        }
+    } else {
+        eprintln!(
+            "{label}: thread shutdown timed out after {}s; detaching",
+            timeout.as_secs()
+        );
+    }
+}
 /// Re-check the device's address on this cadence.
 const LAN_POLL_MS: u64 = 10_000;
 /// Sample the transfer rates on this cadence, for the `update` event.
@@ -708,7 +757,7 @@ where
 
     /// Comes back from [`Self::suspend`]. The suspension thread resumed the store before this
     /// command was sent (`store.resume()`); a store that could not reopen stops the resume, as
-    /// its rejection does in `src/index.js`.
+    /// its rejection does in `src/index.js`. Order: storage -> blob/HTTP servers -> swarm -> LAN.
     pub(crate) async fn resume(&mut self, store_error: Option<String>) {
         let pending = self.suspending.take();
         self.cancel(pending);
@@ -717,31 +766,44 @@ where
             self.fatal(error);
             return;
         }
+        if let Some(node) = self.node() {
+            node.resume_blob_server().await;
+        }
+        if let Some(api) = self.api() {
+            api.resume_server().await;
+            api.resume();
+        }
         if let Some(node) = self.node()
             && let Err(error) = node.swarm().resume().await
         {
             self.fatal(error);
         }
-        if let Some(api) = self.api() {
-            api.resume();
-        }
         self.move_lan().await;
     }
 
-    /// `node.suspend()` in `src/index.js`: the swarm, then the store, unless the node is closing.
+    /// Suspends the node in mobile-safe order:
+    /// 1. Flush DHT routing-table cache to `<storage>/dht-nodes.json`
+    /// 2. Park storage FIRST so RocksDB/TinyRocks flushes and closes inside OS kill budgets
+    /// 3. Suspend blob & HTTP API servers (aborts active streams & closes idle sockets)
+    /// 4. Suspend swarm
     async fn suspend_node(&self, node: &N) {
         if node.closing() {
             return;
         }
-        if let Err(error) = node.swarm().suspend().await {
-            self.fatal(error);
-            return;
-        }
+        node.flush_dht_cache().await;
         let parked = self
             .parker
             .park(self.suspend_generation, node.store_suspension())
             .await;
         if let Err(error) = parked {
+            self.fatal(error);
+            return;
+        }
+        node.suspend_blob_server().await;
+        if let Some(api) = self.api() {
+            api.suspend().await;
+        }
+        if let Err(error) = node.swarm().suspend().await {
             self.fatal(error);
         }
     }
@@ -1321,17 +1383,40 @@ where
         self.lan_host = None;
         self.lan_error = None;
         self.lan_note = None;
+        let deadline = tokio::time::Instant::now() + SHUTDOWN_TIMEOUT;
         if let Some(cast) = cast {
-            cast.close().await;
+            let budget = deadline
+                .saturating_duration_since(tokio::time::Instant::now())
+                .min(std::time::Duration::from_secs(3));
+            if tokio::time::timeout(budget, cast.close()).await.is_err() {
+                eprintln!(
+                    "app: cast.close() timed out after {}s during shutdown",
+                    budget.as_secs()
+                );
+            }
         }
         if let Some(api) = api {
-            api.close().await;
+            let budget = deadline
+                .saturating_duration_since(tokio::time::Instant::now())
+                .min(std::time::Duration::from_secs(4));
+            if tokio::time::timeout(budget, api.close()).await.is_err() {
+                eprintln!(
+                    "app: api.close() timed out after {}s during shutdown",
+                    budget.as_secs()
+                );
+            }
         }
         let Some(node) = node else { return };
         if let Some(unlisten) = self.swarm_unlisten.take() {
             unlisten();
         }
-        let _ = node.close().await;
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if tokio::time::timeout(remaining, node.close()).await.is_err() {
+            eprintln!(
+                "app: node.close() timed out after {}s total shutdown budget",
+                SHUTDOWN_TIMEOUT.as_secs()
+            );
+        }
     }
 
     // ----------------------------------------------------------------------------------------
@@ -2570,6 +2655,7 @@ pub struct AppHost {
     suspension: Suspension,
     subscribers: Arc<Mutex<Vec<Subscriber>>>,
     thread: Mutex<Option<JoinHandle<()>>>,
+    done: Mutex<Option<std_mpsc::Receiver<()>>>,
 }
 
 impl AppHost {
@@ -2589,10 +2675,12 @@ impl AppHost {
         let parker = suspension.parker();
         let subscribers: Arc<Mutex<Vec<Subscriber>>> = Arc::new(Mutex::new(Vec::new()));
         let (ready, started) = std_mpsc::sync_channel(1);
+        let (done_tx, done_rx) = std_mpsc::sync_channel(1);
         let forwarded = subscribers.clone();
         let thread = thread::Builder::new()
             .name("peartube-app".into())
             .spawn(move || {
+                let _done = SignalOnDrop::new(done_tx);
                 let runtime = match crate::backend::runtime() {
                     Ok(runtime) => {
                         let _ = ready.send(Ok(()));
@@ -2661,6 +2749,7 @@ impl AppHost {
             suspension,
             subscribers,
             thread: Mutex::new(Some(thread)),
+            done: Mutex::new(Some(done_rx)),
         })
     }
 
@@ -2711,14 +2800,15 @@ impl AppHost {
     }
 
     /// Resumes a suspended store first (as `close()` does), so a loop blocked in a store access
-    /// reaches the shutdown.
+    /// reaches the shutdown. Bounded by [`SHUTDOWN_TIMEOUT`] so a stalled thread never hangs.
     pub fn shutdown(&self) {
-        self.suspension.release();
+        let deadline = std::time::Instant::now() + SHUTDOWN_TIMEOUT;
+        self.suspension.release_with_timeout(SHUTDOWN_TIMEOUT);
         let _ = self.commands.send(Command::Shutdown);
-        if let Some(handle) = lock(&self.thread).take()
-            && handle.thread().id() != thread::current().id()
-        {
-            let _ = handle.join();
+        if let Some(handle) = lock(&self.thread).take() {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            let done = lock(&self.done).take();
+            join_with_timeout(handle, done, remaining, "app");
         }
     }
 }
@@ -4159,5 +4249,42 @@ mod suspend_tests {
             "keepCurrentStorage must not create or reopen a trimmed sibling store directory"
         );
         host.shutdown();
+    }
+
+    #[test]
+    fn join_with_timeout_joins_fast_thread_and_detaches_stalled_thread() {
+        let (tx, rx) = std_mpsc::sync_channel(1);
+        let fast = thread::spawn(move || {
+            let _done = SignalOnDrop::new(tx);
+        });
+        let start = std::time::Instant::now();
+        join_with_timeout(
+            fast,
+            Some(rx),
+            std::time::Duration::from_secs(2),
+            "test-fast",
+        );
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
+
+        let (tx, rx) = std_mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std_mpsc::sync_channel::<()>(1);
+        let stalled = thread::spawn(move || {
+            let _done = SignalOnDrop::new(tx);
+            let _released = release_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .is_ok();
+        });
+        let start = std::time::Instant::now();
+        join_with_timeout(
+            stalled,
+            Some(rx),
+            std::time::Duration::from_millis(50),
+            "test-stalled",
+        );
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(1),
+            "timed join must return promptly when thread stalls"
+        );
+        let _sent = release_tx.send(()).is_ok();
     }
 }

@@ -10,6 +10,7 @@ use std::convert::Infallible;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -413,11 +414,32 @@ pub struct Options {
     pub external: Option<Arc<crate::external::ExternalHost>>,
 }
 
+enum ServerControl {
+    Suspend(oneshot::Sender<()>),
+    Resume(oneshot::Sender<()>),
+    Shutdown,
+}
+
+fn bind_reusable(addr: SocketAddr) -> io::Result<TcpListener> {
+    let domain = if addr.is_ipv4() {
+        socket2::Domain::IPV4
+    } else {
+        socket2::Domain::IPV6
+    };
+    let socket = socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
+    socket.set_reuse_address(true)?;
+    socket.set_nonblocking(true)?;
+    socket.bind(&addr.into())?;
+    socket.listen(1024)?;
+    TcpListener::from_std(socket.into())
+}
+
 /// A running API server: its address, its event subscribers and its accept task.
 pub struct ApiServer {
     addr: SocketAddr,
     sse: Arc<Mutex<Vec<mpsc::Sender<Bytes>>>>,
-    shutdown: Option<oneshot::Sender<()>>,
+    suspended: Arc<AtomicBool>,
+    control: mpsc::UnboundedSender<ServerControl>,
     accept: tokio::task::JoinHandle<()>,
 }
 
@@ -431,18 +453,53 @@ impl ApiServer {
         self.addr
     }
 
+    pub fn is_suspended(&self) -> bool {
+        self.suspended.load(Ordering::Acquire)
+    }
+
     /// `srv.notify(event)`: one `data: {"event":…}` frame to every open `/v1/events` client.
     pub fn notify(&self, event: &str) {
         broadcast(&self.sse, event);
     }
 
-    pub async fn close(mut self) {
-        if let Some(shutdown) = self.shutdown.take() {
-            let _ = shutdown.send(());
+    /// Suspends the HTTP listener, closes SSE clients, and aborts all active/idle connections.
+    ///
+    /// Returns an owned `'static` future so callers holding a mutex around `ApiServer` can
+    /// drop the lock before awaiting.
+    pub fn suspend(&self) -> impl std::future::Future<Output = ()> + Send + 'static + use<> {
+        let control = self.control.clone();
+        async move {
+            let (tx, rx) = oneshot::channel();
+            if control.send(ServerControl::Suspend(tx)).is_ok()
+                && tokio::time::timeout(Duration::from_secs(2), rx)
+                    .await
+                    .is_err()
+            {
+                eprintln!("http: ApiServer::suspend timed out waiting for listener ack");
+            }
         }
+    }
+
+    /// Resumes the HTTP listener on its original address after [`Self::suspend`].
+    pub fn resume(&self) -> impl std::future::Future<Output = ()> + Send + 'static + use<> {
+        let control = self.control.clone();
+        async move {
+            let (tx, rx) = oneshot::channel();
+            if control.send(ServerControl::Resume(tx)).is_ok()
+                && tokio::time::timeout(Duration::from_secs(2), rx)
+                    .await
+                    .is_err()
+            {
+                eprintln!("http: ApiServer::resume timed out waiting for listener ack");
+            }
+        }
+    }
+
+    pub async fn close(self) {
+        let _sent = self.control.send(ServerControl::Shutdown).is_ok();
         self.accept.abort();
         let _ = self.accept.await;
-        let mut clients = self.sse.lock().unwrap();
+        let mut clients = self.sse.lock().unwrap_or_else(|e| e.into_inner());
         for client in clients.drain(..) {
             let _ = client.try_send(Bytes::new());
         }
@@ -654,13 +711,55 @@ impl<N: Node> Api<N> {
         let api = self;
         let handshake = Arc::new(handshake);
         let sse = Arc::clone(&api.sse);
-        let (shutdown, mut stop) = oneshot::channel::<()>();
+        let suspended_flag = Arc::new(AtomicBool::new(false));
+        let suspended_loop = Arc::clone(&suspended_flag);
+        let (control, mut control_rx) = mpsc::unbounded_channel::<ServerControl>();
         let accept = tokio::spawn(async move {
+            let mut listener = Some(listener);
+            let mut suspended = false;
             let mut connections = JoinSet::new();
             loop {
                 tokio::select! {
-                    _ = &mut stop => break,
-                    accepted = listener.accept() => {
+                    cmd = control_rx.recv() => match cmd {
+                        None | Some(ServerControl::Shutdown) => break,
+                        Some(ServerControl::Suspend(ack)) => {
+                            if !suspended {
+                                suspended = true;
+                                suspended_loop.store(true, Ordering::Release);
+                                listener = None;
+                                {
+                                    let mut clients = api.sse.lock().unwrap_or_else(|e| e.into_inner());
+                                    for client in clients.drain(..) {
+                                        let _sent = client.try_send(Bytes::new()).is_ok();
+                                    }
+                                }
+                                connections.abort_all();
+                                while connections.join_next().await.is_some() {}
+                            }
+                            let _sent = ack.send(()).is_ok();
+                        }
+                        Some(ServerControl::Resume(ack)) => {
+                            if suspended {
+                                match bind_reusable(addr) {
+                                    Ok(rebound) => {
+                                        listener = Some(rebound);
+                                        suspended = false;
+                                        suspended_loop.store(false, Ordering::Release);
+                                    }
+                                    Err(err) => {
+                                        eprintln!("http: failed to rebind {addr} on resume: {err}");
+                                    }
+                                }
+                            }
+                            let _sent = ack.send(()).is_ok();
+                        }
+                    },
+                    accepted = async {
+                        match listener.as_ref() {
+                            Some(listener) => listener.accept().await,
+                            None => std::future::pending().await,
+                        }
+                    }, if !suspended && listener.is_some() => {
                         let Ok((stream, remote)) = accepted else { continue };
                         let _ = stream.set_nodelay(true);
                         let api = Arc::clone(&api);
@@ -686,7 +785,8 @@ impl<N: Node> Api<N> {
         Ok(ApiServer {
             addr,
             sse,
-            shutdown: Some(shutdown),
+            suspended: suspended_flag,
+            control,
             accept,
         })
     }
@@ -4054,5 +4154,35 @@ mod discover_route_tests {
         assert!(is_owner_path("/v1/discover/feed"));
         assert!(is_owner_path("/v1/discover/browse"));
         assert!(is_owner_path("/v1/discover/thumb/0123456789abcdef0123"));
+    }
+
+    #[tokio::test]
+    async fn api_server_suspend_closes_listener_and_resume_rebinds() {
+        let api = Arc::new(Api::<crate::node::core::CoreNode>::new(Options::default()));
+        let server = api
+            .serve(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .expect("bind api server");
+        let addr = server.addr();
+
+        // Active connection before suspend succeeds.
+        assert!(TcpStream::connect(addr).await.is_ok());
+        assert!(!server.is_suspended());
+
+        server.suspend().await;
+        assert!(server.is_suspended());
+        // Listener is dropped while suspended.
+        assert!(TcpStream::connect(addr).await.is_err());
+
+        // Double suspend is idempotent.
+        server.suspend().await;
+        assert!(server.is_suspended());
+
+        server.resume().await;
+        assert!(!server.is_suspended());
+        // Rebound on the same loopback address.
+        assert!(TcpStream::connect(addr).await.is_ok());
+
+        server.close().await;
     }
 }

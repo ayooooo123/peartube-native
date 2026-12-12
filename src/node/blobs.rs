@@ -270,6 +270,17 @@ pub trait BlobHost: Send + Sync {
     fn free_bytes(&self) -> Option<u64>;
     fn flush(&self) -> SendFuture<'_, ()>;
     fn compact(&self, policy: Compact) -> SendFuture<'_, ()>;
+    /// Targeted range compaction for a single core's cleared block span.
+    /// Defaults to [`Self::compact`] for hosts that do not expose range compaction.
+    fn compact_core_blocks(
+        &self,
+        _data_pointer: u64,
+        _start_block: u64,
+        _end_block: u64,
+        policy: Compact,
+    ) -> SendFuture<'_, ()> {
+        self.compact(policy)
+    }
     /// Registers an owned video core's discovery key under the primary channel scope.
     fn register_owned_disc(&self, _disc: [u8; 32]) {}
     /// Registers a live slot/channel core under the primary channel scope.
@@ -613,6 +624,18 @@ pub struct CopyMember {
     pub blob: Blob,
 }
 
+enum BlobServerState {
+    Running {
+        server: Arc<BlobServer>,
+        addr: SocketAddr,
+        window_bytes: u64,
+    },
+    Suspended {
+        addr: SocketAddr,
+        window_bytes: u64,
+    },
+}
+
 struct Inner<C: ChannelView, S: ContentSwarm, H: BlobHost> {
     store: Corestore,
     storage: PathBuf,
@@ -654,7 +677,7 @@ struct Inner<C: ChannelView, S: ContentSwarm, H: BlobHost> {
     pending_gc: AtomicBool,
     lru_pending: AtomicBool,
     last_http_view_at: AtomicU64,
-    server_stop: tokio::sync::Mutex<Option<Arc<BlobServer>>>,
+    server_stop: tokio::sync::Mutex<Option<BlobServerState>>,
 }
 
 /// Per-video blob cores, ingest, encryption and the download cache.
@@ -2262,7 +2285,8 @@ where
             loop {
                 let event = match events.recv().await {
                     Ok(event) => event,
-                    Err(_) => break,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 };
                 match event {
                     CoreEvent::Download {
@@ -2295,6 +2319,43 @@ where
                             listener.length(),
                             listener.byte_length(),
                             blocks,
+                        );
+                    }
+                    CoreEvent::Conflict { length, fork } => {
+                        eprintln!(
+                            "hypercore anomaly [conflict] key={} length={} fork={}",
+                            hex(&key),
+                            length,
+                            fork
+                        );
+                    }
+                    CoreEvent::VerificationError { from, message } => {
+                        let peer = from
+                            .as_ref()
+                            .map(|k| hex(k))
+                            .unwrap_or_else(|| "unknown".to_owned());
+                        eprintln!(
+                            "hypercore anomaly [verification-error] key={} peer={} message={}",
+                            hex(&key),
+                            peer,
+                            message
+                        );
+                    }
+                    CoreEvent::InvalidRequest {
+                        from,
+                        count,
+                        message,
+                    } => {
+                        let peer = from
+                            .as_ref()
+                            .map(|k| hex(k))
+                            .unwrap_or_else(|| "unknown".to_owned());
+                        eprintln!(
+                            "hypercore anomaly [invalid-request] key={} peer={} count={} message={}",
+                            hex(&key),
+                            peer,
+                            count,
+                            message
                         );
                     }
                     CoreEvent::Close => break,
@@ -2655,6 +2716,17 @@ where
 
     /// `gcStorage`: flush, compact and report what the database gave back.
     pub async fn gc_storage(&self, full: bool, streaming: bool) -> StorageGc {
+        self.gc_storage_ranges(&[], full, streaming).await
+    }
+
+    /// Flushes and compacts either targeted `(data_pointer, start_block, end_block)` ranges
+    /// or the full column family (when `full` is true or `ranges` has no valid span).
+    async fn gc_storage_ranges(
+        &self,
+        ranges: &[(u64, u64, u64)],
+        full: bool,
+        streaming: bool,
+    ) -> StorageGc {
         let _queue = self.inner.gc_queue.lock().await;
         if self.inner.host.closing() {
             return StorageGc {
@@ -2677,14 +2749,33 @@ where
                     .slots
                     .iter()
                     .any(|s| self.local_blocks(&s.key) > 0);
-            self.inner
-                .host
-                .compact(Compact {
-                    full,
-                    streaming,
-                    has_local_blobs,
-                })
-                .await;
+            let policy = Compact {
+                full,
+                streaming,
+                has_local_blobs,
+            };
+            let targeted: Vec<(u64, u64, u64)> = if full {
+                Vec::new()
+            } else {
+                ranges
+                    .iter()
+                    .copied()
+                    .filter(|&(_, start, end)| end > start)
+                    .collect()
+            };
+            if !targeted.is_empty() {
+                for (data_pointer, start_block, end_block) in targeted {
+                    if self.inner.host.closing() {
+                        break;
+                    }
+                    self.inner
+                        .host
+                        .compact_core_blocks(data_pointer, start_block, end_block, policy)
+                        .await;
+                }
+            } else {
+                self.inner.host.compact(policy).await;
+            }
         }
         let after = self.inner.host.db_disk_bytes();
         StorageGc {
@@ -2774,10 +2865,16 @@ where
                 entry.session.close();
             }
             let victim = self.open_key(key, true).await?;
+            let dp = victim.core().storage().data_pointer();
+            let len = victim.length();
             self.inner.store.purge(victim.discovery_key()).await?;
             victim.close();
             self.purge_beacon(&key);
-            self.gc_storage(false, false).await;
+            if len > 0 {
+                self.gc_storage_ranges(&[(dp, 0, len)], false, false).await;
+            } else {
+                self.gc_storage(false, false).await;
+            }
             return Ok(());
         }
         if !self.inner.slot_set.contains(&key) || entry.blob.block_length == 0 {
@@ -2800,8 +2897,10 @@ where
             .length()
             .min(entry.blob.block_offset + entry.blob.block_length);
         if end > entry.blob.block_offset {
+            let dp = slot.core().storage().data_pointer();
             slot.clear(entry.blob.block_offset, end).await?;
-            self.gc_storage(false, false).await;
+            self.gc_storage_ranges(&[(dp, entry.blob.block_offset, end)], false, false)
+                .await;
         }
         Ok(())
     }
@@ -2837,6 +2936,8 @@ where
                 .min(playhead.saturating_sub(keep_blocks)),
         );
         let mut cleared = 0u64;
+        let mut cleared_ranges: Vec<(u64, u64, u64)> = Vec::new();
+        let data_pointer = session.core().storage().data_pointer();
         if let Some(ahead) = opts.keep_ahead_bytes {
             let start = head_guard.max(playhead.saturating_add(ahead.div_ceil(bs)));
             let end = tail_guard.min(session.length());
@@ -2844,6 +2945,7 @@ where
                 let blocks = session.count_local(start, end);
                 if blocks > 0 && session.clear(start, end).await.is_ok() {
                     cleared += blocks;
+                    cleared_ranges.push((data_pointer, start, end));
                 }
             }
         }
@@ -2861,17 +2963,27 @@ where
         } else {
             hint
         };
+        let mut behind_range: Option<(u64, u64)> = None;
         while start < clear_to
             && !self.inner.host.closing()
             && opts.max_bytes.is_none_or(|max| cleared * bs < max)
         {
             let end = clear_to.min(start + max_blocks);
             let blocks = session.count_local(start, end);
-            if blocks > 0 && session.clear(start, end).await.is_err() {
-                break;
+            if blocks > 0 {
+                if session.clear(start, end).await.is_err() {
+                    break;
+                }
+                behind_range = Some(match behind_range {
+                    Some((s, e)) => (s.min(start), e.max(end)),
+                    None => (start, end),
+                });
             }
             cleared += blocks;
             start = end;
+        }
+        if let Some((s, e)) = behind_range {
+            cleared_ranges.push((data_pointer, s, e));
         }
         lock(&self.inner.evicted_to).insert(*key, start.min(clear_to));
         if cleared == 0 {
@@ -2884,7 +2996,9 @@ where
             session.byte_length(),
             self.local_blocks(key),
         );
-        self.gc_storage(false, true).await.reclaimed_bytes
+        self.gc_storage_ranges(&cleared_ranges, false, true)
+            .await
+            .reclaimed_bytes
     }
 
     fn disk_below_reserve(&self) -> bool {
@@ -2959,7 +3073,7 @@ where
 
     /// `clearBlobHex`: closes the session, clears every block and fixes the ledger.
     pub async fn clear_blob_hex(&self, key: &[u8; 32]) -> u64 {
-        self.clear_blob_hex_guarded(key, None, false, 0).await
+        self.clear_blob_hex_guarded(key, None, false, 0).await.0
     }
 
     async fn clear_blob_hex_guarded(
@@ -2968,14 +3082,14 @@ where
         keep_blobs_hex: Option<[u8; 32]>,
         check_active: bool,
         max_touch_seq: u64,
-    ) -> u64 {
+    ) -> (u64, Option<(u64, u64, u64)>) {
         if self.inner.host.closing()
             || self.is_owned_blob(key)
             || self.is_held(key)
             || Some(*key) == keep_blobs_hex
             || lock(&self.inner.pending_keep).contains(key)
         {
-            return 0;
+            return (0, None);
         }
         let _gate = self.hex_gate(*key).lock_owned().await;
         if self.inner.host.closing()
@@ -2985,7 +3099,7 @@ where
             || Some(*key) == keep_blobs_hex
             || lock(&self.inner.pending_keep).contains(key)
         {
-            return 0;
+            return (0, None);
         }
         if max_touch_seq > 0 {
             let seq = lock(&self.inner.ledger)
@@ -2994,11 +3108,11 @@ where
                 .map(|(_, seq)| *seq)
                 .unwrap_or(0);
             if seq > max_touch_seq {
-                return 0;
+                return (0, None);
             }
         }
         if check_active && (self.combined_stream_state().1.contains(key) || self.is_warming(key)) {
-            return 0;
+            return (0, None);
         }
         let is_slot = self.inner.slot_set.contains(key);
         if !is_slot {
@@ -3014,17 +3128,17 @@ where
                 hints: false,
             };
             let Ok(infos) = self.inner.store.store().get_infos(&[disc], info_opts) else {
-                return 0;
+                return (0, None);
             };
             let Some(info) = infos.into_iter().next().flatten() else {
                 self.prune_stale_cache_entry(key);
-                return 0;
+                return (0, None);
             };
             if info.core.version >= STORE_VERSION
                 && info.head.as_ref().is_none_or(|h| h.length == 0)
             {
                 self.prune_stale_cache_entry(key);
-                return 0;
+                return (0, None);
             }
         }
         let core = if is_slot {
@@ -3032,12 +3146,15 @@ where
         } else {
             self.open_key(*key, true).await.ok().map(Arc::new)
         };
-        let Some(core) = core else { return 0 };
+        let Some(core) = core else { return (0, None) };
+        let dp = core.core().storage().data_pointer();
+        let len = core.length();
         let result = self.clear_open_core(key, &core, is_slot).await;
         if !is_slot {
             core.close();
         }
-        result
+        let range = (result > 0 && len > 0).then_some((dp, 0, len));
+        (result, range)
     }
 
     async fn clear_open_core(&self, key: &[u8; 32], core: &Arc<Session>, is_slot: bool) -> u64 {
@@ -3156,15 +3273,19 @@ where
         let pass_touch_seq = lock(&self.inner.ledger).next_use_seq;
         let victims = self.collect_ceiling_victims(playing, &streaming);
         let mut evicted = 0u64;
+        let mut evicted_ranges: Vec<(u64, u64, u64)> = Vec::new();
         for key in victims {
             if (total <= target && evicted >= need_to_free) || self.inner.host.closing() {
                 break;
             }
-            let freed = self
+            let (freed, range) = self
                 .clear_blob_hex_guarded(&key, playing, true, pass_touch_seq)
                 .await;
             if freed > 0 {
                 evicted += freed;
+                if let Some(range) = range {
+                    evicted_ranges.push(range);
+                }
                 total = total.saturating_sub(freed);
                 if !self.inner.slot_set.contains(&key) {
                     self.inner.swarm.leave(key);
@@ -3198,7 +3319,7 @@ where
             if should_defer_streaming_gc(is_streaming, disk_critical, disk_now, limit) {
                 self.inner.pending_gc.store(true, Ordering::Release);
             } else {
-                self.gc_storage(false, false).await;
+                self.gc_storage_ranges(&evicted_ranges, false, false).await;
             }
             self.inner.host.update();
         }
@@ -3554,14 +3675,13 @@ where
             cleared = self.entry_cached_bytes(Some(&core), &entry).await;
             if cleared > 0 && entry.blob.block_length > 0 && core.length() > entry.blob.block_offset
             {
+                let data_pointer = core.core().storage().data_pointer();
+                let clear_start = entry.blob.block_offset;
+                let clear_end = core
+                    .length()
+                    .min(entry.blob.block_offset + entry.blob.block_length);
                 lock(&self.inner.clearing_hex).insert(blobs);
-                let clear_res = core
-                    .clear(
-                        entry.blob.block_offset,
-                        core.length()
-                            .min(entry.blob.block_offset + entry.blob.block_length),
-                    )
-                    .await;
+                let clear_res = core.clear(clear_start, clear_end).await;
                 lock(&self.inner.clearing_hex).remove(&blobs);
                 clear_res?;
                 if is_slot {
@@ -3573,7 +3693,10 @@ where
                     0
                 };
                 self.record_cached(blobs, core.length(), core.byte_length(), remaining);
-                reclaimed = self.gc_storage(false, false).await.reclaimed_bytes;
+                reclaimed = self
+                    .gc_storage_ranges(&[(data_pointer, clear_start, clear_end)], false, false)
+                    .await
+                    .reclaimed_bytes;
                 self.inner.host.update();
             }
         }
@@ -4415,20 +4538,23 @@ where
         }
     }
 
+    fn make_resolve(&self) -> Resolve {
+        let weak: Weak<Inner<C, S, H>> = Arc::downgrade(&self.inner);
+        Arc::new(move |key: [u8; 32]| {
+            let weak = weak.clone();
+            Box::pin(async move {
+                let inner = weak.upgrade()?;
+                Blobs::from_inner(inner).resolve_http(key).await
+            }) as ResolveFuture
+        })
+    }
+
     /// `startServer`: the Range server whose stream progress drives the ceiling.
     pub async fn start_server(
         &self,
         addr: SocketAddr,
         window_bytes: u64,
     ) -> Result<SocketAddr, BlobsError> {
-        let weak: Weak<Inner<C, S, H>> = Arc::downgrade(&self.inner);
-        let resolve: Resolve = Arc::new(move |key: [u8; 32]| {
-            let weak = weak.clone();
-            Box::pin(async move {
-                let inner = weak.upgrade()?;
-                Blobs::from_inner(inner).resolve_http(key).await
-            }) as ResolveFuture
-        });
         let server = BlobServer::bind(
             addr,
             ServerOptions {
@@ -4436,7 +4562,7 @@ where
                 window_bytes,
                 ..ServerOptions::default()
             },
-            resolve,
+            self.make_resolve(),
         )
         .await
         .map_err(BlobsError::Io)?;
@@ -4444,8 +4570,99 @@ where
         let server = Arc::new(server);
         *lock(&self.inner.streams) =
             Some(Arc::new(ServerStreams(server.clone())) as Arc<dyn BlobStreams>);
-        *self.inner.server_stop.lock().await = Some(server);
+        *self.inner.server_stop.lock().await = Some(BlobServerState::Running {
+            server,
+            addr: local,
+            window_bytes,
+        });
         Ok(local)
+    }
+
+    /// Suspends the blob HTTP server and aborts active streams/warm ranges so mobile
+    /// backgrounding leaves no open listening sockets or active/idle TCP connections.
+    pub async fn suspend_server(&self) {
+        let ranges = std::mem::take(&mut lock(&self.inner.warm).ranges);
+        for (_, bags) in ranges {
+            destroy_bags(&bags);
+        }
+        if let Some(media) = lock(&self.inner.media_streams).clone() {
+            media.abort_streams(None, None);
+        }
+        let mut slot = self.inner.server_stop.lock().await;
+        if !matches!(*slot, Some(BlobServerState::Running { .. })) {
+            return;
+        }
+        if let Some(BlobServerState::Running {
+            server,
+            addr,
+            window_bytes,
+        }) = slot.take()
+        {
+            // Drop `ServerStreams` first so `Arc::try_unwrap` closes the listener and all sockets.
+            lock(&self.inner.streams).take();
+            match Arc::try_unwrap(server) {
+                Ok(server) => server.close().await,
+                Err(server) => server.abort_streams(None, None),
+            }
+            *slot = Some(BlobServerState::Suspended { addr, window_bytes });
+        }
+    }
+
+    /// Resumes a previously suspended blob HTTP server, rebinding its prior loopback address.
+    pub async fn resume_server(&self) {
+        let mut slot = self.inner.server_stop.lock().await;
+        if !matches!(*slot, Some(BlobServerState::Suspended { .. })) {
+            return;
+        }
+        let Some(BlobServerState::Suspended { addr, window_bytes }) = slot.take() else {
+            return;
+        };
+        let resolve = self.make_resolve();
+        let bound = match BlobServer::bind(
+            addr,
+            ServerOptions {
+                token: None,
+                window_bytes,
+                ..ServerOptions::default()
+            },
+            resolve.clone(),
+        )
+        .await
+        {
+            Ok(server) => Ok(server),
+            Err(err) => {
+                eprintln!(
+                    "blobs: failed to rebind blob server on {addr} after resume ({err}); falling back to ephemeral port"
+                );
+                BlobServer::bind(
+                    SocketAddr::new(addr.ip(), 0),
+                    ServerOptions {
+                        token: None,
+                        window_bytes,
+                        ..ServerOptions::default()
+                    },
+                    resolve,
+                )
+                .await
+            }
+        };
+        match bound {
+            Ok(server) => {
+                let local = server.local_addr();
+                let server = Arc::new(server);
+                *lock(&self.inner.streams) =
+                    Some(Arc::new(ServerStreams(server.clone())) as Arc<dyn BlobStreams>);
+                *slot = Some(BlobServerState::Running {
+                    server,
+                    addr: local,
+                    window_bytes,
+                });
+            }
+            Err(err) => {
+                eprintln!("blobs: failed to resume blob server: {err}");
+                *slot = Some(BlobServerState::Suspended { addr, window_bytes });
+            }
+        }
     }
 
     /// Stops the Range server, if this store started one.
@@ -4454,8 +4671,8 @@ where
         if let Some(media) = lock(&self.inner.media_streams).take() {
             media.abort_streams(None, None);
         }
-        let server = self.inner.server_stop.lock().await.take();
-        if let Some(server) = server {
+        let state = self.inner.server_stop.lock().await.take();
+        if let Some(BlobServerState::Running { server, .. }) = state {
             match Arc::try_unwrap(server) {
                 Ok(server) => server.close().await,
                 Err(server) => server.abort_streams(None, None),
