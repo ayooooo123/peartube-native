@@ -484,7 +484,6 @@ fn title_tokens_and_parts(raw: &str) -> (Vec<String>, Vec<String>) {
         .replace('♭', " flat ");
     let cleaned = normalized_keys.to_lowercase();
     let mut out = Vec::new();
-    let mut seen = HashSet::new();
     let mut parts = Vec::new();
     let all_tokens: Vec<&str> = cleaned
         .split(|c: char| !c.is_alphanumeric())
@@ -514,21 +513,18 @@ fn title_tokens_and_parts(raw: &str) -> (Vec<String>, Vec<String>) {
         if !is_part && TITLE_NOISE.contains(&tok) {
             continue;
         }
-        // Keep all non-noise alphanumeric tokens (including single-letter keys and initials)
-        // so distinguishing single letters such as E vs B in musical keys never disappear.
+        // Keep all non-noise alphanumeric tokens with multiplicity (including single-letter
+        // keys and repeated words) so distinguishing tokens such as "Piano" in
+        // "Piano Man - Piano Version" or E vs B in musical keys never disappear.
         if is_part {
             parts.push(tok.to_owned());
         }
-        if seen.insert(tok.to_owned()) {
-            out.push(tok.to_owned());
-        }
+        out.push(tok.to_owned());
     }
     if out.is_empty() {
         // Preserve exact standalone single-letter or noise-only titles such as "A", "i", or "The".
         for &tok in &all_tokens {
-            if seen.insert(tok.to_owned()) {
-                out.push(tok.to_owned());
-            }
+            out.push(tok.to_owned());
         }
     }
     (out, parts)
@@ -558,13 +554,34 @@ fn matches_core_credits(
     true
 }
 
+fn split_atomic_title_segments(raw: &str) -> Vec<String> {
+    let mut segs = vec![raw.to_owned()];
+    for sep in [" - ", " – ", " — ", " | ", ": "] {
+        let mut next = Vec::new();
+        for seg in segs {
+            for part in seg.split(sep) {
+                let p = part.trim();
+                if !p.is_empty() {
+                    next.push(p.to_owned());
+                }
+            }
+        }
+        segs = next;
+    }
+    segs
+}
+
 fn infer_artist_from_title(
     cand_title: &str,
     target_artist_id: &str,
     core_target_segs: &[String],
 ) -> String {
     let cleaned_title = strip_edition_parens(cand_title);
-    let side_matches = |side: &str| -> bool {
+    let atomic_segs = split_atomic_title_segments(&cleaned_title);
+    if atomic_segs.len() < 2 {
+        return String::new();
+    }
+    let seg_matches = |side: &str| -> bool {
         let side_id = normalize_artist_identity(side);
         if !target_artist_id.is_empty()
             && (side_id == target_artist_id
@@ -575,14 +592,9 @@ fn infer_artist_from_title(
         let segs = split_artist_segments(&side.to_lowercase(), false, true);
         matches_core_credits(&segs, core_target_segs, false)
     };
-    for sep in [" - ", " – ", " — ", " | ", ": "] {
-        if let Some((left, right)) = cleaned_title.split_once(sep) {
-            if side_matches(left) {
-                return left.trim().to_owned();
-            }
-            if side_matches(right) {
-                return right.trim().to_owned();
-            }
+    for seg in &atomic_segs {
+        if seg_matches(seg) {
+            return seg.clone();
         }
     }
     String::new()
@@ -867,33 +879,13 @@ pub fn is_strong_track_match(
     if target_t_tokens.is_empty() {
         return false;
     }
-    let (cand_t_tokens_vec, raw_cand_parts) = title_tokens_and_parts(&stripped_c_title);
-    let target_set: HashSet<&str> = target_t_tokens.iter().map(String::as_str).collect();
-    let cand_t_tokens: HashSet<String> = cand_t_tokens_vec.into_iter().collect();
-    if cand_t_tokens.is_empty() {
+    let (cand_t_tokens, raw_cand_parts) = title_tokens_and_parts(&stripped_c_title);
+    if cand_t_tokens.is_empty() || target_parts != raw_cand_parts {
         return false;
     }
-
-    if target_parts != raw_cand_parts {
-        return false;
-    }
-
-    let hits = target_t_tokens
-        .iter()
-        .filter(|t| cand_t_tokens.contains(*t))
-        .count();
-    if hits < target_t_tokens.len() {
-        return false;
-    }
-
-    // After edition cleanup and artist-prefix removal, reject any extra meaningful
-    // title token (e.g. "One More Time - Piano Version") so unparenthesized variants
-    // never substitute for the requested recording.
-    let extra_title_tokens = cand_t_tokens
-        .iter()
-        .filter(|t| !target_set.contains(t.as_str()))
-        .count();
-    extra_title_tokens == 0
+    // Compare meaningful title tokens directly with multiplicity so repeated words
+    // (e.g. "Piano Man - Piano Version") or extra unparenthesized qualifiers never match.
+    target_t_tokens == cand_t_tokens
 }
 
 fn extract_ytm_artist_from_runs(runs: &[Value]) -> String {
@@ -2286,6 +2278,22 @@ mod tests {
             "Years - King - Years",
             215,
             215,
+        ));
+        assert!(!is_strong_track_match(
+            "Years & Years",
+            "Years of Love",
+            "",
+            "Years of Love - Years & Love - Love & Years",
+            215,
+            215,
+        ));
+        assert!(!is_strong_track_match(
+            "Billy Joel",
+            "Piano Man",
+            "Billy Joel",
+            "Piano Man - Piano Version",
+            339,
+            339,
         ));
         assert!(is_strong_track_match(
             "Years & Years",
