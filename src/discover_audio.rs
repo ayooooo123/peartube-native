@@ -15,7 +15,7 @@ use hyper::Method;
 use serde_json::{Value, json};
 
 use crate::discover_platforms::{
-    YoutubePlayerOptions, fetch_youtube_innertube_player_with_opts, is_youtube_video_id,
+    YoutubePlayerOptions, fetch_youtube_innertube_player_for_audio, is_youtube_video_id,
 };
 use crate::discover_video::{DiscoverVideo, pick_preferred_audio, value_as_u64};
 use crate::external::http_client::{HttpFetchOptions, RequestBody, http_fetch_bytes};
@@ -515,10 +515,18 @@ pub fn is_strong_track_match(
         &primary_artist
     });
     if !artist_tokens.is_empty() {
-        let cand_all: HashSet<String> = meaningful_tokens(&cand_low).into_iter().collect();
+        // Verify target artist against the candidate's artist metadata when present so a
+        // third-party performer uploading "Target Artist - Song" cannot pass as the original.
+        let artist_haystack = if cand_artist.trim().is_empty() {
+            cand_low.as_str()
+        } else {
+            cand_artist.trim()
+        };
+        let cand_artist_tokens: HashSet<String> =
+            meaningful_tokens(artist_haystack).into_iter().collect();
         let hits = artist_tokens
             .iter()
-            .filter(|t| cand_all.contains(*t))
+            .filter(|t| cand_artist_tokens.contains(*t))
             .count();
         let required = if artist_tokens.len() <= 3 {
             artist_tokens.len()
@@ -758,26 +766,34 @@ fn pick_youtube_audio_stream_from_player(
     let fallback_dur_ms = value_as_u64(player_data.pointer("/videoDetails/lengthSeconds"))
         .unwrap_or(0)
         .saturating_mul(1000);
-    if let Some((stream_url, dur_ms, content_type, content_length)) =
-        pick_best_youtube_audio_format(formats, prefer_webm)
-    {
-        return Some(ResolvedAudio {
-            source: AudioSource::YouTube,
-            stream_url,
-            watch_url: format!("https://www.youtube.com/watch?v={vid}"),
-            video_id: vid.to_owned(),
-            duration_ms: if dur_ms > 0 { dur_ms } else { fallback_dur_ms },
-            user_agent: ua,
-            content_type,
-            content_length,
-            is_hls: false,
-        });
-    }
     let hls_url = player_data
         .pointer("/streamingData/hlsManifestUrl")
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|u| u.starts_with("https://") || u.starts_with("http://"))?;
+        .filter(|u| u.starts_with("https://") || u.starts_with("http://"));
+
+    if let Some((stream_url, dur_ms, content_type, content_length)) =
+        pick_best_youtube_audio_format(formats, prefer_webm)
+    {
+        // When a client cannot play WebM (`prefer_webm == false`, e.g. Safari/AVFoundation),
+        // prefer an available HLS manifest over falling back to unplayable WebM audio.
+        let prefer_hls_over_webm =
+            !prefer_webm && content_type == "audio/webm" && hls_url.is_some();
+        if !prefer_hls_over_webm {
+            return Some(ResolvedAudio {
+                source: AudioSource::YouTube,
+                stream_url,
+                watch_url: format!("https://www.youtube.com/watch?v={vid}"),
+                video_id: vid.to_owned(),
+                duration_ms: if dur_ms > 0 { dur_ms } else { fallback_dur_ms },
+                user_agent: ua,
+                content_type,
+                content_length,
+                is_hls: false,
+            });
+        }
+    }
+    let hls_url = hls_url?;
     Some(ResolvedAudio {
         source: AudioSource::YouTube,
         stream_url: hls_url.to_owned(),
@@ -797,7 +813,7 @@ async fn resolve_youtube_direct(
     prefer_webm: bool,
 ) -> Option<ResolvedAudio> {
     let cfg = video.config();
-    match fetch_youtube_innertube_player_with_opts(
+    match fetch_youtube_innertube_player_for_audio(
         vid,
         &cfg.youtube_api_base,
         cfg.allow_private_urls,
@@ -1140,10 +1156,42 @@ mod tests {
         assert_eq!(resolved.duration_ms, 201_000);
         assert!(resolved.stream_url.contains("hls_variant"));
         assert!(resolved.content_length.is_none());
+
+        // When prefer_webm is false (Safari/AVFoundation) and only WebM + HLS are available,
+        // HLS must win over unplayable WebM; when prefer_webm is true, WebM still wins.
+        let webm_and_hls = json!({
+            "_ytUserAgent": "com.google.visionos.youtube/1.04(RealityDevice17,1; U; CPU visionOS 26_6_0 like Mac OS X; US)",
+            "videoDetails": { "lengthSeconds": "201" },
+            "streamingData": {
+                "adaptiveFormats": [{
+                    "mimeType": "audio/webm; codecs=\"opus\"",
+                    "bitrate": 140_000,
+                    "url": "https://rr1.googlevideo.com/opus140"
+                }],
+                "hlsManifestUrl": "https://manifest.googlevideo.com/api/manifest/hls_variant/id/VQH8ZTgna3Q/file/index.m3u8"
+            }
+        });
+        let safari_pick =
+            pick_youtube_audio_stream_from_player(&webm_and_hls, "VQH8ZTgna3Q", false)
+                .expect("expected hls for non-webm client");
+        assert!(safari_pick.is_hls);
+        assert_eq!(safari_pick.content_type, "application/vnd.apple.mpegurl");
+        let webm_pick = pick_youtube_audio_stream_from_player(&webm_and_hls, "VQH8ZTgna3Q", true)
+            .expect("expected webm for webm-capable client");
+        assert!(!webm_pick.is_hls);
+        assert_eq!(webm_pick.content_type, "audio/webm");
     }
 
     #[test]
     fn strict_track_match_rejects_stems_remixes_and_mashup_edits() {
+        assert!(!is_strong_track_match(
+            "Linkin Park",
+            "Faint",
+            "Other Performer",
+            "Linkin Park - Faint",
+            162,
+            162,
+        ));
         assert!(!is_strong_track_match(
             "Arctic Monkeys",
             "R U Mine?",

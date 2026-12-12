@@ -185,8 +185,28 @@ pub fn append_cpn_to_url(raw_url: &str, cpn: &str) -> String {
     if cpn.is_empty() || raw_url.contains("?cpn=") || raw_url.contains("&cpn=") {
         return raw_url.to_owned();
     }
-    let lower = raw_url.to_ascii_lowercase();
-    if !lower.contains("googlevideo.com") && !lower.contains("/videoplayback") {
+    let Ok(parsed) = Url::parse(raw_url) else {
+        return raw_url.to_owned();
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return raw_url.to_owned();
+    }
+    let Some(host) = parsed.host_str().map(str::to_ascii_lowercase) else {
+        return raw_url.to_owned();
+    };
+    let is_googlevideo = host == "googlevideo.com" || host.ends_with(".googlevideo.com");
+    let is_youtube_playback = (host == "youtube.com"
+        || host.ends_with(".youtube.com")
+        || host == "youtube-nocookie.com"
+        || host.ends_with(".youtube-nocookie.com"))
+        && parsed
+            .path()
+            .to_ascii_lowercase()
+            .contains("/videoplayback");
+    if !is_googlevideo && !is_youtube_playback {
+        return raw_url.to_owned();
+    }
+    if parsed.query_pairs().any(|(k, _)| k == "cpn") {
         return raw_url.to_owned();
     }
     let sep = if raw_url.contains('?') {
@@ -317,7 +337,7 @@ pub fn clear_youtube_player_cache() {
     }
 }
 
-fn has_playable_youtube_url(data: &Value) -> bool {
+fn has_playable_youtube_url(data: &Value, allow_hls: bool) -> bool {
     let Some(sd) = data.get("streamingData") else {
         return false;
     };
@@ -332,10 +352,11 @@ fn has_playable_youtube_url(data: &Value) -> bool {
     };
     has_direct("adaptiveFormats")
         || has_direct("formats")
-        || sd
-            .get("hlsManifestUrl")
-            .and_then(Value::as_str)
-            .is_some_and(|u| !u.is_empty())
+        || (allow_hls
+            && sd
+                .get("hlsManifestUrl")
+                .and_then(Value::as_str)
+                .is_some_and(|u| !u.is_empty()))
 }
 
 pub const DEFAULT_YT_API_BASE: &str = "https://www.youtube.com";
@@ -821,6 +842,7 @@ pub async fn fetch_youtube_innertube_player(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn try_youtube_player_ladder(
     video_id: &str,
     clean_base: &str,
@@ -828,6 +850,7 @@ async fn try_youtube_player_ladder(
     initial_visitor: &str,
     allow_private: bool,
     require_streams: bool,
+    allow_hls: bool,
     abort_on_bot_check: bool,
 ) -> Result<(Value, String), HttpError> {
     let mut active_visitor = initial_visitor.to_owned();
@@ -966,7 +989,7 @@ async fn try_youtube_player_ladder(
             last_err = Some(err);
             continue;
         }
-        if require_streams && !has_playable_youtube_url(&data) {
+        if require_streams && !has_playable_youtube_url(&data, allow_hls) {
             last_err = Some(HttpError::new(
                 502,
                 "No playable stream formats found for this YouTube video",
@@ -997,13 +1020,32 @@ pub async fn fetch_youtube_innertube_player_with_opts(
     allow_private: bool,
     opts: YoutubePlayerOptions,
 ) -> Result<Value, HttpError> {
+    fetch_youtube_innertube_player_inner(video_id, api_base, allow_private, opts, false).await
+}
+
+pub async fn fetch_youtube_innertube_player_for_audio(
+    video_id: &str,
+    api_base: &str,
+    allow_private: bool,
+    opts: YoutubePlayerOptions,
+) -> Result<Value, HttpError> {
+    fetch_youtube_innertube_player_inner(video_id, api_base, allow_private, opts, true).await
+}
+
+async fn fetch_youtube_innertube_player_inner(
+    video_id: &str,
+    api_base: &str,
+    allow_private: bool,
+    opts: YoutubePlayerOptions,
+    allow_hls: bool,
+) -> Result<Value, HttpError> {
     let clean_base = api_base.trim_end_matches('/');
     let cache_key = format!("{clean_base}|{video_id}");
     if !opts.force_refresh {
         let cached = YT_PLAYER_CACHE.lock().ok().and_then(|guard| {
             guard.get(&cache_key).and_then(|entry| {
                 if entry.at.elapsed() < YT_PLAYER_CACHE_TTL
-                    && (!opts.require_streams || has_playable_youtube_url(&entry.data))
+                    && (!opts.require_streams || has_playable_youtube_url(&entry.data, allow_hls))
                     && (!opts.prefer_seekable || entry.seekable)
                 {
                     Some(entry.data.clone())
@@ -1039,6 +1081,7 @@ pub async fn fetch_youtube_innertube_player_with_opts(
         &initial_visitor,
         allow_private,
         opts.require_streams,
+        allow_hls,
         opts.prefer_seekable,
     )
     .await
@@ -1055,6 +1098,7 @@ pub async fn fetch_youtube_innertube_player_with_opts(
                     &fresh_visitor,
                     allow_private,
                     opts.require_streams,
+                    allow_hls,
                     opts.prefer_seekable,
                 )
                 .await
@@ -1073,7 +1117,7 @@ pub async fn fetch_youtube_innertube_player_with_opts(
     if !working_visitor.is_empty() {
         store_yt_visitor(clean_base, &working_visitor);
     }
-    if has_playable_youtube_url(&data)
+    if has_playable_youtube_url(&data, allow_hls)
         && let Ok(mut guard) = YT_PLAYER_CACHE.lock()
     {
         if guard.len() >= YT_PLAYER_CACHE_MAX && !guard.contains_key(&cache_key) {
@@ -3153,11 +3197,24 @@ mod tests {
         assert_eq!(recorded[0].path, "/youtubei/v1/visitor_id");
         assert_eq!(recorded[0].client, "VISIONOS");
         assert_eq!(recorded[0].client_version, "1.04");
+        assert_eq!(recorded[0].client_screen.as_deref(), Some("WATCH"));
+        assert_eq!(recorded[0].platform.as_deref(), Some("MOBILE"));
+        assert_eq!(recorded[0].os_version.as_deref(), Some("26.6.0.23O770"));
         assert_eq!(recorded[0].api_format_hdr.as_deref(), Some("2"));
         assert_eq!(recorded[0].client_id_hdr, None);
         assert_eq!(recorded[1].path, "/youtubei/v1/player");
         assert!(recorded[1].query.contains("prettyPrint=false"));
-        assert!(recorded[1].query.contains("&t="));
+        let t_val = recorded[1]
+            .query
+            .split('&')
+            .find_map(|pair| pair.strip_prefix("t="))
+            .expect("missing t query param");
+        assert_eq!(t_val.len(), 12);
+        assert!(
+            t_val
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        );
         assert!(recorded[1].query.contains("&id=vidV1234567"));
         assert_eq!(recorded[1].client, "VISIONOS");
         assert_eq!(recorded[1].client_version, "1.04");
@@ -3168,6 +3225,34 @@ mod tests {
         assert_eq!(recorded[1].client_id_hdr, None);
         assert_eq!(recorded[1].visitor_body.as_deref(), Some("CgtvisionSeed99"));
         assert_eq!(recorded[1].cpn.as_deref(), Some(cpn));
+
+        // CPN injection must be restricted to YouTube playback hosts and idempotent.
+        assert_eq!(
+            append_cpn_to_url("https://cdn.example/videoplayback?itag=248", cpn),
+            "https://cdn.example/videoplayback?itag=248"
+        );
+        assert_eq!(
+            append_cpn_to_url("http://127.0.0.1:8080/yt-360.mp4", cpn),
+            "http://127.0.0.1:8080/yt-360.mp4"
+        );
+        assert_eq!(
+            append_cpn_to_url(
+                "https://rr1.googlevideo.com/videoplayback?itag=248&cpn=existing",
+                cpn
+            ),
+            "https://rr1.googlevideo.com/videoplayback?itag=248&cpn=existing"
+        );
+
+        // HLS-only payloads are playable only when allow_hls is enabled (audio path),
+        // never for watch_youtube direct format resolution.
+        let hls_only = json!({
+            "streamingData": {
+                "adaptiveFormats": [],
+                "hlsManifestUrl": "https://manifest.googlevideo.com/api/manifest/hls_variant/id/vidV1234567/file/index.m3u8"
+            }
+        });
+        assert!(!has_playable_youtube_url(&hls_only, false));
+        assert!(has_playable_youtube_url(&hls_only, true));
 
         srv.abort();
     }
