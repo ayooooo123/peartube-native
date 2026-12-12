@@ -1027,6 +1027,11 @@ fn inspect_config_file(file: &Path) -> ConfigFileState {
                 ConfigFileState::Uninitialized
             };
         }
+        // The destination's parent is a file, not a folder: recovery must not call this "corrupt"
+        // and swallow the write — the later write surfaces the real ENOTDIR.
+        Err(e) if e.kind() == std::io::ErrorKind::NotADirectory => {
+            return ConfigFileState::Uninitialized;
+        }
         Err(_) => {
             quarantine_corrupt_file(file);
             return ConfigFileState::Corrupt;

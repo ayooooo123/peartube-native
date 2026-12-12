@@ -862,7 +862,7 @@ async fn reclaim_legacy_storage_deletes_finished_legacy_dir_and_protects_cast_di
     let marker = format!(".migrated-to-{}", primary.get(..16).unwrap_or(&primary));
     // Mark both legacy_dir and cast_dir as cleanly migrated; cast_dir is protected so must survive.
     let marker_payload =
-        json!({ "to": primary, "at": 1, "copied": 0, "locked": 0, "holdsActive": false })
+        json!({ "version": 2, "to": primary, "at": 1, "copied": 0, "locked": 0, "holdsActive": false })
             .to_string();
     std::fs::write(legacy_dir.join(&marker), &marker_payload).expect("write legacy marker");
     std::fs::write(cast_dir.join(&marker), &marker_payload).expect("write cast marker");

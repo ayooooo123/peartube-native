@@ -498,6 +498,7 @@ fn upsert_header(headers: &mut Vec<(String, String)>, name: &str, value: String)
 async fn serve_nntp_range(
     server: &UsenetServerConfig,
     file: &NzbFile,
+    size_bytes: u64,
     content_type: &'static str,
     method: &Method,
     range_header: Option<&str>,
@@ -506,10 +507,15 @@ async fn serve_nntp_range(
     let timeout = Duration::from_secs(15);
     // The true decoded size and part size come from the first article's yEnc headers. The NZB
     // <segment bytes> size the posted articles, so they cannot frame or seek the decoded stream.
-    let (total, part_size) = match nntp_yenc_sizes(server, file, allow_private_urls, timeout).await
-    {
-        Ok(sizes) => sizes,
-        Err(err) => return StreamProxyResponse::json_error(502, &err.message),
+    // A HEAD answers from the posted size without opening a connection: the decoded size would
+    // require exactly the connection `nntp_yenc_sizes` opens.
+    let (total, part_size) = if *method == Method::HEAD {
+        (size_bytes, 0)
+    } else {
+        match nntp_yenc_sizes(server, file, allow_private_urls, timeout).await {
+            Ok(sizes) => sizes,
+            Err(err) => return StreamProxyResponse::json_error(502, &err.message),
+        }
     };
     let parsed_range = match range_header {
         Some(h) => parse_byte_range(h, total),
@@ -693,10 +699,16 @@ pub async fn serve_proxied_stream_with_torrent(
             )
             .await
         }
-        ResolvedStream::Nntp { server, file, .. } => {
+        ResolvedStream::Nntp {
+            server,
+            file,
+            size_bytes,
+            ..
+        } => {
             serve_nntp_range(
                 server,
                 file,
+                *size_bytes,
                 content_type,
                 method,
                 range_header,

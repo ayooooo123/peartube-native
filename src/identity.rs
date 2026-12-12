@@ -266,6 +266,56 @@ fn parse_optional_seed_from_json(value: &Value, strict: bool) -> Result<String, 
     parse_optional_seed(master_seed.as_deref(), mnemonic.as_deref(), strict)
 }
 
+/// `validatePersistedIdentity`: a saved `identity.json` that fails is quarantined and the open
+/// fails loudly — never read as empty, which would mint a fresh key pair over the saved one.
+fn validate_persisted_identity(value: &Value) -> bool {
+    let Value::Object(map) = value else {
+        return false;
+    };
+    if let Some(seed) = map.get("masterSeed") {
+        let Value::String(seed) = seed else {
+            return false;
+        };
+        let clean = js_trim(seed).to_lowercase();
+        if !clean.is_empty() && !is_hex64(&clean) {
+            return false;
+        }
+    }
+    if let Some(mnemonic) = map.get("mnemonic") {
+        let Value::String(mnemonic) = mnemonic else {
+            return false;
+        };
+        let clean = normalize_mnemonic(mnemonic);
+        if !clean.is_empty() && !validate_mnemonic(&clean) {
+            return false;
+        }
+    }
+    if let Some(founded) = map.get("founded") {
+        let Value::String(founded) = founded else {
+            return false;
+        };
+        let clean = js_trim(founded).to_lowercase();
+        if !clean.is_empty() && !is_hex64(&clean) {
+            return false;
+        }
+    }
+    if let Some(keys) = map.get("accessKeys") {
+        let Value::Object(keys) = keys else {
+            return false;
+        };
+        for key in keys.values() {
+            let Value::String(key) = key else {
+                return false;
+            };
+            let clean = js_trim(key).to_lowercase();
+            if !is_hex64(&clean) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 fn load_access_map(target: &mut Map<String, Value>, entries: Option<&Value>) {
     target.clear();
     let Some(entries) = entries else {
@@ -348,7 +398,15 @@ impl<C: Channel> Identity<C> {
         let mut vault_mgr = VaultManager::new(&ctx.storage);
         let saved = match fs::read_to_string(&file) {
             Ok(text) => match serde_json::from_str::<Value>(&text) {
-                Ok(v) => v,
+                Ok(v) => {
+                    if !validate_persisted_identity(&v) {
+                        crate::external::store::quarantine_corrupt_file(&file);
+                        return Err(IdentityError::new(
+                            "corrupt identity.json quarantined (see .corrupt-* backup); never silently regenerates keys",
+                        ));
+                    }
+                    v
+                }
                 Err(_) => {
                     crate::external::store::quarantine_corrupt_file(&file);
                     return Err(IdentityError::new(
@@ -550,8 +608,10 @@ impl<C: Channel> Identity<C> {
         );
         payload.insert("founded".to_owned(), Value::String(founded.to_owned()));
         payload.insert("accessKeys".to_owned(), Value::Object(access_keys.clone()));
-        let text = serde_json::to_string_pretty(&Value::Object(payload))
+        let mut text = serde_json::to_string_pretty(&Value::Object(payload))
             .map_err(|e| IdentityError::new(e.to_string()))?;
+        // `writeJsonState` writes a trailing newline; keep the bytes byte-equal to the app's.
+        text.push('\n');
         write_file_0600(&self.file, text.as_bytes()).map_err(|e| IdentityError::new(e.to_string()))
     }
 

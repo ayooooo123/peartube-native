@@ -20,10 +20,12 @@ const { commandToWire, commandFromWire, stateToWire, stateFromWire } = await imp
 
 const PAIR_TOKEN = 'cd'.repeat(16)
 
-// Pull one `function name (...) { ... }` out of the module source by brace matching.
+// Pull one `function name (...) { ... }` out of the module source by brace matching. The app's
+// formatter may or may not put a space before the `(`, so match either.
 function extract (name) {
-  const start = CAST_SRC.indexOf(`function ${name} (`)
-  if (start === -1) throw new Error(`missing ${name}`)
+  const match = CAST_SRC.match(new RegExp(`function ${name}\\s*\\(`))
+  if (!match) throw new Error(`missing ${name}`)
+  const start = match.index
   const open = CAST_SRC.indexOf('{', start)
   let depth = 0
   for (let i = open; i < CAST_SRC.length; i++) {

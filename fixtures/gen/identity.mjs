@@ -145,6 +145,16 @@ async function runStep (id, mock, step) {
   }
 }
 
+// `StateFileError` messages embed the temp dir and a `Date.now()` quarantine suffix, so they are
+// never reproducible between runs. The Rust `Identity::new` fails those cases with one stable
+// message; normalize to it so the committed fixture is deterministic and matches the port.
+function normalizeCreateErr (e) {
+  if (e && e.code === 'STATE_FILE_CORRUPT') {
+    return 'corrupt identity.json quarantined (see .corrupt-* backup); never silently regenerates keys'
+  }
+  return e.message
+}
+
 async function fileCase (name, { initial = null, mnemonic = null, masterSeed = null, channel = {}, steps = [] } = {}) {
   const dir = tmp()
   if (initial !== null) writeFileSync(join(dir, 'identity.json'), initial, { mode: 0o600 })
@@ -154,7 +164,7 @@ async function fileCase (name, { initial = null, mnemonic = null, masterSeed = n
   try {
     id = open(dir, mnemonic, mock, masterSeed)
   } catch (e) {
-    entry.createErr = e.message
+    entry.createErr = normalizeCreateErr(e)
     files.push(entry)
     rmSync(dir, { recursive: true })
     return

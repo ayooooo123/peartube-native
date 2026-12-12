@@ -264,12 +264,12 @@
             "host": "relay.local:8174"
           },
           "requestBody": "{}",
-          "status": 200,
+          "status": 400,
           "headers": {
             "content-type": "application/json",
             "cross-origin-resource-policy": "cross-origin"
           },
-          "body": "{\"clearedBytes\":1,\"reclaimedBytes\":2}"
+          "body": "{\"error\":\"Provide \\\"key\\\" or { \\\"all\\\": true } to clear cache\"}"
         },
         {
           "method": "POST",

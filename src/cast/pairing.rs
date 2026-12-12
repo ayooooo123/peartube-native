@@ -144,7 +144,9 @@ impl ReceiverIdentity {
 /// `writeJsonAtomic`: pretty JSON through `<file>.tmp`, mode 0600, then rename.
 pub fn write_json_atomic(file: &Path, value: &Value) -> Result<(), PairingError> {
     let tmp = PathBuf::from(format!("{}.tmp", file.display()));
-    let text = serde_json::to_string_pretty(value)?;
+    let mut text = serde_json::to_string_pretty(value)?;
+    // `writeJsonState` appends a trailing newline; keep the bytes byte-equal to the app's.
+    text.push('\n');
     {
         use std::io::Write;
         let mut handle = fs::OpenOptions::new()
