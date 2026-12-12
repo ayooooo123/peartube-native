@@ -727,7 +727,9 @@ fn pick_best_youtube_audio_format(
     let tiers: [&[&Value]; 3] = if prefer_webm {
         [&webm, &mp4, &other]
     } else {
-        [&mp4, &webm, &other]
+        // AVFoundation / Safari clients cannot play WebM; never return audio/webm when
+        // prefer_webm is false so HLS fallback or the next InnerTube client can supply AAC/HLS.
+        [&mp4, &other, &[]]
     };
     let picked = tiers
         .into_iter()
@@ -775,23 +777,17 @@ fn pick_youtube_audio_stream_from_player(
     if let Some((stream_url, dur_ms, content_type, content_length)) =
         pick_best_youtube_audio_format(formats, prefer_webm)
     {
-        // When a client cannot play WebM (`prefer_webm == false`, e.g. Safari/AVFoundation),
-        // prefer an available HLS manifest over falling back to unplayable WebM audio.
-        let prefer_hls_over_webm =
-            !prefer_webm && content_type == "audio/webm" && hls_url.is_some();
-        if !prefer_hls_over_webm {
-            return Some(ResolvedAudio {
-                source: AudioSource::YouTube,
-                stream_url,
-                watch_url: format!("https://www.youtube.com/watch?v={vid}"),
-                video_id: vid.to_owned(),
-                duration_ms: if dur_ms > 0 { dur_ms } else { fallback_dur_ms },
-                user_agent: ua,
-                content_type,
-                content_length,
-                is_hls: false,
-            });
-        }
+        return Some(ResolvedAudio {
+            source: AudioSource::YouTube,
+            stream_url,
+            watch_url: format!("https://www.youtube.com/watch?v={vid}"),
+            video_id: vid.to_owned(),
+            duration_ms: if dur_ms > 0 { dur_ms } else { fallback_dur_ms },
+            user_agent: ua,
+            content_type,
+            content_length,
+            is_hls: false,
+        });
     }
     let hls_url = hls_url?;
     Some(ResolvedAudio {
@@ -822,6 +818,7 @@ async fn resolve_youtube_direct(
             require_streams: true,
             prefer_seekable: true,
         },
+        prefer_webm,
     )
     .await
     {
@@ -1180,6 +1177,21 @@ mod tests {
             .expect("expected webm for webm-capable client");
         assert!(!webm_pick.is_hls);
         assert_eq!(webm_pick.content_type, "audio/webm");
+
+        // When prefer_webm is false and only WebM is present (no AAC, no HLS), return None
+        // instead of handing Safari/AVFoundation an unplayable WebM container.
+        let webm_only = json!({
+            "videoDetails": { "lengthSeconds": "201" },
+            "streamingData": {
+                "adaptiveFormats": [{
+                    "mimeType": "audio/webm; codecs=\"opus\"",
+                    "bitrate": 140_000,
+                    "url": "https://rr1.googlevideo.com/opus140"
+                }]
+            }
+        });
+        assert!(pick_youtube_audio_stream_from_player(&webm_only, "VQH8ZTgna3Q", false).is_none());
+        assert!(pick_youtube_audio_stream_from_player(&webm_only, "VQH8ZTgna3Q", true).is_some());
     }
 
     #[test]

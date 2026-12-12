@@ -337,44 +337,60 @@ pub fn clear_youtube_player_cache() {
     }
 }
 
-fn has_playable_youtube_url(data: &Value, audio_only: bool) -> bool {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum YoutubeStreamRequirement {
+    DirectAny,
+    AudioAnyOrHls,
+    AudioNoWebmOrHls,
+}
+
+fn has_playable_youtube_url(data: &Value, req: YoutubeStreamRequirement) -> bool {
     let Some(sd) = data.get("streamingData") else {
         return false;
     };
-    if audio_only {
-        let has_audio = sd
-            .get("adaptiveFormats")
-            .and_then(Value::as_array)
-            .is_some_and(|list| {
-                list.iter().any(|f| {
-                    let has_url = f
-                        .get("url")
-                        .and_then(Value::as_str)
-                        .is_some_and(|u| !u.trim().is_empty());
-                    let is_audio = f
-                        .get("mimeType")
-                        .and_then(Value::as_str)
-                        .is_some_and(|m| m.trim().to_ascii_lowercase().starts_with("audio/"));
-                    has_url && is_audio
+    match req {
+        YoutubeStreamRequirement::AudioAnyOrHls | YoutubeStreamRequirement::AudioNoWebmOrHls => {
+            let allow_webm = req == YoutubeStreamRequirement::AudioAnyOrHls;
+            let has_audio = sd
+                .get("adaptiveFormats")
+                .and_then(Value::as_array)
+                .is_some_and(|list| {
+                    list.iter().any(|f| {
+                        let has_url = f
+                            .get("url")
+                            .and_then(Value::as_str)
+                            .is_some_and(|u| !u.trim().is_empty());
+                        let mime = f
+                            .get("mimeType")
+                            .and_then(Value::as_str)
+                            .map(|m| m.trim().to_ascii_lowercase())
+                            .unwrap_or_default();
+                        let ct = mime.split(';').next().unwrap_or("").trim();
+                        let is_playable_audio =
+                            ct.starts_with("audio/") && (allow_webm || ct != "audio/webm");
+                        has_url && is_playable_audio
+                    })
+                });
+            let has_hls = sd
+                .get("hlsManifestUrl")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .is_some_and(|u| u.starts_with("https://") || u.starts_with("http://"));
+            has_audio || has_hls
+        }
+        YoutubeStreamRequirement::DirectAny => {
+            let has_direct = |key: &str| {
+                sd.get(key).and_then(Value::as_array).is_some_and(|list| {
+                    list.iter().any(|f| {
+                        f.get("url")
+                            .and_then(Value::as_str)
+                            .is_some_and(|u| !u.is_empty())
+                    })
                 })
-            });
-        let has_hls = sd
-            .get("hlsManifestUrl")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .is_some_and(|u| u.starts_with("https://") || u.starts_with("http://"));
-        return has_audio || has_hls;
+            };
+            has_direct("adaptiveFormats") || has_direct("formats")
+        }
     }
-    let has_direct = |key: &str| {
-        sd.get(key).and_then(Value::as_array).is_some_and(|list| {
-            list.iter().any(|f| {
-                f.get("url")
-                    .and_then(Value::as_str)
-                    .is_some_and(|u| !u.is_empty())
-            })
-        })
-    };
-    has_direct("adaptiveFormats") || has_direct("formats")
 }
 
 pub const DEFAULT_YT_API_BASE: &str = "https://www.youtube.com";
@@ -868,7 +884,7 @@ async fn try_youtube_player_ladder(
     initial_visitor: &str,
     allow_private: bool,
     require_streams: bool,
-    allow_hls: bool,
+    stream_req: YoutubeStreamRequirement,
     abort_on_bot_check: bool,
 ) -> Result<(Value, String), HttpError> {
     let mut active_visitor = initial_visitor.to_owned();
@@ -1007,7 +1023,7 @@ async fn try_youtube_player_ladder(
             last_err = Some(err);
             continue;
         }
-        if require_streams && !has_playable_youtube_url(&data, allow_hls) {
+        if require_streams && !has_playable_youtube_url(&data, stream_req) {
             last_err = Some(HttpError::new(
                 502,
                 "No playable stream formats found for this YouTube video",
@@ -1038,7 +1054,14 @@ pub async fn fetch_youtube_innertube_player_with_opts(
     allow_private: bool,
     opts: YoutubePlayerOptions,
 ) -> Result<Value, HttpError> {
-    fetch_youtube_innertube_player_inner(video_id, api_base, allow_private, opts, false).await
+    fetch_youtube_innertube_player_inner(
+        video_id,
+        api_base,
+        allow_private,
+        opts,
+        YoutubeStreamRequirement::DirectAny,
+    )
+    .await
 }
 
 pub async fn fetch_youtube_innertube_player_for_audio(
@@ -1046,8 +1069,14 @@ pub async fn fetch_youtube_innertube_player_for_audio(
     api_base: &str,
     allow_private: bool,
     opts: YoutubePlayerOptions,
+    prefer_webm: bool,
 ) -> Result<Value, HttpError> {
-    fetch_youtube_innertube_player_inner(video_id, api_base, allow_private, opts, true).await
+    let req = if prefer_webm {
+        YoutubeStreamRequirement::AudioAnyOrHls
+    } else {
+        YoutubeStreamRequirement::AudioNoWebmOrHls
+    };
+    fetch_youtube_innertube_player_inner(video_id, api_base, allow_private, opts, req).await
 }
 
 async fn fetch_youtube_innertube_player_inner(
@@ -1055,7 +1084,7 @@ async fn fetch_youtube_innertube_player_inner(
     api_base: &str,
     allow_private: bool,
     opts: YoutubePlayerOptions,
-    allow_hls: bool,
+    stream_req: YoutubeStreamRequirement,
 ) -> Result<Value, HttpError> {
     let clean_base = api_base.trim_end_matches('/');
     let cache_key = format!("{clean_base}|{video_id}");
@@ -1063,7 +1092,7 @@ async fn fetch_youtube_innertube_player_inner(
         let cached = YT_PLAYER_CACHE.lock().ok().and_then(|guard| {
             guard.get(&cache_key).and_then(|entry| {
                 if entry.at.elapsed() < YT_PLAYER_CACHE_TTL
-                    && (!opts.require_streams || has_playable_youtube_url(&entry.data, allow_hls))
+                    && (!opts.require_streams || has_playable_youtube_url(&entry.data, stream_req))
                     && (!opts.prefer_seekable || entry.seekable)
                 {
                     Some(entry.data.clone())
@@ -1099,7 +1128,7 @@ async fn fetch_youtube_innertube_player_inner(
         &initial_visitor,
         allow_private,
         opts.require_streams,
-        allow_hls,
+        stream_req,
         opts.prefer_seekable,
     )
     .await
@@ -1116,7 +1145,7 @@ async fn fetch_youtube_innertube_player_inner(
                     &fresh_visitor,
                     allow_private,
                     opts.require_streams,
-                    allow_hls,
+                    stream_req,
                     opts.prefer_seekable,
                 )
                 .await
@@ -1135,7 +1164,7 @@ async fn fetch_youtube_innertube_player_inner(
     if !working_visitor.is_empty() {
         store_yt_visitor(clean_base, &working_visitor);
     }
-    if has_playable_youtube_url(&data, allow_hls)
+    if has_playable_youtube_url(&data, stream_req)
         && let Ok(mut guard) = YT_PLAYER_CACHE.lock()
     {
         if guard.len() >= YT_PLAYER_CACHE_MAX && !guard.contains_key(&cache_key) {
@@ -3261,16 +3290,26 @@ mod tests {
             "https://rr1.googlevideo.com/videoplayback?itag=248&cpn=existing"
         );
 
-        // Audio path requires an audio/* adaptive stream or an HTTP(S) HLS manifest;
-        // video-only responses must fall through the client ladder instead of returning None.
+        // Audio path requires an audio/* adaptive stream playable by the caller (or HTTP(S) HLS);
+        // video-only responses and WebM-only replies for non-WebM callers must fall through.
         let hls_only = json!({
             "streamingData": {
                 "adaptiveFormats": [],
                 "hlsManifestUrl": "https://manifest.googlevideo.com/api/manifest/hls_variant/id/vidV1234567/file/index.m3u8"
             }
         });
-        assert!(!has_playable_youtube_url(&hls_only, false));
-        assert!(has_playable_youtube_url(&hls_only, true));
+        assert!(!has_playable_youtube_url(
+            &hls_only,
+            YoutubeStreamRequirement::DirectAny
+        ));
+        assert!(has_playable_youtube_url(
+            &hls_only,
+            YoutubeStreamRequirement::AudioAnyOrHls
+        ));
+        assert!(has_playable_youtube_url(
+            &hls_only,
+            YoutubeStreamRequirement::AudioNoWebmOrHls
+        ));
         let video_only = json!({
             "streamingData": {
                 "adaptiveFormats": [{
@@ -3280,9 +3319,19 @@ mod tests {
                 }]
             }
         });
-        assert!(has_playable_youtube_url(&video_only, false));
-        assert!(!has_playable_youtube_url(&video_only, true));
-        let audio_adaptive = json!({
+        assert!(has_playable_youtube_url(
+            &video_only,
+            YoutubeStreamRequirement::DirectAny
+        ));
+        assert!(!has_playable_youtube_url(
+            &video_only,
+            YoutubeStreamRequirement::AudioAnyOrHls
+        ));
+        assert!(!has_playable_youtube_url(
+            &video_only,
+            YoutubeStreamRequirement::AudioNoWebmOrHls
+        ));
+        let webm_audio_only = json!({
             "streamingData": {
                 "adaptiveFormats": [{
                     "itag": 251,
@@ -3291,7 +3340,27 @@ mod tests {
                 }]
             }
         });
-        assert!(has_playable_youtube_url(&audio_adaptive, true));
+        assert!(has_playable_youtube_url(
+            &webm_audio_only,
+            YoutubeStreamRequirement::AudioAnyOrHls
+        ));
+        assert!(!has_playable_youtube_url(
+            &webm_audio_only,
+            YoutubeStreamRequirement::AudioNoWebmOrHls
+        ));
+        let aac_audio = json!({
+            "streamingData": {
+                "adaptiveFormats": [{
+                    "itag": 140,
+                    "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                    "url": "https://rr1.googlevideo.com/videoplayback?itag=140"
+                }]
+            }
+        });
+        assert!(has_playable_youtube_url(
+            &aac_audio,
+            YoutubeStreamRequirement::AudioNoWebmOrHls
+        ));
 
         srv.abort();
     }
