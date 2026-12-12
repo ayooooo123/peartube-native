@@ -209,13 +209,16 @@ const UNWANTED_VARIANT_MARKERS: &[&str] = &[
     "click track",
     "backing track",
     "multitrack",
+    "multi track",
     "acapella",
     "a cappella",
+    "a capella",
     "tutorial",
     "how to play",
     "lesson",
     "reaction",
     "nightcore",
+    "night core",
     "sped up",
     "slowed",
     "8d audio",
@@ -224,11 +227,14 @@ const UNWANTED_VARIANT_MARKERS: &[&str] = &[
     "remix",
     "remixes",
     "remixed",
+    "re mixed",
     "mixed",
     "mix",
     "re mix",
     "rework",
     "reworked",
+    "re work",
+    "re worked",
     "beat edit",
     "club mix",
     "dub mix",
@@ -236,8 +242,10 @@ const UNWANTED_VARIANT_MARKERS: &[&str] = &[
     "extended mix",
     "radio edit",
     "bootleg",
+    "boot leg",
     "flip",
     "mashup",
+    "mash up",
     "medley",
     "parody",
     "tribute",
@@ -556,6 +564,34 @@ fn meaningful_tokens(raw: &str) -> Vec<String> {
     out
 }
 
+fn infer_artist_from_title(cand_title: &str, core_target_segs: &[String]) -> String {
+    for sep in [" - ", " – ", " — ", " | ", ": "] {
+        if let Some((left, right)) = cand_title.split_once(sep) {
+            let left_segs = split_artist_segments(&left.to_lowercase(), false, true);
+            if !core_target_segs.is_empty()
+                && core_target_segs.iter().all(|t_seg| {
+                    left_segs
+                        .iter()
+                        .any(|c_seg| strip_trailing_channel_suffixes(c_seg, t_seg) == *t_seg)
+                })
+            {
+                return left.trim().to_owned();
+            }
+            let right_segs = split_artist_segments(&right.to_lowercase(), false, true);
+            if !core_target_segs.is_empty()
+                && core_target_segs.iter().all(|t_seg| {
+                    right_segs
+                        .iter()
+                        .any(|c_seg| strip_trailing_channel_suffixes(c_seg, t_seg) == *t_seg)
+                })
+            {
+                return right.trim().to_owned();
+            }
+        }
+    }
+    String::new()
+}
+
 fn strip_artist_from_cand_title(
     cand_title: &str,
     full_artist: &str,
@@ -806,13 +842,17 @@ pub fn is_strong_track_match(
     let stripped_t_norm = normalize_phrase_space(&stripped_t_title);
     let stripped_c_norm = normalize_phrase_space(&stripped_c_title);
     let target_artist_norm = normalize_phrase_space(&target_artist_low);
-    let cand_artist_norm = normalize_phrase_space(&cand_artist_low);
+    let effective_cand_artist = if cand_artist.trim().is_empty() {
+        infer_artist_from_title(c_title, &core_target_segs)
+    } else {
+        cand_artist_low.clone()
+    };
+    let cand_artist_norm = normalize_phrase_space(&effective_cand_artist);
     for marker in UNWANTED_VARIANT_MARKERS {
         let title_unwanted = count_word_phrase(&stripped_c_norm, marker)
             != count_word_phrase(&stripped_t_norm, marker);
-        let artist_unwanted = !cand_artist.trim().is_empty()
-            && count_word_phrase(&cand_artist_norm, marker)
-                != count_word_phrase(&target_artist_norm, marker);
+        let artist_unwanted = count_word_phrase(&cand_artist_norm, marker)
+            != count_word_phrase(&target_artist_norm, marker);
         if title_unwanted || artist_unwanted {
             return false;
         }
@@ -2170,6 +2210,22 @@ mod tests {
             "Live and Let Die",
             193,
             193,
+        ));
+        assert!(!is_strong_track_match(
+            "Wings feat. Live",
+            "Live and Let Die",
+            "",
+            "Wings - Live and Let Die",
+            193,
+            193,
+        ));
+        assert!(!is_strong_track_match(
+            "Linkin Park",
+            "Faint",
+            "Linkin Park",
+            "Faint (Official Mash-Up)",
+            162,
+            162,
         ));
         // Variant-word band names ("Live") must not strip "- Live" suffix from candidate title.
         assert!(!is_strong_track_match(
