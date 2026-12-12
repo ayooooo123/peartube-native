@@ -344,15 +344,13 @@ fn strip_edition_parens(raw: &str) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-const COLLAB_DELIMS: &[&str] = &[
+const PRIMARY_ARTIST_DELIMS: &[&str] = &[
     " feat.",
     " feat ",
     " ft.",
     " ft ",
     " featuring ",
     " with ",
-    " and ",
-    "&",
     " x ",
     " / ",
     ",",
@@ -361,13 +359,15 @@ const COLLAB_DELIMS: &[&str] = &[
     "·",
 ];
 
+const COLLAB_EXTRA_DELIMS: &[&str] = &[" and ", "&"];
+
 fn extract_primary_artist(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return String::new();
     }
     let low = trimmed.to_ascii_lowercase();
-    let earliest = COLLAB_DELIMS
+    let earliest = PRIMARY_ARTIST_DELIMS
         .iter()
         .filter_map(|sep| low.find(sep).filter(|&idx| idx >= 1))
         .min();
@@ -592,11 +592,18 @@ fn strip_artist_from_cand_title(
                 return right.trim().to_owned();
             }
             let right_low = strip_edition_parens(right).to_lowercase();
+            let right_norm = normalize_phrase_space(right);
+            let right_is_variant_marker = UNWANTED_VARIANT_MARKERS
+                .iter()
+                .any(|m| count_word_phrase(&right_norm, m) > 0);
             let right_toks: Vec<&str> = right_low
                 .split(|c: char| !c.is_alphanumeric())
                 .filter(|t| !t.is_empty())
                 .collect();
-            if matches_artist(right, &right_toks) && !left.trim().is_empty() {
+            if !right_is_variant_marker
+                && matches_artist(right, &right_toks)
+                && !left.trim().is_empty()
+            {
                 return left.trim().to_owned();
             }
         }
@@ -645,7 +652,7 @@ fn strip_channel_topic_suffix(raw: &str) -> &str {
     trimmed
 }
 
-fn split_artist_segments(raw: &str, split_title_seps: bool) -> Vec<String> {
+fn split_artist_segments(raw: &str, split_title_seps: bool, split_ampersand: bool) -> Vec<String> {
     let mut segs = vec![raw.to_owned()];
     if split_title_seps {
         for sep in [" - ", " – ", " — ", " | ", ": "] {
@@ -661,7 +668,7 @@ fn split_artist_segments(raw: &str, split_title_seps: bool) -> Vec<String> {
             segs = next;
         }
     }
-    for delim in COLLAB_DELIMS {
+    for delim in PRIMARY_ARTIST_DELIMS {
         let mut next = Vec::new();
         for seg in segs {
             for part in seg.split(delim) {
@@ -672,6 +679,20 @@ fn split_artist_segments(raw: &str, split_title_seps: bool) -> Vec<String> {
             }
         }
         segs = next;
+    }
+    if split_ampersand {
+        for delim in COLLAB_EXTRA_DELIMS {
+            let mut next = Vec::new();
+            for seg in segs {
+                for part in seg.split(delim) {
+                    let p = part.trim();
+                    if !p.is_empty() {
+                        next.push(p.to_owned());
+                    }
+                }
+            }
+            segs = next;
+        }
     }
     segs
 }
@@ -779,9 +800,11 @@ pub fn is_strong_track_match(
             && (cand_artist_id == target_artist_id
                 || strip_trailing_channel_suffixes(&cand_artist_id, &target_artist_id)
                     == target_artist_id);
+        let split_ampersand =
+            !primary_artist_id.contains('&') && !primary_artist_id.contains(" and ");
         let segment_matches = exact_full_artist
             || (!primary_artist_id.is_empty()
-                && split_artist_segments(&haystack_clean, cand_artist_empty)
+                && split_artist_segments(&haystack_clean, cand_artist_empty, split_ampersand)
                     .iter()
                     .any(|seg| {
                         let seg_norm = strip_trailing_channel_suffixes(seg, &primary_artist_id);
@@ -2114,6 +2137,32 @@ mod tests {
             "Money",
             382,
             382,
+        ));
+        // Compound band names with "&" must not split and match corrupted qualifiers.
+        assert!(!is_strong_track_match(
+            "Simon & Garfunkel",
+            "The Sound of Silence",
+            "Simon & Garfunkel (Unofficial Orchestra)",
+            "The Sound of Silence",
+            185,
+            185,
+        ));
+        // Variant-word band names ("Live") must not strip "- Live" suffix from candidate title.
+        assert!(!is_strong_track_match(
+            "Live",
+            "Lightning Crashes",
+            "Live",
+            "Lightning Crashes - Live",
+            325,
+            325,
+        ));
+        assert!(is_strong_track_match(
+            "Live",
+            "Lightning Crashes",
+            "Live",
+            "Lightning Crashes",
+            325,
+            325,
         ));
         // Repeated-word artists ("The The") must not strip "- The Remix" as an artist suffix.
         assert!(!is_strong_track_match(
