@@ -351,6 +351,129 @@ fn strip_edition_parens(raw: &str) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+fn strip_feat_prefix(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    let low = trimmed.to_ascii_lowercase();
+    for prefix in [
+        "feat. ",
+        "feat.",
+        "feat ",
+        "ft. ",
+        "ft.",
+        "ft ",
+        "featuring ",
+    ] {
+        if low.starts_with(prefix) {
+            return trimmed.get(prefix.len()..).map(str::trim);
+        }
+    }
+    None
+}
+
+fn has_unwanted_variant_marker(raw: &str) -> bool {
+    let norm = normalize_phrase_space(raw);
+    UNWANTED_VARIANT_MARKERS
+        .iter()
+        .any(|m| count_word_phrase(&norm, m) > 0)
+}
+
+fn push_unique_segs(dest: &mut Vec<String>, segs: impl IntoIterator<Item = String>) {
+    for seg in segs {
+        if !seg.is_empty() && !dest.contains(&seg) {
+            dest.push(seg);
+        }
+    }
+}
+
+fn extract_featured_artists_from_title(raw: &str) -> (String, Vec<String>) {
+    let after_edition = strip_edition_parens(raw);
+    let chars: Vec<char> = after_edition.chars().collect();
+    let mut out = String::with_capacity(after_edition.len());
+    let mut featured = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let open = chars[i];
+        if open == '(' || open == '[' {
+            let close = if open == '(' { ')' } else { ']' };
+            if let Some(rel_end) = chars[i + 1..].iter().position(|&c| c == close) {
+                let inner: String = chars[i + 1..i + 1 + rel_end].iter().collect();
+                if let Some(guest) = strip_feat_prefix(&inner)
+                    && !guest.is_empty()
+                    && !guest.contains(" - ")
+                    && !guest.contains(" – ")
+                    && !guest.contains(" — ")
+                    && !has_unwanted_variant_marker(guest)
+                {
+                    let segs = split_artist_segments(&guest.to_lowercase(), false, true);
+                    if !segs.is_empty() {
+                        push_unique_segs(&mut featured, segs);
+                        out.push(' ');
+                        i += rel_end + 2;
+                        continue;
+                    }
+                }
+            }
+        }
+        out.push(open);
+        i += 1;
+    }
+    let mut base = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    let base_low = base.to_ascii_lowercase();
+    let trailing_feat = [" feat. ", " feat ", " ft. ", " ft ", " featuring "]
+        .iter()
+        .filter_map(|sep| base_low.find(sep).map(|idx| (idx, sep.len())))
+        .min_by_key(|(idx, _)| *idx);
+    if let Some((idx, sep_len)) = trailing_feat
+        && idx > 0
+        && let Some(head) = base.get(..idx)
+        && let Some(tail) = base.get(idx + sep_len..)
+    {
+        let head_t = head.trim();
+        let tail_t = tail.trim();
+        if !head_t.is_empty()
+            && !tail_t.is_empty()
+            && !tail_t.contains('(')
+            && !tail_t.contains('[')
+            && !tail_t.contains(" - ")
+            && !tail_t.contains(" – ")
+            && !tail_t.contains(" — ")
+            && !has_unwanted_variant_marker(tail_t)
+        {
+            let segs = split_artist_segments(&tail_t.to_lowercase(), false, true);
+            if !segs.is_empty() {
+                push_unique_segs(&mut featured, segs);
+                base = head_t.to_owned();
+            }
+        }
+    }
+    (base, featured)
+}
+
+fn normalize_punct_title(raw: &str) -> String {
+    raw.replace(['\u{2018}', '\u{2019}'], "'")
+        .replace(['\u{201c}', '\u{201d}'], "\"")
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn canonical_punct_title(
+    raw_title: &str,
+    target_artist: &str,
+    effective_primary: &str,
+    core_target_segs: &[String],
+) -> String {
+    let stripped = strip_artist_from_cand_title(
+        raw_title,
+        target_artist,
+        effective_primary,
+        core_target_segs,
+    );
+    let (clean, _) = extract_featured_artists_from_title(&stripped);
+    normalize_punct_title(&clean)
+}
+
 fn remaining_paren_qualifiers(raw: &str) -> Vec<Vec<String>> {
     let cleaned = strip_edition_parens(raw);
     let chars: Vec<char> = cleaned.chars().collect();
@@ -756,6 +879,30 @@ fn duration_matches(cand_duration_sec: u64, expected_duration_sec: u64) -> bool 
     }
 }
 
+fn strict_punctuation_mismatch_duration_matches(
+    cand_duration_sec: u64,
+    expected_duration_sec: u64,
+) -> bool {
+    if cand_duration_sec == 0 || expected_duration_sec == 0 {
+        return true;
+    }
+    let max_diff = (((expected_duration_sec as f64) * 0.12).round() as u64).clamp(3, 15);
+    cand_duration_sec.abs_diff(expected_duration_sec) <= max_diff
+}
+
+fn resolved_duration_matches(
+    resolved_dur_sec: u64,
+    expected_duration_sec: u64,
+    exact_punct_title: bool,
+) -> bool {
+    duration_matches(resolved_dur_sec, expected_duration_sec)
+        && (exact_punct_title
+            || strict_punctuation_mismatch_duration_matches(
+                resolved_dur_sec,
+                expected_duration_sec,
+            ))
+}
+
 pub fn is_strong_track_match(
     target_artist: &str,
     target_title: &str,
@@ -775,7 +922,7 @@ pub fn is_strong_track_match(
     let target_artist_low = target_artist.trim().to_lowercase();
     let cand_artist_low = cand_artist.trim().to_lowercase();
 
-    // 1. Artist verification.
+    // 1. Normalize artist credits and extract featured artists from both artist & title fields.
     let primary_artist = extract_primary_artist(target_artist);
     let effective_primary = if primary_artist.is_empty() {
         target_artist
@@ -784,39 +931,13 @@ pub fn is_strong_track_match(
     };
     let target_artist_id = normalize_artist_identity(target_artist);
     // Require ALL requested artist credits (including explicitly requested featured guests
-    // such as "Taylor Swift feat. Kendrick Lamar") so solo recordings never replace duets.
+    // such as "Taylor Swift feat. Kendrick Lamar" or "Bad Blood (feat. Kendrick Lamar)")
+    // so solo recordings never replace duets.
     let core_target_segs = split_artist_segments(&target_artist_id, false, true);
-    let cand_artist_empty = cand_artist.trim().is_empty();
-    let effective_cand_artist = if cand_artist_empty {
-        let inferred = infer_artist_from_title(c_title, &target_artist_id, &core_target_segs);
-        if (!target_artist_id.is_empty() || !core_target_segs.is_empty()) && inferred.is_empty() {
-            return false;
-        }
-        inferred
-    } else {
-        if !target_artist_id.is_empty() || !core_target_segs.is_empty() {
-            // Verify target artist against the candidate's artist metadata.
-            // Require either exact full-artist identity OR every core target credit segment
-            // (before feat./ft./featuring/with) to match distinct candidate credit segments.
-            let artist_haystack = strip_channel_topic_suffix(cand_artist);
-            let haystack_clean = artist_haystack.to_lowercase();
-            let cand_artist_id = normalize_artist_identity(artist_haystack);
-            let exact_full_artist = !target_artist_id.is_empty()
-                && (cand_artist_id == target_artist_id
-                    || strip_trailing_channel_suffixes(&cand_artist_id, &target_artist_id)
-                        == target_artist_id);
-            let cand_segs = split_artist_segments(&haystack_clean, false, true);
-            let all_core_match = matches_core_credits(&cand_segs, &core_target_segs, false);
-            if !exact_full_artist && !all_core_match {
-                return false;
-            }
-        }
-        cand_artist_low.clone()
-    };
 
-    // Strip an artist prefix from both target and candidate titles BEFORE checking variant
-    // markers so an artist name containing a marker word (e.g. "Little Mix - Black Magic" or
-    // "Little Mix feat. Jason Derulo - Secret Love Song") never masks "(Mix)" in the title.
+    // Strip an artist prefix from both target and candidate titles BEFORE extracting featured
+    // credits or checking variant markers so an artist name containing a marker word (e.g.
+    // "Little Mix - Black Magic") never masks "(Mix)" in the title.
     let stripped_t_title = strip_artist_from_cand_title(
         target_title,
         target_artist,
@@ -825,6 +946,88 @@ pub fn is_strong_track_match(
     );
     let stripped_c_title =
         strip_artist_from_cand_title(c_title, target_artist, effective_primary, &core_target_segs);
+    let (clean_t_title, target_title_featured) =
+        extract_featured_artists_from_title(&stripped_t_title);
+    let (clean_c_title, cand_title_featured) =
+        extract_featured_artists_from_title(&stripped_c_title);
+
+    let mut target_all_segs = Vec::new();
+    push_unique_segs(&mut target_all_segs, core_target_segs.iter().cloned());
+    push_unique_segs(&mut target_all_segs, target_title_featured.iter().cloned());
+
+    let cand_artist_empty = cand_artist.trim().is_empty();
+    let effective_cand_artist = if cand_artist_empty {
+        let mut inferred = infer_artist_from_title(c_title, &target_artist_id, &core_target_segs);
+        if inferred.is_empty() && !cand_title_featured.is_empty() {
+            let primary_id = normalize_artist_identity(effective_primary);
+            let primary_segs = split_artist_segments(&primary_id, false, true);
+            inferred = infer_artist_from_title(c_title, &primary_id, &primary_segs);
+        }
+        if (!target_artist_id.is_empty() || !target_all_segs.is_empty()) && inferred.is_empty() {
+            return false;
+        }
+        let mut cand_all_segs = Vec::new();
+        push_unique_segs(
+            &mut cand_all_segs,
+            split_artist_segments(&inferred.to_lowercase(), false, true),
+        );
+        push_unique_segs(&mut cand_all_segs, cand_title_featured.iter().cloned());
+        if !target_artist_id.is_empty() || !target_all_segs.is_empty() {
+            let inferred_id = normalize_artist_identity(&inferred);
+            let exact_inferred = !target_artist_id.is_empty()
+                && (inferred_id == target_artist_id
+                    || strip_trailing_channel_suffixes(&inferred_id, &target_artist_id)
+                        == target_artist_id);
+            let artist_ok = if target_title_featured.is_empty() {
+                exact_inferred || matches_core_credits(&cand_all_segs, &target_all_segs, false)
+            } else {
+                (exact_inferred
+                    && matches_core_credits(&cand_all_segs, &target_title_featured, false))
+                    || matches_core_credits(&cand_all_segs, &target_all_segs, false)
+            };
+            if !artist_ok {
+                return false;
+            }
+        }
+        inferred
+    } else {
+        if !target_artist_id.is_empty() || !target_all_segs.is_empty() {
+            // Verify target artist against combined candidate artist + title featured credits.
+            let artist_haystack = strip_channel_topic_suffix(cand_artist);
+            let haystack_clean = artist_haystack.to_lowercase();
+            let cand_artist_id = normalize_artist_identity(artist_haystack);
+            let exact_full_artist = !target_artist_id.is_empty()
+                && (cand_artist_id == target_artist_id
+                    || strip_trailing_channel_suffixes(&cand_artist_id, &target_artist_id)
+                        == target_artist_id);
+            let mut cand_all_segs = Vec::new();
+            push_unique_segs(
+                &mut cand_all_segs,
+                split_artist_segments(&haystack_clean, false, true),
+            );
+            push_unique_segs(&mut cand_all_segs, cand_title_featured.iter().cloned());
+            let artist_ok = if target_title_featured.is_empty() {
+                exact_full_artist || matches_core_credits(&cand_all_segs, &target_all_segs, false)
+            } else {
+                (exact_full_artist
+                    && matches_core_credits(&cand_all_segs, &target_title_featured, false))
+                    || matches_core_credits(&cand_all_segs, &target_all_segs, false)
+            };
+            if !artist_ok {
+                return false;
+            }
+        }
+        cand_artist_low.clone()
+    };
+
+    // Never accept an unrequested featured guest explicitly named in the candidate title
+    // when the target requested a solo recording.
+    if !cand_title_featured.is_empty()
+        && !matches_core_credits(&target_all_segs, &cand_title_featured, false)
+    {
+        return false;
+    }
+
     let stripped_t_norm = normalize_phrase_space(&stripped_t_title);
     let stripped_c_norm = normalize_phrase_space(&stripped_c_title);
     let target_artist_norm = normalize_phrase_space(&target_artist_low);
@@ -839,25 +1042,35 @@ pub fn is_strong_track_match(
         }
     }
 
-    // 2. Symmetric title verification against candidate title ONLY.
+    // 2. Symmetric title verification against candidate title ONLY (after featured-credit sync).
     // Require any meaningful parenthetical qualifiers remaining after allowlisted edition
     // cleanup (e.g. "(Official Piano Version)", "(Part II)") to match before token comparison.
-    if remaining_paren_qualifiers(&stripped_t_title)
-        != remaining_paren_qualifiers(&stripped_c_title)
-    {
+    if remaining_paren_qualifiers(&clean_t_title) != remaining_paren_qualifiers(&clean_c_title) {
         return false;
     }
-    let (target_t_tokens, target_parts) = title_tokens_and_parts(&stripped_t_title);
+    let (target_t_tokens, target_parts) = title_tokens_and_parts(&clean_t_title);
     if target_t_tokens.is_empty() {
         return false;
     }
-    let (cand_t_tokens, raw_cand_parts) = title_tokens_and_parts(&stripped_c_title);
+    let (cand_t_tokens, raw_cand_parts) = title_tokens_and_parts(&clean_c_title);
     if cand_t_tokens.is_empty() || target_parts != raw_cand_parts {
         return false;
     }
     // Compare meaningful title tokens directly with multiplicity so repeated words
     // (e.g. "Piano Man - Piano Version") or extra unparenthesized qualifiers never match.
-    target_t_tokens == cand_t_tokens
+    if target_t_tokens != cand_t_tokens {
+        return false;
+    }
+    // Reject punctuation-mismatched candidates with materially different durations
+    // (e.g. Pink Floyd "In the Flesh?" 196s vs "In the Flesh" 255s).
+    let target_punct_title = normalize_punct_title(&clean_t_title);
+    let cand_punct_title = normalize_punct_title(&clean_c_title);
+    if cand_punct_title != target_punct_title
+        && !strict_punctuation_mismatch_duration_matches(cand_duration_sec, expected_duration_sec)
+    {
+        return false;
+    }
+    true
 }
 
 fn extract_ytm_text_from_runs(runs: &[Value]) -> String {
@@ -946,12 +1159,18 @@ fn extract_ytm_duration_from_runs(runs: &[Value]) -> u64 {
     0
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct YtmCandidateMatch {
+    video_id: String,
+    exact_punct_title: bool,
+}
+
 async fn find_ytm_video_id(
     allow_private: bool,
     artist: &str,
     title: &str,
     expected_duration_sec: u64,
-) -> Option<String> {
+) -> Option<YtmCandidateMatch> {
     let cleaned = strip_edition_parens(title);
     let query = [artist.trim(), cleaned.trim()]
         .into_iter()
@@ -1002,9 +1221,18 @@ fn pick_best_ytm_video_id(
     artist: &str,
     title: &str,
     expected_duration_sec: u64,
-) -> Option<String> {
-    let target_punct_title = normalize_artist_identity(&strip_edition_parens(title));
-    let mut best: Option<((u8, u8, u64, usize), String)> = None;
+) -> Option<YtmCandidateMatch> {
+    let primary_artist = extract_primary_artist(artist);
+    let effective_primary = if primary_artist.is_empty() {
+        artist
+    } else {
+        &primary_artist
+    };
+    let target_artist_id = normalize_artist_identity(artist);
+    let core_target_segs = split_artist_segments(&target_artist_id, false, true);
+    let target_punct_title =
+        canonical_punct_title(title, artist, effective_primary, &core_target_segs);
+    let mut best: Option<((u8, u8, u64, usize), YtmCandidateMatch)> = None;
     let mut order_idx = 0usize;
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
@@ -1045,9 +1273,14 @@ fn pick_best_ytm_video_id(
                         cand_duration_sec,
                         expected_duration_sec,
                     ) {
-                        let cand_punct_title =
-                            normalize_artist_identity(&strip_edition_parens(&cand_title));
-                        let exact_title_rank = u8::from(cand_punct_title != target_punct_title);
+                        let cand_punct_title = canonical_punct_title(
+                            &cand_title,
+                            artist,
+                            effective_primary,
+                            &core_target_segs,
+                        );
+                        let exact_punct_title = cand_punct_title == target_punct_title;
+                        let exact_title_rank = u8::from(!exact_punct_title);
                         let dur_known_rank =
                             u8::from(expected_duration_sec > 0 && cand_duration_sec == 0);
                         let dur_diff = if expected_duration_sec > 0 && cand_duration_sec > 0 {
@@ -1057,7 +1290,13 @@ fn pick_best_ytm_video_id(
                         };
                         let rank = (exact_title_rank, dur_known_rank, dur_diff, order_idx);
                         if best.as_ref().is_none_or(|(best_rank, _)| rank < *best_rank) {
-                            best = Some((rank, vid.to_owned()));
+                            best = Some((
+                                rank,
+                                YtmCandidateMatch {
+                                    video_id: vid.to_owned(),
+                                    exact_punct_title,
+                                },
+                            ));
                         }
                     }
                     order_idx += 1;
@@ -1073,7 +1312,7 @@ fn pick_best_ytm_video_id(
             }
         }
     }
-    best.map(|(_, vid)| vid)
+    best.map(|(_, picked)| picked)
 }
 
 /// Pick the best YouTube adaptive audio format.
@@ -1389,15 +1628,16 @@ pub async fn resolve_audio(video: &DiscoverVideo, payload: Value) -> Result<Valu
         && is_source_available(AudioSource::HomeRelay, now);
 
     let metadata_derived = !is_youtube_video_id(&video_id);
-    let resolved_vid = if !metadata_derived {
-        video_id.clone()
+    let (resolved_vid, ytm_exact_punct_title) = if !metadata_derived {
+        (video_id.clone(), true)
     } else if yt_ok {
         let cfg = video.config();
-        find_ytm_video_id(cfg.allow_private_urls, &artist, &title, duration_sec)
-            .await
-            .unwrap_or_default()
+        match find_ytm_video_id(cfg.allow_private_urls, &artist, &title, duration_sec).await {
+            Some(picked) => (picked.video_id, picked.exact_punct_title),
+            None => (String::new(), true),
+        }
     } else {
-        String::new()
+        (String::new(), true)
     };
 
     let mut winner: Option<ResolvedAudio> = None;
@@ -1416,7 +1656,9 @@ pub async fn resolve_audio(video: &DiscoverVideo, payload: Value) -> Result<Valu
         } else {
             0
         };
-        if !metadata_derived || duration_matches(resolved_dur_sec, duration_sec) {
+        if !metadata_derived
+            || resolved_duration_matches(resolved_dur_sec, duration_sec, ytm_exact_punct_title)
+        {
             record_success(audio.source);
             store_cache(&cache_key, &audio);
             return Ok(audio.to_json());
@@ -2401,23 +2643,102 @@ mod tests {
         let item_q = make_ytm_item("fleshQ12345", "In the Flesh?", "Pink Floyd", "3:16");
         let item_plain = make_ytm_item("fleshP12345", "In the Flesh", "Pink Floyd", "4:15");
         let order_a = serde_json::json!({ "contents": [item_plain.clone(), item_q.clone()] });
-        let order_b = serde_json::json!({ "contents": [item_q, item_plain] });
+        let order_b = serde_json::json!({ "contents": [item_q.clone(), item_plain.clone()] });
         assert_eq!(
-            pick_best_ytm_video_id(&order_a, "Pink Floyd", "In the Flesh?", 196).as_deref(),
+            pick_best_ytm_video_id(&order_a, "Pink Floyd", "In the Flesh?", 196)
+                .map(|m| m.video_id)
+                .as_deref(),
             Some("fleshQ12345")
         );
         assert_eq!(
-            pick_best_ytm_video_id(&order_b, "Pink Floyd", "In the Flesh?", 196).as_deref(),
+            pick_best_ytm_video_id(&order_b, "Pink Floyd", "In the Flesh?", 196)
+                .map(|m| m.video_id)
+                .as_deref(),
             Some("fleshQ12345")
         );
         assert_eq!(
-            pick_best_ytm_video_id(&order_a, "Pink Floyd", "In the Flesh", 255).as_deref(),
+            pick_best_ytm_video_id(&order_a, "Pink Floyd", "In the Flesh", 255)
+                .map(|m| m.video_id)
+                .as_deref(),
             Some("fleshP12345")
         );
         assert_eq!(
-            pick_best_ytm_video_id(&order_b, "Pink Floyd", "In the Flesh", 255).as_deref(),
+            pick_best_ytm_video_id(&order_b, "Pink Floyd", "In the Flesh", 255)
+                .map(|m| m.video_id)
+                .as_deref(),
             Some("fleshP12345")
         );
+        // Single-candidate punctuation mismatch with materially different duration must be
+        // rejected in BOTH directions (including final resolved-duration validation).
+        let only_plain = serde_json::json!({ "contents": [item_plain.clone()] });
+        let only_q = serde_json::json!({ "contents": [item_q.clone()] });
+        assert_eq!(
+            pick_best_ytm_video_id(&only_plain, "Pink Floyd", "In the Flesh?", 196),
+            None
+        );
+        assert_eq!(
+            pick_best_ytm_video_id(&only_q, "Pink Floyd", "In the Flesh", 255),
+            None
+        );
+        assert!(!resolved_duration_matches(255, 196, false));
+        assert!(!resolved_duration_matches(196, 255, false));
+        assert!(resolved_duration_matches(202, 201, false));
+        // Artist-prefixed target titles must strip the prefix before punctuation ranking,
+        // even when no expected duration is provided.
+        assert_eq!(
+            pick_best_ytm_video_id(&order_a, "Pink Floyd", "Pink Floyd - In the Flesh?", 0)
+                .map(|m| (m.video_id, m.exact_punct_title)),
+            Some(("fleshQ12345".to_owned(), true))
+        );
+        assert_eq!(
+            pick_best_ytm_video_id(&order_b, "Pink Floyd", "Pink Floyd - In the Flesh?", 0)
+                .map(|m| (m.video_id, m.exact_punct_title)),
+            Some(("fleshQ12345".to_owned(), true))
+        );
+        assert_eq!(
+            pick_best_ytm_video_id(&order_a, "Pink Floyd", "Pink Floyd - In the Flesh", 0)
+                .map(|m| (m.video_id, m.exact_punct_title)),
+            Some(("fleshP12345".to_owned(), true))
+        );
+        assert_eq!(
+            pick_best_ytm_video_id(&order_b, "Pink Floyd", "Pink Floyd - In the Flesh", 0)
+                .map(|m| (m.video_id, m.exact_punct_title)),
+            Some(("fleshP12345".to_owned(), true))
+        );
+        // Equivalent featured-artist credits across artist and title fields must match,
+        // while rejecting solo-vs-duet substitutions in both directions.
+        assert!(is_strong_track_match(
+            "Taylor Swift",
+            "Bad Blood (feat. Kendrick Lamar)",
+            "Taylor Swift, Kendrick Lamar",
+            "Bad Blood",
+            200,
+            200,
+        ));
+        assert!(!is_strong_track_match(
+            "Taylor Swift",
+            "Bad Blood (feat. Kendrick Lamar)",
+            "Taylor Swift",
+            "Bad Blood",
+            200,
+            200,
+        ));
+        assert!(is_strong_track_match(
+            "Taylor Swift, Kendrick Lamar",
+            "Bad Blood",
+            "Taylor Swift",
+            "Bad Blood (feat. Kendrick Lamar)",
+            200,
+            200,
+        ));
+        assert!(!is_strong_track_match(
+            "Taylor Swift",
+            "Bad Blood",
+            "Taylor Swift",
+            "Bad Blood (feat. Kendrick Lamar)",
+            200,
+            200,
+        ));
         assert!(is_strong_track_match(
             "Years & Years",
             "King",
