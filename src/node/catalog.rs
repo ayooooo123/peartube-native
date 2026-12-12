@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 
 use super::api::{Announce, Blob, Entry, OpenUri, SearchOptions};
 use super::channel::Channel;
+use super::local_db::{LocalDb, LocalDbError};
 use super::sources::{Item, Sources};
 use crate::protocol::{
     BlobPointer, ParsedUri, WatchEntry, clean_text, decode_op, describe_entry, format_watch_uri,
@@ -116,6 +117,7 @@ pub struct Catalog {
     channel: Arc<Channel>,
     sources: Arc<Sources>,
     blobs: Arc<dyn CatalogBlobs>,
+    local_db: Option<Arc<LocalDb>>,
     primary: Mutex<PrimaryCache>,
     /// Locally ingested announces for the primary channel, persisted to disk so locally downloaded
     /// media stays visible and playable even if the primary channel view is unindexed, read-only,
@@ -133,6 +135,7 @@ impl Catalog {
         sources: Arc<Sources>,
         blobs: Arc<dyn CatalogBlobs>,
         storage_dir: Option<PathBuf>,
+        local_db: Option<Arc<LocalDb>>,
     ) -> Arc<Self> {
         let local_announces_path = storage_dir.map(|dir| dir.join(LOCAL_ANNOUNCES_FILE));
         let primary_key = channel.primary_key();
@@ -140,11 +143,25 @@ impl Catalog {
             .as_deref()
             .map(|path| load_local_announces(path, &primary_key))
             .unwrap_or_default();
-        if !local_announces.is_empty() {
+        let initial_primary = local_db
+            .as_deref()
+            .and_then(|db| load_primary_projection(db, &primary_key))
+            .unwrap_or_default();
+        if !local_announces.is_empty() || !initial_primary.entries.is_empty() {
             channel.mark_has_entries();
             let scope = format!("channel:{primary_key}");
             for op in local_announces.values() {
                 if let Some(blob) = op
+                    .get("blobs")
+                    .and_then(Value::as_str)
+                    .and_then(parse_hex32)
+                {
+                    blobs.register_blob_scope(blob, &scope);
+                }
+            }
+            for item in &initial_primary.entries {
+                if let Some(blob) = item
+                    .entry
                     .get("blobs")
                     .and_then(Value::as_str)
                     .and_then(parse_hex32)
@@ -157,7 +174,8 @@ impl Catalog {
             channel,
             sources,
             blobs,
-            primary: Mutex::new(PrimaryCache::default()),
+            local_db,
+            primary: Mutex::new(initial_primary),
             local_announces: Mutex::new(local_announces),
             local_announces_path,
             ephemeral: Mutex::new(HashMap::new()),
@@ -263,12 +281,36 @@ impl Catalog {
                 self.blobs.register_blob_scope(blob, &scope);
             }
         }
+        let persist_snapshot = self.local_db.as_ref().map(|db| {
+            let entry_pairs: Vec<Value> = entries
+                .iter()
+                .map(|item| json!([item.sub, item.entry]))
+                .collect();
+            (
+                Arc::clone(db),
+                json!({
+                    "primaryKey": primary_key,
+                    "entries": entry_pairs,
+                    "discovered": discovered,
+                }),
+            )
+        });
         {
             let mut primary = lock(&self.primary);
             primary.entries = entries;
             primary.discovered = discovered;
             // A sparse/failed walk must be retried, and an apply during the walk invalidates it.
             primary.head = head.filter(|head| Some(*head) == self.channel.view().head());
+        }
+        if let Some((local_db, projection)) = persist_snapshot {
+            let _done = tokio::task::spawn_blocking(move || {
+                if let Err(err) = local_db.put_primary(&projection)
+                    && !matches!(err, LocalDbError::VaultLocked)
+                {
+                    eprintln!("catalog: failed to persist primary projection: {err}");
+                }
+            })
+            .await;
         }
     }
 
@@ -1056,4 +1098,68 @@ fn save_local_announces(path: &Path, channel: &str, entries: &HashMap<String, Va
     if std::fs::write(&tmp, &bytes).is_ok() {
         let _ = std::fs::rename(&tmp, path);
     }
+}
+
+fn load_primary_projection(local_db: &LocalDb, expected_channel: &str) -> Option<PrimaryCache> {
+    let saved = match local_db.get_primary() {
+        Ok(Some(value)) => value,
+        Ok(None) => return None,
+        Err(err) => {
+            eprintln!("catalog: failed to load primary projection from local-db: {err}");
+            return None;
+        }
+    };
+    if saved.get("primaryKey").and_then(Value::as_str) != Some(expected_channel) {
+        return None;
+    }
+    let mut entries = Vec::new();
+    if let Some(pairs) = saved.get("entries").and_then(Value::as_array) {
+        for pair in pairs {
+            let Some(pair) = pair.as_array() else {
+                continue;
+            };
+            let (Some(sub), Some(entry)) = (pair.first().and_then(Value::as_str), pair.get(1))
+            else {
+                continue;
+            };
+            if entry.get("type").and_then(Value::as_str) == Some("announce") {
+                entries.push(Item {
+                    sub: sub.to_owned(),
+                    entry: entry.clone(),
+                });
+            }
+        }
+    }
+    let mut discovered = Vec::new();
+    if let Some(list) = saved.get("discovered").and_then(Value::as_array) {
+        for item in list {
+            discovered.push(super::api::DiscoveredSource {
+                key: item
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                kind: item
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .unwrap_or("channel")
+                    .to_owned(),
+                title: item
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                via: item
+                    .get("via")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+            });
+        }
+    }
+    Some(PrimaryCache {
+        entries,
+        discovered,
+        head: None,
+    })
 }
