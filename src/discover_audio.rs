@@ -314,7 +314,10 @@ fn title_tokens_and_parts(raw: &str) -> (Vec<String>, Vec<String>) {
         "records",
         "album",
     ];
-    let cleaned = strip_edition_parens(raw).to_lowercase();
+    let normalized_keys = strip_edition_parens(raw)
+        .replace(['#', '♯'], " sharp ")
+        .replace('♭', " flat ");
+    let cleaned = normalized_keys.to_lowercase();
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     let mut parts = Vec::new();
@@ -325,15 +328,24 @@ fn title_tokens_and_parts(raw: &str) -> (Vec<String>, Vec<String>) {
     for (idx, &tok) in all_tokens.iter().enumerate() {
         let prev = idx.checked_sub(1).map(|i| all_tokens[i]);
         let next = all_tokens.get(idx + 1).copied();
+        let prev2 = idx.checked_sub(2).map(|i| all_tokens[i]);
         let prev_is_part_label = matches!(prev, Some("part" | "pt"));
-        let is_musical_key = matches!(tok, "a" | "b" | "c" | "d" | "e" | "f" | "g")
+        let is_key_note = matches!(tok, "a" | "b" | "c" | "d" | "e" | "f" | "g")
             && (matches!(prev, Some("in"))
                 || matches!(next, Some("major" | "minor" | "flat" | "sharp")));
+        let is_key_accidental = matches!(tok, "sharp" | "flat")
+            && matches!(prev, Some("a" | "b" | "c" | "d" | "e" | "f" | "g"));
+        let is_key_mode = matches!(tok, "major" | "minor")
+            && (matches!(prev, Some("a" | "b" | "c" | "d" | "e" | "f" | "g"))
+                || (matches!(prev, Some("sharp" | "flat"))
+                    && matches!(prev2, Some("a" | "b" | "c" | "d" | "e" | "f" | "g"))));
         let is_part = is_part_or_number_token(tok)
             || (prev_is_part_label
                 && tok.chars().count() == 1
                 && tok.chars().all(char::is_alphabetic))
-            || is_musical_key;
+            || is_key_note
+            || is_key_accidental
+            || is_key_mode;
         if !is_part && TITLE_NOISE.contains(&tok) {
             continue;
         }
@@ -488,6 +500,36 @@ fn contains_word_phrase(haystack: &str, phrase: &str) -> bool {
     false
 }
 
+fn split_artist_segments(raw: &str) -> Vec<String> {
+    let mut segs = vec![raw.to_owned()];
+    for delim in [
+        ", ",
+        ";",
+        "•",
+        "·",
+        " feat. ",
+        " feat ",
+        " ft. ",
+        " ft ",
+        " featuring ",
+        " & ",
+        " x ",
+        " / ",
+    ] {
+        let mut next = Vec::new();
+        for seg in segs {
+            for part in seg.split(delim) {
+                let p = part.trim();
+                if !p.is_empty() {
+                    next.push(p.to_owned());
+                }
+            }
+        }
+        segs = next;
+    }
+    segs
+}
+
 pub fn is_strong_track_match(
     target_artist: &str,
     target_title: &str,
@@ -596,21 +638,8 @@ pub fn is_strong_track_match(
     }
 
     let target_artist_low = target_artist.trim().to_lowercase();
-    let target_title_low = target_title.trim().to_lowercase();
     let cand_artist_low = cand_artist.trim().to_lowercase();
-    let cand_title_low = c_title.to_lowercase();
     let cand_low = format!("{} {}", cand_artist.trim(), c_title).to_lowercase();
-    // Compare variant markers separately for titles and artists so an artist name containing a
-    // marker word (e.g. "Little Mix") never masks a "(Mix)" variant in the candidate title.
-    for marker in UNWANTED {
-        let title_unwanted = contains_word_phrase(&cand_title_low, marker)
-            && !contains_word_phrase(&target_title_low, marker);
-        let artist_unwanted = contains_word_phrase(&cand_artist_low, marker)
-            && !contains_word_phrase(&target_artist_low, marker);
-        if title_unwanted || artist_unwanted {
-            return false;
-        }
-    }
 
     // 1. Artist verification.
     let primary_artist = extract_primary_artist(target_artist);
@@ -620,15 +649,28 @@ pub fn is_strong_track_match(
         &primary_artist
     };
     let artist_tokens = meaningful_tokens(effective_primary);
+    let full_target_artist_tokens = meaningful_tokens(target_artist);
     if !artist_tokens.is_empty() {
-        // Verify target artist against a single artist segment in candidate artist metadata when
-        // present so separate performers ("DJ M, V") cannot combine to impersonate "DJ V".
+        // Verify target artist against the candidate's artist metadata when present.
+        // Check exact full artist identity first (preserving punctuation like "AC/DC" and
+        // duo names like "Simon & Garfunkel"), then require all tokens within a single
+        // collaboration segment (split consistently on ", ", " feat. ", " ft. ", " & ", " x ",
+        // " / ", etc. — never bare "/" inside "AC/DC").
         let artist_haystack = if cand_artist.trim().is_empty() {
             cand_low.as_str()
         } else {
             cand_artist.trim()
         };
         let haystack_clean = strip_edition_parens(artist_haystack).to_lowercase();
+        let whole_toks: Vec<&str> = haystack_clean
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|t| !t.is_empty())
+            .collect();
+        let exact_full_artist = !full_target_artist_tokens.is_empty()
+            && whole_toks.len() == full_target_artist_tokens.len()
+            && full_target_artist_tokens
+                .iter()
+                .all(|t| whole_toks.contains(&t.as_str()));
         let is_single_letter_artist =
             artist_tokens.len() == 1 && artist_tokens[0].chars().count() == 1;
         let required = if artist_tokens.len() <= 3 {
@@ -636,9 +678,8 @@ pub fn is_strong_track_match(
         } else {
             (artist_tokens.len() * 3).div_ceil(4)
         };
-        let segment_matches = haystack_clean
-            .split([',', '&', '/', ';', '•', '·'])
-            .any(|seg| {
+        let segment_matches = exact_full_artist
+            || split_artist_segments(&haystack_clean).iter().any(|seg| {
                 let toks: Vec<&str> = seg
                     .split(|c: char| !c.is_alphanumeric())
                     .filter(|t| !t.is_empty())
@@ -659,16 +700,29 @@ pub fn is_strong_track_match(
         }
     }
 
-    // 2. Symmetric title verification against candidate title ONLY.
-    // Strip an artist prefix from both target and candidate titles so identical prefixed titles
-    // (e.g. "Bach: Goldberg Variations") compare symmetrically.
+    // Strip an artist prefix from both target and candidate titles BEFORE checking variant
+    // markers so an artist name containing a marker word (e.g. "Little Mix - Black Magic")
+    // never masks a "(Mix)" variant in the candidate title.
     let stripped_t_title =
         strip_artist_from_cand_title(target_title, effective_primary, &artist_tokens);
+    let stripped_c_title = strip_artist_from_cand_title(c_title, effective_primary, &artist_tokens);
+    let stripped_t_low = stripped_t_title.to_lowercase();
+    let stripped_c_low = stripped_c_title.to_lowercase();
+    for marker in UNWANTED {
+        let title_unwanted = contains_word_phrase(&stripped_c_low, marker)
+            && !contains_word_phrase(&stripped_t_low, marker);
+        let artist_unwanted = contains_word_phrase(&cand_artist_low, marker)
+            && !contains_word_phrase(&target_artist_low, marker);
+        if title_unwanted || artist_unwanted {
+            return false;
+        }
+    }
+
+    // 2. Symmetric title verification against candidate title ONLY.
     let (target_t_tokens, target_parts) = title_tokens_and_parts(&stripped_t_title);
     if target_t_tokens.is_empty() {
         return false;
     }
-    let stripped_c_title = strip_artist_from_cand_title(c_title, effective_primary, &artist_tokens);
     let (cand_t_tokens_vec, raw_cand_parts) = title_tokens_and_parts(&stripped_c_title);
     let artist_tok_set: HashSet<&str> = artist_tokens.iter().map(String::as_str).collect();
     let target_set: HashSet<&str> = target_t_tokens.iter().map(String::as_str).collect();
@@ -1791,7 +1845,7 @@ mod tests {
             180,
             180,
         ));
-        // Separate candidate artists ("DJ M, V") must not combine across segments to match "DJ V".
+        // Separate candidate artists ("DJ M, V", "DJ M feat. V") must not combine to match "DJ V".
         assert!(!is_strong_track_match(
             "DJ V",
             "Slow Dancing",
@@ -1799,6 +1853,57 @@ mod tests {
             "Slow Dancing",
             187,
             187,
+        ));
+        assert!(!is_strong_track_match(
+            "DJ V",
+            "Slow Dancing",
+            "DJ M feat. V",
+            "Slow Dancing",
+            187,
+            187,
+        ));
+        // Prefixed artist titles containing variant words must not mask "(Mix)".
+        assert!(!is_strong_track_match(
+            "Little Mix",
+            "Little Mix - Black Magic",
+            "Little Mix",
+            "Little Mix - Black Magic (Mix)",
+            211,
+            211,
+        ));
+        // Musical accidentals (C Minor vs C# Minor / C Sharp Minor) must not match.
+        assert!(!is_strong_track_match(
+            "Chopin",
+            "Prelude in C Minor",
+            "Chopin",
+            "Prelude in C# Minor",
+            180,
+            180,
+        ));
+        assert!(!is_strong_track_match(
+            "Chopin",
+            "Prelude in C Minor",
+            "Chopin",
+            "Prelude in C Sharp Minor",
+            180,
+            180,
+        ));
+        // Artist names with punctuation ("AC/DC", "Simon & Garfunkel") must match themselves.
+        assert!(is_strong_track_match(
+            "AC/DC",
+            "Back in Black",
+            "AC/DC",
+            "Back in Black",
+            255,
+            255,
+        ));
+        assert!(is_strong_track_match(
+            "Simon & Garfunkel",
+            "The Sound of Silence",
+            "Simon & Garfunkel",
+            "The Sound of Silence",
+            185,
+            185,
         ));
         // Mixed artist separators must select the earliest separator ("V, IU & SUGA" -> "V").
         assert_eq!(extract_primary_artist("V, IU & SUGA"), "V");
