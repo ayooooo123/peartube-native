@@ -323,25 +323,27 @@ fn title_tokens_and_parts(raw: &str) -> (Vec<String>, Vec<String>) {
         .filter(|tok| !tok.is_empty())
         .collect();
     for (idx, &tok) in all_tokens.iter().enumerate() {
-        let prev_is_part_label = idx > 0 && matches!(all_tokens[idx - 1], "part" | "pt");
+        let prev = idx.checked_sub(1).map(|i| all_tokens[i]);
+        let next = all_tokens.get(idx + 1).copied();
+        let prev_is_part_label = matches!(prev, Some("part" | "pt"));
+        let is_musical_key = matches!(tok, "a" | "b" | "c" | "d" | "e" | "f" | "g")
+            && (matches!(prev, Some("in"))
+                || matches!(next, Some("major" | "minor" | "flat" | "sharp")));
         let is_part = is_part_or_number_token(tok)
             || (prev_is_part_label
                 && tok.chars().count() == 1
-                && tok.chars().all(char::is_alphabetic));
+                && tok.chars().all(char::is_alphabetic))
+            || is_musical_key;
         if !is_part && TITLE_NOISE.contains(&tok) {
             continue;
         }
-        let keep = tok.chars().count() >= 2
-            || tok.chars().all(char::is_numeric)
-            || !tok.is_ascii()
-            || is_part;
-        if keep {
-            if is_part {
-                parts.push(tok.to_owned());
-            }
-            if seen.insert(tok.to_owned()) {
-                out.push(tok.to_owned());
-            }
+        // Keep all non-noise alphanumeric tokens (including single-letter keys and initials)
+        // so distinguishing single letters such as E vs B in musical keys never disappear.
+        if is_part {
+            parts.push(tok.to_owned());
+        }
+        if seen.insert(tok.to_owned()) {
+            out.push(tok.to_owned());
         }
     }
     if out.is_empty() {
@@ -593,11 +595,19 @@ pub fn is_strong_track_match(
         }
     }
 
-    let target_low =
-        format!("{} {}", target_artist.trim(), target_title.trim()).to_ascii_lowercase();
-    let cand_low = format!("{} {}", cand_artist.trim(), c_title).to_ascii_lowercase();
+    let target_artist_low = target_artist.trim().to_lowercase();
+    let target_title_low = target_title.trim().to_lowercase();
+    let cand_artist_low = cand_artist.trim().to_lowercase();
+    let cand_title_low = c_title.to_lowercase();
+    let cand_low = format!("{} {}", cand_artist.trim(), c_title).to_lowercase();
+    // Compare variant markers separately for titles and artists so an artist name containing a
+    // marker word (e.g. "Little Mix") never masks a "(Mix)" variant in the candidate title.
     for marker in UNWANTED {
-        if contains_word_phrase(&cand_low, marker) && !contains_word_phrase(&target_low, marker) {
+        let title_unwanted = contains_word_phrase(&cand_title_low, marker)
+            && !contains_word_phrase(&target_title_low, marker);
+        let artist_unwanted = contains_word_phrase(&cand_artist_low, marker)
+            && !contains_word_phrase(&target_artist_low, marker);
+        if title_unwanted || artist_unwanted {
             return false;
         }
     }
@@ -611,8 +621,8 @@ pub fn is_strong_track_match(
     };
     let artist_tokens = meaningful_tokens(effective_primary);
     if !artist_tokens.is_empty() {
-        // Verify target artist against the candidate's artist metadata when present so a
-        // third-party performer uploading "Target Artist - Song" cannot pass as the original.
+        // Verify target artist against a single artist segment in candidate artist metadata when
+        // present so separate performers ("DJ M, V") cannot combine to impersonate "DJ V".
         let artist_haystack = if cand_artist.trim().is_empty() {
             cand_low.as_str()
         } else {
@@ -621,41 +631,31 @@ pub fn is_strong_track_match(
         let haystack_clean = strip_edition_parens(artist_haystack).to_lowercase();
         let is_single_letter_artist =
             artist_tokens.len() == 1 && artist_tokens[0].chars().count() == 1;
-        if is_single_letter_artist {
-            // Single-letter artists (e.g. "V") require an exact artist-segment match so
-            // multi-word names like "DJ V" cannot falsely match by token inclusion.
-            let target_tok = artist_tokens[0].as_str();
-            let exact_segment_hit =
-                haystack_clean
-                    .split([',', '&', '/', ';', '•', '·'])
-                    .any(|seg| {
-                        let toks: Vec<&str> = seg
-                            .split(|c: char| !c.is_alphanumeric())
-                            .filter(|t| !t.is_empty())
-                            .collect();
-                        toks.len() == 1 && toks[0] == target_tok
-                    });
-            if !exact_segment_hit {
-                return false;
-            }
+        let required = if artist_tokens.len() <= 3 {
+            artist_tokens.len()
         } else {
-            let cand_artist_tokens: HashSet<String> = haystack_clean
-                .split(|c: char| !c.is_alphanumeric())
-                .filter(|t| !t.is_empty())
-                .map(str::to_owned)
-                .collect();
-            let hits = artist_tokens
-                .iter()
-                .filter(|t| cand_artist_tokens.contains(*t))
-                .count();
-            let required = if artist_tokens.len() <= 3 {
-                artist_tokens.len()
-            } else {
-                (artist_tokens.len() * 3).div_ceil(4)
-            };
-            if hits < required {
-                return false;
-            }
+            (artist_tokens.len() * 3).div_ceil(4)
+        };
+        let segment_matches = haystack_clean
+            .split([',', '&', '/', ';', '•', '·'])
+            .any(|seg| {
+                let toks: Vec<&str> = seg
+                    .split(|c: char| !c.is_alphanumeric())
+                    .filter(|t| !t.is_empty())
+                    .collect();
+                if is_single_letter_artist {
+                    toks.len() == 1 && toks[0] == artist_tokens[0].as_str()
+                } else {
+                    let seg_set: HashSet<&str> = toks.into_iter().collect();
+                    let hits = artist_tokens
+                        .iter()
+                        .filter(|t| seg_set.contains(t.as_str()))
+                        .count();
+                    hits >= required
+                }
+            });
+        if !segment_matches {
+            return false;
         }
     }
 
@@ -1756,6 +1756,49 @@ mod tests {
             "Yesterday",
             125,
             125,
+        ));
+        // Artist name containing a variant word ("Little Mix") must not mask "(Mix)" in the title.
+        assert!(!is_strong_track_match(
+            "Little Mix",
+            "Black Magic",
+            "Little Mix",
+            "Black Magic (Mix)",
+            211,
+            211,
+        ));
+        assert!(is_strong_track_match(
+            "Little Mix",
+            "Black Magic",
+            "Little Mix",
+            "Black Magic",
+            211,
+            211,
+        ));
+        // Distinct musical keys (E Minor vs B Minor, A Minor vs E Minor) must not match.
+        assert!(!is_strong_track_match(
+            "Chopin",
+            "Prelude in E Minor",
+            "Chopin",
+            "Prelude in B Minor",
+            180,
+            180,
+        ));
+        assert!(!is_strong_track_match(
+            "Chopin",
+            "Prelude in A Minor",
+            "Chopin",
+            "Prelude in E Minor",
+            180,
+            180,
+        ));
+        // Separate candidate artists ("DJ M, V") must not combine across segments to match "DJ V".
+        assert!(!is_strong_track_match(
+            "DJ V",
+            "Slow Dancing",
+            "DJ M, V",
+            "Slow Dancing",
+            187,
+            187,
         ));
         // Mixed artist separators must select the earliest separator ("V, IU & SUGA" -> "V").
         assert_eq!(extract_primary_artist("V, IU & SUGA"), "V");
