@@ -293,8 +293,6 @@ const EDITION_ALLOWLIST: &[&str] = &[
     "hq",
     "4k",
     "version",
-    "album",
-    "single",
     "digital",
     "standard",
     "edition",
@@ -366,6 +364,10 @@ fn strip_feat_prefix(raw: &str) -> Option<&str> {
     None
 }
 
+fn credits_equivalent(a: &str, b: &str) -> bool {
+    a == b || strip_trailing_channel_suffixes(a, "") == strip_trailing_channel_suffixes(b, "")
+}
+
 fn merge_credit_multisets(base: &[String], extra: &[String]) -> Vec<String> {
     let mut out = base.to_vec();
     let mut extra_counts: Vec<(&str, usize)> = Vec::new();
@@ -373,25 +375,17 @@ fn merge_credit_multisets(base: &[String], extra: &[String]) -> Vec<String> {
         if seg.is_empty() {
             continue;
         }
-        if let Some((_, count)) = extra_counts.iter_mut().find(|(s, _)| {
-            *s == seg.as_str()
-                || strip_trailing_channel_suffixes(s, seg) == seg.as_str()
-                || strip_trailing_channel_suffixes(seg, s) == *s
-        }) {
+        if let Some((_, count)) = extra_counts
+            .iter_mut()
+            .find(|(s, _)| credits_equivalent(s, seg))
+        {
             *count += 1;
         } else {
             extra_counts.push((seg.as_str(), 1));
         }
     }
     for (seg, needed) in extra_counts {
-        let have = out
-            .iter()
-            .filter(|s| {
-                s.as_str() == seg
-                    || strip_trailing_channel_suffixes(s, seg) == seg
-                    || strip_trailing_channel_suffixes(seg, s) == s.as_str()
-            })
-            .count();
+        let have = out.iter().filter(|s| credits_equivalent(s, seg)).count();
         for _ in have..needed {
             out.push(seg.to_owned());
         }
@@ -573,7 +567,6 @@ fn title_tokens_and_parts(raw: &str) -> (Vec<String>, Vec<String>) {
         "topic",
         "vevo",
         "records",
-        "album",
     ];
     let normalized_keys = strip_edition_parens(raw)
         .replace(['#', '♯'], " sharp ")
@@ -987,8 +980,15 @@ fn evaluate_track_match(
                     || strip_trailing_channel_suffixes(&inferred_id, &target_artist_id)
                         == target_artist_id);
             let artist_ok = if featured_only_target {
-                combined.len() > target_all_segs.len()
-                    && matches_core_credits(&combined, &target_all_segs, false)
+                if !cand_title_featured.is_empty() {
+                    !with_prefix.is_empty()
+                        && matches_core_credits(&cand_title_featured, &target_title_featured, false)
+                } else {
+                    combined.len() > target_all_segs.len()
+                        && combined
+                            .get(1..)
+                            .is_some_and(|rest| matches_core_credits(rest, &target_all_segs, false))
+                }
             } else {
                 exact_inferred || matches_core_credits(&combined, &target_all_segs, true)
             };
@@ -1013,8 +1013,15 @@ fn evaluate_track_match(
                     || strip_trailing_channel_suffixes(&cand_artist_id, &target_artist_id)
                         == target_artist_id);
             let artist_ok = if featured_only_target {
-                combined.len() > target_all_segs.len()
-                    && matches_core_credits(&combined, &target_all_segs, false)
+                if !cand_title_featured.is_empty() {
+                    !with_prefix.is_empty()
+                        && matches_core_credits(&cand_title_featured, &target_title_featured, false)
+                } else {
+                    combined.len() > target_all_segs.len()
+                        && combined
+                            .get(1..)
+                            .is_some_and(|rest| matches_core_credits(rest, &target_all_segs, false))
+                }
             } else {
                 exact_full_artist || matches_core_credits(&combined, &target_all_segs, true)
             };
@@ -2916,6 +2923,14 @@ mod tests {
             162,
             162,
         ));
+        assert!(is_strong_track_match(
+            "Linkin Park",
+            "Faint",
+            "Linkin Park Official",
+            "Linkin Park VEVO - Faint",
+            162,
+            162,
+        ));
         // Title-only request with featured artist must require an additional primary artist
         // rather than letting the featured guest replace the primary artist.
         assert!(is_strong_track_match(
@@ -2923,6 +2938,14 @@ mod tests {
             "Bad Blood (feat. Kendrick Lamar)",
             "Taylor Swift, Kendrick Lamar",
             "Bad Blood",
+            200,
+            200,
+        ));
+        assert!(is_strong_track_match(
+            "",
+            "Bad Blood (feat. Kendrick Lamar)",
+            "Taylor Swift",
+            "Bad Blood (feat. Kendrick Lamar)",
             200,
             200,
         ));
@@ -2934,7 +2957,15 @@ mod tests {
             200,
             200,
         ));
-        // Mono vs Stereo qualifiers must stay distinct during matching and ranking.
+        assert!(!is_strong_track_match(
+            "",
+            "Bad Blood (feat. Kendrick Lamar)",
+            "Kendrick Lamar",
+            "Bad Blood (feat. Taylor Swift)",
+            200,
+            200,
+        ));
+        // Mono/Stereo and Single/Album qualifiers must stay distinct during matching and ranking.
         assert!(!is_strong_track_match(
             "Artist",
             "Song (Mono)",
@@ -2948,6 +2979,22 @@ mod tests {
             "Song (Mono)",
             "Artist",
             "Song (Mono)",
+            200,
+            200,
+        ));
+        assert!(!is_strong_track_match(
+            "Artist",
+            "Song (Single Version)",
+            "Artist",
+            "Song (Album Version)",
+            200,
+            200,
+        ));
+        assert!(is_strong_track_match(
+            "Artist",
+            "Song (Single Version)",
+            "Artist",
+            "Song (Single Version)",
             200,
             200,
         ));
