@@ -206,9 +206,23 @@ fn strip_edition_parens(raw: &str) -> String {
             if let Some(rel_end) = chars[i + 1..].iter().position(|&c| c == close) {
                 let inner: String = chars[i + 1..i + 1 + rel_end].iter().collect();
                 let low = inner.to_ascii_lowercase();
-                let has_part_marker = low
-                    .split(|c: char| !c.is_alphanumeric())
-                    .any(|t| matches!(t, "part" | "pt"));
+                let has_part_marker = low.split(|c: char| !c.is_alphanumeric()).any(|t| {
+                    matches!(
+                        t,
+                        "part"
+                            | "pt"
+                            | "i"
+                            | "ii"
+                            | "iii"
+                            | "iv"
+                            | "v"
+                            | "vi"
+                            | "vii"
+                            | "viii"
+                            | "ix"
+                            | "x"
+                    )
+                });
                 if !has_part_marker && NOISE.iter().any(|k| low.contains(k)) {
                     out.push(' ');
                     i += rel_end + 2;
@@ -239,8 +253,9 @@ fn extract_primary_artist(raw: &str) -> String {
         ", ",
     ] {
         if let Some(idx) = low.find(sep)
-            && idx >= 2
+            && idx >= 1
             && let Some(head) = trimmed.get(..idx)
+            && !head.trim().is_empty()
         {
             return head.trim().to_owned();
         }
@@ -257,7 +272,7 @@ fn is_part_or_number_token(tok: &str) -> bool {
     }
     matches!(
         tok,
-        "ii" | "iii" | "iv" | "v" | "vi" | "vii" | "viii" | "ix" | "x" | "pt" | "part"
+        "i" | "ii" | "iii" | "iv" | "v" | "vi" | "vii" | "viii" | "ix" | "x" | "pt" | "part"
     )
 }
 
@@ -602,7 +617,10 @@ pub fn is_strong_track_match(
     }
 
     // 2. Symmetric title verification against candidate title ONLY.
-    let (target_t_tokens, target_parts) = title_tokens_and_parts(target_title);
+    // Strip an artist prefix from both target and candidate titles so identical prefixed titles
+    // (e.g. "Bach: Goldberg Variations") compare symmetrically.
+    let stripped_t_title = strip_artist_from_cand_title(target_title, &artist_tokens);
+    let (target_t_tokens, target_parts) = title_tokens_and_parts(&stripped_t_title);
     if target_t_tokens.is_empty() {
         return false;
     }
@@ -1111,7 +1129,7 @@ pub async fn resolve_audio(video: &DiscoverVideo, payload: Value) -> Result<Valu
         return Err(HttpError::new(400, "videoId, artist, or title is required"));
     }
 
-    let base_cache_key = if !video_id.is_empty() {
+    let base_cache_key = if is_youtube_video_id(&video_id) {
         video_id.clone()
     } else {
         format!(
@@ -1581,6 +1599,33 @@ mod tests {
             "Slow Dancing",
             187,
             187,
+        ));
+        // Inverse collaboration case: target "V, IU" must extract primary artist "V" and reject sole "IU".
+        assert_eq!(extract_primary_artist("V, IU"), "V");
+        assert!(!is_strong_track_match(
+            "V, IU",
+            "Slow Dancing",
+            "IU",
+            "Slow Dancing",
+            187,
+            187,
+        ));
+        assert!(is_strong_track_match(
+            "V, IU",
+            "Slow Dancing",
+            &collab_artist,
+            "Slow Dancing",
+            187,
+            187,
+        ));
+        // Identical artist-prefixed titles must match symmetrically.
+        assert!(is_strong_track_match(
+            "Bach",
+            "Bach: Goldberg Variations",
+            "Bach",
+            "Bach: Goldberg Variations",
+            240,
+            240,
         ));
         // Trailing duration ("0:30") must win over an album named "3:00".
         assert_eq!(extract_ytm_duration_from_runs(&collab_runs), 30);
