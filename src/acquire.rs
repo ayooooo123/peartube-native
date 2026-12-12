@@ -1744,7 +1744,10 @@ where
         }
         let body = {
             let jobs = self.jobs.lock().expect("acquirer jobs");
-            Value::Array(jobs.iter().map(Job::to_json).collect()).to_string()
+            // `writeJsonState` appends a trailing newline; keep the bytes byte-equal to the app's.
+            let mut body = Value::Array(jobs.iter().map(Job::to_json).collect()).to_string();
+            body.push('\n');
+            body
         };
         let _ = self.files.write_jobs(&body);
     }

@@ -41,6 +41,14 @@ const acquireHttpPath = writePatched(
   },
   'acquire-http.mjs'
 )
+const acquireCopyPath = writePatched(
+  'src/acquire-copy.js',
+  {
+    "'./acquire-http.js'": `"${pathToFileURL(acquireHttpPath).href}"`,
+    "'#logger'": stub('acquire-mirror-plants.mjs')
+  },
+  'acquire-copy.mjs'
+)
 const modulePath = writePatched(
   'src/acquire.js',
   {
@@ -51,6 +59,8 @@ const modulePath = writePatched(
     "'./ssrf.js'": stub('acquire-mirror-plants.mjs'),
     "'./identify.js'": stub('acquire-mirror-identify.mjs'),
     "'./acquire-http.js'": `"${pathToFileURL(acquireHttpPath).href}"`,
+    "'./acquire-copy.js'": `"${pathToFileURL(acquireCopyPath).href}"`,
+    "'./state-file.js'": stub('acquire-mirror-state-file.mjs'),
     "'#logger'": stub('acquire-mirror-plants.mjs')
   },
   'acquire.mjs'

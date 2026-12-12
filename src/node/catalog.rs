@@ -232,10 +232,11 @@ impl Catalog {
         }
     }
 
-    /// `refreshPrimaryCache()`: replace, never merge.
-    pub async fn refresh_primary(&self, force: bool) {
+    /// `refreshPrimaryCache()`: replace, never merge. Returns `Err` when the primary view scan
+    /// fails, so the migrator can surface the update failure instead of trusting a stale set.
+    pub async fn refresh_primary(&self, force: bool) -> Result<(), String> {
         if self.channel.closing() {
-            return;
+            return Ok(());
         }
         if force {
             self.channel.auto().wakeup.request_lookup();
@@ -249,7 +250,7 @@ impl Catalog {
         }
         let head = self.channel.view().head();
         if head.is_some() && lock(&self.primary).head == head {
-            return;
+            return Ok(());
         }
         // A landed view whose blocks nobody serves ends at the read timeout: the last complete
         // scan stands, and the head is left unrecorded so the next tick rescans.
@@ -257,7 +258,7 @@ impl Catalog {
         let Ok((entries, discovered)) =
             super::sources::scan_view(self.channel.view(), &primary_key).await
         else {
-            return;
+            return Err("primary channel view scan failed".to_owned());
         };
         let scope = format!("channel:{primary_key}");
         for item in &entries {
@@ -274,6 +275,7 @@ impl Catalog {
             // A sparse/failed walk must be retried, and an apply during the walk invalidates it.
             primary.head = head.filter(|head| Some(*head) == self.channel.view().head());
         }
+        Ok(())
     }
 
     /// Reads the node's own channel snapshot (`primaryCache.entries`) under its lock.
@@ -374,8 +376,11 @@ impl Catalog {
             .filter(|key| filter.as_deref().is_none_or(|filter| filter == key))
             .collect();
         let primary_refresh = async {
-            if primary_used && primary_wanted {
-                self.refresh_primary(false).await;
+            if primary_used
+                && primary_wanted
+                && let Err(_error) = self.refresh_primary(false).await
+            {
+                // Best-effort during listing: a failed scan keeps the last complete one.
             }
         };
         let source_refresh = join_all(
@@ -917,8 +922,10 @@ impl Catalog {
 
     /// `discoveredSources()`.
     pub async fn discovered_sources(&self) -> Vec<super::api::DiscoveredSource> {
-        if self.channel.use_primary() || self.channel.has_entries() {
-            self.refresh_primary(false).await;
+        if (self.channel.use_primary() || self.channel.has_entries())
+            && let Err(_error) = self.refresh_primary(false).await
+        {
+            // Best-effort discovery: a failed scan keeps the last complete one.
         }
         let primary = lock(&self.primary).discovered.clone();
         let active: Vec<String> = self

@@ -1016,28 +1016,119 @@ fn needs_legacy_recovery(cfg: &ExternalConfig) -> bool {
 }
 
 fn inspect_config_file(file: &Path) -> ConfigFileState {
-    let Ok(meta) = fs::metadata(file) else {
-        return ConfigFileState::Uninitialized;
+    let meta = match fs::metadata(file) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // A quarantined file must stay blocked: a fresh read must not fall through to the
+            // default and silently overwrite the quarantined bytes.
+            return if find_quarantine_backup(file).is_some() {
+                ConfigFileState::Corrupt
+            } else {
+                ConfigFileState::Uninitialized
+            };
+        }
+        // The destination's parent is a file, not a folder: recovery must not call this "corrupt"
+        // and swallow the write — the later write surfaces the real ENOTDIR.
+        Err(e) if e.kind() == std::io::ErrorKind::NotADirectory => {
+            return ConfigFileState::Uninitialized;
+        }
+        Err(_) => {
+            quarantine_corrupt_file(file);
+            return ConfigFileState::Corrupt;
+        }
     };
     if meta.len() == 0 {
         return ConfigFileState::Uninitialized;
     }
-    let Ok(raw_text) = fs::read_to_string(file) else {
-        return ConfigFileState::Corrupt;
+    let raw_text = match fs::read_to_string(file) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return ConfigFileState::Uninitialized;
+        }
+        Err(_) => {
+            quarantine_corrupt_file(file);
+            return ConfigFileState::Corrupt;
+        }
     };
     if raw_text.trim().is_empty() {
         return ConfigFileState::Uninitialized;
     }
-    let Ok(raw_val) = serde_json::from_str::<Value>(&raw_text) else {
-        return ConfigFileState::Corrupt;
+    let raw_val = match serde_json::from_str::<Value>(&raw_text) {
+        Ok(v) => v,
+        Err(_) => {
+            quarantine_corrupt_file(file);
+            return ConfigFileState::Corrupt;
+        }
     };
     if !raw_val.is_object() {
+        quarantine_corrupt_file(file);
         return ConfigFileState::Corrupt;
     }
     match merge_update(&ExternalConfig::default(), &raw_val, false) {
         Ok(cfg) => ConfigFileState::Loaded(Box::new(cfg)),
-        Err(_) => ConfigFileState::Corrupt,
+        Err(_) => {
+            quarantine_corrupt_file(file);
+            ConfigFileState::Corrupt
+        }
     }
+}
+
+pub(crate) fn quarantine_corrupt_file(path: &Path) {
+    // G3-compliant shared loader: atomic quarantine for corrupt/unreadable (not NotFound).
+    // Matches reviewed JS quarantineStateFile with unique name, dir sync; blocks silent defaults by moving the bad file aside before any default write.
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let dir = path.parent().unwrap_or(path);
+    let base = path.file_name().and_then(|s| s.to_str()).unwrap_or("state");
+    let mut i = 0;
+    loop {
+        let suffix = if i == 0 {
+            format!("corrupt-{}", timestamp)
+        } else {
+            format!("corrupt-{}-{}", timestamp, i)
+        };
+        let qpath = dir.join(format!("{}.{}", base, suffix));
+        if !qpath.exists() {
+            if let Err(e) = fs::rename(path, &qpath) {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    return;
+                }
+                // quarantine failed; corrupt remains but load fails loudly in caller (no silent default)
+                return;
+            }
+            if let Err(_e) = fs::File::open(dir).and_then(|f| f.sync_all()) {
+                // Best-effort directory fsync: the rename already moved the corrupt file aside,
+                // so a missing dir sync only loses crash durability, never the quarantined bytes.
+            }
+            return;
+        }
+        i += 1;
+        if i > 100 {
+            return;
+        }
+    }
+}
+
+/// The newest `<name>.corrupt-*` backup for `path`, if any. Loaders consult this on a missing file
+/// so a quarantine survives repeat reads and a fresh restart (never regenerate a blocked path).
+pub(crate) fn find_quarantine_backup(path: &Path) -> Option<PathBuf> {
+    let dir = path.parent().unwrap_or(path);
+    let base = path.file_name()?.to_str()?;
+    let prefix = format!("{base}.corrupt-");
+    let mut matches: Vec<PathBuf> = fs::read_dir(dir)
+        .ok()?
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(&prefix))
+        })
+        .collect();
+    matches.sort();
+    matches.pop()
 }
 
 fn serialize_config(cfg: &ExternalConfig) -> Result<String, ExternalError> {
@@ -2105,5 +2196,45 @@ mod tests {
                 std::io::ErrorKind::InvalidInput
             );
         }
+    }
+
+    #[test]
+    fn corrupt_state_is_quarantined_and_preserved_rather_than_overwritten_with_defaults() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("external-providers.json");
+        let corrupt_content = " { invalid : json , ";
+        fs::write(&file, corrupt_content).expect("write corrupt");
+
+        let state = inspect_config_file(&file);
+        assert!(
+            matches!(state, ConfigFileState::Corrupt),
+            "corrupt JSON must be detected"
+        );
+
+        assert!(
+            !file.exists(),
+            "corrupt file must be removed by quarantine (not overwritten with defaults)"
+        );
+
+        let has_quarantine = fs::read_dir(dir.path())
+            .expect("read dir")
+            .filter_map(Result::ok)
+            .any(|e| e.file_name().to_string_lossy().contains("corrupt"));
+        assert!(
+            has_quarantine,
+            "quarantine backup .corrupt-* must exist with original content"
+        );
+
+        let backups: Vec<_> = fs::read_dir(dir.path())
+            .expect("read dir")
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains("corrupt"))
+            .map(|e| e.path())
+            .collect();
+        let backup_content = fs::read_to_string(&backups[0]).expect("read backup");
+        assert_eq!(
+            backup_content, corrupt_content,
+            "original corrupt content preserved in backup; no silent default written"
+        );
     }
 }

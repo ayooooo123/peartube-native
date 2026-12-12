@@ -1862,17 +1862,35 @@ impl<N: Node> Api<N> {
             let node = node
                 .clone()
                 .ok_or_else(|| HttpError::new(503, "Node still starting"))?;
-            // A body the app cannot parse reads as `{}`: clearing is the common case.
-            let body = self.read_body(req.body).await.unwrap_or(Value::Null);
-            let key = body.get("key").and_then(Value::as_str);
-            let mut cleared = node.clear_cache(key, None).await.map_err(node_error)?;
-            if key.is_none()
-                && let Some(external) = &self.options.external
-            {
-                let extra = external.clear_cache().await;
-                cleared.reclaimed_bytes = cleared.reclaimed_bytes.saturating_add(extra);
+            // A malformed or oversized body must answer 400/413 instead of clearing the cache.
+            let payload = self.read_body(req.body).await?;
+            if !payload.is_object() {
+                return Err(HttpError::new(400, "Body must be a JSON object"));
             }
-            return Ok(Some(value(cleared)?));
+            let object = payload.as_object().expect("payload is an object");
+            if object.contains_key("key") && !object.get("key").is_some_and(Value::is_null) {
+                let key = object.get("key").and_then(Value::as_str);
+                let Some(key) = key.filter(|key| !js_trim(key).is_empty()) else {
+                    return Err(HttpError::new(400, "key must be a non-empty string"));
+                };
+                return Ok(Some(value(
+                    node.clear_cache(Some(key), None)
+                        .await
+                        .map_err(node_error)?,
+                )?));
+            }
+            if object.get("all").and_then(Value::as_bool) == Some(true) {
+                let mut cleared = node.clear_cache(None, None).await.map_err(node_error)?;
+                if let Some(external) = &self.options.external {
+                    let extra = external.clear_cache().await;
+                    cleared.reclaimed_bytes = cleared.reclaimed_bytes.saturating_add(extra);
+                }
+                return Ok(Some(value(cleared)?));
+            }
+            return Err(HttpError::new(
+                400,
+                "Provide \"key\" or { \"all\": true } to clear cache",
+            ));
         }
         if *method == Method::POST && path == "/v1/acquire" {
             let acquirer = self

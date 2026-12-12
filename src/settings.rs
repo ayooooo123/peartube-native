@@ -716,10 +716,12 @@ impl Settings {
         }
     }
 
-    /// Writes tmp then renames, so a crash leaves the old file whole.
+    /// Writes tmp then renames, so a crash leaves the old file whole. `writeJsonState` appends a
+    /// trailing newline, so the bytes match the app's `settings.json` exactly.
     fn write(&self, value: &Map<String, Value>) -> Result<(), SettingsError> {
-        let text = serde_json::to_string_pretty(&Value::Object(value.clone()))
+        let mut text = serde_json::to_string_pretty(&Value::Object(value.clone()))
             .map_err(|err| SettingsError::new(500, err.to_string()))?;
+        text.push('\n');
         let mut tmp = self.file.clone().into_os_string();
         tmp.push(".tmp");
         let tmp = PathBuf::from(tmp);

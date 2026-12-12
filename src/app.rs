@@ -534,6 +534,9 @@ where
     legacy_external_storage_dirs: Vec<String>,
     last_external_migration_error: Option<String>,
     migrate_task: Option<tokio::task::JoinHandle<()>>,
+    /// The forwarder tasks `attach_node` spawned for the current node, aborted on restart/retire
+    /// so the closed node and its caches are actually dropped.
+    node_tasks: Vec<tokio::task::JoinHandle<()>>,
     node_owner: Option<Owner>,
     current_storage_dir: Option<String>,
     api_url: Option<String>,
@@ -602,6 +605,7 @@ where
             legacy_external_storage_dirs: Vec::new(),
             last_external_migration_error: None,
             migrate_task: None,
+            node_tasks: Vec::new(),
             node_owner: None,
             current_storage_dir: None,
             api_url: None,
@@ -969,39 +973,40 @@ where
             let _ = changes.send(());
         }));
         self.swarm_unlisten = Some(listener);
+        let mut tasks = Vec::new();
         let changes = self.changes.clone();
         let mut onchange = node.onchange();
-        tokio::spawn(async move {
+        tasks.push(tokio::spawn(async move {
             while onchange.changed().await.is_ok() {
                 if changes.send(()).is_err() {
                     return;
                 }
             }
-        });
+        }));
         let account_events = self.events.clone();
         let mut on_account = node.on_account_change();
-        tokio::spawn(async move {
+        tasks.push(tokio::spawn(async move {
             while on_account.changed().await.is_ok() {
                 if account_events.send(AppEvent::Account).is_err() {
                     return;
                 }
             }
-        });
+        }));
         let pair_events = self.events.clone();
         let pair_node = node.clone();
         let mut on_pair = node.on_pair_change();
-        tokio::spawn(async move {
+        tasks.push(tokio::spawn(async move {
             while on_pair.changed().await.is_ok() {
                 let pair = Box::new(pair_node.pair_status().await);
                 if pair_events.send(AppEvent::Pair { pair }).is_err() {
                     return;
                 }
             }
-        });
+        }));
         let pair_event_events = self.events.clone();
         let pair_event_shared = Arc::clone(&self.shared);
         let mut on_pair_event = node.on_pair_event();
-        tokio::spawn(async move {
+        tasks.push(tokio::spawn(async move {
             loop {
                 match on_pair_event.recv().await {
                     Ok(pair_event) => {
@@ -1031,7 +1036,8 @@ where
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
                 }
             }
-        });
+        }));
+        self.node_tasks = tasks;
         // `attachNode`: a suspend that came while the node was opening suspends it too.
         if self.is_suspended() {
             self.suspend_node(&node).await;
@@ -1307,6 +1313,9 @@ where
         if let Some(task) = self.migrate_task.take() {
             task.abort();
         }
+        for task in self.node_tasks.drain(..) {
+            task.abort();
+        }
         let update_timer = self.update_timer.take();
         self.cancel(update_timer);
         let node = self.node();
@@ -1331,7 +1340,9 @@ where
         if let Some(unlisten) = self.swarm_unlisten.take() {
             unlisten();
         }
-        let _ = node.close().await;
+        if let Err(error) = node.close().await {
+            eprintln!("node close failed: {error}");
+        }
     }
 
     // ----------------------------------------------------------------------------------------
@@ -3200,6 +3211,41 @@ mod suspend_tests {
         assert!(fatal.try_recv().is_err(), "no fatal event");
         host.shutdown();
         assert_eq!(titles_after_reopen(second.path()), ["imdb:tt0000002"]);
+    }
+
+    /// A restart aborts the old node's forwarders, so the old `CoreNode` is actually dropped and
+    /// its caches freed. Before the fix, the pair forwarder held `Arc<CoreNode>` forever.
+    #[test]
+    fn restart_drops_the_old_node_after_aborting_its_forwarders() {
+        let first = tempfile::tempdir().expect("first tempdir");
+        let second = tempfile::tempdir().expect("second tempdir");
+        let host = Arc::new(AppHost::spawn(None).expect("spawn host"));
+        let node1 = open(&host, first.path());
+        let weak1 = Arc::downgrade(&node1);
+        drop(node1);
+
+        // Close the first node (aborts its forwarders), then attach a second, as `start` does.
+        done(&call(
+            &host,
+            Box::new(move |app| {
+                Box::pin(async move {
+                    app.close_worker().await;
+                    Ok(())
+                })
+            }),
+        ))
+        .expect("close_worker call");
+        let _node2 = open(&host, second.path());
+
+        let deadline = Instant::now() + LONG;
+        while weak1.upgrade().is_some() {
+            assert!(
+                Instant::now() < deadline,
+                "the first node leaked past its forwarders"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        host.shutdown();
     }
 
     /// A shutdown right behind a suspend returns whether the park lands before the release or

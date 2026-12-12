@@ -38,8 +38,8 @@ pub trait Channel {
     /// `b4a.toString(ctx.channel.channel.local.key, 'hex')`.
     fn local_key(&self) -> String;
 
-    /// `ctx.channel.append(op)`.
-    fn append(&mut self, op: Value) -> impl Future<Output = ()>;
+    /// `ctx.channel.append(op)`. An append failure must surface, never be swallowed.
+    fn append(&mut self, op: Value) -> impl Future<Output = Result<(), String>>;
 
     /// `ctx.channel.currentChannelEpoch()`.
     fn current_channel_epoch(&mut self) -> impl Future<Output = u64>;
@@ -266,6 +266,56 @@ fn parse_optional_seed_from_json(value: &Value, strict: bool) -> Result<String, 
     parse_optional_seed(master_seed.as_deref(), mnemonic.as_deref(), strict)
 }
 
+/// `validatePersistedIdentity`: a saved `identity.json` that fails is quarantined and the open
+/// fails loudly — never read as empty, which would mint a fresh key pair over the saved one.
+fn validate_persisted_identity(value: &Value) -> bool {
+    let Value::Object(map) = value else {
+        return false;
+    };
+    if let Some(seed) = map.get("masterSeed") {
+        let Value::String(seed) = seed else {
+            return false;
+        };
+        let clean = js_trim(seed).to_lowercase();
+        if !clean.is_empty() && !is_hex64(&clean) {
+            return false;
+        }
+    }
+    if let Some(mnemonic) = map.get("mnemonic") {
+        let Value::String(mnemonic) = mnemonic else {
+            return false;
+        };
+        let clean = normalize_mnemonic(mnemonic);
+        if !clean.is_empty() && !validate_mnemonic(&clean) {
+            return false;
+        }
+    }
+    if let Some(founded) = map.get("founded") {
+        let Value::String(founded) = founded else {
+            return false;
+        };
+        let clean = js_trim(founded).to_lowercase();
+        if !clean.is_empty() && !is_hex64(&clean) {
+            return false;
+        }
+    }
+    if let Some(keys) = map.get("accessKeys") {
+        let Value::Object(keys) = keys else {
+            return false;
+        };
+        for key in keys.values() {
+            let Value::String(key) = key else {
+                return false;
+            };
+            let clean = js_trim(key).to_lowercase();
+            if !is_hex64(&clean) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 fn load_access_map(target: &mut Map<String, Value>, entries: Option<&Value>) {
     target.clear();
     let Some(entries) = entries else {
@@ -346,10 +396,39 @@ impl<C: Channel> Identity<C> {
     pub fn new(ctx: IdentityContext<C>) -> Result<Self, IdentityError> {
         let file = ctx.storage.join("identity.json");
         let mut vault_mgr = VaultManager::new(&ctx.storage);
-        let saved = fs::read_to_string(&file)
-            .ok()
-            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-            .unwrap_or(Value::Object(Map::new()));
+        let saved = match fs::read_to_string(&file) {
+            Ok(text) => match serde_json::from_str::<Value>(&text) {
+                Ok(v) => {
+                    if !validate_persisted_identity(&v) {
+                        crate::external::store::quarantine_corrupt_file(&file);
+                        return Err(IdentityError::new(
+                            "corrupt identity.json quarantined (see .corrupt-* backup); never silently regenerates keys",
+                        ));
+                    }
+                    v
+                }
+                Err(_) => {
+                    crate::external::store::quarantine_corrupt_file(&file);
+                    return Err(IdentityError::new(
+                        "corrupt identity.json quarantined (see .corrupt-* backup); never silently regenerates keys",
+                    ));
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if crate::external::store::find_quarantine_backup(&file).is_some() {
+                    return Err(IdentityError::new(
+                        "identity.json was quarantined earlier; refusing to regenerate keys on repeat read or restart",
+                    ));
+                }
+                Value::Object(Map::new())
+            }
+            Err(_) => {
+                crate::external::store::quarantine_corrupt_file(&file);
+                return Err(IdentityError::new(
+                    "unreadable identity.json quarantined; never silently regenerates keys on repeat read or restart",
+                ));
+            }
+        };
 
         let mut access_keys = Map::new();
         let vault_meta = vault_mgr.metadata();
@@ -529,8 +608,10 @@ impl<C: Channel> Identity<C> {
         );
         payload.insert("founded".to_owned(), Value::String(founded.to_owned()));
         payload.insert("accessKeys".to_owned(), Value::Object(access_keys.clone()));
-        let text = serde_json::to_string_pretty(&Value::Object(payload))
+        let mut text = serde_json::to_string_pretty(&Value::Object(payload))
             .map_err(|e| IdentityError::new(e.to_string()))?;
+        // `writeJsonState` writes a trailing newline; keep the bytes byte-equal to the app's.
+        text.push('\n');
         write_file_0600(&self.file, text.as_bytes()).map_err(|e| IdentityError::new(e.to_string()))
     }
 
@@ -771,7 +852,10 @@ impl<C: Channel> Identity<C> {
                 "alias".to_owned(),
                 Value::String(clean_text(Some(alias), "")),
             );
-            self.channel.append(Value::Object(op)).await;
+            self.channel
+                .append(Value::Object(op))
+                .await
+                .map_err(IdentityError::new)?;
         }
         self.channel.update();
         out.insert("claimed".to_owned(), Value::Bool(true));
@@ -815,7 +899,10 @@ impl<C: Channel> Identity<C> {
         let mut op = Map::new();
         op.insert("type".to_owned(), Value::String("epoch".to_owned()));
         op.insert("epoch".to_owned(), Value::from(next_epoch));
-        self.channel.append(Value::Object(op)).await;
+        self.channel
+            .append(Value::Object(op))
+            .await
+            .map_err(IdentityError::new)?;
         let primary = self.channel.primary_key();
         let epoch_key = hex_encode(
             &self
@@ -1024,4 +1111,152 @@ fn js_number_of(value: Option<&Value>) -> f64 {
 /// `Number.isSafeInteger`.
 fn is_safe_integer(number: f64) -> bool {
     number.is_finite() && number.fract() == 0.0 && number.abs() <= 9_007_199_254_740_991.0
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    struct MockChannel;
+
+    impl Channel for MockChannel {
+        fn primary_key(&self) -> String {
+            String::new()
+        }
+        fn writable(&self) -> bool {
+            false
+        }
+        fn local_key(&self) -> String {
+            String::new()
+        }
+        fn append(&mut self, _op: Value) -> impl Future<Output = Result<(), String>> {
+            std::future::ready(Ok(()))
+        }
+        fn current_channel_epoch(&mut self) -> impl Future<Output = u64> {
+            std::future::ready(0)
+        }
+        fn local_role(&mut self) -> impl Future<Output = Option<String>> {
+            std::future::ready(None)
+        }
+        fn list_writers(&mut self) -> impl Future<Output = Vec<Value>> {
+            std::future::ready(Vec::new())
+        }
+        fn update(&mut self) {}
+    }
+
+    fn context(dir: &Path) -> IdentityContext<MockChannel> {
+        IdentityContext {
+            storage: dir.to_path_buf(),
+            mnemonic: None,
+            master_seed: None,
+            vault_key: None,
+            best_effort_vault_key: false,
+            guest: false,
+            channel: MockChannel,
+        }
+    }
+
+    struct FailingChannel;
+
+    impl Channel for FailingChannel {
+        fn primary_key(&self) -> String {
+            String::new()
+        }
+        fn writable(&self) -> bool {
+            false
+        }
+        fn local_key(&self) -> String {
+            String::new()
+        }
+        fn append(&mut self, _op: Value) -> impl Future<Output = Result<(), String>> {
+            std::future::ready(Err("append failed".to_owned()))
+        }
+        fn current_channel_epoch(&mut self) -> impl Future<Output = u64> {
+            std::future::ready(0)
+        }
+        fn local_role(&mut self) -> impl Future<Output = Option<String>> {
+            std::future::ready(None)
+        }
+        fn list_writers(&mut self) -> impl Future<Output = Vec<Value>> {
+            std::future::ready(Vec::new())
+        }
+        fn update(&mut self) {}
+    }
+
+    fn failing_context(dir: &Path) -> IdentityContext<FailingChannel> {
+        IdentityContext {
+            storage: dir.to_path_buf(),
+            mnemonic: None,
+            master_seed: None,
+            vault_key: None,
+            best_effort_vault_key: false,
+            guest: false,
+            channel: FailingChannel,
+        }
+    }
+
+    /// Polls a future that never parks: the mock channel answers immediately.
+    fn block_on<F: Future>(future: F) -> F::Output {
+        use std::pin::pin;
+        use std::task::{Context, Poll, Waker};
+        let mut future = pin!(future);
+        let waker = Waker::noop();
+        let mut context = Context::from_waker(waker);
+        loop {
+            match future.as_mut().poll(&mut context) {
+                Poll::Ready(value) => return value,
+                Poll::Pending => std::thread::yield_now(),
+            }
+        }
+    }
+
+    #[test]
+    fn corrupt_identity_quarantines_and_never_regenerates_on_first_repeat_or_fresh_open() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("identity.json");
+        let corrupt = b"{ this is not valid identity json ";
+        std::fs::write(&file, corrupt).expect("write corrupt identity");
+
+        // First read, repeat read, and fresh open all fail loudly instead of minting new keys.
+        assert!(
+            Identity::new(context(dir.path())).is_err(),
+            "first read must fail"
+        );
+        assert!(
+            Identity::new(context(dir.path())).is_err(),
+            "repeat read must fail"
+        );
+        assert!(
+            Identity::new(context(dir.path())).is_err(),
+            "fresh open must fail"
+        );
+
+        // No live identity.json was regenerated; the corrupt bytes are preserved in a backup.
+        assert!(
+            !file.exists(),
+            "corrupt identity.json must not be silently overwritten"
+        );
+        let backups: Vec<_> = std::fs::read_dir(dir.path())
+            .expect("read dir")
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains("corrupt"))
+            .collect();
+        assert!(
+            !backups.is_empty(),
+            "a .corrupt-* backup must preserve the original bytes"
+        );
+        assert_eq!(
+            std::fs::read(backups[0].path()).expect("read backup"),
+            corrupt
+        );
+    }
+
+    #[test]
+    fn rotate_epoch_surfaces_an_append_failure() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut identity = Identity::new(failing_context(dir.path())).expect("identity");
+        identity.ensure_vault().expect("unlocked vault");
+        let error = block_on(identity.rotate_epoch()).expect_err("append failure must surface");
+        assert_eq!(error.message(), "append failed");
+    }
 }

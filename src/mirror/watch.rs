@@ -545,7 +545,10 @@ impl WatchState {
     fn save(&self) {
         let text = {
             let ledger = self.ledger.lock().expect("mirror ledger");
-            serde_json::to_string_pretty(&*ledger).unwrap_or_default()
+            // `writeJsonState` appends a trailing newline; keep the bytes byte-equal to the app's.
+            let mut text = serde_json::to_string_pretty(&*ledger).unwrap_or_default();
+            text.push('\n');
+            text
         };
         let _ = self.files.write_atomic(&self.state_file, &text);
     }
@@ -899,16 +902,21 @@ impl WatchState {
             return false;
         }
         let name = basename(full);
+        // The app reads the list through `readJsonState(..., { validate: Array.isArray })`: a
+        // non-array list is invalid and falls through to the pin check, so only an array names a
+        // mirror.
         let listed = self
             .files
             .read(&join(&folder, MIRRORED_LIST))
             .and_then(|text| serde_json::from_str::<Value>(&crate::ipc::well_formed(&text)).ok())
-            .is_some_and(|list| match list {
-                Value::Array(names) => names.iter().any(|item| item.as_str() == Some(&name)),
-                // `includes`, which a string answers too.
-                Value::String(text) => text.contains(&name),
-                _ => false,
-            });
+            .and_then(|list| match list {
+                Value::Array(names) => names
+                    .iter()
+                    .any(|item| item.as_str() == Some(&name))
+                    .then_some(true),
+                _ => None,
+            })
+            .unwrap_or(false);
         listed || self.files.exists(&join(&folder, ALBUM_PIN))
     }
 

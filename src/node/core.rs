@@ -305,8 +305,11 @@ impl IdentityChannel for ChannelHandle {
         self.require().local_key()
     }
 
-    async fn append(&mut self, op: Value) {
-        let _ = self.require().append(op).await;
+    async fn append(&mut self, op: Value) -> Result<(), String> {
+        self.require()
+            .append(op)
+            .await
+            .map_err(|error| error.to_string())
     }
 
     async fn current_channel_epoch(&mut self) -> u64 {
