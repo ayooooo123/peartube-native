@@ -6,7 +6,6 @@
 //! through `MirrorHost::search_sources`.
 
 use std::collections::{HashMap, HashSet};
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -40,6 +39,7 @@ use crate::discover_video::{
 };
 use crate::external::http_client::BROWSER_UA;
 use crate::external::proxy::StreamProxyResponse;
+use crate::external::store::{load_json_state, write_json_state};
 use crate::http::{DiscoverBridge, HttpError};
 use crate::identify::ubit_info;
 use crate::mirror::MirrorHost;
@@ -102,6 +102,7 @@ struct SavedCreator {
     source: String,
     #[serde(default)]
     handle: String,
+    #[serde(default)]
     name: String,
     url: String,
     #[serde(default)]
@@ -114,8 +115,8 @@ struct SavedCreator {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SavedFile {
-    version: u32,
     #[serde(default)]
+    version: u32,
     creators: Vec<SavedCreator>,
 }
 
@@ -322,8 +323,24 @@ impl DiscoverHost {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn persist_creators(&self, creators: &[SavedCreator]) {
-        save_creators(&self.file, creators);
+    fn persist_creators(
+        &self,
+        state: &mut State,
+        creators: Vec<SavedCreator>,
+    ) -> Result<(), HttpError> {
+        let payload = SavedFile {
+            version: 1,
+            creators,
+        };
+        let mut bytes = serde_json::to_vec_pretty(&payload)
+            .map_err(|err| HttpError::new(500, err.to_string()))?;
+        bytes.push(b'\n');
+        write_json_state(&self.file, &bytes).map_err(|err| {
+            eprintln!("discover.json save failed: {}", err.message());
+            HttpError::new(503, "Failed to persist followed creators")
+        })?;
+        state.creators = payload.creators;
+        Ok(())
     }
 
     fn backfill_creator_avatar(&self, payload: &Value) {
@@ -375,8 +392,8 @@ impl DiscoverHost {
         if raw_avatar.is_empty() {
             return;
         }
-        let mut updated = false;
-        for saved in &mut state.creators {
+        let mut updated = None;
+        for (index, saved) in state.creators.iter().enumerate() {
             if !saved.avatar_url.is_empty() {
                 continue;
             }
@@ -391,15 +408,14 @@ impl DiscoverHost {
                 && saved.source.eq_ignore_ascii_case(csource)
                 && saved.name.eq_ignore_ascii_case(cname);
             if id_match || url_match || name_match {
-                saved.avatar_url = raw_avatar.clone();
-                updated = true;
+                let creators = updated.get_or_insert_with(|| state.creators.clone());
+                creators[index].avatar_url = raw_avatar.clone();
             }
         }
-        if updated {
+        if let Some(creators) = updated
+            && self.persist_creators(&mut state, creators).is_ok()
+        {
             let _ = state.register_thumb(&raw_avatar);
-            let snapshot = state.creators.clone();
-            drop(state);
-            self.persist_creators(&snapshot);
         }
     }
 
@@ -1381,56 +1397,48 @@ impl DiscoverBridge for DiscoverHost {
                 record.avatar_url = explicit_avatar;
             }
 
-            let (creator_json, all_creators, snapshot) = {
-                let mut state = self.lock_state();
-                if let Some(existing) = state.creators.iter_mut().find(|c| c.id == record.id) {
-                    if existing.followed_at > 0 {
-                        record.followed_at = existing.followed_at;
-                    }
-                    if record.avatar_url.is_empty() && !existing.avatar_url.is_empty() {
-                        record.avatar_url = existing.avatar_url.clone();
-                    }
-                    *existing = record.clone();
-                } else {
-                    if state.creators.len() >= MAX_CREATORS {
-                        return Err(HttpError::new(
-                            400,
-                            format!("You can follow at most {MAX_CREATORS} creators"),
-                        ));
-                    }
-                    state.creators.insert(0, record.clone());
+            let mut state = self.lock_state();
+            let mut creators = state.creators.clone();
+            if let Some(existing) = creators.iter_mut().find(|c| c.id == record.id) {
+                if existing.followed_at > 0 {
+                    record.followed_at = existing.followed_at;
                 }
-                state.feed_cache.remove(&record.id);
-                let snapshot = state.creators.clone();
-                let creator_json = state.hydrate_creator(&record);
-                let all_creators = state.list_hydrated();
-                (creator_json, all_creators, snapshot)
-            };
-            self.persist_creators(&snapshot);
-            Ok(json!({ "creator": creator_json, "creators": all_creators }))
+                if record.avatar_url.is_empty() {
+                    record.avatar_url = std::mem::take(&mut existing.avatar_url);
+                }
+                *existing = record.clone();
+            } else {
+                if creators.len() >= MAX_CREATORS {
+                    return Err(HttpError::new(
+                        400,
+                        format!("You can follow at most {MAX_CREATORS} creators"),
+                    ));
+                }
+                creators.insert(0, record.clone());
+            }
+            self.persist_creators(&mut state, creators)?;
+            state.feed_cache.remove(&record.id);
+            Ok(
+                json!({ "creator": state.hydrate_creator(&record), "creators": state.list_hydrated() }),
+            )
         })
     }
 
-    fn unfollow_creator(&self, raw_id: &str) -> Value {
+    fn unfollow_creator(&self, raw_id: &str) -> Result<Value, HttpError> {
         let decoded = percent_decode(raw_id.trim());
-        let (removed, all_creators, snapshot) = {
-            let mut state = self.lock_state();
-            let before = state.creators.len();
-            state.creators.retain(|c| c.id != decoded);
+        let mut state = self.lock_state();
+        let removed = state.creators.iter().any(|c| c.id == decoded);
+        if removed {
+            let creators = state
+                .creators
+                .iter()
+                .filter(|c| c.id != decoded)
+                .cloned()
+                .collect();
+            self.persist_creators(&mut state, creators)?;
             state.feed_cache.remove(&decoded);
-            let removed = state.creators.len() != before;
-            let snapshot = if removed {
-                Some(state.creators.clone())
-            } else {
-                None
-            };
-            let all_creators = state.list_hydrated();
-            (removed, all_creators, snapshot)
-        };
-        if let Some(snapshot) = snapshot {
-            self.persist_creators(&snapshot);
         }
-        json!({ "removed": removed, "creators": all_creators })
+        Ok(json!({ "removed": removed, "creators": state.list_hydrated() }))
     }
 
     fn feed<'a>(
@@ -2640,54 +2648,24 @@ fn sc_artwork(raw: &str) -> String {
 }
 
 fn load_saved(file: &Path) -> Vec<SavedCreator> {
-    let Ok(raw) = fs::read_to_string(file) else {
-        return Vec::new();
-    };
-    let Ok(parsed) = serde_json::from_str::<SavedFile>(&raw) else {
-        return Vec::new();
-    };
-    parsed
-        .creators
+    let creators = load_json_state(file, Vec::new, |bytes| {
+        if !bytes.trim_ascii_start().starts_with(b"{") {
+            return Err("Expected a creator list object".to_owned());
+        }
+        serde_json::from_slice::<SavedFile>(bytes)
+            .map(|file| file.creators)
+            .map_err(|err| err.to_string())
+    })
+    .unwrap_or_else(|err| {
+        eprintln!("discover.json load failed: {}", err.message());
+        Vec::new()
+    });
+    creators
         .into_iter()
         .filter(|c| {
             DISCOVER_SOURCES.contains(&c.source.as_str()) && !c.id.is_empty() && !c.url.is_empty()
         })
         .collect()
-}
-
-fn save_creators(file: &Path, creators: &[SavedCreator]) {
-    if let Some(parent) = file.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let payload = SavedFile {
-        version: 1,
-        creators: creators.to_vec(),
-    };
-    let Ok(mut json) = serde_json::to_string_pretty(&payload) else {
-        return;
-    };
-    json.push('\n');
-    let tmp = file.with_extension(format!("json.tmp.{}", std::process::id()));
-    #[cfg(unix)]
-    let write_ok = {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)
-            .and_then(|mut f| f.write_all(json.as_bytes()))
-            .is_ok()
-    };
-    #[cfg(not(unix))]
-    let write_ok = fs::write(&tmp, json.as_bytes()).is_ok();
-    if write_ok {
-        let _ = fs::rename(&tmp, file);
-    } else {
-        let _ = fs::remove_file(&tmp);
-    }
 }
 
 fn acquire_id_for(source: &str, url: &str) -> String {
@@ -2892,7 +2870,9 @@ mod tests {
         let reopened = DiscoverHost::open(dir.path(), false, Arc::new(|| None), Arc::new(|| None));
         let listed = reopened.list_creators();
         assert_eq!(listed["creators"].as_array().map(Vec::len), Some(1));
-        let removed = reopened.unfollow_creator("youtube%3AUCSJ4gkVC6NrvII8umztf0Ow");
+        let removed = reopened
+            .unfollow_creator("youtube%3AUCSJ4gkVC6NrvII8umztf0Ow")
+            .expect("unfollow");
         assert_eq!(removed["removed"], true);
         assert_eq!(removed["creators"].as_array().map(Vec::len), Some(0));
     }

@@ -282,7 +282,7 @@ pub trait CastBridge: Send + Sync {
 pub trait DiscoverBridge: Send + Sync {
     fn list_creators(&self) -> Value;
     fn follow_creator<'a>(&'a self, payload: Value) -> BoxFuture<'a, Result<Value, HttpError>>;
-    fn unfollow_creator(&self, id: &str) -> Value;
+    fn unfollow_creator(&self, id: &str) -> Result<Value, HttpError>;
     fn feed<'a>(
         &'a self,
         source: String,
@@ -1498,7 +1498,7 @@ impl<N: Node> Api<N> {
                 && let Some(id) = path.strip_prefix("/v1/discover/creators/")
                 && !id.is_empty()
             {
-                let res = discover.unfollow_creator(id);
+                let res = discover.unfollow_creator(id)?;
                 broadcast(&self.sse, "update");
                 return Ok(Some(res));
             }
