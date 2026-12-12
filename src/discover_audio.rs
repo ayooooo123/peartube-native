@@ -286,6 +286,11 @@ const UNWANTED_VARIANT_MARKERS: &[&str] = &[
     "lofi",
 ];
 
+// Single-word variant markers that also occur in legitimate original artist names
+// (e.g. "Little Mix", "Live", "Lil' Flip"). Still enforced on song titles and known
+// artist/guest credits, but skipped only when checking an unspecified primary artist.
+const AMBIGUOUS_ARTIST_NAME_MARKERS: &[&str] = &["mix", "mixed", "live", "flip"];
+
 fn normalize_phrase_space(raw: &str) -> String {
     raw.to_lowercase()
         .split(|c: char| !c.is_alphanumeric())
@@ -938,10 +943,60 @@ fn remove_overlapping_guests(primary: &[String], featured: &[String]) -> Vec<Str
             .position(|g| credits_equivalent(seg, g))
         {
             remaining_guests.remove(pos);
-        } else {
-            out.push(seg.clone());
+            continue;
+        }
+        let parts = split_artist_segments(seg, false, true);
+        if parts.len() > 1 {
+            let mut trial = remaining_guests.clone();
+            let mut all_found = true;
+            for part in &parts {
+                if let Some(pos) = trial.iter().position(|g| credits_equivalent(part, g)) {
+                    trial.remove(pos);
+                } else {
+                    all_found = false;
+                    break;
+                }
+            }
+            if all_found {
+                remaining_guests = trial;
+                continue;
+            }
+        }
+        out.push(seg.clone());
+    }
+    out
+}
+
+fn reconcile_linked_credits(raw_segs: &[String], linked: &[String]) -> Vec<String> {
+    let mut remaining = raw_segs.to_vec();
+    let mut order: Vec<(usize, Vec<String>)> = linked
+        .iter()
+        .enumerate()
+        .map(|(idx, name)| (idx, split_artist_segments(name, false, true)))
+        .filter(|(_, parts)| !parts.is_empty())
+        .collect();
+    order.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
+
+    let mut matched_by_idx: Vec<(usize, String)> = Vec::new();
+    for (idx, parts) in order {
+        let mut trial = remaining.clone();
+        let mut all_found = true;
+        for part in &parts {
+            if let Some(pos) = trial.iter().position(|s| credits_equivalent(s, part)) {
+                trial.remove(pos);
+            } else {
+                all_found = false;
+                break;
+            }
+        }
+        if all_found {
+            remaining = trial;
+            matched_by_idx.push((idx, linked[idx].clone()));
         }
     }
+    matched_by_idx.sort_by_key(|(idx, _)| *idx);
+    let mut out: Vec<String> = matched_by_idx.into_iter().map(|(_, name)| name).collect();
+    out.extend(remaining);
     out
 }
 
@@ -1185,6 +1240,13 @@ fn evaluate_track_match_with_meta(
     } else {
         (c_title.to_owned(), String::new())
     };
+    if !cand_artist_empty
+        && stripped_c_prefix_raw.is_empty()
+        && let Some(first_linked) = cand_linked_artists.first()
+        && !first_linked.trim().is_empty()
+    {
+        (stripped_c_title, stripped_c_prefix_raw) = strip_own_artist_prefix(c_title, first_linked);
+    }
     if cand_artist_empty && stripped_c_prefix_raw.is_empty() {
         (stripped_c_title, stripped_c_prefix_raw) = strip_artist_from_cand_title(
             c_title,
@@ -1223,13 +1285,30 @@ fn evaluate_track_match_with_meta(
                     cand_primary.len() == 1
                         && matches_core_credits(cand_featured, &target_featured, true)
                 } else {
-                    combined.len() > target_all_segs.len()
-                        && combined.first().is_some_and(|p| {
-                            !target_all_segs.iter().any(|g| credits_equivalent(p, g))
-                        })
-                        && combined
-                            .get(1..)
-                            .is_some_and(|rest| matches_core_credits(rest, &target_all_segs, true))
+                    let Some((lead, rest)) = combined.split_first() else {
+                        return false;
+                    };
+                    if rest.is_empty() {
+                        return false;
+                    }
+                    let lead_segs = split_artist_segments(lead, false, true);
+                    let lead_overlaps_guest =
+                        target_all_segs.iter().any(|g| credits_equivalent(lead, g))
+                            || (!lead_segs.is_empty()
+                                && lead_segs.iter().all(|s| {
+                                    target_all_segs.iter().any(|g| credits_equivalent(s, g))
+                                }));
+                    if lead_overlaps_guest {
+                        return false;
+                    }
+                    if matches_core_credits(rest, &target_all_segs, true) {
+                        return true;
+                    }
+                    let expanded_rest: Vec<String> = rest
+                        .iter()
+                        .flat_map(|seg| split_artist_segments(seg, false, true))
+                        .collect();
+                    matches_core_credits(&expanded_rest, &target_all_segs, true)
                 };
             }
             if !cand_featured.is_empty() {
@@ -1257,7 +1336,8 @@ fn evaluate_track_match_with_meta(
             matches_core_credits(combined, &target_all_segs, true)
         };
 
-    let (cand_all_segs, cand_featured_for_markers) = if cand_artist_empty {
+    let (cand_all_segs, cand_primary_for_markers, cand_featured_for_markers) = if cand_artist_empty
+    {
         let mut inferred = if !stripped_c_prefix_raw.is_empty() {
             stripped_c_prefix_raw.clone()
         } else {
@@ -1288,7 +1368,7 @@ fn evaluate_track_match_with_meta(
             &cand_title_featured,
         );
         let cand_primary = remove_overlapping_guests(&cand_primary_raw, &cand_featured);
-        let mut combined = cand_primary;
+        let mut combined = cand_primary.clone();
         combined.extend(cand_featured.iter().cloned());
         if !target_artist_id.is_empty() || !target_all_segs.is_empty() {
             let exact_inferred = !target_artist_id.is_empty()
@@ -1307,7 +1387,7 @@ fn evaluate_track_match_with_meta(
         } else if !cand_featured.is_empty() || combined.len() > 1 {
             return None;
         }
-        (combined, cand_featured)
+        (combined, cand_primary, cand_featured)
     } else {
         let artist_haystack = strip_channel_topic_suffix(cand_artist);
         let cand_artist_id = normalize_artist_identity(artist_haystack);
@@ -1327,14 +1407,16 @@ fn evaluate_track_match_with_meta(
         } else {
             artist_primary
         };
-        let effective_prefix_primary = if preserve_linked_boundaries
-            && cand_linked_artists.len() == 1
-            && !stripped_c_prefix_raw.is_empty()
-            && (stripped_c_prefix_raw == cand_artist_id
-                || strip_trailing_channel_suffixes(&stripped_c_prefix_raw, &cand_artist_id)
-                    == cand_artist_id)
-        {
-            effective_artist_primary.clone()
+        let effective_prefix_primary = if preserve_linked_boundaries && !prefix_primary.is_empty() {
+            if prefix_featured.is_empty()
+                && (stripped_c_prefix_raw == cand_artist_id
+                    || strip_trailing_channel_suffixes(&stripped_c_prefix_raw, &cand_artist_id)
+                        == cand_artist_id)
+            {
+                effective_artist_primary.clone()
+            } else {
+                reconcile_linked_credits(&prefix_primary, &effective_artist_primary)
+            }
         } else {
             prefix_primary
         };
@@ -1348,7 +1430,7 @@ fn evaluate_track_match_with_meta(
             &cand_title_featured,
         );
         let cand_primary = remove_overlapping_guests(&cand_primary_raw, &cand_featured);
-        let mut combined = cand_primary;
+        let mut combined = cand_primary.clone();
         combined.extend(cand_featured.iter().cloned());
         if !target_artist_id.is_empty() || !target_all_segs.is_empty() {
             let exact_full_artist = !target_artist_id.is_empty()
@@ -1367,14 +1449,14 @@ fn evaluate_track_match_with_meta(
         } else if !cand_featured.is_empty() || combined.len() > 1 {
             return None;
         }
-        (combined, cand_featured)
+        (combined, cand_primary, cand_featured)
     };
 
     // Check recording-variant markers on the pure song titles (after removing artist prefixes
-    // and verified featured-artist credits) and on the known artist credit lists. When the
-    // request omits a primary artist, compare only reconciled guest credits (including flat
-    // credits after the primary artist) so legitimate artist names containing a marker word
-    // (e.g. "Little Mix") are neither penalized as primary nor dropped as flat guests.
+    // and verified featured-artist credits) and on the artist credit lists. When the request
+    // omits a primary artist, compare reconciled guest credits symmetrically and still reject
+    // unambiguous recording-variant primary channels (e.g. "Karaoke Version") while allowing
+    // legitimate band names containing ambiguous single words (e.g. "Little Mix", "Live").
     let clean_t_norm = normalize_phrase_space(&clean_t_title);
     let clean_c_norm = normalize_phrase_space(&clean_c_title);
     let target_artist_norm = if target_primary.is_empty() {
@@ -1382,23 +1464,38 @@ fn evaluate_track_match_with_meta(
     } else {
         normalize_phrase_space(&target_all_segs.join(" "))
     };
-    let cand_artist_norm = if target_primary.is_empty() {
+    let (cand_unspecified_primary_norm, cand_artist_norm) = if target_primary.is_empty() {
         if !cand_featured_for_markers.is_empty() {
-            normalize_phrase_space(&cand_featured_for_markers.join(" "))
+            (
+                normalize_phrase_space(&cand_primary_for_markers.join(" ")),
+                normalize_phrase_space(&cand_featured_for_markers.join(" ")),
+            )
         } else if !target_featured.is_empty() && cand_all_segs.len() > 1 {
-            normalize_phrase_space(&cand_all_segs[1..].join(" "))
+            (
+                normalize_phrase_space(&cand_all_segs[..1].join(" ")),
+                normalize_phrase_space(&cand_all_segs[1..].join(" ")),
+            )
         } else {
-            String::new()
+            (
+                normalize_phrase_space(&cand_all_segs.join(" ")),
+                String::new(),
+            )
         }
     } else {
-        normalize_phrase_space(&cand_all_segs.join(" "))
+        (
+            String::new(),
+            normalize_phrase_space(&cand_all_segs.join(" ")),
+        )
     };
     for marker in UNWANTED_VARIANT_MARKERS {
         let title_unwanted =
             count_word_phrase(&clean_c_norm, marker) != count_word_phrase(&clean_t_norm, marker);
         let artist_unwanted = count_word_phrase(&cand_artist_norm, marker)
             != count_word_phrase(&target_artist_norm, marker);
-        if title_unwanted || artist_unwanted {
+        let unspecified_primary_unwanted = !cand_unspecified_primary_norm.is_empty()
+            && !AMBIGUOUS_ARTIST_NAME_MARKERS.contains(marker)
+            && count_word_phrase(&cand_unspecified_primary_norm, marker) > 0;
+        if title_unwanted || artist_unwanted || unspecified_primary_unwanted {
             return None;
         }
     }
@@ -3882,6 +3979,97 @@ mod tests {
             .map(|m| m.video_id)
             .as_deref(),
             Some("seeYouLink1")
+        );
+        // Title-only searches must still reject unambiguous recording-variant primary channels
+        // (e.g. "Karaoke Version") while preserving legitimate names ("Little Mix", "Live").
+        assert!(!is_strong_track_match(
+            "",
+            "Faint",
+            "Karaoke Version",
+            "Faint",
+            162,
+            162,
+        ));
+        assert!(!is_strong_track_match(
+            "",
+            "No Time for Tears (feat. Little Mix)",
+            "Karaoke Version, Little Mix",
+            "No Time for Tears",
+            196,
+            196,
+        ));
+        assert!(is_strong_track_match(
+            "",
+            "Lightning Crashes",
+            "Live",
+            "Lightning Crashes",
+            325,
+            325,
+        ));
+        // Linked guest names containing delimiters ("Years & Years") must reconcile against
+        // featured-only queries, and repeated multi-linked artist prefixes must preserve boundaries.
+        let linked_years = serde_json::json!({
+            "contents": [{
+                "musicResponsiveListItemRenderer": {
+                    "playlistItemData": { "videoId": "playYears01" },
+                    "flexColumns": [
+                        { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Play" }] } } },
+                        {
+                            "musicResponsiveListItemFlexColumnRenderer": {
+                                "text": {
+                                    "runs": [
+                                        { "text": "Jax Jones", "navigationEndpoint": { "browseEndpoint": { "browseId": "UC5555555555555555555555", "browseEndpointContextSupportedConfigs": { "browseEndpointContextMusicConfig": { "pageType": "MUSIC_PAGE_TYPE_ARTIST" } } } } },
+                                        { "text": " & " },
+                                        { "text": "Years & Years", "navigationEndpoint": { "browseEndpoint": { "browseId": "UC6666666666666666666666", "browseEndpointContextSupportedConfigs": { "browseEndpointContextMusicConfig": { "pageType": "MUSIC_PAGE_TYPE_ARTIST" } } } } },
+                                        { "text": " • " },
+                                        { "text": "3:06" }
+                                    ]
+                                }
+                            }
+                        }
+                    ]
+                }
+            }]
+        });
+        assert_eq!(
+            pick_best_ytm_video_id(&linked_years, "", "Play (feat. Years & Years)", 0)
+                .map(|m| m.video_id)
+                .as_deref(),
+            Some("playYears01")
+        );
+        let multi_linked_tyler_prefixed = serde_json::json!({
+            "contents": [{
+                "musicResponsiveListItemRenderer": {
+                    "playlistItemData": { "videoId": "seeYouLink2" },
+                    "flexColumns": [
+                        { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Tyler, The Creator & Kali Uchis - See You Again" }] } } },
+                        {
+                            "musicResponsiveListItemFlexColumnRenderer": {
+                                "text": {
+                                    "runs": [
+                                        { "text": "Tyler, The Creator", "navigationEndpoint": { "browseEndpoint": { "browseId": "UC3333333333333333333333", "browseEndpointContextSupportedConfigs": { "browseEndpointContextMusicConfig": { "pageType": "MUSIC_PAGE_TYPE_ARTIST" } } } } },
+                                        { "text": " & " },
+                                        { "text": "Kali Uchis", "navigationEndpoint": { "browseEndpoint": { "browseId": "UC4444444444444444444444", "browseEndpointContextSupportedConfigs": { "browseEndpointContextMusicConfig": { "pageType": "MUSIC_PAGE_TYPE_ARTIST" } } } } },
+                                        { "text": " • " },
+                                        { "text": "3:00" }
+                                    ]
+                                }
+                            }
+                        }
+                    ]
+                }
+            }]
+        });
+        assert_eq!(
+            pick_best_ytm_video_id(
+                &multi_linked_tyler_prefixed,
+                "",
+                "See You Again (feat. Kali Uchis)",
+                0
+            )
+            .map(|m| m.video_id)
+            .as_deref(),
+            Some("seeYouLink2")
         );
         // Relay cache entries must bind to the active relay configuration and reject stale entries
         // when the relay is disabled or changed.
