@@ -1025,20 +1025,32 @@ fn evaluate_track_match(
             &core_target_segs,
         );
         let cand_prefix_segs_hint = split_artist_segments(&cand_pre_prefix, false, true);
-        let (_, cand_title_feat_hint) = extract_featured_artists_from_title(&cand_pre_stripped);
-        let cand_hint_segs = merge_credit_multisets(
-            &merge_credit_multisets(&cand_artist_segs_hint, &cand_prefix_segs_hint),
-            &cand_title_feat_hint,
-        );
-        if cand_hint_segs.len() > core_target_segs.len()
-            && matches_core_credits(&cand_hint_segs, &core_target_segs, false)
+        let cand_non_title_hint =
+            merge_credit_multisets(&cand_artist_segs_hint, &cand_prefix_segs_hint);
+        if cand_non_title_hint.len() > core_target_segs.len()
+            && matches_core_credits(&cand_non_title_hint, &core_target_segs, false)
         {
             (stripped_t_title, stripped_t_prefix_raw) = strip_artist_from_cand_title(
                 target_title,
                 target_artist,
                 effective_primary,
-                &cand_hint_segs,
+                &cand_non_title_hint,
             );
+        }
+        if stripped_t_prefix_raw.is_empty() {
+            let (_, cand_title_feat_hint) = extract_featured_artists_from_title(&cand_pre_stripped);
+            let cand_hint_segs =
+                merge_credit_multisets(&cand_non_title_hint, &cand_title_feat_hint);
+            if cand_hint_segs.len() > core_target_segs.len()
+                && matches_core_credits(&cand_hint_segs, &core_target_segs, false)
+            {
+                (stripped_t_title, stripped_t_prefix_raw) = strip_artist_from_cand_title(
+                    target_title,
+                    target_artist,
+                    effective_primary,
+                    &cand_hint_segs,
+                );
+            }
         }
     }
     let (clean_t_title, target_title_featured) =
@@ -1185,6 +1197,8 @@ fn evaluate_track_match(
             if !artist_ok {
                 return None;
             }
+        } else if !cand_featured.is_empty() {
+            return None;
         }
         combined
     } else {
@@ -1214,6 +1228,8 @@ fn evaluate_track_match(
             if !artist_ok {
                 return None;
             }
+        } else if !cand_featured.is_empty() {
+            return None;
         }
         combined
     };
@@ -1366,7 +1382,7 @@ fn extract_ytm_artist_from_runs(runs: &[Value]) -> String {
     }
     for (_, pieces) in &segments {
         let s = join_segment(pieces);
-        if s.is_empty() {
+        if s.is_empty() || is_clock_duration_segment(&s) {
             continue;
         }
         let low = s.to_ascii_lowercase();
@@ -1376,6 +1392,18 @@ fn extract_ytm_artist_from_runs(runs: &[Value]) -> String {
         return s;
     }
     String::new()
+}
+
+fn is_clock_duration_segment(seg: &str) -> bool {
+    let trimmed = seg.trim();
+    if !trimmed.contains(':') {
+        return false;
+    }
+    let parts: Vec<&str> = trimmed.split(':').collect();
+    (2..=3).contains(&parts.len())
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
 }
 
 fn extract_ytm_duration_from_runs(runs: &[Value]) -> u64 {
@@ -3263,7 +3291,8 @@ mod tests {
             200,
             200,
         ));
-        // Combined artist prefixes must match symmetrically in both directions.
+        // Combined artist prefixes must match symmetrically in both directions, including when
+        // an additional featured guest is declared in the title.
         assert!(is_strong_track_match(
             "Artist",
             "Artist, Guest - Song",
@@ -3280,6 +3309,54 @@ mod tests {
             200,
             200,
         ));
+        assert!(is_strong_track_match(
+            "Artist",
+            "Artist, Guest - Song (feat. Other)",
+            "Artist, Guest",
+            "Song (feat. Other)",
+            200,
+            200,
+        ));
+        assert!(is_strong_track_match(
+            "Artist, Guest",
+            "Song (feat. Other)",
+            "Artist",
+            "Artist, Guest - Song (feat. Other)",
+            200,
+            200,
+        ));
+        // Title-only requests without featured credits must reject unrequested featured duets.
+        assert!(!is_strong_track_match(
+            "",
+            "Bad Blood",
+            "Taylor Swift",
+            "Bad Blood (feat. Kendrick Lamar)",
+            200,
+            0,
+        ));
+        assert!(!is_strong_track_match(
+            "",
+            "Bad Blood",
+            "Taylor Swift feat. Kendrick Lamar",
+            "Bad Blood",
+            200,
+            0,
+        ));
+        assert!(is_strong_track_match(
+            "",
+            "Bad Blood",
+            "Taylor Swift",
+            "Bad Blood",
+            200,
+            0,
+        ));
+        // Clock durations ("Song • 3:20") must never be extracted as an artist name.
+        let no_artist_runs = vec![
+            serde_json::json!({ "text": "Song" }),
+            serde_json::json!({ "text": " • " }),
+            serde_json::json!({ "text": "3:20" }),
+        ];
+        assert_eq!(extract_ytm_artist_from_runs(&no_artist_runs), "");
         // Featured-only title requests must reject candidates with extra featured guests,
         // including when credits repeat across artist and title fields.
         assert!(!is_strong_track_match(
