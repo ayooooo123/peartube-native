@@ -526,11 +526,12 @@ fn find_collab_x_sep(low: &str) -> Option<usize> {
         if idx >= 1
             && after.chars().next().is_some_and(char::is_alphanumeric)
             && !after.starts_with("and ")
+            && !after.starts_with("x ")
             && !is_channel_suffix_tail(after)
         {
             return Some(idx);
         }
-        offset = idx + 3;
+        offset = idx + 2;
     }
     None
 }
@@ -707,7 +708,9 @@ fn infer_artist_from_title(
         {
             return true;
         }
-        let segs = split_artist_segments(&side_id, false, true);
+        let (side_primary, side_featured) = split_artist_primary_and_featured(&side_id);
+        let mut segs = remove_overlapping_guests(&side_primary, &side_featured);
+        segs.extend(side_featured.iter().cloned());
         matches_core_credits(&segs, core_target_segs, false)
     };
     for seg in &atomic_segs {
@@ -734,7 +737,9 @@ fn strip_artist_from_cand_title(
         let cleaned_raw = strip_edition_parens(raw_seg);
         let cleaned_seg_id = normalize_artist_identity(&cleaned_raw);
         let stripped_seg_id = strip_trailing_channel_suffixes(&cleaned_raw, &full_artist_id);
-        let seg_segs = split_artist_segments(&cleaned_seg_id, false, true);
+        let (seg_primary, seg_featured) = split_artist_primary_and_featured(&cleaned_seg_id);
+        let mut seg_segs = remove_overlapping_guests(&seg_primary, &seg_featured);
+        seg_segs.extend(seg_featured.iter().cloned());
         if (!full_artist_id.is_empty()
             && (seg_id == full_artist_id
                 || cleaned_seg_id == full_artist_id
@@ -1243,7 +1248,7 @@ fn evaluate_track_match(
             if !artist_ok {
                 return None;
             }
-        } else if !cand_featured.is_empty() {
+        } else if !cand_featured.is_empty() || combined.len() > 1 {
             return None;
         }
         combined
@@ -1276,7 +1281,7 @@ fn evaluate_track_match(
             if !artist_ok {
                 return None;
             }
-        } else if !cand_featured.is_empty() {
+        } else if !cand_featured.is_empty() || combined.len() > 1 {
             return None;
         }
         combined
@@ -1404,10 +1409,12 @@ fn extract_ytm_artist_from_runs(runs: &[Value]) -> String {
             {
                 if is_artist_link && !piece.trim().is_empty() {
                     cur.0 = true;
+                    cur.2.push(piece);
                 } else if is_non_artist_link && !piece.trim().is_empty() {
                     cur.1 = true;
+                } else if !is_non_artist_link {
+                    cur.2.push(piece);
                 }
-                cur.2.push(piece);
             }
         }
     }
@@ -3449,6 +3456,71 @@ mod tests {
             serde_json::json!({ "text": "3:07" }),
         ];
         assert_eq!(extract_ytm_artist_from_runs(&watch_playlist_runs), "");
+        let mixed_nav_runs = vec![
+            serde_json::json!({
+                "text": "V",
+                "navigationEndpoint": {
+                    "browseEndpoint": {
+                        "browseId": "UC1234567890123456789012",
+                        "browseEndpointContextSupportedConfigs": {
+                            "browseEndpointContextMusicConfig": {
+                                "pageType": "MUSIC_PAGE_TYPE_ARTIST"
+                            }
+                        }
+                    }
+                }
+            }),
+            serde_json::json!({
+                "text": " Mix",
+                "navigationEndpoint": {
+                    "watchPlaylistEndpoint": { "playlistId": "OLAK5uy_test" }
+                }
+            }),
+        ];
+        assert_eq!(extract_ytm_artist_from_runs(&mixed_nav_runs), "V");
+        // Title-only requests must also reject unrequested comma-separated multi-artist credits,
+        // parenthesized guest prefixes must match symmetrically, and consecutive X tokens
+        // ("Lil Nas X x Billy Ray Cyrus") must preserve the terminal X.
+        assert!(!is_strong_track_match(
+            "",
+            "Bad Blood",
+            "Taylor Swift, Kendrick Lamar",
+            "Bad Blood",
+            200,
+            0,
+        ));
+        assert!(is_strong_track_match(
+            "Artist",
+            "Song (feat. Guest)",
+            "Artist",
+            "Artist (feat. Guest) - Song",
+            200,
+            200,
+        ));
+        assert!(is_strong_track_match(
+            "Artist",
+            "Artist (feat. Guest) - Song",
+            "Artist",
+            "Song (feat. Guest)",
+            200,
+            200,
+        ));
+        assert!(is_strong_track_match(
+            "Lil Nas X x Billy Ray Cyrus",
+            "Old Town Road",
+            "Lil Nas X, Billy Ray Cyrus",
+            "Old Town Road",
+            157,
+            157,
+        ));
+        assert!(is_strong_track_match(
+            "Lil Nas X, Billy Ray Cyrus",
+            "Old Town Road",
+            "Lil Nas X x Billy Ray Cyrus",
+            "Old Town Road",
+            157,
+            157,
+        ));
         // Parenthesized guest credits in artist fields (including "(with ...)") must be parsed
         // as featured credits, parenthesized artist credits must strip prefixes symmetrically,
         // primary-only candidate hints must strip combined target prefixes symmetrically,
