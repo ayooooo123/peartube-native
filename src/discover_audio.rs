@@ -941,17 +941,13 @@ fn normalize_artist_identity(raw: &str) -> String {
 }
 
 fn duration_matches(cand_duration_sec: u64, expected_duration_sec: u64) -> bool {
-    if cand_duration_sec == 0 {
+    if cand_duration_sec == 0 || expected_duration_sec == 0 {
         return true;
     }
-    if expected_duration_sec > 0 {
-        let min_dur = (((expected_duration_sec as f64) * 0.65).round() as u64).max(1);
-        let max_dur =
-            (((expected_duration_sec as f64) * 1.45).round() as u64).max(expected_duration_sec + 5);
-        (min_dur..=max_dur).contains(&cand_duration_sec)
-    } else {
-        (45..=900).contains(&cand_duration_sec)
-    }
+    let min_dur = (((expected_duration_sec as f64) * 0.65).round() as u64).max(1);
+    let max_dur =
+        (((expected_duration_sec as f64) * 1.45).round() as u64).max(expected_duration_sec + 5);
+    (min_dur..=max_dur).contains(&cand_duration_sec)
 }
 
 fn strict_punctuation_mismatch_duration_matches(
@@ -1038,13 +1034,38 @@ fn evaluate_track_match(
     let mut target_all_segs = target_primary.clone();
     target_all_segs.extend(target_featured.iter().cloned());
 
-    let (mut stripped_c_title, mut stripped_c_prefix_raw) =
-        strip_artist_from_cand_title(c_title, target_artist, effective_primary, &core_target_segs);
+    let effective_primary_norm = normalize_artist_identity(effective_primary);
+    let effective_primary_is_featured = !effective_primary_norm.is_empty()
+        && split_artist_segments(&effective_primary_norm, false, true)
+            .iter()
+            .all(|seg| target_featured.iter().any(|g| credits_equivalent(seg, g)));
+    let reconciled_primary = if target_primary.is_empty() {
+        ""
+    } else if target_primary.len() == 1 || effective_primary_is_featured {
+        target_primary[0].as_str()
+    } else {
+        effective_primary
+    };
+
+    let (mut stripped_c_title, mut stripped_c_prefix_raw) = strip_artist_from_cand_title(
+        c_title,
+        target_artist,
+        reconciled_primary,
+        &core_target_segs,
+    );
+    if stripped_c_prefix_raw.is_empty() && !target_primary.is_empty() {
+        (stripped_c_title, stripped_c_prefix_raw) = strip_artist_from_cand_title(
+            c_title,
+            target_artist,
+            reconciled_primary,
+            &target_primary,
+        );
+    }
     if stripped_c_prefix_raw.is_empty() && target_all_segs.len() > core_target_segs.len() {
         (stripped_c_title, stripped_c_prefix_raw) = strip_artist_from_cand_title(
             c_title,
             target_artist,
-            effective_primary,
+            reconciled_primary,
             &target_all_segs,
         );
     }
@@ -1060,7 +1081,7 @@ fn evaluate_track_match(
             if featured_only_target {
                 return if !cand_featured.is_empty() {
                     !cand_primary.is_empty()
-                        && matches_core_credits(cand_featured, &target_featured, false)
+                        && matches_core_credits(cand_featured, &target_featured, true)
                 } else {
                     combined.len() > target_all_segs.len()
                         && combined.first().is_some_and(|p| {
@@ -1068,7 +1089,7 @@ fn evaluate_track_match(
                         })
                         && combined
                             .get(1..)
-                            .is_some_and(|rest| matches_core_credits(rest, &target_all_segs, false))
+                            .is_some_and(|rest| matches_core_credits(rest, &target_all_segs, true))
                 };
             }
             if !cand_featured.is_empty() {
@@ -3192,6 +3213,59 @@ mod tests {
             200,
             200,
         ));
+        assert!(is_strong_track_match(
+            "Kendrick Lamar, Taylor Swift",
+            "Taylor Swift feat. Kendrick Lamar - Bad Blood",
+            "Taylor Swift",
+            "Taylor Swift - Bad Blood (feat. Kendrick Lamar)",
+            200,
+            200,
+        ));
+        // Featured-only title requests must reject candidates with extra featured guests.
+        assert!(!is_strong_track_match(
+            "",
+            "Bad Blood (feat. Kendrick Lamar)",
+            "Taylor Swift feat. Kendrick Lamar & Another Guest",
+            "Bad Blood",
+            200,
+            200,
+        ));
+        assert!(!is_strong_track_match(
+            "",
+            "Bad Blood (feat. Kendrick Lamar)",
+            "Taylor Swift",
+            "Bad Blood (feat. Kendrick Lamar & Another Guest)",
+            200,
+            200,
+        ));
+        assert!(!is_strong_track_match(
+            "",
+            "Bad Blood (feat. Kendrick Lamar)",
+            "Taylor Swift, Kendrick Lamar, Another Guest",
+            "Bad Blood",
+            200,
+            200,
+        ));
+        // Exact matches without expected duration must not reject legitimately long (> 900s)
+        // or short (< 45s) recordings.
+        assert!(is_strong_track_match(
+            "Pink Floyd",
+            "Echoes",
+            "Pink Floyd",
+            "Echoes",
+            1412,
+            0,
+        ));
+        assert!(is_strong_track_match(
+            "The Beatles",
+            "Her Majesty",
+            "The Beatles",
+            "Her Majesty",
+            23,
+            0,
+        ));
+        assert!(resolved_duration_matches(1412, 0, true));
+        assert!(resolved_duration_matches(23, 0, true));
         assert_eq!(
             extract_primary_artist("Lil Nas X feat. Billy Ray Cyrus"),
             "Lil Nas X"
