@@ -982,6 +982,12 @@ async fn try_youtube_player_ladder(
         if !(200..300).contains(&res.status) {
             let err = HttpError::new(502, format!("YouTube player answered {}", res.status));
             if res.status == 403 && serde_json::from_slice::<Value>(&res.body).is_err() {
+                if seen_incompatible {
+                    return Err(HttpError::new(
+                        415,
+                        "No compatible non-WebM YouTube audio format found for this video",
+                    ));
+                }
                 return Err(err);
             }
             last_err = Some(err);
@@ -1180,6 +1186,7 @@ async fn fetch_youtube_innertube_player_inner(
                 .await
                 {
                     Ok(ok) => Ok(ok),
+                    Err(retry_err) if retry_err.status() == 415 => Err(retry_err),
                     Err(_) => Err(first_err),
                 }
             } else {
@@ -3542,6 +3549,173 @@ mod tests {
         .expect("retry should succeed");
         assert_eq!(ok["_ytUserAgent"], YT_VISIONOS_UA);
         assert_eq!(load_yt_visitor(&base), "CgtfreshGood3");
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn youtube_audio_ladder_preserves_415_across_403_and_visitor_retry() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use bytes::Bytes;
+        use http_body_util::{BodyExt, Full};
+        use hyper::body::Incoming;
+        use hyper::server::conn::http1;
+        use hyper::service::service_fn;
+        use hyper::{Request, Response, StatusCode};
+        use hyper_util::rt::TokioIo;
+        use tokio::net::TcpListener;
+
+        let visitor_hits = Arc::new(AtomicUsize::new(0));
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let base = format!("http://127.0.0.1:{port}");
+        let visitor_srv = Arc::clone(&visitor_hits);
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let visitor_conn = Arc::clone(&visitor_srv);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let visitor_req = Arc::clone(&visitor_conn);
+                        async move {
+                            let path = req.uri().path().to_owned();
+                            let body_bytes = req
+                                .into_body()
+                                .collect()
+                                .await
+                                .map(|b| b.to_bytes())
+                                .unwrap_or_default();
+                            let parsed: Value =
+                                serde_json::from_slice(&body_bytes).unwrap_or_default();
+                            let client = parsed
+                                .pointer("/context/client/clientName")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            let visitor = parsed
+                                .pointer("/context/client/visitorData")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+
+                            if path == "/youtubei/v1/visitor_id" {
+                                visitor_req.fetch_add(1, Ordering::SeqCst);
+                                let body = json!({
+                                    "responseContext": { "visitorData": "CgtfreshWebm415" }
+                                })
+                                .to_string();
+                                return Ok::<_, std::convert::Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header("content-type", "application/json")
+                                        .body(Full::new(Bytes::from(body)))
+                                        .expect("resp"),
+                                );
+                            }
+
+                            if visitor == "CgtcachedBot403" {
+                                let body = json!({
+                                    "playabilityStatus": {
+                                        "status": "LOGIN_REQUIRED",
+                                        "reason": "Sign in to confirm you're not a bot"
+                                    }
+                                })
+                                .to_string();
+                                return Ok::<_, std::convert::Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header("content-type", "application/json")
+                                        .body(Full::new(Bytes::from(body)))
+                                        .expect("resp"),
+                                );
+                            }
+
+                            if client == "VISIONOS" {
+                                let body = json!({
+                                    "playabilityStatus": { "status": "OK" },
+                                    "streamingData": {
+                                        "adaptiveFormats": [{
+                                            "itag": 251,
+                                            "mimeType": "audio/webm; codecs=\"opus\"",
+                                            "url": "https://rr1.googlevideo.com/videoplayback?itag=251"
+                                        }]
+                                    }
+                                })
+                                .to_string();
+                                return Ok::<_, std::convert::Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header("content-type", "application/json")
+                                        .body(Full::new(Bytes::from(body)))
+                                        .expect("resp"),
+                                );
+                            }
+
+                            // ANDROID / IOS return non-JSON HTTP 403.
+                            Ok::<_, std::convert::Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::FORBIDDEN)
+                                    .header("content-type", "text/html")
+                                    .body(Full::new(Bytes::from("<html>forbidden</html>")))
+                                    .expect("resp"),
+                            )
+                        }
+                    });
+                    let _ = http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        // Case 1: WebM-only VISIONOS followed by non-JSON HTTP 403 on ANDROID must return 415
+        // and must NOT trigger a fresh visitor retry.
+        store_yt_visitor(&base, "CgtcachedWebm1");
+        let err1 = tokio::time::timeout(
+            Duration::from_secs(5),
+            fetch_youtube_innertube_player_for_audio(
+                "vidW1234567",
+                &base,
+                true,
+                YoutubePlayerOptions {
+                    force_refresh: true,
+                    require_streams: true,
+                    prefer_seekable: true,
+                },
+                false,
+            ),
+        )
+        .await
+        .expect("case1 timeout")
+        .expect_err("case1 must return 415");
+        assert_eq!(err1.status(), 415);
+        assert_eq!(visitor_hits.load(Ordering::SeqCst), 0);
+
+        // Case 2: Cached visitor hits bot-check 403, then fresh visitor gets WebM-only 415:
+        // must return 415 (not restore the stale 403 bot error).
+        store_yt_visitor(&base, "CgtcachedBot403");
+        let err2 = tokio::time::timeout(
+            Duration::from_secs(5),
+            fetch_youtube_innertube_player_for_audio(
+                "vidW2234567",
+                &base,
+                true,
+                YoutubePlayerOptions {
+                    force_refresh: true,
+                    require_streams: true,
+                    prefer_seekable: true,
+                },
+                false,
+            ),
+        )
+        .await
+        .expect("case2 timeout")
+        .expect_err("case2 must return 415");
+        assert_eq!(err2.status(), 415);
+        assert_eq!(visitor_hits.load(Ordering::SeqCst), 1);
 
         srv.abort();
     }

@@ -291,11 +291,14 @@ fn title_tokens_and_parts(raw: &str) -> (Vec<String>, HashSet<String>) {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     let mut parts = HashSet::new();
-    let raw_tokens: Vec<&str> = cleaned
+    let all_tokens: Vec<&str> = cleaned
         .split(|c: char| !c.is_alphanumeric())
-        .filter(|tok| !tok.is_empty() && !TITLE_NOISE.contains(tok))
+        .filter(|tok| !tok.is_empty())
         .collect();
-    for &tok in &raw_tokens {
+    for &tok in &all_tokens {
+        if TITLE_NOISE.contains(&tok) {
+            continue;
+        }
         let is_part = is_part_or_number_token(tok);
         let keep = tok.chars().count() >= 2
             || tok.chars().all(char::is_numeric)
@@ -311,8 +314,8 @@ fn title_tokens_and_parts(raw: &str) -> (Vec<String>, HashSet<String>) {
         }
     }
     if out.is_empty() {
-        // Preserve exact single-letter non-noise titles such as "i" or "U".
-        for &tok in &raw_tokens {
+        // Preserve exact standalone single-letter or noise-only titles such as "A", "i", or "The".
+        for &tok in &all_tokens {
             if seen.insert(tok.to_owned()) {
                 out.push(tok.to_owned());
             }
@@ -352,12 +355,25 @@ fn meaningful_tokens(raw: &str) -> Vec<String> {
     let cleaned = strip_edition_parens(raw).to_lowercase();
     let mut out = Vec::new();
     let mut seen = HashSet::new();
-    for tok in cleaned.split(|c: char| !c.is_alphanumeric()) {
-        if tok.is_empty() || STOP.contains(&tok) {
+    let all_tokens: Vec<&str> = cleaned
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|tok| !tok.is_empty())
+        .collect();
+    for &tok in &all_tokens {
+        if STOP.contains(&tok) {
             continue;
         }
         let keep = tok.chars().count() >= 2 || tok.chars().all(char::is_numeric) || !tok.is_ascii();
         if keep {
+            let owned = tok.to_owned();
+            if seen.insert(owned.clone()) {
+                out.push(owned);
+            }
+        }
+    }
+    if out.is_empty() {
+        // Preserve standalone single-letter artists (e.g. "V", "M") so artist verification is never bypassed.
+        for &tok in &all_tokens {
             let owned = tok.to_owned();
             if seen.insert(owned.clone()) {
                 out.push(owned);
@@ -1345,6 +1361,28 @@ mod tests {
             "u",
             232,
             232,
+        ));
+        assert!(is_strong_track_match(
+            "Artist", "A", "Artist", "A", 180, 180
+        ));
+        assert!(!is_strong_track_match(
+            "Artist", "A", "Artist", "B", 180, 180
+        ));
+        assert!(is_strong_track_match(
+            "V",
+            "Slow Dancing",
+            "V",
+            "Slow Dancing",
+            187,
+            187,
+        ));
+        assert!(!is_strong_track_match(
+            "V",
+            "Slow Dancing",
+            "Other Performer",
+            "Slow Dancing",
+            187,
+            187,
         ));
     }
 
