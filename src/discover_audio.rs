@@ -295,11 +295,15 @@ fn title_tokens_and_parts(raw: &str) -> (Vec<String>, HashSet<String>) {
         .split(|c: char| !c.is_alphanumeric())
         .filter(|tok| !tok.is_empty())
         .collect();
-    for &tok in &all_tokens {
-        if TITLE_NOISE.contains(&tok) {
+    for (idx, &tok) in all_tokens.iter().enumerate() {
+        let prev_is_part_label = idx > 0 && matches!(all_tokens[idx - 1], "part" | "pt");
+        let is_part = is_part_or_number_token(tok)
+            || (prev_is_part_label
+                && tok.chars().count() == 1
+                && tok.chars().all(char::is_alphabetic));
+        if !is_part && TITLE_NOISE.contains(&tok) {
             continue;
         }
-        let is_part = is_part_or_number_token(tok);
         let keep = tok.chars().count() >= 2
             || tok.chars().all(char::is_numeric)
             || !tok.is_ascii()
@@ -553,8 +557,12 @@ pub fn is_strong_track_match(
         } else {
             cand_artist.trim()
         };
-        let cand_artist_tokens: HashSet<String> =
-            meaningful_tokens(artist_haystack).into_iter().collect();
+        let haystack_clean = strip_edition_parens(artist_haystack).to_lowercase();
+        let cand_artist_tokens: HashSet<String> = haystack_clean
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned)
+            .collect();
         let hits = artist_tokens
             .iter()
             .filter(|t| cand_artist_tokens.contains(*t))
@@ -617,6 +625,53 @@ pub fn is_strong_track_match(
         n => (n / 5).clamp(1, 2),
     };
     extra_title_tokens <= max_extra_title
+}
+
+fn extract_ytm_artist_from_runs(runs: &[Value]) -> String {
+    let artist_runs: Vec<&str> = runs
+        .iter()
+        .filter_map(|r| {
+            let text = r.get("text").and_then(Value::as_str)?.trim();
+            if text.is_empty() {
+                return None;
+            }
+            let page_type = r
+                .pointer("/navigationEndpoint/browseEndpoint/browseEndpointContextSupportedConfigs/browseEndpointContextMusicConfig/pageType")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let browse_id = r
+                .pointer("/navigationEndpoint/browseEndpoint/browseId")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if page_type == "MUSIC_PAGE_TYPE_ARTIST" || browse_id.starts_with("UC") {
+                Some(text)
+            } else {
+                None
+            }
+        })
+        .collect();
+    if !artist_runs.is_empty() {
+        return artist_runs.join(" ");
+    }
+    // Fallback when runs omit browse metadata: split on bullet separators ("•" / "·"),
+    // skip a leading type tag ("Song", "Video"), and return the artist segment only.
+    let joined = runs
+        .iter()
+        .filter_map(|r| r.get("text").and_then(Value::as_str))
+        .collect::<Vec<_>>()
+        .join("");
+    for seg in joined.split(['•', '·']) {
+        let s = seg.trim();
+        if s.is_empty() {
+            continue;
+        }
+        let low = s.to_ascii_lowercase();
+        if matches!(low.as_str(), "song" | "video" | "single" | "ep") {
+            continue;
+        }
+        return s.to_owned();
+    }
+    joined.trim().to_owned()
 }
 
 async fn find_ytm_video_id(
@@ -691,12 +746,7 @@ async fn find_ytm_video_id(
                             c.pointer("/musicResponsiveListItemFlexColumnRenderer/text/runs")
                         })
                         .and_then(Value::as_array)
-                        .map(|runs| {
-                            runs.iter()
-                                .filter_map(|r| r.get("text").and_then(Value::as_str))
-                                .collect::<Vec<_>>()
-                                .join(" ")
-                        })
+                        .map(|runs| extract_ytm_artist_from_runs(runs))
                         .unwrap_or_default();
                     if is_strong_track_match(
                         artist,
@@ -1383,6 +1433,74 @@ mod tests {
             "Slow Dancing",
             187,
             187,
+        ));
+        // Mixed YouTube Music metadata runs ("Song • V • Layover • 3:07" and album-name spoofing).
+        let ytm_v_runs = vec![
+            json!({"text": "Song"}),
+            json!({"text": " • "}),
+            json!({
+                "text": "V",
+                "navigationEndpoint": {
+                    "browseEndpoint": {
+                        "browseId": "UC1234567890abcdef1234",
+                        "browseEndpointContextSupportedConfigs": {
+                            "browseEndpointContextMusicConfig": {
+                                "pageType": "MUSIC_PAGE_TYPE_ARTIST"
+                            }
+                        }
+                    }
+                }
+            }),
+            json!({"text": " • "}),
+            json!({"text": "Layover"}),
+            json!({"text": " • "}),
+            json!({"text": "3:07"}),
+        ];
+        let extracted_v = extract_ytm_artist_from_runs(&ytm_v_runs);
+        assert_eq!(extracted_v, "V");
+        assert!(is_strong_track_match(
+            "V",
+            "Slow Dancing",
+            &extracted_v,
+            "Slow Dancing",
+            187,
+            187,
+        ));
+        let ytm_other_runs = vec![
+            json!({"text": "Song"}),
+            json!({"text": " • "}),
+            json!({"text": "Other Performer"}),
+            json!({"text": " • "}),
+            json!({"text": "Album V"}),
+            json!({"text": " • "}),
+            json!({"text": "3:07"}),
+        ];
+        let extracted_other = extract_ytm_artist_from_runs(&ytm_other_runs);
+        assert_eq!(extracted_other, "Other Performer");
+        assert!(!is_strong_track_match(
+            "V",
+            "Slow Dancing",
+            &extracted_other,
+            "Slow Dancing",
+            187,
+            187,
+        ));
+        // Distinct lettered part identifiers (Part A vs Part B) must not match.
+        assert!(!is_strong_track_match(
+            "Bach",
+            "Suite Part A",
+            "Bach",
+            "Suite Part B",
+            200,
+            200,
+        ));
+        assert!(is_strong_track_match(
+            "Bach",
+            "Suite Part A",
+            "Bach",
+            "Suite Part A",
+            200,
+            200,
         ));
     }
 
