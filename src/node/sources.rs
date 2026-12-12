@@ -1263,20 +1263,19 @@ fn decode_cached_announce(entry: &Value) -> Option<Value> {
         return super::catalog::announce_from(&op).map(|_| op);
     }
     // Preserve valid streamable hibernation snapshots that carry pre-colon legacy IDs
-    // while enforcing every other announce and streamability invariant.
-    let announce = super::catalog::announce_from(entry)?;
-    if announce.id.is_empty()
-        || !crate::protocol::is_hex64(&announce.sha256)
-        || announce.title.encode_utf16().count() > crate::protocol::MAX_TITLE
-        || announce.epoch.is_some_and(|e| e < 1)
-        || announce
-            .wrapped_key
-            .as_deref()
-            .is_some_and(|k| !crate::protocol::is_hex144(k))
-    {
+    // while enforcing every protocol `decode_op` and streamability rule verbatim.
+    let id = entry.get("id").and_then(Value::as_str)?;
+    if id.is_empty() || id.contains(':') {
         return None;
     }
-    Some(entry.clone())
+    let mut normalized = entry.clone();
+    normalized
+        .as_object_mut()?
+        .insert("id".to_owned(), Value::String(format!("legacy:{id}")));
+    let mut op = decode_op(serde_json::to_vec(&normalized).ok()?)?;
+    op.as_object_mut()?
+        .insert("id".to_owned(), Value::String(id.to_owned()));
+    super::catalog::announce_from(&op).map(|_| op)
 }
 
 /// The source's Autobee namespace key.

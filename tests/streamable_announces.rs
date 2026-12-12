@@ -2123,6 +2123,159 @@ fn unstreamable_same_key_replacement_evicts_local_overlay_across_refresh_and_res
     });
 }
 
+#[test]
+fn catalog_cache_hydration_enforces_decode_op_rules_and_allows_streamable_legacy_id() {
+    block_on(async {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let storage = dir.path().join("node");
+        std::fs::create_dir_all(&storage).expect("mkdir storage");
+
+        let followed_key = HEX_C;
+        let bad_prefixed_id = make_announce(
+            "mb:bad!",
+            "Invalid Prefixed ID",
+            24_000_000,
+            HEX_A,
+            json!(HEX_B),
+            46,
+            24_000_000,
+        );
+        let mut bad_claim = make_announce(
+            "mb:valid",
+            "Invalid Claim",
+            24_000_000,
+            HEX_A,
+            json!(HEX_D),
+            46,
+            24_000_000,
+        );
+        bad_claim
+            .as_object_mut()
+            .expect("announce object")
+            .insert("claim".to_owned(), json!("bad"));
+        let bad_legacy_chars = make_announce(
+            "bad!",
+            "Invalid Legacy Chars",
+            24_000_000,
+            HEX_A,
+            json!(HEX_E),
+            46,
+            24_000_000,
+        );
+        let mut legacy_bad_claim = make_announce(
+            "deletedclaim",
+            "Legacy Bad Claim",
+            24_000_000,
+            HEX_A,
+            json!(HEX_E),
+            46,
+            24_000_000,
+        );
+        legacy_bad_claim
+            .as_object_mut()
+            .expect("announce object")
+            .insert("claim".to_owned(), json!("bad"));
+        let legacy_zero_size = make_announce(
+            "deletedzero",
+            "Legacy Zero Size",
+            0,
+            HEX_A,
+            json!(HEX_E),
+            0,
+            0,
+        );
+        let valid_legacy = make_announce(
+            "deleted",
+            "Valid Legacy Hibernation Snapshot",
+            24_000_000,
+            HEX_A,
+            json!(HEX_B),
+            46,
+            24_000_000,
+        );
+
+        let cache = json!({
+            "version": 1,
+            "channels": {
+                followed_key: {
+                    "syncedAt": 1_700_000_000_000u64,
+                    "entries": [
+                        ["sub-bad-id", bad_prefixed_id],
+                        ["sub-bad-claim", bad_claim],
+                        ["sub-bad-legacy-chars", bad_legacy_chars],
+                        ["sub-legacy-bad-claim", legacy_bad_claim],
+                        ["sub-legacy-zero", legacy_zero_size],
+                        ["sub-valid-legacy", valid_legacy],
+                    ],
+                    "discovered": []
+                }
+            }
+        });
+        std::fs::write(
+            storage.join("catalog-cache.json"),
+            serde_json::to_vec(&cache).expect("serialize cache"),
+        )
+        .expect("write catalog-cache.json");
+
+        let node = tokio::time::timeout(
+            TIMEOUT,
+            create_node(json!({
+                "storage": storage.display().to_string(),
+                "sources": [{ "key": followed_key, "kind": "channel", "alias": "Followed" }],
+                "bootstrap": ["127.0.0.1:9"],
+                "lanDiscovery": false,
+                "worklet": true,
+                "streamServer": true,
+            })),
+        )
+        .await
+        .expect("create_node timeout")
+        .expect("create node");
+
+        let sources = tokio::time::timeout(TIMEOUT, node.list_sources())
+            .await
+            .expect("list_sources timeout");
+        let followed = sources
+            .iter()
+            .find(|src| src.key == followed_key)
+            .expect("followed source");
+        assert_eq!(
+            followed.entries,
+            Some(1),
+            "only the valid streamable colon-free legacy entry must hydrate: {followed:?}"
+        );
+
+        let results = tokio::time::timeout(TIMEOUT, node.search(None, SearchOptions::default()))
+            .await
+            .expect("search timeout")
+            .expect("search");
+        assert_eq!(results.len(), 1, "unexpected search results: {results:?}");
+        assert_eq!(results[0].id, "deleted");
+        assert!(!results[0].local);
+        assert_eq!(results[0].cached_bytes, 0);
+        assert_eq!(results[0].size, 24_000_000);
+
+        for rejected_id in ["mb:bad!", "mb:valid", "bad!", "deletedclaim", "deletedzero"] {
+            let found = tokio::time::timeout(
+                TIMEOUT,
+                node.search(Some(rejected_id), SearchOptions::default()),
+            )
+            .await
+            .expect("rejected id search timeout")
+            .expect("rejected id search");
+            assert!(
+                found.is_empty(),
+                "invalid cached entry {rejected_id} must not hydrate: {found:?}"
+            );
+        }
+
+        tokio::time::timeout(TIMEOUT, node.close())
+            .await
+            .expect("close timeout")
+            .expect("close node");
+    });
+}
+
 fn hex_encode(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
