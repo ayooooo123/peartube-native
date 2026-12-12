@@ -211,6 +211,10 @@ fn strip_edition_parens(raw: &str) -> String {
                         t,
                         "part"
                             | "pt"
+                            | "no"
+                            | "op"
+                            | "movement"
+                            | "mvmt"
                             | "i"
                             | "ii"
                             | "iii"
@@ -221,7 +225,11 @@ fn strip_edition_parens(raw: &str) -> String {
                             | "viii"
                             | "ix"
                             | "x"
-                    )
+                    ) || (!t.is_empty()
+                        && t.bytes().all(|b| b.is_ascii_digit())
+                        && t.parse::<u32>()
+                            .ok()
+                            .is_none_or(|y| !(1900..=2099).contains(&y)))
                 });
                 if !has_part_marker && NOISE.iter().any(|k| low.contains(k)) {
                     out.push(' ');
@@ -386,16 +394,15 @@ fn meaningful_tokens(raw: &str) -> Vec<String> {
         if STOP.contains(&tok) {
             continue;
         }
-        let keep = tok.chars().count() >= 2 || tok.chars().all(char::is_numeric) || !tok.is_ascii();
-        if keep {
-            let owned = tok.to_owned();
-            if seen.insert(owned.clone()) {
-                out.push(owned);
-            }
+        // Keep all non-stopword alphanumeric tokens (including single-letter tokens such as
+        // "V" in "DJ V") so multi-token artist names never lose distinguishing initials.
+        let owned = tok.to_owned();
+        if seen.insert(owned.clone()) {
+            out.push(owned);
         }
     }
     if out.is_empty() {
-        // Preserve standalone single-letter artists (e.g. "V", "M") so artist verification is never bypassed.
+        // Preserve stop-word-only artist names (e.g. "The") so artist verification is never bypassed.
         for &tok in &all_tokens {
             let owned = tok.to_owned();
             if seen.insert(owned.clone()) {
@@ -406,10 +413,30 @@ fn meaningful_tokens(raw: &str) -> Vec<String> {
     out
 }
 
-fn strip_artist_from_cand_title(cand_title: &str, artist_tokens: &[String]) -> String {
+fn strip_artist_from_cand_title(
+    cand_title: &str,
+    primary_artist: &str,
+    artist_tokens: &[String],
+) -> String {
     if artist_tokens.is_empty() {
         return cand_title.to_owned();
     }
+    let full_artist_low = strip_edition_parens(primary_artist).to_lowercase();
+    let full_artist_tokens: Vec<&str> = full_artist_low
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+    let matches_artist = |toks: &[&str]| -> bool {
+        if toks.is_empty() {
+            return false;
+        }
+        let exact_meaningful = toks.len() == artist_tokens.len()
+            && artist_tokens.iter().all(|t| toks.contains(&t.as_str()));
+        let exact_full = !full_artist_tokens.is_empty()
+            && toks.len() == full_artist_tokens.len()
+            && full_artist_tokens.iter().all(|t| toks.contains(t));
+        exact_meaningful || exact_full
+    };
     for sep in [" - ", " – ", " — ", " | ", ": "] {
         if let Some((left, right)) = cand_title.split_once(sep) {
             // Tokenize every alphanumeric token (including single-letter numerals like I/V/X)
@@ -419,12 +446,7 @@ fn strip_artist_from_cand_title(cand_title: &str, artist_tokens: &[String]) -> S
                 .split(|c: char| !c.is_alphanumeric())
                 .filter(|t| !t.is_empty())
                 .collect();
-            let left_is_artist = !left_toks.is_empty()
-                && left_toks.len() == artist_tokens.len()
-                && artist_tokens
-                    .iter()
-                    .all(|t| left_toks.contains(&t.as_str()));
-            if left_is_artist && !right.trim().is_empty() {
+            if matches_artist(&left_toks) && !right.trim().is_empty() {
                 return right.trim().to_owned();
             }
             let right_low = strip_edition_parens(right).to_lowercase();
@@ -432,12 +454,7 @@ fn strip_artist_from_cand_title(cand_title: &str, artist_tokens: &[String]) -> S
                 .split(|c: char| !c.is_alphanumeric())
                 .filter(|t| !t.is_empty())
                 .collect();
-            let right_is_artist = !right_toks.is_empty()
-                && right_toks.len() == artist_tokens.len()
-                && artist_tokens
-                    .iter()
-                    .all(|t| right_toks.contains(&t.as_str()));
-            if right_is_artist && !left.trim().is_empty() {
+            if matches_artist(&right_toks) && !left.trim().is_empty() {
                 return left.trim().to_owned();
             }
         }
@@ -511,6 +528,8 @@ pub fn is_strong_track_match(
         "remix",
         "remixes",
         "remixed",
+        "mixed",
+        "mix",
         "re-mix",
         "re mix",
         "rework",
@@ -585,11 +604,12 @@ pub fn is_strong_track_match(
 
     // 1. Artist verification.
     let primary_artist = extract_primary_artist(target_artist);
-    let artist_tokens = meaningful_tokens(if primary_artist.is_empty() {
+    let effective_primary = if primary_artist.is_empty() {
         target_artist
     } else {
         &primary_artist
-    });
+    };
+    let artist_tokens = meaningful_tokens(effective_primary);
     if !artist_tokens.is_empty() {
         // Verify target artist against the candidate's artist metadata when present so a
         // third-party performer uploading "Target Artist - Song" cannot pass as the original.
@@ -642,12 +662,13 @@ pub fn is_strong_track_match(
     // 2. Symmetric title verification against candidate title ONLY.
     // Strip an artist prefix from both target and candidate titles so identical prefixed titles
     // (e.g. "Bach: Goldberg Variations") compare symmetrically.
-    let stripped_t_title = strip_artist_from_cand_title(target_title, &artist_tokens);
+    let stripped_t_title =
+        strip_artist_from_cand_title(target_title, effective_primary, &artist_tokens);
     let (target_t_tokens, target_parts) = title_tokens_and_parts(&stripped_t_title);
     if target_t_tokens.is_empty() {
         return false;
     }
-    let stripped_c_title = strip_artist_from_cand_title(c_title, &artist_tokens);
+    let stripped_c_title = strip_artist_from_cand_title(c_title, effective_primary, &artist_tokens);
     let (cand_t_tokens_vec, raw_cand_parts) = title_tokens_and_parts(&stripped_c_title);
     let artist_tok_set: HashSet<&str> = artist_tokens.iter().map(String::as_str).collect();
     let target_set: HashSet<&str> = target_t_tokens.iter().map(String::as_str).collect();
@@ -1684,7 +1705,7 @@ mod tests {
             200,
             200,
         ));
-        // Remixed variant markers (e.g. "Remixed") must be rejected when absent from the target.
+        // Remixed / mixed variant markers must be rejected when absent from the target.
         assert!(!is_strong_track_match(
             "Daft Punk",
             "One More Time",
@@ -1692,6 +1713,49 @@ mod tests {
             "One More Time (Remixed)",
             320,
             320,
+        ));
+        assert!(!is_strong_track_match(
+            "Daft Punk",
+            "One More Time",
+            "Daft Punk",
+            "One More Time (Mixed)",
+            320,
+            320,
+        ));
+        // Movement numbers inside remaster parens must be preserved ("No. 1" vs "No. 2").
+        assert!(!is_strong_track_match(
+            "Chopin",
+            "Prelude (No. 1 - Remastered)",
+            "Chopin",
+            "Prelude (No. 2 - Remastered)",
+            180,
+            180,
+        ));
+        assert!(is_strong_track_match(
+            "Chopin",
+            "Prelude (No. 1 - Remastered)",
+            "Chopin",
+            "Prelude (No. 1 - Remastered)",
+            180,
+            180,
+        ));
+        // Multi-token artists must keep distinguishing single-letter tokens ("DJ V" != "DJ M").
+        assert!(!is_strong_track_match(
+            "DJ V",
+            "Slow Dancing",
+            "DJ M",
+            "Slow Dancing",
+            187,
+            187,
+        ));
+        // Artist prefix stripping must accept full artist names with stop words ("The Beatles").
+        assert!(is_strong_track_match(
+            "The Beatles",
+            "The Beatles - Yesterday",
+            "The Beatles",
+            "Yesterday",
+            125,
+            125,
         ));
         // Mixed artist separators must select the earliest separator ("V, IU & SUGA" -> "V").
         assert_eq!(extract_primary_artist("V, IU & SUGA"), "V");
