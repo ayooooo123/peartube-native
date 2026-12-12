@@ -698,8 +698,7 @@ fn infer_artist_from_title(
         {
             return true;
         }
-        let side_stripped = strip_trailing_channel_suffixes(side, target_artist_id);
-        let segs = split_artist_segments(&side_stripped, false, true);
+        let segs = split_artist_segments(&side_id, false, true);
         matches_core_credits(&segs, core_target_segs, false)
     };
     for seg in &atomic_segs {
@@ -726,7 +725,7 @@ fn strip_artist_from_cand_title(
         let cleaned_raw = strip_edition_parens(raw_seg);
         let cleaned_seg_id = normalize_artist_identity(&cleaned_raw);
         let stripped_seg_id = strip_trailing_channel_suffixes(&cleaned_raw, &full_artist_id);
-        let seg_segs = split_artist_segments(&stripped_seg_id, false, true);
+        let seg_segs = split_artist_segments(&cleaned_seg_id, false, true);
         if (!full_artist_id.is_empty()
             && (seg_id == full_artist_id
                 || cleaned_seg_id == full_artist_id
@@ -737,7 +736,7 @@ fn strip_artist_from_cand_title(
                     || stripped_seg_id == primary_artist_id))
             || matches_core_credits(&seg_segs, core_target_segs, true)
         {
-            Some(stripped_seg_id)
+            Some(cleaned_seg_id)
         } else {
             None
         }
@@ -869,7 +868,11 @@ fn split_artist_primary_and_featured(raw: &str) -> (Vec<String>, Vec<String>) {
     if trimmed.is_empty() {
         return (Vec::new(), Vec::new());
     }
-    let low = trimmed.to_ascii_lowercase();
+    // Extract parenthesized/bracketed guest credits first (e.g. "Taylor Swift (feat. Kendrick Lamar)")
+    // before scanning inline delimiters ("feat.", "ft.", "featuring", "with").
+    let (without_paren_feat, paren_featured) = extract_featured_artists_from_title(trimmed);
+    let head = without_paren_feat.trim();
+    let low = head.to_ascii_lowercase();
     let earliest = FEAT_ARTIST_DELIMS
         .iter()
         .filter_map(|sep| {
@@ -879,12 +882,13 @@ fn split_artist_primary_and_featured(raw: &str) -> (Vec<String>, Vec<String>) {
         })
         .min_by_key(|(idx, _)| *idx);
     if let Some((idx, sep_len)) = earliest {
-        let primary = split_artist_segments(trimmed.get(..idx).unwrap_or(""), false, true);
-        let featured =
-            split_artist_segments(trimmed.get(idx + sep_len..).unwrap_or(""), false, true);
+        let primary = split_artist_segments(head.get(..idx).unwrap_or(""), false, true);
+        let inline_featured =
+            split_artist_segments(head.get(idx + sep_len..).unwrap_or(""), false, true);
+        let featured = merge_credit_multisets(&inline_featured, &paren_featured);
         (primary, featured)
     } else {
-        (split_artist_segments(trimmed, false, true), Vec::new())
+        (split_artist_segments(head, false, true), paren_featured)
     }
 }
 
@@ -1017,17 +1021,34 @@ fn evaluate_track_match(
     );
     if stripped_t_prefix_raw.is_empty() && !core_target_segs.is_empty() {
         let cand_artist_id_hint = normalize_artist_identity(cand_artist);
-        let cand_artist_segs_hint = split_artist_segments(&cand_artist_id_hint, false, true);
+        let (cand_artist_primary_hint, cand_artist_featured_hint) =
+            split_artist_primary_and_featured(&cand_artist_id_hint);
         let (cand_pre_stripped, cand_pre_prefix) = strip_artist_from_cand_title(
             c_title,
             target_artist,
             effective_primary,
             &core_target_segs,
         );
-        let cand_prefix_segs_hint = split_artist_segments(&cand_pre_prefix, false, true);
-        let cand_non_title_hint =
-            merge_credit_multisets(&cand_artist_segs_hint, &cand_prefix_segs_hint);
-        if cand_non_title_hint.len() > core_target_segs.len()
+        let (cand_prefix_primary_hint, cand_prefix_featured_hint) =
+            split_artist_primary_and_featured(&cand_pre_prefix);
+        let cand_primary_hint =
+            merge_credit_multisets(&cand_artist_primary_hint, &cand_prefix_primary_hint);
+        if cand_primary_hint.len() > core_target_segs.len()
+            && matches_core_credits(&cand_primary_hint, &core_target_segs, false)
+        {
+            (stripped_t_title, stripped_t_prefix_raw) = strip_artist_from_cand_title(
+                target_title,
+                target_artist,
+                effective_primary,
+                &cand_primary_hint,
+            );
+        }
+        let cand_non_title_hint = merge_credit_multisets(
+            &cand_primary_hint,
+            &merge_credit_multisets(&cand_artist_featured_hint, &cand_prefix_featured_hint),
+        );
+        if stripped_t_prefix_raw.is_empty()
+            && cand_non_title_hint.len() > core_target_segs.len()
             && matches_core_credits(&cand_non_title_hint, &core_target_segs, false)
         {
             (stripped_t_title, stripped_t_prefix_raw) = strip_artist_from_cand_title(
@@ -1172,10 +1193,14 @@ fn evaluate_track_match(
         if (!target_artist_id.is_empty() || !target_all_segs.is_empty()) && inferred.is_empty() {
             return None;
         }
-        let inferred_stripped = strip_trailing_channel_suffixes(&inferred, &target_artist_id);
+        let inferred_norm = normalize_artist_identity(&inferred);
         let (inferred_primary, inferred_featured) =
-            split_artist_primary_and_featured(&inferred_stripped);
-        let cand_primary_raw = merge_credit_multisets(&inferred_primary, &prefix_primary);
+            split_artist_primary_and_featured(&inferred_norm);
+        let cand_primary_raw = if !prefix_primary.is_empty() {
+            merge_credit_multisets(&prefix_primary, &inferred_primary)
+        } else {
+            inferred_primary
+        };
         let cand_featured = merge_credit_multisets(
             &merge_credit_multisets(&inferred_featured, &prefix_featured),
             &cand_title_featured,
@@ -1184,13 +1209,12 @@ fn evaluate_track_match(
         let mut combined = cand_primary;
         combined.extend(cand_featured.iter().cloned());
         if !target_artist_id.is_empty() || !target_all_segs.is_empty() {
-            let inferred_id = normalize_artist_identity(&inferred);
             let exact_inferred = !target_artist_id.is_empty()
                 && target_featured.is_empty()
                 && cand_featured.is_empty()
                 && stripped_c_prefix_raw.is_empty()
-                && (inferred_id == target_artist_id
-                    || strip_trailing_channel_suffixes(&inferred_id, &target_artist_id)
+                && (inferred_norm == target_artist_id
+                    || strip_trailing_channel_suffixes(&inferred_norm, &target_artist_id)
                         == target_artist_id);
             let artist_ok =
                 exact_inferred || roles_compatible(&cand_primary_raw, &cand_featured, &combined);
@@ -1203,10 +1227,13 @@ fn evaluate_track_match(
         combined
     } else {
         let artist_haystack = strip_channel_topic_suffix(cand_artist);
-        let haystack_stripped = strip_trailing_channel_suffixes(artist_haystack, &target_artist_id);
-        let (artist_primary, artist_featured) =
-            split_artist_primary_and_featured(&haystack_stripped);
-        let cand_primary_raw = merge_credit_multisets(&artist_primary, &prefix_primary);
+        let cand_artist_id = normalize_artist_identity(artist_haystack);
+        let (artist_primary, artist_featured) = split_artist_primary_and_featured(&cand_artist_id);
+        let cand_primary_raw = if !prefix_primary.is_empty() {
+            merge_credit_multisets(&prefix_primary, &artist_primary)
+        } else {
+            artist_primary
+        };
         let cand_featured = merge_credit_multisets(
             &merge_credit_multisets(&artist_featured, &prefix_featured),
             &cand_title_featured,
@@ -1215,7 +1242,6 @@ fn evaluate_track_match(
         let mut combined = cand_primary;
         combined.extend(cand_featured.iter().cloned());
         if !target_artist_id.is_empty() || !target_all_segs.is_empty() {
-            let cand_artist_id = normalize_artist_identity(artist_haystack);
             let exact_full_artist = !target_artist_id.is_empty()
                 && target_featured.is_empty()
                 && cand_featured.is_empty()
@@ -1328,7 +1354,7 @@ fn extract_ytm_text_from_runs(runs: &[Value]) -> String {
 fn extract_ytm_artist_from_runs(runs: &[Value]) -> String {
     // Partition runs into bullet-delimited ("•" / "·") segments so partially linked artist
     // segments (e.g. linked "V" + " & " + unlinked "IU") preserve every credited artist.
-    let mut segments: Vec<(bool, Vec<&str>)> = vec![(false, Vec::new())];
+    let mut segments: Vec<(bool, bool, Vec<&str>)> = vec![(false, false, Vec::new())];
     for r in runs {
         let Some(raw) = r.get("text").and_then(Value::as_str) else {
             continue;
@@ -1342,17 +1368,23 @@ fn extract_ytm_artist_from_runs(runs: &[Value]) -> String {
             .and_then(Value::as_str)
             .unwrap_or("");
         let is_artist_link = page_type == "MUSIC_PAGE_TYPE_ARTIST" || browse_id.starts_with("UC");
+        let is_non_artist_link = !is_artist_link
+            && (!page_type.is_empty()
+                || !browse_id.is_empty()
+                || r.pointer("/navigationEndpoint/watchEndpoint").is_some());
         for (idx, piece) in raw.split(['•', '·']).enumerate() {
             if idx > 0 {
-                segments.push((false, Vec::new()));
+                segments.push((false, false, Vec::new()));
             }
             if !piece.is_empty()
                 && let Some(cur) = segments.last_mut()
             {
                 if is_artist_link && !piece.trim().is_empty() {
                     cur.0 = true;
+                } else if is_non_artist_link && !piece.trim().is_empty() {
+                    cur.1 = true;
                 }
-                cur.1.push(piece);
+                cur.2.push(piece);
             }
         }
     }
@@ -1374,13 +1406,16 @@ fn extract_ytm_artist_from_runs(runs: &[Value]) -> String {
         }
         out.trim().to_owned()
     };
-    if let Some((_, pieces)) = segments
+    if let Some((_, _, pieces)) = segments
         .iter()
-        .find(|(has_artist, pieces)| *has_artist && !join_segment(pieces).is_empty())
+        .find(|(has_artist, _, pieces)| *has_artist && !join_segment(pieces).is_empty())
     {
         return join_segment(pieces);
     }
-    for (_, pieces) in &segments {
+    for (_, has_non_artist_link, pieces) in &segments {
+        if *has_non_artist_link {
+            continue;
+        }
         let s = join_segment(pieces);
         if s.is_empty() || is_clock_duration_segment(&s) {
             continue;
@@ -3350,13 +3385,94 @@ mod tests {
             200,
             0,
         ));
-        // Clock durations ("Song • 3:20") must never be extracted as an artist name.
+        // Clock durations ("Song • 3:20") and linked album segments ("Song • V (ALBUM) • 3:07")
+        // must never be extracted as an artist name.
         let no_artist_runs = vec![
             serde_json::json!({ "text": "Song" }),
             serde_json::json!({ "text": " • " }),
             serde_json::json!({ "text": "3:20" }),
         ];
         assert_eq!(extract_ytm_artist_from_runs(&no_artist_runs), "");
+        let album_only_runs = vec![
+            serde_json::json!({ "text": "Song" }),
+            serde_json::json!({ "text": " • " }),
+            serde_json::json!({
+                "text": "V",
+                "navigationEndpoint": {
+                    "browseEndpoint": {
+                        "browseId": "MPREb_12345",
+                        "browseEndpointContextSupportedConfigs": {
+                            "browseEndpointContextMusicConfig": {
+                                "pageType": "MUSIC_PAGE_TYPE_ALBUM"
+                            }
+                        }
+                    }
+                }
+            }),
+            serde_json::json!({ "text": " • " }),
+            serde_json::json!({ "text": "3:07" }),
+        ];
+        assert_eq!(extract_ytm_artist_from_runs(&album_only_runs), "");
+        // Parenthesized guest credits in artist fields must be parsed as featured credits,
+        // primary-only candidate hints must strip combined target prefixes symmetrically,
+        // reversed prefix lead credits must fail in both directions, and legitimate artist names
+        // ending in channel words ("Roxy Music") must not be truncated before matching.
+        assert!(!is_strong_track_match(
+            "",
+            "Bad Blood",
+            "Taylor Swift (feat. Kendrick Lamar)",
+            "Bad Blood",
+            200,
+            0,
+        ));
+        assert!(is_strong_track_match(
+            "Artist",
+            "Artist, Guest - Song (feat. Other)",
+            "Artist, Guest feat. Other",
+            "Song",
+            200,
+            200,
+        ));
+        assert!(is_strong_track_match(
+            "Artist, Guest feat. Other",
+            "Song",
+            "Artist",
+            "Artist, Guest - Song (feat. Other)",
+            200,
+            200,
+        ));
+        assert!(!is_strong_track_match(
+            "Artist",
+            "Song (feat. Guest)",
+            "Artist",
+            "Guest, Artist - Song",
+            200,
+            200,
+        ));
+        assert!(!is_strong_track_match(
+            "Artist",
+            "Guest, Artist - Song",
+            "Artist",
+            "Song (feat. Guest)",
+            200,
+            200,
+        ));
+        assert!(is_strong_track_match(
+            "Artist",
+            "Song (feat. Roxy Music)",
+            "Artist, Roxy Music",
+            "Song",
+            200,
+            200,
+        ));
+        assert!(is_strong_track_match(
+            "Artist, Roxy Music",
+            "Song",
+            "Artist",
+            "Song (feat. Roxy Music)",
+            200,
+            200,
+        ));
         // Featured-only title requests must reject candidates with extra featured guests,
         // including when credits repeat across artist and title fields.
         assert!(!is_strong_track_match(
