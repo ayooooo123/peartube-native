@@ -270,8 +270,21 @@ fn normalize_phrase_space(raw: &str) -> String {
 
 fn strip_edition_parens(raw: &str) -> String {
     const NOISE: &[&str] = &[
-        "official", "audio", "video", "lyric", "remaster", "explicit", "clean", "hd", "hq", "4k",
-        "feat", "ft.",
+        "official",
+        "audio",
+        "video",
+        "lyric",
+        "lyrics",
+        "remaster",
+        "remastered",
+        "explicit",
+        "clean",
+        "hd",
+        "hq",
+        "4k",
+        "feat",
+        "ft",
+        "featuring",
     ];
     let mut out = String::with_capacity(raw.len());
     let chars: Vec<char> = raw.chars().collect();
@@ -317,8 +330,8 @@ fn strip_edition_parens(raw: &str) -> String {
                 let has_variant_marker = UNWANTED_VARIANT_MARKERS
                     .iter()
                     .any(|m| count_word_phrase(&norm, m) > 0);
-                if !has_part_marker && !has_variant_marker && NOISE.iter().any(|k| low.contains(k))
-                {
+                let has_noise_word = NOISE.iter().any(|k| count_word_phrase(&norm, k) > 0);
+                if !has_part_marker && !has_variant_marker && has_noise_word {
                     out.push(' ');
                     i += rel_end + 2;
                     continue;
@@ -526,11 +539,7 @@ fn strip_artist_from_cand_title(
     cand_title: &str,
     full_artist: &str,
     primary_artist: &str,
-    artist_tokens: &[String],
 ) -> String {
-    if artist_tokens.is_empty() {
-        return cand_title.to_owned();
-    }
     let collect_toks = |s: &str| -> Vec<String> {
         strip_edition_parens(s)
             .to_lowercase()
@@ -541,29 +550,45 @@ fn strip_artist_from_cand_title(
     };
     let full_artist_tokens = collect_toks(full_artist);
     let primary_artist_tokens = collect_toks(primary_artist);
-    let matches_artist = |toks: &[&str]| -> bool {
+    let full_artist_id = normalize_artist_identity(full_artist);
+    let primary_artist_id = normalize_artist_identity(primary_artist);
+    if full_artist_tokens.is_empty()
+        && primary_artist_tokens.is_empty()
+        && full_artist_id.is_empty()
+    {
+        return cand_title.to_owned();
+    }
+    let matches_artist = |raw_seg: &str, toks: &[&str]| -> bool {
+        let seg_id = normalize_artist_identity(raw_seg);
+        if (!full_artist_id.is_empty() && seg_id == full_artist_id)
+            || (!primary_artist_id.is_empty() && seg_id == primary_artist_id)
+        {
+            return true;
+        }
         if toks.is_empty() {
             return false;
         }
-        let exact_match = |expected: &[String]| -> bool {
+        let exact_seq = |expected: &[String]| -> bool {
             !expected.is_empty()
                 && toks.len() == expected.len()
-                && expected.iter().all(|t| toks.contains(&t.as_str()))
+                && toks
+                    .iter()
+                    .zip(expected.iter())
+                    .all(|(a, b)| *a == b.as_str())
         };
-        exact_match(&full_artist_tokens)
-            || exact_match(&primary_artist_tokens)
-            || exact_match(artist_tokens)
+        exact_seq(&full_artist_tokens) || exact_seq(&primary_artist_tokens)
     };
     for sep in [" - ", " – ", " — ", " | ", ": "] {
         if let Some((left, right)) = cand_title.split_once(sep) {
-            // Tokenize every alphanumeric token (including single-letter numerals like I/V/X)
-            // so segments like "Bach: I" are never misidentified as a pure artist prefix.
+            // Compare ordered token sequences with multiplicity (including single-letter
+            // numerals like I/V/X and repeated words like "The The") so segments like
+            // "Bach: I" or "The Remix" are never misidentified as a pure artist segment.
             let left_low = strip_edition_parens(left).to_lowercase();
             let left_toks: Vec<&str> = left_low
                 .split(|c: char| !c.is_alphanumeric())
                 .filter(|t| !t.is_empty())
                 .collect();
-            if matches_artist(&left_toks) && !right.trim().is_empty() {
+            if matches_artist(left, &left_toks) && !right.trim().is_empty() {
                 return right.trim().to_owned();
             }
             let right_low = strip_edition_parens(right).to_lowercase();
@@ -571,7 +596,7 @@ fn strip_artist_from_cand_title(
                 .split(|c: char| !c.is_alphanumeric())
                 .filter(|t| !t.is_empty())
                 .collect();
-            if matches_artist(&right_toks) && !left.trim().is_empty() {
+            if matches_artist(right, &right_toks) && !left.trim().is_empty() {
                 return left.trim().to_owned();
             }
         }
@@ -677,7 +702,7 @@ fn strip_trailing_channel_suffixes(raw: &str, target_norm: &str) -> String {
 }
 
 fn normalize_artist_identity(raw: &str) -> String {
-    strip_edition_parens(strip_channel_topic_suffix(raw))
+    strip_channel_topic_suffix(raw)
         .to_lowercase()
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -735,20 +760,20 @@ pub fn is_strong_track_match(
     let artist_tokens = meaningful_tokens(effective_primary);
     let target_artist_id = normalize_artist_identity(target_artist);
     let primary_artist_id = normalize_artist_identity(effective_primary);
-    if !artist_tokens.is_empty() {
+    if !target_artist_id.is_empty() || !primary_artist_id.is_empty() {
         // Verify target artist against the candidate's artist metadata when present.
-        // Compare exact punctuation-preserving normalized identity first (preserving
-        // "+44", "AC/DC", and "Simon & Garfunkel" while rejecting "44" or "DJ, V"), then
-        // require an exact normalized collaboration segment (allowing only known trailing
-        // channel tags such as "- Topic", "Official", or "VEVO") so tribute bands like
-        // "The Australian Pink Floyd Show" and unrelated performers like "Paul Simon" fail.
+        // Gate on normalized identity (so punctuation-only artists like "!!!" are never
+        // bypassed), preserve artist qualifiers (never stripping arbitrary parentheses),
+        // and require either exact full-artist identity or an exact normalized collaboration
+        // segment (allowing only recognized trailing channel suffixes such as "- Topic",
+        // "Official", or "VEVO").
         let cand_artist_empty = cand_artist.trim().is_empty();
         let artist_haystack = if cand_artist_empty {
             cand_low.as_str()
         } else {
             strip_channel_topic_suffix(cand_artist)
         };
-        let haystack_clean = strip_edition_parens(artist_haystack).to_lowercase();
+        let haystack_clean = artist_haystack.to_lowercase();
         let cand_artist_id = normalize_artist_identity(artist_haystack);
         let exact_full_artist = !target_artist_id.is_empty()
             && (cand_artist_id == target_artist_id
@@ -770,14 +795,9 @@ pub fn is_strong_track_match(
     // Strip an artist prefix from both target and candidate titles BEFORE checking variant
     // markers so an artist name containing a marker word (e.g. "Little Mix - Black Magic" or
     // "Little Mix feat. Jason Derulo - Secret Love Song") never masks "(Mix)" in the title.
-    let stripped_t_title = strip_artist_from_cand_title(
-        target_title,
-        target_artist,
-        effective_primary,
-        &artist_tokens,
-    );
-    let stripped_c_title =
-        strip_artist_from_cand_title(c_title, target_artist, effective_primary, &artist_tokens);
+    let stripped_t_title =
+        strip_artist_from_cand_title(target_title, target_artist, effective_primary);
+    let stripped_c_title = strip_artist_from_cand_title(c_title, target_artist, effective_primary);
     let stripped_t_norm = normalize_phrase_space(&stripped_t_title);
     let stripped_c_norm = normalize_phrase_space(&stripped_c_title);
     let target_artist_norm = normalize_phrase_space(&target_artist_low);
@@ -2068,6 +2088,41 @@ mod tests {
             "When Your Heart Stops Beating",
             192,
             192,
+        ));
+        // Punctuation-only artists must never bypass verification.
+        assert!(!is_strong_track_match(
+            "!!!",
+            "Me and Giuliani Down by the School Yard",
+            "Other Artist",
+            "Me and Giuliani Down by the School Yard",
+            543,
+            543,
+        ));
+        assert!(is_strong_track_match(
+            "!!!",
+            "Me and Giuliani Down by the School Yard",
+            "!!!",
+            "Me and Giuliani Down by the School Yard",
+            543,
+            543,
+        ));
+        // Unofficial artist qualifiers must never be stripped as edition noise.
+        assert!(!is_strong_track_match(
+            "Pink Floyd",
+            "Money",
+            "Pink Floyd (Unofficial Orchestra)",
+            "Money",
+            382,
+            382,
+        ));
+        // Repeated-word artists ("The The") must not strip "- The Remix" as an artist suffix.
+        assert!(!is_strong_track_match(
+            "The The",
+            "This Is the Day",
+            "The The",
+            "This Is the Day - The Remix",
+            297,
+            297,
         ));
         // Hyphenated variant markers inside official parens must not be stripped or missed.
         assert!(!is_strong_track_match(
