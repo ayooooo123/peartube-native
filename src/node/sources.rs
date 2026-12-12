@@ -360,18 +360,13 @@ impl Sources {
             else {
                 continue;
             };
-            let Ok(encoded) = serde_json::to_vec(entry) else {
+            let Some(op) = decode_cached_announce(entry) else {
                 continue;
             };
-            let Some(op) = decode_op(encoded) else {
-                continue;
-            };
-            if super::catalog::announce_from(&op).is_some() {
-                items.push(Item {
-                    sub: sub.to_owned(),
-                    entry: op,
-                });
-            }
+            items.push(Item {
+                sub: sub.to_owned(),
+                entry: op,
+            });
         }
         let mut discovered = Vec::new();
         if let Some(list) = saved.get("discovered").and_then(Value::as_array) {
@@ -1260,6 +1255,28 @@ impl autobee::apply_view::Handlers for HandlersWrap {
     fn has_update(&self) -> bool {
         true
     }
+}
+
+fn decode_cached_announce(entry: &Value) -> Option<Value> {
+    let encoded = serde_json::to_vec(entry).ok()?;
+    if let Some(op) = decode_op(encoded) {
+        return super::catalog::announce_from(&op).map(|_| op);
+    }
+    // Preserve valid streamable hibernation snapshots that carry pre-colon legacy IDs
+    // while enforcing every other announce and streamability invariant.
+    let announce = super::catalog::announce_from(entry)?;
+    if announce.id.is_empty()
+        || !crate::protocol::is_hex64(&announce.sha256)
+        || announce.title.encode_utf16().count() > crate::protocol::MAX_TITLE
+        || announce.epoch.is_some_and(|e| e < 1)
+        || announce
+            .wrapped_key
+            .as_deref()
+            .is_some_and(|k| !crate::protocol::is_hex144(k))
+    {
+        return None;
+    }
+    Some(entry.clone())
 }
 
 /// The source's Autobee namespace key.
