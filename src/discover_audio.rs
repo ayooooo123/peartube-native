@@ -397,27 +397,6 @@ const PRIMARY_ARTIST_DELIMS: &[&str] = &[
 
 const COLLAB_EXTRA_DELIMS: &[&str] = &[" and ", "&"];
 
-const FEATURING_DELIMS: &[&str] = &[" feat.", " feat ", " ft.", " ft ", " featuring ", " with "];
-
-fn extract_core_artist(raw: &str) -> &str {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return "";
-    }
-    let low = trimmed.to_ascii_lowercase();
-    let earliest = FEATURING_DELIMS
-        .iter()
-        .filter_map(|sep| low.find(sep).filter(|&idx| idx >= 1))
-        .min();
-    if let Some(idx) = earliest
-        && let Some(head) = trimmed.get(..idx)
-        && !head.trim().is_empty()
-    {
-        return head.trim();
-    }
-    trimmed
-}
-
 fn extract_primary_artist(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -763,6 +742,20 @@ fn normalize_artist_identity(raw: &str) -> String {
         .join(" ")
 }
 
+fn duration_matches(cand_duration_sec: u64, expected_duration_sec: u64) -> bool {
+    if cand_duration_sec == 0 {
+        return true;
+    }
+    if expected_duration_sec > 0 {
+        let min_dur = (((expected_duration_sec as f64) * 0.65).round() as u64).max(1);
+        let max_dur =
+            (((expected_duration_sec as f64) * 1.45).round() as u64).max(expected_duration_sec + 5);
+        (min_dur..=max_dur).contains(&cand_duration_sec)
+    } else {
+        (45..=900).contains(&cand_duration_sec)
+    }
+}
+
 pub fn is_strong_track_match(
     target_artist: &str,
     target_title: &str,
@@ -775,17 +768,8 @@ pub fn is_strong_track_match(
     if c_title.is_empty() {
         return false;
     }
-    if cand_duration_sec > 0 {
-        if expected_duration_sec > 0 {
-            let min_dur = (((expected_duration_sec as f64) * 0.65).round() as u64).max(1);
-            let max_dur = (((expected_duration_sec as f64) * 1.45).round() as u64)
-                .max(expected_duration_sec + 5);
-            if cand_duration_sec < min_dur || cand_duration_sec > max_dur {
-                return false;
-            }
-        } else if !(45..=900).contains(&cand_duration_sec) {
-            return false;
-        }
+    if !duration_matches(cand_duration_sec, expected_duration_sec) {
+        return false;
     }
 
     let target_artist_low = target_artist.trim().to_lowercase();
@@ -799,9 +783,9 @@ pub fn is_strong_track_match(
         &primary_artist
     };
     let target_artist_id = normalize_artist_identity(target_artist);
-    let core_target = extract_core_artist(target_artist);
-    let core_target_segs =
-        split_artist_segments(&normalize_artist_identity(core_target), false, true);
+    // Require ALL requested artist credits (including explicitly requested featured guests
+    // such as "Taylor Swift feat. Kendrick Lamar") so solo recordings never replace duets.
+    let core_target_segs = split_artist_segments(&target_artist_id, false, true);
     let cand_artist_empty = cand_artist.trim().is_empty();
     let effective_cand_artist = if cand_artist_empty {
         let inferred = infer_artist_from_title(c_title, &target_artist_id, &core_target_segs);
@@ -1377,7 +1361,8 @@ pub async fn resolve_audio(video: &DiscoverVideo, payload: Value) -> Result<Valu
     let relay_ok = !exclude.contains(&AudioSource::HomeRelay)
         && is_source_available(AudioSource::HomeRelay, now);
 
-    let resolved_vid = if is_youtube_video_id(&video_id) {
+    let metadata_derived = !is_youtube_video_id(&video_id);
+    let resolved_vid = if !metadata_derived {
         video_id.clone()
     } else if yt_ok {
         let cfg = video.config();
@@ -1399,9 +1384,16 @@ pub async fn resolve_audio(video: &DiscoverVideo, payload: Value) -> Result<Valu
     }
 
     if let Some(audio) = winner {
-        record_success(audio.source);
-        store_cache(&cache_key, &audio);
-        return Ok(audio.to_json());
+        let resolved_dur_sec = if audio.duration_ms > 0 {
+            (audio.duration_ms + 500) / 1000
+        } else {
+            0
+        };
+        if !metadata_derived || duration_matches(resolved_dur_sec, duration_sec) {
+            record_success(audio.source);
+            store_cache(&cache_key, &audio);
+            return Ok(audio.to_json());
+        }
     }
 
     let bot_blocked = is_youtube_bot_blocked(now_ms());
@@ -2325,6 +2317,25 @@ mod tests {
             "Intro",
             60,
             10,
+        ));
+        assert!(duration_matches(10, 10));
+        assert!(!duration_matches(60, 10));
+        // Explicitly requested featured artists must not match solo recordings.
+        assert!(!is_strong_track_match(
+            "Taylor Swift feat. Kendrick Lamar",
+            "Bad Blood",
+            "Taylor Swift",
+            "Bad Blood",
+            200,
+            200,
+        ));
+        assert!(is_strong_track_match(
+            "Taylor Swift feat. Kendrick Lamar",
+            "Bad Blood",
+            "Taylor Swift, Kendrick Lamar",
+            "Bad Blood",
+            200,
+            200,
         ));
         assert!(is_strong_track_match(
             "Years & Years",
