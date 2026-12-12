@@ -462,6 +462,7 @@ pub mod core;
 pub mod dht_cache;
 pub mod factory;
 pub mod hash_state;
+pub mod local_db;
 pub mod meta;
 pub mod meta_helpers;
 pub mod meta_tombstones;

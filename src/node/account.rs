@@ -1001,6 +1001,15 @@ impl AccountSync {
         {
             let init_op = json!({ "type": "init", "owner": v.owner_public_key });
             let bytes = Bytes::from(serde_json::to_vec(&init_op).expect("init op serializes"));
+            if crate::account_apply::decode_account_op(&bytes).is_none() {
+                let _closed = bee.close().await;
+                account_wakeup.destroy();
+                store.close().await;
+                if let Some(mut v) = id_vault.take() {
+                    v.zeroize();
+                }
+                return Err("Rejected invalid account init op".to_owned());
+            }
             if let Err(err) = bee.append(vec![bytes], false).await {
                 let _ = bee.close().await;
                 account_wakeup.destroy();
@@ -1161,9 +1170,52 @@ impl AccountSync {
         id_vault.zeroize();
 
         let text = serde_json::to_string(&op).map_err(|e| e.to_string())?;
+        let raw = Bytes::from(text.into_bytes());
+        let Some(decoded) = crate::account_apply::decode_account_op(&raw) else {
+            return Err("Rejected invalid account op".to_owned());
+        };
+        let op_type = decoded
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        self.check_generation(expected_gen)?;
+
+        // Pre-append `dry_run` guard: prevent invalid, unauthorized, or stale-rev no-op ops
+        // from growing the account writer core.
+        if writable {
+            let would_mutate = bee
+                .dry_run(vec![raw.clone()], false)
+                .await
+                .map_err(|e| e.to_string())?;
+            if !would_mutate {
+                return Err(format!(
+                    "Account op '{op_type}' rejected by pre-append dry_run"
+                ));
+            }
+        } else if bee.view.view().head().is_some_and(|head| head.length > 0)
+            && bee
+                .view
+                .view()
+                .get(b"meta/owner")
+                .await
+                .ok()
+                .flatten()
+                .is_some()
+        {
+            let would_mutate = bee
+                .dry_run(vec![raw.clone()], true)
+                .await
+                .map_err(|e| e.to_string())?;
+            if !would_mutate {
+                return Err(format!(
+                    "Optimistic account op '{op_type}' rejected by pre-append dry_run"
+                ));
+            }
+        }
+
         self.check_generation(expected_gen)?;
         let before = bee.local.length();
-        bee.append(vec![Bytes::from(text.into_bytes())], !writable)
+        bee.append(vec![raw], !writable)
             .await
             .map_err(|e| e.to_string())?;
         if writable {

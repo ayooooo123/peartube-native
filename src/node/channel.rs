@@ -972,16 +972,9 @@ impl Channel {
         out
     }
 
-    /// `append(op)`: durable, with the claim a linked device needs.
+    /// `append(op)`: durable, with the claim a linked device needs, guarded by a pre-append
+    /// `dry_run` check so invalid, unauthorized, or no-op ops never grow the writer core.
     pub async fn append(&self, op: Value) -> Result<(), ChannelError> {
-        self.use_primary.store(true, Ordering::Release);
-        match op.get("type").and_then(Value::as_str) {
-            Some("announce") | Some("source") => self.mark_has_entries(),
-            _ => {}
-        }
-        if let Some(join) = &self.hooks.join_topic {
-            join(&format!("channel:{}", self.primary_key));
-        }
         let writer_hex = self.local_key();
         let authority = lock(&self.authority).clone();
         let writable = self.writable();
@@ -1009,9 +1002,106 @@ impl Channel {
             };
         let text =
             serde_json::to_string(&payload).map_err(|error| ChannelError(error.to_string()))?;
+        let raw = Bytes::from(text.into_bytes());
+        let Some(decoded) = decode_op(&raw) else {
+            return Err(ChannelError("Rejected invalid channel op".into()));
+        };
+        let op_type = decoded
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+
+        // Pre-append `dry_run` guard:
+        // - When `writable`, simulate against the isolated overlay view so invalid, unauthorized,
+        //   or no-op ops never grow the local writer core.
+        // - When `!writable` (optimistic append), validate once the local view has `meta/owner`
+        //   replicated, or reject immediately if this writer is already revoked in the view.
+        if writable {
+            let would_mutate = self
+                .auto
+                .dry_run(vec![raw.clone()], false)
+                .await
+                .map_err(|error| ChannelError(error.to_string()))?;
+            if !would_mutate {
+                if op_type == "remove" {
+                    let key = decoded
+                        .get("key")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let system_protected = key.starts_with("meta/")
+                        || key.starts_with("writer/")
+                        || key.starts_with("revoked/");
+                    if !system_protected && !self.view_has_key_timeout(key.as_bytes()).await {
+                        return Ok(());
+                    }
+                }
+                if matches!(op_type, "announce" | "source" | "owner" | "grant") {
+                    let revoked = self
+                        .view_has_key_timeout(format!("revoked/{writer_hex}").as_bytes())
+                        .await;
+                    let authorized = if revoked {
+                        false
+                    } else if self.is_guest() && writer_hex == self.primary_key {
+                        matches!(op_type, "announce" | "source")
+                    } else {
+                        let role = self.local_role().await;
+                        match op_type {
+                            "owner" | "grant" => role.as_deref() == Some("owner"),
+                            _ => role.is_some(),
+                        }
+                    };
+                    if authorized {
+                        self.use_primary.store(true, Ordering::Release);
+                        return Ok(());
+                    }
+                }
+                return Err(ChannelError(format!(
+                    "Channel op '{op_type}' rejected by pre-append dry_run"
+                )));
+            }
+        } else {
+            if self
+                .view_has_key_timeout(format!("revoked/{writer_hex}").as_bytes())
+                .await
+            {
+                return Err(ChannelError(
+                    "Channel op rejected: writer is revoked".into(),
+                ));
+            }
+            let has_writer_record = self
+                .view_has_key_timeout(format!("writer/{writer_hex}").as_bytes())
+                .await;
+            let has_claim = decoded.get("claim").and_then(Value::as_str).is_some()
+                || decoded.get("sig").and_then(Value::as_str).is_some();
+            let should_dry_run = self.view().head().is_some_and(|head| head.length > 0)
+                && (has_writer_record
+                    || (has_claim && self.view_has_key_timeout(b"meta/owner").await));
+            if should_dry_run {
+                let would_mutate = self
+                    .auto
+                    .dry_run(vec![raw.clone()], true)
+                    .await
+                    .map_err(|error| ChannelError(error.to_string()))?;
+                if !would_mutate {
+                    return Err(ChannelError(format!(
+                        "Optimistic channel op '{op_type}' rejected by pre-append dry_run"
+                    )));
+                }
+            }
+        }
+
+        self.use_primary.store(true, Ordering::Release);
+        match op_type {
+            "announce" | "source" => self.mark_has_entries(),
+            _ => {}
+        }
+        if let Some(join) = &self.hooks.join_topic {
+            join(&format!("channel:{}", self.primary_key));
+        }
+
         let before = self.auto.local.length();
         self.auto
-            .append(vec![Bytes::from(text.into_bytes())], !writable)
+            .append(vec![raw], !writable)
             .await
             .map_err(|error| ChannelError(error.to_string()))?;
         if writable {

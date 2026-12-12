@@ -20,8 +20,14 @@ use serde_json::{Value, json};
 
 use super::api::{DiscoveredSource, Removed, Source, SourceSpec};
 use super::apply::Apply;
+use super::local_db::{LocalDb, LocalDbError};
 use super::replication::ScopedReplication;
 use crate::protocol::{clean_text, decode_op, is_system_view_key};
+
+/// Maximum concurrent followed-channel wake/refresh tasks on mobile/desktop worklets.
+const WORKLET_SYNC_CONCURRENCY: usize = 4;
+/// Maximum concurrent followed-channel wake/refresh tasks on relay nodes.
+const RELAY_SYNC_CONCURRENCY: usize = 8;
 
 /// A view read waits at most this long for one block (`createReadStream({ timeout: 5_000 })`).
 /// A landed view can be sparse where nobody serves its blocks: the read ends instead of letting
@@ -243,6 +249,7 @@ pub struct SourcesDeps {
     pub flush: FlushHook,
     pub release_landing: ReleaseLandingHook,
     pub cache_file: PathBuf,
+    pub local_db: Option<Arc<LocalDb>>,
     pub worklet: bool,
     pub cap: usize,
     pub max_active: Option<u64>,
@@ -255,31 +262,62 @@ pub struct Sources {
     active: Mutex<HashSet<String>>,
     clock: AtomicU64,
     dirty: AtomicBool,
+    dirty_channels: Mutex<HashSet<String>>,
+    deleted_channels: Mutex<HashSet<String>>,
     saved: Mutex<HashMap<String, Value>>,
+    /// Bounds concurrent followed-channel wake/refresh tasks so large follow lists do not
+    /// stampede disk or network on startup or resume.
+    sync_semaphore: Arc<tokio::sync::Semaphore>,
     /// `lastSwarmFlushAt`: a forced refresh pays one flush at most every 10 s, node-wide.
     last_flush_at: AtomicU64,
 }
 
 impl Sources {
-    /// Reads the saved catalog cache, then registers every saved source.
+    /// Reads the saved catalog cache (from `"peartube/local-db"` when available, with one-time
+    /// legacy JSON/ENC import), then registers every saved source.
     pub fn new(deps: Arc<SourcesDeps>, initial: &[SourceSpec]) -> Arc<Self> {
-        let saved = std::fs::read_to_string(&deps.cache_file)
-            .ok()
-            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-            .and_then(|mut value| {
-                value
-                    .get_mut("channels")
-                    .and_then(Value::as_object_mut)
-                    .map(std::mem::take)
-            })
-            .unwrap_or_default();
+        let saved: HashMap<String, Value> = if let Some(local_db) = &deps.local_db {
+            if let Some(storage_dir) = deps.cache_file.parent()
+                && let Err(err) = local_db.import_legacy_if_needed(storage_dir)
+            {
+                eprintln!("sources: legacy catalog cache import failed: {err}");
+            }
+            match local_db.load_all_channels() {
+                Ok(channels) => channels,
+                Err(err) => {
+                    eprintln!("sources: failed to load channels from local-db: {err}");
+                    HashMap::new()
+                }
+            }
+        } else {
+            std::fs::read_to_string(&deps.cache_file)
+                .ok()
+                .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+                .and_then(|mut value| {
+                    value
+                        .get_mut("channels")
+                        .and_then(Value::as_object_mut)
+                        .map(std::mem::take)
+                })
+                .unwrap_or_default()
+                .into_iter()
+                .collect()
+        };
+        let sync_permits = if deps.worklet {
+            WORKLET_SYNC_CONCURRENCY
+        } else {
+            RELAY_SYNC_CONCURRENCY
+        };
         let sources = Arc::new(Self {
             deps,
             records: Mutex::new(HashMap::new()),
             active: Mutex::new(HashSet::new()),
             clock: AtomicU64::new(0),
             dirty: AtomicBool::new(false),
-            saved: Mutex::new(saved.into_iter().collect()),
+            dirty_channels: Mutex::new(HashSet::new()),
+            deleted_channels: Mutex::new(HashSet::new()),
+            saved: Mutex::new(saved),
+            sync_semaphore: Arc::new(tokio::sync::Semaphore::new(sync_permits)),
             last_flush_at: AtomicU64::new(0),
         });
         for spec in initial {
@@ -290,6 +328,97 @@ impl Sources {
 
     pub fn cap(&self) -> usize {
         self.deps.cap
+    }
+
+    /// Returns the configured concurrency bound for followed-channel sync tasks.
+    pub fn sync_concurrency(&self) -> usize {
+        if self.deps.worklet {
+            WORKLET_SYNC_CONCURRENCY
+        } else {
+            RELAY_SYNC_CONCURRENCY
+        }
+    }
+
+    /// Reloads encrypted channel projections from `"peartube/local-db"` (e.g. after vault unlock)
+    /// and hydrates any followed channels that have not yet loaded a live view.
+    pub fn reload_from_local_db(&self) {
+        let Some(local_db) = &self.deps.local_db else {
+            return;
+        };
+        if let Some(storage_dir) = self.deps.cache_file.parent()
+            && let Err(err) = local_db.import_legacy_if_needed(storage_dir)
+        {
+            eprintln!("sources: deferred legacy catalog import failed: {err}");
+        }
+        let channels = match local_db.load_all_channels() {
+            Ok(channels) => channels,
+            Err(err) => {
+                eprintln!("sources: failed to reload channels from local-db: {err}");
+                return;
+            }
+        };
+        {
+            let mut saved = lock(&self.saved);
+            for (key, value) in channels {
+                saved.insert(key, value);
+            }
+        }
+        let records: Vec<Arc<SourceRecord>> = lock(&self.records).values().cloned().collect();
+        let mut hydrated_any = false;
+        for record in records {
+            if !record.hydrated() {
+                self.load_cached(&record);
+                if record.hydrated() {
+                    hydrated_any = true;
+                }
+            }
+        }
+        if hydrated_any {
+            (self.deps.update)();
+        }
+    }
+
+    /// Phase-1 bounded concurrent wake of up to `cap` initial followed channels at boot.
+    pub async fn wake_initial_bounded(&self, specs: &[SourceSpec]) -> usize {
+        let mut keys = Vec::new();
+        let mut seen = HashSet::new();
+        for spec in specs.iter().take(self.cap()) {
+            let key = match spec {
+                SourceSpec::Uri(text) => text.trim().to_lowercase(),
+                SourceSpec::Object(object) => object
+                    .key
+                    .clone()
+                    .or_else(|| object.uri.clone())
+                    .unwrap_or_default()
+                    .trim()
+                    .to_lowercase(),
+            };
+            if crate::protocol::is_hex64(&key) && seen.insert(key.clone()) {
+                keys.push(key);
+            }
+        }
+        let results = futures_util::future::join_all(keys.into_iter().map(|key| async move {
+            let Ok(_permit) = self.sync_semaphore.acquire().await else {
+                return false;
+            };
+            if self.deps.closing.load(Ordering::Acquire) {
+                return false;
+            }
+            self.wake(&key, false).await.is_some()
+        }))
+        .await;
+        results.into_iter().filter(|ok| *ok).count()
+    }
+
+    /// Bounded concurrent refresh of all currently active followed channels (used for phase-2
+    /// background boot sync and post-resume catch-up).
+    pub async fn refresh_active_bounded(&self, wait_sync: bool, force: bool) {
+        let keys: Vec<String> = lock(&self.active).iter().cloned().collect();
+        let _results = futures_util::future::join_all(
+            keys.iter()
+                .map(|key| self.refresh_with(key, wait_sync, force)),
+        )
+        .await;
     }
 
     fn ensure(&self, spec: &SourceSpec, wake: bool) -> Option<Source> {
@@ -630,6 +759,15 @@ impl Sources {
             return false;
         }
         let _gate = record.refresh_gate.lock().await;
+        if self.deps.closing.load(Ordering::Acquire) || !record.active() {
+            return false;
+        }
+        let Ok(_permit) = self.sync_semaphore.acquire().await else {
+            return false;
+        };
+        if self.deps.closing.load(Ordering::Acquire) || !record.active() {
+            return false;
+        }
         self.run_refresh(&record, wait_sync, force).await
     }
 
@@ -756,6 +894,8 @@ impl Sources {
             cache.synced_at = now_ms();
             changed || moved
         };
+        lock(&self.deleted_channels).remove(&record.key);
+        lock(&self.dirty_channels).insert(record.key.clone());
         self.dirty.store(true, Ordering::Release);
         if should_notify {
             (self.deps.update)();
@@ -831,6 +971,8 @@ impl Sources {
             return Removed { removed: false };
         };
         lock(&self.saved).remove(&key);
+        lock(&self.dirty_channels).remove(&key);
+        lock(&self.deleted_channels).insert(key.clone());
         self.dirty.store(true, Ordering::Release);
         // An unfollowed channel's landing goes back to the peers that serve it.
         self.hibernate_with(&record, true).await;
@@ -900,9 +1042,9 @@ impl Sources {
         primary: Vec<DiscoveredSource>,
         active: Vec<String>,
     ) -> Vec<DiscoveredSource> {
-        for key in self.keys() {
-            let _ = self.refresh(&key, false).await;
-        }
+        let keys = self.keys();
+        let _refreshed =
+            futures_util::future::join_all(keys.iter().map(|key| self.refresh(key, false))).await;
         let active: HashSet<String> = active.into_iter().collect();
         let mut found: Vec<DiscoveredSource> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
@@ -922,11 +1064,68 @@ impl Sources {
         found
     }
 
-    /// `flushCatalogCache()`: tmp then rename, `0600`.
+    /// Persists dirty followed-channel projections incrementally into `"peartube/local-db"`
+    /// (falling back to atomic `catalog-cache.json` writes when no `LocalDb` is wired).
     pub fn flush(&self) {
         if !self.dirty.swap(false, Ordering::AcqRel) {
             return;
         }
+        if let Some(local_db) = &self.deps.local_db {
+            let dirty_keys: Vec<String> = {
+                let mut set = lock(&self.dirty_channels);
+                set.drain().collect()
+            };
+            let deleted_keys: Vec<String> = {
+                let mut set = lock(&self.deleted_channels);
+                set.drain().collect()
+            };
+            let mut puts: Vec<(String, Value)> = Vec::with_capacity(dirty_keys.len());
+            {
+                let records = lock(&self.records);
+                for key in &dirty_keys {
+                    let Some(record) = records.get(key) else {
+                        continue;
+                    };
+                    let cache = lock(&record.cache);
+                    if !cache.hydrated {
+                        continue;
+                    }
+                    let entries: Vec<Value> = cache
+                        .entries
+                        .iter()
+                        .map(|item| json!([item.sub, item.entry]))
+                        .collect();
+                    puts.push((
+                        record.key.clone(),
+                        json!({
+                            "syncedAt": cache.synced_at,
+                            "viewKey": cache.view_key,
+                            "viewVersion": cache.view_version,
+                            "viewFork": cache.view_fork.max(0),
+                            "entries": entries,
+                            "discovered": cache.discovered,
+                        }),
+                    ));
+                }
+            }
+            if let Err(err) = local_db.write_channel_batch(&puts, &deleted_keys) {
+                if matches!(err, LocalDbError::VaultLocked) {
+                    let mut dirty_set = lock(&self.dirty_channels);
+                    for key in dirty_keys {
+                        dirty_set.insert(key);
+                    }
+                    let mut deleted_set = lock(&self.deleted_channels);
+                    for key in deleted_keys {
+                        deleted_set.insert(key);
+                    }
+                    self.dirty.store(true, Ordering::Release);
+                } else {
+                    eprintln!("sources: incremental local-db flush failed: {err}");
+                }
+            }
+            return;
+        }
+
         let mut channels = serde_json::Map::new();
         let records = lock(&self.records);
         for record in records.values() {
@@ -972,7 +1171,18 @@ impl Sources {
             drop(writer);
             std::fs::rename(&tmp, &self.deps.cache_file)
         };
-        let _ = write();
+        if let Err(err) = write() {
+            eprintln!("sources: fallback catalog-cache write failed: {err}");
+        }
+    }
+
+    /// Flushes `"peartube/local-db"` memtable to SST so WAL files can be recycled.
+    pub fn flush_local_cf(&self) {
+        if let Some(local_db) = &self.deps.local_db
+            && let Err(err) = local_db.flush_cf()
+        {
+            eprintln!("sources: local-db cf_flush failed: {err}");
+        }
     }
 
     pub fn flush_if_dirty(&self) {
