@@ -219,7 +219,6 @@ const UNWANTED_VARIANT_MARKERS: &[&str] = &[
     "sped up",
     "slowed",
     "8d audio",
-    "8-bit",
     "8 bit",
     "lullaby",
     "remix",
@@ -227,7 +226,6 @@ const UNWANTED_VARIANT_MARKERS: &[&str] = &[
     "remixed",
     "mixed",
     "mix",
-    "re-mix",
     "re mix",
     "rework",
     "reworked",
@@ -258,9 +256,17 @@ const UNWANTED_VARIANT_MARKERS: &[&str] = &[
     "orchestral",
     "symphonic",
     "string quartet",
-    "lo-fi",
+    "lo fi",
     "lofi",
 ];
+
+fn normalize_phrase_space(raw: &str) -> String {
+    raw.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
 
 fn strip_edition_parens(raw: &str) -> String {
     const NOISE: &[&str] = &[
@@ -277,8 +283,9 @@ fn strip_edition_parens(raw: &str) -> String {
             if let Some(rel_end) = chars[i + 1..].iter().position(|&c| c == close) {
                 let inner: String = chars[i + 1..i + 1 + rel_end].iter().collect();
                 let low = inner.to_lowercase();
+                let norm = normalize_phrase_space(&inner);
                 let has_part_marker = low.contains(['#', '♯', '♭'])
-                    || low.split(|c: char| !c.is_alphanumeric()).any(|t| {
+                    || norm.split_whitespace().any(|t| {
                         matches!(
                             t,
                             "part"
@@ -309,7 +316,7 @@ fn strip_edition_parens(raw: &str) -> String {
                     });
                 let has_variant_marker = UNWANTED_VARIANT_MARKERS
                     .iter()
-                    .any(|m| count_word_phrase(&low, m) > 0);
+                    .any(|m| count_word_phrase(&norm, m) > 0);
                 if !has_part_marker && !has_variant_marker && NOISE.iter().any(|k| low.contains(k))
                 {
                     out.push(' ');
@@ -644,6 +651,31 @@ fn split_artist_segments(raw: &str, split_title_seps: bool) -> Vec<String> {
     segs
 }
 
+fn strip_trailing_channel_suffixes(raw: &str, target_norm: &str) -> String {
+    let mut s = strip_channel_topic_suffix(raw)
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    loop {
+        let mut stripped = false;
+        for suffix in [" topic", " official", " vevo", " music", " records"] {
+            if let Some(prefix) = s.strip_suffix(suffix)
+                && !prefix.is_empty()
+                && !target_norm.ends_with(suffix)
+            {
+                s = prefix.trim_end().to_owned();
+                stripped = true;
+                break;
+            }
+        }
+        if !stripped {
+            break;
+        }
+    }
+    s
+}
+
 fn normalize_artist_identity(raw: &str) -> String {
     strip_edition_parens(strip_channel_topic_suffix(raw))
         .to_lowercase()
@@ -701,18 +733,15 @@ pub fn is_strong_track_match(
         &primary_artist
     };
     let artist_tokens = meaningful_tokens(effective_primary);
-    let primary_raw_low = strip_edition_parens(effective_primary).to_lowercase();
-    let primary_raw_toks: Vec<&str> = primary_raw_low
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|t| !t.is_empty())
-        .collect();
     let target_artist_id = normalize_artist_identity(target_artist);
+    let primary_artist_id = normalize_artist_identity(effective_primary);
     if !artist_tokens.is_empty() {
         // Verify target artist against the candidate's artist metadata when present.
-        // Compare exact whitespace-normalized identity first (preserving punctuation like
-        // "AC/DC" and "Simon & Garfunkel" while rejecting "DJ, V" against "DJ V"), then
-        // require a matching collaboration segment (exact segment match for single-token
-        // primary artists so "Simon & Garfunkel" cannot match "Paul Simon").
+        // Compare exact punctuation-preserving normalized identity first (preserving
+        // "+44", "AC/DC", and "Simon & Garfunkel" while rejecting "44" or "DJ, V"), then
+        // require an exact normalized collaboration segment (allowing only known trailing
+        // channel tags such as "- Topic", "Official", or "VEVO") so tribute bands like
+        // "The Australian Pink Floyd Show" and unrelated performers like "Paul Simon" fail.
         let cand_artist_empty = cand_artist.trim().is_empty();
         let artist_haystack = if cand_artist_empty {
             cand_low.as_str()
@@ -721,33 +750,18 @@ pub fn is_strong_track_match(
         };
         let haystack_clean = strip_edition_parens(artist_haystack).to_lowercase();
         let cand_artist_id = normalize_artist_identity(artist_haystack);
-        let exact_full_artist = !target_artist_id.is_empty() && cand_artist_id == target_artist_id;
-        let is_single_token_artist = artist_tokens.len() == 1;
-        let required = if artist_tokens.len() <= 3 {
-            artist_tokens.len()
-        } else {
-            (artist_tokens.len() * 3).div_ceil(4)
-        };
+        let exact_full_artist = !target_artist_id.is_empty()
+            && (cand_artist_id == target_artist_id
+                || strip_trailing_channel_suffixes(&cand_artist_id, &target_artist_id)
+                    == target_artist_id);
         let segment_matches = exact_full_artist
-            || split_artist_segments(&haystack_clean, cand_artist_empty)
-                .iter()
-                .any(|seg| {
-                    let toks: Vec<&str> = seg
-                        .split(|c: char| !c.is_alphanumeric())
-                        .filter(|t| !t.is_empty())
-                        .collect();
-                    if is_single_token_artist {
-                        toks == primary_raw_toks
-                            || (toks.len() == 1 && toks[0] == artist_tokens[0].as_str())
-                    } else {
-                        let seg_set: HashSet<&str> = toks.into_iter().collect();
-                        let hits = artist_tokens
-                            .iter()
-                            .filter(|t| seg_set.contains(t.as_str()))
-                            .count();
-                        hits >= required
-                    }
-                });
+            || (!primary_artist_id.is_empty()
+                && split_artist_segments(&haystack_clean, cand_artist_empty)
+                    .iter()
+                    .any(|seg| {
+                        let seg_norm = strip_trailing_channel_suffixes(seg, &primary_artist_id);
+                        seg_norm == primary_artist_id
+                    }));
         if !segment_matches {
             return false;
         }
@@ -764,13 +778,15 @@ pub fn is_strong_track_match(
     );
     let stripped_c_title =
         strip_artist_from_cand_title(c_title, target_artist, effective_primary, &artist_tokens);
-    let stripped_t_low = stripped_t_title.to_lowercase();
-    let stripped_c_low = stripped_c_title.to_lowercase();
+    let stripped_t_norm = normalize_phrase_space(&stripped_t_title);
+    let stripped_c_norm = normalize_phrase_space(&stripped_c_title);
+    let target_artist_norm = normalize_phrase_space(&target_artist_low);
+    let cand_artist_norm = normalize_phrase_space(&cand_artist_low);
     for marker in UNWANTED_VARIANT_MARKERS {
-        let title_unwanted =
-            count_word_phrase(&stripped_c_low, marker) > count_word_phrase(&stripped_t_low, marker);
-        let artist_unwanted = count_word_phrase(&cand_artist_low, marker)
-            > count_word_phrase(&target_artist_low, marker);
+        let title_unwanted = count_word_phrase(&stripped_c_norm, marker)
+            != count_word_phrase(&stripped_t_norm, marker);
+        let artist_unwanted = count_word_phrase(&cand_artist_norm, marker)
+            > count_word_phrase(&target_artist_norm, marker);
         if title_unwanted || artist_unwanted {
             return false;
         }
@@ -1986,12 +2002,20 @@ mod tests {
             162,
             162,
         ));
-        // Repeated variant markers (e.g. "Live and Let Die (Live)") must be rejected.
+        // Repeated variant markers (e.g. "Live and Let Die (Live)") must match in both directions.
         assert!(!is_strong_track_match(
             "Wings",
             "Live and Let Die",
             "Wings",
             "Live and Let Die (Live)",
+            193,
+            193,
+        ));
+        assert!(!is_strong_track_match(
+            "Wings",
+            "Live and Let Die (Live)",
+            "Wings",
+            "Live and Let Die",
             193,
             193,
         ));
@@ -2002,6 +2026,57 @@ mod tests {
             "Live and Let Die",
             193,
             193,
+        ));
+        assert!(is_strong_track_match(
+            "Wings",
+            "Live and Let Die (Live)",
+            "Wings",
+            "Live and Let Die (Live)",
+            193,
+            193,
+        ));
+        // Tribute bands containing the target artist name must be rejected.
+        assert!(!is_strong_track_match(
+            "Pink Floyd",
+            "Money",
+            "The Australian Pink Floyd Show",
+            "Money",
+            382,
+            382,
+        ));
+        assert!(is_strong_track_match(
+            "Pink Floyd",
+            "Money",
+            "Pink Floyd - Topic",
+            "Money",
+            382,
+            382,
+        ));
+        // Punctuation in artist names (e.g. "+44" vs "44") must be preserved.
+        assert!(!is_strong_track_match(
+            "+44",
+            "When Your Heart Stops Beating",
+            "44",
+            "When Your Heart Stops Beating",
+            192,
+            192,
+        ));
+        assert!(is_strong_track_match(
+            "+44",
+            "When Your Heart Stops Beating",
+            "+44 - Topic",
+            "When Your Heart Stops Beating",
+            192,
+            192,
+        ));
+        // Hyphenated variant markers inside official parens must not be stripped or missed.
+        assert!(!is_strong_track_match(
+            "Linkin Park",
+            "Faint",
+            "Linkin Park",
+            "Faint (Official Click-Track Audio)",
+            162,
+            162,
         ));
         // Prefixed artist titles (including collaborations) containing variant words must not mask "(Mix)".
         assert!(!is_strong_track_match(
