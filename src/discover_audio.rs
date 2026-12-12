@@ -287,15 +287,16 @@ fn title_tokens_and_parts(raw: &str) -> (Vec<String>, HashSet<String>) {
         "records",
         "album",
     ];
-    let cleaned = strip_edition_parens(raw).to_ascii_lowercase();
+    let cleaned = strip_edition_parens(raw).to_lowercase();
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     let mut parts = HashSet::new();
-    for tok in cleaned.split(|c: char| !c.is_ascii_alphanumeric()) {
+    for tok in cleaned.split(|c: char| !c.is_alphanumeric()) {
         if tok.is_empty() || TITLE_NOISE.contains(&tok) {
             continue;
         }
-        if tok.len() >= 2 || tok.bytes().all(|b| b.is_ascii_digit()) {
+        let keep = tok.chars().count() >= 2 || tok.chars().all(char::is_numeric) || !tok.is_ascii();
+        if keep {
             if is_part_or_number_token(tok) {
                 parts.insert(tok.to_owned());
             }
@@ -335,14 +336,15 @@ fn meaningful_tokens(raw: &str) -> Vec<String> {
         "records",
         "album",
     ];
-    let cleaned = strip_edition_parens(raw).to_ascii_lowercase();
+    let cleaned = strip_edition_parens(raw).to_lowercase();
     let mut out = Vec::new();
     let mut seen = HashSet::new();
-    for tok in cleaned.split(|c: char| !c.is_ascii_alphanumeric()) {
+    for tok in cleaned.split(|c: char| !c.is_alphanumeric()) {
         if tok.is_empty() || STOP.contains(&tok) {
             continue;
         }
-        if tok.len() >= 2 || tok.bytes().all(|b| b.is_ascii_digit()) {
+        let keep = tok.chars().count() >= 2 || tok.chars().all(char::is_numeric) || !tok.is_ascii();
+        if keep {
             let owned = tok.to_owned();
             if seen.insert(owned.clone()) {
                 out.push(owned);
@@ -842,57 +844,79 @@ async fn resolve_youtube_direct(
     }
 }
 
-async fn resolve_home_relay(video: &DiscoverVideo, video_id: &str) -> Option<ResolvedAudio> {
+fn parse_home_relay_audio(
+    data: &Value,
+    video_id: &str,
+    watch_url: &str,
+    prefer_webm: bool,
+) -> Option<ResolvedAudio> {
+    let audio_q = data
+        .get("qualities")
+        .and_then(Value::as_array)
+        .and_then(|arr| {
+            arr.iter().find(|q| {
+                q.get("id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| id.eq_ignore_ascii_case("audio"))
+            })
+        });
+    let stream_url = audio_q
+        .and_then(|q| q.get("streamUrl").and_then(Value::as_str))
+        .or_else(|| data.get("streamUrl").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_owned();
+    if !stream_url.starts_with("http://") && !stream_url.starts_with("https://") {
+        return None;
+    }
+    let codec = audio_q
+        .and_then(|q| q.get("codec").and_then(Value::as_str))
+        .or_else(|| data.get("codec").and_then(Value::as_str))
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let is_webm = codec.contains("opus")
+        || codec.contains("webm")
+        || stream_url.to_ascii_lowercase().contains(".webm");
+    if is_webm && !prefer_webm {
+        return None;
+    }
+    let dur_ms = data
+        .get("duration")
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        .saturating_mul(1000);
+    Some(ResolvedAudio {
+        source: AudioSource::HomeRelay,
+        stream_url,
+        watch_url: watch_url.to_owned(),
+        video_id: video_id.to_owned(),
+        duration_ms: dur_ms,
+        user_agent: String::new(),
+        content_type: if is_webm {
+            "audio/webm".to_owned()
+        } else {
+            "audio/mp4".to_owned()
+        },
+        content_length: None,
+        is_hls: false,
+    })
+}
+
+async fn resolve_home_relay(
+    video: &DiscoverVideo,
+    video_id: &str,
+    prefer_webm: bool,
+) -> Option<ResolvedAudio> {
     if !is_youtube_video_id(video_id) {
         return None;
     }
     let watch_url = format!("https://www.youtube.com/watch?v={video_id}");
     match video.watch_via_home_relay(&watch_url, "audio", true).await {
         Ok(data) => {
-            let audio_q_url = data
-                .get("qualities")
-                .and_then(Value::as_array)
-                .and_then(|arr| {
-                    arr.iter().find_map(|q| {
-                        let id = q.get("id").and_then(Value::as_str).unwrap_or("");
-                        if id.eq_ignore_ascii_case("audio") {
-                            q.get("streamUrl")
-                                .and_then(Value::as_str)
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                        } else {
-                            None
-                        }
-                    })
-                });
-            let stream_url = audio_q_url
-                .or_else(|| {
-                    data.get("streamUrl")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                })?
-                .to_owned();
-            if !stream_url.starts_with("http://") && !stream_url.starts_with("https://") {
-                return None;
-            }
-            let dur_ms = data
-                .get("duration")
-                .and_then(Value::as_u64)
-                .unwrap_or(0)
-                .saturating_mul(1000);
+            let resolved = parse_home_relay_audio(&data, video_id, &watch_url, prefer_webm)?;
             record_success(AudioSource::HomeRelay);
-            Some(ResolvedAudio {
-                source: AudioSource::HomeRelay,
-                stream_url,
-                watch_url,
-                video_id: video_id.to_owned(),
-                duration_ms: dur_ms,
-                user_agent: String::new(),
-                content_type: "audio/mp4".to_owned(),
-                content_length: None,
-                is_hls: false,
-            })
+            Some(resolved)
         }
         Err(_) => {
             record_failure(AudioSource::HomeRelay);
@@ -982,7 +1006,7 @@ pub async fn resolve_audio(video: &DiscoverVideo, payload: Value) -> Result<Valu
             winner = resolve_youtube_direct(video, &resolved_vid, prefer_webm).await;
         }
         if winner.is_none() && relay_ok {
-            winner = resolve_home_relay(video, &resolved_vid).await;
+            winner = resolve_home_relay(video, &resolved_vid, prefer_webm).await;
         }
     }
 
@@ -1252,6 +1276,68 @@ mod tests {
             162,
             162,
         ));
+        assert!(is_strong_track_match(
+            "YOASOBI",
+            "夜に駆ける",
+            "YOASOBI",
+            "夜に駆ける",
+            261,
+            261,
+        ));
+        assert!(!is_strong_track_match(
+            "YOASOBI",
+            "夜に駆ける",
+            "Other Artist",
+            "夜に駆ける",
+            261,
+            261,
+        ));
+    }
+
+    #[test]
+    fn home_relay_audio_respects_prefer_webm_and_content_type() {
+        let opus_reply = json!({
+            "duration": 201,
+            "qualities": [{
+                "id": "audio",
+                "codec": "opus",
+                "streamUrl": "https://relay.example/v1/discover/stream/tok1"
+            }]
+        });
+        assert!(
+            parse_home_relay_audio(
+                &opus_reply,
+                "VQH8ZTgna3Q",
+                "https://www.youtube.com/watch?v=VQH8ZTgna3Q",
+                false
+            )
+            .is_none()
+        );
+        let webm_ok = parse_home_relay_audio(
+            &opus_reply,
+            "VQH8ZTgna3Q",
+            "https://www.youtube.com/watch?v=VQH8ZTgna3Q",
+            true,
+        )
+        .expect("expected webm relay stream");
+        assert_eq!(webm_ok.content_type, "audio/webm");
+
+        let aac_reply = json!({
+            "duration": 201,
+            "qualities": [{
+                "id": "audio",
+                "codec": "aac",
+                "streamUrl": "https://relay.example/v1/discover/stream/tok2"
+            }]
+        });
+        let aac_ok = parse_home_relay_audio(
+            &aac_reply,
+            "VQH8ZTgna3Q",
+            "https://www.youtube.com/watch?v=VQH8ZTgna3Q",
+            false,
+        )
+        .expect("expected aac relay stream");
+        assert_eq!(aac_ok.content_type, "audio/mp4");
     }
 
     #[test]
