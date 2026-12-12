@@ -206,7 +206,10 @@ fn strip_edition_parens(raw: &str) -> String {
             if let Some(rel_end) = chars[i + 1..].iter().position(|&c| c == close) {
                 let inner: String = chars[i + 1..i + 1 + rel_end].iter().collect();
                 let low = inner.to_ascii_lowercase();
-                if NOISE.iter().any(|k| low.contains(k)) {
+                let has_part_marker = low
+                    .split(|c: char| !c.is_alphanumeric())
+                    .any(|t| matches!(t, "part" | "pt"));
+                if !has_part_marker && NOISE.iter().any(|k| low.contains(k)) {
                     out.push(' ');
                     i += rel_end + 2;
                     continue;
@@ -558,22 +561,43 @@ pub fn is_strong_track_match(
             cand_artist.trim()
         };
         let haystack_clean = strip_edition_parens(artist_haystack).to_lowercase();
-        let cand_artist_tokens: HashSet<String> = haystack_clean
-            .split(|c: char| !c.is_alphanumeric())
-            .filter(|t| !t.is_empty())
-            .map(str::to_owned)
-            .collect();
-        let hits = artist_tokens
-            .iter()
-            .filter(|t| cand_artist_tokens.contains(*t))
-            .count();
-        let required = if artist_tokens.len() <= 3 {
-            artist_tokens.len()
+        let is_single_letter_artist =
+            artist_tokens.len() == 1 && artist_tokens[0].chars().count() == 1;
+        if is_single_letter_artist {
+            // Single-letter artists (e.g. "V") require an exact artist-segment match so
+            // multi-word names like "DJ V" cannot falsely match by token inclusion.
+            let target_tok = artist_tokens[0].as_str();
+            let exact_segment_hit =
+                haystack_clean
+                    .split([',', '&', '/', ';', '•', '·'])
+                    .any(|seg| {
+                        let toks: Vec<&str> = seg
+                            .split(|c: char| !c.is_alphanumeric())
+                            .filter(|t| !t.is_empty())
+                            .collect();
+                        toks.len() == 1 && toks[0] == target_tok
+                    });
+            if !exact_segment_hit {
+                return false;
+            }
         } else {
-            (artist_tokens.len() * 3).div_ceil(4)
-        };
-        if hits < required {
-            return false;
+            let cand_artist_tokens: HashSet<String> = haystack_clean
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|t| !t.is_empty())
+                .map(str::to_owned)
+                .collect();
+            let hits = artist_tokens
+                .iter()
+                .filter(|t| cand_artist_tokens.contains(*t))
+                .count();
+            let required = if artist_tokens.len() <= 3 {
+                artist_tokens.len()
+            } else {
+                (artist_tokens.len() * 3).div_ceil(4)
+            };
+            if hits < required {
+                return false;
+            }
         }
     }
 
@@ -674,6 +698,35 @@ fn extract_ytm_artist_from_runs(runs: &[Value]) -> String {
     joined.trim().to_owned()
 }
 
+fn extract_ytm_duration_from_runs(runs: &[Value]) -> u64 {
+    for r in runs {
+        let Some(text) = r.get("text").and_then(Value::as_str) else {
+            continue;
+        };
+        for part in text.split(['•', '·', ' ']) {
+            let s = part.trim();
+            if !s.contains(':') {
+                continue;
+            }
+            let nums: Option<Vec<u64>> = s.split(':').map(|p| p.parse::<u64>().ok()).collect();
+            if let Some(parts) = nums {
+                let sec = match parts.as_slice() {
+                    [m, s] if *s < 60 => m.saturating_mul(60).saturating_add(*s),
+                    [h, m, s] if *m < 60 && *s < 60 => h
+                        .saturating_mul(3600)
+                        .saturating_add(m.saturating_mul(60))
+                        .saturating_add(*s),
+                    _ => 0,
+                };
+                if sec > 0 {
+                    return sec;
+                }
+            }
+        }
+    }
+    0
+}
+
 async fn find_ytm_video_id(
     allow_private: bool,
     artist: &str,
@@ -740,20 +793,24 @@ async fn find_ytm_video_id(
                         })
                         .and_then(Value::as_str)
                         .unwrap_or("");
-                    let cand_artist = cols
+                    let meta_runs = cols
                         .and_then(|c| c.get(1))
                         .and_then(|c| {
                             c.pointer("/musicResponsiveListItemFlexColumnRenderer/text/runs")
                         })
-                        .and_then(Value::as_array)
+                        .and_then(Value::as_array);
+                    let cand_artist = meta_runs
                         .map(|runs| extract_ytm_artist_from_runs(runs))
                         .unwrap_or_default();
+                    let cand_duration_sec = meta_runs
+                        .map(|runs| extract_ytm_duration_from_runs(runs))
+                        .unwrap_or(0);
                     if is_strong_track_match(
                         artist,
                         title,
                         &cand_artist,
                         cand_title,
-                        0,
+                        cand_duration_sec,
                         expected_duration_sec,
                     ) {
                         return Some(vid.to_owned());
@@ -964,7 +1021,7 @@ fn parse_home_relay_audio(
             return None;
         }
         "audio/webm"
-    } else if codec == "aac" || codec == "mp4a" || codec == "m4a" {
+    } else if codec == "aac" || codec == "mp4a" || codec == "m4a" || codec == "mp4" {
         "audio/mp4"
     } else if codec == "mp3" {
         "audio/mpeg"
@@ -1458,12 +1515,39 @@ mod tests {
         ];
         let extracted_v = extract_ytm_artist_from_runs(&ytm_v_runs);
         assert_eq!(extracted_v, "V");
+        assert_eq!(extract_ytm_duration_from_runs(&ytm_v_runs), 187);
         assert!(is_strong_track_match(
             "V",
             "Slow Dancing",
             &extracted_v,
             "Slow Dancing",
+            extract_ytm_duration_from_runs(&ytm_v_runs),
             187,
+        ));
+        // Single-letter artist "V" must NOT match "DJ V".
+        assert!(!is_strong_track_match(
+            "V",
+            "Slow Dancing",
+            "DJ V",
+            "Slow Dancing",
+            187,
+            187,
+        ));
+        // Short 30-second snippet must be rejected against a 3-minute target.
+        let short_runs = vec![
+            json!({"text": "Song"}),
+            json!({"text": " • "}),
+            json!({"text": "V"}),
+            json!({"text": " • "}),
+            json!({"text": "0:30"}),
+        ];
+        assert_eq!(extract_ytm_duration_from_runs(&short_runs), 30);
+        assert!(!is_strong_track_match(
+            "V",
+            "Slow Dancing",
+            &extract_ytm_artist_from_runs(&short_runs),
+            "Slow Dancing",
+            extract_ytm_duration_from_runs(&short_runs),
             187,
         ));
         let ytm_other_runs = vec![
@@ -1485,7 +1569,7 @@ mod tests {
             187,
             187,
         ));
-        // Distinct lettered part identifiers (Part A vs Part B) must not match.
+        // Distinct lettered and parenthesized part identifiers (Part A/B, Pt. A/B, Part I vs Part).
         assert!(!is_strong_track_match(
             "Bach",
             "Suite Part A",
@@ -1499,6 +1583,38 @@ mod tests {
             "Suite Part A",
             "Bach",
             "Suite Part A",
+            200,
+            200,
+        ));
+        assert!(!is_strong_track_match(
+            "Bach",
+            "Suite (Part A - Remastered)",
+            "Bach",
+            "Suite (Part B - Remastered)",
+            200,
+            200,
+        ));
+        assert!(!is_strong_track_match(
+            "Bach",
+            "Suite (Pt. A - Remastered)",
+            "Bach",
+            "Suite (Pt. B - Remastered)",
+            200,
+            200,
+        ));
+        assert!(is_strong_track_match(
+            "Bach",
+            "Suite (Pt. A - Remastered)",
+            "Bach",
+            "Suite (Pt. A - Remastered)",
+            200,
+            200,
+        ));
+        assert!(!is_strong_track_match(
+            "Bach",
+            "Suite Part I",
+            "Bach",
+            "Suite Part",
             200,
             200,
         ));
@@ -1548,6 +1664,23 @@ mod tests {
         )
         .expect("expected aac relay stream");
         assert_eq!(aac_ok.content_type, "audio/mp4");
+
+        let mp4_reply = json!({
+            "duration": 201,
+            "qualities": [{
+                "id": "audio",
+                "codec": "mp4",
+                "streamUrl": "https://relay.example/v1/discover/stream/tok3"
+            }]
+        });
+        let mp4_ok = parse_home_relay_audio(
+            &mp4_reply,
+            "VQH8ZTgna3Q",
+            "https://www.youtube.com/watch?v=VQH8ZTgna3Q",
+            false,
+        )
+        .expect("expected mp4 relay audio stream");
+        assert_eq!(mp4_ok.content_type, "audio/mp4");
 
         // Video-only relay replies or missing audio codec metadata must be rejected, not
         // mislabeled as audio/mp4.
