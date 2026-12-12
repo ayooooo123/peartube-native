@@ -360,12 +360,13 @@ impl Sources {
             else {
                 continue;
             };
-            if entry.get("type").and_then(Value::as_str) == Some("announce") {
-                items.push(Item {
-                    sub: sub.to_owned(),
-                    entry: entry.clone(),
-                });
-            }
+            let Some(op) = decode_cached_announce(entry) else {
+                continue;
+            };
+            items.push(Item {
+                sub: sub.to_owned(),
+                entry: op,
+            });
         }
         let mut discovered = Vec::new();
         if let Some(list) = saved.get("discovered").and_then(Value::as_array) {
@@ -437,10 +438,7 @@ impl Sources {
                 .entries
                 .iter()
                 .filter_map(|item| {
-                    item.entry
-                        .get("blobs")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
+                    super::catalog::announce_from(&item.entry).map(|announce| announce.blobs)
                 })
                 .collect()
         };
@@ -714,11 +712,8 @@ impl Sources {
             };
         let scope_id = format!("channel:{}", record.key);
         for item in &entries {
-            if let Some(blob_key) = item
-                .entry
-                .get("blobs")
-                .and_then(Value::as_str)
-                .and_then(parse_hex32)
+            if let Some(announce) = super::catalog::announce_from(&item.entry)
+                && let Some(blob_key) = parse_hex32(&announce.blobs)
             {
                 self.deps.replication.register_key(blob_key, &scope_id);
             }
@@ -1117,13 +1112,9 @@ async fn apply_incremental_keys(
             continue;
         }
         if let Some(op) = op
-            && op.get("type").and_then(Value::as_str) == Some("announce")
+            && let Some(announce) = super::catalog::announce_from(&op)
         {
-            if let Some(blob_key) = op
-                .get("blobs")
-                .and_then(Value::as_str)
-                .and_then(parse_hex32)
-            {
+            if let Some(blob_key) = parse_hex32(&announce.blobs) {
                 replication.register_key(blob_key, &scope_id);
             }
             let item = Item {
@@ -1210,7 +1201,7 @@ async fn scan_view_full(
             }
         } else if !is_system_view_key(&sub)
             && let Some(op) = decode_op(node.value)
-            && op.get("type").and_then(Value::as_str) == Some("announce")
+            && super::catalog::announce_from(&op).is_some()
         {
             entries.push(Item { sub, entry: op });
         }
@@ -1264,6 +1255,27 @@ impl autobee::apply_view::Handlers for HandlersWrap {
     fn has_update(&self) -> bool {
         true
     }
+}
+
+fn decode_cached_announce(entry: &Value) -> Option<Value> {
+    let encoded = serde_json::to_vec(entry).ok()?;
+    if let Some(op) = decode_op(encoded) {
+        return super::catalog::announce_from(&op).map(|_| op);
+    }
+    // Preserve valid streamable hibernation snapshots that carry pre-colon legacy IDs
+    // while enforcing every protocol `decode_op` and streamability rule verbatim.
+    let id = entry.get("id").and_then(Value::as_str)?;
+    if id.is_empty() || id.contains(':') {
+        return None;
+    }
+    let mut normalized = entry.clone();
+    normalized
+        .as_object_mut()?
+        .insert("id".to_owned(), Value::String(format!("legacy:{id}")));
+    let mut op = decode_op(serde_json::to_vec(&normalized).ok()?)?;
+    op.as_object_mut()?
+        .insert("id".to_owned(), Value::String(id.to_owned()));
+    super::catalog::announce_from(&op).map(|_| op)
 }
 
 /// The source's Autobee namespace key.
