@@ -28,6 +28,26 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|error| error.into_inner())
 }
 
+/// `readJsonState(mediaCheckedFile, { validate })`: `{ version: 1, checked: { <key>: <bool> } }`.
+/// Anything else is a corrupt file, quarantined rather than read as no verdicts and overwritten.
+fn verdicts_from_bytes(bytes: &[u8]) -> Result<HashMap<String, bool>, String> {
+    let saved: Value = serde_json::from_slice(bytes).map_err(|err| err.to_string())?;
+    if saved.get("version").and_then(Value::as_u64) != Some(1)
+        || !saved.get("checked").is_some_and(Value::is_object)
+    {
+        return Err("media-checked.json failed schema validation".to_owned());
+    }
+    let mut verdicts = HashMap::new();
+    if let Some(checked) = saved.get("checked").and_then(Value::as_object) {
+        for (key, value) in checked {
+            if let Some(flag) = value.as_bool() {
+                verdicts.insert(key.clone(), flag);
+            }
+        }
+    }
+    Ok(verdicts)
+}
+
 pub struct MediaCheck {
     node: Arc<CoreNode>,
     traffic: TrafficGate,
@@ -46,19 +66,11 @@ impl MediaCheck {
         enabled: bool,
     ) -> Arc<Self> {
         let file = storage.join(FILE);
-        let mut verdicts = HashMap::new();
-        if let Some(saved) = std::fs::read(&file)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-            .filter(|saved| saved.get("version").and_then(Value::as_u64) == Some(1))
-            && let Some(checked) = saved.get("checked").and_then(Value::as_object)
-        {
-            for (key, value) in checked {
-                if let Some(flag) = value.as_bool() {
-                    verdicts.insert(key.clone(), flag);
-                }
-            }
-        }
+        // A corrupt or unreadable file is quarantined (or kept) and reads as no verdicts; later
+        // saves refuse to overwrite it.
+        let verdicts =
+            crate::external::store::load_json_state(&file, HashMap::new, verdicts_from_bytes)
+                .unwrap_or_default();
         Arc::new(Self {
             node,
             traffic,
@@ -92,10 +104,7 @@ impl MediaCheck {
         // `writeJsonState` appends a trailing newline; keep the bytes byte-equal to the app's.
         let mut text = json!({ "version": 1, "checked": checked }).to_string();
         text.push('\n');
-        let tmp = self.file.with_extension("json.tmp");
-        if write_private(&tmp, text.as_bytes()).is_ok() {
-            let _ = std::fs::rename(&tmp, &self.file);
-        }
+        let _ = crate::external::store::write_json_state(&self.file, text.as_bytes());
     }
 
     async fn pass(&self) -> Value {
@@ -151,24 +160,6 @@ impl MediaCheck {
     }
 }
 
-#[cfg(unix)]
-fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)?;
-    file.write_all(bytes)
-}
-
-#[cfg(not(unix))]
-fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    std::fs::write(path, bytes)
-}
-
 impl MirrorPlugin<CoreNode> for MediaCheck {
     fn name(&self) -> &str {
         "media-check"
@@ -221,5 +212,31 @@ impl MirrorPlugin<CoreNode> for MediaCheck {
             "checkedFiles": verdicts.len(),
             "mediaFiles": verdicts.values().filter(|value| **value).count(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::verdicts_from_bytes;
+
+    /// `validate` in `src/mirror.js`: version 1 and a `checked` object, else the file is corrupt.
+    #[test]
+    fn wrong_version_missing_or_non_object_checked_is_rejected() {
+        assert!(verdicts_from_bytes(b"{\"version\":2,\"checked\":{}}").is_err());
+        assert!(verdicts_from_bytes(b"{\"version\":1}").is_err());
+        assert!(verdicts_from_bytes(b"{\"version\":1,\"checked\":[]}").is_err());
+        assert!(verdicts_from_bytes(b"[]").is_err());
+        assert!(verdicts_from_bytes(b"{ not json").is_err());
+    }
+
+    #[test]
+    fn a_valid_state_reads_bool_verdicts_only() {
+        let verdicts = verdicts_from_bytes(
+            br#"{"version":1,"checked":{"a:0":true,"b:1":false,"c":"ignored"}}"#,
+        )
+        .expect("valid state");
+        assert_eq!(verdicts.len(), 2, "non-bool entries are skipped");
+        assert_eq!(verdicts.get("a:0"), Some(&true));
+        assert_eq!(verdicts.get("b:1"), Some(&false));
     }
 }

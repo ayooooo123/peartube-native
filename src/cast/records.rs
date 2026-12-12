@@ -2,7 +2,6 @@
 //! listing, ported from `createCastController`'s `saved` map, `pairedWith`, `receiverTarget` and
 //! `listReceivers`.
 
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -36,15 +35,17 @@ impl SavedReceivers {
         storage.join("cast-receivers.json")
     }
 
-    /// Reads the file; a broken or missing one is an empty map.
+    /// Reads the file; a missing one is an empty map, and a corrupt or unreadable one is
+    /// quarantined (or kept) and reads as empty — but later saves refuse to overwrite it.
     pub fn load(storage: &Path) -> Self {
         let mut out = Self::default();
-        let Ok(bytes) = fs::read(Self::file(storage)) else {
-            return out;
-        };
-        let Ok(items) = serde_json::from_slice::<Vec<Value>>(&bytes) else {
-            return out;
-        };
+        let items =
+            match crate::external::store::load_json_state(&Self::file(storage), Vec::new, |bytes| {
+                serde_json::from_slice::<Vec<Value>>(bytes).map_err(|err| err.to_string())
+            }) {
+                Ok(items) => items,
+                Err(_) => return out,
+            };
         for item in items {
             let Ok(record) = serde_json::from_value::<SavedReceiver>(item) else {
                 continue;
@@ -405,5 +406,20 @@ mod tests {
         assert_eq!(target.public_key, "ff".repeat(32));
         assert!(target.current);
         assert!(target.lan.is_none());
+    }
+
+    /// A corrupt `cast-receivers.json` is quarantined and a later save refuses, instead of reading
+    /// an empty map and overwriting the failed file.
+    #[test]
+    fn a_corrupt_saved_file_is_quarantined_and_save_refuses() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = SavedReceivers::file(dir.path());
+        std::fs::write(&file, b"{ not json ").expect("write corrupt");
+
+        let loaded = SavedReceivers::load(dir.path());
+        assert!(loaded.is_empty(), "corrupt file reads as empty");
+        assert!(!file.exists(), "corrupt file must be moved aside");
+        assert!(loaded.save(dir.path()).is_err(), "save must refuse");
+        assert!(!file.exists(), "save must not recreate the live file");
     }
 }

@@ -1310,11 +1310,21 @@ where
 
     /// The old swarm's listener goes first: closing it fires an update per connection.
     async fn close_worker(&mut self) {
-        if let Some(task) = self.migrate_task.take() {
+        let migrate = self.migrate_task.take();
+        let tasks = self.node_tasks.drain(..).collect::<Vec<_>>();
+        for task in &tasks {
             task.abort();
         }
-        for task in self.node_tasks.drain(..) {
+        if let Some(task) = &migrate {
             task.abort();
+        }
+        // Wait for every forwarder and the migration run to observe the abort before the node
+        // state is cleared, so an in-flight pair-event forwarder cannot revive a dead node.
+        for task in tasks {
+            drop(task.await);
+        }
+        if let Some(task) = migrate {
+            drop(task.await);
         }
         let update_timer = self.update_timer.take();
         self.cancel(update_timer);
@@ -3245,6 +3255,34 @@ mod suspend_tests {
             );
             thread::sleep(Duration::from_millis(10));
         }
+        host.shutdown();
+    }
+
+    /// `close_worker` aborts and awaits every forwarder before it returns, so the old generation is
+    /// quiescent at the restart boundary: its `CoreNode` is already released, not just eventually.
+    #[test]
+    fn close_worker_joins_the_forwarders_before_it_returns() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let host = Arc::new(AppHost::spawn(None).expect("spawn host"));
+        let node = open(&host, dir.path());
+        let weak = Arc::downgrade(&node);
+        drop(node);
+
+        done(&call(
+            &host,
+            Box::new(move |app| {
+                Box::pin(async move {
+                    app.close_worker().await;
+                    Ok(())
+                })
+            }),
+        ))
+        .expect("close_worker call");
+
+        assert!(
+            weak.upgrade().is_none(),
+            "the old node must be fully released when close_worker returns"
+        );
         host.shutdown();
     }
 

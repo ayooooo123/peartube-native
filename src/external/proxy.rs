@@ -498,24 +498,20 @@ fn upsert_header(headers: &mut Vec<(String, String)>, name: &str, value: String)
 async fn serve_nntp_range(
     server: &UsenetServerConfig,
     file: &NzbFile,
-    size_bytes: u64,
     content_type: &'static str,
     method: &Method,
     range_header: Option<&str>,
     allow_private_urls: bool,
 ) -> StreamProxyResponse {
     let timeout = Duration::from_secs(15);
-    // The true decoded size and part size come from the first article's yEnc headers. The NZB
-    // <segment bytes> size the posted articles, so they cannot frame or seek the decoded stream.
-    // A HEAD answers from the posted size without opening a connection: the decoded size would
-    // require exactly the connection `nntp_yenc_sizes` opens.
-    let (total, part_size) = if *method == Method::HEAD {
-        (size_bytes, 0)
-    } else {
-        match nntp_yenc_sizes(server, file, allow_private_urls, timeout).await {
-            Ok(sizes) => sizes,
-            Err(err) => return StreamProxyResponse::json_error(502, &err.message),
-        }
+    // The true decoded size and part size come from the first article's yEnc headers, for HEAD and
+    // GET alike, so the reported length always matches the bytes a GET stream emits. The NZB
+    // `<segment bytes>` value (`size_bytes`) sizes the posted article and can differ from the
+    // decoded length; it must not be used as the HEAD content-length.
+    let (total, part_size) = match nntp_yenc_sizes(server, file, allow_private_urls, timeout).await
+    {
+        Ok(sizes) => sizes,
+        Err(err) => return StreamProxyResponse::json_error(502, &err.message),
     };
     let parsed_range = match range_header {
         Some(h) => parse_byte_range(h, total),
@@ -530,10 +526,14 @@ async fn serve_nntp_range(
         };
     };
 
-    // Cap one response at 8 MiB; the player requests the next range after this 206.
-    let end = end.min(start.saturating_add(MAX_USENET_SPAN - 1));
+    // Cap one explicit Range response at 8 MiB; the player requests the next range after that 206.
+    // A non-Range GET must stream the whole file as 200 rather than silently truncating to a 206.
+    let (end, partial) = if range_header.is_some() {
+        (end.min(start.saturating_add(MAX_USENET_SPAN - 1)), true)
+    } else {
+        (end, false)
+    };
     let len = end - start + 1;
-    let partial = range_header.is_some() || end < total - 1;
     let status = if partial { 206 } else { 200 };
     let mut headers = vec![
         ("content-type".to_owned(), content_type.to_owned()),
@@ -699,16 +699,10 @@ pub async fn serve_proxied_stream_with_torrent(
             )
             .await
         }
-        ResolvedStream::Nntp {
-            server,
-            file,
-            size_bytes,
-            ..
-        } => {
+        ResolvedStream::Nntp { server, file, .. } => {
             serve_nntp_range(
                 server,
                 file,
-                *size_bytes,
                 content_type,
                 method,
                 range_header,
@@ -1084,21 +1078,26 @@ mod tests {
                 subject: "movie".to_owned(),
                 filename: "movie.mkv".to_owned(),
                 segments: vec![NzbSegment {
-                    bytes: 20,
+                    // The NZB <segment bytes> size the *posted* (encoded) article, which is larger
+                    // than the 20 decoded bytes; HEAD must not report this encoded size.
+                    bytes: 100,
                     number: 1,
                     message_id: "seg1".to_owned(),
                 }],
-                total_bytes: 20,
+                total_bytes: 100,
             },
             filename: "movie.mkv".to_owned(),
-            size_bytes: 20,
+            size_bytes: 100,
             provider: "nntp:NNTP".to_owned(),
         };
 
+        // HEAD reports the decoded size (20), matching what a GET stream emits — not the encoded
+        // NZB size (100). It opens one connection to read the yEnc header.
+        assert_eq!(connections.load(Ordering::Relaxed), 0);
         let head = serve_proxied_stream(&resolved, &Method::HEAD, None, true).await;
         assert_eq!(head.status, 200);
         assert_eq!(head.header("content-length"), Some("20"));
-        assert_eq!(connections.load(Ordering::Relaxed), 0);
+        assert_eq!(connections.load(Ordering::Relaxed), 1);
 
         let bad_range =
             serve_proxied_stream(&resolved, &Method::GET, Some("bytes=100-200"), true).await;
@@ -1121,6 +1120,114 @@ mod tests {
             .expect("collect")
             .to_bytes();
         assert_eq!(bytes.as_ref(), b"56789abcde");
+
+        // A non-Range GET returns the whole file as 200, never a truncated 206.
+        let whole = tokio::time::timeout(
+            TEST_TIMEOUT,
+            serve_proxied_stream(&resolved, &Method::GET, None, true),
+        )
+        .await
+        .expect("nntp whole timeout");
+        assert_eq!(whole.status, 200);
+        assert_eq!(whole.header("content-length"), Some("20"));
+        assert!(whole.header("content-range").is_none());
+        let whole_bytes = whole
+            .body
+            .into_http_body()
+            .collect()
+            .await
+            .expect("collect whole")
+            .to_bytes();
+        assert_eq!(whole_bytes.as_ref(), b"0123456789abcdefghij");
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn nntp_proxy_non_range_get_is_200_not_truncated_206() {
+        // A file larger than the 8 MiB span cap: a plain GET must answer 200 with the full length,
+        // not a silently truncated 206. The mock serves only the yEnc header (the body is never
+        // consumed), so the test stays small.
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind nntp mock");
+        let port = listener.local_addr().expect("addr").port();
+
+        let total: u64 = MAX_USENET_SPAN + 1;
+        let yenc = format!(
+            "=ybegin part=1 line=128 size={total} name=big.mkv\r\n\
+             =ypart begin=1 end={total}\r\n\r\n=yend size={total} part=1\r\n"
+        );
+
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let y = yenc.clone();
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(stream);
+                    let _ = reader.get_mut().write_all(b"200 Ready\r\n").await;
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        let Ok(n) = reader.read_line(&mut line).await else {
+                            break;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        let cmd = line.trim_end();
+                        if cmd == "BODY <seg1>" {
+                            let _ = reader.get_mut().write_all(b"222 body\r\n").await;
+                            let _ = reader.get_mut().write_all(y.as_bytes()).await;
+                            let _ = reader.get_mut().write_all(b"\r\n.\r\n").await;
+                        } else if cmd == "QUIT" {
+                            let _ = reader.get_mut().write_all(b"205 bye\r\n").await;
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let resolved = ResolvedStream::Nntp {
+            server: UsenetServerConfig {
+                id: "u1".to_owned(),
+                name: "NNTP".to_owned(),
+                enabled: true,
+                host: "127.0.0.1".to_owned(),
+                port,
+                tls: false,
+                username: String::new(),
+                password: String::new(),
+                connections: 1,
+            },
+            file: NzbFile {
+                subject: "big".to_owned(),
+                filename: "big.mkv".to_owned(),
+                segments: vec![NzbSegment {
+                    bytes: total,
+                    number: 1,
+                    message_id: "seg1".to_owned(),
+                }],
+                total_bytes: total,
+            },
+            filename: "big.mkv".to_owned(),
+            size_bytes: total,
+            provider: "nntp:NNTP".to_owned(),
+        };
+
+        let whole = tokio::time::timeout(
+            TEST_TIMEOUT,
+            serve_proxied_stream(&resolved, &Method::GET, None, true),
+        )
+        .await
+        .expect("nntp whole timeout");
+        assert_eq!(whole.status, 200);
+        let len_str = total.to_string();
+        assert_eq!(whole.header("content-length"), Some(len_str.as_str()));
+        assert!(whole.header("content-range").is_none());
 
         handle.abort();
     }

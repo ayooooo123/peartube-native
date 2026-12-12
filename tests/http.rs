@@ -108,6 +108,8 @@ struct Fake {
     stream: String,
     /// The entries a scenario removes from, when it has its own.
     library: Option<std::sync::Mutex<Vec<Entry>>>,
+    /// Records every `clear_cache` selector, so dispatch can be asserted exactly.
+    clear_calls: std::sync::Mutex<Vec<(Option<String>, Option<String>)>>,
 }
 
 /// The node's native swarm handle, which the API server never touches.
@@ -147,6 +149,7 @@ impl Fake {
         Self {
             stream: stream.to_owned(),
             library: None,
+            clear_calls: std::sync::Mutex::new(Vec::new()),
         }
     }
 
@@ -194,6 +197,7 @@ impl Fake {
         Self {
             stream: stream.to_owned(),
             library: Some(std::sync::Mutex::new(rows)),
+            clear_calls: std::sync::Mutex::new(Vec::new()),
         }
     }
 }
@@ -633,9 +637,13 @@ impl Node for Fake {
     }
     async fn clear_cache(
         &self,
-        _key: Option<&str>,
-        _keep: Option<&str>,
+        key: Option<&str>,
+        keep: Option<&str>,
     ) -> Result<CacheCleared, FakeError> {
+        self.clear_calls
+            .lock()
+            .unwrap()
+            .push((key.map(str::to_owned), keep.map(str::to_owned)));
         Ok(CacheCleared {
             cleared_bytes: 1,
             reclaimed_bytes: 2,
@@ -1283,6 +1291,53 @@ async fn cache_clear_requires_an_object_with_key_or_all() {
         (status, body.as_str()),
         (400, r#"{"error":"Body must be JSON"}"#)
     );
+
+    server.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cache_clear_dispatches_the_exact_selector_and_rejects_null_and_oversize() {
+    let fake = Arc::new(Fake::new(STREAM));
+    let api = Api::<Fake>::with_node(full_options(None), fake.clone());
+    let server = api
+        .bind("127.0.0.1:0".parse().unwrap())
+        .await
+        .expect("bind");
+    let addr = server.addr();
+    let host = &[("host", HOST)];
+
+    // A key must dispatch exactly `clear_cache(Some(key), None)`.
+    let (status, _, _) = request(addr, "POST", "/v1/cache/clear", host, r#"{"key":"k1"}"#).await;
+    assert_eq!(status, 200);
+
+    // `all: true` must dispatch exactly `clear_cache(None, None)`.
+    let (status, _, _) = request(addr, "POST", "/v1/cache/clear", host, r#"{"all":true}"#).await;
+    assert_eq!(status, 200);
+
+    // An explicit null key is not a valid clear and must not reach the node.
+    let (status, _, body) = request(addr, "POST", "/v1/cache/clear", host, r#"{"key":null}"#).await;
+    assert_eq!(
+        (status, body.as_str()),
+        (
+            400,
+            r#"{"error":"Provide \"key\" or { \"all\": true } to clear cache"}"#
+        )
+    );
+
+    // A body past the 64 KiB cap is rejected before any clear.
+    let oversized = format!(r#"{{"key":"{}"}}"#, "x".repeat(70 * 1024));
+    let (status, _, _) = request(addr, "POST", "/v1/cache/clear", host, &oversized).await;
+    assert_eq!(status, 413);
+
+    // Only the two accepted requests dispatched a clear, with the exact selectors.
+    {
+        let calls = fake.clear_calls.lock().unwrap();
+        assert_eq!(
+            *calls,
+            vec![(Some("k1".to_owned()), None), (None, None)],
+            "rejected requests must not clear and selectors must match"
+        );
+    }
 
     server.close().await;
 }

@@ -200,15 +200,18 @@ async fn run_migration(shared: &Shared, opts: MigrateOptions) -> Result<MigrateR
             }
         }
     }
-    let clean_migrated: Vec<[u8; 32]> = if any_store_unreadable {
-        Vec::new()
-    } else {
-        let mut seen = HashSet::new();
-        migrated
-            .into_iter()
-            .filter(|key| !failed_channels.contains(key) && seen.insert(*key))
-            .collect()
-    };
+    // Ghost sources must survive any run that did not finish clean: an unreadable store, an
+    // unread channel, a copy failure, or a closing node all leave their sources in place.
+    let clean_migrated: Vec<[u8; 32]> =
+        if any_store_unreadable || closing(shared) || !unread.is_empty() || !failures.is_empty() {
+            Vec::new()
+        } else {
+            let mut seen = HashSet::new();
+            migrated
+                .into_iter()
+                .filter(|key| !failed_channels.contains(key) && seen.insert(*key))
+                .collect()
+        };
     let cleaned_sources = if opts.cleanup_ghosts && !clean_migrated.is_empty() {
         cleanup_ghost_sources(shared, &primary, &clean_migrated).await
     } else {
@@ -440,10 +443,18 @@ fn legacy_dirs_needing_copy(
         if !seen.insert(dir.clone()) {
             continue;
         }
+        // A marker for *this* destination only excuses a dir from rescan when it is a valid,
+        // fully-typed version-2 marker. Unversioned, ill-typed, or wrong-destination markers
+        // fall through to `migrate_legacy_dir` for a fresh scan.
         let marker_check = if force {
             Ok(false)
         } else {
-            path_exists(&dir.join(&marker))
+            let path = dir.join(&marker);
+            match path_exists(&path) {
+                Ok(false) => Ok(false),
+                Ok(true) => Ok(read_migration_marker(&path, primary).is_some()),
+                Err(error) => Err(error),
+            }
         };
         let store_check = path_exists(&dir.join("corestore"));
         let keep = match (marker_check, store_check) {
@@ -590,6 +601,9 @@ impl PutSource for LegacyCoreSource {
 enum CopyOutcome {
     Copied,
     Skipped,
+    /// The announce's blob core does not hold every block locally, so nothing was copied; the
+    /// dir must not be certified complete (or reclaimed) on the strength of this entry.
+    Incomplete,
 }
 
 #[derive(Default)]
@@ -628,7 +642,7 @@ async fn copy_entry_from_legacy_store(
     );
     if !has_whole_blob(&core, &entry.blob) {
         core.close();
-        return Ok(CopyOutcome::Skipped);
+        return Ok(CopyOutcome::Incomplete);
     }
     let mut extra = Map::new();
     if let Some(music) = op.get("music").filter(|music| js_truthy(music)) {
@@ -689,10 +703,11 @@ async fn copy_channel_ops(
     old_store: &Corestore,
     ops: &[Value],
     existing: &mut HashSet<String>,
-) -> (u64, u64, u64, Vec<String>) {
+) -> (u64, u64, u64, u64, Vec<String>) {
     let mut copied = 0u64;
     let mut skipped = 0u64;
     let mut locked = 0u64;
+    let mut incomplete = 0u64;
     let mut failures = Vec::new();
     for op in ops {
         if closing(shared) {
@@ -714,10 +729,11 @@ async fn copy_channel_ops(
                 copied += 1;
             }
             Ok(CopyOutcome::Skipped) => skipped += 1,
+            Ok(CopyOutcome::Incomplete) => incomplete += 1,
             Err(reason) => failures.push(reason),
         }
     }
-    (copied, skipped, locked, failures)
+    (copied, skipped, locked, incomplete, failures)
 }
 
 /// `migrateLegacyDir`: copies locally held public videos from a distinct legacy storage folder
@@ -738,7 +754,7 @@ async fn migrate_legacy_dir(
     if !force
         && path_exists(&marker)
             .map_err(|error| format!("inspecting migration marker {}: {error}", marker.display()))?
-        && let Some((locked, holds_active)) = read_migration_marker(&marker)
+        && let Some((locked, holds_active)) = read_migration_marker(&marker, &primary)
     {
         return Ok(LegacyDirReport {
             locked,
@@ -763,28 +779,45 @@ async fn migrate_legacy_dir(
     )
     .map_err(|error| error.to_string())?;
 
-    let holds_active = parse_hex32(&primary).is_some_and(|key| {
-        let disc = hypercore::crypto::discovery_key(&key);
-        old_store
-            .store()
-            .get_infos(
+    let mut probe_error: Option<String> = None;
+    let holds_active = match parse_hex32(&primary) {
+        Some(key) => {
+            let disc = hypercore::crypto::discovery_key(&key);
+            match old_store.store().get_infos(
                 &[disc],
                 hypercore::storage::InfoOptions {
                     auth: false,
                     head: true,
                     hints: false,
                 },
-            )
-            .ok()
-            .and_then(|v| v.into_iter().next().flatten())
-            .and_then(|info| info.head)
-            .is_some_and(|head| head.length > 0)
-    });
+            ) {
+                Ok(infos) => infos
+                    .into_iter()
+                    .next()
+                    .flatten()
+                    .and_then(|info| info.head)
+                    .is_some_and(|head| head.length > 0),
+                // Fail closed: a probe we could not read must not certify the dir reclaimable.
+                Err(error) => {
+                    probe_error = Some(format!(
+                        "inspecting active-channel metadata in {} failed: {error}",
+                        legacy_dir.display()
+                    ));
+                    true
+                }
+            }
+        }
+        None => false,
+    };
 
     let mut copied = 0u64;
     let mut skipped = 0u64;
     let mut locked = 0u64;
+    let mut incomplete = 0u64;
     let mut failures = Vec::new();
+    if let Some(error) = probe_error {
+        failures.push(error);
+    }
     let mut failed_channels = HashSet::new();
     let mut store_unreadable = false;
     match discover_candidate_channels(&old_store, &founded, &primary).await {
@@ -802,12 +835,13 @@ async fn migrate_legacy_dir(
                     ));
                     continue;
                 };
-                let (c, s, l, channel_failures) =
+                let (c, s, l, inc, channel_failures) =
                     copy_channel_ops(shared, channel, &old_store, &ops, existing).await;
                 copied += c;
                 skipped += s;
                 locked += l;
-                if channel_failures.is_empty() {
+                incomplete += inc;
+                if channel_failures.is_empty() && inc == 0 && l == 0 {
                     if !closing(shared) {
                         migrated.push(key);
                     }
@@ -828,7 +862,9 @@ async fn migrate_legacy_dir(
     old_store.close().await;
 
     let mut complete = false;
-    if !closing(shared) && failures.is_empty() {
+    // Certify a dir only when every entry was copied or a benign skip: locked (private) entries,
+    // incomplete local blobs and errors all leave the dir unmarked so the next run rescans it.
+    if !closing(shared) && failures.is_empty() && incomplete == 0 && locked == 0 {
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
@@ -867,7 +903,7 @@ async fn migrate_legacy_dir(
                 marker.display()
             )),
         }
-        complete = !holds_active && failures.is_empty();
+        complete = !holds_active;
     }
     Ok(LegacyDirReport {
         copied,
@@ -880,19 +916,20 @@ async fn migrate_legacy_dir(
     })
 }
 
-/// Reads a `version=2` migration marker. `None` means the marker is unversioned (pre-fix),
-/// unreadable, or unparseable: the caller must rescan the legacy dir instead of trusting it.
-fn read_migration_marker(marker: &Path) -> Option<(u64, bool)> {
+/// Reads a `version=2` migration marker written for `primary`. `None` means the marker is
+/// unversioned (pre-fix), unreadable, unparseable, or written for a different destination: the
+/// caller must rescan the legacy dir instead of trusting it.
+fn read_migration_marker(marker: &Path, primary: &str) -> Option<(u64, bool)> {
     let raw = std::fs::read_to_string(marker).ok()?;
     let parsed = serde_json::from_str::<Value>(&raw).ok()?;
     if parsed.get("version").and_then(Value::as_u64) != Some(2) {
         return None;
     }
-    let locked = parsed.get("locked").and_then(Value::as_u64).unwrap_or(0);
-    let holds_active = parsed
-        .get("holdsActive")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    if parsed.get("to").and_then(Value::as_str) != Some(primary) {
+        return None;
+    }
+    let locked = parsed.get("locked").and_then(Value::as_u64)?;
+    let holds_active = parsed.get("holdsActive").and_then(Value::as_bool)?;
     Some((locked, holds_active))
 }
 
@@ -945,7 +982,7 @@ pub async fn reclaim_legacy_storage(
         }
         let marker = dir.join(&marker_name);
         if path_exists(&marker).unwrap_or(false)
-            && let Some((locked, holds_active)) = read_migration_marker(&marker)
+            && let Some((locked, holds_active)) = read_migration_marker(&marker, &primary)
         {
             candidates.push(LegacyDirMigration {
                 dir: dir.display().to_string(),
@@ -1048,9 +1085,11 @@ mod tests {
         }
         std::fs::create_dir_all(&empty).expect("empty dir");
         let primary = "ab".repeat(32);
+        // A valid version-2 marker for *this* destination excuses the dir from a fresh scan.
         std::fs::write(
             marked.join(format!(".migrated-to-{}", "ab".repeat(8))),
-            "{}",
+            serde_json::json!({"version": 2, "to": primary, "locked": 0, "holdsActive": false})
+                .to_string(),
         )
         .expect("marker");
         let dirs: Vec<String> = [&storage, &legacy, &legacy, &marked, &empty]
@@ -1066,6 +1105,27 @@ mod tests {
             forced,
             vec![legacy.display().to_string(), marked.display().to_string()]
         );
+
+        // A marker that shares the 16-char filename prefix but names a different destination is
+        // not trusted: it falls through to a fresh scan.
+        let wrong = root.path().join("wrong-dest");
+        std::fs::create_dir_all(wrong.join("corestore")).expect("wrong store dir");
+        std::fs::write(
+            wrong.join(format!(".migrated-to-{}", "ab".repeat(8))),
+            serde_json::json!({"version": 2, "to": "cd".repeat(32), "locked": 0, "holdsActive": false})
+                .to_string(),
+        )
+        .expect("wrong marker");
+        let rescanned =
+            legacy_dirs_needing_copy(&storage, &primary, &[wrong.display().to_string()], false);
+        assert_eq!(rescanned, vec![wrong.display().to_string()]);
+
+        // An unversioned pre-fix marker is also rescanned, never skipped.
+        std::fs::write(wrong.join(format!(".migrated-to-{}", "ab".repeat(8))), "{}")
+            .expect("unversioned marker");
+        let rescanned_old =
+            legacy_dirs_needing_copy(&storage, &primary, &[wrong.display().to_string()], false);
+        assert_eq!(rescanned_old, vec![wrong.display().to_string()]);
 
         // A non-NotFound metadata error (ENOTDIR via `<regular_file>/legacy-store`) must be
         // retained so `migrate_legacy_dir` surfaces the I/O failure and blocks ghost cleanup.
@@ -1114,22 +1174,58 @@ mod tests {
     }
 
     #[test]
-    fn migration_marker_requires_version_2() {
+    fn migration_marker_requires_version_2_and_destination() {
         let dir = tempfile::tempdir().expect("tempdir");
         let marker = dir.path().join(".migrated-to-abcd");
+        let primary = "ab".repeat(32);
 
         // An unversioned pre-fix marker must not be trusted: it triggers a fresh scan.
         std::fs::write(&marker, "{}").expect("write unversioned marker");
-        assert!(read_migration_marker(&marker).is_none());
+        assert!(read_migration_marker(&marker, &primary).is_none());
 
-        // A version=2 marker is trusted.
-        std::fs::write(&marker, r#"{"version":2,"locked":1,"holdsActive":false}"#)
-            .expect("write versioned marker");
-        assert_eq!(read_migration_marker(&marker), Some((1, false)));
+        // A version=2 marker for this destination is trusted.
+        std::fs::write(
+            &marker,
+            serde_json::json!({"version":2,"to":primary,"locked":1,"holdsActive":false})
+                .to_string(),
+        )
+        .expect("write versioned marker");
+        assert_eq!(read_migration_marker(&marker, &primary), Some((1, false)));
+
+        // A marker for a different destination is never trusted.
+        std::fs::write(
+            &marker,
+            serde_json::json!({"version":2,"to":"cd".repeat(32),"locked":0,"holdsActive":false})
+                .to_string(),
+        )
+        .expect("write wrong-destination marker");
+        assert!(read_migration_marker(&marker, &primary).is_none());
+
+        // A version-2 marker with no destination is never trusted.
+        std::fs::write(
+            &marker,
+            serde_json::json!({"version":2,"locked":0,"holdsActive":false}).to_string(),
+        )
+        .expect("write missing-to marker");
+        assert!(read_migration_marker(&marker, &primary).is_none());
+
+        // Absent safety fields are never trusted: no silent 0/false default.
+        std::fs::write(
+            &marker,
+            serde_json::json!({"version":2,"to":primary,"holdsActive":false}).to_string(),
+        )
+        .expect("write missing-locked marker");
+        assert!(read_migration_marker(&marker, &primary).is_none());
+        std::fs::write(
+            &marker,
+            serde_json::json!({"version":2,"to":primary,"locked":0}).to_string(),
+        )
+        .expect("write missing-holdsActive marker");
+        assert!(read_migration_marker(&marker, &primary).is_none());
 
         // A corrupt marker is never trusted.
         std::fs::write(&marker, " { not json ").expect("write corrupt marker");
-        assert!(read_migration_marker(&marker).is_none());
+        assert!(read_migration_marker(&marker, &primary).is_none());
     }
 
     #[test]

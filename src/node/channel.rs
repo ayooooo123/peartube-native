@@ -740,10 +740,23 @@ impl Channel {
         self.has_entries.store(true, Ordering::Release);
     }
 
-    /// `applied(bee)`: race the update against a one-second cap.
+    /// `applied(bee)`: race the update against a one-second cap, best-effort. The last complete
+    /// view stands when the budget expires or the update rejects.
     pub async fn applied(&self) {
         let update = self.auto.update();
         let _ = tokio::time::timeout(APPLIED_TIMEOUT, update).await;
+    }
+
+    /// `applied` that surfaces an update which rejects before the cap expires; a timeout stays a
+    /// benign budget expiry. The migrator uses this so a real update failure stops migration
+    /// instead of trusting a stale view.
+    pub async fn try_applied(&self) -> Result<(), String> {
+        let update = self.auto.update();
+        match tokio::time::timeout(APPLIED_TIMEOUT, update).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => Err(error.to_string()),
+            Err(_elapsed) => Ok(()),
+        }
     }
 
     /// `syncWriterCores`: hold an inactive core per linked device, straight from the

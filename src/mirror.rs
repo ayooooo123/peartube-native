@@ -349,6 +349,15 @@ pub trait MirrorFiles: Send + Sync {
     fn read_head(&self, path: &str, max: usize) -> Option<Vec<u8>>;
     fn write(&self, path: &str, text: &str) -> Result<(), String>;
     fn write_atomic(&self, path: &str, text: &str) -> Result<(), String>;
+    /// Reads a durable state file (`mirror-watch.json`): the real adapter quarantines a corrupt or
+    /// unreadable file and returns the raw bytes of a valid object; in-memory adapters read plainly.
+    fn read_state(&self, path: &str) -> Option<String> {
+        self.read(path)
+    }
+    /// Writes a durable state file, refusing to overwrite a quarantined or unreadable file.
+    fn write_state(&self, path: &str, text: &str) -> Result<(), String> {
+        self.write_atomic(path, text)
+    }
     fn open_read(&self, path: &str) -> Result<Box<dyn AsyncRead + Send + Unpin>, String>;
     /// Removes a file; `Ok(false)` when there was none.
     fn remove_file(&self, path: &str) -> Result<bool, String>;
@@ -399,6 +408,28 @@ impl MirrorFiles for LocalMirrorFiles {
 
     fn read(&self, path: &str) -> Option<String> {
         std::fs::read_to_string(path).ok()
+    }
+
+    fn read_state(&self, path: &str) -> Option<String> {
+        crate::external::store::load_json_state(
+            Path::new(path),
+            || None,
+            |bytes| {
+                let value: Value = serde_json::from_slice(bytes).map_err(|err| err.to_string())?;
+                if !value.is_object() {
+                    return Err("state file must be an object".to_owned());
+                }
+                let text = String::from_utf8(bytes.to_vec()).map_err(|err| err.to_string())?;
+                Ok(Some(text))
+            },
+        )
+        .ok()
+        .flatten()
+    }
+
+    fn write_state(&self, path: &str, text: &str) -> Result<(), String> {
+        crate::external::store::write_json_state(Path::new(path), text.as_bytes())
+            .map_err(|err| err.message())
     }
 
     fn read_head(&self, path: &str, max: usize) -> Option<Vec<u8>> {
@@ -2345,4 +2376,43 @@ pub fn system_now_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LocalMirrorFiles, MirrorFiles};
+
+    /// A corrupt `mirror-watch.json` is quarantined and a later save refuses, instead of reading
+    /// an empty ledger and overwriting the failed file.
+    #[test]
+    fn a_corrupt_watch_state_is_quarantined_and_save_refuses() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("mirror-watch.json");
+        std::fs::write(&path, b"{ not json ").expect("write corrupt");
+        let key = path.to_str().expect("utf8 path");
+
+        assert_eq!(LocalMirrorFiles.read_state(key), None);
+        assert!(!path.exists(), "corrupt state must be moved aside");
+        assert!(
+            LocalMirrorFiles.write_state(key, "{}").is_err(),
+            "save must refuse"
+        );
+        assert!(!path.exists(), "save must not recreate the live file");
+    }
+
+    /// A missing state writes and reads back the exact bytes given.
+    #[test]
+    fn watch_state_writes_and_reads_back_exactly() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("mirror-watch.json");
+        let key = path.to_str().expect("utf8 path");
+
+        LocalMirrorFiles
+            .write_state(key, "{\"a\":1}\n")
+            .expect("first write");
+        assert_eq!(
+            LocalMirrorFiles.read_state(key).as_deref(),
+            Some("{\"a\":1}\n")
+        );
+    }
 }

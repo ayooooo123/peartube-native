@@ -895,6 +895,118 @@ async fn reclaim_legacy_storage_deletes_finished_legacy_dir_and_protects_cast_di
 }
 
 #[tokio::test]
+async fn reclaim_legacy_storage_respects_the_marker_safety_fields() {
+    let root = tempfile::tempdir().expect("root");
+    let active_dir = root.path().join("default");
+    let valid_dir = root.path().join("valid");
+    let holds_active = root.path().join("holds-active");
+    let locked_dir = root.path().join("locked");
+    std::fs::create_dir_all(&active_dir).expect("mkdir active");
+    for dir in [&valid_dir, &holds_active, &locked_dir] {
+        std::fs::create_dir_all(dir.join("corestore")).expect("mkdir corestore");
+    }
+
+    let node = create_node(json!({
+        "storage": active_dir,
+        "bootstrap": ["127.0.0.1:9"],
+        "worklet": true,
+        "streamServer": false
+    }))
+    .await
+    .expect("create_node");
+    let primary = node.status().await.channel;
+    let marker_name = format!(".migrated-to-{}", primary.get(..16).unwrap_or(&primary));
+
+    let base = |locked: u64, holds_active: bool| {
+        json!({"version":2,"to":primary,"at":1,"copied":0,"locked":locked,"holdsActive":holds_active})
+            .to_string()
+    };
+    std::fs::write(valid_dir.join(&marker_name), base(0, false)).expect("valid marker");
+    std::fs::write(holds_active.join(&marker_name), base(0, true)).expect("holdsActive marker");
+    std::fs::write(locked_dir.join(&marker_name), base(3, false)).expect("locked marker");
+
+    let res = node
+        .reclaim_legacy_storage(
+            vec![
+                valid_dir.display().to_string(),
+                holds_active.display().to_string(),
+                locked_dir.display().to_string(),
+            ],
+            vec![],
+        )
+        .await
+        .expect("reclaim_legacy_storage");
+
+    // Only the dir whose marker proves a safe, complete scan is removed. `holdsActive` (a channel
+    // still live in that dir) and `locked` (private entries left behind) both keep their dir.
+    assert_eq!(
+        res.removed, 1,
+        "only the fully-migrated dir may be removed: {res:?}"
+    );
+    assert!(!valid_dir.exists(), "valid dir should be removed");
+    assert!(holds_active.exists(), "holdsActive dir must survive");
+    assert!(locked_dir.exists(), "locked dir must survive");
+
+    node.close().await.expect("close node");
+}
+
+#[tokio::test]
+async fn reclaim_legacy_storage_fails_closed_when_a_rescan_cannot_prove_safety() {
+    let root = tempfile::tempdir().expect("root");
+    let active_dir = root.path().join("default");
+    let wrong_dest = root.path().join("wrong-dest");
+    let old_marker = root.path().join("old-marker");
+    std::fs::create_dir_all(&active_dir).expect("mkdir active");
+    // Each invalid-marker dir has a corestore that is a regular file, so the fresh scan cannot
+    // open the store and must fail closed instead of deleting the dir.
+    for dir in [&wrong_dest, &old_marker] {
+        std::fs::create_dir_all(dir).expect("mkdir dir");
+        std::fs::write(dir.join("corestore"), b"not a store").expect("unreadable store");
+    }
+
+    let node = create_node(json!({
+        "storage": active_dir,
+        "bootstrap": ["127.0.0.1:9"],
+        "worklet": true,
+        "streamServer": false
+    }))
+    .await
+    .expect("create_node");
+    let primary = node.status().await.channel;
+    let marker_name = format!(".migrated-to-{}", primary.get(..16).unwrap_or(&primary));
+
+    // A version-2 marker naming a different destination must not authorize removal.
+    std::fs::write(
+        wrong_dest.join(&marker_name),
+        json!({"version":2,"to":"cd".repeat(32),"at":1,"copied":0,"locked":0,"holdsActive":false})
+            .to_string(),
+    )
+    .expect("wrong-dest marker");
+    // An unversioned pre-fix marker must not authorize removal either.
+    std::fs::write(old_marker.join(&marker_name), "{}").expect("old marker");
+
+    let err = node
+        .reclaim_legacy_storage(
+            vec![
+                wrong_dest.display().to_string(),
+                old_marker.display().to_string(),
+            ],
+            vec![],
+        )
+        .await
+        .expect_err("an unprovable rescan must fail reclaim");
+
+    assert!(
+        err.contains("incomplete") || err.contains("could not") || err.contains("failed"),
+        "reclaim error should name the failure: {err}"
+    );
+    assert!(wrong_dest.exists(), "wrong-dest dir must survive");
+    assert!(old_marker.exists(), "old-marker dir must survive");
+
+    node.close().await.expect("close node");
+}
+
+#[tokio::test]
 async fn staged_copies_drops_only_verified_duplicates_and_preserves_unverified_files() {
     use peartube_native::mirror::{ArtFeed, LocalMirrorFiles, MirrorHost, MirrorOptions};
     use peartube_native::node::core::NodeStreams;

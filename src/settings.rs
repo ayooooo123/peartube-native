@@ -8,8 +8,6 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Number, Value};
@@ -488,15 +486,20 @@ pub struct Settings {
 }
 
 impl Settings {
-    /// `createSettings`: reads `settings.json` from `storage`; a missing or broken file reads as defaults.
+    /// `createSettings`: reads `settings.json` from `storage`; a missing file reads as defaults,
+    /// while a corrupt or unreadable file is quarantined (or kept in place) and later writes refuse.
     pub fn new(storage: impl AsRef<Path>, env: HashMap<String, String>) -> Self {
         let file = storage.as_ref().join("settings.json");
-        // shortcut: a file whose JSON is not an object reads as defaults, where JS would spread its keys.
-        let mut saved = fs::read_to_string(&file)
-            .ok()
-            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-            .and_then(|value| value.as_object().cloned())
-            .unwrap_or_default();
+        let mut saved = match crate::external::store::load_json_state(&file, Map::new, |bytes| {
+            let value: Value = serde_json::from_slice(bytes).map_err(|err| err.to_string())?;
+            value
+                .as_object()
+                .cloned()
+                .ok_or_else(|| "settings.json must be an object".to_owned())
+        }) {
+            Ok(saved) => saved,
+            Err(_) => Map::new(),
+        };
         // Files from before channels: `tracker` was this key, and the blob server had its own LAN port.
         let tracker = saved.remove("tracker");
         let stream = [
@@ -716,29 +719,15 @@ impl Settings {
         }
     }
 
-    /// Writes tmp then renames, so a crash leaves the old file whole. `writeJsonState` appends a
-    /// trailing newline, so the bytes match the app's `settings.json` exactly.
+    /// Writes through the durable state-file writer: temp file + fsync + rename + directory fsync,
+    /// refusing to overwrite a quarantined or unreadable file. `writeJsonState` appends a trailing
+    /// newline, so the bytes match the app's `settings.json` exactly.
     fn write(&self, value: &Map<String, Value>) -> Result<(), SettingsError> {
         let mut text = serde_json::to_string_pretty(&Value::Object(value.clone()))
             .map_err(|err| SettingsError::new(500, err.to_string()))?;
         text.push('\n');
-        let mut tmp = self.file.clone().into_os_string();
-        tmp.push(".tmp");
-        let tmp = PathBuf::from(tmp);
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let write = || -> std::io::Result<()> {
-            let mut file = options.open(&tmp)?;
-            file.write_all(text.as_bytes())?;
-            drop(file);
-            fs::rename(&tmp, &self.file)
-        };
-        write().map_err(|err| SettingsError::new(500, err.to_string()))
+        crate::external::store::write_json_state(&self.file, text.as_bytes())
+            .map_err(|err| SettingsError::new(500, err.message()))
     }
 }
 
@@ -1085,5 +1074,43 @@ fn strip_scheme<'a>(text: &'a str, scheme: &str) -> Option<&'a str> {
         text.get(scheme.len()..)
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Settings;
+    use serde_json::json;
+    use std::collections::HashMap;
+
+    /// A corrupt settings.json is quarantined and a later save refuses, instead of silently
+    /// resetting to defaults and overwriting the failed file.
+    #[test]
+    fn a_corrupt_settings_file_is_quarantined_and_save_refuses() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("settings.json");
+        std::fs::write(&file, b"{ not json ").expect("write corrupt");
+
+        let mut settings = Settings::new(dir.path(), HashMap::new());
+        assert!(!file.exists(), "corrupt file must be moved aside");
+
+        let err = settings
+            .save_patch(&json!({ "lan": true }))
+            .expect_err("save must refuse");
+        assert_eq!(err.status(), 500);
+        assert!(!err.message().is_empty());
+        assert!(!file.exists(), "save must not recreate the live file");
+    }
+
+    /// A missing settings.json boots on defaults and a save writes the file with a trailing newline.
+    #[test]
+    fn a_missing_settings_file_is_written_through_save_patch() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("settings.json");
+        let mut settings = Settings::new(dir.path(), HashMap::new());
+        settings.save_patch(&json!({ "lan": true })).expect("save");
+        let text = std::fs::read_to_string(&file).expect("read");
+        assert!(text.contains("\"lan\": true") || text.contains("\"lan\":true"));
+        assert!(text.ends_with('\n'));
     }
 }

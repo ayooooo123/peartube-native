@@ -1297,10 +1297,15 @@ impl Relay {
                 return Err(err);
             }
             if let Some(node) = self.0.api.node() {
-                if is_seed {
-                    let _ = node.claim_with_seed(&trimmed, &alias).await;
+                let retry = if is_seed {
+                    node.claim_with_seed(&trimmed, &alias).await
                 } else {
-                    let _ = node.claim_with_mnemonic(&secret, &alias).await;
+                    node.claim_with_mnemonic(&secret, &alias).await
+                };
+                if let Err(err) = retry {
+                    trimmed.zeroize();
+                    secret.zeroize();
+                    return Err(HttpError::new(400, err.to_string()));
                 }
             }
         }
