@@ -356,6 +356,7 @@ fn strip_feat_prefix(raw: &str) -> Option<&str> {
         "ft.",
         "ft ",
         "featuring ",
+        "with ",
     ] {
         if low.starts_with(prefix) {
             return trimmed.get(prefix.len()..).map(str::trim);
@@ -511,6 +512,12 @@ const PRIMARY_ARTIST_DELIMS: &[&str] = &[
 
 const COLLAB_EXTRA_DELIMS: &[&str] = &[" and ", "&"];
 
+fn is_channel_suffix_tail(raw: &str) -> bool {
+    let mut words = raw.split_whitespace().peekable();
+    words.peek().is_some()
+        && words.all(|w| matches!(w, "topic" | "official" | "vevo" | "music" | "records"))
+}
+
 fn find_collab_x_sep(low: &str) -> Option<usize> {
     let mut offset = 0usize;
     while let Some(rel) = low.get(offset..)?.find(" x ") {
@@ -519,6 +526,7 @@ fn find_collab_x_sep(low: &str) -> Option<usize> {
         if idx >= 1
             && after.chars().next().is_some_and(char::is_alphanumeric)
             && !after.starts_with("and ")
+            && !is_channel_suffix_tail(after)
         {
             return Some(idx);
         }
@@ -528,7 +536,8 @@ fn find_collab_x_sep(low: &str) -> Option<usize> {
 }
 
 fn extract_primary_artist(raw: &str) -> String {
-    let trimmed = raw.trim();
+    let (without_paren_feat, _) = extract_featured_artists_from_title(raw);
+    let trimmed = without_paren_feat.trim();
     if trimmed.is_empty() {
         return String::new();
     }
@@ -849,15 +858,20 @@ fn split_artist_segments(raw: &str, split_title_seps: bool, split_ampersand: boo
             segs = next;
         }
     }
-    // Split standalone " x " LAST (after "&", " and ", commas, etc.) so artist names ending in X
-    // such as "Lil Nas X & Billy Ray Cyrus" never lose the trailing X.
+    // Split standalone " x " LAST (after "&", " and ", commas, etc.), skipping channel-suffix
+    // tails such as "Lil Nas X Official" so artist names ending in X stay intact.
     let mut after_x = Vec::new();
     for seg in segs {
-        for part in seg.split(" x ") {
-            let p = part.trim();
-            if !p.is_empty() {
-                after_x.push(p.to_owned());
+        let mut rest = seg.as_str();
+        while let Some(idx) = find_collab_x_sep(&rest.to_ascii_lowercase()) {
+            let left = rest.get(..idx).unwrap_or("").trim();
+            if !left.is_empty() {
+                after_x.push(left.to_owned());
             }
+            rest = rest.get(idx + 3..).unwrap_or("").trim();
+        }
+        if !rest.is_empty() {
+            after_x.push(rest.to_owned());
         }
     }
     after_x
@@ -1008,7 +1022,9 @@ fn evaluate_track_match(
     // Require equivalent combined artist credits in both directions (preserving multiplicity
     // within each field, e.g. "Years & Years", and merging overlapping credits by max count)
     // so solo recordings and duets never substitute for each other.
-    let core_target_segs = split_artist_segments(&target_artist_id, false, true);
+    let (target_artist_primary, target_artist_featured) =
+        split_artist_primary_and_featured(&target_artist_id);
+    let core_target_segs = merge_credit_multisets(&target_artist_primary, &target_artist_featured);
 
     // Strip an artist prefix from both target and candidate titles BEFORE extracting featured
     // credits or checking variant markers so an artist name containing a marker word (e.g.
@@ -1019,6 +1035,14 @@ fn evaluate_track_match(
         effective_primary,
         &core_target_segs,
     );
+    if stripped_t_prefix_raw.is_empty() && !target_artist_primary.is_empty() {
+        (stripped_t_title, stripped_t_prefix_raw) = strip_artist_from_cand_title(
+            target_title,
+            target_artist,
+            effective_primary,
+            &target_artist_primary,
+        );
+    }
     if stripped_t_prefix_raw.is_empty() && !core_target_segs.is_empty() {
         let cand_artist_id_hint = normalize_artist_identity(cand_artist);
         let (cand_artist_primary_hint, cand_artist_featured_hint) =
@@ -1076,8 +1100,6 @@ fn evaluate_track_match(
     }
     let (clean_t_title, target_title_featured) =
         extract_featured_artists_from_title(&stripped_t_title);
-    let (target_artist_primary, target_artist_featured) =
-        split_artist_primary_and_featured(&target_artist_id);
     let (t_prefix_primary, t_prefix_featured) =
         split_artist_primary_and_featured(&stripped_t_prefix_raw);
     let target_featured = merge_credit_multisets(
@@ -1368,10 +1390,11 @@ fn extract_ytm_artist_from_runs(runs: &[Value]) -> String {
             .and_then(Value::as_str)
             .unwrap_or("");
         let is_artist_link = page_type == "MUSIC_PAGE_TYPE_ARTIST" || browse_id.starts_with("UC");
-        let is_non_artist_link = !is_artist_link
-            && (!page_type.is_empty()
-                || !browse_id.is_empty()
-                || r.pointer("/navigationEndpoint/watchEndpoint").is_some());
+        let has_nav_endpoint = r
+            .get("navigationEndpoint")
+            .and_then(Value::as_object)
+            .is_some_and(|obj| !obj.is_empty());
+        let is_non_artist_link = !is_artist_link && has_nav_endpoint;
         for (idx, piece) in raw.split(['•', '·']).enumerate() {
             if idx > 0 {
                 segments.push((false, false, Vec::new()));
@@ -3413,10 +3436,24 @@ mod tests {
             serde_json::json!({ "text": "3:07" }),
         ];
         assert_eq!(extract_ytm_artist_from_runs(&album_only_runs), "");
-        // Parenthesized guest credits in artist fields must be parsed as featured credits,
+        let watch_playlist_runs = vec![
+            serde_json::json!({ "text": "Song" }),
+            serde_json::json!({ "text": " • " }),
+            serde_json::json!({
+                "text": "V",
+                "navigationEndpoint": {
+                    "watchPlaylistEndpoint": { "playlistId": "OLAK5uy_test" }
+                }
+            }),
+            serde_json::json!({ "text": " • " }),
+            serde_json::json!({ "text": "3:07" }),
+        ];
+        assert_eq!(extract_ytm_artist_from_runs(&watch_playlist_runs), "");
+        // Parenthesized guest credits in artist fields (including "(with ...)") must be parsed
+        // as featured credits, parenthesized artist credits must strip prefixes symmetrically,
         // primary-only candidate hints must strip combined target prefixes symmetrically,
         // reversed prefix lead credits must fail in both directions, and legitimate artist names
-        // ending in channel words ("Roxy Music") must not be truncated before matching.
+        // ending in channel words ("Roxy Music") or X ("Lil Nas X Official") must stay intact.
         assert!(!is_strong_track_match(
             "",
             "Bad Blood",
@@ -3424,6 +3461,30 @@ mod tests {
             "Bad Blood",
             200,
             0,
+        ));
+        assert!(!is_strong_track_match(
+            "",
+            "Bad Blood",
+            "Taylor Swift (with Kendrick Lamar)",
+            "Bad Blood",
+            200,
+            0,
+        ));
+        assert!(is_strong_track_match(
+            "Artist (feat. Guest)",
+            "Artist - Song",
+            "Artist",
+            "Song (feat. Guest)",
+            200,
+            200,
+        ));
+        assert!(is_strong_track_match(
+            "Artist",
+            "Song (feat. Guest)",
+            "Artist (feat. Guest)",
+            "Artist - Song",
+            200,
+            200,
         ));
         assert!(is_strong_track_match(
             "Artist",
