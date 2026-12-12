@@ -95,6 +95,7 @@ struct SourceHealth {
 struct CachedAudio {
     at: Instant,
     audio: ResolvedAudio,
+    relay_signature: Option<String>,
 }
 
 static HEALTH: LazyLock<Mutex<HashMap<AudioSource, SourceHealth>>> =
@@ -163,17 +164,25 @@ fn record_failure(source: AudioSource) {
     }
 }
 
-fn lookup_cache(key: &str, exclude: &HashSet<AudioSource>) -> Option<ResolvedAudio> {
+fn lookup_cache(
+    key: &str,
+    exclude: &HashSet<AudioSource>,
+    active_relay_sig: Option<&str>,
+) -> Option<ResolvedAudio> {
     let g = AUDIO_CACHE.lock().ok()?;
     let entry = g.get(key)?;
-    if entry.at.elapsed() < STREAM_CACHE_TTL && !exclude.contains(&entry.audio.source) {
-        Some(entry.audio.clone())
-    } else {
-        None
+    if entry.at.elapsed() >= STREAM_CACHE_TTL || exclude.contains(&entry.audio.source) {
+        return None;
     }
+    if entry.audio.source == AudioSource::HomeRelay
+        && (active_relay_sig.is_none() || entry.relay_signature.as_deref() != active_relay_sig)
+    {
+        return None;
+    }
+    Some(entry.audio.clone())
 }
 
-fn store_cache(key: &str, audio: &ResolvedAudio) {
+fn store_cache(key: &str, audio: &ResolvedAudio, active_relay_sig: Option<&str>) {
     if let Ok(mut g) = AUDIO_CACHE.lock() {
         if g.len() >= STREAM_CACHE_MAX && !g.contains_key(key) {
             g.retain(|_, v| v.at.elapsed() < STREAM_CACHE_TTL);
@@ -181,11 +190,17 @@ fn store_cache(key: &str, audio: &ResolvedAudio) {
                 g.clear();
             }
         }
+        let relay_signature = if audio.source == AudioSource::HomeRelay {
+            active_relay_sig.map(str::to_owned)
+        } else {
+            None
+        };
         g.insert(
             key.to_owned(),
             CachedAudio {
                 at: Instant::now(),
                 audio: audio.clone(),
+                relay_signature,
             },
         );
     }
@@ -1242,7 +1257,7 @@ fn evaluate_track_match_with_meta(
             matches_core_credits(combined, &target_all_segs, true)
         };
 
-    let cand_all_segs = if cand_artist_empty {
+    let (cand_all_segs, cand_featured_for_markers) = if cand_artist_empty {
         let mut inferred = if !stripped_c_prefix_raw.is_empty() {
             stripped_c_prefix_raw.clone()
         } else {
@@ -1292,13 +1307,12 @@ fn evaluate_track_match_with_meta(
         } else if !cand_featured.is_empty() || combined.len() > 1 {
             return None;
         }
-        combined
+        (combined, cand_featured)
     } else {
         let artist_haystack = strip_channel_topic_suffix(cand_artist);
         let cand_artist_id = normalize_artist_identity(artist_haystack);
         let (artist_primary, artist_featured) = split_artist_primary_and_featured(&cand_artist_id);
-        let single_linked_identity = target_artist_id.is_empty()
-            && target_all_segs.is_empty()
+        let single_linked_identity = target_primary.is_empty()
             && cand_single_linked_artist
             && artist_featured.is_empty()
             && !cand_artist_id.is_empty();
@@ -1346,17 +1360,25 @@ fn evaluate_track_match_with_meta(
         } else if !cand_featured.is_empty() || combined.len() > 1 {
             return None;
         }
-        combined
+        (combined, cand_featured)
     };
 
     // Check recording-variant markers on the pure song titles (after removing artist prefixes
-    // and verified featured-artist credits) and on the combined artist credit lists so an artist
-    // whose name contains a marker word (e.g. "Little Mix") never causes false rejections when
-    // featured in the title vs artist column, while actual "(Mix)" / "(Remix)" variants still fail.
+    // and verified featured-artist credits) and on the known artist credit lists. When the
+    // request omits a primary artist, compare only known featured credits so legitimate artist
+    // names containing a marker word (e.g. "Little Mix") are not penalized on title-only queries.
     let clean_t_norm = normalize_phrase_space(&clean_t_title);
     let clean_c_norm = normalize_phrase_space(&clean_c_title);
-    let target_artist_norm = normalize_phrase_space(&target_all_segs.join(" "));
-    let cand_artist_norm = normalize_phrase_space(&cand_all_segs.join(" "));
+    let target_artist_norm = if target_primary.is_empty() {
+        normalize_phrase_space(&target_featured.join(" "))
+    } else {
+        normalize_phrase_space(&target_all_segs.join(" "))
+    };
+    let cand_artist_norm = if target_primary.is_empty() {
+        normalize_phrase_space(&cand_featured_for_markers.join(" "))
+    } else {
+        normalize_phrase_space(&cand_all_segs.join(" "))
+    };
     for marker in UNWANTED_VARIANT_MARKERS {
         let title_unwanted =
             count_word_phrase(&clean_c_norm, marker) != count_word_phrase(&clean_t_norm, marker);
@@ -2055,8 +2077,9 @@ pub async fn resolve_audio(video: &DiscoverVideo, payload: Value) -> Result<Valu
         return Err(HttpError::new(400, "videoId, artist, or title is required"));
     }
 
+    let active_relay_sig = video.active_home_relay_signature();
     let cache_key = build_audio_cache_key(&video_id, &artist, &title, duration_sec, prefer_webm);
-    if let Some(hit) = lookup_cache(&cache_key, &exclude) {
+    if let Some(hit) = lookup_cache(&cache_key, &exclude, active_relay_sig.as_deref()) {
         return Ok(hit.to_json());
     }
 
@@ -2064,7 +2087,7 @@ pub async fn resolve_audio(video: &DiscoverVideo, payload: Value) -> Result<Valu
     let yt_ok =
         !exclude.contains(&AudioSource::YouTube) && is_source_available(AudioSource::YouTube, now);
     let relay_ok = !exclude.contains(&AudioSource::HomeRelay)
-        && video.is_home_relay_configured()
+        && active_relay_sig.is_some()
         && is_source_available(AudioSource::HomeRelay, now);
 
     let metadata_derived = !is_youtube_video_id(&video_id);
@@ -2102,7 +2125,7 @@ pub async fn resolve_audio(video: &DiscoverVideo, payload: Value) -> Result<Valu
             || resolved_duration_matches(resolved_dur_sec, duration_sec, ytm_exact_punct_title)
         {
             record_success(audio.source);
-            store_cache(&cache_key, &audio);
+            store_cache(&cache_key, &audio, active_relay_sig.as_deref());
             return Ok(audio.to_json());
         }
     }
@@ -3742,6 +3765,65 @@ mod tests {
         assert_eq!(
             pick_best_ytm_video_id(&prefix_duet_root, "", "Bad Blood", 0),
             None
+        );
+        // Single-linked artist with comma ("Tyler, The Creator") must also match featured-only
+        // title requests ("See You Again (feat. Kali Uchis)"), and title-only requests must not
+        // penalize legitimate artist names containing marker words ("Little Mix").
+        let tyler_feat_item = make_ytm_item(
+            "seeYouAg123",
+            "See You Again (feat. Kali Uchis)",
+            "Tyler, The Creator",
+            "3:00",
+        );
+        let tyler_feat_root = serde_json::json!({ "contents": [tyler_feat_item] });
+        assert_eq!(
+            pick_best_ytm_video_id(&tyler_feat_root, "", "See You Again (feat. Kali Uchis)", 0)
+                .map(|m| m.video_id)
+                .as_deref(),
+            Some("seeYouAg123")
+        );
+        assert!(is_strong_track_match(
+            "",
+            "Black Magic",
+            "Little Mix",
+            "Black Magic",
+            211,
+            0,
+        ));
+        assert!(!is_strong_track_match(
+            "",
+            "Black Magic",
+            "Little Mix",
+            "Black Magic (Remix)",
+            211,
+            0,
+        ));
+        // Relay cache entries must bind to the active relay configuration and reject stale entries
+        // when the relay is disabled or changed.
+        let relay_key = "relay-cache-binding-test";
+        let relay_audio = ResolvedAudio {
+            source: AudioSource::HomeRelay,
+            stream_url: "https://relay-a.example/stream".to_owned(),
+            watch_url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ".to_owned(),
+            video_id: "dQw4w9WgXcQ".to_owned(),
+            duration_ms: 212_000,
+            user_agent: String::new(),
+            content_type: "audio/mp4".to_owned(),
+            content_length: None,
+            is_hls: false,
+        };
+        let empty_excl = HashSet::new();
+        store_cache(
+            relay_key,
+            &relay_audio,
+            Some("https://relay-a.example|tokA"),
+        );
+        assert!(
+            lookup_cache(relay_key, &empty_excl, Some("https://relay-a.example|tokA")).is_some()
+        );
+        assert!(lookup_cache(relay_key, &empty_excl, None).is_none());
+        assert!(
+            lookup_cache(relay_key, &empty_excl, Some("https://relay-b.example|tokB")).is_none()
         );
         // Parenthesized guest credits in artist fields (including "(with ...)") must be parsed
         // as featured credits, parenthesized artist credits must strip prefixes symmetrically,
