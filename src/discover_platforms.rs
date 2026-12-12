@@ -889,6 +889,7 @@ async fn try_youtube_player_ladder(
 ) -> Result<(Value, String), HttpError> {
     let mut active_visitor = initial_visitor.to_owned();
     let mut last_err: Option<HttpError> = None;
+    let mut seen_incompatible = false;
 
     for &profile in clients {
         let is_visionos = profile.kind == YtClientKind::VisionOs;
@@ -1018,16 +1019,36 @@ async fn try_youtube_player_ladder(
                 && p_status == "LOGIN_REQUIRED"
                 && reason.to_ascii_lowercase().contains("not a bot")
             {
+                if seen_incompatible {
+                    return Err(HttpError::new(
+                        415,
+                        "No compatible non-WebM YouTube audio format found for this video",
+                    ));
+                }
                 return Err(err);
             }
             last_err = Some(err);
             continue;
         }
         if require_streams && !has_playable_youtube_url(&data, stream_req) {
-            last_err = Some(HttpError::new(
-                502,
-                "No playable stream formats found for this YouTube video",
-            ));
+            // Distinguish caller format incompatibility (e.g. WebM-only reply when preferWebm=false)
+            // from provider failures so incompatible tracks do not trip the shared cooldown.
+            let incompatible_only = stream_req == YoutubeStreamRequirement::AudioNoWebmOrHls
+                && has_playable_youtube_url(&data, YoutubeStreamRequirement::AudioAnyOrHls);
+            if incompatible_only {
+                seen_incompatible = true;
+            }
+            last_err = Some(if incompatible_only {
+                HttpError::new(
+                    415,
+                    "No compatible non-WebM YouTube audio format found for this video",
+                )
+            } else {
+                HttpError::new(
+                    502,
+                    "No playable stream formats found for this YouTube video",
+                )
+            });
             continue;
         }
         if !cpn.is_empty() {
@@ -1045,6 +1066,12 @@ async fn try_youtube_player_ladder(
         return Ok((data, active_visitor));
     }
 
+    if seen_incompatible {
+        return Err(HttpError::new(
+            415,
+            "No compatible non-WebM YouTube audio format found for this video",
+        ));
+    }
     Err(last_err.unwrap_or_else(|| HttpError::new(502, "YouTube player unavailable")))
 }
 
@@ -1134,7 +1161,9 @@ async fn fetch_youtube_innertube_player_inner(
     .await
     {
         Ok(ok) => Ok(ok),
-        Err(first_err) if opts.prefer_seekable && !saved_visitor.is_empty() => {
+        Err(first_err)
+            if first_err.status() != 415 && opts.prefer_seekable && !saved_visitor.is_empty() =>
+        {
             // Hold the fresh visitor in memory only; persist it only if the retry succeeds,
             // otherwise keep the cached visitor and restore the first error.
             if let Some(fresh_visitor) = fetch_youtube_visitor_id(clean_base, allow_private).await {

@@ -291,15 +291,28 @@ fn title_tokens_and_parts(raw: &str) -> (Vec<String>, HashSet<String>) {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     let mut parts = HashSet::new();
-    for tok in cleaned.split(|c: char| !c.is_alphanumeric()) {
-        if tok.is_empty() || TITLE_NOISE.contains(&tok) {
-            continue;
-        }
-        let keep = tok.chars().count() >= 2 || tok.chars().all(char::is_numeric) || !tok.is_ascii();
+    let raw_tokens: Vec<&str> = cleaned
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|tok| !tok.is_empty() && !TITLE_NOISE.contains(tok))
+        .collect();
+    for &tok in &raw_tokens {
+        let is_part = is_part_or_number_token(tok);
+        let keep = tok.chars().count() >= 2
+            || tok.chars().all(char::is_numeric)
+            || !tok.is_ascii()
+            || is_part;
         if keep {
-            if is_part_or_number_token(tok) {
+            if is_part {
                 parts.insert(tok.to_owned());
             }
+            if seen.insert(tok.to_owned()) {
+                out.push(tok.to_owned());
+            }
+        }
+    }
+    if out.is_empty() {
+        // Preserve exact single-letter non-noise titles such as "i" or "U".
+        for &tok in &raw_tokens {
             if seen.insert(tok.to_owned()) {
                 out.push(tok.to_owned());
             }
@@ -834,6 +847,11 @@ async fn resolve_youtube_direct(
             None
         }
         Err(err) => {
+            if err.status() == 415 {
+                // Format incompatibility for this caller (e.g. WebM-only track requested with
+                // preferWebm=false) is not a provider outage; do not trip the shared cooldown.
+                return None;
+            }
             if err.message().to_ascii_lowercase().contains("not a bot") {
                 record_bot_blocked(AudioSource::YouTube);
             } else {
@@ -859,10 +877,10 @@ fn parse_home_relay_audio(
                     .and_then(Value::as_str)
                     .is_some_and(|id| id.eq_ignore_ascii_case("audio"))
             })
-        });
+        })?;
     let stream_url = audio_q
-        .and_then(|q| q.get("streamUrl").and_then(Value::as_str))
-        .or_else(|| data.get("streamUrl").and_then(Value::as_str))
+        .get("streamUrl")
+        .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())?
         .to_owned();
@@ -870,17 +888,24 @@ fn parse_home_relay_audio(
         return None;
     }
     let codec = audio_q
-        .and_then(|q| q.get("codec").and_then(Value::as_str))
-        .or_else(|| data.get("codec").and_then(Value::as_str))
+        .get("codec")
+        .and_then(Value::as_str)
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
-    let is_webm = codec.contains("opus")
-        || codec.contains("webm")
-        || stream_url.to_ascii_lowercase().contains(".webm");
-    if is_webm && !prefer_webm {
+    let content_type = if codec == "opus" || codec == "webm" {
+        if !prefer_webm {
+            return None;
+        }
+        "audio/webm"
+    } else if codec == "aac" || codec == "mp4a" || codec == "m4a" {
+        "audio/mp4"
+    } else if codec == "mp3" {
+        "audio/mpeg"
+    } else {
+        // Require explicit audio codec metadata; never mislabel an unknown/video stream as audio/mp4.
         return None;
-    }
+    };
     let dur_ms = data
         .get("duration")
         .and_then(Value::as_u64)
@@ -893,11 +918,7 @@ fn parse_home_relay_audio(
         video_id: video_id.to_owned(),
         duration_ms: dur_ms,
         user_agent: String::new(),
-        content_type: if is_webm {
-            "audio/webm".to_owned()
-        } else {
-            "audio/mp4".to_owned()
-        },
+        content_type: content_type.to_owned(),
         content_length: None,
         is_hls: false,
     })
@@ -991,7 +1012,7 @@ pub async fn resolve_audio(video: &DiscoverVideo, payload: Value) -> Result<Valu
 
     let resolved_vid = if is_youtube_video_id(&video_id) {
         video_id.clone()
-    } else if yt_ok || relay_ok {
+    } else if yt_ok {
         let cfg = video.config();
         find_ytm_video_id(cfg.allow_private_urls, &artist, &title, duration_sec)
             .await
@@ -1292,6 +1313,39 @@ mod tests {
             261,
             261,
         ));
+        // Distinct Roman numeral parts (V vs X) must not match, and exact single-letter titles work.
+        assert!(!is_strong_track_match(
+            "Bach",
+            "Suite Part V",
+            "Bach",
+            "Suite Part X",
+            200,
+            200,
+        ));
+        assert!(is_strong_track_match(
+            "Bach",
+            "Suite Part V",
+            "Bach",
+            "Suite Part V",
+            200,
+            200,
+        ));
+        assert!(is_strong_track_match(
+            "Kendrick Lamar",
+            "i",
+            "Kendrick Lamar",
+            "i",
+            232,
+            232,
+        ));
+        assert!(!is_strong_track_match(
+            "Kendrick Lamar",
+            "i",
+            "Kendrick Lamar",
+            "u",
+            232,
+            232,
+        ));
     }
 
     #[test]
@@ -1338,6 +1392,43 @@ mod tests {
         )
         .expect("expected aac relay stream");
         assert_eq!(aac_ok.content_type, "audio/mp4");
+
+        // Video-only relay replies or missing audio codec metadata must be rejected, not
+        // mislabeled as audio/mp4.
+        let video_only_reply = json!({
+            "duration": 201,
+            "streamUrl": "https://relay.example/v1/discover/stream/video720",
+            "qualities": [{
+                "id": "720p",
+                "codec": "h264+aac",
+                "streamUrl": "https://relay.example/v1/discover/stream/video720"
+            }]
+        });
+        assert!(
+            parse_home_relay_audio(
+                &video_only_reply,
+                "VQH8ZTgna3Q",
+                "https://www.youtube.com/watch?v=VQH8ZTgna3Q",
+                false
+            )
+            .is_none()
+        );
+        let missing_codec_reply = json!({
+            "duration": 201,
+            "qualities": [{
+                "id": "audio",
+                "streamUrl": "https://relay.example/v1/discover/stream/unknown"
+            }]
+        });
+        assert!(
+            parse_home_relay_audio(
+                &missing_codec_reply,
+                "VQH8ZTgna3Q",
+                "https://www.youtube.com/watch?v=VQH8ZTgna3Q",
+                false
+            )
+            .is_none()
+        );
     }
 
     #[test]
