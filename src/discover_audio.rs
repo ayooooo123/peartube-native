@@ -534,64 +534,6 @@ fn title_tokens_and_parts(raw: &str) -> (Vec<String>, Vec<String>) {
     (out, parts)
 }
 
-fn meaningful_tokens(raw: &str) -> Vec<String> {
-    const STOP: &[&str] = &[
-        "the",
-        "and",
-        "for",
-        "with",
-        "feat",
-        "ft",
-        "featuring",
-        "official",
-        "audio",
-        "video",
-        "music",
-        "lyric",
-        "lyrics",
-        "hd",
-        "hq",
-        "4k",
-        "remaster",
-        "remastered",
-        "version",
-        "explicit",
-        "clean",
-        "topic",
-        "vevo",
-        "records",
-        "album",
-    ];
-    let cleaned = strip_edition_parens(raw).to_lowercase();
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
-    let all_tokens: Vec<&str> = cleaned
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|tok| !tok.is_empty())
-        .collect();
-    for &tok in &all_tokens {
-        if STOP.contains(&tok) {
-            continue;
-        }
-        // Keep all non-stopword alphanumeric tokens (including single-letter tokens such as
-        // "V" in "DJ V") so multi-token artist names never lose distinguishing initials.
-        let owned = tok.to_owned();
-        if seen.insert(owned.clone()) {
-            out.push(owned);
-        }
-    }
-    if out.is_empty() {
-        // Preserve stop-word-only artist names (e.g. "The") so artist verification is never bypassed.
-        for &tok in &all_tokens {
-            let owned = tok.to_owned();
-            if seen.insert(owned.clone()) {
-                out.push(owned);
-            }
-        }
-    }
-    out
-}
-
 fn matches_core_credits(
     cand_segs: &[String],
     core_target_segs: &[String],
@@ -616,16 +558,29 @@ fn matches_core_credits(
     true
 }
 
-fn infer_artist_from_title(cand_title: &str, core_target_segs: &[String]) -> String {
+fn infer_artist_from_title(
+    cand_title: &str,
+    target_artist_id: &str,
+    core_target_segs: &[String],
+) -> String {
     let cleaned_title = strip_edition_parens(cand_title);
+    let side_matches = |side: &str| -> bool {
+        let side_id = normalize_artist_identity(side);
+        if !target_artist_id.is_empty()
+            && (side_id == target_artist_id
+                || strip_trailing_channel_suffixes(&side_id, target_artist_id) == target_artist_id)
+        {
+            return true;
+        }
+        let segs = split_artist_segments(&side.to_lowercase(), false, true);
+        matches_core_credits(&segs, core_target_segs, false)
+    };
     for sep in [" - ", " – ", " — ", " | ", ": "] {
         if let Some((left, right)) = cleaned_title.split_once(sep) {
-            let left_segs = split_artist_segments(&left.to_lowercase(), false, true);
-            if matches_core_credits(&left_segs, core_target_segs, false) {
+            if side_matches(left) {
                 return left.trim().to_owned();
             }
-            let right_segs = split_artist_segments(&right.to_lowercase(), false, true);
-            if matches_core_credits(&right_segs, core_target_segs, false) {
+            if side_matches(right) {
                 return right.trim().to_owned();
             }
         }
@@ -843,41 +798,37 @@ pub fn is_strong_track_match(
     } else {
         &primary_artist
     };
-    let artist_tokens = meaningful_tokens(effective_primary);
     let target_artist_id = normalize_artist_identity(target_artist);
     let core_target = extract_core_artist(target_artist);
     let core_target_segs =
         split_artist_segments(&normalize_artist_identity(core_target), false, true);
-    if !target_artist_id.is_empty() || !core_target_segs.is_empty() {
-        // Verify target artist against the candidate's artist metadata when present.
-        // Require either exact full-artist identity OR every core target credit segment
-        // (before feat./ft./featuring/with) to have an exact normalized match in the
-        // candidate's credit segments. This matches "V & IU" against YouTube Music's
-        // "V, IU" while rejecting "Earth, Wind & Fire (Unofficial Orchestra)" and
-        // "Simon & Garfunkel (Unofficial Orchestra)".
-        let cand_artist_empty = cand_artist.trim().is_empty();
-        let cleaned_title_fallback = if cand_artist_empty {
-            strip_edition_parens(c_title)
-        } else {
-            String::new()
-        };
-        let artist_haystack = if cand_artist_empty {
-            cleaned_title_fallback.as_str()
-        } else {
-            strip_channel_topic_suffix(cand_artist)
-        };
-        let haystack_clean = artist_haystack.to_lowercase();
-        let cand_artist_id = normalize_artist_identity(artist_haystack);
-        let exact_full_artist = !target_artist_id.is_empty()
-            && (cand_artist_id == target_artist_id
-                || strip_trailing_channel_suffixes(&cand_artist_id, &target_artist_id)
-                    == target_artist_id);
-        let cand_segs = split_artist_segments(&haystack_clean, cand_artist_empty, true);
-        let all_core_match = matches_core_credits(&cand_segs, &core_target_segs, false);
-        if !exact_full_artist && !all_core_match {
+    let cand_artist_empty = cand_artist.trim().is_empty();
+    let effective_cand_artist = if cand_artist_empty {
+        let inferred = infer_artist_from_title(c_title, &target_artist_id, &core_target_segs);
+        if (!target_artist_id.is_empty() || !core_target_segs.is_empty()) && inferred.is_empty() {
             return false;
         }
-    }
+        inferred
+    } else {
+        if !target_artist_id.is_empty() || !core_target_segs.is_empty() {
+            // Verify target artist against the candidate's artist metadata.
+            // Require either exact full-artist identity OR every core target credit segment
+            // (before feat./ft./featuring/with) to match distinct candidate credit segments.
+            let artist_haystack = strip_channel_topic_suffix(cand_artist);
+            let haystack_clean = artist_haystack.to_lowercase();
+            let cand_artist_id = normalize_artist_identity(artist_haystack);
+            let exact_full_artist = !target_artist_id.is_empty()
+                && (cand_artist_id == target_artist_id
+                    || strip_trailing_channel_suffixes(&cand_artist_id, &target_artist_id)
+                        == target_artist_id);
+            let cand_segs = split_artist_segments(&haystack_clean, false, true);
+            let all_core_match = matches_core_credits(&cand_segs, &core_target_segs, false);
+            if !exact_full_artist && !all_core_match {
+                return false;
+            }
+        }
+        cand_artist_low.clone()
+    };
 
     // Strip an artist prefix from both target and candidate titles BEFORE checking variant
     // markers so an artist name containing a marker word (e.g. "Little Mix - Black Magic" or
@@ -893,11 +844,6 @@ pub fn is_strong_track_match(
     let stripped_t_norm = normalize_phrase_space(&stripped_t_title);
     let stripped_c_norm = normalize_phrase_space(&stripped_c_title);
     let target_artist_norm = normalize_phrase_space(&target_artist_low);
-    let effective_cand_artist = if cand_artist.trim().is_empty() {
-        infer_artist_from_title(c_title, &core_target_segs)
-    } else {
-        cand_artist_low.clone()
-    };
     let cand_artist_norm = normalize_phrase_space(&effective_cand_artist);
     for marker in UNWANTED_VARIANT_MARKERS {
         let title_unwanted = count_word_phrase(&stripped_c_norm, marker)
@@ -911,7 +857,7 @@ pub fn is_strong_track_match(
 
     // 2. Symmetric title verification against candidate title ONLY.
     // Require any meaningful parenthetical qualifiers remaining after allowlisted edition
-    // cleanup (e.g. "(Official Piano Version)", "(Part II)") to match before token tolerance.
+    // cleanup (e.g. "(Official Piano Version)", "(Part II)") to match before token comparison.
     if remaining_paren_qualifiers(&stripped_t_title)
         != remaining_paren_qualifiers(&stripped_c_title)
     {
@@ -922,17 +868,8 @@ pub fn is_strong_track_match(
         return false;
     }
     let (cand_t_tokens_vec, raw_cand_parts) = title_tokens_and_parts(&stripped_c_title);
-    let artist_tok_set: HashSet<&str> = artist_tokens.iter().map(String::as_str).collect();
     let target_set: HashSet<&str> = target_t_tokens.iter().map(String::as_str).collect();
-    let cand_parts_set: HashSet<&str> = raw_cand_parts.iter().map(String::as_str).collect();
-    let cand_t_tokens: HashSet<String> = cand_t_tokens_vec
-        .into_iter()
-        .filter(|t| {
-            target_set.contains(t.as_str())
-                || cand_parts_set.contains(t.as_str())
-                || !artist_tok_set.contains(t.as_str())
-        })
-        .collect();
+    let cand_t_tokens: HashSet<String> = cand_t_tokens_vec.into_iter().collect();
     if cand_t_tokens.is_empty() {
         return false;
     }
@@ -2327,10 +2264,26 @@ mod tests {
             320,
         ));
         assert!(!is_strong_track_match(
+            "Daft Punk",
+            "One More Time",
+            "Daft Punk",
+            "One More Time - Punk Version",
+            320,
+            320,
+        ));
+        assert!(!is_strong_track_match(
             "Years & Years",
             "King",
             "Years",
             "King",
+            215,
+            215,
+        ));
+        assert!(!is_strong_track_match(
+            "Years & Years",
+            "King",
+            "",
+            "Years - King - Years",
             215,
             215,
         ));
