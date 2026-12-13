@@ -1303,10 +1303,12 @@ impl Relay {
     }
 
     fn saved_sources(&self) -> Value {
-        let mut list: Vec<Value> = std::fs::read_to_string(self.0.storage.join("sources.json"))
-            .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default();
+        let mut list = read_relay_json(
+            &self.0.storage.join("sources.json"),
+            "sources.json",
+            Vec::new,
+            json_array,
+        );
         if let Some(extra) = self.0.env.get("PEARTUBE_SOURCES") {
             list.extend(
                 extra
@@ -1453,11 +1455,8 @@ impl Relay {
     /// `state.onSourcesChanged`: keep followed sources across restarts, then reconcile the directory.
     fn save_sources(&self, list: Vec<crate::node::api::Source>) {
         let keep = crate::app::followed_sources(&list);
-        if let Err(error) = write_private(
-            &self.0.storage.join("sources.json"),
-            &serde_json::to_string(&keep).unwrap_or_else(|_| "[]".into()),
-        ) {
-            log("sources save failed", json!({ "error": error.to_string() }));
+        if let Err(error) = write_relay_json(&self.0.storage.join("sources.json"), &keep) {
+            log("sources save failed", json!({ "error": error }));
         }
         let relay = self.clone();
         tokio::spawn(async move {
@@ -1477,15 +1476,21 @@ impl Relay {
         list: &[crate::node::api::Source],
     ) -> Result<(), String> {
         let file = self.0.storage.join("directory.json");
-        let mut auto: Option<Vec<String>> = std::fs::read_to_string(&file)
-            .ok()
-            .and_then(|text| serde_json::from_str(&text).ok());
-        let save = |auto: &Vec<String>| {
-            write_private(
-                &file,
-                &serde_json::to_string(auto).unwrap_or_else(|_| "[]".into()),
-            )
-        };
+        let mut auto: Option<Vec<String>> = read_relay_json(
+            &file,
+            "directory.json",
+            || None,
+            |bytes| {
+                json_array(bytes).map(|list| {
+                    Some(
+                        list.into_iter()
+                            .filter_map(|key| key.as_str().map(str::to_owned))
+                            .collect(),
+                    )
+                })
+            },
+        );
+        let save = |auto: &Vec<String>| write_relay_json(&file, auto);
         let published: Vec<String> = node
             .published_sources()
             .await
@@ -1495,7 +1500,7 @@ impl Relay {
             .collect();
         if !js_truthy(&self.cfg("directory").await) {
             let Some(mut listed) = auto else {
-                save(&Vec::new()).map_err(|e| e.to_string())?;
+                save(&Vec::new())?;
                 return Ok(());
             };
             while let Some(key) = listed.first().cloned() {
@@ -1505,7 +1510,7 @@ impl Relay {
                         .map_err(|e| e.to_string())?;
                 }
                 listed.remove(0);
-                save(&listed).map_err(|e| e.to_string())?;
+                save(&listed)?;
             }
             return Ok(());
         }
@@ -1516,7 +1521,7 @@ impl Relay {
                 .map(|s| s.key.clone())
                 .collect()
         });
-        save(listed).map_err(|e| e.to_string())?;
+        save(listed)?;
         for source in list {
             if source.primary || published.contains(&source.key) {
                 continue;
@@ -1530,7 +1535,7 @@ impl Relay {
                 .await
                 .map_err(|e| e.to_string())?;
             listed.push(source.key.clone());
-            save(listed).map_err(|e| e.to_string())?;
+            save(listed)?;
         }
         Ok(())
     }
@@ -2496,39 +2501,83 @@ fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     builder.create(dir)
 }
 
-/// A 0600 temp file renamed over `path`, as the JS relay writes its state files.
-fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
-    let tmp = path.with_extension("json.tmp");
-    {
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        std::io::Write::write_all(&mut options.open(&tmp)?, text.as_bytes())?;
+/// `readRelayJson`: a relay state file through the durable quarantine. A corrupt file is moved
+/// aside and later writes to it refuse; the failure is logged and the relay starts with the default.
+fn read_relay_json<T>(
+    path: &Path,
+    label: &str,
+    on_missing: impl Fn() -> T,
+    parse: impl FnOnce(&[u8]) -> Result<T, String>,
+) -> T {
+    crate::external::store::load_json_state(path, &on_missing, parse).unwrap_or_else(|error| {
+        log(
+            &format!("{label} load failed"),
+            json!({ "error": error.message() }),
+        );
+        on_missing()
+    })
+}
+
+/// The `Array.isArray` check the relay applies to its list files.
+fn json_array(bytes: &[u8]) -> Result<Vec<Value>, String> {
+    match serde_json::from_slice::<Value>(bytes) {
+        Ok(Value::Array(list)) => Ok(list),
+        Ok(_) => Err("State file failed schema validation".to_owned()),
+        Err(err) => Err(err.to_string()),
     }
-    std::fs::rename(tmp, path)
+}
+
+/// `writeJsonState(file, value, { mode: 0o600, spaces: 0 })`: durable, and refused while the file
+/// is quarantined.
+fn write_relay_json<T: serde::Serialize + ?Sized>(path: &Path, value: &T) -> Result<(), String> {
+    let mut bytes = serde_json::to_vec(value).map_err(|e| e.to_string())?;
+    bytes.push(b'\n');
+    crate::external::store::write_json_state(path, &bytes).map_err(|e| e.message())
 }
 
 /// Persistent swarm key seed for a relay (`<storage>/swarm-key.json`, mode 0600, matching
 /// `relayKeyPair(storage)` in `src/settings.js`). Keeping one peer identity across restarts and
 /// in-process reopens lets followers reconnect to the same key immediately.
+///
+/// A corrupt or invalid seed file is moved aside (the old seed stays recoverable from the
+/// `.corrupt-*` backup) and a new seed is written. A file that cannot be read fails the start.
 fn relay_key_pair_seed(storage: &Path) -> Result<String, String> {
+    use crate::external::store::{clear_state_file_block, load_json_state, write_json_state};
     let path = storage.join("swarm-key.json");
-    if let Ok(text) = std::fs::read_to_string(&path)
-        && let Ok(parsed) = serde_json::from_str::<Value>(&text)
-        && let Some(seed) = parsed.get("seed").and_then(Value::as_str)
-    {
-        let lower = seed.to_lowercase();
-        if crate::protocol::is_hex64(&lower) {
-            return Ok(lower);
+    let saved = load_json_state(
+        &path,
+        || None,
+        |bytes| {
+            let seed = serde_json::from_slice::<Value>(bytes)
+                .map_err(|err| err.to_string())?
+                .get("seed")
+                .and_then(Value::as_str)
+                .map(str::to_lowercase)
+                .filter(|seed| crate::protocol::is_hex64(seed));
+            seed.map(Some)
+                .ok_or_else(|| "State file failed schema validation".to_owned())
+        },
+    );
+    match saved {
+        Ok(Some(seed)) => return Ok(seed),
+        Ok(None) => {}
+        Err(error) if error.quarantine_path(&path).is_some() => {
+            eprintln!(
+                "swarm-key.json quarantined and regenerated: {}",
+                error.message()
+            );
+            clear_state_file_block(&path);
         }
+        Err(error) => return Err(format!("swarm-key.json: {}", error.message())),
     }
     let mut bytes = [0u8; 32];
     rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut bytes);
     let seed = crate::protocol::hex_encode(&bytes);
-    let text = serde_json::to_string_pretty(&json!({ "seed": seed }))
+    let mut text = serde_json::to_string_pretty(&json!({ "seed": seed }))
         .map_err(|e| format!("swarm-key.json: {e}"))?;
-    write_private(&path, &text).map_err(|e| format!("swarm-key.json: {e}"))?;
+    text.push('\n');
+    write_json_state(&path, text.as_bytes())
+        .map_err(|e| format!("swarm-key.json: {}", e.message()))?;
     Ok(seed)
 }
 
@@ -2630,10 +2679,38 @@ mod tests {
         let second = relay_key_pair_seed(storage.path()).expect("second seed");
         assert_eq!(first, second, "seed must persist across restarts");
 
-        std::fs::write(storage.path().join("swarm-key.json"), "{broken").expect("corrupt write");
+        let path = storage.path().join("swarm-key.json");
+        std::fs::write(&path, "{broken").expect("corrupt write");
         let recovered = relay_key_pair_seed(storage.path()).expect("recovered seed");
         assert!(crate::protocol::is_hex64(&recovered));
         assert_ne!(first, recovered);
+        let backup = crate::external::store::find_quarantine_backup(&path)
+            .expect("scan")
+            .expect("the old seed file is kept aside");
+        assert_eq!(std::fs::read(backup).expect("backup"), b"{broken");
+        assert_eq!(
+            relay_key_pair_seed(storage.path()).expect("third seed"),
+            recovered,
+            "the regenerated seed persists"
+        );
+    }
+
+    #[test]
+    fn a_corrupt_sources_file_is_kept_and_never_overwritten() {
+        let storage = tempfile::tempdir().expect("temp storage");
+        let path = storage.path().join("sources.json");
+        std::fs::write(&path, b"[\"aa").expect("corrupt write");
+        let list = read_relay_json(&path, "sources.json", Vec::new, json_array);
+        assert!(list.is_empty());
+        let backup = crate::external::store::find_quarantine_backup(&path)
+            .expect("scan")
+            .expect("the followed sources are kept aside");
+        assert_eq!(std::fs::read(backup).expect("backup"), b"[\"aa");
+        assert!(
+            write_relay_json(&path, &["bb".repeat(32)]).is_err(),
+            "a save must not replace the quarantined list"
+        );
+        assert!(!path.exists());
     }
 
     #[test]

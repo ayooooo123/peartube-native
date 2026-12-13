@@ -1075,6 +1075,35 @@ fn unblock_path(path: &Path) {
     blocked_paths().remove(path);
 }
 
+/// `explicitlyCleared`: paths whose block a recovery path cleared on purpose. A missing file is then
+/// a first run again, even with a `.corrupt-*` backup beside it, until the next load or write.
+static CLEARED: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+
+fn cleared_paths() -> std::sync::MutexGuard<'static, HashSet<PathBuf>> {
+    CLEARED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// A failed load: writes refuse, and an earlier explicit clear no longer applies.
+fn fail_path(path: &Path) {
+    cleared_paths().remove(path);
+    block_path(path);
+}
+
+/// A good load or write: the path is recovered.
+fn recover_path(path: &Path) {
+    cleared_paths().remove(path);
+    unblock_path(path);
+}
+
+/// `clearStateFileBlock`: lets a recovery path (a derived cache, a regenerated key) write `path`
+/// again after its corrupt bytes were moved aside.
+pub(crate) fn clear_state_file_block(path: &Path) {
+    unblock_path(path);
+    cleared_paths().insert(path.to_path_buf());
+}
+
 /// Identity of the exact file that failed validation (device + inode on Unix), captured before
 /// parsing. Compared after the quarantine rename to prove the same file was moved.
 #[derive(Debug, Clone, Copy)]
@@ -1147,6 +1176,19 @@ impl StateReadError {
         Self::Unreadable { source }
     }
 
+    /// The backup that holds the bytes of `path` (the app's `quarantinePath`), when the bytes were
+    /// moved aside. `None` when the file stayed in place or no backup exists.
+    pub(crate) fn quarantine_path(&self, path: &Path) -> Option<&Path> {
+        match self {
+            Self::Corrupt {
+                backup: Some(backup),
+                ..
+            } => Some(backup),
+            Self::Quarantined { backup } if backup != path => Some(backup),
+            _ => None,
+        }
+    }
+
     /// Human-readable message, mirroring the app's `StateFileError`.
     pub(crate) fn message(&self) -> String {
         match self {
@@ -1217,6 +1259,10 @@ pub(crate) fn read_state_bytes(path: &Path) -> Result<StateRead, StateReadError>
     let mut file = match fs::File::open(path) {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if cleared_paths().contains(path) {
+                unblock_path(path);
+                return Ok(StateRead::Missing);
+            }
             return match find_quarantine_backup(path)? {
                 Some(backup) => {
                     block_path(path);
@@ -1229,19 +1275,19 @@ pub(crate) fn read_state_bytes(path: &Path) -> Result<StateRead, StateReadError>
             };
         }
         Err(e) => {
-            block_path(path);
+            fail_path(path);
             return Err(StateReadError::unreadable(e));
         }
     };
     let meta = match file.metadata() {
         Ok(meta) => meta,
         Err(e) => {
-            block_path(path);
+            fail_path(path);
             return Err(StateReadError::unreadable(e));
         }
     };
     if meta.is_dir() {
-        block_path(path);
+        fail_path(path);
         return Err(StateReadError::unreadable(std::io::Error::new(
             std::io::ErrorKind::IsADirectory,
             "state file path is a directory",
@@ -1249,7 +1295,7 @@ pub(crate) fn read_state_bytes(path: &Path) -> Result<StateRead, StateReadError>
     }
     let mut bytes = Vec::with_capacity(meta.len().min(1 << 20) as usize);
     if let Err(e) = file.read_to_end(&mut bytes) {
-        block_path(path);
+        fail_path(path);
         return Err(StateReadError::unreadable(e));
     }
     Ok(StateRead::Loaded {
@@ -1270,13 +1316,13 @@ pub(crate) fn load_json_state<T>(
         StateRead::Missing => Ok(on_missing()),
         StateRead::Loaded { bytes, identity } => match parse(&bytes) {
             Ok(value) => {
-                unblock_path(path);
+                recover_path(path);
                 Ok(value)
             }
             Err(message) => {
                 // The app records the write block before quarantining, so even a quarantine that
                 // cannot move the file still refuses every later write to it.
-                block_path(path);
+                fail_path(path);
                 let backup = match quarantine_state_file(path, &identity, &bytes) {
                     Ok(backup) => backup,
                     Err(StateReadError::Corrupt {
@@ -1496,13 +1542,18 @@ pub(crate) fn guard_state_write(path: &Path) -> Result<(), StateReadError> {
                 }
             }
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => match find_quarantine_backup(path)? {
-            Some(backup) => {
-                block_path(path);
-                Err(StateReadError::Quarantined { backup })
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if cleared_paths().contains(path) {
+                return Ok(());
             }
-            None => Ok(()),
-        },
+            match find_quarantine_backup(path)? {
+                Some(backup) => {
+                    block_path(path);
+                    Err(StateReadError::Quarantined { backup })
+                }
+                None => Ok(()),
+            }
+        }
         Err(e) => {
             block_path(path);
             Err(StateReadError::unreadable(e))
@@ -1514,6 +1565,18 @@ pub(crate) fn guard_state_write(path: &Path) -> Result<(), StateReadError> {
 /// refusing when the path is quarantined or its current target is unreadable. The caller appends
 /// the trailing newline that `writeJsonState` always adds.
 pub(crate) fn write_json_state(path: &Path, bytes: &[u8]) -> Result<(), StateReadError> {
+    write_json_state_mode(path, bytes, Some(0o600))
+}
+
+/// `writeJsonState` with the app's `mode` option: `None` creates the file with mode 0666 less the
+/// umask, as the app does when it passes no mode.
+pub(crate) fn write_json_state_mode(
+    path: &Path,
+    bytes: &[u8],
+    mode: Option<u32>,
+) -> Result<(), StateReadError> {
+    #[cfg(not(unix))]
+    let _ = mode;
     guard_state_write(path)?;
     let parent = path
         .parent()
@@ -1531,18 +1594,18 @@ pub(crate) fn write_json_state(path: &Path, bytes: &[u8]) -> Result<(), StateRea
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
+            options.mode(mode.unwrap_or(0o666));
         }
         let mut handle = options.open(&tmp)?;
         handle.write_all(bytes)?;
         handle.sync_all()?;
         drop(handle);
         #[cfg(unix)]
-        {
+        if let Some(mode) = mode {
             use std::os::unix::fs::PermissionsExt;
             ignore_non_posix_chmod_error(fs::set_permissions(
                 &tmp,
-                fs::Permissions::from_mode(0o600),
+                fs::Permissions::from_mode(mode),
             ))?;
         }
         fs::rename(&tmp, path)?;
@@ -1553,7 +1616,7 @@ pub(crate) fn write_json_state(path: &Path, bytes: &[u8]) -> Result<(), StateRea
         fs::remove_file(&tmp).ok();
         return Err(StateReadError::unreadable(e));
     }
-    unblock_path(path);
+    recover_path(path);
     Ok(())
 }
 

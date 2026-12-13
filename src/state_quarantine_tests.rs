@@ -184,3 +184,94 @@ fn tombstones_keep_valid_pairs_among_legacy_rows() {
     assert!(reopened.has("card/tt1", |_| true));
     assert!(reopened.has("detail/tt2", |_| true));
 }
+
+/// `clearStateFileBlock`: a cleared path writes past its `.corrupt-*` backup, and reads as a first
+/// run while missing; the next good write ends the clear, so a new corruption blocks again.
+#[test]
+fn a_cleared_block_lets_a_recovery_path_write_again() {
+    use crate::external::store::{clear_state_file_block, load_json_state, write_json_state};
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("derived.json");
+    fs::write(&path, b"{").expect("corrupt");
+    let parse = |bytes: &[u8]| {
+        serde_json::from_slice::<serde_json::Value>(bytes)
+            .map(Some)
+            .map_err(|err| err.to_string())
+    };
+    let error = load_json_state(&path, || None, parse).expect_err("corrupt");
+    assert!(error.quarantine_path(&path).is_some());
+    assert!(write_json_state(&path, b"{}\n").is_err(), "blocked");
+
+    clear_state_file_block(&path);
+    assert_eq!(
+        load_json_state(&path, || None, parse).expect("first run"),
+        None
+    );
+    write_json_state(&path, b"{}\n").expect("the recovery path writes");
+
+    fs::remove_file(&path).expect("remove");
+    assert!(
+        load_json_state(&path, || None, parse).is_err(),
+        "after a good write the backup blocks a missing file again"
+    );
+}
+
+#[test]
+fn a_corrupt_mirrored_list_is_kept_and_never_overwritten() {
+    use crate::providers::staging::{MIRRORED_LIST, note_mirrored};
+    let dir = tempfile::tempdir().expect("tempdir");
+    let list = dir.path().join(MIRRORED_LIST);
+    fs::write(&list, b"[\"01 - A.flac\",").expect("corrupt");
+    note_mirrored(dir.path(), &["02 - B.flac".to_owned()]).expect_err("refused");
+    assert!(
+        !list.exists(),
+        "the list is not rewritten without its old names"
+    );
+    let backup = find_quarantine_backup(&list)
+        .expect("scan")
+        .expect("backup");
+    assert_eq!(fs::read(backup).expect("backup"), b"[\"01 - A.flac\",");
+
+    let fresh = tempfile::tempdir().expect("tempdir");
+    note_mirrored(fresh.path(), &["01 - A.flac".to_owned()]).expect("first");
+    note_mirrored(
+        fresh.path(),
+        &["01 - A.flac".to_owned(), "02 - B.flac".to_owned()],
+    )
+    .expect("second");
+    assert_eq!(
+        fs::read(fresh.path().join(MIRRORED_LIST)).expect("list"),
+        b"[\"01 - A.flac\",\"02 - B.flac\"]\n"
+    );
+}
+
+#[test]
+fn a_corrupt_meta_channel_file_keeps_the_owned_key() {
+    use crate::node::meta_helpers::{PersistedMetaChannel, load_meta_channel, save_meta_channel};
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("meta-channel.json");
+    fs::write(&path, b"[]").expect("wrong shape");
+    assert!(load_meta_channel(dir.path()).is_none());
+    let backup = find_quarantine_backup(&path)
+        .expect("scan")
+        .expect("backup");
+    assert_eq!(fs::read(backup).expect("backup"), b"[]");
+    let replacement = PersistedMetaChannel {
+        key: "cc".repeat(32),
+        alias: "Local Relay".to_owned(),
+        writer_key: String::new(),
+    };
+    assert!(
+        save_meta_channel(dir.path(), &replacement).is_err(),
+        "a new channel must not replace the quarantined key"
+    );
+
+    let fresh = tempfile::tempdir().expect("tempdir");
+    fs::write(fresh.path().join("meta-channel.json"), b"{}").expect("no key");
+    assert!(load_meta_channel(fresh.path()).is_none());
+    save_meta_channel(fresh.path(), &replacement).expect("an object without a key is no channel");
+    assert_eq!(
+        load_meta_channel(fresh.path()).expect("saved").key,
+        "cc".repeat(32)
+    );
+}
