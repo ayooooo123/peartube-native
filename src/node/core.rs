@@ -4170,6 +4170,136 @@ mod tests {
         dest.close().await.unwrap();
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn guest_file_ownership_requires_an_isolated_store() {
+        use crate::node::migrate::{GuestViews, migrate, with_verified_guest};
+
+        let root = tempfile::tempdir().unwrap();
+        let mut approved = Vec::new();
+        for case in [
+            "clean",
+            "ordinary",
+            "late",
+            "nested",
+            "busy",
+            "db-file",
+            "fake-receipt",
+        ] {
+            let dir = root.path().join(case);
+            let src = dir.join("guest");
+            let open = |path: PathBuf, guest: bool| {
+                create_node(json!({
+                    "storage":path, "guest":guest, "worklet":true, "streamServer":false,
+                    "bootstrap":["127.0.0.1:9"], "lanDiscovery":false
+                }))
+            };
+            let guest = open(src.clone(), true).await.unwrap();
+            guest
+                .publish(
+                    PutMeta {
+                        id: "imdb:tt1234589".into(),
+                        title: "Guest clip".into(),
+                        private_entry: None,
+                        epoch: None,
+                        store: None,
+                        expected_size: None,
+                        extra: Map::new(),
+                    },
+                    NodeSource::bytes(b"guest media"),
+                )
+                .await
+                .unwrap();
+            guest.close().await.unwrap();
+
+            let account = src.join("account-store");
+            assert!(!account.exists());
+            let extra = match case {
+                "nested" => account.join("db/only-copy"),
+                "db-file" => src.join("corestore/db/only-copy"),
+                "fake-receipt" => src.join(".migrated-to-0123456789abcdef"),
+                _ => src.join("only-copy"),
+            };
+            if case == "nested" {
+                std::fs::create_dir_all(extra.parent().unwrap()).unwrap();
+            }
+            if matches!(case, "ordinary" | "nested" | "db-file" | "fake-receipt") {
+                std::fs::write(&extra, b"original").unwrap();
+            }
+            let writer = (case == "busy").then(|| Corestore::open(&account).unwrap());
+            if writer.is_some() {
+                assert!(Corestore::open(&account).is_err());
+            }
+            let dest = open(dir.join("dest"), false).await.unwrap();
+            let views = GuestViews::default();
+            let result = migrate(
+                dest.inner.clone(),
+                MigrateOptions {
+                    legacy_dirs: vec![src.display().to_string()],
+                    ..Default::default()
+                },
+                Some(views.clone()),
+            )
+            .await
+            .unwrap();
+            assert_eq!(result.copied, 1, "{case}");
+            assert!(result.dirs[0].complete, "{case}");
+            if matches!(case, "late" | "nested") {
+                std::fs::write(&extra, b"changed!").unwrap();
+            }
+            let mut called = false;
+            let allowed = with_verified_guest(&dest.inner, &src, &result, &views, || {
+                called = true;
+                true
+            })
+            .await;
+            assert_eq!(allowed, called);
+            if called {
+                approved.push(case);
+            }
+            if let Some(writer) = writer {
+                writer.close().await;
+            } else if case != "nested" {
+                assert!(!account.exists());
+            }
+            if !matches!(case, "clean" | "busy") {
+                let expected = if matches!(case, "late" | "nested") {
+                    b"changed!"
+                } else {
+                    b"original"
+                };
+                assert_eq!(std::fs::read(extra).unwrap(), expected);
+            }
+            dest.close().await.unwrap();
+        }
+        assert_eq!(approved, ["clean"]);
+    }
+
+    #[tokio::test]
+    async fn guest_scan_does_not_initialize_a_missing_database() {
+        let root = tempfile::tempdir().unwrap();
+        let src = root.path().join("guest");
+        let store = src.join("corestore");
+        std::fs::create_dir_all(&store).unwrap();
+        let dest = create_node(json!({
+            "storage":root.path().join("dest"), "worklet":true, "streamServer":false,
+            "bootstrap":["127.0.0.1:9"], "lanDiscovery":false
+        }))
+        .await
+        .unwrap();
+        let result = crate::node::migrate::migrate(
+            dest.inner.clone(),
+            MigrateOptions {
+                legacy_dirs: vec![src.display().to_string()],
+                ..Default::default()
+            },
+            Some(crate::node::migrate::GuestViews::default()),
+        )
+        .await;
+        assert!(!result.unwrap().dirs[0].complete);
+        assert!(!store.join("db").exists());
+        dest.close().await.unwrap();
+    }
+
     #[tokio::test]
     async fn primary_catalog_cache_tracks_applied_heads() {
         let dir = tempfile::tempdir().unwrap();

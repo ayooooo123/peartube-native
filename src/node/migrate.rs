@@ -850,6 +850,14 @@ fn holds_primary(store: &Corestore, channel: &Channel) -> Result<bool, String> {
 }
 
 fn open_legacy(shared: &Shared, path: &Path) -> Result<Corestore, String> {
+    // A writable open initializes an empty database when CURRENT is missing.
+    if !path
+        .join("db/CURRENT")
+        .symlink_metadata()
+        .is_ok_and(|m| m.is_file())
+    {
+        return Err(format!("missing legacy database at {}", path.display()));
+    }
     Corestore::open_with_options(
         path,
         hypercore::storage::StoreOptions {
@@ -882,12 +890,19 @@ async fn migrate_legacy_dir(
         return Ok(LegacyDirReport::default());
     }
     let owner = legacy_owner(legacy_dir, &primary, shared)?;
-    if owner == LegacyOwner::Unknown {
+    if owner == LegacyOwner::Unknown
+        || cs_dir
+            .read_dir()
+            .is_ok_and(|mut entries| entries.next().is_none())
+    {
         return Ok(LegacyDirReport::default());
     }
     // Keep both directory identities alive until the final decision. A store
     // replaced by a clone may have exactly the same guest key and view.
     let dirs = views.and_then(|_| {
+        if !isolated_guest_layout(legacy_dir) {
+            return None;
+        }
         Some((
             std::fs::File::open(legacy_dir).ok()?,
             std::fs::File::open(&cs_dir).ok()?,
@@ -1069,6 +1084,66 @@ fn durable_copy(shared: &Shared, op: &Value) -> bool {
     remaining == 0 && hex_encode(&hash.finalize()) == entry.sha256
 }
 
+// A guest scan proves nothing about a separate account store or other files.
+// A guest can have migrated to several destinations. Recognize their receipts
+// as metadata, never as authority for the current decision.
+fn guest_receipt(path: &Path) -> Option<()> {
+    let prefix = path.file_name()?.to_str()?.strip_prefix(".migrated-to-")?;
+    if prefix.len() != 16 || path.symlink_metadata().ok()?.len() > 1024 {
+        return None;
+    }
+    let data: Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    let to = data["to"].as_str()?;
+    (data.as_object()?.len() == 6
+        && data["version"] == 2
+        && parse_hex32(to).is_some()
+        && to.starts_with(prefix)
+        && data["at"].is_u64()
+        && data["copied"].is_u64()
+        && data["locked"].is_u64()
+        && data["holdsActive"].is_boolean())
+    .then_some(())
+}
+
+fn isolated_guest_layout(dir: &Path) -> bool {
+    fn database_file(name: &str) -> bool {
+        let numbered = |n: &str| n.len() >= 6 && n.bytes().all(|b| b.is_ascii_digit());
+        matches!(name, "CURRENT" | "IDENTITY" | "LOCK")
+            || name.strip_prefix("MANIFEST-").is_some_and(numbered)
+            || name
+                .split_once('.')
+                .is_some_and(|(n, ext)| numbered(n) && matches!(ext, "log" | "sst" | "blob"))
+    }
+
+    let store = dir.join("corestore");
+    let db = store.join("db");
+    for path in [dir, &store, &db] {
+        if !path.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            return false;
+        }
+        let Ok(entries) = path.read_dir() else {
+            return false;
+        };
+        for (index, entry) in entries.enumerate() {
+            let Ok(entry) = entry else { return false };
+            if index >= 4096 {
+                return false;
+            }
+            let child = entry.path();
+            if child == store || child == db {
+                continue;
+            }
+            if !entry.file_type().is_ok_and(|kind| kind.is_file())
+                || !((path == dir && guest_receipt(&child).is_some())
+                    || (path == db && entry.file_name().to_str().is_some_and(database_file)))
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 pub(super) async fn with_verified_guest(
     shared: &Shared,
     dir: &Path,
@@ -1104,7 +1179,7 @@ pub(super) async fn with_verified_guest(
         )
     };
     let path = dir.join("corestore");
-    if !guest() || !view.same_dirs(dir) {
+    if !guest() || !view.same_dirs(dir) || !isolated_guest_layout(dir) {
         return false;
     }
     let destinations: HashMap<_, _> = channel
@@ -1141,6 +1216,7 @@ pub(super) async fn with_verified_guest(
         && guest()
         && read_migration_marker(&marker, &primary) == Some((0, false))
         && view.same_dirs(dir)
+        && isolated_guest_layout(dir)
         && action();
     store.close().await;
     done
