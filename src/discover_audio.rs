@@ -237,10 +237,28 @@ fn url_encode_component(raw: &str) -> String {
     out
 }
 
+/// Words that mark a remix or rework of a song. A candidate with one of them is rejected unless
+/// the target names it too, and a bracket group with one of them is never stripped as noise.
+const REMIX_MARKERS: &[&str] = &[
+    "remix", "remixes", "remixed", "rmx", "rework", "reworked", "re-edit", "bootleg", "vip mix",
+    "dub mix",
+];
+
 fn strip_edition_parens(raw: &str) -> String {
     const NOISE: &[&str] = &[
-        "official", "audio", "video", "lyric", "remaster", "explicit", "clean", "hd", "hq", "4k",
-        "feat", "ft.",
+        "official",
+        "audio",
+        "video",
+        "lyric",
+        "remaster",
+        "explicit",
+        "clean",
+        "hd",
+        "hq",
+        "4k",
+        "feat",
+        "ft.",
+        "original mix",
     ];
     let mut out = String::with_capacity(raw.len());
     let chars: Vec<char> = raw.chars().collect();
@@ -252,7 +270,9 @@ fn strip_edition_parens(raw: &str) -> String {
             if let Some(rel_end) = chars[i + 1..].iter().position(|&c| c == close) {
                 let inner: String = chars[i + 1..i + 1 + rel_end].iter().collect();
                 let low = inner.to_ascii_lowercase();
-                if NOISE.iter().any(|k| low.contains(k)) {
+                // "(Clean Bandit Remix)" or "(Official Remix)" names a remix, not an edition.
+                let names_remix = REMIX_MARKERS.iter().any(|m| contains_word_phrase(&low, m));
+                if !names_remix && NOISE.iter().any(|k| low.contains(k)) {
                     out.push(' ');
                     i += rel_end + 2;
                     continue;
@@ -513,8 +533,6 @@ pub fn is_strong_track_match_strict(
         "8-bit",
         "8 bit",
         "lullaby",
-        "remix",
-        "remixes",
         "mashup",
         "medley",
         "parody",
@@ -571,7 +589,7 @@ pub fn is_strong_track_match_strict(
     let target_low =
         format!("{} {}", target_artist.trim(), target_title.trim()).to_ascii_lowercase();
     let cand_low = format!("{} {}", cand_artist.trim(), c_title).to_ascii_lowercase();
-    for marker in UNWANTED {
+    for marker in UNWANTED.iter().chain(REMIX_MARKERS) {
         if contains_word_phrase(&cand_low, marker) && !contains_word_phrase(&target_low, marker) {
             return false;
         }
@@ -584,6 +602,15 @@ pub fn is_strong_track_match_strict(
     } else {
         &primary_artist
     });
+    // A strict source states its artist. With no Latin tokens to compare (an empty or non-Latin
+    // name), require the same name instead of skipping the artist check.
+    if strict_artist_field
+        && artist_tokens.is_empty()
+        && (primary_artist.is_empty()
+            || cand_artist.trim().to_lowercase() != primary_artist.to_lowercase())
+    {
+        return false;
+    }
     if !artist_tokens.is_empty() {
         if strict_artist_field {
             let cand_artist_toks: HashSet<String> =
@@ -885,6 +912,13 @@ fn parse_bandcamp_tralbum_stream(
             .and_then(Value::as_str)
             .unwrap_or("")
             .trim();
+        // Split releases and compilations name each track's own artist; it wins over the album's.
+        let track_artist = item
+            .get("artist")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(artist_name);
         let dur_sec = item
             .get("duration")
             .and_then(Value::as_f64)
@@ -905,7 +939,7 @@ fn parse_bandcamp_tralbum_stream(
         if !is_strong_track_match_strict(
             target_artist,
             target_title,
-            artist_name,
+            track_artist,
             title,
             dur_sec,
             expected_duration_sec,
@@ -989,6 +1023,73 @@ async fn resolve_bandcamp(
 
     let root: Value = serde_json::from_slice(&res.body).ok()?;
     let results = root.pointer("/auto/results").and_then(Value::as_array)?;
+    let (track_urls, album_urls) =
+        bandcamp_search_urls(results, artist, title, expected_duration_sec);
+
+    // Track URLs go straight through `ubit` in-process extractor for clean, unified extraction.
+    // Re-verify the extracted title/author/duration so redirected album pages (where `ubit`
+    // returns trackinfo[0]) can never silently play the wrong track.
+    for page_url in track_urls.iter().take(2) {
+        if let Ok(info) = ubit_info(
+            &cfg.ubit_bin,
+            page_url,
+            &cfg.ubit_config_dir,
+            Duration::from_secs(10),
+        )
+        .await
+            && ubit_info_matches(&info, artist, title, expected_duration_sec, true)
+            && let Some(resolved) =
+                pick_ubit_audio_format(&info, AudioSource::Bandcamp, page_url, fallback_video_id)
+        {
+            return Some(resolved);
+        }
+    }
+
+    // Album pages (multi-track `data-tralbum`) select the exact matching track in `trackinfo[]`.
+    for page_url in track_urls.iter().chain(album_urls.iter()).take(3) {
+        let Ok(page) = http_fetch_bytes(
+            page_url,
+            HttpFetchOptions {
+                method: Method::GET,
+                headers: vec![("user-agent".to_owned(), BROWSER_UA.to_owned())],
+                body: RequestBody::None,
+                timeout_ms: 6_000,
+                max_bytes: 2 * 1024 * 1024,
+                allow_private: cfg.allow_private_urls,
+                allow_lan: false,
+            },
+        )
+        .await
+        else {
+            continue;
+        };
+        if !(200..300).contains(&page.status) {
+            continue;
+        }
+        let html = String::from_utf8_lossy(&page.body);
+        if let Some(resolved) = parse_bandcamp_tralbum_stream(
+            &html,
+            artist,
+            title,
+            expected_duration_sec,
+            page_url,
+            fallback_video_id,
+        ) {
+            return Some(resolved);
+        }
+    }
+
+    None
+}
+
+/// Splits Bandcamp autocomplete results into track pages that match the target track and album
+/// pages of the target artist. Both need the artist in the result's own `band_name`.
+fn bandcamp_search_urls(
+    results: &[Value],
+    artist: &str,
+    title: &str,
+    expected_duration_sec: u64,
+) -> (Vec<String>, Vec<String>) {
     let mut track_urls = Vec::new();
     let mut album_urls = Vec::new();
 
@@ -1045,92 +1146,42 @@ async fn resolve_bandcamp(
             }
         }
     }
+    (track_urls, album_urls)
+}
 
-    // Track URLs go straight through `ubit` in-process extractor for clean, unified extraction.
-    // Re-verify the extracted title/author/duration so redirected album pages (where `ubit`
-    // returns trackinfo[0]) can never silently play the wrong track.
-    for page_url in track_urls.iter().take(2) {
-        if let Ok(info) = ubit_info(
-            &cfg.ubit_bin,
-            page_url,
-            &cfg.ubit_config_dir,
-            Duration::from_secs(10),
-        )
-        .await
-        {
-            let extracted_title = info
-                .get("title")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim();
-            let extracted_author = info
-                .get("author")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .or_else(|| {
-                    info.get("uploader")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                })
-                .unwrap_or("");
-            let extracted_dur = info
-                .get("duration")
-                .and_then(Value::as_f64)
-                .map(|d| d.max(0.0) as u64)
-                .unwrap_or(0);
-            if is_strong_track_match_strict(
-                artist,
-                title,
-                extracted_author,
-                extracted_title,
-                extracted_dur,
-                expected_duration_sec,
-                true,
-            ) && let Some(resolved) =
-                pick_ubit_audio_format(&info, AudioSource::Bandcamp, page_url, fallback_video_id)
-            {
-                return Some(resolved);
-            }
-        }
-    }
-
-    // Album pages (multi-track `data-tralbum`) select the exact matching track in `trackinfo[]`.
-    for page_url in track_urls.iter().chain(album_urls.iter()).take(3) {
-        let Ok(page) = http_fetch_bytes(
-            page_url,
-            HttpFetchOptions {
-                method: Method::GET,
-                headers: vec![("user-agent".to_owned(), BROWSER_UA.to_owned())],
-                body: RequestBody::None,
-                timeout_ms: 6_000,
-                max_bytes: 2 * 1024 * 1024,
-                allow_private: cfg.allow_private_urls,
-                allow_lan: false,
-            },
-        )
-        .await
-        else {
-            continue;
-        };
-        if !(200..300).contains(&page.status) {
-            continue;
-        }
-        let html = String::from_utf8_lossy(&page.body);
-        if let Some(resolved) = parse_bandcamp_tralbum_stream(
-            &html,
-            artist,
-            title,
-            expected_duration_sec,
-            page_url,
-            fallback_video_id,
-        ) {
-            return Some(resolved);
-        }
-    }
-
-    None
+/// Re-verifies the title, author (or uploader) and duration that `ubit` extracted from a page,
+/// so a redirected or mismatched page cannot play the wrong track.
+fn ubit_info_matches(
+    info: &Value,
+    artist: &str,
+    title: &str,
+    expected_duration_sec: u64,
+    strict_artist_field: bool,
+) -> bool {
+    let non_empty = |key: &str| {
+        info.get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
+    let extracted_title = non_empty("title").unwrap_or("");
+    let extracted_author = non_empty("author")
+        .or_else(|| non_empty("uploader"))
+        .unwrap_or("");
+    let extracted_dur = info
+        .get("duration")
+        .and_then(Value::as_f64)
+        .map(|d| d.max(0.0) as u64)
+        .unwrap_or(0);
+    is_strong_track_match_strict(
+        artist,
+        title,
+        extracted_author,
+        extracted_title,
+        extracted_dur,
+        expected_duration_sec,
+        strict_artist_field,
+    )
 }
 
 fn extract_sc_client_id_from_text(text: &str) -> Option<String> {
@@ -1344,41 +1395,11 @@ async fn resolve_soundcloud(
                 Duration::from_secs(10),
             )
             .await
-        {
-            let extracted_title = info
-                .get("title")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim();
-            let extracted_author = info
-                .get("author")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .or_else(|| {
-                    info.get("uploader")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                })
-                .unwrap_or("");
-            let extracted_dur = info
-                .get("duration")
-                .and_then(Value::as_f64)
-                .map(|d| d.max(0.0) as u64)
-                .unwrap_or(0);
-            if is_strong_track_match(
-                artist,
-                title,
-                extracted_author,
-                extracted_title,
-                extracted_dur,
-                expected_duration_sec,
-            ) && let Some(resolved) =
+            && ubit_info_matches(&info, artist, title, expected_duration_sec, false)
+            && let Some(resolved) =
                 pick_ubit_audio_format(&info, AudioSource::SoundCloud, permalink, fallback_video_id)
-            {
-                return Some(resolved);
-            }
+        {
+            return Some(resolved);
         }
 
         // Direct transcoding fallback with `track_authorization` (covers HLS aac_160k tracks).
@@ -2389,5 +2410,273 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    const ALBUM_URL: &str = "https://m83.bandcamp.com/album/hurry-up";
+
+    fn tralbum_html(root: &Value) -> String {
+        let escaped = root.to_string().replace('"', "&quot;");
+        format!(r#"<html><script data-tralbum="{escaped}"></script></html>"#)
+    }
+
+    fn track(title: &str, duration: f64, url: &str) -> Value {
+        json!({ "title": title, "duration": duration, "file": { "mp3-128": url } })
+    }
+
+    fn pick(root: &Value, artist: &str, title: &str) -> Option<String> {
+        parse_bandcamp_tralbum_stream(&tralbum_html(root), artist, title, 0, ALBUM_URL, "")
+            .map(|r| r.stream_url)
+    }
+
+    fn strict(artist: &str, title: &str, cand_artist: &str, cand_title: &str) -> bool {
+        is_strong_track_match_strict(artist, title, cand_artist, cand_title, 0, 0, true)
+    }
+
+    #[test]
+    fn tralbum_picks_true_original_over_remix_on_same_album() {
+        let album = json!({
+            "artist": "M83",
+            "trackinfo": [
+                track("Midnight City (Eric Prydz Remix)", 401.0, "https://t4.bcbits.com/stream/prydz"),
+                track("Midnight City", 243.9, "https://t4.bcbits.com/stream/original"),
+            ]
+        });
+        assert_eq!(
+            pick(&album, "M83", "Midnight City").as_deref(),
+            Some("https://t4.bcbits.com/stream/original")
+        );
+
+        // Electronic releases on Bandcamp name the original "(Original Mix)".
+        let original_mix = json!({
+            "artist": "M83",
+            "trackinfo": [track("Midnight City (Original Mix)", 243.9, "https://t4.bcbits.com/stream/om")]
+        });
+        assert_eq!(
+            pick(&original_mix, "M83", "Midnight City").as_deref(),
+            Some("https://t4.bcbits.com/stream/om")
+        );
+
+        // An album that holds only remixes of the song has no original to play.
+        let remixes_only = json!({
+            "artist": "M83",
+            "trackinfo": [
+                track("Midnight City (Eric Prydz Remix)", 401.0, "https://t4.bcbits.com/stream/prydz"),
+                track("Midnight City (Remixed)", 260.0, "https://t4.bcbits.com/stream/remixed"),
+                track("Midnight City (Rework)", 250.0, "https://t4.bcbits.com/stream/rework"),
+            ]
+        });
+        assert_eq!(pick(&remixes_only, "M83", "Midnight City"), None);
+    }
+
+    #[test]
+    fn tralbum_preserves_explicitly_requested_remix() {
+        let album = json!({
+            "artist": "M83",
+            "trackinfo": [
+                track("Midnight City", 243.9, "https://t4.bcbits.com/stream/original"),
+                track("Midnight City (Eric Prydz Remix)", 401.0, "https://t4.bcbits.com/stream/prydz"),
+                track("Midnight City (Clean Bandit Remix)", 300.0, "https://t4.bcbits.com/stream/cb"),
+            ]
+        });
+        assert_eq!(
+            pick(&album, "M83", "Midnight City (Eric Prydz Remix)").as_deref(),
+            Some("https://t4.bcbits.com/stream/prydz")
+        );
+        // A remixer name that contains an edition word ("clean") must not drop the remix.
+        assert_eq!(
+            pick(&album, "M83", "Midnight City (Clean Bandit Remix)").as_deref(),
+            Some("https://t4.bcbits.com/stream/cb")
+        );
+        // The requested remix is not on the album: never fall back to the original or another remix.
+        assert_eq!(pick(&album, "M83", "Midnight City (Tiesto Remix)"), None);
+    }
+
+    #[test]
+    fn tralbum_checks_per_track_artist_before_album_artist() {
+        // Split release: the album artist matches, but this track belongs to another artist.
+        let split = json!({
+            "artist": "Mike Linden",
+            "trackinfo": [{
+                "artist": "Kite Theory",
+                "title": "Paper Planes II: 1903",
+                "duration": 349.1,
+                "file": { "mp3-128": "https://t4.bcbits.com/stream/other" }
+            }]
+        });
+        assert_eq!(pick(&split, "Mike Linden", "Paper Planes II: 1903"), None);
+
+        // Compilation: the album artist is a label, the track artist is the target.
+        let compilation = json!({
+            "artist": "Various Artists",
+            "trackinfo": [{
+                "artist": "Mike Linden",
+                "title": "Paper Planes II: 1903",
+                "duration": 349.1,
+                "file": { "mp3-128": "https://t4.bcbits.com/stream/1903" }
+            }]
+        });
+        assert_eq!(
+            pick(&compilation, "Mike Linden", "Paper Planes II: 1903").as_deref(),
+            Some("https://t4.bcbits.com/stream/1903")
+        );
+
+        // A null track artist falls back to the album artist.
+        let normal = json!({
+            "artist": "Mike Linden",
+            "trackinfo": [{
+                "artist": null,
+                "title": "Paper Planes II: 1903",
+                "duration": 349.1,
+                "file": { "mp3-128": "https://t4.bcbits.com/stream/1903" }
+            }]
+        });
+        assert_eq!(
+            pick(&normal, "Mike Linden", "Paper Planes II: 1903").as_deref(),
+            Some("https://t4.bcbits.com/stream/1903")
+        );
+    }
+
+    #[test]
+    fn tralbum_rejects_wrong_or_missing_artist() {
+        let with_artist = |artist: Value| {
+            json!({
+                "artist": artist,
+                "trackinfo": [track("Paper Planes II: 1903", 349.1, "https://t4.bcbits.com/stream/1903")]
+            })
+        };
+        for wrong in ["Mike Lindenberg", "Mike Linden Tribute", "Linden"] {
+            assert_eq!(
+                pick(
+                    &with_artist(json!(wrong)),
+                    "Mike Linden",
+                    "Paper Planes II: 1903"
+                ),
+                None,
+                "album artist {wrong}"
+            );
+        }
+        let no_artist_key = json!({
+            "trackinfo": [track("Paper Planes II: 1903", 349.1, "https://t4.bcbits.com/stream/1903")]
+        });
+        assert_eq!(
+            pick(&no_artist_key, "Mike Linden", "Paper Planes II: 1903"),
+            None
+        );
+        // Without a target artist nothing proves the track is the original.
+        assert_eq!(
+            pick(
+                &with_artist(json!("Mike Linden")),
+                "",
+                "Paper Planes II: 1903"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn strict_match_rejects_unsolicited_remix_variants() {
+        for cand in [
+            "One More Time (Romanthony Remix)",
+            "One More Time - Remix",
+            "One More Time (Remixed)",
+            "One More Time (Rmx)",
+            "One More Time (Rework)",
+            "One More Time (Bootleg)",
+            "One More Time (VIP Mix)",
+        ] {
+            assert!(
+                !strict("Daft Punk", "One More Time", "Daft Punk", cand),
+                "strict {cand}"
+            );
+            assert!(
+                !is_strong_track_match("Daft Punk", "One More Time", "Daft Punk", cand, 0, 0),
+                "non-strict {cand}"
+            );
+        }
+        assert!(strict(
+            "Daft Punk",
+            "One More Time",
+            "Daft Punk",
+            "One More Time"
+        ));
+    }
+
+    #[test]
+    fn strict_match_keeps_requested_remix_and_rejects_substitutes() {
+        let wanted = "One More Time (Romanthony Remix)";
+        assert!(strict("Daft Punk", wanted, "Daft Punk", wanted));
+        assert!(!strict("Daft Punk", wanted, "Daft Punk", "One More Time"));
+        assert!(!strict(
+            "Daft Punk",
+            wanted,
+            "Daft Punk",
+            "One More Time (Tiesto Remix)"
+        ));
+        // Edition words inside the remix credit must not erase the request.
+        let official = "One More Time (Official Remix)";
+        assert!(strict("Daft Punk", official, "Daft Punk", official));
+        assert!(!strict("Daft Punk", official, "Daft Punk", "One More Time"));
+    }
+
+    #[test]
+    fn strict_match_compares_whole_name_when_artist_has_no_latin_tokens() {
+        let title = "Merry Christmas Mr Lawrence";
+        assert!(strict("坂本龍一", title, "坂本龍一", title));
+        assert!(!strict("坂本龍一", title, "Some Other Pianist", title));
+        assert!(!strict("坂本龍一", title, "", title));
+    }
+
+    #[test]
+    fn bandcamp_search_urls_keep_only_target_artist_results() {
+        let track_url = "https://mikelinden.bandcamp.com/track/paper-planes-ii-1903";
+        let album_url = "https://mikelinden.bandcamp.com/album/bubble-squeak";
+        let results = vec![
+            json!({ "type": "t", "band_name": "Mike Linden", "name": "Paper Planes II: 1903", "item_url_path": track_url }),
+            json!({ "type": "t", "name": "Paper Planes II: 1903", "item_url_path": "https://anon.bandcamp.com/track/a" }),
+            json!({ "type": "t", "band_name": "Mike Linden Tribute Band", "name": "Paper Planes II: 1903", "item_url_path": "https://tribute.bandcamp.com/track/a" }),
+            json!({ "type": "t", "band_name": "Kite Theory", "name": "Paper Planes II: 1903", "item_url_path": "https://kites.bandcamp.com/track/a" }),
+            json!({ "type": "t", "band_name": "Mike Linden", "name": "Paper Planes II: 1903 (DJ Kite Remix)", "item_url_path": "https://mikelinden.bandcamp.com/track/remix" }),
+            json!({ "type": "t", "band_name": "Mike Linden", "name": "Paper Planes II: 1903", "item_url_path": "http://mikelinden.bandcamp.com/track/plain" }),
+            json!({ "type": "a", "band_name": "Mike Linden", "name": "Bubble & Squeak", "item_url_path": album_url }),
+            json!({ "type": "a", "band_name": "Mike Linden Kite Orchestra", "name": "Kites", "item_url_path": "https://orchestra.bandcamp.com/album/a" }),
+            json!({ "type": "a", "name": "Bubble & Squeak", "item_url_path": "https://anon.bandcamp.com/album/a" }),
+        ];
+        let (tracks, albums) =
+            bandcamp_search_urls(&results, "Mike Linden", "Paper Planes II: 1903", 0);
+        assert_eq!(tracks, vec![track_url.to_owned()]);
+        assert_eq!(albums, vec![album_url.to_owned()]);
+
+        // Without a target artist no result can be proven to be the original.
+        let (tracks, albums) = bandcamp_search_urls(&results, "", "Paper Planes II: 1903", 0);
+        assert!(tracks.is_empty(), "{tracks:?}");
+        assert!(albums.is_empty(), "{albums:?}");
+    }
+
+    #[test]
+    fn ubit_info_matches_needs_author_and_the_requested_track() {
+        let check =
+            |v: Value| ubit_info_matches(&v, "Mike Linden", "Paper Planes II: 1903", 349, true);
+        assert!(check(
+            json!({ "title": "Paper Planes II: 1903", "author": "Mike Linden", "duration": 349.1 })
+        ));
+        assert!(check(
+            json!({ "title": "Paper Planes II: 1903", "author": " ", "uploader": "Mike Linden", "duration": 349.1 })
+        ));
+        // Missing artist metadata.
+        assert!(!check(
+            json!({ "title": "Paper Planes II: 1903", "duration": 349.1 })
+        ));
+        // Wrong artist.
+        assert!(!check(
+            json!({ "title": "Paper Planes II: 1903", "author": "Kite Theory", "duration": 349.1 })
+        ));
+        // A redirected album page that `ubit` resolved to trackinfo[0].
+        assert!(!check(
+            json!({ "title": "Paper Planes I: Kites", "author": "Mike Linden", "duration": 240.5 })
+        ));
+        // An unsolicited remix of the right song.
+        assert!(!check(
+            json!({ "title": "Paper Planes II: 1903 (Rework)", "author": "Mike Linden", "duration": 349.1 })
+        ));
     }
 }
