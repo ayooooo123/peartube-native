@@ -1020,11 +1020,10 @@ fn inspect_config_file(file: &Path) -> ConfigFileState {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             // A quarantined file must stay blocked: a fresh read must not fall through to the
-            // default and silently overwrite the quarantined bytes.
-            return if find_quarantine_backup(file).is_some() {
-                ConfigFileState::Corrupt
-            } else {
-                ConfigFileState::Uninitialized
+            // default and silently overwrite the quarantined bytes. A failed lookup blocks too.
+            return match find_quarantine_backup(file) {
+                Ok(None) => ConfigFileState::Uninitialized,
+                Ok(Some(_)) | Err(_) => ConfigFileState::Corrupt,
             };
         }
         // The destination's parent is a file, not a folder: recovery must not call this "corrupt"
@@ -1111,24 +1110,32 @@ pub(crate) fn quarantine_corrupt_file(path: &Path) {
     }
 }
 
-/// The newest `<name>.corrupt-*` backup for `path`, if any. Loaders consult this on a missing file
-/// so a quarantine survives repeat reads and a fresh restart (never regenerate a blocked path).
-pub(crate) fn find_quarantine_backup(path: &Path) -> Option<PathBuf> {
-    let dir = path.parent().unwrap_or(path);
-    let base = path.file_name()?.to_str()?;
+/// The newest `<file>.corrupt-*` backup beside `path`. Loaders consult it on a missing file so a
+/// quarantine survives repeat reads and a fresh restart. A folder or entry that cannot be read is an
+/// error, never "no backup": a caller that took it as "no backup" would create fresh state over it.
+pub(crate) fn find_quarantine_backup(path: &Path) -> std::io::Result<Option<PathBuf>> {
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let Some(base) = path.file_name().and_then(|name| name.to_str()) else {
+        return Ok(None);
+    };
     let prefix = format!("{base}.corrupt-");
-    let mut matches: Vec<PathBuf> = fs::read_dir(dir)
-        .ok()?
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .filter(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with(&prefix))
-        })
-        .collect();
-    matches.sort();
-    matches.pop()
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let mut newest = None;
+    for entry in entries {
+        let entry = entry?;
+        if entry
+            .file_name()
+            .as_encoded_bytes()
+            .starts_with(prefix.as_bytes())
+        {
+            newest = newest.max(Some(entry.path()));
+        }
+    }
+    Ok(newest)
 }
 
 fn serialize_config(cfg: &ExternalConfig) -> Result<String, ExternalError> {

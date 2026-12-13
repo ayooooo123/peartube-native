@@ -108,18 +108,25 @@ impl ReceiverIdentity {
                 }
             },
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                if crate::external::store::find_quarantine_backup(&file).is_some() {
-                    return Err(PairingError::Identity(
-                        "receiver.json was quarantined earlier; refusing to regenerate identity/seed on repeat read or fresh restart".to_owned(),
-                    ));
+                match crate::external::store::find_quarantine_backup(&file) {
+                    Ok(None) => None,
+                    Ok(Some(_)) => {
+                        return Err(PairingError::Identity(
+                            "receiver.json was quarantined earlier; refusing to regenerate identity/seed on repeat read or fresh restart".to_owned(),
+                        ));
+                    }
+                    Err(err) => {
+                        return Err(PairingError::Identity(format!(
+                            "cannot check receiver.json backups ({err}); never silently generates new identity/seed"
+                        )));
+                    }
                 }
-                None
             }
-            Err(_) => {
-                crate::external::store::quarantine_corrupt_file(&file);
-                return Err(PairingError::Identity(
-                    "unreadable receiver.json quarantined; never silently generates new identity/seed on first read, repeat read, or fresh restart".to_owned(),
-                ));
+            // The file stays in place: it may hold the only copy of the seed.
+            Err(err) => {
+                return Err(PairingError::Identity(format!(
+                    "unreadable receiver.json ({err}); never silently generates new identity/seed on first read, repeat read, or fresh restart"
+                )));
             }
         };
         let identity = match existing {
