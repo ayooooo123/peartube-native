@@ -916,12 +916,12 @@ fn parse_bandcamp_tralbum_stream(
             .unwrap_or("")
             .trim();
         // Split releases and compilations name each track's own artist; it wins over the album's.
-        let track_artist = item
+        let own_artist = item
             .get("artist")
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(artist_name);
+            .filter(|s| !s.is_empty());
+        let track_artist = own_artist.unwrap_or(artist_name);
         let dur_sec = item
             .get("duration")
             .and_then(Value::as_f64)
@@ -939,15 +939,25 @@ fn parse_bandcamp_tralbum_stream(
         if raw_url.is_empty() {
             continue;
         }
-        if !is_strong_track_match_strict(
-            target_artist,
-            target_title,
-            track_artist,
-            title,
-            dur_sec,
-            expected_duration_sec,
-            true,
-        ) {
+        let matches = |cand_artist: &str| {
+            is_strong_track_match_strict(
+                target_artist,
+                target_title,
+                cand_artist,
+                title,
+                dur_sec,
+                expected_duration_sec,
+                true,
+            )
+        };
+        // Remix releases name the remixer as the track artist. When the target title names that
+        // remixer, the album artist must match instead.
+        let remixer_named = own_artist.is_some_and(|a| {
+            let named: HashSet<String> = meaningful_tokens(target_title).into_iter().collect();
+            let toks = meaningful_tokens(a);
+            !toks.is_empty() && toks.iter().all(|t| named.contains(t))
+        });
+        if !(matches(track_artist) || (remixer_named && matches(artist_name))) {
             continue;
         }
         let stream_url = if raw_url.starts_with("//") {
@@ -2687,6 +2697,31 @@ mod tests {
         );
         // The requested remix is not on the album: never fall back to the original or another remix.
         assert_eq!(pick(&album, "M83", "Midnight City (Tiesto Remix)"), None);
+
+        // Remix EP: each track names its remixer as the track artist. A track artist that the
+        // target title does not name is still the wrong artist, even when it comes first.
+        let remix_ep = json!({
+            "artist": "M83",
+            "trackinfo": [
+                {
+                    "artist": "Kite Theory",
+                    "title": "Midnight City (Eric Prydz Remix)",
+                    "duration": 401.0,
+                    "file": { "mp3-128": "https://t4.bcbits.com/stream/kite" }
+                },
+                {
+                    "artist": "Eric Prydz",
+                    "title": "Midnight City (Eric Prydz Remix)",
+                    "duration": 401.0,
+                    "file": { "mp3-128": "https://t4.bcbits.com/stream/prydz" }
+                }
+            ]
+        });
+        assert_eq!(
+            pick(&remix_ep, "M83", "Midnight City (Eric Prydz Remix)").as_deref(),
+            Some("https://t4.bcbits.com/stream/prydz")
+        );
+        assert_eq!(pick(&remix_ep, "M83", "Midnight City"), None);
     }
 
     #[test]
@@ -2814,6 +2849,15 @@ mod tests {
         let official = "One More Time (Official Remix)";
         assert!(strict("Daft Punk", official, "Daft Punk", official));
         assert!(!strict("Daft Punk", official, "Daft Punk", "One More Time"));
+        // An edition word ("feat.") inside the remix credit must not erase the request either.
+        let featuring = "One More Time (Romanthony Remix feat. DJ Falcon)";
+        assert!(strict("Daft Punk", featuring, "Daft Punk", featuring));
+        assert!(!strict(
+            "Daft Punk",
+            featuring,
+            "Daft Punk",
+            "One More Time"
+        ));
     }
 
     #[test]
@@ -2822,6 +2866,8 @@ mod tests {
         assert!(strict("坂本龍一", title, "坂本龍一", title));
         assert!(!strict("坂本龍一", title, "Some Other Pianist", title));
         assert!(!strict("坂本龍一", title, "", title));
+        // Letter case outside ASCII must not split one name in two.
+        assert!(strict("MØ", title, "mø", title));
     }
 
     #[test]
