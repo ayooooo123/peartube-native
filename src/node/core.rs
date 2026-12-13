@@ -4026,6 +4026,107 @@ fn api_meta(meta: super::api::PutMeta) -> BlobPutMeta {
 mod tests {
     use super::*;
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fresh_guest_scan_requires_the_same_view_and_a_durable_copy() {
+        use crate::node::migrate::{GuestViews, can_reclaim, migrate};
+
+        async fn open(path: &Path, guest: bool) -> Arc<CoreNode> {
+            create_node(json!({
+                "storage":path, "guest":guest, "worklet":true, "streamServer":false,
+                "bootstrap":["127.0.0.1:9"], "lanDiscovery":false
+            }))
+            .await
+            .unwrap()
+        }
+        async fn save(path: &Path, id: &str, bytes: &[u8]) -> Value {
+            let source = open(path, true).await;
+            let meta = PutMeta {
+                id: id.into(),
+                title: id.into(),
+                private_entry: None,
+                epoch: None,
+                store: None,
+                expected_size: None,
+                extra: Map::new(),
+            };
+            source
+                .publish(meta, NodeSource::bytes(bytes))
+                .await
+                .unwrap();
+            let row = source
+                .search(Some(id), SearchOptions::default())
+                .await
+                .unwrap();
+            let op = source.find_entry(&row[0].key).await.unwrap().unwrap();
+            source.close().await.unwrap();
+            op
+        }
+        let root = tempfile::tempdir().unwrap();
+        let src = root.path().join("guest");
+        let opts = MigrateOptions {
+            legacy_dirs: vec![src.display().to_string()],
+            ..Default::default()
+        };
+        let op = save(&src, "imdb:tt1234567", b"first").await;
+        let dest = open(&root.path().join("destination"), false).await;
+        let shared = &dest.inner;
+        let views = GuestViews::default();
+        let first = migrate(shared.clone(), opts.clone(), Some(views.clone()))
+            .await
+            .unwrap();
+        assert_eq!(first.copied, 1);
+        assert!(can_reclaim(shared, &src, &first, &views).await);
+
+        // An existing listing with the same fingerprint but no owned bytes is not a copy.
+        let remote = open(&root.path().join("metadata"), false).await;
+        remote.append(op).await.unwrap();
+        let res = migrate(remote.inner.clone(), opts.clone(), Some(views.clone()))
+            .await
+            .unwrap();
+        assert_eq!(res.copied, 0);
+        assert!(res.dirs[0].complete);
+        assert!(!can_reclaim(&remote.inner, &src, &res, &views).await);
+        remote.close().await.unwrap();
+
+        let res = migrate(shared.clone(), opts.clone(), Some(views.clone()))
+            .await
+            .unwrap();
+        let mut wrong = res.clone();
+        wrong.dirs[0].dir = root.path().join("other").display().to_string();
+        assert!(!can_reclaim(shared, &src, &wrong, &views).await);
+        assert!(!can_reclaim(shared, &src, &MigrateResult::default(), &views).await);
+        let mut ambiguous = res.clone();
+        ambiguous.dirs.push(res.dirs[0].clone());
+        assert!(!can_reclaim(shared, &src, &ambiguous, &views).await);
+        assert!(!can_reclaim(shared, &src, &res, &GuestViews::default()).await);
+
+        // Change the guest after a real marker was written, before eligibility is checked.
+        save(&src, "imdb:tt1234568", b"second").await;
+        assert!(!can_reclaim(shared, &src, &res, &views).await);
+        let next = migrate(shared.clone(), opts.clone(), Some(views.clone()))
+            .await
+            .unwrap();
+        assert_eq!(next.copied, 1);
+        assert!(can_reclaim(shared, &src, &next, &views).await);
+
+        let (a, b) = (GuestViews::default(), GuestViews::default());
+        let (first, joined) = tokio::join!(
+            migrate(shared.clone(), opts.clone(), Some(a.clone())),
+            migrate(shared.clone(), MigrateOptions::default(), Some(b.clone()))
+        );
+        let first = first.unwrap();
+        assert_eq!(first, joined.unwrap());
+        assert!(!can_reclaim(shared, &src, &first, &b).await);
+        assert!(can_reclaim(shared, &src, &first, &a).await);
+
+        let last = migrate(shared.clone(), opts, Some(views.clone()))
+            .await
+            .unwrap();
+        std::fs::write(src.join("identity.json"), b"{}").unwrap();
+        assert!(!can_reclaim(shared, &src, &last, &views).await);
+        dest.close().await.unwrap();
+    }
+
     #[tokio::test]
     async fn primary_catalog_cache_tracks_applied_heads() {
         let dir = tempfile::tempdir().unwrap();

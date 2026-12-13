@@ -836,18 +836,30 @@ async fn reclaim_legacy_storage_deletes_finished_legacy_dir_and_protects_cast_di
     let legacy_dir = root.path().join("old-store");
     let cast_dir = root.path().join("cast");
     std::fs::create_dir_all(&active_dir).expect("mkdir active");
-    std::fs::create_dir_all(legacy_dir.join("corestore")).expect("mkdir legacy");
-    std::fs::create_dir_all(cast_dir.join("corestore")).expect("mkdir cast");
-    std::fs::write(
-        legacy_dir.join("corestore").join("dummy.bin"),
-        vec![0x42; 65_536],
-    )
-    .expect("write legacy dummy");
-    std::fs::write(
-        cast_dir.join("corestore").join("keep.bin"),
-        vec![0x24; 8192],
-    )
-    .expect("write cast dummy");
+    for dir in [&legacy_dir, &cast_dir] {
+        let guest = create_node(json!({
+            "storage": dir, "guest": true, "bootstrap": ["127.0.0.1:9"],
+            "worklet": true, "streamServer": false
+        }))
+        .await
+        .unwrap();
+        guest
+            .publish(
+                PutMeta {
+                    id: "imdb:tt3333333".into(),
+                    title: "Saved clip".into(),
+                    private_entry: None,
+                    epoch: None,
+                    store: None,
+                    expected_size: None,
+                    extra: Map::new(),
+                },
+                peartube_native::node::core::NodeSource::bytes(payload_block(7, BLOCK)),
+            )
+            .await
+            .unwrap();
+        guest.close().await.unwrap();
+    }
 
     let node = create_node(json!({
         "storage": active_dir,
@@ -937,13 +949,15 @@ async fn reclaim_legacy_storage_respects_the_marker_safety_fields() {
         .await
         .expect("reclaim_legacy_storage");
 
-    // Only the dir whose marker proves a safe, complete scan is removed. `holdsActive` (a channel
-    // still live in that dir) and `locked` (private entries left behind) both keep their dir.
+    // None of these empty stores has a proven guest or a durable destination copy.
     assert_eq!(
-        res.removed, 1,
-        "only the fully-migrated dir may be removed: {res:?}"
+        res.removed, 0,
+        "markers alone cannot authorize removal: {res:?}"
     );
-    assert!(!valid_dir.exists(), "valid dir should be removed");
+    assert!(
+        valid_dir.exists(),
+        "even a well-formed marker needs a fresh scan"
+    );
     assert!(holds_active.exists(), "holdsActive dir must survive");
     assert!(locked_dir.exists(), "locked dir must survive");
 
