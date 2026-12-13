@@ -449,7 +449,11 @@ fn legacy_dirs_needing_copy(
             let path = dir.join(&marker);
             match path_exists(&path) {
                 Ok(false) => Ok(false),
-                Ok(true) => Ok(read_migration_marker(&path, primary).is_some()),
+                // A previous scan protected the active store but did not copy its media.
+                Ok(true) => Ok(matches!(
+                    read_migration_marker(&path, primary),
+                    Some((_, false))
+                )),
                 Err(error) => Err(error),
             }
         };
@@ -524,6 +528,48 @@ fn read_founded_from_dir(dir: &Path) -> Result<String, String> {
     let vault = read_key(&dir.join("vault.enc"), true)
         .map_err(|err| format!("legacy vault.enc in {} read failed: {err}", dir.display()))?;
     Ok(if identity.is_empty() { vault } else { identity })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum LegacyOwner {
+    CheckGuest,
+    Active,
+    Unknown,
+}
+
+/// A founded key survives account switches. Check the current account separately before
+/// importing from that channel. An empty account record is not evidence of a guest.
+fn legacy_owner(dir: &Path, primary: &str, shared: &Shared) -> Result<LegacyOwner, String> {
+    let founded = read_founded_from_dir(dir)?;
+    let identity = dir.join("identity.json");
+    let vault = dir.join("vault.enc");
+    let encrypted = path_exists(&vault).map_err(|err| err.to_string())?;
+    if founded.is_empty() && !encrypted && !path_exists(&identity).map_err(|err| err.to_string())? {
+        return Ok(LegacyOwner::CheckGuest);
+    }
+    if founded != primary || shared.is_vault_locked() {
+        return Ok(LegacyOwner::Unknown);
+    }
+    let path = if encrypted { vault } else { identity };
+    let data = std::fs::read(path).map_err(|err| err.to_string())?;
+    let record: Value = serde_json::from_slice(&data).map_err(|err| err.to_string())?;
+    let vault = lock(&shared.vault);
+    let Some(active) = vault.as_ref().filter(|v| v.channel_key == primary) else {
+        return Ok(LegacyOwner::Unknown);
+    };
+    let matches = if encrypted {
+        record["channelKey"] == primary
+            && record["founded"]
+                .as_str()
+                .is_none_or(|key| key.is_empty() || key == primary)
+    } else {
+        record["masterSeed"].as_str().and_then(parse_hex32) == Some(active.master_seed)
+    };
+    Ok(if matches {
+        LegacyOwner::Active
+    } else {
+        LegacyOwner::Unknown
+    })
 }
 
 fn has_whole_blob(core: &Session, blob: &Blob) -> bool {
@@ -739,6 +785,40 @@ async fn copy_channel_ops(
     (copied, skipped, locked, failures)
 }
 
+async fn legacy_channel(
+    store: &Corestore,
+    owner: LegacyOwner,
+    channel: &Channel,
+    holds_active: bool,
+) -> Result<Option<(String, [u8; 32])>, String> {
+    let (local, populated, reference) = probe_local(&store.namespace("tracker")).await?;
+    let tracker = if reference.is_empty() && populated {
+        local
+    } else {
+        reference
+    };
+    match owner {
+        LegacyOwner::Active if holds_active => {
+            let primary = channel.primary_key();
+            let ns = if tracker == primary {
+                "tracker".to_owned()
+            } else {
+                format!("channel:{primary}")
+            };
+            Ok(Some((ns, channel.primary_buf())))
+        }
+        LegacyOwner::CheckGuest if !holds_active && tracker.is_empty() => {
+            let ns = "channel:guest";
+            let (local, populated, reference) = probe_local(&store.namespace(ns)).await?;
+            if populated && (reference.is_empty() || reference == local) {
+                return Ok(parse_hex32(&local).map(|key| (ns.to_owned(), key)));
+            }
+            Ok(None)
+        }
+        _ => Ok(None),
+    }
+}
+
 /// `migrateLegacyDir`: copies locally held public videos from a distinct legacy storage folder
 /// into the running store and channel, then writes `.migrated-to-<primary[0..16]>` on clean run.
 async fn migrate_legacy_dir(
@@ -757,11 +837,11 @@ async fn migrate_legacy_dir(
     if !force
         && path_exists(&marker)
             .map_err(|error| format!("inspecting migration marker {}: {error}", marker.display()))?
-        && let Some((locked, holds_active)) = read_migration_marker(&marker, &primary)
+        && let Some((locked, false)) = read_migration_marker(&marker, &primary)
     {
         return Ok(LegacyDirReport {
             locked,
-            complete: !holds_active,
+            complete: true,
             ..LegacyDirReport::default()
         });
     }
@@ -772,7 +852,10 @@ async fn migrate_legacy_dir(
     {
         return Ok(LegacyDirReport::default());
     }
-    let founded = read_founded_from_dir(legacy_dir)?;
+    let owner = legacy_owner(legacy_dir, &primary, shared)?;
+    if owner == LegacyOwner::Unknown {
+        return Ok(LegacyDirReport::default());
+    }
     let old_store = Corestore::open_with_options(
         &cs_dir,
         hypercore::storage::StoreOptions {
@@ -806,42 +889,31 @@ async fn migrate_legacy_dir(
     let mut failures = Vec::new();
     let mut failed_channels = HashSet::new();
     let mut store_unreadable = false;
-    match discover_candidate_channels(&old_store, &founded, &primary).await {
-        Ok(candidates) => {
-            for (ns, key) in candidates {
-                if closing(shared) {
-                    break;
-                }
-                let Ok(ops) = read_channel_announces(&old_store.namespace(&ns), key).await else {
-                    failed_channels.insert(key);
-                    failures.push(format!(
-                        "legacy channel {} in {} could not be read",
-                        hex_encode(&key),
-                        legacy_dir.display()
-                    ));
-                    continue;
-                };
-                let (c, s, l, channel_failures) =
+    // Unlike same-store adoption, only the account's own channel or a proven guest is eligible.
+    let candidate = legacy_channel(&old_store, owner, channel, holds_active).await;
+    match candidate {
+        Ok(Some((ns, key))) => match read_channel_announces(&old_store.namespace(&ns), key).await {
+            Ok(ops) => {
+                (copied, skipped, locked, failures) =
                     copy_channel_ops(shared, channel, &old_store, &ops, existing).await;
-                copied += c;
-                skipped += s;
-                locked += l;
-                if channel_failures.is_empty() {
-                    if !closing(shared) {
-                        migrated.push(key);
-                    }
-                } else {
+                if !failures.is_empty() {
                     failed_channels.insert(key);
-                    failures.extend(channel_failures);
+                } else if !closing(shared) && !holds_active {
+                    migrated.push(key);
                 }
             }
+            Err(_) => {
+                failed_channels.insert(key);
+                failures.push("legacy channel could not be read".to_owned());
+            }
+        },
+        Ok(None) => {
+            old_store.close().await;
+            return Ok(LegacyDirReport::default());
         }
         Err(error) => {
             store_unreadable = true;
-            failures.push(format!(
-                "discovering channels in {} failed: {error}",
-                legacy_dir.display()
-            ));
+            failures.push(error);
         }
     }
     old_store.close().await;

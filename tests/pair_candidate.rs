@@ -468,6 +468,128 @@ async fn fetch(url: &str) -> (u16, Vec<u8>) {
     .await
 }
 
+async fn recover_legacy_clip(source_phrase: Option<&str>, interrupted: bool, expected: bool) {
+    let offline = json!([OFFLINE]);
+    let legacy = tempfile::tempdir().expect("legacy");
+    let dest = tempfile::tempdir().expect("destination");
+    let id = "imdb:tt0000969";
+    let bytes = b"offline-only-legacy-payload-".repeat(12000);
+    let source = match source_phrase {
+        Some(phrase) => seeded(legacy.path(), phrase, &offline).await,
+        None => guest(legacy.path(), &offline).await,
+    };
+    let key = publish(&source, id, "Offline Saved Clip", &bytes).await;
+    source.close().await.expect("close source");
+    drop(source);
+
+    for pass in 0..2 {
+        let node = seeded(dest.path(), PHRASE_PHONE, &offline).await;
+        let primary = node.status().await.channel;
+        let marker = legacy
+            .path()
+            .join(format!(".migrated-to-{}", &primary[..16]));
+        if interrupted && pass == 0 {
+            std::fs::write(
+                &marker,
+                json!({"version":2,"to":primary,"copied":0,"locked":0,"holdsActive":true})
+                    .to_string(),
+            )
+            .expect("old incomplete marker");
+        }
+        let result = node
+            .migrate_local_library(MigrateOptions {
+                legacy_dirs: vec![storage(legacy.path())],
+                ..MigrateOptions::default()
+            })
+            .await
+            .expect("legacy migration");
+        assert_eq!(result.copied, u64::from(expected && pass == 0));
+        if !expected {
+            assert!(
+                !marker.exists(),
+                "foreign store must not become reclaimable"
+            );
+        } else if key == primary {
+            let data = std::fs::read(&marker).expect("active marker");
+            let saved: Value = serde_json::from_slice(&data).expect("marker JSON");
+            assert_eq!(saved["holdsActive"], true);
+        }
+        node.close().await.expect("close destination");
+    }
+
+    let node = seeded(dest.path(), PHRASE_PHONE, &offline).await;
+    let rows = node
+        .search(Some(id), SearchOptions::default())
+        .await
+        .expect("search");
+    assert_eq!(rows.len(), usize::from(expected));
+    if expected {
+        assert!(rows[0].local);
+        let status = node.status().await;
+        assert_eq!(status.cached_bytes, 0);
+        assert!(status.blob_bytes >= bytes.len() as u64);
+        let (status, body) = fetch(&rows[0].stream_url).await;
+        assert!(matches!(status, 200 | 206));
+        assert!(body == bytes, "cold destination payload");
+    }
+    node.close().await.expect("close destination");
+
+    let old = open(json!({
+        "storage": storage(legacy.path()), "guest": source_phrase.is_none(), "bootstrap": offline
+    }))
+    .await;
+    assert_eq!(old.channel().primary_key(), key);
+    let rows = old
+        .search(Some(id), SearchOptions::default())
+        .await
+        .expect("original");
+    assert_eq!(rows.len(), 1);
+    let (status, body) = fetch(&rows[0].stream_url).await;
+    assert!(matches!(status, 200 | 206));
+    assert!(body == bytes, "original payload");
+    old.close().await.expect("close original");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn legacy_clip_recovers_active_channel_after_interruption() {
+    recover_legacy_clip(Some(PHRASE_PHONE), true, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn legacy_clip_keeps_unrelated_account_separate() {
+    recover_legacy_clip(Some(PHRASE_TV_OLD), false, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn legacy_clip_migrates_guest_once() {
+    recover_legacy_clip(None, false, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn legacy_clip_requires_positive_guest_evidence() {
+    let offline = json!([OFFLINE]);
+    let legacy = tempfile::tempdir().expect("legacy");
+    let dest = tempfile::tempdir().expect("destination");
+    let source = guest(legacy.path(), &offline).await;
+    publish(&source, "imdb:tt0000969", "Guest", b"guest bytes").await;
+    source.close().await.expect("close source");
+    drop(source);
+    let identity = legacy.path().join("identity.json");
+    std::fs::write(&identity, "{}").expect("ambiguous identity");
+    let node = seeded(dest.path(), PHRASE_PHONE, &offline).await;
+    let result = node
+        .migrate_local_library(MigrateOptions {
+            legacy_dirs: vec![storage(legacy.path())],
+            ..MigrateOptions::default()
+        })
+        .await
+        .expect("inspect ambiguous source");
+    assert_eq!(result.migrated, 0);
+    assert!(!result.dirs[0].complete);
+    assert_eq!(std::fs::read(identity).expect("identity untouched"), b"{}");
+    node.close().await.expect("close destination");
+}
+
 /// The app's test 1: a guest saves no seed, publishes, founds a channel and keeps its video.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_guest_tv_founds_a_channel_and_keeps_its_videos() {
