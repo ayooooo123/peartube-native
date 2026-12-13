@@ -1183,7 +1183,9 @@ mod tests {
                 let articles = Arc::clone(&articles);
                 tokio::spawn(async move {
                     let mut reader = BufReader::new(stream);
-                    let _ = reader.get_mut().write_all(b"200 Ready\r\n").await;
+                    if reader.get_mut().write_all(b"200 Ready\r\n").await.is_err() {
+                        return;
+                    }
                     let mut line = String::new();
                     loop {
                         line.clear();
@@ -1193,18 +1195,35 @@ mod tests {
                         if n == 0 {
                             break;
                         }
-                        let article = match line.trim_end() {
-                            "BODY <seg1>" => &articles[0],
-                            "BODY <seg2>" => &articles[1],
-                            "QUIT" => {
-                                let _ = reader.get_mut().write_all(b"205 bye\r\n").await;
-                                break;
-                            }
+                        let (reply, close): (Vec<&[u8]>, bool) = match line.trim_end() {
+                            "BODY <seg1>" => (
+                                vec![
+                                    b"222 body\r\n".as_slice(),
+                                    articles[0].as_slice(),
+                                    b".\r\n".as_slice(),
+                                ],
+                                false,
+                            ),
+                            "BODY <seg2>" => (
+                                vec![
+                                    b"222 body\r\n".as_slice(),
+                                    articles[1].as_slice(),
+                                    b".\r\n".as_slice(),
+                                ],
+                                false,
+                            ),
+                            "QUIT" => (vec![b"205 bye\r\n".as_slice()], true),
                             _ => continue,
                         };
-                        let _ = reader.get_mut().write_all(b"222 body\r\n").await;
-                        let _ = reader.get_mut().write_all(article).await;
-                        let _ = reader.get_mut().write_all(b".\r\n").await;
+                        // A failed write means the client is gone, so the handler ends.
+                        for part in reply {
+                            if reader.get_mut().write_all(part).await.is_err() {
+                                return;
+                            }
+                        }
+                        if close {
+                            break;
+                        }
                     }
                 });
             }

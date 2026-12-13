@@ -811,7 +811,14 @@ mod tests {
                 let articles = articles.clone();
                 tokio::spawn(async move {
                     let mut reader = BufReader::new(stream);
-                    let _ = reader.get_mut().write_all(b"200 Mock NNTP Ready\r\n").await;
+                    if reader
+                        .get_mut()
+                        .write_all(b"200 Mock NNTP Ready\r\n")
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
                     let mut line = String::new();
                     loop {
                         line.clear();
@@ -820,28 +827,33 @@ mod tests {
                             Ok(_) => {}
                         }
                         let cmd = line.trim_end();
-                        let reply: &[u8] = if cmd == "AUTHINFO USER alice" {
-                            b"381 Pass required\r\n"
+                        let (reply, close): (Vec<&[u8]>, bool) = if cmd == "AUTHINFO USER alice" {
+                            (vec![b"381 Pass required\r\n".as_slice()], false)
                         } else if cmd == "AUTHINFO PASS secret" {
-                            b"281 Auth ok\r\n"
+                            (vec![b"281 Auth ok\r\n".as_slice()], false)
                         } else if let Some(id) =
                             cmd.strip_prefix("BODY <").and_then(|s| s.strip_suffix('>'))
                         {
                             match articles.iter().find(|(mid, _)| mid == id) {
                                 Some((_, body)) => {
-                                    let _ = reader.get_mut().write_all(b"222 body\r\n").await;
-                                    let _ = reader.get_mut().write_all(body).await;
-                                    continue;
+                                    (vec![b"222 body\r\n".as_slice(), body.as_slice()], false)
                                 }
-                                None => b"430 no such article\r\n",
+                                None => (vec![b"430 no such article\r\n".as_slice()], false),
                             }
                         } else if cmd == "QUIT" {
-                            let _ = reader.get_mut().write_all(b"205 Bye\r\n").await;
-                            break;
+                            (vec![b"205 Bye\r\n".as_slice()], true)
                         } else {
-                            b"500 Unknown\r\n"
+                            (vec![b"500 Unknown\r\n".as_slice()], false)
                         };
-                        let _ = reader.get_mut().write_all(reply).await;
+                        // A failed write means the client is gone, so the handler ends.
+                        for part in reply {
+                            if reader.get_mut().write_all(part).await.is_err() {
+                                return;
+                            }
+                        }
+                        if close {
+                            break;
+                        }
                     }
                 });
             }
