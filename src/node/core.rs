@@ -4028,7 +4028,36 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn fresh_guest_scan_requires_the_same_view_and_a_durable_copy() {
-        use crate::node::migrate::{GuestViews, can_reclaim, migrate};
+        use crate::node::migrate::{GuestViews, migrate, with_verified_guest};
+
+        async fn can_reclaim(
+            shared: &Shared,
+            src: &Path,
+            res: &MigrateResult,
+            views: &GuestViews,
+        ) -> bool {
+            let competing_open = || {
+                Corestore::open_with_options(
+                    &src.join("corestore"),
+                    hypercore::storage::StoreOptions {
+                        wal: false,
+                        ..Default::default()
+                    },
+                )
+            };
+            let eligible = with_verified_guest(shared, src, res, views, || {
+                assert!(competing_open().is_err());
+                true
+            })
+            .await;
+            if eligible {
+                competing_open()
+                    .expect("lock released after decision")
+                    .close()
+                    .await;
+            }
+            eligible
+        }
 
         async fn open(path: &Path, guest: bool) -> Arc<CoreNode> {
             create_node(json!({
@@ -4118,6 +4147,20 @@ mod tests {
         assert_eq!(first, joined.unwrap());
         assert!(!can_reclaim(shared, &src, &first, &b).await);
         assert!(can_reclaim(shared, &src, &first, &a).await);
+
+        let before = migrate(shared.clone(), opts.clone(), Some(views.clone()))
+            .await
+            .unwrap();
+        let original = root.path().join("original");
+        std::fs::rename(&src, &original).unwrap();
+        std::fs::create_dir(&src).unwrap();
+        std::fs::rename(original.join("corestore"), src.join("corestore")).unwrap();
+        let marker = format!(
+            ".migrated-to-{}",
+            dest.status().await.channel.get(..16).unwrap()
+        );
+        std::fs::rename(original.join(&marker), src.join(&marker)).unwrap();
+        assert!(!can_reclaim(shared, &src, &before, &views).await);
 
         let last = migrate(shared.clone(), opts, Some(views.clone()))
             .await

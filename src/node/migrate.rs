@@ -104,7 +104,32 @@ pub async fn migrate_local_library(
 
 // Never share removal authority with a caller that joined an in-flight migration.
 // Only the initiating reclaim request receives the guest views it actually scanned.
-pub(super) type GuestViews = Arc<Mutex<HashMap<PathBuf, ([u8; 32], Vec<Value>)>>>;
+pub(super) type GuestViews = Arc<Mutex<HashMap<PathBuf, GuestView>>>;
+
+pub(super) struct GuestView {
+    key: [u8; 32],
+    ops: Vec<Value>,
+    root: std::fs::File,
+    store: std::fs::File,
+}
+
+impl GuestView {
+    fn same_dirs(&self, dir: &Path) -> bool {
+        #[cfg(unix)]
+        fn matches(file: &std::fs::File, path: &Path) -> bool {
+            use std::os::unix::fs::MetadataExt;
+            let (Ok(before), Ok(now)) = (file.metadata(), path.symlink_metadata()) else {
+                return false;
+            };
+            now.is_dir() && before.dev() == now.dev() && before.ino() == now.ino()
+        }
+        #[cfg(not(unix))]
+        fn matches(_: &std::fs::File, _: &Path) -> bool {
+            false
+        }
+        matches(&self.root, dir) && matches(&self.store, &dir.join("corestore"))
+    }
+}
 
 pub(super) async fn migrate(
     shared: Arc<Shared>,
@@ -860,6 +885,14 @@ async fn migrate_legacy_dir(
     if owner == LegacyOwner::Unknown {
         return Ok(LegacyDirReport::default());
     }
+    // Keep both directory identities alive until the final decision. A store
+    // replaced by a clone may have exactly the same guest key and view.
+    let dirs = views.and_then(|_| {
+        Some((
+            std::fs::File::open(legacy_dir).ok()?,
+            std::fs::File::open(&cs_dir).ok()?,
+        ))
+    });
     let old_store = open_legacy(shared, &cs_dir)?;
 
     let holds_active = match holds_primary(&old_store, channel) {
@@ -890,8 +923,17 @@ async fn migrate_legacy_dir(
                     if let Some(views) = views
                         && locked == 0
                         && !ops.is_empty()
+                        && let Some((root, store)) = dirs
                     {
-                        lock(views).insert(legacy_dir.to_owned(), (key, ops));
+                        lock(views).insert(
+                            legacy_dir.to_owned(),
+                            GuestView {
+                                key,
+                                ops,
+                                root,
+                                store,
+                            },
+                        );
                     }
                 }
             }
@@ -1027,11 +1069,12 @@ fn durable_copy(shared: &Shared, op: &Value) -> bool {
     remaining == 0 && hex_encode(&hash.finalize()) == entry.sha256
 }
 
-pub(super) async fn can_reclaim(
+pub(super) async fn with_verified_guest(
     shared: &Shared,
     dir: &Path,
     result: &MigrateResult,
     views: &GuestViews,
+    action: impl FnOnce() -> bool,
 ) -> bool {
     let mut scans = result
         .dirs
@@ -1043,7 +1086,7 @@ pub(super) async fn can_reclaim(
     if closing(shared) || scans.next().is_some() || !scan.complete || scan.locked != 0 {
         return false;
     }
-    let Some((key, ops)) = lock(views).remove(dir) else {
+    let Some(view) = lock(views).remove(dir) else {
         return false;
     };
     let Some(channel) = shared.channel.get() else {
@@ -1061,7 +1104,7 @@ pub(super) async fn can_reclaim(
         )
     };
     let path = dir.join("corestore");
-    if !guest() || !path.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+    if !guest() || !view.same_dirs(dir) {
         return false;
     }
     let destinations: HashMap<_, _> = channel
@@ -1071,7 +1114,7 @@ pub(super) async fn can_reclaim(
         .filter(|(_, op)| op["type"] == "announce")
         .map(|(_, op)| (entry_fingerprint(&op), op))
         .collect();
-    for op in &ops {
+    for op in &view.ops {
         let Some(dest) = destinations.get(&entry_fingerprint(op)) else {
             return false;
         };
@@ -1085,17 +1128,22 @@ pub(super) async fn can_reclaim(
     let Ok(store) = open_legacy(shared, &path) else {
         return false;
     };
+    let key = view.key;
     let unchanged = matches!(holds_primary(&store, channel), Ok(false))
         && matches!(legacy_channel(&store, LegacyOwner::CheckGuest, channel, false).await,
             Ok(Some((_, current))) if current == key)
         && read_channel_announces(&store.namespace("channel:guest"), key)
             .await
-            .is_ok_and(|current| current == ops);
-    store.close().await;
-    unchanged
+            .is_ok_and(|current| current == view.ops);
+    // Do not release the database lock between verification and the action.
+    let done = unchanged
         && !closing(shared)
         && guest()
         && read_migration_marker(&marker, &primary) == Some((0, false))
+        && view.same_dirs(dir)
+        && action();
+    store.close().await;
+    done
 }
 
 /// Copies owned media out of pre-unification legacy store folders, then deletes each folder whose
@@ -1140,19 +1188,16 @@ pub async fn reclaim_legacy_storage(
             continue;
         }
         let stats = super::safe_dir_scan::safe_dir_stats(&dir, 12);
-        if !stats.available || !can_reclaim(&shared, &dir, &res, &views).await {
+        if stats.available
+            && with_verified_guest(&shared, &dir, &res, &views, || {
+                std::fs::remove_dir_all(&dir).is_ok()
+            })
+            .await
+        {
+            removed += 1;
+            freed_bytes = freed_bytes.saturating_add(stats.bytes);
+        } else {
             kept += 1;
-            continue;
-        }
-        let bytes = stats.bytes;
-        match std::fs::remove_dir_all(&dir) {
-            Ok(()) => {
-                removed += 1;
-                freed_bytes = freed_bytes.saturating_add(bytes);
-            }
-            Err(_) => {
-                kept += 1;
-            }
         }
     }
     if res.migrated > 0 || removed > 0 {
