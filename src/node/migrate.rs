@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncWriteExt};
+use zeroize::Zeroizing;
 
 use super::PutSource;
 use super::account::probe_local;
@@ -558,26 +559,48 @@ fn legacy_owner(dir: &Path, primary: &str, shared: &Shared) -> Result<LegacyOwne
     if founded != primary || shared.is_vault_locked() {
         return Ok(LegacyOwner::Unknown);
     }
-    let path = if encrypted { vault } else { identity };
-    let data = std::fs::read(path).map_err(|err| err.to_string())?;
-    let record: Value = serde_json::from_slice(&data).map_err(|err| err.to_string())?;
+    let mut seed = None;
+    if path_exists(&identity).map_err(|err| err.to_string())? {
+        let data = Zeroizing::new(std::fs::read(identity).map_err(|err| err.to_string())?);
+        let record: Value = serde_json::from_slice(&data).map_err(|err| err.to_string())?;
+        if !crate::identity::validate_persisted_identity(&record) {
+            return Ok(LegacyOwner::Unknown);
+        }
+        // A vault leaves a scrubbed identity. Never choose between two credentials.
+        match (record.get("masterSeed"), record.get("mnemonic")) {
+            (Some(Value::String(raw)), None) if !encrypted => {
+                seed = parse_hex32(raw).map(Zeroizing::new);
+            }
+            (None, Some(Value::String(phrase))) if !encrypted => {
+                let Ok(derived) = crate::mnemonic::mnemonic_to_master_seed(phrase) else {
+                    return Ok(LegacyOwner::Unknown);
+                };
+                seed = Some(Zeroizing::new(derived));
+            }
+            (None, None) if encrypted => {}
+            (Some(Value::String(raw)), None) if encrypted && raw.is_empty() => {}
+            _ => return Ok(LegacyOwner::Unknown),
+        }
+    }
+    if encrypted {
+        let data = std::fs::read(vault).map_err(|err| err.to_string())?;
+        let record: Value = serde_json::from_slice(&data).map_err(|err| err.to_string())?;
+        if record["channelKey"] != primary
+            || record["founded"]
+                .as_str()
+                .is_some_and(|key| !key.is_empty() && key != primary)
+        {
+            return Ok(LegacyOwner::Unknown);
+        }
+    }
     let vault = lock(&shared.vault);
     let Some(active) = vault.as_ref().filter(|v| v.channel_key == primary) else {
         return Ok(LegacyOwner::Unknown);
     };
-    let matches = if encrypted {
-        record["channelKey"] == primary
-            && record["founded"]
-                .as_str()
-                .is_none_or(|key| key.is_empty() || key == primary)
-    } else {
-        record["masterSeed"].as_str().and_then(parse_hex32) == Some(active.master_seed)
-    };
-    Ok(if matches {
-        LegacyOwner::Active
-    } else {
-        LegacyOwner::Unknown
-    })
+    if !encrypted && seed.as_deref() != Some(&active.master_seed) {
+        return Ok(LegacyOwner::Unknown);
+    }
+    Ok(LegacyOwner::Active)
 }
 
 fn has_whole_blob(core: &Session, blob: &Blob) -> bool {
