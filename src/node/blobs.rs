@@ -3040,6 +3040,8 @@ where
             self.open_key(*key, true).await.ok().map(Arc::new)
         };
         let Some(core) = core else { return 0 };
+        #[cfg(test)]
+        eviction_tests::before_clear(key, &core, &self.inner.clearing_hex);
         let result = self.clear_open_core(key, &core, is_slot).await;
         if !is_slot {
             core.close();
@@ -3068,8 +3070,11 @@ where
                 .byte_length()
                 .min(scaled(blocks, core.length(), core.byte_length()));
             lock(&self.inner.clearing_hex).insert(*key);
-            let _ = core.clear(0, core.length()).await;
+            let result = core.clear(0, core.length()).await;
             lock(&self.inner.clearing_hex).remove(key);
+            if result.is_err() {
+                return 0;
+            }
             if is_slot {
                 self.sync_block_counter(core).await;
             }
@@ -4771,6 +4776,82 @@ fn watch_entry(entry: &Announce) -> crate::protocol::WatchEntry {
             byte_offset: entry.blob.byte_offset,
             byte_length: entry.blob.byte_length,
         }),
+    }
+}
+
+#[cfg(test)]
+mod eviction_tests {
+    use super::*;
+    use crate::node::{Node, core::create_node};
+
+    thread_local! {
+        static FAIL_ONCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    pub(super) fn before_clear(
+        key: &[u8; 32],
+        core: &Session,
+        clearing: &Mutex<HashSet<[u8; 32]>>,
+    ) {
+        assert!(
+            !lock(clearing).contains(key),
+            "previous clear left its guard set"
+        );
+        if FAIL_ONCE.replace(false) {
+            core.close();
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_eviction_preserves_cache_until_retry() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let dir = tempfile::tempdir()?;
+            let remote = tempfile::tempdir()?;
+            let node = create_node(json!({
+                "storage": dir.path(), "bootstrap": ["127.0.0.1:9"], "worklet": true
+            }))
+            .await?;
+            let writer = Corestore::open(remote.path())?;
+            let source = writer.get(StoreGetOptions::name("cache")).await?;
+            let bytes = b"still cached";
+            source.append(&[bytes.as_slice()]).await?;
+            let key = hex(source.key());
+            let reader = node.blob_core(&key).await?;
+            let ((ar, aw), (br, bw)) = protomux::memory::duplex(256);
+            let info = |is_initiator| protomux::StreamInfo {
+                is_initiator,
+                handshake_hash: Some([7; 64]),
+                remote_public_key: None,
+            };
+            let a = protomux::Mux::new(ar, aw, info(true));
+            let b = protomux::Mux::new(br, bw, info(false));
+            source.core().replicate(&a);
+            reader.core().replicate(&b);
+            reader.update(None).await?;
+            assert!(reader.download(0, Some(1), true).await?);
+            writer.close().await;
+            let size = bytes.len() as u64;
+            assert_eq!(node.status().await.cached_bytes, size);
+
+            FAIL_ONCE.set(true);
+            let failed = node.clear_cache(None, None).await?;
+            assert!(!FAIL_ONCE.get());
+            assert_eq!(failed.cleared_bytes, 0);
+            assert_eq!(node.status().await.cached_bytes, size);
+            let retained = node.first_block(&key, 0).await;
+            assert_eq!(retained.as_deref(), Some(bytes.as_slice()));
+
+            let retry = node.clear_cache(None, None).await?;
+            assert_eq!(retry.cleared_bytes, size);
+            assert_eq!(node.status().await.cached_bytes, 0);
+            assert!(node.first_block(&key, 0).await.is_none());
+            assert_eq!(node.clear_cache(None, None).await?.cleared_bytes, 0);
+            node.close().await?;
+            Ok::<_, Box<dyn std::error::Error>>(())
+        })
+        .await
+        .expect("cache eviction deadline")
+        .expect("cache eviction fixture");
     }
 }
 
