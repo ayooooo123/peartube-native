@@ -53,6 +53,7 @@ pub mod ssrf;
 mod suspend;
 pub mod tags;
 pub mod traffic;
+pub mod ts_rebase;
 pub mod vault;
 pub mod virtual_webm;
 pub mod wire {

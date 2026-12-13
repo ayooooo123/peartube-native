@@ -800,6 +800,29 @@ impl ArtDiskCache {
         let hash = hash_hex.trim().to_ascii_lowercase();
         lock(&self.state).find(&hash).is_some()
     }
+
+    /// Deletes every cached artwork file and resets the LRU index, returning bytes freed.
+    pub fn clear(&self) -> u64 {
+        let items: Vec<(String, u64)> = {
+            let mut st = lock(&self.state);
+            st.total_bytes = 0;
+            st.order.drain(..).map(|e| (e.hash, e.size)).collect()
+        };
+        let mut freed = 0u64;
+        for (hash, size) in items {
+            if fs::remove_file(self.bin_path(&hash)).is_ok() {
+                freed = freed.saturating_add(size);
+            }
+        }
+        let idx = self.index_path();
+        if let Ok(meta) = fs::symlink_metadata(&idx)
+            && meta.is_file()
+            && fs::remove_file(&idx).is_ok()
+        {
+            freed = freed.saturating_add(meta.len());
+        }
+        freed
+    }
 }
 
 // --- Flat bounded disk LRU caches for locally cached metadata cards and details ---
@@ -1121,6 +1144,24 @@ impl<R: DiskRecord> RecordDiskCache<R> {
 
     pub fn total_bytes(&self) -> u64 {
         lock(&self.state).total_bytes
+    }
+
+    /// Deletes every cached record file and resets the LRU index, returning bytes freed.
+    pub fn clear(&self) -> u64 {
+        let _guard = lock(&self.merge_lock);
+        let items: Vec<(String, u64)> = {
+            let mut st = lock(&self.state);
+            st.order.clear();
+            st.total_bytes = 0;
+            st.entries.drain().map(|(h, (sz, _))| (h, sz)).collect()
+        };
+        let mut freed = 0u64;
+        for (hash, size) in items {
+            if fs::remove_file(self.file_path(&hash)).is_ok() {
+                freed = freed.saturating_add(size);
+            }
+        }
+        freed
     }
 }
 

@@ -1418,7 +1418,7 @@
         "bootstrap": [],
         "lanDiscovery": true,
         "privateRouting": false,
-        "cacheMaxGb": 1,
+        "cacheMaxGb": 5,
         "metaSources": [],
         "p2pOnlyMetadata": false,
         "seedFullMetadata": false

@@ -382,6 +382,39 @@ pub trait Node: Send + Sync + 'static {
         key: Option<&str>,
         keep_blobs_hex: Option<&str>,
     ) -> impl Future<Output = Result<CacheCleared, Self::Error>> + Send;
+    fn pin(
+        &self,
+        _key: &str,
+        _on: bool,
+    ) -> impl Future<Output = Result<PinResult, CodedError>> + Send {
+        async { Err(CodedError::new("Pinning is not available")) }
+    }
+    fn pins(&self) -> impl Future<Output = Vec<PinEntry>> + Send {
+        async { Vec::new() }
+    }
+    fn storage_breakdown(
+        &self,
+        _opts: StorageBreakdownOptions,
+    ) -> impl Future<Output = Value> + Send {
+        async { Value::Null }
+    }
+    fn reclaim_legacy_storage(
+        &self,
+        _legacy_dirs: Vec<String>,
+        _protect_dirs: Vec<String>,
+    ) -> impl Future<Output = Result<ReclaimLegacyStorageResult, String>> + Send {
+        async { Ok(ReclaimLegacyStorageResult::default()) }
+    }
+    /// Read-only check that every block in `[block_offset, block_offset + block_length)` is stored
+    /// locally in `blobs_hex`.
+    fn has_blob_blocks(
+        &self,
+        _blobs_hex: &str,
+        _block_offset: u64,
+        _block_length: u64,
+    ) -> impl Future<Output = bool> + Send {
+        async { false }
+    }
     fn set_cache_max_bytes(&self, bytes: f64) -> impl Future<Output = u64> + Send;
     fn enforce_cache_ceiling(
         &self,
@@ -426,7 +459,9 @@ pub mod pair_candidate_host;
 pub mod pair_transport;
 pub mod pairing;
 pub mod replication;
+pub mod safe_dir_scan;
 pub mod sources;
 pub mod storage;
+pub mod storage_breakdown;
 
 pub mod apply;

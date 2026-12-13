@@ -996,6 +996,12 @@ impl ExternalHost {
             .await;
     }
 
+    /// Clears prewarmed external stream entries and idle embedded torrent cache files.
+    pub async fn clear_cache(&self) -> u64 {
+        lock(&self.prewarm_cache).clear();
+        self.torrent.clear_cache().await
+    }
+
     pub async fn shutdown(&self) {
         lock(&self.prewarm_cache).clear();
         let drained: Vec<ActiveTokenEntry> = {
@@ -2771,6 +2777,7 @@ mod tests {
             size: 1000,
             sha256: String::new(),
             local: true,
+            pinned: None,
             cached_bytes: 1000,
             private_entry: false,
             epoch: 0,

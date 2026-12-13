@@ -869,6 +869,59 @@ impl ApiServerTrait<CoreNode> for LoopbackApi {
         }
     }
 
+    async fn staged_copies(
+        &self,
+        drop: bool,
+    ) -> Result<Option<crate::node::api::StagedCopiesResult>, String> {
+        let mirror = {
+            let guard = self
+                .running
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            guard.as_ref().map(|running| Arc::clone(&running.mirror))
+        };
+        let Some(mirror) = mirror else {
+            return Ok(None);
+        };
+        mirror.staged_copies(drop).await.map(Some)
+    }
+
+    async fn clear_aux_cache(&self) -> u64 {
+        let running = {
+            let guard = self
+                .running
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            guard.as_ref().map(|running| {
+                (
+                    Arc::clone(&running.external),
+                    running.acquirer.list(),
+                    running.mirror.list_provider_jobs(),
+                    running.node.storage_dir().to_path_buf(),
+                )
+            })
+        };
+        let Some((external, acquire_jobs, provider_jobs, storage_dir)) = running else {
+            return 0;
+        };
+        let mut freed = external.clear_cache().await;
+        let has_active_job = acquire_jobs.iter().chain(provider_jobs.iter()).any(|job| {
+            matches!(
+                job.get("state").and_then(Value::as_str),
+                Some("queued" | "running")
+            )
+        });
+        if !has_active_job {
+            for name in ["youtube-work", "rumble-work", "soundcloud-work"] {
+                freed = freed.saturating_add(crate::node::safe_dir_scan::purge_dir_contents_safe(
+                    &storage_dir.join(name),
+                    8,
+                ));
+            }
+        }
+        freed
+    }
+
     async fn close(&self) {
         if let Some(hook) = &self.on_live {
             hook(None, None);

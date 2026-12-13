@@ -2264,6 +2264,16 @@ where
         self.watch_state.forget_imported(gone).await
     }
 
+    /// `stagedCopies({ drop })`: counts staged files and deletes verified duplicates when `drop`.
+    pub async fn staged_copies(
+        &self,
+        drop: bool,
+    ) -> Result<crate::node::api::StagedCopiesResult, String> {
+        self.watch_state
+            .staged_copies(self.ctx.node.as_ref(), drop)
+            .await
+    }
+
     /// Reconciles `<storage>/staging` against the live catalog so albums mirrored on this device
     /// whose earlier channel append was dropped (e.g. locked vault or unindexed linked device)
     /// are re-imported into the local catalog on startup without re-downloading.

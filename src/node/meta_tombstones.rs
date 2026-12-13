@@ -333,6 +333,14 @@ impl MetaCaches {
             detail_max_bytes: self.details.max_bytes(),
         }
     }
+
+    /// Empties artwork, card, and detail disk caches, returning total bytes freed.
+    pub fn clear_caches(&self) -> u64 {
+        self.art
+            .clear()
+            .saturating_add(self.cards.clear())
+            .saturating_add(self.details.clear())
+    }
 }
 
 #[cfg(test)]

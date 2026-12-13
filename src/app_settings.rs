@@ -360,6 +360,9 @@ fn list(raw: Option<&Value>, split: fn(char) -> bool) -> Vec<Value> {
     }
 }
 
+/// Smallest non-zero volunteer cache cap a device may configure (in GB).
+pub const MIN_CACHE_GB: f64 = 5.0;
+
 fn cache_max_gb(raw: Option<&Value>) -> f64 {
     match raw {
         None | Some(Value::Null) => 10.0,
@@ -370,13 +373,14 @@ fn cache_max_gb(raw: Option<&Value>) -> f64 {
                 Value::Bool(flag) => f64::from(u8::from(*flag)),
                 other => js_number(&js_string(other)),
             };
-            // `Number(raw) || 0`, then floor and clamp.
+            // `Number(raw) || 0`, then floor, clamp to >= 0, and enforce the 5 GB non-zero floor.
             let number = if number == 0.0 || number.is_nan() {
                 0.0
             } else {
                 number
             };
-            number.floor().max(0.0)
+            let gb = number.floor().max(0.0);
+            if gb > 0.0 { gb.max(MIN_CACHE_GB) } else { 0.0 }
         }
     }
 }

@@ -100,10 +100,21 @@ export function mkdtempSync (prefix) {
 
 export function statSync (path) {
   if (state.files.has(path)) {
-    return { isFile: () => true, size: Buffer.byteLength(state.files.get(path)), mtimeMs: 1000.5 }
+    return {
+      isFile: () => true,
+      isDirectory: () => false,
+      size: Buffer.byteLength(state.files.get(path)),
+      mtimeMs: 1000.5
+    }
   }
-  if (state.dirs.has(path)) return { isFile: () => false, size: 0, mtimeMs: 1000.5 }
+  if (state.dirs.has(path)) {
+    return { isFile: () => false, isDirectory: () => true, size: 0, mtimeMs: 1000.5 }
+  }
   throw new Error("ENOENT: stat '" + path + "'")
+}
+
+export function lstatSync (path) {
+  return statSync(path)
 }
 
 export function createReadStream (path) {

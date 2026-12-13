@@ -963,6 +963,152 @@ impl WatchState {
     /// row: the row matches the untouched file, which keeps the scan from importing it again until
     /// the file changes. Scans wait while this runs. Returns `id/sha256` with `deleted` or `kept`
     /// for each file it found.
+    /// Counts staged media files in `<storage>/staging` and identifies verified duplicates whose
+    /// catalog entry is local, whose on-disk SHA-256 matches (when `drop == true`), and whose
+    /// Corestore blob holds every block locally. Deletes verified duplicates only when `drop == true`.
+    pub(super) async fn staged_copies<N: Node>(
+        &self,
+        node: &N,
+        drop: bool,
+    ) -> Result<crate::node::api::StagedCopiesResult, String> {
+        let mut out = crate::node::api::StagedCopiesResult::default();
+        if !self.has_staging(self.watch_dir().as_deref()) {
+            return Ok(out);
+        }
+        let staging_root = resolve(&self.staging_dir);
+        let Ok(root_meta) = std::fs::symlink_metadata(&staging_root) else {
+            return Ok(out);
+        };
+        if !root_meta.is_dir() {
+            return Ok(out);
+        }
+        if self
+            .scanning
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return Err("An import is running; try again when it finishes.".to_owned());
+        }
+        let _held = Holding(&self.scanning);
+        for file in self.list_media(&staging_root) {
+            out.files += 1;
+            out.bytes = out.bytes.saturating_add(file.stat.size);
+            self.inspect_staged_file(node, &staging_root, &file, drop, &mut out)
+                .await;
+        }
+        Ok(out)
+    }
+
+    async fn inspect_staged_file<N: Node>(
+        &self,
+        node: &N,
+        staging_root: &str,
+        file: &Found,
+        drop: bool,
+        out: &mut crate::node::api::StagedCopiesResult,
+    ) {
+        let ledger_key = format!("{STAGED}{}", file.rel);
+        let row = self
+            .ledger
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&ledger_key)
+            .cloned();
+        let Some(row) = row else {
+            return;
+        };
+        let row_size = row.get("size").and_then(Value::as_u64).unwrap_or(u64::MAX);
+        let row_mtime = row
+            .get("mtimeMs")
+            .and_then(Value::as_f64)
+            .map(|m| m.trunc() as u64);
+        let Some(row_id) = row.get("id").and_then(Value::as_str) else {
+            return;
+        };
+        let Some(row_sha256) = row.get("sha256").and_then(Value::as_str) else {
+            return;
+        };
+        if row_size != file.stat.size || row_mtime != Some(file.stat.mtime_ms.trunc() as u64) {
+            return;
+        }
+        let Ok(matches) = node
+            .search(Some(row_id), crate::node::api::SearchOptions::default())
+            .await
+        else {
+            return;
+        };
+        let Some(item) = matches.into_iter().find(|e| {
+            e.id == row_id
+                && e.sha256 == row_sha256
+                && e.size == file.stat.size
+                && e.local
+                && !e.locked
+        }) else {
+            return;
+        };
+        let Ok(Some(op)) = node.find_entry(&item.key).await else {
+            return;
+        };
+        let op_sha256 = op.get("sha256").and_then(Value::as_str).unwrap_or("");
+        let op_size = op.get("size").and_then(Value::as_u64).unwrap_or(0);
+        let Some(op_blobs) = op.get("blobs").and_then(Value::as_str) else {
+            return;
+        };
+        let Some(op_blob) = op.get("blob") else {
+            return;
+        };
+        let block_offset = op_blob.get("blockOffset").and_then(Value::as_u64);
+        let block_length = op_blob.get("blockLength").and_then(Value::as_u64);
+        let (Some(block_offset), Some(block_length)) = (block_offset, block_length) else {
+            return;
+        };
+        if op_sha256 != row_sha256 || op_size != file.stat.size || block_length == 0 {
+            return;
+        }
+        let pre_meta = if drop {
+            let Ok(meta) = std::fs::symlink_metadata(&file.full) else {
+                return;
+            };
+            if !meta.is_file() {
+                return;
+            }
+            let Ok(digest) = sha256_file(&file.full) else {
+                return;
+            };
+            if digest != row_sha256 {
+                return;
+            }
+            Some(meta)
+        } else {
+            None
+        };
+        if !node
+            .has_blob_blocks(op_blobs, block_offset, block_length)
+            .await
+        {
+            return;
+        }
+        out.copy_files += 1;
+        out.copy_bytes = out.copy_bytes.saturating_add(file.stat.size);
+        if !drop || !verify_unchanged_staged_file(staging_root, file, pre_meta.as_ref()) {
+            return;
+        }
+        if std::fs::remove_file(&file.full).is_ok() {
+            let sidecar = format!("{}.json", file.full);
+            if std::path::Path::new(&sidecar).exists() {
+                let _ = std::fs::remove_file(&sidecar).ok();
+            }
+            out.dropped_files += 1;
+            out.dropped_bytes = out.dropped_bytes.saturating_add(file.stat.size);
+            if file.dir.is_some()
+                && let Some(parent) = std::path::Path::new(&file.full).parent()
+                && let Some(parent_str) = parent.to_str()
+            {
+                self.drop_empty_album_folder(parent_str, staging_root);
+            }
+        }
+    }
+
     pub(super) async fn forget_imported(
         &self,
         gone: &[(String, String)],
@@ -1221,6 +1367,65 @@ pub(super) fn writable_dir(files: &dyn MirrorFiles, dir: &str, now_ms: u64) -> b
     );
     files.mkdirs(dir);
     files.write(&probe, "").is_ok() && files.remove_file(&probe) == Ok(true)
+}
+
+fn sha256_file(path: &str) -> std::io::Result<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(crate::protocol::hex_encode(&hasher.finalize()))
+}
+
+fn verify_unchanged_staged_file(
+    staging_root: &str,
+    file: &Found,
+    pre: Option<&std::fs::Metadata>,
+) -> bool {
+    let Ok(root_meta) = std::fs::symlink_metadata(staging_root) else {
+        return false;
+    };
+    if !root_meta.is_dir() {
+        return false;
+    }
+    if file.dir.is_some()
+        && let Some(parent) = std::path::Path::new(&file.full).parent()
+        && !std::fs::symlink_metadata(parent).is_ok_and(|m| m.is_dir())
+    {
+        return false;
+    }
+    let Ok(cur) = std::fs::symlink_metadata(&file.full) else {
+        return false;
+    };
+    if !cur.is_file() || cur.len() != file.stat.size {
+        return false;
+    }
+    let Some(pre) = pre else {
+        return false;
+    };
+    if cur.len() != pre.len() || cur.modified().ok() != pre.modified().ok() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        cur.ino() == pre.ino()
+            && cur.dev() == pre.dev()
+            && cur.ctime() == pre.ctime()
+            && cur.ctime_nsec() == pre.ctime_nsec()
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
 }
 
 /// `<storage>/staging`.

@@ -9,12 +9,15 @@ use serde_json::{Number, Value};
 pub use crate::node::account::{
     AccountClaimResult, AccountDeleteResult, AccountPutResult, AccountState, AccountSyncStatus,
 };
-pub use crate::node::migrate::{MigrateOptions, MigrateResult};
+pub use crate::node::migrate::{
+    LegacyDirMigration, MigrateOptions, MigrateResult, ReclaimLegacyStorageResult,
+};
 pub use crate::node::pairing::{
     PairAcceptOptions, PairAcceptResult, PairAccepting, PairApproveResult, PairDenyResult,
     PairJoinOptions, PairJoinResult, PairJoining, PairLinkCheck, PairPendingRequest,
     PairPhoneConnected, PairStartOptions, PairStatus, VerifyLink,
 };
+pub use crate::node::storage_breakdown::StorageBreakdownOptions;
 pub use crate::vault::{
     PublicVaultSlot, VaultRemoveSlotResult, VaultSealPendingResult, VaultSetupResult, VaultStatus,
     VaultUnlockResult,
@@ -72,6 +75,8 @@ pub struct Status {
     pub blobs: String,
     pub blob_bytes: u64,
     pub cached_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_bytes: Option<u64>,
     pub cache_max_bytes: u64,
     pub peers: u64,
     pub lan_peers: u64,
@@ -165,6 +170,8 @@ pub struct Entry {
     pub size: u64,
     pub sha256: String,
     pub local: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned: Option<bool>,
     pub cached_bytes: u64,
     #[serde(rename = "private")]
     pub private_entry: bool,
@@ -348,6 +355,31 @@ pub struct Epoch {
 pub struct CacheCleared {
     pub cleared_bytes: u64,
     pub reclaimed_bytes: u64,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PinResult {
+    pub pinned: bool,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PinEntry {
+    pub key: String,
+    pub id: String,
+    pub title: String,
+    pub size: u64,
+    pub local_bytes: u64,
+    pub at: u64,
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StagedCopiesResult {
+    pub files: u64,
+    pub bytes: u64,
+    pub copy_files: u64,
+    pub copy_bytes: u64,
+    pub dropped_files: u64,
+    pub dropped_bytes: u64,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -630,6 +662,18 @@ pub trait ApiServer<N: crate::node::Node>: Send + Sync {
     fn notify(&self, event: &str);
     /// Called when the mobile host returns to foreground so paused/backing-off jobs can resume.
     fn resume(&self) {}
+    /// `mirror.stagedCopies({ drop })`: inspects or removes verified duplicate staged files.
+    fn staged_copies(
+        &self,
+        _drop: bool,
+    ) -> impl Future<Output = Result<Option<StagedCopiesResult>, String>> + Send {
+        async { Ok(None) }
+    }
+    /// Reclaims auxiliary caches outside Corestore (external prewarm, idle `torrent-cache`, and
+    /// idle provider `*-work` directories when no acquire/provider jobs are active).
+    fn clear_aux_cache(&self) -> impl Future<Output = u64> + Send {
+        async { 0 }
+    }
     fn close(&self) -> impl Future<Output = ()> + Send;
 }
 

@@ -72,6 +72,11 @@ impl TorrentHandle {
             .map(|m| m.metadata.clone())
     }
 
+    /// True once the info dictionary has arrived, without the clone that `metadata()` makes.
+    pub fn has_metadata(&self) -> bool {
+        self.ctx.meta_state.meta.read().is_some()
+    }
+
     pub fn torrent_bytes(&self) -> Option<Bytes> {
         self.ctx
             .meta_state

@@ -95,6 +95,11 @@ pub trait NativeTorrentResolver: Send + Sync {
         Box::pin(async {})
     }
 
+    /// Reclaims idle on-disk torrent cache files when no torrent sessions are active.
+    fn clear_cache(&self) -> BoxFuture<'_, u64> {
+        Box::pin(async { 0 })
+    }
+
     fn shutdown(&self) -> BoxFuture<'_, ()> {
         Box::pin(async {})
     }
@@ -301,6 +306,24 @@ impl NativeTorrentResolver for LazyEmbeddedTorrentResolver {
                 let _ = eng.release_session(session_id).await;
                 self.stop_if_idle().await;
             }
+        })
+    }
+
+    fn clear_cache(&self) -> BoxFuture<'_, u64> {
+        Box::pin(async move {
+            let _guard = self.lifecycle_gate.lock().await;
+            let active = lock(&self.engine)
+                .as_ref()
+                .is_some_and(|eng| eng.status().active_torrents > 0);
+            if active {
+                return 0;
+            }
+            let eng = lock(&self.engine).take();
+            if let Some(eng) = eng {
+                eng.shutdown().await;
+            }
+            let dir = lock(&self.base_cfg).storage_dir.clone();
+            crate::node::safe_dir_scan::purge_dir_contents_safe(&dir, 8)
         })
     }
 
@@ -708,6 +731,14 @@ impl TorrentAdapter {
             size_bytes: candidate.size_bytes,
             provider: "bittorrent".to_owned(),
         })
+    }
+
+    /// Clears idle embedded torrent cache files on disk and returns bytes reclaimed.
+    pub async fn clear_cache(&self) -> u64 {
+        match &self.native_resolver {
+            Some(resolver) => resolver.clear_cache().await,
+            None => 0,
+        }
     }
 }
 

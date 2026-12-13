@@ -33,3 +33,4 @@ export async function send (url, options = {}) {
 export const privateUrlsAllowed = () => true
 export function checkUrlHost () {}
 export function guardedLookup () { return undefined }
+export const logger = { debug () {}, info () {}, warn () {}, error () {} }

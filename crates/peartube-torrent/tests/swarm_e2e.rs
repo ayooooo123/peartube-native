@@ -1119,13 +1119,17 @@ async fn swarm_seeding_disabled_pauses_unfinished_and_seed_ratio_limit_pauses_fi
     drop(r_rest);
     assert_eq!(got_rest, payload[131_072..]);
 
-    // Part 2: Finished torrent with seeding_enabled=true, seed_ratio_limit=0.5 seeds Engine B
-    // and then pauses once uploaded_bytes >= 0.5 * total_bytes.
+    // Part 2: Finished torrent with seeding_enabled=true seeds Engine B and then pauses once
+    // uploaded_bytes >= seed_ratio_limit * total_bytes. Engine A is Engine B's only source.
+    // A limit that A reaches during B's read pauses A after a 250 ms grace and cuts B off, so
+    // the limit stays off (0.0) until B has the whole file. A slow upload makes B's read last
+    // longer than that grace, as on a loaded runner.
     seeder.shutdown().await;
 
     a_cfg.seeding_enabled = true;
-    a_cfg.seed_ratio_limit = 0.5;
-    engine_a.update_config(a_cfg).await.unwrap();
+    a_cfg.seed_ratio_limit = 0.0;
+    a_cfg.max_upload_kbps = 512;
+    engine_a.update_config(a_cfg.clone()).await.unwrap();
     let magnet_a = magnet_with_peer(&artifact.magnet, engine_a.listen_addr().unwrap());
 
     let mut b_cfg = test_engine_cfg(leech_b_dir.path());
@@ -1152,7 +1156,10 @@ async fn swarm_seeding_disabled_pauses_unfinished_and_seed_ratio_limit_pauses_fi
         .unwrap();
     drop(r_b);
     assert_eq!(got_b, payload);
-    engine_b.shutdown().await;
+
+    // Engine B stays connected while A reaches the limit.
+    a_cfg.seed_ratio_limit = 0.5;
+    engine_a.update_config(a_cfg).await.unwrap();
 
     timeout(TEST_TIMEOUT, async {
         while engine_a.is_session_paused(&sess_a.session_id) != Some(true) {
@@ -1161,6 +1168,7 @@ async fn swarm_seeding_disabled_pauses_unfinished_and_seed_ratio_limit_pauses_fi
     })
     .await
     .expect("finished torrent should pause after reaching seed_ratio_limit=0.5");
+    engine_b.shutdown().await;
 
     // Verify Engine C cannot resolve from paused Engine A.
     let engine_c = TorrentEngine::new(test_engine_cfg(leech_c_dir.path()))
@@ -1599,6 +1607,73 @@ async fn swarm_consecutive_ranges_under_seeding_disabled_do_not_thrash_pause() {
     .await
     .expect("idle torrent must pause after idle grace expires when seeding_enabled=false");
 
+    leecher.shutdown().await;
+    seeder.shutdown().await;
+}
+
+/// With seeding off, the seeding monitor must not pause a magnet that still waits for its
+/// metadata: the pause drops the peer, and the resolve then waits out its whole timeout. The
+/// proxy holds the seeder back for 4 monitor ticks of 250 ms, so a tick lands in that wait.
+#[tokio::test(flavor = "multi_thread")]
+async fn swarm_resolve_under_seeding_disabled_survives_slow_metadata() {
+    let fixture_dir = tempfile::tempdir().unwrap();
+    let seed_state_dir = tempfile::tempdir().unwrap();
+    let leech_dir = tempfile::tempdir().unwrap();
+
+    let file_path = fixture_dir.path().join("slow_metadata.mkv");
+    std::fs::write(&file_path, deterministic_bytes(256 * 1024, 91)).unwrap();
+    let artifact = create_local_torrent(&file_path, Some(65_536))
+        .await
+        .unwrap();
+    let seeder = TorrentEngine::new(seeder_engine_cfg(seed_state_dir.path()))
+        .await
+        .unwrap();
+    seeder
+        .seed_local_directory(artifact.torrent_bytes.clone(), &artifact.output_folder)
+        .await
+        .unwrap();
+    let seeder_addr = SocketAddr::from(([127, 0, 0, 1], seeder.listen_addr().unwrap().port()));
+
+    // Accept the leecher at once, but connect it to the seeder only after the delay.
+    let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy.local_addr().unwrap();
+    let proxy_task = tokio::spawn(async move {
+        while let Ok((mut inbound, _)) = proxy.accept().await {
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                if let Ok(mut outbound) = tokio::net::TcpStream::connect(seeder_addr).await {
+                    // Either side may close first; the test checks the resolve, not the copy.
+                    let _copied = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                }
+            });
+        }
+    });
+
+    let leecher = TorrentEngine::new(test_engine_cfg(leech_dir.path()))
+        .await
+        .unwrap();
+    let started = Instant::now();
+    let resolved = timeout(
+        TEST_TIMEOUT,
+        leecher.resolve_magnet(
+            &magnet_with_peer(&artifact.magnet, proxy_addr),
+            ResolveOpts {
+                timeout_ms: 8_000,
+                ..ResolveOpts::default()
+            },
+        ),
+    )
+    .await
+    .expect("resolve must end within the test limit");
+    let sess = resolved.unwrap_or_else(|err| {
+        panic!(
+            "resolve with seeding disabled failed after {:?}: {err:#}",
+            started.elapsed()
+        )
+    });
+    assert_eq!(sess.filename, "slow_metadata.mkv");
+
+    proxy_task.abort();
     leecher.shutdown().await;
     seeder.shutdown().await;
 }
