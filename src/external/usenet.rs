@@ -8,7 +8,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
-use futures_util::stream::{Stream, unfold};
+use futures_util::stream::{Stream, try_unfold};
 use hyper::Method;
 use hyper_rustls::ConfigBuilderExt;
 use serde_json::{Value, json};
@@ -160,6 +160,7 @@ fn parse_yenc_param(line: &[u8], key: &[u8]) -> Option<u64> {
 
 pub fn decode_yenc(raw: &[u8]) -> YencDecoded {
     let mut in_body = false;
+    let mut saw_part = false;
     let mut begin: u64 = 0;
     let mut end: u64 = 0;
     let mut total_size: u64 = 0;
@@ -175,6 +176,7 @@ pub fn decode_yenc(raw: &[u8]) -> YencDecoded {
             continue;
         }
         if line.starts_with(b"=ypart ") {
+            saw_part = true;
             if let Some(b) = parse_yenc_param(line, b"begin") {
                 begin = b.saturating_sub(1);
             }
@@ -200,6 +202,13 @@ pub fn decode_yenc(raw: &[u8]) -> YencDecoded {
                 out.push(b.wrapping_sub(42));
             }
         }
+    }
+
+    // A valid single-part yEnc file may omit `=ypart` entirely. Without it the decoder would leave
+    // `end=0` and the range stream would skip the article; infer the span from the decoded length.
+    if !saw_part {
+        begin = 0;
+        end = out.len() as u64;
     }
 
     YencDecoded {
@@ -644,12 +653,58 @@ struct NntpStreamState {
     pos: u64,
     end: u64,
     next_index: usize,
+    /// True until the first article at or before `pos` is found. Only the initial seek may step
+    /// back; once the stream moves forward, an article that begins past `pos` is a gap.
+    seeking_back: bool,
+}
+
+impl NntpStreamState {
+    /// Fetches articles from `next_index` until one covers `pos`. A gap, a decoded length that
+    /// differs from the `=ypart` span, or running out of segments is an error, never a silent
+    /// skip or short body.
+    async fn next_article(&mut self) -> Result<YencDecoded, ExternalError> {
+        loop {
+            let segment = self.segments.get(self.next_index).ok_or_else(|| {
+                ExternalError::bad_gateway("NNTP segments end before the requested range")
+            })?;
+            let raw = fetch_nntp_article(
+                &self.server,
+                &segment.message_id,
+                self.allow_private,
+                self.timeout,
+            )
+            .await?;
+            let decoded = decode_yenc(&raw);
+            if decoded.begin > self.pos {
+                if self.seeking_back && self.next_index > 0 {
+                    self.next_index -= 1;
+                    continue;
+                }
+                return Err(ExternalError::bad_gateway(
+                    "NNTP range falls in a gap between parts",
+                ));
+            }
+            // Once we move forward, an overshoot is a gap, never a reason to seek back again.
+            self.seeking_back = false;
+            self.next_index += 1;
+            if decoded.end > self.pos {
+                let len = decoded.bytes.len() as u64;
+                if decoded.end.checked_sub(decoded.begin) != Some(len) {
+                    return Err(ExternalError::bad_gateway(format!(
+                        "NNTP article decoded {len} bytes, but its =ypart span is {}..{}",
+                        decoded.begin, decoded.end
+                    )));
+                }
+                return Ok(decoded);
+            }
+        }
+    }
 }
 
 /// Streams the decoded bytes of `[start, end]` one article at a time. Each article is decoded and
 /// its overlap with the range is emitted immediately, so memory stays bounded by a single article
 /// instead of the whole requested range. Seeks start at `start / part_size` and correct drift
-/// against each article's `=ypart begin`.
+/// against each article's `=ypart begin`. The first error ends the stream.
 pub fn nntp_range_stream(
     server: UsenetServerConfig,
     file: NzbFile,
@@ -671,44 +726,20 @@ pub fn nntp_range_stream(
         pos: start,
         end,
         next_index: first_index,
+        seeking_back: true,
     };
-    unfold(state, move |mut st| async move {
-        while let Some(seg) = st.segments.get(st.next_index).cloned() {
-            let decoded =
-                match fetch_nntp_article(&st.server, &seg.message_id, st.allow_private, st.timeout)
-                    .await
-                {
-                    Ok(raw) => decode_yenc(&raw),
-                    Err(err) => return Some((Err(err), st)),
-                };
-            let seg_start = decoded.begin;
-            let seg_end = decoded.end; // 0-based exclusive
-            if seg_end <= st.pos {
-                // Entirely before what is still owed.
-                st.next_index += 1;
-                continue;
-            }
-            if seg_start > st.end {
-                // Entirely after the requested range.
-                return None;
-            }
-            if seg_start > st.pos && st.next_index > 0 {
-                // The estimate overshot; step back one part and refetch.
-                st.next_index -= 1;
-                continue;
-            }
-            let from = seg_start.max(st.pos);
-            let to = seg_end.min(st.end.saturating_add(1));
-            if from < to {
-                let chunk =
-                    decoded.bytes[(from - seg_start) as usize..(to - seg_start) as usize].to_vec();
-                st.pos = to;
-                st.next_index += 1;
-                return Some((Ok(Bytes::from(chunk)), st));
-            }
-            st.next_index += 1;
+    // `try_unfold` terminates on the first error, even if polled again.
+    try_unfold(state, |mut st| async move {
+        if st.pos > st.end {
+            return Ok(None);
         }
-        None
+        let decoded = st.next_article().await?;
+        // `next_article` guarantees begin <= pos < end and bytes.len() == end - begin.
+        let from = st.pos - decoded.begin;
+        let to = decoded.end.min(st.end.saturating_add(1)) - decoded.begin;
+        let chunk = Bytes::from(decoded.bytes).slice(from as usize..to as usize);
+        st.pos = decoded.begin + to;
+        Ok(Some((chunk, st)))
     })
 }
 
@@ -723,6 +754,7 @@ mod tests {
     use hyper::service::service_fn;
     use hyper::{Request, Response};
     use hyper_util::rt::TokioIo;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::net::TcpListener;
 
     const TEST_TIMEOUT: Duration = Duration::from_secs(5);
@@ -745,6 +777,279 @@ mod tests {
         }
         out.extend_from_slice(format!("\r\n=yend size={} part=1\r\n", payload.len()).as_bytes());
         out
+    }
+
+    /// A single-part yEnc article that omits `=ypart` entirely (a valid poster behavior).
+    fn encode_yenc_single(payload: &[u8], total_size: u64) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(
+            format!("=ybegin part=1 line=128 size={total_size} name=test.bin\r\n").as_bytes(),
+        );
+        for &b in payload {
+            let encoded = b.wrapping_add(42);
+            if matches!(encoded, 0x00 | 0x0a | 0x0d | b'=') {
+                out.push(b'=');
+                out.push(encoded.wrapping_add(64));
+            } else {
+                out.push(encoded);
+            }
+        }
+        out.extend_from_slice(format!("\r\n=yend size={} part=1\r\n", payload.len()).as_bytes());
+        out
+    }
+
+    /// Serves `(message_id, body)` articles; each body must end with the `.\r\n` terminator. An
+    /// unknown id answers `430`. `conns` counts accepted connections.
+    async fn spawn_nntp_mock(articles: Vec<(String, Vec<u8>)>, conns: Arc<AtomicUsize>) -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind nntp mock");
+        let port = listener.local_addr().expect("addr").port();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                conns.fetch_add(1, Ordering::Relaxed);
+                let articles = articles.clone();
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(stream);
+                    let _ = reader.get_mut().write_all(b"200 Mock NNTP Ready\r\n").await;
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        match reader.read_line(&mut line).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {}
+                        }
+                        let cmd = line.trim_end();
+                        let reply: &[u8] = if cmd == "AUTHINFO USER alice" {
+                            b"381 Pass required\r\n"
+                        } else if cmd == "AUTHINFO PASS secret" {
+                            b"281 Auth ok\r\n"
+                        } else if let Some(id) =
+                            cmd.strip_prefix("BODY <").and_then(|s| s.strip_suffix('>'))
+                        {
+                            match articles.iter().find(|(mid, _)| mid == id) {
+                                Some((_, body)) => {
+                                    let _ = reader.get_mut().write_all(b"222 body\r\n").await;
+                                    let _ = reader.get_mut().write_all(body).await;
+                                    continue;
+                                }
+                                None => b"430 no such article\r\n",
+                            }
+                        } else if cmd == "QUIT" {
+                            let _ = reader.get_mut().write_all(b"205 Bye\r\n").await;
+                            break;
+                        } else {
+                            b"500 Unknown\r\n"
+                        };
+                        let _ = reader.get_mut().write_all(reply).await;
+                    }
+                });
+            }
+        });
+        port
+    }
+
+    fn local_server(port: u16) -> UsenetServerConfig {
+        UsenetServerConfig {
+            id: "u1".to_owned(),
+            name: "LocalNNTP".to_owned(),
+            enabled: true,
+            host: "127.0.0.1".to_owned(),
+            port,
+            tls: false,
+            username: "alice".to_owned(),
+            password: "secret".to_owned(),
+            connections: 2,
+        }
+    }
+
+    /// One NZB file whose segment `i` has message id `seg{i}`.
+    fn nzb_file(parts: usize) -> NzbFile {
+        NzbFile {
+            subject: "test".to_owned(),
+            filename: "test.mkv".to_owned(),
+            segments: (0..parts)
+                .map(|i| NzbSegment {
+                    bytes: 400,
+                    number: i as u32 + 1,
+                    message_id: format!("seg{i}"),
+                })
+                .collect(),
+            total_bytes: 400 * parts as u64,
+        }
+    }
+
+    /// `(message_id, body)` for a yEnc part with a 1-based `begin`, terminator included.
+    fn article(id: usize, payload: &[u8], begin_1based: u64, total: u64) -> (String, Vec<u8>) {
+        let mut body = encode_yenc_test(payload, begin_1based, total);
+        body.extend_from_slice(b".\r\n");
+        (format!("seg{id}"), body)
+    }
+
+    /// Collects every item of the range stream. The timeout turns a stream that never ends into a
+    /// test failure instead of a hang.
+    async fn collect_range(
+        port: u16,
+        file: NzbFile,
+        start: u64,
+        end: u64,
+        part_size: u64,
+    ) -> Vec<Result<Bytes, ExternalError>> {
+        let stream = nntp_range_stream(
+            local_server(port),
+            file,
+            start,
+            end,
+            true,
+            Duration::from_secs(3),
+            part_size,
+        );
+        tokio::time::timeout(TEST_TIMEOUT, stream.collect::<Vec<_>>())
+            .await
+            .expect("the range stream must end")
+    }
+
+    /// Four contiguous 10-byte parts: `[0,10) [10,20) [20,30) [30,40)`.
+    fn four_parts() -> Vec<(String, Vec<u8>)> {
+        let parts: [&[u8]; 4] = [b"0123456789", b"abcdefghij", b"ABCDEFGHIJ", b"KLMNOPQRST"];
+        parts
+            .iter()
+            .enumerate()
+            .map(|(i, data)| article(i, data, (i * 10 + 1) as u64, 40))
+            .collect()
+    }
+
+    #[test]
+    fn decode_yenc_single_part_without_ypart_infers_span() {
+        let payload = b"0123456789";
+        let decoded = decode_yenc(&encode_yenc_single(payload, 10));
+        assert_eq!(decoded.bytes, payload);
+        assert_eq!(
+            (decoded.begin, decoded.end, decoded.total_size),
+            (0, 10, 10)
+        );
+    }
+
+    #[tokio::test]
+    async fn nntp_range_stream_single_part_without_ypart() {
+        let mut body = encode_yenc_single(b"0123456789abcdefghij", 20);
+        body.extend_from_slice(b".\r\n");
+        let conns = Arc::new(AtomicUsize::new(0));
+        let port = spawn_nntp_mock(vec![("seg0".to_owned(), body)], conns).await;
+        let items = collect_range(port, nzb_file(1), 5, 14, 1).await;
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert_eq!(items[0].as_ref().expect("chunk ok").as_ref(), b"56789abcde");
+    }
+
+    #[tokio::test]
+    async fn nntp_range_stream_seek_skips_parts() {
+        let conns = Arc::new(AtomicUsize::new(0));
+        let port = spawn_nntp_mock(four_parts(), Arc::clone(&conns)).await;
+        let items = collect_range(port, nzb_file(4), 25, 28, 10).await;
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert_eq!(items[0].as_ref().expect("chunk ok").as_ref(), b"FGHI");
+        // The seek lands directly on part 3 without opening parts 0-2.
+        assert_eq!(conns.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn nntp_range_stream_overshot_seek_steps_back_once_and_continues() {
+        // A part-size estimate of 5 points `start=25` at index 5 (clamped to 3, which begins at
+        // 30). The stream steps back to part 2 and then reads forward through part 3.
+        let conns = Arc::new(AtomicUsize::new(0));
+        let port = spawn_nntp_mock(four_parts(), Arc::clone(&conns)).await;
+        let items = collect_range(port, nzb_file(4), 25, 33, 5).await;
+        let body: Vec<u8> = items
+            .iter()
+            .flat_map(|item| item.as_ref().expect("chunk ok").to_vec())
+            .collect();
+        assert_eq!(body, b"FGHIJKLMN");
+        assert_eq!(conns.load(Ordering::Relaxed), 3, "parts 3, 2, then 3");
+    }
+
+    #[tokio::test]
+    async fn nntp_range_stream_gap_yields_error() {
+        // Part 1 spans [0,10), part 2 spans [15,25): bytes 10..14 are missing.
+        let articles = vec![
+            article(0, b"0123456789", 1, 25),
+            article(1, b"ABCDEFGHIJ", 16, 25),
+        ];
+        let port = spawn_nntp_mock(articles, Arc::new(AtomicUsize::new(0))).await;
+        let items = collect_range(port, nzb_file(2), 5, 20, 10).await;
+        assert_eq!(items.len(), 2, "one chunk then a gap error: {items:?}");
+        assert_eq!(items[0].as_ref().expect("chunk ok").as_ref(), b"56789");
+        let err = items[1].as_ref().expect_err("gap should error");
+        assert!(err.message.contains("gap"), "unexpected: {}", err.message);
+    }
+
+    #[tokio::test]
+    async fn nntp_range_stream_gap_before_the_first_part_yields_error() {
+        // The only part spans [10,20); bytes 5..9 do not exist and must not be filled from 10..
+        let port = spawn_nntp_mock(
+            vec![article(0, b"ABCDEFGHIJ", 11, 20)],
+            Arc::new(AtomicUsize::new(0)),
+        )
+        .await;
+        let items = collect_range(port, nzb_file(1), 5, 14, 10).await;
+        assert_eq!(
+            items.len(),
+            1,
+            "no shifted bytes before the error: {items:?}"
+        );
+        let err = items[0].as_ref().expect_err("gap should error");
+        assert!(err.message.contains("gap"), "unexpected: {}", err.message);
+    }
+
+    #[tokio::test]
+    async fn nntp_range_stream_short_part_yields_error() {
+        // The part header declares 20 bytes, but only 10 are posted.
+        let mut body =
+            b"=ybegin part=1 line=128 size=20 name=test.bin\r\n=ypart begin=1 end=20\r\n".to_vec();
+        body.extend(b"0123456789".iter().map(|b| b + 42));
+        body.extend_from_slice(b"\r\n=yend size=20 part=1\r\n.\r\n");
+        let port = spawn_nntp_mock(
+            vec![("seg0".to_owned(), body)],
+            Arc::new(AtomicUsize::new(0)),
+        )
+        .await;
+        let items = collect_range(port, nzb_file(1), 0, 19, 20).await;
+        assert_eq!(items.len(), 1, "a span error, not a panic: {items:?}");
+        let err = items[0].as_ref().expect_err("short part should error");
+        assert!(err.message.contains("span"), "unexpected: {}", err.message);
+    }
+
+    #[tokio::test]
+    async fn nntp_range_stream_segments_ending_early_yield_error() {
+        // The file declares 20 bytes, but the NZB lists only the part for [0,10).
+        let port = spawn_nntp_mock(
+            vec![article(0, b"0123456789", 1, 20)],
+            Arc::new(AtomicUsize::new(0)),
+        )
+        .await;
+        let items = collect_range(port, nzb_file(1), 0, 19, 10).await;
+        assert_eq!(items.len(), 2, "one chunk then an error: {items:?}");
+        assert_eq!(items[0].as_ref().expect("chunk ok").as_ref(), b"0123456789");
+        let err = items[1].as_ref().expect_err("a short file should error");
+        assert!(
+            err.message.contains("end before"),
+            "unexpected: {}",
+            err.message
+        );
+    }
+
+    #[tokio::test]
+    async fn nntp_range_stream_body_failure_ends_the_stream() {
+        let conns = Arc::new(AtomicUsize::new(0));
+        let port = spawn_nntp_mock(Vec::new(), Arc::clone(&conns)).await;
+        let items = collect_range(port, nzb_file(1), 0, 9, 10).await;
+        assert_eq!(items.len(), 1, "one error, then the stream ends: {items:?}");
+        let err = items[0].as_ref().expect_err("BODY failure should error");
+        assert!(err.message.contains("BODY"), "unexpected: {}", err.message);
+        assert_eq!(
+            conns.load(Ordering::Relaxed),
+            1,
+            "no refetch after the error"
+        );
     }
 
     #[test]
