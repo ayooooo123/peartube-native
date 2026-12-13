@@ -1215,13 +1215,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn legacy_dirs_rescan_markers_but_skip_self_duplicates_and_folders_without_a_store() {
+    fn legacy_dirs_skip_self_duplicates_markers_and_folders_without_a_store() {
         let root = tempfile::tempdir().expect("tempdir");
         let storage = root.path().join("app");
         let legacy = root.path().join("default");
         let marked = root.path().join("channels-v2");
         let empty = root.path().join("linked");
-        for dir in [&storage, &legacy, &marked] {
+        std::fs::create_dir_all(&marked).expect("marker folder");
+        for dir in [&storage, &legacy] {
             std::fs::create_dir_all(dir.join("corestore")).expect("store dir");
         }
         std::fs::create_dir_all(&empty).expect("empty dir");
@@ -1239,8 +1240,15 @@ mod tests {
             .chain([String::new(), format!("{}/../default", empty.display())])
             .collect();
 
+        let needing = legacy_dirs_needing_copy(&storage, &dirs);
+        assert_eq!(needing, vec![legacy.display().to_string()]);
+
+        // A marker by itself is not a store. Once a store appears under it, a
+        // fresh scan is mandatory even if the caller did not request force.
+        std::fs::create_dir(marked.join("corestore")).expect("new store");
+        let forced = legacy_dirs_needing_copy(&storage, &dirs);
         assert_eq!(
-            legacy_dirs_needing_copy(&storage, &dirs),
+            forced,
             vec![legacy.display().to_string(), marked.display().to_string()]
         );
 

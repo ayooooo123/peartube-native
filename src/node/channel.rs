@@ -531,8 +531,11 @@ pub async fn read_channel_announces(
         key_pair: None,
     });
     let bee = Autobee::open(ns, Some(key), handlers).await?;
-    let _ = bee.update().await;
-    let read = view_announces(bee.view.view()).await;
+    // A readable old view is not a current scan if the writer drain failed.
+    let read = match bee.update().await {
+        Ok(()) => view_announces(bee.view.view()).await,
+        Err(error) => Err(ChannelError::from(error)),
+    };
     let _ = bee.close().await;
     read
 }
