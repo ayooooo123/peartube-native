@@ -18,7 +18,7 @@ use corestore::Corestore;
 use hyperbee::Bee;
 use serde_json::{Value, json};
 
-use super::api::{DiscoveredSource, Removed, Source, SourceSpec};
+use super::api::{DiscoveredSource, Removed, Source, SourceObject, SourceSpec};
 use super::apply::Apply;
 use super::local_db::{LocalDb, LocalDbError};
 use super::replication::ScopedReplication;
@@ -45,6 +45,13 @@ pub type FlushHook = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = ()> + Send>> + 
 /// `ctx.channel.releaseLanding(channelHex, { purge })`.
 pub type ReleaseLandingHook =
     Arc<dyn Fn(String, bool) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+
+/// `ctx.identity.addAccessKey({ channel, epoch, key })`.
+pub type AccessKeyHook = Arc<
+    dyn Fn(String, u64, String) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>>
+        + Send
+        + Sync,
+>;
 
 /// A channel-view scan's failure: a block that never arrived keeps the previous snapshot.
 #[derive(Debug)]
@@ -248,6 +255,7 @@ pub struct SourcesDeps {
     pub make_apply: Arc<dyn Fn(&str) -> Apply + Send + Sync>,
     pub flush: FlushHook,
     pub release_landing: ReleaseLandingHook,
+    pub add_access_key: AccessKeyHook,
     pub cache_file: PathBuf,
     pub local_db: Option<Arc<LocalDb>>,
     pub worklet: bool,
@@ -895,8 +903,41 @@ impl Sources {
         }
     }
 
-    /// `addSource(spec, wake)`.
+    /// `addSource`'s access branch: `addAccessKey`, then `{ key: channel, kind: 'channel', alias }`
+    /// with `spec.alias ?? parsed.alias`. Any other spec passes through unchanged.
+    async fn redeem_access(&self, spec: SourceSpec) -> Result<SourceSpec, String> {
+        let (text, alias) = match &spec {
+            SourceSpec::Uri(text) => (Some(text.as_str()), None),
+            SourceSpec::Object(object) => (
+                object
+                    .uri
+                    .as_deref()
+                    .filter(|uri| !uri.is_empty())
+                    .or(object.key.as_deref()),
+                object.alias.clone(),
+            ),
+        };
+        let Some(Ok(crate::protocol::ParsedUri::Access {
+            channel,
+            epoch,
+            epoch_key,
+            alias: link_alias,
+        })) = text.map(crate::protocol::parse_uri)
+        else {
+            return Ok(spec);
+        };
+        (self.deps.add_access_key)(channel.clone(), epoch, epoch_key).await?;
+        Ok(SourceSpec::Object(SourceObject {
+            uri: None,
+            key: Some(channel),
+            kind: Some("channel".to_owned()),
+            alias: Some(alias.unwrap_or(link_alias)),
+        }))
+    }
+
+    /// `addSource(spec, wake)`. An access link saves its epoch key, then follows its channel.
     pub async fn add(&self, spec: SourceSpec, wake: bool) -> Result<Source, String> {
+        let spec = self.redeem_access(spec).await?;
         let (key, alias) = match &spec {
             SourceSpec::Uri(text) => {
                 let lower = text.trim().to_lowercase();
