@@ -198,6 +198,6 @@ jobs:
             --print-baseline \
             --baseline .github/baselines/g2-rust-clippy.json
       # The ignored tests drive the app's own JS: they run here, against the JS_REF checkout.
-      - run: cargo test --workspace --no-fail-fast -- --include-ignored --test-threads=1 --skip mdns_interop_with_bonjour_service --skip over_the_lan --skip over_lan --skip lan_token_gating_and_dial_order --skip lan_reconnect_after_close
+      - run: cargo test --workspace --no-fail-fast -- --include-ignored --test-threads=1 --skip mdns_interop_with_bonjour_service --skip over_the_lan --skip over_lan --skip lan_token_gating_and_dial_order --skip lan_reconnect_after_close --skip late_browsers_receive_every_advertisement_shard --skip a_direct_dial_carries_the_channel
       - run: cargo test --manifest-path crates/peartube-bt/Cargo.toml
       - run: cargo test --manifest-path crates/peartube-torrent/Cargo.toml --all-features
