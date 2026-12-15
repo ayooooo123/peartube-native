@@ -1293,14 +1293,15 @@ mod tests {
         assert!(!ok_bad);
         assert_eq!(store.piece_status(0), PieceStatus::Needed);
 
-        // Register waiter BEFORE verify_and_commit
-        let notify = Arc::clone(&store.piece_notify);
+        // Register waiter BEFORE verify_and_commit: notify_waiters() wakes only registered
+        // waiters, and the spawned task may not have polled notified() before the commit.
+        let mut notified = Box::pin(Arc::clone(&store.piece_notify).notified_owned());
+        notified.as_mut().enable();
         let waiter = tokio::spawn(async move {
-            tokio::time::timeout(std::time::Duration::from_secs(2), notify.notified())
+            tokio::time::timeout(std::time::Duration::from_secs(2), notified)
                 .await
                 .is_ok()
         });
-        tokio::task::yield_now().await;
 
         let ok_good = store.verify_and_commit(0, vec![0x5Au8; 32_768]).unwrap();
         assert!(ok_good);
