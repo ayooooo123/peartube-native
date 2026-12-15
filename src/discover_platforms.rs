@@ -182,7 +182,12 @@ fn generate_yt_nonce(len: usize) -> String {
 }
 
 pub fn append_cpn_to_url(raw_url: &str, cpn: &str) -> String {
-    if cpn.is_empty() || raw_url.contains("?cpn=") || raw_url.contains("&cpn=") {
+    // A fragment never reaches the server, so cpn goes into the query before it.
+    let (before_fragment, fragment) = match raw_url.split_once('#') {
+        Some((head, tail)) => (head, Some(tail)),
+        None => (raw_url, None),
+    };
+    if cpn.is_empty() || before_fragment.contains("?cpn=") || before_fragment.contains("&cpn=") {
         return raw_url.to_owned();
     }
     let Ok(parsed) = Url::parse(raw_url) else {
@@ -209,12 +214,15 @@ pub fn append_cpn_to_url(raw_url: &str, cpn: &str) -> String {
     if parsed.query_pairs().any(|(k, _)| k == "cpn") {
         return raw_url.to_owned();
     }
-    let sep = if raw_url.contains('?') {
+    let sep = if before_fragment.contains('?') {
         "&cpn="
     } else {
         "?cpn="
     };
-    format!("{raw_url}{sep}{cpn}")
+    match fragment {
+        Some(fragment) => format!("{before_fragment}{sep}{cpn}#{fragment}"),
+        None => format!("{before_fragment}{sep}{cpn}"),
+    }
 }
 
 fn append_cpn_to_streaming_data(data: &mut Value, cpn: &str) {
@@ -3020,6 +3028,7 @@ mod tests {
             cpn: Option<String>,
             api_format_hdr: Option<String>,
             client_id_hdr: Option<String>,
+            visitor_hdr: Option<String>,
             visitor_body: Option<String>,
         }
         let calls: Arc<Mutex<Vec<ReqRecord>>> = Arc::new(Mutex::new(Vec::new()));
@@ -3048,6 +3057,11 @@ mod tests {
                             let client_id_hdr = req
                                 .headers()
                                 .get("x-youtube-client-name")
+                                .and_then(|v| v.to_str().ok())
+                                .map(str::to_owned);
+                            let visitor_hdr = req
+                                .headers()
+                                .get("x-goog-visitor-id")
                                 .and_then(|v| v.to_str().ok())
                                 .map(str::to_owned);
                             let body_bytes = req
@@ -3096,6 +3110,7 @@ mod tests {
                                 cpn: cpn.clone(),
                                 api_format_hdr: api_format_hdr.clone(),
                                 client_id_hdr,
+                                visitor_hdr,
                                 visitor_body: visitor_body.clone(),
                             });
                             let resp_json = if path == "/youtubei/v1/visitor_id" {
@@ -3181,6 +3196,7 @@ mod tests {
         assert_eq!(recorded[0].os_version.as_deref(), Some("26.6.0.23O770"));
         assert_eq!(recorded[0].api_format_hdr.as_deref(), Some("2"));
         assert_eq!(recorded[0].client_id_hdr, None);
+        assert_eq!(recorded[0].visitor_hdr, None);
         assert_eq!(recorded[1].path, "/youtubei/v1/player");
         assert!(recorded[1].query.contains("prettyPrint=false"));
         let t_val = recorded[1]
@@ -3202,6 +3218,7 @@ mod tests {
         assert_eq!(recorded[1].os_version.as_deref(), Some("26.6.0.23O770"));
         assert_eq!(recorded[1].api_format_hdr.as_deref(), Some("2"));
         assert_eq!(recorded[1].client_id_hdr, None);
+        assert_eq!(recorded[1].visitor_hdr, None);
         assert_eq!(recorded[1].visitor_body.as_deref(), Some("CgtvisionSeed99"));
         assert_eq!(recorded[1].cpn.as_deref(), Some(cpn));
 
@@ -3223,6 +3240,30 @@ mod tests {
         );
 
         srv.abort();
+    }
+
+    #[test]
+    fn append_cpn_to_url_puts_cpn_in_the_query_before_a_fragment() {
+        let cpn = "AbCdEfGhIjKlMnOp";
+        assert_eq!(
+            append_cpn_to_url(
+                "https://rr1.googlevideo.com/videoplayback?itag=248#t=10",
+                cpn
+            ),
+            "https://rr1.googlevideo.com/videoplayback?itag=248&cpn=AbCdEfGhIjKlMnOp#t=10"
+        );
+        assert_eq!(
+            append_cpn_to_url("https://rr1.googlevideo.com/videoplayback#x?y", cpn),
+            "https://rr1.googlevideo.com/videoplayback?cpn=AbCdEfGhIjKlMnOp#x?y"
+        );
+        // A cpn inside the fragment is not in the query, so the query still gets one.
+        assert_eq!(
+            append_cpn_to_url(
+                "https://rr1.googlevideo.com/videoplayback?itag=1#&cpn=frag",
+                cpn
+            ),
+            "https://rr1.googlevideo.com/videoplayback?itag=1&cpn=AbCdEfGhIjKlMnOp#&cpn=frag"
+        );
     }
 
     #[tokio::test]
