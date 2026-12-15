@@ -4065,7 +4065,7 @@ mod tests {
                 "bootstrap":["127.0.0.1:9"], "lanDiscovery":false
             }))
             .await
-            .unwrap()
+            .expect("open node")
         }
         async fn save(path: &Path, id: &str, bytes: &[u8]) -> Value {
             let source = open(path, true).await;
@@ -4081,16 +4081,20 @@ mod tests {
             source
                 .publish(meta, NodeSource::bytes(bytes))
                 .await
-                .unwrap();
+                .expect("publish");
             let row = source
                 .search(Some(id), SearchOptions::default())
                 .await
-                .unwrap();
-            let op = source.find_entry(&row[0].key).await.unwrap().unwrap();
-            source.close().await.unwrap();
+                .expect("search");
+            let op = source
+                .find_entry(&row[0].key)
+                .await
+                .expect("find entry")
+                .expect("entry exists");
+            source.close().await.expect("close source");
             op
         }
-        let root = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().expect("temp dir");
         let src = root.path().join("guest");
         let opts = MigrateOptions {
             legacy_dirs: vec![src.display().to_string()],
@@ -4102,24 +4106,24 @@ mod tests {
         let views = GuestViews::default();
         let first = migrate(shared.clone(), opts.clone(), Some(views.clone()))
             .await
-            .unwrap();
+            .expect("migrate");
         assert_eq!(first.copied, 1);
         assert!(can_reclaim(shared, &src, &first, &views).await);
 
         // An existing listing with the same fingerprint but no owned bytes is not a copy.
         let remote = open(&root.path().join("metadata"), false).await;
-        remote.append(op).await.unwrap();
+        remote.append(op).await.expect("append listing");
         let res = migrate(remote.inner.clone(), opts.clone(), Some(views.clone()))
             .await
-            .unwrap();
+            .expect("migrate");
         assert_eq!(res.copied, 0);
         assert!(res.dirs[0].complete);
         assert!(!can_reclaim(&remote.inner, &src, &res, &views).await);
-        remote.close().await.unwrap();
+        remote.close().await.expect("close remote");
 
         let res = migrate(shared.clone(), opts.clone(), Some(views.clone()))
             .await
-            .unwrap();
+            .expect("migrate");
         let mut wrong = res.clone();
         wrong.dirs[0].dir = root.path().join("other").display().to_string();
         assert!(!can_reclaim(shared, &src, &wrong, &views).await);
@@ -4134,7 +4138,7 @@ mod tests {
         assert!(!can_reclaim(shared, &src, &res, &views).await);
         let next = migrate(shared.clone(), opts.clone(), Some(views.clone()))
             .await
-            .unwrap();
+            .expect("migrate");
         assert_eq!(next.copied, 1);
         assert!(can_reclaim(shared, &src, &next, &views).await);
 
@@ -4143,38 +4147,42 @@ mod tests {
             migrate(shared.clone(), opts.clone(), Some(a.clone())),
             migrate(shared.clone(), MigrateOptions::default(), Some(b.clone()))
         );
-        let first = first.unwrap();
-        assert_eq!(first, joined.unwrap());
+        let first = first.expect("first migrate");
+        assert_eq!(first, joined.expect("joined migrate"));
         assert!(!can_reclaim(shared, &src, &first, &b).await);
         assert!(can_reclaim(shared, &src, &first, &a).await);
 
         let before = migrate(shared.clone(), opts.clone(), Some(views.clone()))
             .await
-            .unwrap();
+            .expect("migrate");
         let original = root.path().join("original");
-        std::fs::rename(&src, &original).unwrap();
-        std::fs::create_dir(&src).unwrap();
-        std::fs::rename(original.join("corestore"), src.join("corestore")).unwrap();
+        std::fs::rename(&src, &original).expect("move guest");
+        std::fs::create_dir(&src).expect("recreate guest");
+        std::fs::rename(original.join("corestore"), src.join("corestore")).expect("move corestore");
         let marker = format!(
             ".migrated-to-{}",
-            dest.status().await.channel.get(..16).unwrap()
+            dest.status()
+                .await
+                .channel
+                .get(..16)
+                .expect("channel prefix")
         );
-        std::fs::rename(original.join(&marker), src.join(&marker)).unwrap();
+        std::fs::rename(original.join(&marker), src.join(&marker)).expect("move marker");
         assert!(!can_reclaim(shared, &src, &before, &views).await);
 
         let last = migrate(shared.clone(), opts, Some(views.clone()))
             .await
-            .unwrap();
-        std::fs::write(src.join("identity.json"), b"{}").unwrap();
+            .expect("migrate");
+        std::fs::write(src.join("identity.json"), b"{}").expect("write identity");
         assert!(!can_reclaim(shared, &src, &last, &views).await);
-        dest.close().await.unwrap();
+        dest.close().await.expect("close destination");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn guest_file_ownership_requires_an_isolated_store() {
         use crate::node::migrate::{GuestViews, migrate, with_verified_guest};
 
-        let root = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().expect("temp dir");
         let mut approved = Vec::new();
         for case in [
             "clean",
@@ -4193,7 +4201,7 @@ mod tests {
                     "bootstrap":["127.0.0.1:9"], "lanDiscovery":false
                 }))
             };
-            let guest = open(src.clone(), true).await.unwrap();
+            let guest = open(src.clone(), true).await.expect("open guest");
             guest
                 .publish(
                     PutMeta {
@@ -4208,8 +4216,8 @@ mod tests {
                     NodeSource::bytes(b"guest media"),
                 )
                 .await
-                .unwrap();
-            guest.close().await.unwrap();
+                .expect("publish guest clip");
+            guest.close().await.expect("close guest");
 
             let account = src.join("account-store");
             assert!(!account.exists());
@@ -4220,16 +4228,20 @@ mod tests {
                 _ => src.join("only-copy"),
             };
             if case == "nested" {
-                std::fs::create_dir_all(extra.parent().unwrap()).unwrap();
+                std::fs::create_dir_all(extra.parent().expect("nested parent"))
+                    .expect("create nested dir");
             }
             if matches!(case, "ordinary" | "nested" | "db-file" | "fake-receipt") {
-                std::fs::write(&extra, b"original").unwrap();
+                std::fs::write(&extra, b"original").expect("write extra file");
             }
-            let writer = (case == "busy").then(|| Corestore::open(&account).unwrap());
+            let writer =
+                (case == "busy").then(|| Corestore::open(&account).expect("open account store"));
             if writer.is_some() {
                 assert!(Corestore::open(&account).is_err());
             }
-            let dest = open(dir.join("dest"), false).await.unwrap();
+            let dest = open(dir.join("dest"), false)
+                .await
+                .expect("open destination");
             let views = GuestViews::default();
             let result = migrate(
                 dest.inner.clone(),
@@ -4240,11 +4252,11 @@ mod tests {
                 Some(views.clone()),
             )
             .await
-            .unwrap();
+            .expect("migrate");
             assert_eq!(result.copied, 1, "{case}");
             assert!(result.dirs[0].complete, "{case}");
             if matches!(case, "late" | "nested") {
-                std::fs::write(&extra, b"changed!").unwrap();
+                std::fs::write(&extra, b"changed!").expect("change extra file");
             }
             let mut called = false;
             let allowed = with_verified_guest(&dest.inner, &src, &result, &views, || {
@@ -4267,25 +4279,25 @@ mod tests {
                 } else {
                     b"original"
                 };
-                assert_eq!(std::fs::read(extra).unwrap(), expected);
+                assert_eq!(std::fs::read(extra).expect("read extra file"), expected);
             }
-            dest.close().await.unwrap();
+            dest.close().await.expect("close destination");
         }
         assert_eq!(approved, ["clean"]);
     }
 
     #[tokio::test]
     async fn guest_scan_does_not_initialize_a_missing_database() {
-        let root = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().expect("temp dir");
         let src = root.path().join("guest");
         let store = src.join("corestore");
-        std::fs::create_dir_all(&store).unwrap();
+        std::fs::create_dir_all(&store).expect("create corestore dir");
         let dest = create_node(json!({
             "storage":root.path().join("dest"), "worklet":true, "streamServer":false,
             "bootstrap":["127.0.0.1:9"], "lanDiscovery":false
         }))
         .await
-        .unwrap();
+        .expect("open destination");
         let result = crate::node::migrate::migrate(
             dest.inner.clone(),
             MigrateOptions {
@@ -4295,9 +4307,9 @@ mod tests {
             Some(crate::node::migrate::GuestViews::default()),
         )
         .await;
-        assert!(!result.unwrap().dirs[0].complete);
+        assert!(!result.expect("migrate").dirs[0].complete);
         assert!(!store.join("db").exists());
-        dest.close().await.unwrap();
+        dest.close().await.expect("close destination");
     }
 
     #[tokio::test]

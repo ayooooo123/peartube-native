@@ -548,6 +548,8 @@ enum LegacyOwner {
 
 /// A founded key survives account switches. Check the current account separately before
 /// importing from that channel. An empty account record is not evidence of a guest.
+/// A saved master seed proves the account by itself: a guest that a QR link moved to
+/// this account keeps its empty founded key.
 fn legacy_owner(dir: &Path, primary: &str, shared: &Shared) -> Result<LegacyOwner, String> {
     let founded = read_founded_from_dir(dir)?;
     let identity = dir.join("identity.json");
@@ -556,9 +558,10 @@ fn legacy_owner(dir: &Path, primary: &str, shared: &Shared) -> Result<LegacyOwne
     if founded.is_empty() && !encrypted && !path_exists(&identity).map_err(|err| err.to_string())? {
         return Ok(LegacyOwner::CheckGuest);
     }
-    if founded != primary || shared.is_vault_locked() {
+    if shared.is_vault_locked() {
         return Ok(LegacyOwner::Unknown);
     }
+    let founded_matches = founded == primary;
     let mut seed = None;
     if path_exists(&identity).map_err(|err| err.to_string())? {
         let data = Zeroizing::new(std::fs::read(identity).map_err(|err| err.to_string())?);
@@ -571,7 +574,7 @@ fn legacy_owner(dir: &Path, primary: &str, shared: &Shared) -> Result<LegacyOwne
             (Some(Value::String(raw)), None) if !encrypted => {
                 seed = parse_hex32(raw).map(Zeroizing::new);
             }
-            (None, Some(Value::String(phrase))) if !encrypted => {
+            (None, Some(Value::String(phrase))) if !encrypted && founded_matches => {
                 let Ok(derived) = crate::mnemonic::mnemonic_to_master_seed(phrase) else {
                     return Ok(LegacyOwner::Unknown);
                 };
@@ -583,6 +586,9 @@ fn legacy_owner(dir: &Path, primary: &str, shared: &Shared) -> Result<LegacyOwne
         }
     }
     if encrypted {
+        if !founded_matches {
+            return Ok(LegacyOwner::Unknown);
+        }
         let data = std::fs::read(vault).map_err(|err| err.to_string())?;
         let record: Value = serde_json::from_slice(&data).map_err(|err| err.to_string())?;
         if record["channelKey"] != primary
@@ -838,7 +844,9 @@ async fn legacy_channel(
             };
             Ok(Some((ns, channel.primary_buf())))
         }
-        LegacyOwner::CheckGuest if !holds_active && tracker.is_empty() => {
+        // A store of this account that never held its channel can still hold the guest
+        // media that the device saved before a QR link.
+        LegacyOwner::CheckGuest | LegacyOwner::Active if !holds_active && tracker.is_empty() => {
             let ns = "channel:guest";
             let (local, populated, reference) = probe_local(&store.namespace(ns)).await?;
             if populated && (reference.is_empty() || reference == local) {
