@@ -1,12 +1,13 @@
 //! The host's `suspend`/`resume`, ordered on a thread of their own.
 //!
-//! `worker.js` suspends the node when the linger timer fires (`node.suspend()`: the swarm, then
-//! `store.suspend()`) and resumes it on Bare's `resume` (`store.resume()`, then the swarm). A
-//! suspended store blocks every access until it resumes, and the app loop awaits node work
-//! inline, so the loop and every runtime worker may be blocked when the host comes back. The
-//! store therefore resumes here, on a thread that never accesses the store otherwise, before the
-//! loop hears `resume`; the loop then resumes the swarm. The host's calls only queue a request,
-//! so a UI thread never waits on disk.
+//! On backgrounding, the node flushes its DHT cache and parks storage (`store.suspend()`) FIRST
+//! before suspending servers and the swarm so RocksDB/TinyRocks closes cleanly inside mobile
+//! background kill budgets; on resume it reopens the store (`store.resume()`), then servers,
+//! then the swarm. A suspended store blocks every access until it resumes, and the app loop awaits
+//! node work inline, so the loop and every runtime worker may be blocked when the host comes back.
+//! The store therefore resumes here, on a thread that never accesses the store otherwise, before
+//! the loop hears `resume`; the loop then resumes servers and the swarm. The host's calls only
+//! queue a request, so a UI thread never waits on disk.
 //!
 //! Parking runs on the same thread, so a park and a resume keep the order the host asked for.
 //! Each host suspend gets a generation, and a park names the suspend it belongs to: a park whose
@@ -87,19 +88,36 @@ impl Suspension {
         }
     }
 
-    /// `close()` resumes a suspended store first: wakes every access that waits on a parked
-    /// store, refuses later parks and stops the thread. Blocks until done.
+    #[cfg(test)]
     pub(crate) fn release(&self) {
+        self.release_with_timeout(crate::app::SHUTDOWN_TIMEOUT);
+    }
+
+    /// `close()` resumes a suspended store first: wakes every access that waits on a parked
+    /// store, refuses later parks and stops the thread. Detaches the suspension thread with a
+    /// warning if a store resume stalls past `timeout`.
+    pub(crate) fn release_with_timeout(&self, timeout: std::time::Duration) {
         let (done, released) = mpsc::sync_channel(1);
-        if self.requests.send(Request::Release(done)).is_ok() {
-            let _ = released.recv();
-        }
+        let finished = if self.requests.send(Request::Release(done)).is_ok() {
+            match released.recv_timeout(timeout) {
+                Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => true,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    eprintln!(
+                        "suspend: release timed out after {}s; detaching suspension thread",
+                        timeout.as_secs()
+                    );
+                    false
+                }
+            }
+        } else {
+            true
+        };
         let thread = self
             .thread
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .take();
-        if let Some(thread) = thread {
+        if finished && let Some(thread) = thread {
             let _ = thread.join();
         }
     }

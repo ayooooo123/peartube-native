@@ -9,7 +9,8 @@ use std::path::{Path, PathBuf};
 
 use corestore::Corestore;
 use hypercore::bitfield::BITS_PER_PAGE;
-use hypercore::storage::Store;
+use hypercore::storage::{StorageError, Store};
+pub use hypercore_storage::CfWriteOp;
 
 use super::api::StoreSuspension;
 
@@ -17,6 +18,13 @@ use super::blobs::BlobsError;
 
 /// Version of the `hypercore-storage` row layout readable without migration.
 pub const STORE_VERSION: u64 = 2;
+
+/// Dedicated column family in the shared Corestore RocksDB/TinyRocks instance for
+/// local non-replicated indexes and incremental catalog projections.
+pub const LOCAL_DB_CF: &str = "peartube/local-db";
+
+/// Owned key/value entries returned by a column-family prefix scan.
+pub type CfEntries = Vec<(Vec<u8>, Vec<u8>)>;
 
 /// Non-migrating, read-only stats for a single Hypercore in RocksDB/TinyRocks.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -111,11 +119,14 @@ pub struct Storage {
 impl Storage {
     /// `createStorage(ctx)`: `corestore/` under the node folder, with the cores it already holds.
     pub fn open(path: impl AsRef<Path>, worklet: bool, wal: bool) -> Result<Self, BlobsError> {
+        // Split large Hypercore replication want ranges into bounded 4096-block chunks.
+        hypercore::enable_small_wants(true);
         let path = path.as_ref().to_path_buf();
         let store = Corestore::open_with_options(
             &path.join("corestore"),
             hypercore::storage::StoreOptions {
                 wal,
+                extra_column_families: vec![LOCAL_DB_CF.to_owned()],
                 ..Default::default()
             },
         )?;
@@ -161,9 +172,79 @@ impl Storage {
         let _ = self.store.store().compact(relocate_blobs);
     }
 
+    /// Targeted range compaction for a single core's cleared half-open block span
+    /// (`data_pointer`, `[start_block, end_block)`). Converts to inclusive bounds for
+    /// `hypercore-storage`'s `compact_core_blocks` and falls back to full compaction on error.
+    pub fn compact_core_blocks(
+        &self,
+        data_pointer: u64,
+        start_block: u64,
+        end_block: u64,
+        relocate_blobs: bool,
+    ) {
+        if end_block <= start_block {
+            self.compact(relocate_blobs);
+            return;
+        }
+        let inclusive_end = end_block - 1;
+        if let Err(err) = self.store.store().compact_core_blocks(
+            data_pointer,
+            start_block,
+            inclusive_end,
+            relocate_blobs,
+        ) {
+            eprintln!(
+                "storage: compact_core_blocks(dp={data_pointer}, {start_block}..={inclusive_end}) failed, falling back to full compact: {err}"
+            );
+            if let Err(fallback_err) = self.store.store().compact(relocate_blobs) {
+                eprintln!("storage: fallback compact failed: {fallback_err}");
+            }
+        }
+    }
+
+    /// Targeted raw key-range compaction, falling back to full compaction on error.
+    pub fn compact_range(&self, start: &[u8], end: &[u8], relocate_blobs: bool) {
+        if let Err(err) = self.store.store().compact_range(start, end, relocate_blobs) {
+            eprintln!("storage: compact_range failed, falling back to full compact: {err}");
+            if let Err(fallback_err) = self.store.store().compact(relocate_blobs) {
+                eprintln!("storage: fallback compact failed: {fallback_err}");
+            }
+        }
+    }
+
     /// Non-migrating read-only core stats directly from `hypercore-storage`.
     pub fn read_core_stats(&self, discovery_key: &[u8; 32]) -> Option<CoreStats> {
         read_core_stats_from_store(self.store.store(), discovery_key)
+    }
+
+    /// Reads a key from the shared `"peartube/local-db"` column family.
+    pub fn local_get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
+        self.store.store().cf_get(LOCAL_DB_CF, key)
+    }
+
+    /// Writes a key/value pair to the shared `"peartube/local-db"` column family.
+    pub fn local_put(&self, key: &[u8], value: &[u8]) -> Result<(), StorageError> {
+        self.store.store().cf_put(LOCAL_DB_CF, key, value)
+    }
+
+    /// Deletes a key from the shared `"peartube/local-db"` column family.
+    pub fn local_delete(&self, key: &[u8]) -> Result<(), StorageError> {
+        self.store.store().cf_delete(LOCAL_DB_CF, key)
+    }
+
+    /// Atomically applies a batch of writes/deletes to `"peartube/local-db"`.
+    pub fn local_write_batch(&self, ops: &[CfWriteOp]) -> Result<(), StorageError> {
+        self.store.store().cf_write_batch(LOCAL_DB_CF, ops)
+    }
+
+    /// Scans all key/value pairs matching `prefix` in `"peartube/local-db"`.
+    pub fn local_scan_prefix(&self, prefix: &[u8]) -> Result<CfEntries, StorageError> {
+        self.store.store().cf_scan_prefix(LOCAL_DB_CF, prefix)
+    }
+
+    /// Flushes the `"peartube/local-db"` column family memtable to SST so old WAL files can be recycled.
+    pub fn local_flush(&self) -> Result<(), StorageError> {
+        self.store.store().cf_flush(LOCAL_DB_CF)
     }
 }
 

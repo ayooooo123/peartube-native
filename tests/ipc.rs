@@ -77,14 +77,24 @@ mod fake {
     }
     impl std::error::Error for FakeError {}
 
-    pub struct FakeSwarm;
+    pub struct FakeSwarm {
+        pub events: Arc<Mutex<Vec<&'static str>>>,
+    }
 
     impl Swarm for FakeSwarm {
         type Error = FakeError;
         async fn suspend(&self) -> Result<(), FakeError> {
+            self.events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push("swarm.suspend");
             Ok(())
         }
         async fn resume(&self) -> Result<(), FakeError> {
+            self.events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push("swarm.resume");
             Ok(())
         }
         fn on_update(&self, _callback: Arc<dyn Fn() + Send + Sync>) -> Box<dyn Fn() + Send + Sync> {
@@ -98,6 +108,7 @@ mod fake {
         /// (parked, closed)
         state: Mutex<(bool, bool)>,
         woke: Condvar,
+        pub events: Arc<Mutex<Vec<&'static str>>>,
     }
 
     impl Gate {
@@ -107,6 +118,20 @@ mod fake {
 
         pub fn parked(&self) -> bool {
             self.state().0
+        }
+
+        pub fn log(&self, event: &'static str) {
+            self.events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(event);
+        }
+
+        pub fn events(&self) -> Vec<&'static str> {
+            self.events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
         }
 
         fn access(&self) {
@@ -120,10 +145,12 @@ mod fake {
     impl StoreSuspension for Gate {
         fn suspend(&self) -> std::io::Result<()> {
             self.state().0 = true;
+            self.log("store.suspend");
             Ok(())
         }
         fn resume(&self) -> std::io::Result<()> {
             self.state().0 = false;
+            self.log("store.resume");
             self.woke.notify_all();
             Ok(())
         }
@@ -151,15 +178,20 @@ mod fake {
     pub struct FakeNode {
         fixtures: Value,
         gate: Arc<Gate>,
+        swarm: FakeSwarm,
         lan: Mutex<bool>,
         changes: watch::Sender<u64>,
     }
 
     impl FakeNode {
         pub fn new(fixtures: Value, gate: Arc<Gate>) -> Self {
+            let swarm = FakeSwarm {
+                events: Arc::clone(&gate.events),
+            };
             Self {
                 fixtures,
                 gate,
+                swarm,
                 lan: Mutex::new(false),
                 changes: watch::channel(0).0,
             }
@@ -195,8 +227,7 @@ mod fake {
             &()
         }
         fn swarm(&self) -> &FakeSwarm {
-            static SWARM: FakeSwarm = FakeSwarm;
-            &SWARM
+            &self.swarm
         }
         fn store_suspension(&self) -> Arc<dyn StoreSuspension> {
             self.gate.clone()
@@ -460,6 +491,15 @@ mod fake {
         async fn lan_stats(&self) -> Option<Value> {
             None
         }
+        async fn flush_dht_cache(&self) {
+            self.gate.log("dht_cache.flush");
+        }
+        async fn suspend_blob_server(&self) {
+            self.gate.log("blob.suspend");
+        }
+        async fn resume_blob_server(&self) {
+            self.gate.log("blob.resume");
+        }
         async fn close(&self) -> Result<(), FakeError> {
             Ok(())
         }
@@ -509,6 +549,7 @@ mod fake {
     pub struct FakeApi {
         pub url: String,
         pub notified: Mutex<Vec<String>>,
+        pub events: Arc<Mutex<Vec<&'static str>>>,
     }
 
     impl ApiServer<FakeNode> for FakeApi {
@@ -525,6 +566,18 @@ mod fake {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .push(event.to_owned());
+        }
+        async fn suspend(&self) {
+            self.events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push("api.suspend");
+        }
+        async fn resume_server(&self) {
+            self.events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push("api.resume");
         }
         async fn close(&self) {}
     }
@@ -733,6 +786,7 @@ fn run_scenario(scenario: &Value) -> Vec<String> {
             api: Some(Arc::new(FakeApi {
                 url: format!("http://127.0.0.1:{}", fixtures["apiPort"].as_u64().unwrap()),
                 notified: Mutex::new(Vec::new()),
+                events: Arc::default(),
             })),
             cast: Some(Arc::new(FakeCastFactory {
                 fixtures: fixtures.clone(),
@@ -852,6 +906,7 @@ fn gated_backend(gate: &Arc<Gate>) -> (Backend, std::sync::mpsc::Receiver<Value>
             api: Some(Arc::new(FakeApi {
                 url: format!("http://127.0.0.1:{}", fixtures["apiPort"].as_u64().unwrap()),
                 notified: Mutex::new(Vec::new()),
+                events: Arc::clone(&gate.events),
             })),
             cast: Some(Arc::new(FakeCastFactory { fixtures })),
         },
@@ -938,4 +993,32 @@ fn backend_shutdown_while_the_loop_waits_in_the_store_returns() {
         let _ = done.send(());
     });
     finished.recv_timeout(LONG).expect("shutdown returns");
+}
+
+/// Suspend flushes the DHT cache and parks storage BEFORE suspending blob/HTTP servers and
+/// the swarm; resume reopens storage, then servers, then the swarm.
+#[test]
+fn suspend_and_resume_park_storage_before_swarm() {
+    let gate = Arc::new(Gate::default());
+    let (backend, _lines) = gated_backend(&gate);
+    backend.suspend(0);
+    until_parked(&gate);
+    backend.caught_up();
+    backend.resume();
+    backend.caught_up();
+    assert_eq!(
+        gate.events(),
+        vec![
+            "dht_cache.flush",
+            "store.suspend",
+            "blob.suspend",
+            "api.suspend",
+            "swarm.suspend",
+            "store.resume",
+            "blob.resume",
+            "api.resume",
+            "swarm.resume",
+        ]
+    );
+    backend.shutdown();
 }

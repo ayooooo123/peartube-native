@@ -286,6 +286,7 @@ fn open_disk_store(storage_dir: &Path) -> Corestore {
         StoreOptions {
             wal: true,
             memory: false,
+            ..Default::default()
         },
     )
     .expect("open disk corestore")
