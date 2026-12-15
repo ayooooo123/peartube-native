@@ -789,6 +789,7 @@ fn catalog_search_never_probes_or_marks_local_zero_size_kept_blob() {
                 worklet: true,
                 cap: 4,
                 max_active: Some(4),
+                local_db: None,
             }),
             &[SourceSpec::Object(SourceObject {
                 uri: None,
@@ -798,7 +799,7 @@ fn catalog_search_never_probes_or_marks_local_zero_size_kept_blob() {
             })],
         );
 
-        let catalog = Catalog::new(channel.clone(), sources, blobs.clone(), None);
+        let catalog = Catalog::new(channel.clone(), sources, blobs.clone(), None, None);
 
         // Also append the zero-byte kept-blob announce directly into the primary channel so it
         // reaches Catalog::collect's raw probe and emit loops even outside catalog-cache.json.
@@ -1286,6 +1287,7 @@ async fn sources_live_full_and_incremental_refresh_filter_unstreamable() {
             worklet: true,
             cap: 4,
             max_active: Some(4),
+            local_db: None,
         }),
         &[SourceSpec::Object(SourceObject {
             uri: None,
@@ -1460,7 +1462,13 @@ async fn sources_live_full_and_incremental_refresh_filter_unstreamable() {
         probed: Mutex::new(Vec::new()),
         cached_checked: Mutex::new(Vec::new()),
     });
-    let catalog = Catalog::new(primary_channel.clone(), sources.clone(), trap_blobs, None);
+    let catalog = Catalog::new(
+        primary_channel.clone(),
+        sources.clone(),
+        trap_blobs,
+        None,
+        None,
+    );
 
     let bad_followed_key =
         format!("channel:{source_hex}/mb:soadlive00001:s01e04/{writer_hex}/{HEX_E}:0");

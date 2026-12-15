@@ -958,10 +958,8 @@ mod tests {
     use hyper::service::service_fn;
     use hyper::{Request, Response};
     use hyper_util::rt::TokioIo;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::net::TcpListener;
-    use tokio::sync::mpsc;
 
     const TEST_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -1002,6 +1000,272 @@ mod tests {
         }
         out.extend_from_slice(format!("\r\n=yend size={} part=1\r\n", payload.len()).as_bytes());
         out
+    }
+
+    /// Serves `(message_id, body)` articles; each body must end with the `.\r\n` terminator. An
+    /// unknown id answers `430`. `conns` counts accepted connections.
+    async fn spawn_nntp_mock(articles: Vec<(String, Vec<u8>)>, conns: Arc<AtomicUsize>) -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind nntp mock");
+        let port = listener.local_addr().expect("addr").port();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                conns.fetch_add(1, Ordering::Relaxed);
+                let articles = articles.clone();
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(stream);
+                    if reader
+                        .get_mut()
+                        .write_all(b"200 Mock NNTP Ready\r\n")
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        match reader.read_line(&mut line).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {}
+                        }
+                        let cmd = line.trim_end();
+                        let (reply, close): (Vec<&[u8]>, bool) = if cmd == "AUTHINFO USER alice" {
+                            (vec![b"381 Pass required\r\n".as_slice()], false)
+                        } else if cmd == "AUTHINFO PASS secret" {
+                            (vec![b"281 Auth ok\r\n".as_slice()], false)
+                        } else if let Some(id) =
+                            cmd.strip_prefix("BODY <").and_then(|s| s.strip_suffix('>'))
+                        {
+                            match articles.iter().find(|(mid, _)| mid == id) {
+                                Some((_, body)) => {
+                                    (vec![b"222 body\r\n".as_slice(), body.as_slice()], false)
+                                }
+                                None => (vec![b"430 no such article\r\n".as_slice()], false),
+                            }
+                        } else if cmd == "QUIT" {
+                            (vec![b"205 Bye\r\n".as_slice()], true)
+                        } else {
+                            (vec![b"500 Unknown\r\n".as_slice()], false)
+                        };
+                        // A failed write means the client is gone, so the handler ends.
+                        for part in reply {
+                            if reader.get_mut().write_all(part).await.is_err() {
+                                return;
+                            }
+                        }
+                        if close {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        port
+    }
+
+    fn local_server(port: u16) -> UsenetServerConfig {
+        UsenetServerConfig {
+            id: "u1".to_owned(),
+            name: "LocalNNTP".to_owned(),
+            enabled: true,
+            host: "127.0.0.1".to_owned(),
+            port,
+            tls: false,
+            username: "alice".to_owned(),
+            password: "secret".to_owned(),
+            connections: 2,
+        }
+    }
+
+    /// One NZB file whose segment `i` has message id `seg{i}`.
+    fn nzb_file(parts: usize) -> NzbFile {
+        NzbFile {
+            subject: "test".to_owned(),
+            filename: "test.mkv".to_owned(),
+            segments: (0..parts)
+                .map(|i| NzbSegment {
+                    bytes: 400,
+                    number: i as u32 + 1,
+                    message_id: format!("seg{i}"),
+                })
+                .collect(),
+            total_bytes: 400 * parts as u64,
+        }
+    }
+
+    /// `(message_id, body)` for a yEnc part with a 1-based `begin`, terminator included.
+    fn article(id: usize, payload: &[u8], begin_1based: u64, total: u64) -> (String, Vec<u8>) {
+        let mut body = encode_yenc_test(payload, begin_1based, total);
+        body.extend_from_slice(b".\r\n");
+        (format!("seg{id}"), body)
+    }
+
+    /// Collects every item of the range stream. The timeout turns a stream that never ends into a
+    /// test failure instead of a hang.
+    async fn collect_range(
+        port: u16,
+        file: NzbFile,
+        start: u64,
+        end: u64,
+        part_size: u64,
+    ) -> Vec<Result<Bytes, ExternalError>> {
+        let stream = nntp_range_stream(
+            local_server(port),
+            file,
+            start,
+            end,
+            true,
+            Duration::from_secs(3),
+            part_size,
+        );
+        tokio::time::timeout(TEST_TIMEOUT, stream.collect::<Vec<_>>())
+            .await
+            .expect("the range stream must end")
+    }
+
+    /// Four contiguous 10-byte parts: `[0,10) [10,20) [20,30) [30,40)`.
+    fn four_parts() -> Vec<(String, Vec<u8>)> {
+        let parts: [&[u8]; 4] = [b"0123456789", b"abcdefghij", b"ABCDEFGHIJ", b"KLMNOPQRST"];
+        parts
+            .iter()
+            .enumerate()
+            .map(|(i, data)| article(i, data, (i * 10 + 1) as u64, 40))
+            .collect()
+    }
+
+    #[test]
+    fn decode_yenc_single_part_without_ypart_infers_span() {
+        let payload = b"0123456789";
+        let decoded = decode_yenc(&encode_yenc_single(payload, 10));
+        assert_eq!(decoded.bytes, payload);
+        assert_eq!(
+            (decoded.begin, decoded.end, decoded.total_size),
+            (0, 10, 10)
+        );
+    }
+
+    #[tokio::test]
+    async fn nntp_range_stream_single_part_without_ypart() {
+        let mut body = encode_yenc_single(b"0123456789abcdefghij", 20);
+        body.extend_from_slice(b".\r\n");
+        let conns = Arc::new(AtomicUsize::new(0));
+        let port = spawn_nntp_mock(vec![("seg0".to_owned(), body)], conns).await;
+        let items = collect_range(port, nzb_file(1), 5, 14, 1).await;
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert_eq!(items[0].as_ref().expect("chunk ok").as_ref(), b"56789abcde");
+    }
+
+    #[tokio::test]
+    async fn nntp_range_stream_seek_skips_parts() {
+        let conns = Arc::new(AtomicUsize::new(0));
+        let port = spawn_nntp_mock(four_parts(), Arc::clone(&conns)).await;
+        let items = collect_range(port, nzb_file(4), 25, 28, 10).await;
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert_eq!(items[0].as_ref().expect("chunk ok").as_ref(), b"FGHI");
+        // The seek lands directly on part 3 without opening parts 0-2.
+        assert_eq!(conns.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn nntp_range_stream_overshot_seek_steps_back_once_and_continues() {
+        // A part-size estimate of 5 points `start=25` at index 5 (clamped to 3, which begins at
+        // 30). The stream steps back to part 2 and then reads forward through part 3.
+        let conns = Arc::new(AtomicUsize::new(0));
+        let port = spawn_nntp_mock(four_parts(), Arc::clone(&conns)).await;
+        let items = collect_range(port, nzb_file(4), 25, 33, 5).await;
+        let body: Vec<u8> = items
+            .iter()
+            .flat_map(|item| item.as_ref().expect("chunk ok").to_vec())
+            .collect();
+        assert_eq!(body, b"FGHIJKLMN");
+        assert_eq!(conns.load(Ordering::Relaxed), 3, "parts 3, 2, then 3");
+    }
+
+    #[tokio::test]
+    async fn nntp_range_stream_gap_yields_error() {
+        // Part 1 spans [0,10), part 2 spans [15,25): bytes 10..14 are missing.
+        let articles = vec![
+            article(0, b"0123456789", 1, 25),
+            article(1, b"ABCDEFGHIJ", 16, 25),
+        ];
+        let port = spawn_nntp_mock(articles, Arc::new(AtomicUsize::new(0))).await;
+        let items = collect_range(port, nzb_file(2), 5, 20, 10).await;
+        assert_eq!(items.len(), 2, "one chunk then a gap error: {items:?}");
+        assert_eq!(items[0].as_ref().expect("chunk ok").as_ref(), b"56789");
+        let err = items[1].as_ref().expect_err("gap should error");
+        assert!(err.message.contains("gap"), "unexpected: {}", err.message);
+    }
+
+    #[tokio::test]
+    async fn nntp_range_stream_gap_before_the_first_part_yields_error() {
+        // The only part spans [10,20); bytes 5..9 do not exist and must not be filled from 10..
+        let port = spawn_nntp_mock(
+            vec![article(0, b"ABCDEFGHIJ", 11, 20)],
+            Arc::new(AtomicUsize::new(0)),
+        )
+        .await;
+        let items = collect_range(port, nzb_file(1), 5, 14, 10).await;
+        assert_eq!(
+            items.len(),
+            1,
+            "no shifted bytes before the error: {items:?}"
+        );
+        let err = items[0].as_ref().expect_err("gap should error");
+        assert!(err.message.contains("gap"), "unexpected: {}", err.message);
+    }
+
+    #[tokio::test]
+    async fn nntp_range_stream_short_part_yields_error() {
+        // The part header declares 20 bytes, but only 10 are posted.
+        let mut body =
+            b"=ybegin part=1 line=128 size=20 name=test.bin\r\n=ypart begin=1 end=20\r\n".to_vec();
+        body.extend(b"0123456789".iter().map(|b| b + 42));
+        body.extend_from_slice(b"\r\n=yend size=20 part=1\r\n.\r\n");
+        let port = spawn_nntp_mock(
+            vec![("seg0".to_owned(), body)],
+            Arc::new(AtomicUsize::new(0)),
+        )
+        .await;
+        let items = collect_range(port, nzb_file(1), 0, 19, 20).await;
+        assert_eq!(items.len(), 1, "a span error, not a panic: {items:?}");
+        let err = items[0].as_ref().expect_err("short part should error");
+        assert!(err.message.contains("span"), "unexpected: {}", err.message);
+    }
+
+    #[tokio::test]
+    async fn nntp_range_stream_segments_ending_early_yield_error() {
+        // The file declares 20 bytes, but the NZB lists only the part for [0,10).
+        let port = spawn_nntp_mock(
+            vec![article(0, b"0123456789", 1, 20)],
+            Arc::new(AtomicUsize::new(0)),
+        )
+        .await;
+        let items = collect_range(port, nzb_file(1), 0, 19, 10).await;
+        assert_eq!(items.len(), 2, "one chunk then an error: {items:?}");
+        assert_eq!(items[0].as_ref().expect("chunk ok").as_ref(), b"0123456789");
+        let err = items[1].as_ref().expect_err("a short file should error");
+        assert!(
+            err.message.contains("end before"),
+            "unexpected: {}",
+            err.message
+        );
+    }
+
+    #[tokio::test]
+    async fn nntp_range_stream_body_failure_ends_the_stream() {
+        let conns = Arc::new(AtomicUsize::new(0));
+        let port = spawn_nntp_mock(Vec::new(), Arc::clone(&conns)).await;
+        let items = collect_range(port, nzb_file(1), 0, 9, 10).await;
+        assert_eq!(items.len(), 1, "one error, then the stream ends: {items:?}");
+        let err = items[0].as_ref().expect_err("BODY failure should error");
+        assert!(err.message.contains("BODY"), "unexpected: {}", err.message);
+        assert_eq!(
+            conns.load(Ordering::Relaxed),
+            1,
+            "no refetch after the error"
+        );
     }
 
     #[test]
@@ -1068,11 +1332,7 @@ mod tests {
                 let s2 = seg2_yenc.clone();
                 tokio::spawn(async move {
                     let mut reader = BufReader::new(stream);
-                    let _ = reader
-                        .get_mut()
-                        .write_all(b"200 Mock NNTP Ready\r\n")
-                        .await
-                        .ok();
+                    let _ = reader.get_mut().write_all(b"200 Mock NNTP Ready\r\n").await;
                     let mut line = String::new();
                     loop {
                         line.clear();
@@ -1084,40 +1344,36 @@ mod tests {
                         }
                         let cmd = line.trim_end();
                         if cmd == "AUTHINFO USER alice" {
-                            let _ = reader
-                                .get_mut()
-                                .write_all(b"381 Pass required\r\n")
-                                .await
-                                .ok();
+                            let _ = reader.get_mut().write_all(b"381 Pass required\r\n").await;
                         } else if cmd == "AUTHINFO PASS secret" {
-                            let _ = reader.get_mut().write_all(b"281 Auth ok\r\n").await.ok();
+                            let _ = reader.get_mut().write_all(b"281 Auth ok\r\n").await;
                         } else if cmd == "BODY <seg1@test>" {
-                            let _ = reader.get_mut().write_all(b"222 body\r\n").await.ok();
+                            let _ = reader.get_mut().write_all(b"222 body\r\n").await;
                             // Also inject a dot-stuffed line at start of an ignored header-less body?
                             // Better: send yEnc lines, dot-stuffing any line starting with '.'
                             for raw_l in s1.split(|&b| b == b'\n') {
                                 let l = raw_l.strip_suffix(b"\r").unwrap_or(raw_l);
                                 if l.starts_with(b".") {
-                                    let _ = reader.get_mut().write_all(b".").await.ok();
+                                    let _ = reader.get_mut().write_all(b".").await;
                                 }
-                                let _ = reader.get_mut().write_all(l).await.ok();
-                                let _ = reader.get_mut().write_all(b"\r\n").await.ok();
+                                let _ = reader.get_mut().write_all(l).await;
+                                let _ = reader.get_mut().write_all(b"\r\n").await;
                             }
-                            let _ = reader.get_mut().write_all(b"..\r\n").await.ok();
-                            let _ = reader.get_mut().write_all(b".\r\n").await.ok();
+                            let _ = reader.get_mut().write_all(b"..\r\n").await;
+                            let _ = reader.get_mut().write_all(b".\r\n").await;
                         } else if cmd == "BODY <seg2@test>" {
-                            let _ = reader.get_mut().write_all(b"222 body\r\n").await.ok();
+                            let _ = reader.get_mut().write_all(b"222 body\r\n").await;
                             for raw_l in s2.split(|&b| b == b'\n') {
                                 let l = raw_l.strip_suffix(b"\r").unwrap_or(raw_l);
-                                let _ = reader.get_mut().write_all(l).await.ok();
-                                let _ = reader.get_mut().write_all(b"\r\n").await.ok();
+                                let _ = reader.get_mut().write_all(l).await;
+                                let _ = reader.get_mut().write_all(b"\r\n").await;
                             }
-                            let _ = reader.get_mut().write_all(b".\r\n").await.ok();
+                            let _ = reader.get_mut().write_all(b".\r\n").await;
                         } else if cmd == "QUIT" {
-                            let _ = reader.get_mut().write_all(b"205 Bye\r\n").await.ok();
+                            let _ = reader.get_mut().write_all(b"205 Bye\r\n").await;
                             break;
                         } else {
-                            let _ = reader.get_mut().write_all(b"500 Unknown\r\n").await.ok();
+                            let _ = reader.get_mut().write_all(b"500 Unknown\r\n").await;
                         }
                     }
                 });
@@ -1339,6 +1595,58 @@ mod tests {
 
         handle.abort();
     }
+}
+
+#[cfg(test)]
+mod bounded_stream_tests {
+    use super::*;
+    use bytes::Bytes;
+    use futures_util::StreamExt;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::net::TcpListener;
+    use tokio::sync::mpsc;
+
+    const TEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+    fn encode_yenc_test(payload: &[u8], begin_1based: u64, total_size: u64) -> Vec<u8> {
+        let mut out = Vec::new();
+        let end = begin_1based + payload.len() as u64 - 1;
+        out.extend_from_slice(
+            format!("=ybegin part=1 line=128 size={total_size} name=test.bin\r\n").as_bytes(),
+        );
+        out.extend_from_slice(format!("=ypart begin={begin_1based} end={end}\r\n").as_bytes());
+        for &b in payload {
+            let encoded = b.wrapping_add(42);
+            if matches!(encoded, 0x00 | 0x0a | 0x0d | b'=') {
+                out.push(b'=');
+                out.push(encoded.wrapping_add(64));
+            } else {
+                out.push(encoded);
+            }
+        }
+        out.extend_from_slice(format!("\r\n=yend size={} part=1\r\n", payload.len()).as_bytes());
+        out
+    }
+
+    /// A single-part yEnc article that omits `=ypart` entirely (a valid poster behavior).
+    fn encode_yenc_single(payload: &[u8], total_size: u64) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(
+            format!("=ybegin part=1 line=128 size={total_size} name=test.bin\r\n").as_bytes(),
+        );
+        for &b in payload {
+            let encoded = b.wrapping_add(42);
+            if matches!(encoded, 0x00 | 0x0a | 0x0d | b'=') {
+                out.push(b'=');
+                out.push(encoded.wrapping_add(64));
+            } else {
+                out.push(encoded);
+            }
+        }
+        out.extend_from_slice(format!("\r\n=yend size={} part=1\r\n", payload.len()).as_bytes());
+        out
+    }
 
     /// Configuration for the loopback NNTP mock used by the streaming tests.
     struct NntpMock {
@@ -1471,135 +1779,6 @@ mod tests {
             out.push(item);
         }
         out
-    }
-
-    #[test]
-    fn decode_yenc_single_part_without_ypart_infers_span() {
-        let payload = b"0123456789";
-        let encoded = encode_yenc_single(payload, 10);
-        let decoded = decode_yenc(&encoded);
-        assert_eq!(decoded.bytes, payload);
-        assert_eq!(decoded.begin, 0);
-        assert_eq!(decoded.end, 10);
-        assert_eq!(decoded.total_size, 10);
-    }
-
-    #[tokio::test]
-    async fn nntp_range_stream_single_part_without_ypart() {
-        let payload = b"0123456789abcdefghij";
-        let mut body = encode_yenc_single(payload, 20);
-        body.extend_from_slice(b".\r\n");
-        let conns = Arc::new(AtomicUsize::new(0));
-        let port = spawn_nntp_mock(NntpMock {
-            articles: vec![("seg1".to_owned(), body)],
-            conns: Arc::clone(&conns),
-            close_after_body: false,
-            done: None,
-        })
-        .await;
-        let file = NzbFile {
-            subject: "test".to_owned(),
-            filename: "test.mkv".to_owned(),
-            segments: vec![NzbSegment {
-                bytes: 400,
-                number: 1,
-                message_id: "seg1".to_owned(),
-            }],
-            total_bytes: 400,
-        };
-        let items = tokio::time::timeout(
-            TEST_TIMEOUT,
-            collect_range(local_server(port), file, 5, 14, 1),
-        )
-        .await
-        .expect("stream timeout");
-        assert_eq!(items.len(), 1);
-        assert_eq!(items[0].as_ref().expect("chunk ok").as_ref(), b"56789abcde");
-    }
-
-    #[tokio::test]
-    async fn nntp_range_stream_seek_skips_parts() {
-        let parts: [&[u8]; 4] = [b"0123456789", b"abcdefghij", b"ABCDEFGHIJ", b"KLMNOPQRST"];
-        let mut articles = Vec::new();
-        for (i, data) in parts.iter().enumerate() {
-            let begin = (i * 10 + 1) as u64;
-            let mut body = encode_yenc_test(data, begin, 40);
-            body.extend_from_slice(b".\r\n");
-            articles.push((format!("seg{i}"), body));
-        }
-        let conns = Arc::new(AtomicUsize::new(0));
-        let port = spawn_nntp_mock(NntpMock {
-            articles,
-            conns: Arc::clone(&conns),
-            close_after_body: false,
-            done: None,
-        })
-        .await;
-        let file = NzbFile {
-            subject: "test".to_owned(),
-            filename: "test.mkv".to_owned(),
-            segments: (0..4)
-                .map(|i| NzbSegment {
-                    bytes: 400,
-                    number: i + 1,
-                    message_id: format!("seg{i}"),
-                })
-                .collect(),
-            total_bytes: 1600,
-        };
-        let items = tokio::time::timeout(
-            TEST_TIMEOUT,
-            collect_range(local_server(port), file, 25, 28, 10),
-        )
-        .await
-        .expect("stream timeout");
-        assert_eq!(items.len(), 1);
-        assert_eq!(items[0].as_ref().expect("chunk ok").as_ref(), b"FGHI");
-        // The seek lands directly on part 3 without opening parts 0-2.
-        assert_eq!(conns.load(Ordering::Relaxed), 1);
-    }
-
-    #[tokio::test]
-    async fn nntp_range_stream_gap_yields_error() {
-        // Part 1 spans [0,10), part 2 spans [15,25): bytes 10..14 are missing.
-        let mut body1 = encode_yenc_test(b"0123456789", 1, 25);
-        body1.extend_from_slice(b".\r\n");
-        let mut body2 = encode_yenc_test(b"ABCDEFGHIJ", 16, 25);
-        body2.extend_from_slice(b".\r\n");
-        let conns = Arc::new(AtomicUsize::new(0));
-        let port = spawn_nntp_mock(NntpMock {
-            articles: vec![("seg0".to_owned(), body1), ("seg1".to_owned(), body2)],
-            conns: Arc::clone(&conns),
-            close_after_body: false,
-            done: None,
-        })
-        .await;
-        let file = NzbFile {
-            subject: "test".to_owned(),
-            filename: "test.mkv".to_owned(),
-            segments: (0..2)
-                .map(|i| NzbSegment {
-                    bytes: 400,
-                    number: i + 1,
-                    message_id: format!("seg{i}"),
-                })
-                .collect(),
-            total_bytes: 800,
-        };
-        let items = tokio::time::timeout(
-            TEST_TIMEOUT,
-            collect_range(local_server(port), file, 5, 20, 10),
-        )
-        .await
-        .expect("stream timeout");
-        assert_eq!(items.len(), 2, "one chunk then a gap error: {items:?}");
-        assert_eq!(items[0].as_ref().expect("chunk ok").as_ref(), b"56789");
-        let err = items[1].as_ref().expect_err("gap should error");
-        assert!(
-            err.message.contains("gap"),
-            "unexpected error: {}",
-            err.message
-        );
     }
 
     #[tokio::test]

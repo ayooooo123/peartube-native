@@ -28,6 +28,7 @@ use super::apply::{Apply, Mirror};
 use super::blobs::{BlobHost, Blobs, BlobsError, Compact, EvictOptions, RechunkOptions};
 use super::catalog::{Catalog, CatalogBlobs};
 use super::channel::{AppendAuthority, Channel, ChannelError, Hooks};
+use super::local_db::LocalDb;
 use super::meta::{MetaDeps, MetaStore};
 use super::meta_helpers::{MetaSourceSpec, parse_meta_spec_value};
 use super::network::{LanBinding, Network, NetworkSwarm};
@@ -466,7 +467,14 @@ impl BlobHost for Host {
         let shared = self.0.upgrade();
         Box::pin(async move {
             if let Some(shared) = shared {
-                let _ = tokio::task::spawn_blocking(move || shared.storage.flush()).await;
+                let _flushed = tokio::task::spawn_blocking(move || {
+                    if let Err(err) = shared.local_db.flush_cf() {
+                        eprintln!("local-db: cf_flush during storage flush failed: {err}");
+                    }
+                    shared.storage.flush();
+                })
+                .await
+                .is_ok();
             }
         })
     }
@@ -478,6 +486,32 @@ impl BlobHost for Host {
         Box::pin(async move {
             if let Some(shared) = shared {
                 let _ = tokio::task::spawn_blocking(move || shared.storage.compact(relocate)).await;
+            }
+        })
+    }
+
+    fn compact_core_blocks(
+        &self,
+        data_pointer: u64,
+        start_block: u64,
+        end_block: u64,
+        policy: Compact,
+    ) -> super::blobs::SendFuture<'_, ()> {
+        let shared = self.0.upgrade();
+        let relocate = policy.full && !policy.streaming && !policy.has_local_blobs;
+        Box::pin(async move {
+            if let Some(shared) = shared
+                && let Err(err) = tokio::task::spawn_blocking(move || {
+                    shared.storage.compact_core_blocks(
+                        data_pointer,
+                        start_block,
+                        end_block,
+                        relocate,
+                    );
+                })
+                .await
+            {
+                eprintln!("storage: compact_core_blocks task failed: {err}");
             }
         })
     }
@@ -496,6 +530,7 @@ impl BlobHost for Host {
         if let Some(shared) = self.0.upgrade()
             && let Some(channel) = shared.channel.get()
         {
+            shared.watch_core_anomalies(core);
             shared
                 .replication
                 .register_core(core, &format!("channel:{}", channel.primary_key()));
@@ -567,6 +602,7 @@ fn dir_bytes(path: &Path) -> u64 {
 /// The node's storage and the late-bound halves of its graph.
 pub struct Shared {
     pub storage: Storage,
+    pub local_db: Arc<LocalDb>,
     pub opts: Value,
     memory_window_budget: Option<Arc<tokio::sync::Semaphore>>,
     pub closing: Arc<AtomicBool>,
@@ -605,9 +641,60 @@ pub struct Shared {
     pub seed_switch_next: AtomicU64,
     /// Owning token of the currently in-flight candidate seed switch, if any.
     pub active_seed_switch: Mutex<Option<u64>>,
+    /// Core keys that already have a live anomaly telemetry watcher task.
+    watched_anomaly_cores: Arc<Mutex<HashSet<[u8; 32]>>>,
 }
 
 impl Shared {
+    /// Subscribes once per core key to `CoreEvent::{Conflict, VerificationError, InvalidRequest}`
+    /// and logs warnings with the core's hex key and message.
+    fn watch_core_anomalies(&self, core: &hypercore::Core) {
+        let key = *core.key();
+        if !lock(&self.watched_anomaly_cores).insert(key) {
+            return;
+        }
+        let mut events = core.events();
+        let watched = Arc::clone(&self.watched_anomaly_cores);
+        let key_hex = hex(&key);
+        tokio::spawn(async move {
+            loop {
+                match events.recv().await {
+                    Ok(hypercore::CoreEvent::Conflict { length, fork }) => {
+                        eprintln!(
+                            "hypercore anomaly [conflict] key={key_hex} length={length} fork={fork}"
+                        );
+                    }
+                    Ok(hypercore::CoreEvent::VerificationError { from, message }) => {
+                        let peer = from
+                            .as_ref()
+                            .map(|k| hex(k))
+                            .unwrap_or_else(|| "unknown".to_owned());
+                        eprintln!(
+                            "hypercore anomaly [verification-error] key={key_hex} peer={peer} message={message}"
+                        );
+                    }
+                    Ok(hypercore::CoreEvent::InvalidRequest {
+                        from,
+                        count,
+                        message,
+                    }) => {
+                        let peer = from
+                            .as_ref()
+                            .map(|k| hex(k))
+                            .unwrap_or_else(|| "unknown".to_owned());
+                        eprintln!(
+                            "hypercore anomaly [invalid-request] key={key_hex} peer={peer} count={count} message={message}"
+                        );
+                    }
+                    Ok(hypercore::CoreEvent::Close) => break,
+                    Ok(_) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            lock(&watched).remove(&key);
+        });
+    }
     /// Copies the vault and saved access keys out for the synchronous callers.
     fn refresh_from(&self, identity: &IdentityStore<ChannelHandle>) {
         let mut slot = lock(&self.vault);
@@ -628,6 +715,17 @@ impl Shared {
             founded.to_owned()
         };
         *lock(&self.access_keys) = identity.access_keys().clone();
+        if !identity.is_vault_configured() {
+            self.local_db.set_plaintext();
+        } else if identity.is_vault_locked() {
+            self.local_db.set_locked();
+        } else if let Some(vmk_hex) = identity.reopen_vault_key()
+            && let Some(vmk) = parse_hex32(&vmk_hex)
+        {
+            self.local_db.set_unlocked(vmk);
+        } else {
+            self.local_db.set_locked();
+        }
     }
 
     /// `ctx.update()`'s notification half: tell the app something changed.
@@ -1198,19 +1296,28 @@ impl CoreNode {
             *closed = true;
         }
         self.inner.closing.store(true, Ordering::Release);
-        let _ = self.lock_vault().await;
         // `close()` resumes a suspended store before anything else touches it; here first,
         // because a store access blocks its thread while the store is suspended. Run it on the
         // blocking pool so a contended store lock cannot wedge Tokio core workers or defeat the
         // relay's cooperative shutdown timeout. A store that cannot reopen is closed instead, so
         // accesses waiting on it fail with `Closed` and the steps below cannot wait on it.
         let store = self.store().clone();
-        let _ = tokio::task::spawn_blocking(move || {
+        let _resumed = tokio::task::spawn_blocking(move || {
             if StoreSuspension::resume(&store).is_err() {
                 StoreSuspension::close(&store);
             }
         })
         .await;
+        // Flush incremental catalog projections while the vault VMK is still unlocked so
+        // vault-encrypted rows are persisted before `lock_vault()` zeroizes the key.
+        if let Some(sources) = self.inner.sources.get().cloned() {
+            let _flushed = tokio::task::spawn_blocking(move || {
+                sources.flush();
+                sources.flush_local_cf();
+            })
+            .await;
+        }
+        let _locked = self.lock_vault().await;
         if let Some(search) = self.inner.net.get().and_then(|net| net.search.get()) {
             search.close();
         }
@@ -1365,6 +1472,7 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
         .and_then(Value::as_bool)
         .unwrap_or(true);
     let storage = Storage::open(&storage_path, worklet, wal)?;
+    let local_db = Arc::new(LocalDb::new(storage.store().store().clone()));
     let closing = Arc::new(AtomicBool::new(false));
     let handle = ChannelHandle::default();
     let replication = ScopedReplication::new(storage.store().clone(), closing.clone());
@@ -1391,6 +1499,7 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
         .map_err(|_| NodeError("invalid stream host".into()))?;
     let shared: Arc<Shared> = Arc::new_cyclic(|_weak| Shared {
         storage,
+        local_db,
         opts: options.clone(),
         memory_window_budget: options.get("memoryCacheBytes").and_then(Value::as_u64).map(
             |bytes| {
@@ -1432,6 +1541,7 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
         prior_account_join: AtomicBool::new(false),
         seed_switch_next: AtomicU64::new(1),
         active_seed_switch: Mutex::new(None),
+        watched_anomaly_cores: Arc::new(Mutex::new(HashSet::new())),
     });
     let node = Arc::new(CoreNode {
         inner: shared.clone(),
@@ -1679,6 +1789,8 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
     replication
         .register_bee(&primary_scope, channel.auto().clone())
         .await;
+    shared.watch_core_anomalies(channel.auto().bootstrap.core());
+    shared.watch_core_anomalies(&channel.auto().local);
     if !is_guest {
         let mut guard = shared.identity.lock().await;
         let identity = guard.as_mut().expect("identity constructed");
@@ -1753,12 +1865,7 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
         .and_then(Value::as_str)
         .map(|text| text.to_owned());
     let dht_port = options.get("dhtPort").and_then(Value::as_u64).unwrap_or(0) as u16;
-    let relay_through = options
-        .get("relayThrough")
-        .and_then(Value::as_array)
-        .and_then(|keys| keys.first())
-        .and_then(Value::as_str)
-        .and_then(parse_hex32);
+    let relay_through = parse_relay_through_list(options.get("relayThrough"));
     let private_routing = options.get("privateRouting").is_some_and(js_truthy);
     // A relay's job (bin/relay.js): announce the complete copies this node caches, not only
     // what it published.
@@ -1785,6 +1892,7 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
         announce_cache,
         closing.clone(),
         key_pair,
+        Some(PathBuf::from(&storage_path)),
     )
     .await?;
     if channel.use_primary() {
@@ -1924,6 +2032,7 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
                 })
             },
             cache_file: PathBuf::from(&storage_path).join("catalog-cache.json"),
+            local_db: Some(shared.local_db.clone()),
             worklet,
             cap: options
                 .get("maxActiveSources")
@@ -1957,32 +2066,63 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
     let _ = shared.account.set(account);
     let pairing = DevicePairing::create(Arc::new(PairHostImpl(weak.clone())));
     let _ = shared.pairing.set(pairing);
-    // Wake the first `cap` saved channels, as `createSources` does at boot.
-    let mut woken = 0usize;
-    for spec in initial_sources.iter().take(sources.cap()) {
-        let key = match spec {
-            SourceSpec::Uri(text) => text.trim().to_lowercase(),
-            SourceSpec::Object(object) => object
-                .key
-                .clone()
-                .or_else(|| object.uri.clone())
-                .unwrap_or_default()
-                .trim()
-                .to_lowercase(),
-        };
-        if is_hex64(&key) && sources.wake(&key, false).await.is_some() {
-            woken += 1;
-        }
-    }
-    let _ = woken;
+    // Phase 1 boot readiness: bounded concurrent wake of up to `cap` saved channels so local
+    // handles are active immediately without stampeding disk/network on large follow lists.
+    let _woken = sources.wake_initial_bounded(&initial_sources).await;
 
     let catalog = Catalog::new(
         channel.clone(),
         sources.clone(),
         Arc::new(BlobOps(weak.clone())),
         (!is_guest).then(|| PathBuf::from(&storage_path)),
+        Some(shared.local_db.clone()),
     );
     let _ = shared.catalog.set(catalog.clone());
+    // Phase 2 boot readiness: refresh woken followed channels asynchronously under the bounded
+    // sync semaphore, then persist any dirty projections to `"peartube/local-db"`.
+    {
+        let sources = sources.clone();
+        let closing = closing.clone();
+        tokio::spawn(async move {
+            if closing.load(Ordering::Acquire) {
+                return;
+            }
+            sources.refresh_active_bounded(false, false).await;
+            if !closing.load(Ordering::Acquire) {
+                let flush_sources = sources.clone();
+                let _flushed = tokio::task::spawn_blocking(move || {
+                    flush_sources.flush_if_dirty();
+                })
+                .await;
+            }
+        });
+    }
+    // Periodic incremental flush + CF memtable flush so `"peartube/local-db"` never pins old WALs.
+    {
+        let sources = sources.clone();
+        let local_db = shared.local_db.clone();
+        let closing = closing.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(60));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                if closing.load(Ordering::Acquire) {
+                    break;
+                }
+                let sources = sources.clone();
+                let local_db = local_db.clone();
+                let _flushed = tokio::task::spawn_blocking(move || {
+                    sources.flush_if_dirty();
+                    if let Err(err) = local_db.maybe_flush_cf() {
+                        eprintln!("local-db: periodic cf_flush failed: {err}");
+                    }
+                })
+                .await;
+            }
+        });
+    }
     {
         let blobs = blobs.clone();
         let closing = closing.clone();
@@ -3509,6 +3649,13 @@ impl Node for CoreNode {
         if let Some(account) = self.inner.account.get() {
             let _ = account.open().await;
         }
+        let local_db = self.inner.local_db.clone();
+        let _reencrypted = tokio::task::spawn_blocking(move || {
+            if let Err(err) = local_db.reencrypt_all() {
+                eprintln!("local-db: reencrypt after vault setup failed: {err}");
+            }
+        })
+        .await;
         Ok(res)
     }
 
@@ -3520,6 +3667,12 @@ impl Node for CoreNode {
             self.inner.refresh_from(identity);
             res
         };
+        if let Some(sources) = self.inner.sources.get().cloned() {
+            let _reloaded = tokio::task::spawn_blocking(move || {
+                sources.reload_from_local_db();
+            })
+            .await;
+        }
         if let Some(account) = self.inner.account.get() {
             account.on_vault_unlock(&res.pending).await;
         }
@@ -4022,9 +4175,47 @@ impl Node for CoreNode {
         Some(Arc::clone(self.meta()))
     }
 
+    async fn flush_dht_cache(&self) {
+        self.net().flush_dht_cache().await;
+    }
+
+    async fn suspend_blob_server(&self) {
+        if let Some(blobs) = self.inner.blobs.get() {
+            blobs.suspend_server().await;
+        }
+    }
+
+    async fn resume_blob_server(&self) {
+        if let Some(blobs) = self.inner.blobs.get() {
+            blobs.resume_server().await;
+        }
+    }
+
     async fn close(&self) -> Result<(), Self::Error> {
         CoreNode::close(self).await
     }
+}
+
+fn parse_relay_through_list(value: Option<&Value>) -> Vec<[u8; 32]> {
+    let mut out = Vec::new();
+    match value {
+        Some(Value::Array(keys)) => {
+            for key in keys {
+                if let Some(parsed) = key.as_str().and_then(parse_hex32)
+                    && !out.contains(&parsed)
+                {
+                    out.push(parsed);
+                }
+            }
+        }
+        Some(Value::String(key)) => {
+            if let Some(parsed) = parse_hex32(key) {
+                out.push(parsed);
+            }
+        }
+        _ => {}
+    }
+    out
 }
 
 fn api_meta(meta: super::api::PutMeta) -> BlobPutMeta {
@@ -4412,5 +4603,19 @@ mod tests {
             .expect("search after remove");
         assert!(after_remove.is_empty());
         reopened.close().await.expect("close reopened");
+    }
+
+    #[test]
+    fn relay_through_list_parses_all_valid_unique_keys() {
+        let k1 = "11".repeat(32);
+        let k2 = "22".repeat(32);
+        let parsed =
+            parse_relay_through_list(Some(&json!([k1, "not-hex", k2, k1.to_uppercase(), 123])));
+        assert_eq!(parsed, vec![[0x11u8; 32], [0x22u8; 32]]);
+        assert_eq!(
+            parse_relay_through_list(Some(&json!(k2))),
+            vec![[0x22u8; 32]]
+        );
+        assert!(parse_relay_through_list(None).is_empty());
     }
 }

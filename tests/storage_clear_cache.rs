@@ -286,6 +286,7 @@ fn open_disk_store(storage_dir: &Path) -> Corestore {
         StoreOptions {
             wal: true,
             memory: false,
+            ..Default::default()
         },
     )
     .expect("open disk corestore")
@@ -1002,6 +1003,38 @@ async fn reclaim_legacy_storage_fails_closed_when_a_rescan_cannot_prove_safety()
     );
     assert!(wrong_dest.exists(), "wrong-dest dir must survive");
     assert!(old_marker.exists(), "old-marker dir must survive");
+
+    node.close().await.expect("close node");
+}
+
+#[tokio::test]
+async fn reclaim_legacy_storage_keeps_a_dir_whose_identity_was_quarantined() {
+    let root = tempfile::tempdir().expect("root");
+    let active_dir = root.path().join("default");
+    let legacy = root.path().join("legacy");
+    let backup = legacy.join("identity.json.corrupt-1");
+    std::fs::create_dir_all(&active_dir).expect("mkdir active");
+    std::fs::create_dir_all(legacy.join("corestore")).expect("mkdir corestore");
+    // The live identity.json is gone; its only copy is the quarantined backup.
+    std::fs::write(&backup, br#"{"founded":"ab"#).expect("backup");
+
+    let node = create_node(json!({
+        "storage": active_dir,
+        "bootstrap": ["127.0.0.1:9"],
+        "worklet": true,
+        "streamServer": false
+    }))
+    .await
+    .expect("create_node");
+
+    let result = node
+        .reclaim_legacy_storage(vec![legacy.display().to_string()], vec![])
+        .await;
+
+    assert!(legacy.exists(), "the legacy dir must survive: {result:?}");
+    assert!(backup.exists(), "the quarantined identity must survive");
+    let err = result.expect_err("a quarantined identity must fail reclaim");
+    assert!(err.contains("quarantined"), "{err}");
 
     node.close().await.expect("close node");
 }

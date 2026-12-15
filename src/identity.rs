@@ -1246,6 +1246,92 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    fn set_mode(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("chmod");
+    }
+
+    /// Opens the identity in `dir`, persists its vault, and returns the owner public key.
+    fn persisted_owner_key(dir: &Path) -> String {
+        let mut identity = Identity::new(context(dir)).expect("identity opens");
+        identity
+            .ensure_vault_persisted()
+            .expect("persisted vault")
+            .owner_public_key
+            .clone()
+    }
+
+    #[test]
+    fn a_fresh_folder_creates_one_identity_and_a_reopen_keeps_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let first = persisted_owner_key(dir.path());
+        assert!(dir.path().join("identity.json").exists());
+        assert_eq!(persisted_owner_key(dir.path()), first);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_missing_identity_in_an_unlistable_folder_never_regenerates_keys() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("identity.json");
+        let backup = dir.path().join("identity.json.corrupt-1");
+        std::fs::write(&backup, b"{ kept }").expect("write backup");
+        set_mode(dir.path(), 0o300);
+        // Control: the folder refuses a listing (a root runner would list it and prove nothing).
+        let listing = std::fs::read_dir(dir.path()).map(|_| ());
+        // An open that wrongly succeeds goes on to mint and persist a new key.
+        let opened = Identity::new(context(dir.path()))
+            .and_then(|mut identity| identity.ensure_vault_persisted().map(|_| ()));
+        set_mode(dir.path(), 0o700);
+        assert!(
+            listing.is_err(),
+            "control: the folder must refuse a listing"
+        );
+        assert!(
+            opened.is_err(),
+            "a failed backup check must refuse the open"
+        );
+        assert!(!file.exists(), "no new identity.json may be written");
+        assert_eq!(std::fs::read(&backup).expect("backup"), b"{ kept }");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_identity_stays_in_place_and_opens_after_repair() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("identity.json");
+        let key = persisted_owner_key(dir.path());
+        let bytes = std::fs::read(&file).expect("identity bytes");
+        set_mode(&file, 0o000);
+        let control = std::fs::read(&file).map(|_| ());
+        let opened = Identity::new(context(dir.path())).map(|_| ());
+        set_mode(&file, 0o600);
+        assert!(control.is_err(), "control: the file must refuse a read");
+        assert!(
+            opened.is_err(),
+            "an unreadable identity must refuse the open"
+        );
+        assert_eq!(std::fs::read(&file).expect("identity bytes"), bytes);
+        assert_eq!(persisted_owner_key(dir.path()), key);
+    }
+
+    #[test]
+    fn a_restored_backup_opens_with_the_original_key() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("identity.json");
+        let backup = dir.path().join("identity.json.corrupt-1");
+        let key = persisted_owner_key(dir.path());
+        std::fs::rename(&file, &backup).expect("move aside");
+        assert!(
+            Identity::new(context(dir.path())).is_err(),
+            "control: a backup alone refuses a new identity"
+        );
+        assert!(!file.exists());
+        std::fs::copy(&backup, &file).expect("restore backup");
+        assert_eq!(persisted_owner_key(dir.path()), key);
+    }
+
     #[test]
     fn rotate_epoch_surfaces_an_append_failure() {
         let dir = tempfile::tempdir().expect("tempdir");
