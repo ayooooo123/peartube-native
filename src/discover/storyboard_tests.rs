@@ -192,12 +192,31 @@ async fn answer(
     let path = request.uri().path().to_owned();
     if path == "/youtubei/v1/player" {
         seen.player_requests.fetch_add(1, Ordering::SeqCst);
-        let client_name = request
+        let hdr_client = request
             .headers()
             .get("x-youtube-client-name")
             .and_then(|v| v.to_str().ok())
             .unwrap_or_default()
             .to_owned();
+        let client_name = if !hdr_client.is_empty() {
+            hdr_client
+        } else {
+            let body_bytes = http_body_util::BodyExt::collect(request.into_body())
+                .await
+                .map(|b| b.to_bytes())
+                .unwrap_or_default();
+            let parsed: Value = serde_json::from_slice(&body_bytes).unwrap_or_default();
+            match parsed
+                .pointer("/context/client/clientName")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+            {
+                "VISIONOS" => "101".to_owned(),
+                "ANDROID" => "3".to_owned(),
+                "IOS" => "5".to_owned(),
+                other => other.to_owned(),
+            }
+        };
         seen.player_clients
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
