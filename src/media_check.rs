@@ -89,7 +89,9 @@ impl MediaCheck {
             .iter()
             .map(|(key, value)| (key.clone(), Value::Bool(*value)))
             .collect();
-        let text = json!({ "version": 1, "checked": checked }).to_string();
+        // `writeJsonState` appends a trailing newline; keep the bytes byte-equal to the app's.
+        let mut text = json!({ "version": 1, "checked": checked }).to_string();
+        text.push('\n');
         let tmp = self.file.with_extension("json.tmp");
         if write_private(&tmp, text.as_bytes()).is_ok() {
             let _ = std::fs::rename(&tmp, &self.file);

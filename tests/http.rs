@@ -1219,6 +1219,74 @@ async fn cast_scenario_matches_the_app() {
     .await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn cache_clear_requires_an_object_with_key_or_all() {
+    let api = Api::<Fake>::with_node(full_options(None), Arc::new(Fake::new(STREAM)));
+    let server = api
+        .bind("127.0.0.1:0".parse().unwrap())
+        .await
+        .expect("bind");
+    let addr = server.addr();
+    let host = &[("host", HOST)];
+
+    // Empty body is not a valid clear: it must name a key or `{ "all": true }`.
+    let (status, _, body) = request(addr, "POST", "/v1/cache/clear", host, "{}").await;
+    assert_eq!(
+        (status, body.as_str()),
+        (
+            400,
+            r#"{"error":"Provide \"key\" or { \"all\": true } to clear cache"}"#
+        )
+    );
+
+    // An array body is not a JSON object.
+    let (status, _, body) = request(addr, "POST", "/v1/cache/clear", host, "[]").await;
+    assert_eq!(
+        (status, body.as_str()),
+        (400, r#"{"error":"Body must be a JSON object"}"#)
+    );
+
+    // A blank key is rejected before any clear.
+    let (status, _, body) = request(addr, "POST", "/v1/cache/clear", host, r#"{"key":""}"#).await;
+    assert_eq!(
+        (status, body.as_str()),
+        (400, r#"{"error":"key must be a non-empty string"}"#)
+    );
+
+    // A key clears just that entry.
+    let (status, _, body) = request(addr, "POST", "/v1/cache/clear", host, r#"{"key":"k1"}"#).await;
+    assert_eq!(
+        (status, body.as_str()),
+        (200, r#"{"clearedBytes":1,"reclaimedBytes":2}"#)
+    );
+
+    // `all` must be exactly `true`.
+    let (status, _, body) = request(addr, "POST", "/v1/cache/clear", host, r#"{"all":1}"#).await;
+    assert_eq!(
+        (status, body.as_str()),
+        (
+            400,
+            r#"{"error":"Provide \"key\" or { \"all\": true } to clear cache"}"#
+        )
+    );
+
+    // `{ "all": true }` clears everything.
+    let (status, _, body) = request(addr, "POST", "/v1/cache/clear", host, r#"{"all":true}"#).await;
+    assert_eq!(
+        (status, body.as_str()),
+        (200, r#"{"clearedBytes":1,"reclaimedBytes":2}"#)
+    );
+
+    // Malformed JSON answers 400 before any clear.
+    let (status, _, body) = request(addr, "POST", "/v1/cache/clear", host, "{ not json").await;
+    assert_eq!(
+        (status, body.as_str()),
+        (400, r#"{"error":"Body must be JSON"}"#)
+    );
+
+    server.close().await;
+}
+
 // ---------------------------------------------------------------- settings and events
 
 #[tokio::test(flavor = "multi_thread")]
