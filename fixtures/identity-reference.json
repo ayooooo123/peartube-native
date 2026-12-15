@@ -195,7 +195,7 @@
           "ok": []
         }
       ],
-      "finalFile": "{\n  \"masterSeed\": \"ce7116b0a5b52cbc9dbca8c3c879a0b8803688cc57571fd20f8616811e96bfc8\",\n  \"founded\": \"\",\n  \"accessKeys\": {}\n}",
+      "finalFile": "{\n  \"masterSeed\": \"ce7116b0a5b52cbc9dbca8c3c879a0b8803688cc57571fd20f8616811e96bfc8\",\n  \"founded\": \"\",\n  \"accessKeys\": {}\n}\n",
       "finalMode": "600",
       "reloadedView": {
         "view": {
@@ -330,51 +330,11 @@
       "channel": {
         "primaryKey": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
       },
-      "steps": [
-        {
-          "op": "idVault",
-          "ok": null
-        },
-        {
-          "op": "identity",
-          "revealMnemonic": true,
-          "ok": {
-            "channel": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-            "founded": "",
-            "writer": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-            "role": null,
-            "writable": true,
-            "guest": false,
-            "mnemonicSet": false,
-            "vaultConfigured": false,
-            "vaultLocked": false,
-            "writers": [],
-            "epoch": 1
-          }
-        },
-        {
-          "op": "save",
-          "ok": null
-        }
-      ],
-      "finalFile": "{\n  \"masterSeed\": \"\",\n  \"founded\": \"\",\n  \"accessKeys\": {}\n}",
-      "finalMode": "600",
-      "reloadedView": {
-        "view": {
-          "channel": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-          "founded": "",
-          "writer": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-          "role": null,
-          "writable": true,
-          "guest": false,
-          "mnemonicSet": false,
-          "vaultConfigured": false,
-          "vaultLocked": false,
-          "writers": [],
-          "epoch": 1
-        },
-        "accessKeys": {}
-      }
+      "steps": [],
+      "finalFile": null,
+      "finalMode": null,
+      "reloadedView": null,
+      "createErr": "corrupt identity.json quarantined (see .corrupt-* backup); never silently regenerates keys"
     },
     {
       "name": "saved phrase short",
@@ -384,42 +344,11 @@
       "channel": {
         "primaryKey": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
       },
-      "steps": [
-        {
-          "op": "identity",
-          "ok": {
-            "channel": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-            "founded": "",
-            "writer": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-            "role": null,
-            "writable": true,
-            "guest": false,
-            "mnemonicSet": false,
-            "vaultConfigured": false,
-            "vaultLocked": false,
-            "writers": [],
-            "epoch": 1
-          }
-        }
-      ],
-      "finalFile": "{\n  \"mnemonic\": \"abandon abandon abandon\",\n  \"founded\": \"\",\n  \"accessKeys\": {}\n}",
-      "finalMode": "600",
-      "reloadedView": {
-        "view": {
-          "channel": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-          "founded": "",
-          "writer": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-          "role": null,
-          "writable": true,
-          "guest": false,
-          "mnemonicSet": false,
-          "vaultConfigured": false,
-          "vaultLocked": false,
-          "writers": [],
-          "epoch": 1
-        },
-        "accessKeys": {}
-      }
+      "steps": [],
+      "finalFile": null,
+      "finalMode": null,
+      "reloadedView": null,
+      "createErr": "corrupt identity.json quarantined (see .corrupt-* backup); never silently regenerates keys"
     },
     {
       "name": "saved phrase is a number",
@@ -429,47 +358,11 @@
       "channel": {
         "primaryKey": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
       },
-      "steps": [
-        {
-          "op": "identity",
-          "revealMnemonic": true,
-          "ok": {
-            "channel": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-            "founded": "",
-            "writer": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-            "role": null,
-            "writable": true,
-            "guest": false,
-            "mnemonicSet": false,
-            "vaultConfigured": false,
-            "vaultLocked": false,
-            "writers": [],
-            "epoch": 1
-          }
-        },
-        {
-          "op": "save",
-          "ok": null
-        }
-      ],
-      "finalFile": "{\n  \"masterSeed\": \"\",\n  \"founded\": \"\",\n  \"accessKeys\": {}\n}",
-      "finalMode": "600",
-      "reloadedView": {
-        "view": {
-          "channel": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-          "founded": "",
-          "writer": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-          "role": null,
-          "writable": true,
-          "guest": false,
-          "mnemonicSet": false,
-          "vaultConfigured": false,
-          "vaultLocked": false,
-          "writers": [],
-          "epoch": 1
-        },
-        "accessKeys": {}
-      }
+      "steps": [],
+      "finalFile": null,
+      "finalMode": null,
+      "reloadedView": null,
+      "createErr": "corrupt identity.json quarantined (see .corrupt-* backup); never silently regenerates keys"
     },
     {
       "name": "saved phrase is a boolean",
@@ -479,42 +372,11 @@
       "channel": {
         "primaryKey": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
       },
-      "steps": [
-        {
-          "op": "identity",
-          "ok": {
-            "channel": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-            "founded": "",
-            "writer": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-            "role": null,
-            "writable": true,
-            "guest": false,
-            "mnemonicSet": false,
-            "vaultConfigured": false,
-            "vaultLocked": false,
-            "writers": [],
-            "epoch": 1
-          }
-        }
-      ],
-      "finalFile": "{\"mnemonic\":true}",
-      "finalMode": "600",
-      "reloadedView": {
-        "view": {
-          "channel": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-          "founded": "",
-          "writer": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-          "role": null,
-          "writable": true,
-          "guest": false,
-          "mnemonicSet": false,
-          "vaultConfigured": false,
-          "vaultLocked": false,
-          "writers": [],
-          "epoch": 1
-        },
-        "accessKeys": {}
-      }
+      "steps": [],
+      "finalFile": null,
+      "finalMode": null,
+      "reloadedView": null,
+      "createErr": "corrupt identity.json quarantined (see .corrupt-* backup); never silently regenerates keys"
     },
     {
       "name": "corrupt file",
@@ -524,50 +386,11 @@
       "channel": {
         "primaryKey": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
       },
-      "steps": [
-        {
-          "op": "identity",
-          "ok": {
-            "channel": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-            "founded": "",
-            "writer": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-            "role": null,
-            "writable": true,
-            "guest": false,
-            "mnemonicSet": false,
-            "vaultConfigured": false,
-            "vaultLocked": false,
-            "writers": [],
-            "epoch": 1
-          }
-        },
-        {
-          "op": "save",
-          "ok": null
-        },
-        {
-          "op": "accessKeys",
-          "ok": {}
-        }
-      ],
-      "finalFile": "{\n  \"masterSeed\": \"\",\n  \"founded\": \"\",\n  \"accessKeys\": {}\n}",
-      "finalMode": "600",
-      "reloadedView": {
-        "view": {
-          "channel": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-          "founded": "",
-          "writer": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-          "role": null,
-          "writable": true,
-          "guest": false,
-          "mnemonicSet": false,
-          "vaultConfigured": false,
-          "vaultLocked": false,
-          "writers": [],
-          "epoch": 1
-        },
-        "accessKeys": {}
-      }
+      "steps": [],
+      "finalFile": null,
+      "finalMode": null,
+      "reloadedView": null,
+      "createErr": "corrupt identity.json quarantined (see .corrupt-* backup); never silently regenerates keys"
     },
     {
       "name": "truncated file",
@@ -577,46 +400,11 @@
       "channel": {
         "primaryKey": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
       },
-      "steps": [
-        {
-          "op": "identity",
-          "ok": {
-            "channel": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-            "founded": "",
-            "writer": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-            "role": null,
-            "writable": true,
-            "guest": false,
-            "mnemonicSet": false,
-            "vaultConfigured": false,
-            "vaultLocked": false,
-            "writers": [],
-            "epoch": 1
-          }
-        },
-        {
-          "op": "foundedKey",
-          "ok": ""
-        }
-      ],
-      "finalFile": "{\"mnemonic\":\"abandon abandon",
-      "finalMode": "600",
-      "reloadedView": {
-        "view": {
-          "channel": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-          "founded": "",
-          "writer": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-          "role": null,
-          "writable": true,
-          "guest": false,
-          "mnemonicSet": false,
-          "vaultConfigured": false,
-          "vaultLocked": false,
-          "writers": [],
-          "epoch": 1
-        },
-        "accessKeys": {}
-      }
+      "steps": [],
+      "finalFile": null,
+      "finalMode": null,
+      "reloadedView": null,
+      "createErr": "corrupt identity.json quarantined (see .corrupt-* backup); never silently regenerates keys"
     },
     {
       "name": "file is json null",
@@ -626,46 +414,11 @@
       "channel": {
         "primaryKey": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
       },
-      "steps": [
-        {
-          "op": "identity",
-          "ok": {
-            "channel": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-            "founded": "",
-            "writer": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-            "role": null,
-            "writable": true,
-            "guest": false,
-            "mnemonicSet": false,
-            "vaultConfigured": false,
-            "vaultLocked": false,
-            "writers": [],
-            "epoch": 1
-          }
-        },
-        {
-          "op": "save",
-          "ok": null
-        }
-      ],
-      "finalFile": "{\n  \"masterSeed\": \"\",\n  \"founded\": \"\",\n  \"accessKeys\": {}\n}",
-      "finalMode": "600",
-      "reloadedView": {
-        "view": {
-          "channel": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-          "founded": "",
-          "writer": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-          "role": null,
-          "writable": true,
-          "guest": false,
-          "mnemonicSet": false,
-          "vaultConfigured": false,
-          "vaultLocked": false,
-          "writers": [],
-          "epoch": 1
-        },
-        "accessKeys": {}
-      }
+      "steps": [],
+      "finalFile": null,
+      "finalMode": null,
+      "reloadedView": null,
+      "createErr": "corrupt identity.json quarantined (see .corrupt-* backup); never silently regenerates keys"
     },
     {
       "name": "file is an array",
@@ -675,46 +428,11 @@
       "channel": {
         "primaryKey": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
       },
-      "steps": [
-        {
-          "op": "identity",
-          "ok": {
-            "channel": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-            "founded": "",
-            "writer": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-            "role": null,
-            "writable": true,
-            "guest": false,
-            "mnemonicSet": false,
-            "vaultConfigured": false,
-            "vaultLocked": false,
-            "writers": [],
-            "epoch": 1
-          }
-        },
-        {
-          "op": "save",
-          "ok": null
-        }
-      ],
-      "finalFile": "{\n  \"masterSeed\": \"\",\n  \"founded\": \"\",\n  \"accessKeys\": {}\n}",
-      "finalMode": "600",
-      "reloadedView": {
-        "view": {
-          "channel": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-          "founded": "",
-          "writer": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-          "role": null,
-          "writable": true,
-          "guest": false,
-          "mnemonicSet": false,
-          "vaultConfigured": false,
-          "vaultLocked": false,
-          "writers": [],
-          "epoch": 1
-        },
-        "accessKeys": {}
-      }
+      "steps": [],
+      "finalFile": null,
+      "finalMode": null,
+      "reloadedView": null,
+      "createErr": "corrupt identity.json quarantined (see .corrupt-* backup); never silently regenerates keys"
     },
     {
       "name": "empty object",
@@ -746,7 +464,7 @@
           "ok": null
         }
       ],
-      "finalFile": "{\n  \"masterSeed\": \"\",\n  \"founded\": \"\",\n  \"accessKeys\": {}\n}",
+      "finalFile": "{\n  \"masterSeed\": \"\",\n  \"founded\": \"\",\n  \"accessKeys\": {}\n}\n",
       "finalMode": "600",
       "reloadedView": {
         "view": {
@@ -773,40 +491,11 @@
       "channel": {
         "primaryKey": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
       },
-      "steps": [
-        {
-          "op": "accessKeys",
-          "ok": {
-            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef:2": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
-            "nokey": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-          }
-        },
-        {
-          "op": "save",
-          "ok": null
-        }
-      ],
-      "finalFile": "{\n  \"masterSeed\": \"\",\n  \"founded\": \"\",\n  \"accessKeys\": {\n    \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef:2\": \"fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210\",\n    \"nokey\": \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"\n  }\n}",
-      "finalMode": "600",
-      "reloadedView": {
-        "view": {
-          "channel": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-          "founded": "",
-          "writer": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-          "role": null,
-          "writable": true,
-          "guest": false,
-          "mnemonicSet": false,
-          "vaultConfigured": false,
-          "vaultLocked": false,
-          "writers": [],
-          "epoch": 1
-        },
-        "accessKeys": {
-          "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef:2": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
-          "nokey": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-        }
-      }
+      "steps": [],
+      "finalFile": null,
+      "finalMode": null,
+      "reloadedView": null,
+      "createErr": "corrupt identity.json quarantined (see .corrupt-* backup); never silently regenerates keys"
     },
     {
       "name": "access keys keep insertion order",
@@ -829,7 +518,7 @@
           "ok": null
         }
       ],
-      "finalFile": "{\n  \"masterSeed\": \"\",\n  \"founded\": \"\",\n  \"accessKeys\": {\n    \"fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210:1\": \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\n    \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef:1\": \"fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210\"\n  }\n}",
+      "finalFile": "{\n  \"masterSeed\": \"\",\n  \"founded\": \"\",\n  \"accessKeys\": {\n    \"fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210:1\": \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\n    \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef:1\": \"fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210\"\n  }\n}\n",
       "finalMode": "600",
       "reloadedView": {
         "view": {
@@ -859,34 +548,11 @@
       "channel": {
         "primaryKey": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
       },
-      "steps": [
-        {
-          "op": "accessKeys",
-          "ok": {}
-        },
-        {
-          "op": "save",
-          "ok": null
-        }
-      ],
-      "finalFile": "{\n  \"masterSeed\": \"\",\n  \"founded\": \"\",\n  \"accessKeys\": {}\n}",
-      "finalMode": "600",
-      "reloadedView": {
-        "view": {
-          "channel": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-          "founded": "",
-          "writer": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-          "role": null,
-          "writable": true,
-          "guest": false,
-          "mnemonicSet": false,
-          "vaultConfigured": false,
-          "vaultLocked": false,
-          "writers": [],
-          "epoch": 1
-        },
-        "accessKeys": {}
-      }
+      "steps": [],
+      "finalFile": null,
+      "finalMode": null,
+      "reloadedView": null,
+      "createErr": "corrupt identity.json quarantined (see .corrupt-* backup); never silently regenerates keys"
     },
     {
       "name": "access keys is a number",
@@ -896,30 +562,11 @@
       "channel": {
         "primaryKey": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
       },
-      "steps": [
-        {
-          "op": "accessKeys",
-          "ok": {}
-        }
-      ],
-      "finalFile": "{\"accessKeys\":7}",
-      "finalMode": "600",
-      "reloadedView": {
-        "view": {
-          "channel": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-          "founded": "",
-          "writer": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-          "role": null,
-          "writable": true,
-          "guest": false,
-          "mnemonicSet": false,
-          "vaultConfigured": false,
-          "vaultLocked": false,
-          "writers": [],
-          "epoch": 1
-        },
-        "accessKeys": {}
-      }
+      "steps": [],
+      "finalFile": null,
+      "finalMode": null,
+      "reloadedView": null,
+      "createErr": "corrupt identity.json quarantined (see .corrupt-* backup); never silently regenerates keys"
     },
     {
       "name": "founded uppercase is ignored",
@@ -1233,7 +880,7 @@
           "ok": null
         }
       ],
-      "finalFile": "{\n  \"masterSeed\": \"bf034d459f448c7a4919f070c0b9730ad8ae7b273c99bc82890e71d4ae27ea91\",\n  \"founded\": \"\",\n  \"accessKeys\": {}\n}",
+      "finalFile": "{\n  \"masterSeed\": \"bf034d459f448c7a4919f070c0b9730ad8ae7b273c99bc82890e71d4ae27ea91\",\n  \"founded\": \"\",\n  \"accessKeys\": {}\n}\n",
       "finalMode": "600",
       "reloadedView": {
         "view": {
@@ -1384,7 +1031,7 @@
           }
         }
       ],
-      "finalFile": "{\n  \"masterSeed\": \"ce7116b0a5b52cbc9dbca8c3c879a0b8803688cc57571fd20f8616811e96bfc8\",\n  \"founded\": \"\",\n  \"accessKeys\": {}\n}",
+      "finalFile": "{\n  \"masterSeed\": \"ce7116b0a5b52cbc9dbca8c3c879a0b8803688cc57571fd20f8616811e96bfc8\",\n  \"founded\": \"\",\n  \"accessKeys\": {}\n}\n",
       "finalMode": "600",
       "reloadedView": {
         "view": {
@@ -1458,7 +1105,7 @@
           ]
         }
       ],
-      "finalFile": "{\n  \"masterSeed\": \"ce7116b0a5b52cbc9dbca8c3c879a0b8803688cc57571fd20f8616811e96bfc8\",\n  \"founded\": \"\",\n  \"accessKeys\": {}\n}",
+      "finalFile": "{\n  \"masterSeed\": \"ce7116b0a5b52cbc9dbca8c3c879a0b8803688cc57571fd20f8616811e96bfc8\",\n  \"founded\": \"\",\n  \"accessKeys\": {}\n}\n",
       "finalMode": "600",
       "reloadedView": {
         "view": {
@@ -1512,7 +1159,7 @@
           }
         }
       ],
-      "finalFile": "{\n  \"masterSeed\": \"ce7116b0a5b52cbc9dbca8c3c879a0b8803688cc57571fd20f8616811e96bfc8\",\n  \"founded\": \"\",\n  \"accessKeys\": {}\n}",
+      "finalFile": "{\n  \"masterSeed\": \"ce7116b0a5b52cbc9dbca8c3c879a0b8803688cc57571fd20f8616811e96bfc8\",\n  \"founded\": \"\",\n  \"accessKeys\": {}\n}\n",
       "finalMode": "600",
       "reloadedView": {
         "view": {
@@ -1596,7 +1243,7 @@
           ]
         }
       ],
-      "finalFile": "{\n  \"masterSeed\": \"ce7116b0a5b52cbc9dbca8c3c879a0b8803688cc57571fd20f8616811e96bfc8\",\n  \"founded\": \"\",\n  \"accessKeys\": {}\n}",
+      "finalFile": "{\n  \"masterSeed\": \"ce7116b0a5b52cbc9dbca8c3c879a0b8803688cc57571fd20f8616811e96bfc8\",\n  \"founded\": \"\",\n  \"accessKeys\": {}\n}\n",
       "finalMode": "600",
       "reloadedView": {
         "view": {
@@ -1681,7 +1328,7 @@
           ]
         }
       ],
-      "finalFile": "{\n  \"masterSeed\": \"ce7116b0a5b52cbc9dbca8c3c879a0b8803688cc57571fd20f8616811e96bfc8\",\n  \"founded\": \"\",\n  \"accessKeys\": {}\n}",
+      "finalFile": "{\n  \"masterSeed\": \"ce7116b0a5b52cbc9dbca8c3c879a0b8803688cc57571fd20f8616811e96bfc8\",\n  \"founded\": \"\",\n  \"accessKeys\": {}\n}\n",
       "finalMode": "600",
       "reloadedView": {
         "view": {
@@ -1902,7 +1549,7 @@
           }
         }
       ],
-      "finalFile": "{\n  \"masterSeed\": \"\",\n  \"founded\": \"\",\n  \"accessKeys\": {\n    \"fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210:2\": \"89abcdef0123456789abcdef0123456789abcdef0123456789abcdef01234567\"\n  }\n}",
+      "finalFile": "{\n  \"masterSeed\": \"\",\n  \"founded\": \"\",\n  \"accessKeys\": {\n    \"fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210:2\": \"89abcdef0123456789abcdef0123456789abcdef0123456789abcdef01234567\"\n  }\n}\n",
       "finalMode": "600",
       "reloadedView": {
         "view": {
@@ -1951,7 +1598,7 @@
           }
         }
       ],
-      "finalFile": "{\n  \"masterSeed\": \"\",\n  \"founded\": \"\",\n  \"accessKeys\": {\n    \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef:1\": \"fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210\"\n  }\n}",
+      "finalFile": "{\n  \"masterSeed\": \"\",\n  \"founded\": \"\",\n  \"accessKeys\": {\n    \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef:1\": \"fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210\"\n  }\n}\n",
       "finalMode": "600",
       "reloadedView": {
         "view": {
@@ -2006,7 +1653,7 @@
           }
         }
       ],
-      "finalFile": "{\n  \"masterSeed\": \"\",\n  \"founded\": \"\",\n  \"accessKeys\": {\n    \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef:2\": \"fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210\",\n    \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef:1\": \"89abcdef0123456789abcdef0123456789abcdef0123456789abcdef01234567\"\n  }\n}",
+      "finalFile": "{\n  \"masterSeed\": \"\",\n  \"founded\": \"\",\n  \"accessKeys\": {\n    \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef:2\": \"fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210\",\n    \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef:1\": \"89abcdef0123456789abcdef0123456789abcdef0123456789abcdef01234567\"\n  }\n}\n",
       "finalMode": "600",
       "reloadedView": {
         "view": {
@@ -2224,7 +1871,7 @@
           "ok": null
         }
       ],
-      "finalFile": "{\n  \"masterSeed\": \"ce7116b0a5b52cbc9dbca8c3c879a0b8803688cc57571fd20f8616811e96bfc8\",\n  \"founded\": \"\",\n  \"accessKeys\": {\n    \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef:2\": \"89abcdef0123456789abcdef0123456789abcdef0123456789abcdef01234567\",\n    \"fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210:1\": \"89abcdef0123456789abcdef0123456789abcdef0123456789abcdef01234567\"\n  }\n}",
+      "finalFile": "{\n  \"masterSeed\": \"ce7116b0a5b52cbc9dbca8c3c879a0b8803688cc57571fd20f8616811e96bfc8\",\n  \"founded\": \"\",\n  \"accessKeys\": {\n    \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef:2\": \"89abcdef0123456789abcdef0123456789abcdef0123456789abcdef01234567\",\n    \"fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210:1\": \"89abcdef0123456789abcdef0123456789abcdef0123456789abcdef01234567\"\n  }\n}\n",
       "finalMode": "600",
       "reloadedView": {
         "view": {
@@ -2272,7 +1919,7 @@
           "ok": null
         }
       ],
-      "finalFile": "{\n  \"masterSeed\": \"\",\n  \"founded\": \"\",\n  \"accessKeys\": {\n    \"fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210:7\": \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"\n  }\n}",
+      "finalFile": "{\n  \"masterSeed\": \"\",\n  \"founded\": \"\",\n  \"accessKeys\": {\n    \"fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210:7\": \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"\n  }\n}\n",
       "finalMode": "600",
       "reloadedView": {
         "view": {
@@ -2315,7 +1962,7 @@
           "ok": null
         }
       ],
-      "finalFile": "{\n  \"masterSeed\": \"ce7116b0a5b52cbc9dbca8c3c879a0b8803688cc57571fd20f8616811e96bfc8\",\n  \"founded\": \"\",\n  \"accessKeys\": {}\n}",
+      "finalFile": "{\n  \"masterSeed\": \"ce7116b0a5b52cbc9dbca8c3c879a0b8803688cc57571fd20f8616811e96bfc8\",\n  \"founded\": \"\",\n  \"accessKeys\": {}\n}\n",
       "finalMode": "600",
       "reloadedView": {
         "view": {
@@ -2375,7 +2022,7 @@
           "ok": null
         }
       ],
-      "finalFile": "{\n  \"masterSeed\": \"ce7116b0a5b52cbc9dbca8c3c879a0b8803688cc57571fd20f8616811e96bfc8\",\n  \"founded\": \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\n  \"accessKeys\": {}\n}",
+      "finalFile": "{\n  \"masterSeed\": \"ce7116b0a5b52cbc9dbca8c3c879a0b8803688cc57571fd20f8616811e96bfc8\",\n  \"founded\": \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\n  \"accessKeys\": {}\n}\n",
       "finalMode": "600",
       "reloadedView": {
         "view": {
@@ -2419,7 +2066,7 @@
           "ok": 1
         }
       ],
-      "finalFile": "{\n  \"masterSeed\": \"ce7116b0a5b52cbc9dbca8c3c879a0b8803688cc57571fd20f8616811e96bfc8\",\n  \"founded\": \"e44795e4446ef14ae85595220ac288a02c520b49263d71f40b978c5890999395\",\n  \"accessKeys\": {}\n}",
+      "finalFile": "{\n  \"masterSeed\": \"ce7116b0a5b52cbc9dbca8c3c879a0b8803688cc57571fd20f8616811e96bfc8\",\n  \"founded\": \"e44795e4446ef14ae85595220ac288a02c520b49263d71f40b978c5890999395\",\n  \"accessKeys\": {}\n}\n",
       "finalMode": "600",
       "reloadedView": {
         "view": {
@@ -2474,7 +2121,7 @@
           "ok": {}
         }
       ],
-      "finalFile": "{\n  \"masterSeed\": \"\",\n  \"founded\": \"\",\n  \"accessKeys\": {}\n}",
+      "finalFile": "{\n  \"masterSeed\": \"\",\n  \"founded\": \"\",\n  \"accessKeys\": {}\n}\n",
       "finalMode": "600",
       "reloadedView": {
         "view": {
@@ -2548,7 +2195,7 @@
           }
         }
       ],
-      "finalFile": "{\n  \"masterSeed\": \"ce7116b0a5b52cbc9dbca8c3c879a0b8803688cc57571fd20f8616811e96bfc8\",\n  \"founded\": \"e44795e4446ef14ae85595220ac288a02c520b49263d71f40b978c5890999395\",\n  \"accessKeys\": {}\n}",
+      "finalFile": "{\n  \"masterSeed\": \"ce7116b0a5b52cbc9dbca8c3c879a0b8803688cc57571fd20f8616811e96bfc8\",\n  \"founded\": \"e44795e4446ef14ae85595220ac288a02c520b49263d71f40b978c5890999395\",\n  \"accessKeys\": {}\n}\n",
       "finalMode": "600",
       "reloadedView": {
         "view": {

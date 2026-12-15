@@ -95,13 +95,14 @@ impl Channel for MockChannel {
         self.local_key.clone()
     }
 
-    async fn append(&mut self, op: Value) {
+    async fn append(&mut self, op: Value) -> Result<(), String> {
         if op["type"] == "epoch"
             && let Some(epoch) = op["epoch"].as_u64()
         {
             self.state.lock().expect("mock state").epoch = epoch;
         }
         self.state.lock().expect("mock state").appends.push(op);
+        Ok(())
     }
 
     async fn current_channel_epoch(&mut self) -> u64 {
