@@ -15,6 +15,7 @@ name = "peartube_native"
 compact-encoding-rs = { path = "../compact-encoding-rs" }
 bare-rpc-rs = { path = "../bare-rpc-rs" }
 hypercore-rs = { path = "../hypercore-rs" }
+hypercore-storage-rs = { path = "../hypercore-storage-rs" }
 hyperblobs-rs = { path = "../hyperblobs-rs" }
 corestore-rs = { path = "../corestore-rs" }
 hyperbee-rs = { path = "../hyperbee-rs" }

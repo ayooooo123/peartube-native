@@ -9,7 +9,8 @@ use std::path::{Path, PathBuf};
 
 use corestore::Corestore;
 use hypercore::bitfield::BITS_PER_PAGE;
-use hypercore::storage::Store;
+use hypercore::storage::{StorageError, Store};
+pub use hypercore_storage::CfWriteOp;
 
 use super::api::StoreSuspension;
 
@@ -17,6 +18,13 @@ use super::blobs::BlobsError;
 
 /// Version of the `hypercore-storage` row layout readable without migration.
 pub const STORE_VERSION: u64 = 2;
+
+/// Dedicated column family in the shared Corestore RocksDB/TinyRocks instance for
+/// local non-replicated indexes and incremental catalog projections.
+pub const LOCAL_DB_CF: &str = "peartube/local-db";
+
+/// Owned key/value entries returned by a column-family prefix scan.
+pub type CfEntries = Vec<(Vec<u8>, Vec<u8>)>;
 
 /// Non-migrating, read-only stats for a single Hypercore in RocksDB/TinyRocks.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -118,6 +126,7 @@ impl Storage {
             &path.join("corestore"),
             hypercore::storage::StoreOptions {
                 wal,
+                extra_column_families: vec![LOCAL_DB_CF.to_owned()],
                 ..Default::default()
             },
         )?;
@@ -206,6 +215,36 @@ impl Storage {
     /// Non-migrating read-only core stats directly from `hypercore-storage`.
     pub fn read_core_stats(&self, discovery_key: &[u8; 32]) -> Option<CoreStats> {
         read_core_stats_from_store(self.store.store(), discovery_key)
+    }
+
+    /// Reads a key from the shared `"peartube/local-db"` column family.
+    pub fn local_get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
+        self.store.store().cf_get(LOCAL_DB_CF, key)
+    }
+
+    /// Writes a key/value pair to the shared `"peartube/local-db"` column family.
+    pub fn local_put(&self, key: &[u8], value: &[u8]) -> Result<(), StorageError> {
+        self.store.store().cf_put(LOCAL_DB_CF, key, value)
+    }
+
+    /// Deletes a key from the shared `"peartube/local-db"` column family.
+    pub fn local_delete(&self, key: &[u8]) -> Result<(), StorageError> {
+        self.store.store().cf_delete(LOCAL_DB_CF, key)
+    }
+
+    /// Atomically applies a batch of writes/deletes to `"peartube/local-db"`.
+    pub fn local_write_batch(&self, ops: &[CfWriteOp]) -> Result<(), StorageError> {
+        self.store.store().cf_write_batch(LOCAL_DB_CF, ops)
+    }
+
+    /// Scans all key/value pairs matching `prefix` in `"peartube/local-db"`.
+    pub fn local_scan_prefix(&self, prefix: &[u8]) -> Result<CfEntries, StorageError> {
+        self.store.store().cf_scan_prefix(LOCAL_DB_CF, prefix)
+    }
+
+    /// Flushes the `"peartube/local-db"` column family memtable to SST so old WAL files can be recycled.
+    pub fn local_flush(&self) -> Result<(), StorageError> {
+        self.store.store().cf_flush(LOCAL_DB_CF)
     }
 }
 
