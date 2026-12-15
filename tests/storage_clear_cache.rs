@@ -829,6 +829,31 @@ fn app_settings_enforces_5gb_minimum_non_zero_cache_cap() {
     assert_eq!(twenty.cache_max_gb, 20.0);
 }
 
+async fn save_legacy_guest_clip(dir: &Path) {
+    let guest = create_node(json!({
+        "storage": dir, "guest": true, "bootstrap": ["127.0.0.1:9"],
+        "worklet": true, "streamServer": false
+    }))
+    .await
+    .unwrap();
+    guest
+        .publish(
+            PutMeta {
+                id: "imdb:tt3333333".into(),
+                title: "Saved clip".into(),
+                private_entry: None,
+                epoch: None,
+                store: None,
+                expected_size: None,
+                extra: Map::new(),
+            },
+            peartube_native::node::core::NodeSource::bytes(payload_block(7, BLOCK)),
+        )
+        .await
+        .unwrap();
+    guest.close().await.unwrap();
+}
+
 #[tokio::test]
 async fn reclaim_legacy_storage_deletes_finished_legacy_dir_and_protects_cast_dir() {
     let root = tempfile::tempdir().expect("root");
@@ -836,18 +861,8 @@ async fn reclaim_legacy_storage_deletes_finished_legacy_dir_and_protects_cast_di
     let legacy_dir = root.path().join("old-store");
     let cast_dir = root.path().join("cast");
     std::fs::create_dir_all(&active_dir).expect("mkdir active");
-    std::fs::create_dir_all(legacy_dir.join("corestore")).expect("mkdir legacy");
-    std::fs::create_dir_all(cast_dir.join("corestore")).expect("mkdir cast");
-    std::fs::write(
-        legacy_dir.join("corestore").join("dummy.bin"),
-        vec![0x42; 65_536],
-    )
-    .expect("write legacy dummy");
-    std::fs::write(
-        cast_dir.join("corestore").join("keep.bin"),
-        vec![0x24; 8192],
-    )
-    .expect("write cast dummy");
+    save_legacy_guest_clip(&legacy_dir).await;
+    save_legacy_guest_clip(&cast_dir).await;
 
     let node = create_node(json!({
         "storage": active_dir,
@@ -902,7 +917,9 @@ async fn reclaim_legacy_storage_respects_the_marker_safety_fields() {
     let holds_active = root.path().join("holds-active");
     let locked_dir = root.path().join("locked");
     std::fs::create_dir_all(&active_dir).expect("mkdir active");
-    for dir in [&valid_dir, &holds_active, &locked_dir] {
+    save_legacy_guest_clip(&valid_dir).await;
+    let marker_only = root.path().join("marker-only");
+    for dir in [&marker_only, &holds_active, &locked_dir] {
         std::fs::create_dir_all(dir.join("corestore")).expect("mkdir corestore");
     }
 
@@ -922,6 +939,7 @@ async fn reclaim_legacy_storage_respects_the_marker_safety_fields() {
             .to_string()
     };
     std::fs::write(valid_dir.join(&marker_name), base(0, false)).expect("valid marker");
+    std::fs::write(marker_only.join(&marker_name), base(0, false)).expect("marker alone");
     std::fs::write(holds_active.join(&marker_name), base(0, true)).expect("holdsActive marker");
     std::fs::write(locked_dir.join(&marker_name), base(3, false)).expect("locked marker");
 
@@ -929,6 +947,7 @@ async fn reclaim_legacy_storage_respects_the_marker_safety_fields() {
         .reclaim_legacy_storage(
             vec![
                 valid_dir.display().to_string(),
+                marker_only.display().to_string(),
                 holds_active.display().to_string(),
                 locked_dir.display().to_string(),
             ],
@@ -937,13 +956,15 @@ async fn reclaim_legacy_storage_respects_the_marker_safety_fields() {
         .await
         .expect("reclaim_legacy_storage");
 
-    // Only the dir whose marker proves a safe, complete scan is removed. `holdsActive` (a channel
-    // still live in that dir) and `locked` (private entries left behind) both keep their dir.
     assert_eq!(
         res.removed, 1,
         "only the fully-migrated dir may be removed: {res:?}"
     );
     assert!(!valid_dir.exists(), "valid dir should be removed");
+    assert!(
+        marker_only.exists(),
+        "a marker without a proven guest must not suffice"
+    );
     assert!(holds_active.exists(), "holdsActive dir must survive");
     assert!(locked_dir.exists(), "locked dir must survive");
 

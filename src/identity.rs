@@ -268,7 +268,7 @@ fn parse_optional_seed_from_json(value: &Value, strict: bool) -> Result<String, 
 
 /// `validatePersistedIdentity`: a saved `identity.json` that fails is quarantined and the open
 /// fails loudly — never read as empty, which would mint a fresh key pair over the saved one.
-fn validate_persisted_identity(value: &Value) -> bool {
+pub(crate) fn validate_persisted_identity(value: &Value) -> bool {
     let Value::Object(map) = value else {
         return false;
     };

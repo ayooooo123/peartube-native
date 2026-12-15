@@ -4026,6 +4026,292 @@ fn api_meta(meta: super::api::PutMeta) -> BlobPutMeta {
 mod tests {
     use super::*;
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fresh_guest_scan_requires_the_same_view_and_a_durable_copy() {
+        use crate::node::migrate::{GuestViews, migrate, with_verified_guest};
+
+        async fn can_reclaim(
+            shared: &Shared,
+            src: &Path,
+            res: &MigrateResult,
+            views: &GuestViews,
+        ) -> bool {
+            let competing_open = || {
+                Corestore::open_with_options(
+                    &src.join("corestore"),
+                    hypercore::storage::StoreOptions {
+                        wal: false,
+                        ..Default::default()
+                    },
+                )
+            };
+            let eligible = with_verified_guest(shared, src, res, views, || {
+                assert!(competing_open().is_err());
+                true
+            })
+            .await;
+            if eligible {
+                competing_open()
+                    .expect("lock released after decision")
+                    .close()
+                    .await;
+            }
+            eligible
+        }
+
+        async fn open(path: &Path, guest: bool) -> Arc<CoreNode> {
+            create_node(json!({
+                "storage":path, "guest":guest, "worklet":true, "streamServer":false,
+                "bootstrap":["127.0.0.1:9"], "lanDiscovery":false
+            }))
+            .await
+            .expect("open node")
+        }
+        async fn save(path: &Path, id: &str, bytes: &[u8]) -> Value {
+            let source = open(path, true).await;
+            let meta = PutMeta {
+                id: id.into(),
+                title: id.into(),
+                private_entry: None,
+                epoch: None,
+                store: None,
+                expected_size: None,
+                extra: Map::new(),
+            };
+            source
+                .publish(meta, NodeSource::bytes(bytes))
+                .await
+                .expect("publish");
+            let row = source
+                .search(Some(id), SearchOptions::default())
+                .await
+                .expect("search");
+            let op = source
+                .find_entry(&row[0].key)
+                .await
+                .expect("find entry")
+                .expect("entry exists");
+            source.close().await.expect("close source");
+            op
+        }
+        let root = tempfile::tempdir().expect("temp dir");
+        let src = root.path().join("guest");
+        let opts = MigrateOptions {
+            legacy_dirs: vec![src.display().to_string()],
+            ..Default::default()
+        };
+        let op = save(&src, "imdb:tt1234567", b"first").await;
+        let dest = open(&root.path().join("destination"), false).await;
+        let shared = &dest.inner;
+        let views = GuestViews::default();
+        let first = migrate(shared.clone(), opts.clone(), Some(views.clone()))
+            .await
+            .expect("migrate");
+        assert_eq!(first.copied, 1);
+        assert!(can_reclaim(shared, &src, &first, &views).await);
+
+        // An existing listing with the same fingerprint but no owned bytes is not a copy.
+        let remote = open(&root.path().join("metadata"), false).await;
+        remote.append(op).await.expect("append listing");
+        let res = migrate(remote.inner.clone(), opts.clone(), Some(views.clone()))
+            .await
+            .expect("migrate");
+        assert_eq!(res.copied, 0);
+        assert!(res.dirs[0].complete);
+        assert!(!can_reclaim(&remote.inner, &src, &res, &views).await);
+        remote.close().await.expect("close remote");
+
+        let res = migrate(shared.clone(), opts.clone(), Some(views.clone()))
+            .await
+            .expect("migrate");
+        let mut wrong = res.clone();
+        wrong.dirs[0].dir = root.path().join("other").display().to_string();
+        assert!(!can_reclaim(shared, &src, &wrong, &views).await);
+        assert!(!can_reclaim(shared, &src, &MigrateResult::default(), &views).await);
+        let mut ambiguous = res.clone();
+        ambiguous.dirs.push(res.dirs[0].clone());
+        assert!(!can_reclaim(shared, &src, &ambiguous, &views).await);
+        assert!(!can_reclaim(shared, &src, &res, &GuestViews::default()).await);
+
+        // Change the guest after a real marker was written, before eligibility is checked.
+        save(&src, "imdb:tt1234568", b"second").await;
+        assert!(!can_reclaim(shared, &src, &res, &views).await);
+        let next = migrate(shared.clone(), opts.clone(), Some(views.clone()))
+            .await
+            .expect("migrate");
+        assert_eq!(next.copied, 1);
+        assert!(can_reclaim(shared, &src, &next, &views).await);
+
+        let (a, b) = (GuestViews::default(), GuestViews::default());
+        let (first, joined) = tokio::join!(
+            migrate(shared.clone(), opts.clone(), Some(a.clone())),
+            migrate(shared.clone(), MigrateOptions::default(), Some(b.clone()))
+        );
+        let first = first.expect("first migrate");
+        assert_eq!(first, joined.expect("joined migrate"));
+        assert!(!can_reclaim(shared, &src, &first, &b).await);
+        assert!(can_reclaim(shared, &src, &first, &a).await);
+
+        let before = migrate(shared.clone(), opts.clone(), Some(views.clone()))
+            .await
+            .expect("migrate");
+        let original = root.path().join("original");
+        std::fs::rename(&src, &original).expect("move guest");
+        std::fs::create_dir(&src).expect("recreate guest");
+        std::fs::rename(original.join("corestore"), src.join("corestore")).expect("move corestore");
+        let marker = format!(
+            ".migrated-to-{}",
+            dest.status()
+                .await
+                .channel
+                .get(..16)
+                .expect("channel prefix")
+        );
+        std::fs::rename(original.join(&marker), src.join(&marker)).expect("move marker");
+        assert!(!can_reclaim(shared, &src, &before, &views).await);
+
+        let last = migrate(shared.clone(), opts, Some(views.clone()))
+            .await
+            .expect("migrate");
+        std::fs::write(src.join("identity.json"), b"{}").expect("write identity");
+        assert!(!can_reclaim(shared, &src, &last, &views).await);
+        dest.close().await.expect("close destination");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn guest_file_ownership_requires_an_isolated_store() {
+        use crate::node::migrate::{GuestViews, migrate, with_verified_guest};
+
+        let root = tempfile::tempdir().expect("temp dir");
+        let mut approved = Vec::new();
+        for case in [
+            "clean",
+            "ordinary",
+            "late",
+            "nested",
+            "busy",
+            "db-file",
+            "fake-receipt",
+        ] {
+            let dir = root.path().join(case);
+            let src = dir.join("guest");
+            let open = |path: PathBuf, guest: bool| {
+                create_node(json!({
+                    "storage":path, "guest":guest, "worklet":true, "streamServer":false,
+                    "bootstrap":["127.0.0.1:9"], "lanDiscovery":false
+                }))
+            };
+            let guest = open(src.clone(), true).await.expect("open guest");
+            guest
+                .publish(
+                    PutMeta {
+                        id: "imdb:tt1234589".into(),
+                        title: "Guest clip".into(),
+                        private_entry: None,
+                        epoch: None,
+                        store: None,
+                        expected_size: None,
+                        extra: Map::new(),
+                    },
+                    NodeSource::bytes(b"guest media"),
+                )
+                .await
+                .expect("publish guest clip");
+            guest.close().await.expect("close guest");
+
+            let account = src.join("account-store");
+            assert!(!account.exists());
+            let extra = match case {
+                "nested" => account.join("db/only-copy"),
+                "db-file" => src.join("corestore/db/only-copy"),
+                "fake-receipt" => src.join(".migrated-to-0123456789abcdef"),
+                _ => src.join("only-copy"),
+            };
+            if case == "nested" {
+                std::fs::create_dir_all(extra.parent().expect("nested parent"))
+                    .expect("create nested dir");
+            }
+            if matches!(case, "ordinary" | "nested" | "db-file" | "fake-receipt") {
+                std::fs::write(&extra, b"original").expect("write extra file");
+            }
+            let writer =
+                (case == "busy").then(|| Corestore::open(&account).expect("open account store"));
+            if writer.is_some() {
+                assert!(Corestore::open(&account).is_err());
+            }
+            let dest = open(dir.join("dest"), false)
+                .await
+                .expect("open destination");
+            let views = GuestViews::default();
+            let result = migrate(
+                dest.inner.clone(),
+                MigrateOptions {
+                    legacy_dirs: vec![src.display().to_string()],
+                    ..Default::default()
+                },
+                Some(views.clone()),
+            )
+            .await
+            .expect("migrate");
+            assert_eq!(result.copied, 1, "{case}");
+            assert!(result.dirs[0].complete, "{case}");
+            if matches!(case, "late" | "nested") {
+                std::fs::write(&extra, b"changed!").expect("change extra file");
+            }
+            let mut called = false;
+            let allowed = with_verified_guest(&dest.inner, &src, &result, &views, || {
+                called = true;
+                true
+            })
+            .await;
+            assert_eq!(allowed, called);
+            if called {
+                approved.push(case);
+            }
+            if let Some(writer) = writer {
+                writer.close().await;
+            } else if case != "nested" {
+                assert!(!account.exists());
+            }
+            if !matches!(case, "clean" | "busy") {
+                let expected = if matches!(case, "late" | "nested") {
+                    b"changed!"
+                } else {
+                    b"original"
+                };
+                assert_eq!(std::fs::read(extra).expect("read extra file"), expected);
+            }
+            dest.close().await.expect("close destination");
+        }
+        assert_eq!(approved, ["clean"]);
+    }
+
+    #[tokio::test]
+    async fn guest_scan_does_not_initialize_a_missing_database() {
+        let root = tempfile::tempdir().expect("temp dir");
+        let src = root.path().join("guest");
+        let store = src.join("corestore");
+        std::fs::create_dir_all(&store).expect("create corestore dir");
+        let dest = create_node(json!({
+            "storage":root.path().join("dest"), "worklet":true, "streamServer":false,
+            "bootstrap":["127.0.0.1:9"], "lanDiscovery":false
+        }))
+        .await
+        .expect("open destination");
+        let result = crate::node::migrate::migrate(
+            dest.inner.clone(),
+            MigrateOptions {
+                legacy_dirs: vec![src.display().to_string()],
+                ..Default::default()
+            },
+            Some(crate::node::migrate::GuestViews::default()),
+        )
+        .await;
+        assert!(!result.expect("migrate").dirs[0].complete);
+        assert!(!store.join("db").exists());
+        dest.close().await.expect("close destination");
+    }
+
     #[tokio::test]
     async fn primary_catalog_cache_tracks_applied_heads() {
         let dir = tempfile::tempdir().unwrap();
