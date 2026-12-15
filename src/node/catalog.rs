@@ -76,7 +76,7 @@ pub trait CatalogBlobs: Send + Sync {
         blob: &'a [u8; 32],
         entry: &'a Announce,
     ) -> Pin<Box<dyn Future<Output = u64> + Send + 'a>>;
-    fn resolve_video_key(&self, entry: &Announce) -> bool;
+    fn resolve_video_key(&self, source: &str, entry: &Announce) -> bool;
     /// `offerCopy`: a complete cached copy a relay may announce when a slot is free.
     fn offer_copy(&self, blob: &[u8; 32]);
     /// `ctx.net.dht`: private routing reaches only followed channels.
@@ -602,12 +602,7 @@ impl Catalog {
                 continue;
             };
             let private_entry = item.entry.get("wrappedKey").is_some();
-            let video_key = if private_entry {
-                self.blobs.resolve_video_key(&announce)
-            } else {
-                false
-            };
-            let locked = private_entry && !video_key;
+            let locked = private_entry && !self.blobs.resolve_video_key(&item.source, &announce);
             let blob = parse_hex32(&announce.blobs).unwrap_or_default();
             let owned = self.blobs.owned(&blob);
             let cached = if owned {
@@ -761,9 +756,9 @@ impl Catalog {
             .map(|item| item.entry.clone())
     }
 
-    fn streamable_entry(&self, op: Value) -> Option<Value> {
+    fn streamable_entry(&self, source: &str, op: Value) -> Option<Value> {
         let announce = announce_from(&op)?;
-        let _ = self.blobs.resolve_video_key(&announce);
+        let _ = self.blobs.resolve_video_key(source, &announce);
         Some(op)
     }
 
@@ -775,7 +770,7 @@ impl Catalog {
         if let Some((channel, sub)) = split_key(key) {
             if channel == self.channel.primary_key() {
                 if let Some(entry) = self.primary_cached_entry(&sub) {
-                    return self.streamable_entry(entry);
+                    return self.streamable_entry(&channel, entry);
                 }
                 self.channel.applied().await;
                 let op = self
@@ -783,13 +778,13 @@ impl Catalog {
                     .view_get_timeout(sub.as_bytes())
                     .await
                     .or_else(|| lock(&self.local_announces).get(&sub).cloned())?;
-                return self.streamable_entry(op);
+                return self.streamable_entry(&channel, op);
             }
             let record = self.sources.get(&channel)?;
             if record.hydrated()
                 && let Some(entry) = record.entry_by_sub(&sub)
             {
-                return self.streamable_entry(entry);
+                return self.streamable_entry(&channel, entry);
             }
             let bee = self.sources.wake(&channel, true).await?;
             let mut node = bee.view.view().get(sub.as_bytes()).await.ok().flatten();
@@ -804,10 +799,10 @@ impl Catalog {
             {
                 op = record.entry_by_sub(&sub);
             }
-            return op.and_then(|op| self.streamable_entry(op));
+            return op.and_then(|op| self.streamable_entry(&channel, op));
         }
         if let Some(entry) = self.primary_cached_entry(key) {
-            return self.streamable_entry(entry);
+            return self.streamable_entry(&self.channel.primary_key(), entry);
         }
         self.channel.applied().await;
         let op = self
@@ -815,7 +810,7 @@ impl Catalog {
             .view_get_timeout(key.as_bytes())
             .await
             .or_else(|| lock(&self.local_announces).get(key).cloned())?;
-        self.streamable_entry(op)
+        self.streamable_entry(&self.channel.primary_key(), op)
     }
 
     /// `openUri(uri)`. The Rust API keeps the caller's `joinSource` flag for its own callers

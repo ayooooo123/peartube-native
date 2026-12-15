@@ -3010,9 +3010,12 @@ impl CatalogBlobs for BlobOps {
         })
     }
 
-    fn resolve_video_key(&self, entry: &Announce) -> bool {
+    fn resolve_video_key(&self, source: &str, entry: &Announce) -> bool {
+        let Some(source) = parse_hex32(source) else {
+            return false;
+        };
         self.blobs()
-            .is_some_and(|blobs| blobs.resolve_video_key(entry).is_some())
+            .is_some_and(|blobs| blobs.resolve_video_key_from(source, entry).is_some())
     }
 
     fn offer_copy(&self, blob: &[u8; 32]) {
