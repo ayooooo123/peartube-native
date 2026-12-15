@@ -484,7 +484,10 @@ fn read_founded_from_dir(dir: &Path) -> Result<String, String> {
                         "missing, but quarantined earlier as {}",
                         backup.display()
                     )),
-                    Err(err) => Err(format!("missing, and its backups cannot be checked: {err}")),
+                    Err(err) => Err(format!(
+                        "missing, and its backups cannot be checked: {}",
+                        err.message()
+                    )),
                 };
             }
             Err(err) => return Err(err.to_string()),

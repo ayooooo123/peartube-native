@@ -580,6 +580,10 @@ pub async fn fetch_nntp_article(
 struct ArticleReader {
     reader: BufReader<NntpStream>,
     decoder: YencStreamDecoder,
+    /// The last decoded line while the article is still short of its span. It goes out when the
+    /// next data line arrives or the span completes, so a part shorter than its `=ypart` span
+    /// fails before its last bytes are sent.
+    held: Option<(u64, Bytes)>,
 }
 
 /// Best-effort graceful teardown of one article socket; drop still closes it if this is skipped.
@@ -617,6 +621,7 @@ async fn open_nntp_article(
     Ok(ArticleReader {
         reader,
         decoder: YencStreamDecoder::new(),
+        held: None,
     })
 }
 
@@ -651,12 +656,17 @@ impl ArticleReader {
 
     async fn chunk(&mut self, timeout: Duration) -> Result<Option<(u64, Bytes)>, ExternalError> {
         loop {
+            if self.held.is_some()
+                && self.decoder.decoded_len == self.decoder.end - self.decoder.begin
+            {
+                return Ok(self.held.take());
+            }
             let line = read_nntp_line(&mut self.reader, timeout).await?;
             let decoder = &mut self.decoder;
             if line == b"." || line.starts_with(b"=yend ") {
                 if decoder.decoded_len != decoder.end - decoder.begin {
                     return Err(ExternalError::bad_gateway(
-                        "NNTP article is shorter than its yEnc header declares",
+                        "NNTP article is shorter than its =ypart span",
                     ));
                 }
                 return Ok(None);
@@ -675,8 +685,10 @@ impl ArticleReader {
                     "NNTP data exceeds its yEnc span",
                 ));
             }
-            if !data.is_empty() {
-                return Ok(Some((base, Bytes::from(data))));
+            if !data.is_empty()
+                && let Some(previous) = self.held.replace((base, Bytes::from(data)))
+            {
+                return Ok(Some(previous));
             }
         }
     }
@@ -884,8 +896,8 @@ impl NntpStreamState {
 }
 
 /// Streams the decoded bytes of `[start, end]`. Each article is decoded incrementally and its
-/// overlap with the range is emitted in bounded per-line chunks, so memory stays bounded by a
-/// single line, not by an article or the whole range. Seeks start at `start / part_size` and
+/// overlap with the range is emitted in bounded per-line chunks, so memory stays bounded by two
+/// lines, not by an article or the whole range. Seeks start at `start / part_size` and
 /// correct drift against each article's `=ypart begin`.
 pub fn nntp_range_stream(
     server: UsenetServerConfig,
@@ -1820,13 +1832,9 @@ mod bounded_stream_tests {
         )
         .await
         .expect("stream timeout");
-        assert_eq!(
-            items.len(),
-            2,
-            "one chunk then a short-read error: {items:?}"
-        );
-        assert_eq!(items[0].as_ref().expect("chunk ok").as_ref(), b"0123456789");
-        let err = items[1].as_ref().expect_err("short read should error");
+        // The only line stays held until the part shows it is short, so no partial bytes go out.
+        assert_eq!(items.len(), 1, "only a short-read error: {items:?}");
+        let err = items[0].as_ref().expect_err("short read should error");
         assert!(
             err.message.contains("shorter"),
             "unexpected error: {}",
@@ -1868,7 +1876,7 @@ mod bounded_stream_tests {
     #[tokio::test]
     async fn nntp_range_stream_remote_eof_yields_error() {
         // The server declares 20 bytes, sends one 10-byte data line, then closes without a
-        // terminator: the stream emits the partial chunk, then errors on the truncated read.
+        // terminator: the held partial line never goes out, and the stream errors on the read.
         let mut body =
             b"=ybegin part=1 line=128 size=20 name=test.bin\r\n=ypart begin=1 end=20\r\n".to_vec();
         for &b in b"0123456789" {
@@ -1905,9 +1913,8 @@ mod bounded_stream_tests {
         )
         .await
         .expect("stream timeout");
-        assert_eq!(items.len(), 2, "one chunk then an EOF error: {items:?}");
-        assert_eq!(items[0].as_ref().expect("chunk ok").as_ref(), b"0123456789");
-        let err = items[1].as_ref().expect_err("EOF should error");
+        assert_eq!(items.len(), 1, "only an EOF error: {items:?}");
+        let err = items[0].as_ref().expect_err("EOF should error");
         assert!(
             err.message.contains("closed"),
             "unexpected error: {}",
