@@ -29,9 +29,11 @@ note holds the rest. `PARITY.md` names the app PRs each Rust module absorbs.
 ## Not ported
 
 - `repairUnannounced()` (`src/acquire.js`); see [`port-notes-external-meta.md`](port-notes-external-meta.md).
-- Rust ports of the app tests `acquire-announce-retry`, `library-write-stall`, `soulseek-placing-retention`,
-  `clear-cache-work-dirs` and `storage-clear-aux`. The behaviors have Rust unit tests in their modules;
-  `remove-staged-copy` is ported as `tests/remove_staged_copy.rs`.
+- Vectors of the app tests that S4's ports (`acquire-announce-retry`, `library-write-stall`,
+  `soulseek-placing-retention`, `clear-cache-work-dirs`) leave out: the trigger of a write after its landing,
+  `CHANNEL_NOT_WRITABLE` through Cancel, the Clear Cache vector with a live acquire job, and the four
+  file-system fault vectors of `library-write-stall`. `remove-staged-copy` is ported as
+  `tests/remove_staged_copy.rs`.
 - `src/node/core-watch.js` for every Corestore core: the port logs core anomalies for blob cores only.
 - App #907 and #911: the blob garbage pass of a worklet that never suspends (the Android TV receiver). That
   engine is `js`, and the Rust store is TinyRocks.
