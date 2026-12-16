@@ -250,7 +250,7 @@ pub trait LanBinding: Send + Sync {
     /// not, including those seen before this call; returns its unregister closure.
     fn on_remote_tokens(
         &self,
-        _callback: Arc<dyn Fn(&[String]) + Send + Sync>,
+        _callback: crate::lan::discovery::TokenListener,
     ) -> Box<dyn Fn() + Send + Sync> {
         Box::new(|| {})
     }
