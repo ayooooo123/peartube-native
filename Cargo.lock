@@ -1075,6 +1075,7 @@ dependencies = [
  "hyperbee-rs",
  "hyperblobs-rs",
  "hypercore-rs",
+ "hypercore-storage-rs",
  "hyperschema-rs",
  "icu_normalizer",
  "icu_properties",

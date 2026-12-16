@@ -3071,18 +3071,7 @@ impl Network {
         let Some(cache_dir) = self.dht_cache_dir.as_ref() else {
             return;
         };
-        let nodes = match tokio::time::timeout(
-            Duration::from_secs(2),
-            self.swarm.dht_nodes(super::dht_cache::MAX_DHT_NODES),
-        )
-        .await
-        {
-            Ok(nodes) => nodes,
-            Err(_) => {
-                eprintln!("dht-cache: timed out reading swarm routing table");
-                return;
-            }
-        };
+        let nodes = self.swarm.dht_nodes(super::dht_cache::MAX_DHT_NODES);
         if nodes.is_empty() {
             return;
         }

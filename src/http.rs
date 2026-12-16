@@ -1843,7 +1843,7 @@ impl<N: Node> Api<N> {
                 .clone()
                 .ok_or_else(|| HttpError::new(503, "Node still starting"))?;
             let body = self.read_body(req.body).await?;
-            return remove_entries(&node, self.options.mirror.as_deref(), &body)
+            return remove_entries(&*node, self.options.mirror.as_deref(), &body)
                 .await
                 .map(Some);
         }
