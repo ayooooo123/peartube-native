@@ -76,10 +76,23 @@ fn raise_fd_limit() {
 }
 
 /// What the host hands the backend, in its order: line bytes, and the steps that must follow them.
+/// The suspension thread's steps come this way too, so a request the host sent before `suspend`
+/// reaches the loop before that suspend.
 enum Ingress {
     Bytes(Vec<u8>),
+    Lifecycle(Lifecycle),
     Barrier(mpsc::SyncSender<()>),
     Shutdown,
+}
+
+/// The suspension thread's forwarder: every step queues behind the lines already accepted.
+fn forward_lifecycle(ingress: tokio_mpsc::UnboundedSender<Ingress>) -> impl Fn(Lifecycle) + Send {
+    move |step| {
+        // The front door is gone only once the backend shut down; nothing is left to suspend.
+        if ingress.send(Ingress::Lifecycle(step)).is_err() {
+            eprintln!("backend: lifecycle step after shutdown");
+        }
+    }
 }
 
 enum Command {
@@ -230,16 +243,8 @@ impl Backend {
             .unwrap_or(false);
         let (commands, mut incoming) = tokio_mpsc::unbounded_channel();
         let (ingress, ingress_rx) = tokio_mpsc::unbounded_channel();
-        let suspension = Suspension::spawn({
-            let commands = commands.clone();
-            move |step| {
-                let _ = commands.send(match step {
-                    Lifecycle::Suspend(linger, generation) => Command::Suspend(linger, generation),
-                    Lifecycle::Resume(error) => Command::Resume(error),
-                });
-            }
-        })
-        .map_err(|e| BackendError(e.to_string()))?;
+        let suspension = Suspension::spawn(forward_lifecycle(ingress.clone()))
+            .map_err(|e| BackendError(e.to_string()))?;
         let parker = suspension.parker();
         let loop_commands = commands;
         let ndjson_ingress = ingress.clone();
@@ -424,16 +429,8 @@ impl Backend {
             .unwrap_or(true);
         let (commands, mut incoming) = tokio_mpsc::unbounded_channel();
         let (ingress, ingress_rx) = tokio_mpsc::unbounded_channel();
-        let suspension = Suspension::spawn({
-            let commands = commands.clone();
-            move |step| {
-                let _ = commands.send(match step {
-                    Lifecycle::Suspend(linger, generation) => Command::Suspend(linger, generation),
-                    Lifecycle::Resume(error) => Command::Resume(error),
-                });
-            }
-        })
-        .map_err(|e| BackendError(e.to_string()))?;
+        let suspension = Suspension::spawn(forward_lifecycle(ingress.clone()))
+            .map_err(|e| BackendError(e.to_string()))?;
         let parker = suspension.parker();
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let (done_tx, done_rx) = mpsc::sync_channel(1);
@@ -637,6 +634,16 @@ async fn frontdoor<N, A>(
     while let Some(step) = ingress.recv().await {
         let bytes = match step {
             Ingress::Bytes(bytes) => bytes,
+            Ingress::Lifecycle(step) => {
+                let command = match step {
+                    Lifecycle::Suspend(linger, generation) => Command::Suspend(linger, generation),
+                    Lifecycle::Resume(error) => Command::Resume(error),
+                };
+                if to_loop.send(command).is_err() {
+                    return;
+                }
+                continue;
+            }
             // The loop has ended once its receiver is gone; there is nothing left to forward.
             Ingress::Barrier(reached) => {
                 if to_loop.send(Command::Barrier(reached)).is_err() {
@@ -1434,6 +1441,93 @@ mod tests {
         assert!(report["log"].is_array());
 
         release.notify_one();
+        backend.shutdown();
+    }
+
+    /// A vault unlock the host sent before `suspend` reaches the loop before that suspend, so it
+    /// succeeds and the suspend then locks the vault. A long batch ahead of it keeps the front
+    /// door busy while the suspension thread forwards the step.
+    #[test]
+    fn a_vault_unlock_sent_before_suspend_is_handled_before_it() {
+        const QUEUED: u64 = 20_000;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let adapters = Adapters {
+            factory: Arc::new(crate::node::factory::Factory),
+            clock: Arc::new(SystemClock),
+            lan: Arc::new(Unconfigured),
+            api: Some(Arc::new(crate::adapters::LoopbackApi::new(0))),
+            cast: None::<Arc<Unconfigured>>,
+        };
+        let (lines_tx, lines_rx) = std::sync::mpsc::channel::<String>();
+        let backend = Backend::spawn_with(json!({}), adapters, move |line| {
+            // The test stops reading once it has its answers; later lines have nowhere to go.
+            drop(lines_tx.send(line));
+        })
+        .expect("spawn line backend");
+        let reply = |id: u64| -> Value {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            loop {
+                let wait = deadline.saturating_duration_since(Instant::now());
+                let line = lines_rx.recv_timeout(wait).expect("a reply in time");
+                let message: Value = serde_json::from_str(&line).expect("line json");
+                if message["id"] == id {
+                    return message;
+                }
+            }
+        };
+        let start = json!({
+            "id": 1,
+            "method": "start",
+            "params": {
+                "storageDir": dir.path(),
+                "settings": { "lanDiscovery": false, "bootstrap": ["127.0.0.1:9"] },
+            },
+        });
+        backend.send(&start.to_string()).expect("send start");
+        let started = reply(1);
+        assert!(started["error"].is_null(), "start failed: {started}");
+        let setup = json!({
+            "id": 2,
+            "method": "vaultSetup",
+            "params": { "slotKind": "passphrase", "slotLabel": "Test", "passphrase": "backend-pass", "iterations": 10_000 },
+        });
+        backend.send(&setup.to_string()).expect("send setup");
+        let set_up = reply(2);
+        assert!(set_up["error"].is_null(), "vault setup failed: {set_up}");
+        backend
+            .send(r#"{"id":3,"method":"vaultLock"}"#)
+            .expect("send lock");
+        assert_eq!(reply(3)["result"]["locked"], true);
+
+        let unlock_id = 10 + QUEUED;
+        let mut batch = String::new();
+        for id in 10..unlock_id {
+            batch.push_str(&json!({ "id": id, "method": "vaultStatus" }).to_string());
+            batch.push('\n');
+        }
+        let unlock = json!({
+            "id": unlock_id,
+            "method": "vaultUnlock",
+            "params": { "passphrase": "backend-pass" },
+        });
+        batch.push_str(&unlock.to_string());
+        batch.push('\n');
+        backend.send_bytes(batch.into_bytes()).expect("send batch");
+        backend.suspend(5_000);
+        let unlocked = reply(unlock_id);
+        assert!(
+            unlocked["error"].is_null(),
+            "the unlock sent before suspend was refused: {unlocked}"
+        );
+        backend
+            .send(r#"{"id":4,"method":"vaultStatus"}"#)
+            .expect("send status");
+        assert_eq!(
+            reply(4)["result"]["locked"],
+            true,
+            "the suspend did not lock the vault"
+        );
+        backend.resume();
         backend.shutdown();
     }
 }
