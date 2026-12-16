@@ -1473,8 +1473,10 @@ impl Network {
                             if live(&network).is_none() {
                                 return;
                             }
+                            // As in the app, a failed flush leaves the round unsettled.
                             if let Err(err) = swarm.flush().await {
                                 eprintln!("lookup round: the swarm flush failed: {err}");
+                                return;
                             }
                             if let Some(network) = live(&network) {
                                 network.settle_round(&key, round);
