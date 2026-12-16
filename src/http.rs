@@ -1660,7 +1660,12 @@ impl<N: Node> Api<N> {
                 {
                     return Ok(Some(json!({ "storyboard": null })));
                 }
-                return discover.watch(body).await.map(Some);
+                let reply = discover.watch(body).await?;
+                return Ok(Some(if self.clearnet_meta_blocked() {
+                    crate::discover_video::without_subtitles(reply)
+                } else {
+                    reply
+                }));
             }
             if *method == Method::POST && path == "/v1/discover/audio" {
                 if self.clearnet_meta_blocked() {
@@ -3154,6 +3159,13 @@ impl<N: Node> Api<N> {
             cors(response.headers_mut());
             return response;
         };
+        // Checked per request, so a privacy mode turned on after the watch reply still holds.
+        if self.clearnet_meta_blocked() {
+            let mut response = Response::new(empty_body());
+            *response.status_mut() = StatusCode::NO_CONTENT;
+            cors(response.headers_mut());
+            return response;
+        }
         let proxied = discover.subtitle(method, token).await;
         let mut response = Response::new(proxied.body.into_http_body());
         *response.status_mut() = status(proxied.status);

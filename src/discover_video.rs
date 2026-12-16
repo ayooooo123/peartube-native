@@ -56,6 +56,41 @@ const WEBM_VIDEO_ITAGS: &[u32] = &[315, 313, 308, 271, 303, 248, 302, 247, 244, 
 const WEBM_AUDIO_ITAGS: &[u32] = &[251, 250, 249];
 const HTTP_RETRY_DELAYS_MS: &[u64] = &[200, 600, 1400];
 
+/// Captions are optional clearnet egress: while a privacy mode is on, a watch reply offers none.
+pub fn without_subtitles(mut reply: Value) -> Value {
+    if let Some(subtitles) = reply.get_mut("subtitles") {
+        let offered = match subtitles {
+            Value::Array(items) => !items.is_empty(),
+            Value::String(s) => !s.is_empty(),
+            _ => false,
+        };
+        if offered {
+            *subtitles = Value::Array(Vec::new());
+        }
+    }
+    reply
+}
+
+/// An upstream `Retry-After` the relay passes on with a caption 429: delta-seconds (1-6 digits) or
+/// an HTTP date (`Sun, 06 Nov 1994 08:49:37 GMT`).
+fn is_valid_retry_after(value: &str) -> bool {
+    let b = value.as_bytes();
+    if (1..=6).contains(&b.len()) && b.iter().all(u8::is_ascii_digit) {
+        return true;
+    }
+    const SHAPE: &[u8] = b"aaa, dd aaa dddd dd:dd:dd GMT";
+    b.len() == SHAPE.len()
+        && b[..SHAPE.len() - 3]
+            .iter()
+            .zip(SHAPE)
+            .all(|(&c, &want)| match want {
+                b'a' => c.is_ascii_alphabetic(),
+                b'd' => c.is_ascii_digit(),
+                _ => c == want,
+            })
+        && b.ends_with(b"GMT")
+}
+
 /// Snapshot of a followed creator exposed by the host to [`DiscoverVideo`].
 #[derive(Debug, Clone)]
 pub struct FollowedCreatorInfo {
@@ -3517,7 +3552,10 @@ impl DiscoverVideo {
         let qualities = self.build_ubit_qualities(&info, &webpage_url);
 
         let site = info.get("site").and_then(Value::as_str).unwrap_or("");
+        // A YouTube audio request takes an audio track or nothing: music must not get a video.
+        let needs_audio = source_hint == "youtube" && (audio_only || quality == "audio");
         let picked = pick_preferred_quality(&qualities, quality, audio_only)
+            .filter(|picked| !needs_audio || picked.id == "audio")
             .ok_or_else(|| {
                 HttpError::new(
                     502,
@@ -4886,6 +4924,19 @@ impl DiscoverVideo {
         else {
             return empty(502);
         };
+        // A rate limit is not a missing track: the player keeps playing and asks again later.
+        if reply.status == 429 {
+            let retry_after = reply.header("retry-after").unwrap_or("").trim();
+            return StreamProxyResponse {
+                status: 429,
+                headers: if is_valid_retry_after(retry_after) {
+                    vec![("retry-after".to_owned(), retry_after.to_owned())]
+                } else {
+                    Vec::new()
+                },
+                body: ProxyBody::Empty,
+            };
+        }
         if !(200..300).contains(&reply.status) {
             return empty(502);
         }
@@ -7227,5 +7278,136 @@ mod tests {
         assert!(replies.lock().expect("lock").is_empty());
 
         srv.abort();
+    }
+
+    // test/discover-captions.test.js: a rate-limited caption track answers 429 with Retry-After,
+    // then loads on a later request.
+    #[tokio::test]
+    async fn a_rate_limited_caption_track_answers_429_then_loads() {
+        const VTT: &str = "WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nHello\n";
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let base = format!("http://{}", listener.local_addr().expect("addr"));
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let served = calls.clone();
+        let srv = tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.expect("accept");
+                let served = served.clone();
+                tokio::spawn(async move {
+                    let svc = service_fn(move |_req: Request<Incoming>| {
+                        let n = served.fetch_add(1, Ordering::SeqCst);
+                        async move {
+                            let reply = match n {
+                                0 => Response::builder().status(429).header("retry-after", "30"),
+                                1 => Response::builder()
+                                    .status(429)
+                                    .header("retry-after", "soon<script>"),
+                                _ => Response::builder().status(StatusCode::OK),
+                            };
+                            let body = if n < 2 { Bytes::new() } else { Bytes::from_static(VTT.as_bytes()) };
+                            Ok::<_, std::convert::Infallible>(
+                                reply.body(Full::new(body)).expect("resp"),
+                            )
+                        }
+                    });
+                    let _ = http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        let dv = DiscoverVideo::new(DiscoverVideoConfig::new(true));
+        let path = dv.register_sub(&format!("{base}/api/timedtext?v=AbCdEfGh123&lang=en"));
+        let token = path.strip_prefix("/v1/discover/sub/").expect("sub path");
+
+        let limited = dv.serve_subtitle(&Method::GET, token).await;
+        assert_eq!(limited.status, 429, "the player can tell a rate limit from a missing track");
+        assert_eq!(limited.header("retry-after"), Some("30"));
+        let odd = dv.serve_subtitle(&Method::GET, token).await;
+        assert_eq!(odd.status, 429);
+        assert_eq!(odd.header("retry-after"), None, "an invalid Retry-After is not passed on");
+        let loaded = dv.serve_subtitle(&Method::GET, token).await;
+        assert_eq!(loaded.status, 200, "the same track loads once the limit ends");
+        let body = loaded.body.into_http_body().collect().await.expect("body").to_bytes();
+        assert_eq!(&body[..], VTT.as_bytes());
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        srv.abort();
+    }
+
+    #[test]
+    fn retry_after_accepts_seconds_and_http_dates_only() {
+        for ok in ["30", "0", "123456", "Sun, 06 Nov 1994 08:49:37 GMT"] {
+            assert!(is_valid_retry_after(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "1234567",
+            "soon<script>",
+            "-1",
+            "Sun, 06 Nov 1994 08:49:37 UTC",
+            "Sun, 6 Nov 1994 08:49:37 GMT",
+            "30\r\nx: y",
+        ] {
+            assert!(!is_valid_retry_after(bad), "{bad}");
+        }
+    }
+
+    // test/discover-captions.test.js: privacy modes offer no caption tracks.
+    #[test]
+    fn without_subtitles_empties_offered_tracks_only() {
+        let reply = json!({ "title": "Captioned", "subtitles": [{ "lang": "en" }, { "lang": "de" }] });
+        assert_eq!(
+            without_subtitles(reply),
+            json!({ "title": "Captioned", "subtitles": [] })
+        );
+        let bare = json!({ "title": "Silent" });
+        assert_eq!(without_subtitles(bare.clone()), bare);
+        assert_eq!(without_subtitles(Value::Null), Value::Null);
+    }
+
+    // test/discover-youtube-fallback.test.js: a YouTube audio request never returns video.
+    #[tokio::test]
+    async fn youtube_audio_from_ubit_requires_an_audio_track() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let payload = tmp.path().join("video.json");
+        std::fs::write(
+            &payload,
+            json!({
+                "title": "Video only",
+                "formats": [{ "id": "18", "ext": "mp4", "height": 360, "url": "https://cdn.example/video.mp4" }]
+            })
+            .to_string(),
+        )
+        .expect("write payload");
+        let script = tmp.path().join("ubit.sh");
+        std::fs::write(&script, format!("#!/bin/sh\ncat '{}'\n", payload.display()))
+            .expect("write script");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let mut cfg = DiscoverVideoConfig::new(true);
+        cfg.ubit_bin = script.to_string_lossy().into_owned();
+        let dv = DiscoverVideo::new(cfg);
+        let url = "https://www.youtube.com/watch?v=hlsOnly1234";
+
+        let video = dv
+            .watch_via_ubit(url, "youtube", "", false, &DummyOps)
+            .await
+            .expect("video watch");
+        assert_eq!(video["selectedQuality"], "360p");
+        for (quality, audio_only) in [("audio", false), ("", true)] {
+            let err = dv
+                .watch_via_ubit(url, "youtube", quality, audio_only, &DummyOps)
+                .await
+                .expect_err("an audio request must not get the video");
+            assert_eq!(err.status(), 502);
+            assert!(err.message().starts_with("No direct playable video streams found"));
+        }
+        // Other sites keep the old fallback to the last quality.
+        let other = dv
+            .watch_via_ubit("https://vimeo.com/1", "vimeo", "audio", false, &DummyOps)
+            .await
+            .expect("other site");
+        assert_eq!(other["selectedQuality"], "360p");
     }
 }
