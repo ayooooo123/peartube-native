@@ -2573,6 +2573,12 @@ async fn reclaim_rescans_old_markers_and_keeps_incomplete_blobs_and_their_source
     publish(&good, "imdb:tt0000911", "Complete", b"complete clip").await;
     good.close().await.expect("close complete");
     std::fs::write(full.path().join(&marker), "{}").expect("old marker");
+    // Reclaim deletes only folders of the active account: the old install held the same phrase.
+    std::fs::write(
+        full.path().join("identity.json"),
+        json!({ "mnemonic": PHRASE_PHONE }).to_string(),
+    )
+    .expect("legacy identity");
 
     let missing = guest(partial.path(), &offline).await;
     let key = missing.channel().primary_key();
@@ -2596,7 +2602,11 @@ async fn reclaim_rescans_old_markers_and_keeps_incomplete_blobs_and_their_source
 
     let result = within(
         "reclaim",
-        owner.reclaim_legacy_storage(vec![storage(full.path()), storage(partial.path())], vec![]),
+        owner.reclaim_legacy_storage(
+            vec![storage(full.path()), storage(partial.path())],
+            vec![],
+            None,
+        ),
     )
     .await
     .expect("rescan");
