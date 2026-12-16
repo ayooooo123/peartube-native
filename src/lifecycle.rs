@@ -4,11 +4,14 @@
 //! a line can ask for is a typed [`App`] method; this module only decodes the params into the
 //! method's request and serializes its reply.
 
+use std::time::Duration;
+
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::app::{App, AppEvent};
+use crate::diagnostics::{self, Level};
 use crate::ipc::{self, Incoming};
 use crate::node::Node;
 use crate::node::api::{
@@ -51,7 +54,63 @@ pub(crate) fn event_line(event: &AppEvent) -> Option<String> {
     serde_json::to_string(event).ok().map(|line| line + "\n")
 }
 
+/// A call still running after this long is named in the diagnostics log (`SLOW_CALL_MS`).
+const SLOW_CALL: Duration = Duration::from_secs(15);
+
+/// The id of a `diagnostics` request line: hosts answer it beside the app loop, as `worker.js`
+/// answers it outside `serial`.
+pub(crate) fn diagnostics_request(line: &str) -> Option<Option<Value>> {
+    // Every other line is parsed once, by the loop.
+    if !line.contains("diagnostics") {
+        return None;
+    }
+    match ipc::decode(line) {
+        Incoming::Request { id, method, .. } if method == "diagnostics" => Some(id),
+        _ => None,
+    }
+}
+
+/// `traced(method, fn)`: one call, with a log event when it fails or is still running after
+/// [`SLOW_CALL`]. Params are never logged: they carry seeds, vault keys and settings.
 pub(crate) async fn call<N, F, C, L, A, K>(
+    app: &mut App<N, F, C, L, A, K>,
+    method: &str,
+    params: Value,
+) -> Result<Value, String>
+where
+    N: Node + 'static,
+    F: NodeFactory<Node = N> + 'static,
+    C: Clock + 'static,
+    L: LanFactory<N> + 'static,
+    A: ApiServer<N> + 'static,
+    K: CastFactory<N> + 'static,
+{
+    let slow = {
+        let method = method.to_owned();
+        tokio::spawn(async move {
+            tokio::time::sleep(SLOW_CALL).await;
+            diagnostics::event(
+                Level::Warn,
+                "rpc",
+                "call still running",
+                Some(json!({ "method": method, "ms": SLOW_CALL.as_millis() as u64 })),
+            );
+        })
+    };
+    let reply = dispatch(app, method, params).await;
+    slow.abort();
+    if let Err(error) = &reply {
+        diagnostics::event(
+            Level::Warn,
+            "rpc",
+            "call failed",
+            Some(json!({ "method": method, "error": error })),
+        );
+    }
+    reply
+}
+
+async fn dispatch<N, F, C, L, A, K>(
     app: &mut App<N, F, C, L, A, K>,
     method: &str,
     params: Value,
@@ -69,6 +128,7 @@ where
         "start" => value(app.start(decode(params)?).await),
         "normalizeSettings" => value(app.normalize_settings(decode(params)?).await),
         "status" => value(app.status().await),
+        "diagnostics" => Ok(app.diagnostics().await),
         "search" => value(app.search(decode(params)?).await),
         "searchGlobal" => value(app.search_global(decode(params)?).await),
         "focusSource" => value(app.focus_source(decode(params)?).await),
