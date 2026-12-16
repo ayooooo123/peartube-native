@@ -1048,7 +1048,19 @@ impl WatchState {
                 })
                 .unwrap_or(false);
         }
-        self.files.exists(&join(&folder, ALBUM_PIN))
+        // A list that was moved aside as corrupt (`<list>.corrupt-*`) leaves no proof of which
+        // files this relay mirrored, so the pin no longer decides: `readJsonState` throws for a
+        // missing file with a backup, and the app keeps the file. The pin and the backup come from
+        // one listing, so a folder that cannot be listed keeps its files too.
+        let backup = format!("{MIRRORED_LIST}.corrupt-");
+        let mut pinned = false;
+        for entry in self.files.list_entries(&folder) {
+            if entry.name.starts_with(&backup) {
+                return false;
+            }
+            pinned |= entry.name == ALBUM_PIN;
+        }
+        pinned
     }
 
     /// Removes an album folder that has no files left, with its pin; a folder that still has some
@@ -1588,4 +1600,83 @@ pub(super) fn staging_dir(storage: &str) -> String {
 /// `path.resolve`, for the host's choice of where mirrors land.
 pub(super) fn resolved(path: &str) -> String {
     resolve(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc, Mutex};
+
+    use serde_json::{Map, json};
+
+    use super::{ALBUM_PIN, MIRRORED_LIST, WatchState, join, staging_dir};
+    use crate::mirror::LocalMirrorFiles;
+    use crate::providers::staging::note_mirrored;
+
+    /// A watch state over a real import folder at `watch` with one ledger row per `(key, id, sha)`.
+    fn state(storage: &str, watch: &str, rows: &[(&str, &str, &str)]) -> WatchState {
+        let mut ledger = Map::new();
+        for (key, id, sha256) in rows {
+            ledger.insert(
+                (*key).to_owned(),
+                json!({ "id": id, "sha256": sha256, "size": 1, "mtimeMs": 1 }),
+            );
+        }
+        WatchState {
+            ledger: Mutex::new(ledger),
+            state_file: join(storage, "mirror-watch.json"),
+            scanning: AtomicBool::new(false),
+            import_wait_ms: 0,
+            late_writes: Mutex::new(HashSet::new()),
+            watch_dir: Mutex::new(Some(watch.to_owned())),
+            staging_dir: staging_dir(storage),
+            closed: Arc::new(AtomicBool::new(false)),
+            files: Arc::new(LocalMirrorFiles),
+            now_ms: Arc::new(|| 0),
+        }
+    }
+
+    /// The owner's file sits in a pinned album folder whose mirrored list was corrupt and has been
+    /// moved aside. With no list to prove which files the relay put there, a removal keeps the
+    /// owner's file and its sidecar instead of trusting the pin.
+    #[tokio::test]
+    async fn a_removal_keeps_every_file_once_the_mirrored_list_was_moved_aside_as_corrupt() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let storage = root.path().join("storage");
+        let watch = root.path().join("watch");
+        let album = watch.join("Artist - Album (2001)");
+        std::fs::create_dir_all(&storage).expect("storage");
+        std::fs::create_dir_all(&album).expect("album");
+        std::fs::write(album.join(ALBUM_PIN), "{\"releaseId\":\"mb:x\"}\n").expect("pin");
+        std::fs::write(album.join("Owner.flac"), b"owner bytes").expect("owner file");
+        std::fs::write(album.join("Owner.flac.json"), "{\"id\":\"owner\"}").expect("sidecar");
+        std::fs::write(album.join(MIRRORED_LIST), b"[\"Mirrored.flac\"").expect("corrupt list");
+        assert!(
+            note_mirrored(&album, &["Mirrored.flac".to_owned()]).is_err(),
+            "a corrupt list is refused"
+        );
+        assert!(!album.join(MIRRORED_LIST).exists(), "and moved aside");
+
+        let storage = storage.to_str().expect("utf8");
+        let watch = watch.to_str().expect("utf8");
+        let key = "Artist - Album (2001)/Owner.flac";
+        let id = "a".repeat(64);
+        let sha = "b".repeat(64);
+        let watch_state = state(storage, watch, &[(key, &id, &sha)]);
+        let out = watch_state
+            .forget_imported(&[(id.clone(), sha.clone())])
+            .await;
+
+        assert_eq!(out, vec![(format!("{id}/{sha}"), "kept")]);
+        assert_eq!(
+            std::fs::read(album.join("Owner.flac")).expect("owner file stays"),
+            b"owner bytes"
+        );
+        assert!(album.join("Owner.flac.json").exists(), "with its sidecar");
+        assert!(
+            watch_state.ledger.lock().expect("ledger").contains_key(key),
+            "and its row"
+        );
+    }
 }
