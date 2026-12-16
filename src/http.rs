@@ -1246,11 +1246,27 @@ impl<N: Node> Api<N> {
         if is_write(method) || is_owner_path(path) {
             self.require_owner(req)?;
         }
+        // Separate poll frames: the combined handler alone used over 1 MiB of
+        // worker stack in debug builds, even for unrelated external requests.
+        if let Some(reply) = self.account_routes(req, &node).await? {
+            return Ok(Some(reply));
+        }
+        self.media_routes(req, node).await
+    }
+
+    async fn account_routes(
+        &self,
+        req: &mut RequestContext<'_>,
+        node: &Option<Arc<N>>,
+    ) -> Result<Option<Value>, HttpError> {
+        let method = req.method;
+        let url = req.url;
+        let path = url.path();
         let host_header = req.headers.get(header::HOST).and_then(|v| v.to_str().ok());
         let settings_open =
             self.token().is_some() || (is_private(req.remote) && is_local_host(host_header));
         if *method == Method::GET && path == "/v1/status" {
-            let mut status = match &node {
+            let mut status = match node {
                 Some(node) => status_object(node.status().await),
                 None => object(self.options.fallback_status.clone().unwrap_or(Value::Null)),
             };
@@ -1610,6 +1626,17 @@ impl<N: Node> Api<N> {
                 })));
             }
         }
+        Ok(None)
+    }
+
+    async fn media_routes(
+        &self,
+        req: &mut RequestContext<'_>,
+        node: Option<Arc<N>>,
+    ) -> Result<Option<Value>, HttpError> {
+        let method = req.method;
+        let url = req.url;
+        let path = url.path();
         if path.starts_with("/v1/discover") {
             let discover = self
                 .options
