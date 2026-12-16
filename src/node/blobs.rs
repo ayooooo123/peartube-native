@@ -469,6 +469,12 @@ pub trait BlobStreams: Send + Sync {
     fn stream_progress(&self) -> HashMap<[u8; 32], u64>;
     fn abort_streams(&self, only: Option<[u8; 32]>, except: Option<[u8; 32]>);
     fn link(&self, key: &[u8; 32], blob: &BlobId, mime: &str) -> String;
+    /// The node suspends: every stream stops. Direct media reads fail with `MEDIA_SUSPENDED`
+    /// until [`Self::resume_streams`].
+    fn suspend_streams(&self) {
+        self.abort_streams(None, None);
+    }
+    fn resume_streams(&self) {}
 }
 
 struct ServerStreams(Arc<BlobServer>);
@@ -4665,7 +4671,7 @@ where
             destroy_bags(&bags);
         }
         if let Some(media) = lock(&self.inner.media_streams).clone() {
-            media.abort_streams(None, None);
+            media.suspend_streams();
         }
         let mut slot = self.inner.server_stop.lock().await;
         if !matches!(*slot, Some(BlobServerState::Running { .. })) {
@@ -4689,6 +4695,9 @@ where
 
     /// Resumes a previously suspended blob HTTP server, rebinding its prior loopback address.
     pub async fn resume_server(&self) {
+        if let Some(media) = lock(&self.inner.media_streams).clone() {
+            media.resume_streams();
+        }
         let mut slot = self.inner.server_stop.lock().await;
         if !matches!(*slot, Some(BlobServerState::Suspended { .. })) {
             return;
