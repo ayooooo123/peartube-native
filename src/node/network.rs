@@ -1473,7 +1473,10 @@ impl Network {
                             if live(&network).is_none() {
                                 return;
                             }
-                            let _ = swarm.flush().await;
+                            // JS `await swarm.flush()` throws: a failed flush leaves the round unsettled.
+                            if swarm.flush().await.is_err() {
+                                return;
+                            }
                             if let Some(network) = live(&network) {
                                 network.settle_round(&key, round);
                             }
@@ -1615,9 +1618,12 @@ impl Network {
     fn start_round(&self, key: [u8; 32], topic: [u8; 32]) {
         let connected = self.peers_on(&topic);
         let round = lock(&self.rounds).start(key, topic, connected);
-        let _ = self
+        let started = self
             .topic_commands
             .send(TopicCommand::Round { key, topic, round });
+        if started.is_err() {
+            eprintln!("network: no lookup round started: the topic worker stopped with the swarm");
+        }
     }
 
     fn round_is_latest(&self, key: &[u8; 32], round: u64) -> bool {

@@ -38,7 +38,17 @@ fn suspended_error() -> bare_rpc::RemoteError {
 /// Resolves once the manager suspends; the watch `Ref` it waits with is not `Send`, so it never
 /// lives past this future.
 async fn until_suspended(suspended: &mut tokio::sync::watch::Receiver<bool>) {
-    let _ = suspended.wait_for(|s| *s).await;
+    // The manager owns the sender, so an error means it is gone and no suspend can come.
+    if suspended.wait_for(|s| *s).await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
+/// Ends a read with `MEDIA_SUSPENDED`. A reader that closed first needs no answer.
+async fn abort_suspended(out: bare_rpc::OutgoingStream) {
+    if out.abort(suspended_error()).await.is_err() {
+        eprintln!("media: a suspended read closed before MEDIA_SUSPENDED reached it");
+    }
 }
 
 fn now_ms() -> u64 {
@@ -492,7 +502,7 @@ impl MediaSessionManager {
     ) {
         let mut suspended = self.suspended.subscribe();
         if *suspended.borrow_and_update() {
-            let _ = out.abort(suspended_error()).await;
+            abort_suspended(out).await;
             return;
         }
         let Some(rec) = lock(&self.sessions).get(&req.handle).cloned() else {
@@ -563,7 +573,7 @@ impl MediaSessionManager {
             biased;
             () = until_suspended(&mut suspended) => {
                 bag.destroy("media suspended");
-                let _ = out.abort(suspended_error()).await;
+                abort_suspended(out).await;
                 return;
             }
             _ = cancel.cancelled() => {
@@ -592,7 +602,7 @@ impl MediaSessionManager {
                 biased;
                 () = until_suspended(&mut suspended) => {
                     bag.destroy("media suspended");
-                    let _ = out.abort(suspended_error()).await;
+                    abort_suspended(out).await;
                     return;
                 }
                 _ = cancel.cancelled() => {
