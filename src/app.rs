@@ -1654,6 +1654,16 @@ where
         options.join = !found
             && (master_seed.is_some() || options.mnemonic.is_some())
             && options.tracker.is_none();
+        if !request.keep_current_storage && !guest {
+            crate::node::migrate::adopt_legacy_node_store(
+                std::path::Path::new(&options.storage),
+                options.tracker.as_deref().unwrap_or_default(),
+                request.master_seed.as_deref().filter(|s| !s.is_empty())
+                    .or_else(|| request.settings.get("masterSeed").and_then(Value::as_str))
+                    .unwrap_or_default(),
+                options.mnemonic.as_deref().unwrap_or_default(),
+            );
+        }
         let use_receiver_key = request
             .use_receiver_key
             .as_ref()
@@ -2384,8 +2394,15 @@ where
         if let Some(cast_dir) = self.cast_storage.clone() {
             protect_dirs.push(cast_dir);
         }
+        let api = lock(&self.shared.api).clone();
         let res = node
-            .reclaim_legacy_storage(request.legacy_dirs, protect_dirs, None)
+            .reclaim_legacy_storage(
+                request.legacy_dirs,
+                protect_dirs,
+                Some(Arc::new(move |dir| {
+                    api.as_ref().is_some_and(|api| api.import_legacy_follows(dir))
+                })),
+            )
             .await?;
         if res.migrated > 0 || res.removed > 0 {
             self.update();
