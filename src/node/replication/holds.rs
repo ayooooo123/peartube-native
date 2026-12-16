@@ -4,7 +4,7 @@
 //! session on the half-deleted storage. Each purge of a core that peers can request runs under a
 //! [`CoreHold`]: from the moment it is taken, new weak opens of that core are refused, and the
 //! hold is ready only once the weak opens already in flight have finished. Those then share the
-//! core the purge closes, and [`CoreHolds::open_unheld`] tells their caller to close them.
+//! core the purge closes, and [`Opening::unheld`] tells their caller to close them.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -46,9 +46,18 @@ pub(super) struct CoreHolds {
 
 /// One weak open in flight; dropping it (the open finished or was cancelled) wakes the holds
 /// that wait for it.
-struct Opening<'a> {
+#[must_use = "a hold waits for the open only while it lives"]
+pub(super) struct Opening<'a> {
     holds: &'a CoreHolds,
     disc: [u8; 32],
+}
+
+impl Opening<'_> {
+    /// `openUnheld`'s result: no hold was taken on the core since the open began, so its
+    /// session may be served. A held core must not get a new session.
+    pub(super) fn unheld(&self) -> bool {
+        !self.holds.is_held(&self.disc)
+    }
 }
 
 impl Drop for Opening<'_> {
@@ -77,19 +86,17 @@ impl CoreHolds {
         lock(&self.counts).held.contains_key(disc)
     }
 
-    /// `openUnheld`: runs one weak open of `disc` and returns its result with whether no hold
-    /// was taken on the core while it ran. A held core must not get a new session.
-    pub(super) async fn open_unheld<T>(
-        &self,
-        disc: [u8; 32],
-        open: impl Future<Output = T>,
-    ) -> (T, bool) {
-        add(&mut lock(&self.counts).opening, disc);
-        let opening = Opening { holds: self, disc };
-        let result = open.await;
-        let unheld = !self.is_held(&disc);
-        drop(opening);
-        (result, unheld)
+    /// `openWeakCore`'s `isHeld` check and `openUnheld`'s registration, as one step under one
+    /// lock: `None` when a purge holds the core, else the weak open of `disc` that a hold taken
+    /// from now on waits for. A check and a registration made apart would let a purge take the
+    /// hold and find no open in flight between them, then run while the open reads the storage.
+    pub(super) fn begin_open(&self, disc: [u8; 32]) -> Option<Opening<'_>> {
+        let mut counts = lock(&self.counts);
+        if counts.held.contains_key(&disc) {
+            return None;
+        }
+        add(&mut counts.opening, disc);
+        Some(Opening { holds: self, disc })
     }
 
     /// `withCoreHeld`: the hold refuses new weak opens from this call on; the returned future
@@ -126,24 +133,13 @@ mod tests {
 
     const DISC: [u8; 32] = [7; 32];
 
-    /// A hold taken while a weak open runs waits for that open, and the open learns that the
-    /// core is held, so its caller closes the session instead of serving it.
+    /// A purge that takes its hold right after a peer's open was accepted, before that open
+    /// reads the storage, waits for the open; the open learns that the core is held, so its
+    /// caller closes the session instead of serving it.
     #[tokio::test]
-    async fn a_hold_waits_for_an_open_in_flight_and_the_open_sees_it() {
+    async fn a_hold_waits_for_an_open_that_its_check_accepted() {
         let holds = Arc::new(CoreHolds::default());
-        let (finish, finished) = tokio::sync::oneshot::channel::<()>();
-        let open = {
-            let holds = holds.clone();
-            tokio::spawn(async move {
-                holds
-                    .open_unheld(DISC, async {
-                        finished.await.expect("the test finishes the open");
-                    })
-                    .await
-                    .1
-            })
-        };
-        tokio::task::yield_now().await;
+        let opening = holds.begin_open(DISC).expect("no hold refuses the open");
         let hold = holds.hold(DISC);
         assert!(holds.is_held(&DISC), "the hold refuses opens at once");
         let mut hold = Box::pin(hold);
@@ -151,14 +147,28 @@ mod tests {
             tokio::time::timeout(Duration::from_millis(50), &mut hold)
                 .await
                 .is_err(),
-            "the hold waits for the open in flight"
+            "a hold must wait for an open its check accepted"
         );
-        finish.send(()).expect("the open still waits");
-        let unheld = open.await.expect("open task");
-        assert!(!unheld, "an open that finished under a hold must not serve");
-        let held = hold.await;
+        assert!(
+            !opening.unheld(),
+            "an open that finished under a hold must not serve"
+        );
+        drop(opening);
+        let held = tokio::time::timeout(Duration::from_secs(5), hold)
+            .await
+            .expect("the hold is ready once the open is done");
         drop(held);
         assert!(!holds.is_held(&DISC), "dropping the hold releases the core");
+    }
+
+    /// A core already held refuses a new open outright.
+    #[tokio::test]
+    async fn a_held_core_refuses_to_begin_an_open() {
+        let holds = Arc::new(CoreHolds::default());
+        let held = holds.hold(DISC).await;
+        assert!(holds.begin_open(DISC).is_none());
+        drop(held);
+        assert!(holds.begin_open(DISC).is_some_and(|open| open.unheld()));
     }
 
     /// Holds count: the core stays held until the last one is dropped, and an open of another
@@ -170,8 +180,8 @@ mod tests {
         let second = holds.hold(DISC).await;
         drop(first);
         assert!(holds.is_held(&DISC));
-        let ((), unheld) = holds.open_unheld([8; 32], async {}).await;
-        assert!(unheld);
+        let other = holds.begin_open([8; 32]).expect("another core is not held");
+        assert!(other.unheld());
         drop(second);
         assert!(!holds.is_held(&DISC));
     }

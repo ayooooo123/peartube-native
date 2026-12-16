@@ -1117,17 +1117,20 @@ impl ScopedReplication {
             return;
         }
         // `openWeakCore`: a core under a purge's hold gets no new session, not even one that
-        // shares a session still open.
-        if self.holds.is_held(&disc) {
+        // shares a session still open. The check and the open's registration are one step, so
+        // a purge either refuses this open or waits until it is served or closed.
+        let Some(opening) = self.holds.begin_open(disc) else {
             return;
-        }
+        };
         if let Some(core) = self
             .store
             .open_cores()
             .into_iter()
             .find(|core| core.discovery_key() == &disc && !core.is_closed())
         {
-            core.replicate_paired(mux, req);
+            if opening.unheld() {
+                core.replicate_paired(mux, req);
+            }
             return;
         }
         // Core is closed at rest on disk: open an inactive session only if stored locally.
@@ -1136,7 +1139,8 @@ impl ScopedReplication {
             inactive: true,
             ..StoreGetOptions::default()
         };
-        let (opened, unheld) = self.holds.open_unheld(disc, self.store.get(opts)).await;
+        let opened = self.store.get(opts).await;
+        let unheld = opening.unheld();
         let Ok(session) = opened else {
             return;
         };
