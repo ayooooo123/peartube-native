@@ -1642,6 +1642,54 @@ impl Network {
         verdict_stands(&found, &self.peers_on(&topic))
     }
 
+    /// The stall guard's view of a core's peers (`src/media-stall.js`): each replicating peer
+    /// with a live connection, its received bytes, UDX RTT and retransmits, and whether the
+    /// connection carries cast control.
+    pub(crate) fn stall_peers(
+        &self,
+        stats: &[hypercore::PeerStats],
+    ) -> Vec<crate::media_session::stall::StallPeer> {
+        let connections = self.connections();
+        stats
+            .iter()
+            .filter_map(|peer| {
+                let key = peer.remote_public_key?;
+                let connection = connections
+                    .iter()
+                    .find(|c| c.0.peer == key && !c.destroyed())?;
+                let (rtt, retransmits) = connection
+                    .0
+                    .transport
+                    .as_ref()
+                    .map(|transport| transport.stats())
+                    .map_or((None, None), |(rtt, re)| (Some(rtt), Some(re)));
+                Some(crate::media_session::stall::StallPeer {
+                    key,
+                    conn: Arc::as_ptr(&connection.0) as u64,
+                    inflight: peer.inflight,
+                    processing: peer.data_processing,
+                    received: connection.0.bytes.as_ref().map_or(0, WireBytes::rx),
+                    rtt,
+                    retransmits,
+                    carries_cast: connection
+                        .mux()
+                        .is_opened(crate::control_protocol::CAST.name, None),
+                })
+            })
+            .collect()
+    }
+
+    /// `peer.stream.destroy()`: closes the connection a stall guard found wedged.
+    pub(crate) fn reset_connection(&self, conn: u64) {
+        let target = self
+            .connections()
+            .into_iter()
+            .find(|c| Arc::as_ptr(&c.0) as u64 == conn);
+        if let Some(connection) = target {
+            connection.close();
+        }
+    }
+
     /// `discoveredPeers`: the connected peers that the swarm found on this looked-up blob's
     /// topic; none for a blob this node does not look up.
     pub fn discovered_peers(&self, key: &[u8; 32]) -> Vec<[u8; 32]> {
