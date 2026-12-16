@@ -317,6 +317,46 @@ impl DiscoverHost {
         self.video.describe_stream_token(token)
     }
 
+    /// `importLegacyFollows(dir)`: adds the follows saved in a pre-unification store folder to
+    /// this list; on the same creator this list wins. True only once every one of them is durably
+    /// saved here, so the caller may delete that folder.
+    ///
+    /// This engine never writes `discover.enc`, so a folder holding one (an older app's encrypted
+    /// list) is never imported and stays.
+    pub fn import_legacy_follows(&self, dir: &Path) -> bool {
+        if dir.join("discover.enc").exists() {
+            return false;
+        }
+        let Some(legacy) = read_saved(&dir.join("discover.json")) else {
+            return false;
+        };
+        let mut state = self.lock_state();
+        let have: HashSet<&str> = state.creators.iter().map(|c| c.id.as_str()).collect();
+        let mut seen = HashSet::new();
+        let missing: Vec<SavedCreator> = legacy
+            .into_iter()
+            .filter(|c| !have.contains(c.id.as_str()) && seen.insert(c.id.clone()))
+            .collect();
+        if missing.is_empty() {
+            return true;
+        }
+        if state.creators.len() + missing.len() > MAX_CREATORS {
+            return false;
+        }
+        let mut merged = state.creators.clone();
+        merged.extend(missing.iter().cloned());
+        if let Err(err) = self.persist_creators(&mut state, merged) {
+            eprintln!("legacy discover follows import failed: {}", err.message());
+            return false;
+        }
+        for creator in &missing {
+            if !creator.avatar_url.is_empty() {
+                let _ = state.register_thumb(&creator.avatar_url);
+            }
+        }
+        true
+    }
+
     fn lock_state(&self) -> std::sync::MutexGuard<'_, State> {
         self.state
             .lock()
@@ -2648,6 +2688,11 @@ fn sc_artwork(raw: &str) -> String {
 }
 
 fn load_saved(file: &Path) -> Vec<SavedCreator> {
+    read_saved(file).unwrap_or_default()
+}
+
+/// The saved follow list: empty when there is none, `None` (logged) when it cannot be read.
+fn read_saved(file: &Path) -> Option<Vec<SavedCreator>> {
     let creators = load_json_state(file, Vec::new, |bytes| {
         if !bytes.trim_ascii_start().starts_with(b"{") {
             return Err("Expected a creator list object".to_owned());
@@ -2656,16 +2701,18 @@ fn load_saved(file: &Path) -> Vec<SavedCreator> {
             .map(|file| file.creators)
             .map_err(|err| err.to_string())
     })
-    .unwrap_or_else(|err| {
-        eprintln!("discover.json load failed: {}", err.message());
-        Vec::new()
-    });
-    creators
-        .into_iter()
-        .filter(|c| {
-            DISCOVER_SOURCES.contains(&c.source.as_str()) && !c.id.is_empty() && !c.url.is_empty()
-        })
-        .collect()
+    .inspect_err(|err| eprintln!("discover.json load failed: {}", err.message()))
+    .ok()?;
+    Some(
+        creators
+            .into_iter()
+            .filter(|c| {
+                DISCOVER_SOURCES.contains(&c.source.as_str())
+                    && !c.id.is_empty()
+                    && !c.url.is_empty()
+            })
+            .collect(),
+    )
 }
 
 fn acquire_id_for(source: &str, url: &str) -> String {
