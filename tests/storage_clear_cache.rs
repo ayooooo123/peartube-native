@@ -871,7 +871,7 @@ async fn reclaim_legacy_storage_deletes_finished_legacy_dir_and_protects_cast_di
     let marker = format!(".migrated-to-{}", primary.get(..16).unwrap_or(&primary));
     // Mark both legacy_dir and cast_dir as cleanly migrated; cast_dir is protected so must survive.
     let marker_payload =
-        json!({ "version": 2, "to": primary, "at": 1, "copied": 0, "locked": 0, "holdsActive": false })
+        json!({ "version": 2, "to": primary, "at": 1, "copied": 0, "locked": 0, "holdsActive": false, "unmigrated": 0 })
             .to_string();
     std::fs::write(legacy_dir.join(&marker), &marker_payload).expect("write legacy marker");
     std::fs::write(cast_dir.join(&marker), &marker_payload).expect("write cast marker");
@@ -936,7 +936,7 @@ async fn reclaim_legacy_storage_respects_the_marker_safety_fields() {
     let marker_name = format!(".migrated-to-{}", primary.get(..16).unwrap_or(&primary));
 
     let base = |locked: u64, holds_active: bool| {
-        json!({"version":2,"to":primary,"at":1,"copied":0,"locked":locked,"holdsActive":holds_active})
+        json!({"version":2,"to":primary,"at":1,"copied":0,"locked":locked,"holdsActive":holds_active,"unmigrated":0})
             .to_string()
     };
     std::fs::write(valid_dir.join(&marker_name), base(0, false)).expect("valid marker");
@@ -997,7 +997,7 @@ async fn reclaim_legacy_storage_fails_closed_when_a_rescan_cannot_prove_safety()
     // A version-2 marker naming a different destination must not authorize removal.
     std::fs::write(
         wrong_dest.join(&marker_name),
-        json!({"version":2,"to":"cd".repeat(32),"at":1,"copied":0,"locked":0,"holdsActive":false})
+        json!({"version":2,"to":"cd".repeat(32),"at":1,"copied":0,"locked":0,"holdsActive":false,"unmigrated":0})
             .to_string(),
     )
     .expect("wrong-dest marker");
