@@ -2,7 +2,8 @@
 //! one local HyperDHT testnet, both ways: a JS relay answers a Rust searcher, and a Rust relay
 //! answers a JS searcher. Each searcher follows nothing, finds the film through the search topic,
 //! and plays exact bytes from the relay that answered. The Rust searcher also finds a file the
-//! relay got after a search that missed it, by asking the same search again.
+//! relay got after a search that missed it, by asking the same search again. A Rust TV reads a
+//! search hit from the JS relay the sender's search names (`joinHolder`, app #899).
 //!
 //! Needs `node`, the app checkout (`PEARTUBE_APP`, else the sibling `../peartube`) and its installed
 //! modules; `#[ignore]` so `cargo test` stays offline.
@@ -274,6 +275,76 @@ fn rust_relay_answers_a_js_searcher() {
     );
     runtime.block_on(node.close()).expect("close");
     let _ = std::fs::remove_dir_all(&storage);
+    let _ = &mut testnet;
+}
+
+/// A cast of a global-search hit (app #899): the sender names the JS relay that answered its
+/// search, and a second Rust node that searched nothing (the TV) reads the exact film from that
+/// relay through `joinHolder`, which asks the relay for the file before it offers the core.
+#[test]
+#[ignore = "needs node and the PearTube app checkout"]
+fn rust_tv_reads_a_search_hit_from_the_js_relay_that_answered() {
+    use peartube_native::cast::adapters::NodePeer;
+    use peartube_native::cast::traits::CastPeer;
+    use peartube_native::protocol::{ParsedUri, parse_uri};
+
+    if !has_app() {
+        eprintln!("skipped: set PEARTUBE_APP to an app checkout with src/search.js");
+        return;
+    }
+    let runtime = runtime();
+    let mut testnet = spawn_js("testnet", &[]);
+    let bootstrap = testnet.result()["bootstrap"].clone();
+    let mut relay = spawn_js("relay", &[bootstrap.to_string()]);
+    let film = relay.result();
+
+    let sender_storage = tempdir();
+    let sender = runtime.block_on(rust_node(&sender_storage, &bootstrap));
+    let end = Instant::now() + Duration::from_secs(120);
+    let rows = loop {
+        let rows = runtime
+            .block_on(sender.search_global("1979 stalker", None, 20))
+            .expect("search");
+        if !rows.is_empty() || Instant::now() > end {
+            break rows;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    };
+    let magnet = rows
+        .first()
+        .and_then(|row| row["magnetUrl"].as_str())
+        .unwrap_or_else(|| panic!("the relay answers the search: {rows:?}"))
+        .to_owned();
+    let Ok(ParsedUri::Watch { entry, .. }) = parse_uri(&magnet) else {
+        panic!("a watch link: {magnet}");
+    };
+    let file = format!("{}:{}", entry.blobs, entry.blob.block_offset);
+    let holders = NodePeer::new(Arc::clone(&sender)).search_holders(&file);
+    assert_eq!(holders.len(), 1, "the one relay that answered: {holders:?}");
+
+    let tv_storage = tempdir();
+    let tv = runtime.block_on(rust_node(&tv_storage, &bootstrap));
+    let tv_peer = NodePeer::new(Arc::clone(&tv));
+    let stop = {
+        let _enter = runtime.enter();
+        tv_peer.join_holder(&holders[0], &entry)
+    };
+    let OpenUri::Watch { entry: opened } =
+        runtime.block_on(tv.open_uri(&magnet, false)).expect("open")
+    else {
+        panic!("a watch link");
+    };
+    let mut fetch = spawn_js("fetch", std::slice::from_ref(&opened.stream_url));
+    assert_eq!(
+        fetch.result()["sha256"],
+        film["sha256"],
+        "the TV plays the exact film from the relay"
+    );
+    stop();
+    runtime.block_on(tv.close()).expect("close");
+    runtime.block_on(sender.close()).expect("close");
+    let _ = std::fs::remove_dir_all(&tv_storage);
+    let _ = std::fs::remove_dir_all(&sender_storage);
     let _ = &mut testnet;
 }
 

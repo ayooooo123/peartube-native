@@ -74,6 +74,7 @@ const acquireRewrites = {
   "'./acquire-http.js'": `"${pathToFileURL(acquireHttpPath).href}"`,
   "'./acquire-copy.js'": `"${pathToFileURL(mirrorAcquireCopyPath).href}"`,
   "'./state-file.js'": stub('acquire-mirror-state-file.mjs'),
+  "'./announce-within.js'": app_url('src/announce-within.js'),
   "'#logger'": stub('acquire-mirror-plants.mjs')
 }
 
@@ -89,6 +90,7 @@ const mirrorRewrites = {
   "'./providers/soundcloud.js'": app_url('src/providers/soundcloud.js'),
   "'./providers/rumble.js'": app_url('src/providers/rumble.js'),
   "'./state-file.js'": stub('acquire-mirror-state-file.mjs'),
+  "'./announce-within.js'": app_url('src/announce-within.js'),
   "'./hiverelay.js'": stub('acquire-mirror-plants.mjs'),
   "'./traffic.js'": stub('acquire-mirror-plants.mjs'),
   "'./art.js'": stub('acquire-mirror-plants.mjs'),
