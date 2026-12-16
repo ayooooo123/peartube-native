@@ -2099,6 +2099,7 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
         Arc::new(BlobOps(weak.clone())),
         (!is_guest).then(|| PathBuf::from(&storage_path)),
         Some(shared.local_db.clone()),
+        options.get("includeSynthetic").and_then(Value::as_bool) == Some(true),
     );
     let _ = shared.catalog.set(catalog.clone());
     // Phase 2 boot readiness: refresh woken followed channels asynchronously under the bounded
