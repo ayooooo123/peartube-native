@@ -95,6 +95,17 @@ impl CastStreamRelay {
         *self.route.lock().unwrap_or_else(|error| error.into_inner()) = None;
     }
 
+    /// Ends the stream `url` names, unless a newer expose already replaced it.
+    pub(crate) fn release(&self, url: &str) {
+        let mut route = self.route.lock().unwrap_or_else(|error| error.into_inner());
+        if route
+            .as_ref()
+            .is_some_and(|active| url.ends_with(&format!("/cast-relay/{}", active.token)))
+        {
+            *route = None;
+        }
+    }
+
     /// Revokes the active token and stops the relay listener.
     pub(crate) async fn close(&self) {
         self.clear();
