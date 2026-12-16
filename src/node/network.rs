@@ -2769,6 +2769,11 @@ impl Network {
         let _ = self.topic_commands.send(TopicCommand::LeavePeer { key });
     }
 
+    /// Whether `join_peer` named this peer and no `leave_peer` came since (`peerInfo.explicit`).
+    pub fn is_explicit_peer(&self, key_hex: &str) -> bool {
+        parse_hex32(key_hex).is_some_and(|key| lock(&self.explicit_peers).contains_key(&key))
+    }
+
     pub fn has_lan_peer(&self, peer: &[u8; 32]) -> bool {
         self.connections()
             .iter()
