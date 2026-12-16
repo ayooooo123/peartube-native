@@ -589,13 +589,14 @@ struct Held {
 impl Held {
     fn release(&self) {
         if let Some(settle) = self.settle.lock().unwrap().take() {
-            let _ = settle.send(true);
+            // A write that nobody waits for any more (its host closed) has nothing to settle.
+            settle.send(true).ok();
         }
     }
 
     fn fail(&self) {
         if let Some(settle) = self.settle.lock().unwrap().take() {
-            let _ = settle.send(false);
+            settle.send(false).ok();
         }
     }
 
@@ -737,7 +738,8 @@ impl Gate {
     fn settle(&self, key: &str, how: Settle) {
         let pending = self.pending.lock().unwrap().remove(key);
         let tx = pending.unwrap_or_else(|| panic!("{key} runs: {}", self.calls().join(", ")));
-        let _ = tx.send(how);
+        // A cancelled job may have dropped the op that waited for this answer.
+        tx.send(how).ok();
     }
 }
 
@@ -929,7 +931,8 @@ impl Node for FakeNode {
         let stall = self.stall.lock().unwrap().clone();
         let next_put = stall.and_then(|stall| stall.next_put.lock().unwrap().take());
         if let Some(gate) = next_put {
-            let _ = gate.await;
+            // A dropped gate stops the put as well as a sent one.
+            gate.await.ok();
             return Err(AcquireError::Message("the process stopped".to_owned()));
         }
         let gate = self.gate.lock().unwrap().clone();
@@ -4385,7 +4388,7 @@ mod write_stall {
 
     /// One import, whose outcome a caller that polls does not need: the folder may be busy.
     async fn scan(host: &Host) {
-        let _ = host.run("watch-dir", Value::Null).await;
+        host.run("watch-dir", Value::Null).await.ok();
     }
 
     fn slsk_files(album: &str, tracks: &[&str]) -> Value {
@@ -4593,7 +4596,7 @@ mod write_stall {
             ["01 - One.flac"],
             "and no second copy was placed"
         );
-        let _ = stop.send(());
+        stop.send(()).ok();
         stopped_host.close().await;
         host.close().await;
     }
@@ -5657,7 +5660,8 @@ mod write_stall {
         if let Some(release) = release_id {
             payload["releaseId"] = json!(release);
         }
-        let _ = first.mirror_provider("soulseek", payload).await;
+        // The save stops with the process; only the plan it saved matters here.
+        first.mirror_provider("soulseek", payload).await.ok();
         first.close().await;
         let saved: Value = serde_json::from_str(&text(&bench.jobs_file())).unwrap();
         let entry = saved["jobs"]
