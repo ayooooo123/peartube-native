@@ -72,7 +72,7 @@ type Listener = Arc<dyn Fn(LanConnection) + Send + Sync>;
 /// One `on_peer_topic` subscriber: `(mux, topic)` when a peer already connected shares a new topic.
 type TopicListener = Arc<dyn Fn(Mux, [u8; 32]) + Send + Sync>;
 /// One `remote-tokens` subscriber: the topic tokens of a peer record, dialable or not.
-type TokenListener = Arc<dyn Fn(&[String]) + Send + Sync>;
+pub(crate) type TokenListener = Arc<dyn Fn(&[String]) + Send + Sync>;
 
 /// The tokens kept for the first `remote-tokens` subscriber: browsing starts when the discovery
 /// opens, before the node attaches, and mDNS may not repeat a record for a minute.
@@ -946,10 +946,7 @@ impl LanBinding for LanDiscovery {
         })
     }
 
-    fn on_remote_tokens(
-        &self,
-        callback: Arc<dyn Fn(&[String]) + Send + Sync>,
-    ) -> Box<dyn Fn() + Send + Sync> {
+    fn on_remote_tokens(&self, callback: TokenListener) -> Box<dyn Fn() + Send + Sync> {
         let id = self.inner.next_listener.fetch_add(1, Ordering::AcqRel) + 1;
         let early = {
             let mut listeners = lock(&self.inner.token_listeners);
