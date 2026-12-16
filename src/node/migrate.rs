@@ -456,8 +456,9 @@ fn legacy_dirs_needing_copy(
             continue;
         }
         // A marker for *this* destination only excuses a dir from rescan when it is a valid,
-        // fully-typed version-2 marker. Unversioned, ill-typed, or wrong-destination markers
-        // fall through to `migrate_legacy_dir` for a fresh scan.
+        // fully-typed version-2 marker that records `unmigrated: 0`. Unversioned, ill-typed,
+        // wrong-destination, or unproven markers fall through to `migrate_legacy_dir` for a fresh
+        // scan.
         let marker_check = if force {
             Ok(false)
         } else {
@@ -1167,7 +1168,7 @@ async fn migrate_legacy_dir(
             ..LegacyDirReport::default()
         });
     }
-    // Unversioned pre-fix marker: fall through and rescan before any reclaim.
+    // Unversioned, ill-typed or unproven marker: fall through and rescan before any reclaim.
     let cs_dir = legacy_dir.join("corestore");
     if !path_exists(&cs_dir)
         .map_err(|error| format!("inspecting legacy store {}: {error}", cs_dir.display()))?
@@ -1286,6 +1287,7 @@ async fn migrate_legacy_dir(
             "copied": copied,
             "locked": locked,
             "holdsActive": holds_active,
+            "unmigrated": incomplete,
         });
         let mut bytes = payload.to_string();
         bytes.push('\n');
@@ -1310,9 +1312,11 @@ async fn migrate_legacy_dir(
 }
 
 /// Reads a `version=2` migration marker written for `primary`. `None` means the marker is
-/// unversioned (pre-fix), unreadable, unparseable, missing or ill-typed in a safety field, or
-/// written for a different destination: the caller must rescan the legacy dir instead of trusting
-/// it.
+/// unversioned (pre-fix), unreadable, unparseable, missing or ill-typed in a safety field, written
+/// for a different destination, or carries no `unmigrated: 0`: the caller must rescan the legacy
+/// dir instead of trusting it. Builds before `unmigrated` was recorded wrote version-2 markers
+/// after skipping blobs that were not held whole, so only a marker that proves every entry was
+/// copied may excuse a rescan or authorize a reclaim.
 fn read_migration_marker(marker: &Path, primary: &str) -> Option<(u64, bool)> {
     let raw = std::fs::read_to_string(marker).ok()?;
     let parsed = serde_json::from_str::<Value>(&raw).ok()?;
@@ -1324,6 +1328,9 @@ fn read_migration_marker(marker: &Path, primary: &str) -> Option<(u64, bool)> {
     }
     let locked = parsed.get("locked")?.as_u64().filter(|n| *n < 1 << 53)?;
     let holds_active = parsed.get("holdsActive").and_then(Value::as_bool)?;
+    if parsed.get("unmigrated").and_then(Value::as_u64) != Some(0) {
+        return None;
+    }
     Some((locked, holds_active))
 }
 
@@ -1367,9 +1374,10 @@ pub async fn reclaim_legacy_storage(
     let marker_name = format!(".migrated-to-{}", primary.get(..16).unwrap_or(&primary));
 
     // Only the caller's directories can be removed, and only with a current, safe marker for this
-    // destination: version 2, `to == primary`, `locked == 0`, and `holdsActive == false`. A
-    // concurrent migration can return a shared result for a different set of directories, so a
-    // scan result alone never authorizes removal, and an incomplete scan blocks it.
+    // destination: version 2, `to == primary`, `locked == 0`, `holdsActive == false`, and
+    // `unmigrated == 0`. A concurrent migration can return a shared result for a different set of
+    // directories, so a scan result alone never authorizes removal, and an incomplete scan blocks
+    // it.
     let mut seen = HashSet::new();
     let mut removed = 0u64;
     let mut kept = 0u64;
@@ -1571,8 +1579,10 @@ mod tests {
         // A valid version-2 marker for *this* destination excuses the dir from a fresh scan.
         std::fs::write(
             marked.join(format!(".migrated-to-{}", "ab".repeat(8))),
-            serde_json::json!({"version": 2, "to": primary, "locked": 0, "holdsActive": false})
-                .to_string(),
+            serde_json::json!({
+                "version": 2, "to": primary, "locked": 0, "holdsActive": false, "unmigrated": 0
+            })
+            .to_string(),
         )
         .expect("marker");
         let dirs: Vec<String> = [&storage, &legacy, &legacy, &marked, &empty]
@@ -1595,13 +1605,28 @@ mod tests {
         std::fs::create_dir_all(wrong.join("corestore")).expect("wrong store dir");
         std::fs::write(
             wrong.join(format!(".migrated-to-{}", "ab".repeat(8))),
-            serde_json::json!({"version": 2, "to": "cd".repeat(32), "locked": 0, "holdsActive": false})
-                .to_string(),
+            serde_json::json!({
+                "version": 2, "to": "cd".repeat(32), "locked": 0, "holdsActive": false,
+                "unmigrated": 0
+            })
+            .to_string(),
         )
         .expect("wrong marker");
         let rescanned =
             legacy_dirs_needing_copy(&storage, &primary, &[wrong.display().to_string()], false);
         assert_eq!(rescanned, vec![wrong.display().to_string()]);
+
+        // A version-2 marker with no `unmigrated: 0` may have been written after a blob was
+        // skipped, so it is rescanned too.
+        std::fs::write(
+            wrong.join(format!(".migrated-to-{}", "ab".repeat(8))),
+            serde_json::json!({"version": 2, "to": primary, "locked": 0, "holdsActive": false})
+                .to_string(),
+        )
+        .expect("unproven marker");
+        let rescanned_unproven =
+            legacy_dirs_needing_copy(&storage, &primary, &[wrong.display().to_string()], false);
+        assert_eq!(rescanned_unproven, vec![wrong.display().to_string()]);
 
         // An unversioned pre-fix marker is also rescanned, never skipped.
         std::fs::write(wrong.join(format!(".migrated-to-{}", "ab".repeat(8))), "{}")
@@ -1666,10 +1691,10 @@ mod tests {
         std::fs::write(&marker, "{}").expect("write unversioned marker");
         assert!(read_migration_marker(&marker, &primary).is_none());
 
-        // A version=2 marker for this destination is trusted.
+        // A version=2 marker for this destination that proves every entry was copied is trusted.
         std::fs::write(
             &marker,
-            serde_json::json!({"version":2,"to":primary,"locked":1,"holdsActive":false})
+            serde_json::json!({"version":2,"to":primary,"locked":1,"holdsActive":false,"unmigrated":0})
                 .to_string(),
         )
         .expect("write versioned marker");
@@ -1678,7 +1703,7 @@ mod tests {
         // A marker for a different destination is never trusted.
         std::fs::write(
             &marker,
-            serde_json::json!({"version":2,"to":"cd".repeat(32),"locked":0,"holdsActive":false})
+            serde_json::json!({"version":2,"to":"cd".repeat(32),"locked":0,"holdsActive":false,"unmigrated":0})
                 .to_string(),
         )
         .expect("write wrong-destination marker");
@@ -1692,12 +1717,17 @@ mod tests {
         .expect("write missing-to marker");
         assert!(read_migration_marker(&marker, &primary).is_none());
 
-        // Absent or ill-typed safety fields are never trusted: no silent 0/false default.
+        // Absent or ill-typed safety fields are never trusted: no silent 0/false default. A marker
+        // with no `unmigrated: 0` (as older builds wrote after skipping a blob that was not held
+        // whole) or one that names uncopied entries is not trusted either.
         for incomplete in [
-            serde_json::json!({"version":2,"to":primary,"holdsActive":false}),
-            serde_json::json!({"version":2,"to":primary,"locked":0}),
-            serde_json::json!({"version":2,"to":primary,"locked":"0","holdsActive":false}),
-            serde_json::json!({"version":2,"to":primary,"locked":0,"holdsActive":"false"}),
+            serde_json::json!({"version":2,"to":primary,"holdsActive":false,"unmigrated":0}),
+            serde_json::json!({"version":2,"to":primary,"locked":0,"unmigrated":0}),
+            serde_json::json!({"version":2,"to":primary,"locked":"0","holdsActive":false,"unmigrated":0}),
+            serde_json::json!({"version":2,"to":primary,"locked":0,"holdsActive":"false","unmigrated":0}),
+            serde_json::json!({"version":2,"to":primary,"locked":0,"holdsActive":false}),
+            serde_json::json!({"version":2,"to":primary,"locked":0,"holdsActive":false,"unmigrated":1}),
+            serde_json::json!({"version":2,"to":primary,"locked":0,"holdsActive":false,"unmigrated":"0"}),
         ] {
             std::fs::write(&marker, incomplete.to_string()).expect("write incomplete marker");
             assert!(
