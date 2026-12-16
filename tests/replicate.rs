@@ -144,6 +144,98 @@ async fn a_follower_replicates_a_title_and_respects_the_disk_reserve() {
     seeder.close().await.expect("seeder closes");
 }
 
+/// A relay wires `hiverelay-seed` on every connection with HiveRelay recruiting off, as the app
+/// does, so it marks a replica relay bulk. Before, the source counted the replica's backfill as a
+/// viewer and answered it over `peartube/bulk-busy`, and the replica's backfill then waited on its
+/// own traffic: about 90% of the time on a LAN replica copying a whole library.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_source_relay_does_not_count_a_replicas_backfill_as_a_viewer() {
+    use peartube_native::hiverelay::seeder::{HiverelayConfig, HiverelaySeeder};
+
+    let udx = libudx::UdxRuntime::new().expect("udx");
+    let bootstrap = testnet(&udx).await;
+    let (seed_dir, replica_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+
+    let seeder = node(seed_dir.path(), &bootstrap, None).await;
+    let (seed_traffic, seed_detach) = seeder.traffic_gate(0.0);
+    let seed_plugin = HiverelaySeeder::new(
+        seeder.clone(),
+        seed_traffic.clone(),
+        HiverelayConfig::default(),
+        None,
+    );
+    // Eight blocks: well over the 1 Mbps-per-tick viewer threshold however the ticks fall.
+    let bytes: Vec<u8> = (0..(4 * 1024 * 1024u64))
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 9) as u8)
+        .collect();
+    let published = publish_bytes(&seeder, "imdb:tt0000009", &bytes).await;
+
+    let replica = node(replica_dir.path(), &bootstrap, Some(&published.channel)).await;
+    let (traffic, detach) = replica.traffic_gate(0.0);
+    let replica_plugin = HiverelaySeeder::new(
+        replica.clone(),
+        traffic.clone(),
+        HiverelayConfig::default(),
+        None,
+    );
+    wait_listed(&replica, &["imdb:tt0000009".to_owned()]).await;
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while seed_traffic.info().bulk_peers == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "the source marks the replica relay bulk with HiveRelay recruiting off"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // The catalog sync before the mark may have tripped the 3 s hold; start from a quiet gate.
+    while seed_traffic.info().serving_viewers {
+        assert!(
+            Instant::now() < deadline + Duration::from_secs(10),
+            "the source goes quiet once the replica is bulk"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    let watching = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let sampler = {
+        let (gate, watching) = (seed_traffic.clone(), watching.clone());
+        tokio::spawn(async move {
+            loop {
+                if gate.info().serving_viewers {
+                    watching.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+    };
+    let replicator = Replicator::new(
+        replica.clone(),
+        replica_dir.path().to_owned(),
+        traffic.clone(),
+        ReplicateConfig::new(true, &[], 0.0, 0.0),
+        None,
+    );
+    let done = replicator.replicate(json!({ "once": true })).await;
+    assert_eq!(done["replicatedEntries"], 1, "{done}");
+    // The tick after the last block still reads it.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    sampler.abort();
+    assert!(
+        !watching.load(std::sync::atomic::Ordering::SeqCst),
+        "the replica's backfill never reads as a viewer on its source"
+    );
+
+    replica_plugin.stop().await;
+    seed_plugin.stop().await;
+    detach();
+    seed_detach();
+    traffic.stop();
+    seed_traffic.stop();
+    replica.close().await.expect("replica closes");
+    seeder.close().await.expect("seeder closes");
+}
+
 async fn publish_bytes(
     node: &CoreNode,
     id: &str,

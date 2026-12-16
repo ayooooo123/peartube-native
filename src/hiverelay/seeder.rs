@@ -418,7 +418,7 @@ impl HiverelaySeeder {
     ) -> Self {
         let parsed = parse_config(&config.relays, config.api_key.as_deref(), config.discover);
         let publisher = publisher_key(&seed_material(&node));
-        Self(Arc::new(Inner {
+        let seeder = Self(Arc::new(Inner {
             node,
             traffic,
             targets: Mutex::new(parsed.targets),
@@ -448,7 +448,12 @@ impl HiverelaySeeder {
             running: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             onchange,
-        }))
+        }));
+        // Wire every relay, not only recruiting ones, as the app does: a replica relay is marked
+        // bulk only once this channel opens, and until then its backfill reads as a viewer here,
+        // so this relay's busy claim holds that same backfill.
+        seeder.ensure_swarm_wiring();
+        seeder
     }
 
     /// `enabled()`: nothing is recruited on a private-routed node, and nothing when no relay is
