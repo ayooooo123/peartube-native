@@ -827,9 +827,7 @@ impl WatchState {
             futures_util::future::join_all(scan.late.iter().map(|late| late.written.clone()));
         let late_end = (self.now_ms)().saturating_add(self.import_wait_ms);
         let bound = async {
-            while !self.closed.load(Ordering::SeqCst)
-                && !cancelled()
-                && (self.now_ms)() < late_end
+            while !self.closed.load(Ordering::SeqCst) && !cancelled() && (self.now_ms)() < late_end
             {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
@@ -899,11 +897,7 @@ impl WatchState {
                     state.record_ingest(&key, stat, op);
                 }
             }
-            state
-                .late_writes
-                .lock()
-                .expect("late writes")
-                .remove(&key);
+            state.late_writes.lock().expect("late writes").remove(&key);
             op
         });
         async move { task.await.ok().flatten() }.boxed().shared()
@@ -934,13 +928,11 @@ impl WatchState {
                 return true;
             }
             let ledger = self.ledger.lock().expect("mirror ledger");
-            ledger
-                .get(&key)
-                .is_some_and(|row| {
-                    row.get("size").and_then(Value::as_u64) == Some(file.stat.size)
-                        && row.get("mtimeMs").and_then(Value::as_f64)
-                            == Some(file.stat.mtime_ms.trunc())
-                })
+            ledger.get(&key).is_some_and(|row| {
+                row.get("size").and_then(Value::as_u64) == Some(file.stat.size)
+                    && row.get("mtimeMs").and_then(Value::as_f64)
+                        == Some(file.stat.mtime_ms.trunc())
+            })
         };
         // An album is identified only when it has a file to import: reading every imported album's
         // tags on each poll would read a megabyte per file for nothing.
