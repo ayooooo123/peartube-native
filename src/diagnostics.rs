@@ -509,14 +509,7 @@ fn word_start(s: &[char], i: usize) -> bool {
 }
 
 fn at(s: &[char], i: usize, lit: &str) -> bool {
-    let mut j = i;
-    for c in lit.chars() {
-        if s.get(j) != Some(&c) {
-            return false;
-        }
-        j += 1;
-    }
-    true
+    (i..).zip(lit.chars()).all(|(j, c)| s.get(j) == Some(&c))
 }
 
 fn at_ci(s: &[char], i: usize, lit: &str) -> bool {
