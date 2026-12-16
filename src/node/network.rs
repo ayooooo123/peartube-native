@@ -1017,7 +1017,7 @@ impl ConnectionHandle {
     /// Closes the connection when `topic` is the only topic that found its peer, as the app's
     /// search and index cleanups do. The check and the `closed` flag change under the lock that
     /// `add_topic` takes, so a match that a lookup records at the same time either keeps the
-    /// connection or finds it closed. The close callback runs after the lock is released.
+    /// connection or finds it closed. The connection is destroyed after the lock is released.
     pub fn close_if_only_topic(&self, topic: &[u8; 32]) -> bool {
         {
             let topics = lock(&self.0.topics);
@@ -1028,7 +1028,7 @@ impl ConnectionHandle {
                 return false;
             }
         }
-        (self.0.close)();
+        self.destroy();
         true
     }
     /// The peer's UDP address, when the transport knows it (the `/24` diversity check).
@@ -1040,8 +1040,19 @@ impl ConnectionHandle {
     }
     pub fn close(&self) {
         if !self.0.closed.swap(true, Ordering::AcqRel) {
-            (self.0.close)();
+            self.destroy();
         }
+    }
+
+    /// `conn.destroy()`: ends every channel on the connection, and the replication sessions on
+    /// them, and destroys the stream so the peer and the swarm see it go, then runs the
+    /// transport's own close. A public swarm connection has no other close.
+    fn destroy(&self) {
+        self.0.mux.destroy();
+        if let Some(transport) = &self.0.transport {
+            transport.abort();
+        }
+        (self.0.close)();
     }
 
     #[doc(hidden)]
@@ -1714,13 +1725,12 @@ impl Network {
         topics: Vec<[u8; 32]>,
     ) -> ConnectionHandle {
         if self.closing.load(Ordering::Acquire) {
-            close();
             let transport = bytes.as_mut().and_then(|bytes| bytes.transport.take());
-            return ConnectionHandle(Arc::new(ConnectionState {
+            let handle = ConnectionHandle(Arc::new(ConnectionState {
                 peer,
                 mux,
-                closed: AtomicBool::new(true),
-                close: Box::new(|| {}),
+                closed: AtomicBool::new(false),
+                close,
                 lan,
                 private,
                 _keepalive: keepalive,
@@ -1729,6 +1739,8 @@ impl Network {
                 topics: Mutex::new(topics),
                 explicit_topics_checked: AtomicBool::new(true),
             }));
+            handle.close();
+            return handle;
         }
         self.replication.replicate_conn(&mux, &topics);
         let transport = bytes.as_mut().and_then(|bytes| bytes.transport.take());
@@ -4056,5 +4068,58 @@ mod tests {
             "closing network must not register late connections"
         );
         network.close().await;
+    }
+
+    /// `peer.stream.destroy()`: a stall guard's reset of a public swarm connection, whose
+    /// transport close does nothing, still ends the connection: its mux and the replication
+    /// channels on it close, the peer sees the stream end, and the disconnect listeners run.
+    #[tokio::test]
+    async fn reset_connection_destroys_a_public_swarm_connection() {
+        let (network, _storage, _blackhole) = open_blackholed().await;
+        let peer = [57u8; 32];
+        let gone = Arc::new(tokio::sync::Notify::new());
+        let unlisten = network.on_disconnect(Arc::new({
+            let gone = gone.clone();
+            move |left| {
+                if left == peer {
+                    gone.notify_one();
+                }
+            }
+        }));
+        let ((ar, aw), (br, bw)) = protomux::memory::duplex(64);
+        let mux = Mux::new(
+            ar,
+            aw,
+            StreamInfo {
+                is_initiator: true,
+                ..StreamInfo::default()
+            },
+        );
+        let remote = Mux::new(br, bw, StreamInfo::default());
+        // As `accept` wires a public swarm connection: no transport close of its own.
+        let conn = network.wire(
+            mux,
+            peer,
+            false,
+            false,
+            Box::new(|| {}),
+            Vec::new(),
+            None,
+            Vec::new(),
+        );
+
+        network.reset_connection(Arc::as_ptr(&conn.0) as u64);
+
+        tokio::time::timeout(Duration::from_secs(10), conn.mux().closed())
+            .await
+            .expect("the reset destroys the connection's mux");
+        tokio::time::timeout(Duration::from_secs(10), remote.closed())
+            .await
+            .expect("the peer sees the connection end");
+        tokio::time::timeout(Duration::from_secs(10), gone.notified())
+            .await
+            .expect("the disconnect listeners run");
+        unlisten();
+        close_within(&network).await;
     }
 }
