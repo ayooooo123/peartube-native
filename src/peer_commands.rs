@@ -45,9 +45,13 @@ pub(crate) type HttpBridgeFn =
 
 /// Relay paths the app opens over the HTTP bridge: streams and caption tracks.
 fn is_bridge_path(s: &str) -> bool {
-    ["/v1/external/stream/", "/v1/discover/stream/", "/v1/discover/sub/"]
-        .iter()
-        .any(|prefix| s.starts_with(prefix))
+    [
+        "/v1/external/stream/",
+        "/v1/discover/stream/",
+        "/v1/discover/sub/",
+    ]
+    .iter()
+    .any(|prefix| s.starts_with(prefix))
 }
 
 fn has_proxy_stream_path(value: &Value) -> bool {

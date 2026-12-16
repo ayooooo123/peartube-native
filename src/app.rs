@@ -1658,7 +1658,10 @@ where
             crate::node::migrate::adopt_legacy_node_store(
                 std::path::Path::new(&options.storage),
                 options.tracker.as_deref().unwrap_or_default(),
-                request.master_seed.as_deref().filter(|s| !s.is_empty())
+                request
+                    .master_seed
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
                     .or_else(|| request.settings.get("masterSeed").and_then(Value::as_str))
                     .unwrap_or_default(),
                 options.mnemonic.as_deref().unwrap_or_default(),
@@ -2400,7 +2403,8 @@ where
                 request.legacy_dirs,
                 protect_dirs,
                 Some(Arc::new(move |dir| {
-                    api.as_ref().is_some_and(|api| api.import_legacy_follows(dir))
+                    api.as_ref()
+                        .is_some_and(|api| api.import_legacy_follows(dir))
                 })),
             )
             .await?;
@@ -3016,9 +3020,18 @@ mod teardown_tests {
 
     #[test]
     fn teardown_ends_a_second_inside_the_host_grace() {
-        assert_eq!(teardown_budget(Duration::from_secs(5)), Duration::from_secs(4));
-        assert_eq!(teardown_budget(Duration::from_secs(15)), Duration::from_secs(14));
-        assert_eq!(teardown_budget(Duration::from_millis(1_500)), Duration::from_secs(1));
+        assert_eq!(
+            teardown_budget(Duration::from_secs(5)),
+            Duration::from_secs(4)
+        );
+        assert_eq!(
+            teardown_budget(Duration::from_secs(15)),
+            Duration::from_secs(14)
+        );
+        assert_eq!(
+            teardown_budget(Duration::from_millis(1_500)),
+            Duration::from_secs(1)
+        );
         assert_eq!(TEARDOWN_TIMEOUT, SHUTDOWN_TIMEOUT - Duration::from_secs(1));
     }
 }

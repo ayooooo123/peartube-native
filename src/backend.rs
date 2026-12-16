@@ -1356,9 +1356,10 @@ mod tests {
             diagnostics.is_ok(),
             "diagnostics waited behind the blocked start"
         );
-        let report: Value =
-            serde_json::from_str(&diagnostics.unwrap().expect("diagnostics ok").result_json)
-                .expect("report json");
+        let reply = diagnostics
+            .expect("diagnostics answered")
+            .expect("diagnostics ok");
+        let report: Value = serde_json::from_str(&reply.result_json).expect("report json");
         assert_eq!(report["format"], 1);
         assert_eq!(report["channel"], Value::Null);
 
@@ -1413,7 +1414,10 @@ mod tests {
             matches!(reply, Ok(Some(_))),
             "diagnostics waited behind the blocked start"
         );
-        let report = reply.unwrap().unwrap()["result"].take();
+        let report = reply
+            .expect("diagnostics answered")
+            .expect("diagnostics reply")["result"]
+            .take();
         assert_eq!(report["format"], 1);
         assert_eq!(report["engine"]["runtime"]["name"], "rust");
         assert_eq!(report["nodeOwner"], Value::Null);

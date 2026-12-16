@@ -702,11 +702,7 @@ impl<N: Node> Api<N> {
             None => None,
         };
         let jobs = self.jobs();
-        crate::diagnostics::report(
-            channel,
-            jobs.as_array().map_or(&[], Vec::as_slice),
-            extra,
-        )
+        crate::diagnostics::report(channel, jobs.as_array().map_or(&[], Vec::as_slice), extra)
     }
 
     pub(crate) fn segments_coordinator(&self) -> &Arc<crate::meta_segments::SegmentsCoordinator> {
@@ -4243,7 +4239,8 @@ mod discover_route_tests {
 
         let reply = get(server.addr(), Some(&format!("Bearer {token}"))).await;
         assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
-        let body = &reply[reply.find('{').expect("json body")..=reply.rfind('}').expect("json end")];
+        let body =
+            &reply[reply.find('{').expect("json body")..=reply.rfind('}').expect("json end")];
         let report: Value = serde_json::from_str(body).expect("report json");
         assert_eq!(report["format"], 1);
         assert_eq!(report["engine"]["runtime"]["name"], "rust");

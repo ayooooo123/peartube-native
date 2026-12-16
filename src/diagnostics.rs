@@ -402,16 +402,15 @@ fn redact_fields(fields: Value, depth: usize) -> Value {
 
 /// Cuts `text` past `max` UTF-16 units (JS string length), ending it with `…`. A cut never
 /// splits a surrogate pair.
-fn clip(text: String, max: usize) -> String {
+fn clip(mut text: String, max: usize) -> String {
     let mut units = 0;
-    for (at, c) in text.char_indices() {
+    let cut = text.char_indices().find_map(|(at, c)| {
         units += c.len_utf16();
-        if units > max {
-            let mut out = String::with_capacity(at + 3);
-            out.push_str(&text[..at]);
-            out.push('…');
-            return out;
-        }
+        (units > max).then_some(at)
+    });
+    if let Some(at) = cut {
+        text.truncate(at);
+        text.push('…');
     }
     text
 }
@@ -493,20 +492,14 @@ fn word(c: char) -> bool {
 fn space(c: char) -> bool {
     matches!(
         c,
-        '\t' | '\n'
-            | '\u{b}'
-            | '\u{c}'
-            | '\r'
-            | ' '
-            | '\u{a0}'
-            | '\u{1680}'
-            | '\u{2000}'..='\u{200a}'
-            | '\u{2028}'
-            | '\u{2029}'
-            | '\u{202f}'
-            | '\u{205f}'
-            | '\u{3000}'
-            | '\u{feff}'
+        '\t' | '\n' | '\u{b}' | '\u{c}' | '\r' | ' ' | '\u{a0}' | '\u{1680}' | '\u{2000}'
+            ..='\u{200a}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202f}'
+                | '\u{205f}'
+                | '\u{3000}'
+                | '\u{feff}'
     )
 }
 
@@ -570,7 +563,9 @@ fn windows_home(s: &[char], i: usize) -> Step {
         && at(s, i + 1, ":\\")
         && at_ci(s, i + 3, "users\\")
     {
-        let end = run(s, i + 9, |c| c != '\\' && c != '"' && c != '\'' && !space(c));
+        let end = run(s, i + 9, |c| {
+            c != '\\' && c != '"' && c != '\'' && !space(c)
+        });
         if end > i + 9 {
             return Step::Replace(end, "~".to_owned());
         }
@@ -603,12 +598,24 @@ fn android_app(s: &[char], i: usize) -> Step {
 
 /// `/storage/emulated/\d+` → `<sdcard>`.
 fn sdcard(s: &[char], i: usize) -> Step {
-    prefixed(s, i, "/storage/emulated/", |c| c.is_ascii_digit(), "<sdcard>")
+    prefixed(
+        s,
+        i,
+        "/storage/emulated/",
+        |c| c.is_ascii_digit(),
+        "<sdcard>",
+    )
 }
 
 /// `/var/mobile/Containers/Data/Application/[^/\s"']+` → `<app>`.
 fn ios_app(s: &[char], i: usize) -> Step {
-    prefixed(s, i, "/var/mobile/Containers/Data/Application/", segment, "<app>")
+    prefixed(
+        s,
+        i,
+        "/var/mobile/Containers/Data/Application/",
+        segment,
+        "<app>",
+    )
 }
 
 /// `\bbearer\s+[^\s"']+` (any case) → `Bearer <secret>`.
@@ -642,7 +649,9 @@ fn query_secret(s: &[char], i: usize) -> Step {
     if matches!(s[i], '?' | '&' | ';') && NAMES.iter().any(|name| at_ci(s, i + 1, name)) {
         let eq = run(s, i + 1, |c| c != '=' && c != '&' && !space(c));
         if s.get(eq) == Some(&'=') {
-            let end = run(s, eq + 1, |c| c != '&' && c != '"' && c != '\'' && !space(c));
+            let end = run(s, eq + 1, |c| {
+                c != '&' && c != '"' && c != '\'' && !space(c)
+            });
             if end > eq + 1 {
                 let mut to: String = s[i..=eq].iter().collect();
                 to.push_str("<secret>");
@@ -894,7 +903,10 @@ mod tests {
             assert_eq!(redact(&kept), kept);
         }
         for (input, want) in [
-            ("open /data/user/0/com.peartube.app/files/x", "open <app>/files/x"),
+            (
+                "open /data/user/0/com.peartube.app/files/x",
+                "open <app>/files/x",
+            ),
             ("open /data/data/com.peartube.app/node", "open <app>/node"),
             ("in /storage/emulated/0/Movies", "in <sdcard>/Movies"),
             (
@@ -904,7 +916,10 @@ mod tests {
             ("C:\\Users\\alice\\AppData", "~\\AppData"),
             ("/home/alice/.config", "~/.config"),
             ("mail jo.doe+pt@example.co.uk now", "mail <email> now"),
-            ("GET /x?a=1&api_key=abc&b=2", "GET /x?a=1&api_key=<secret>&b=2"),
+            (
+                "GET /x?a=1&api_key=abc&b=2",
+                "GET /x?a=1&api_key=<secret>&b=2",
+            ),
             ("lan 10.0.0.5 up", "lan <ip> up"),
             ("mac 3c:22:fb:01:02:03", "mac <ip>"),
         ] {
@@ -940,7 +955,10 @@ mod tests {
                 "deep": { "a": { "b": "[object]" } },
             }))
         );
-        assert_eq!(new_event(Level::Info, "node", "open", Some(json!({}))).fields, None);
+        assert_eq!(
+            new_event(Level::Info, "node", "open", Some(json!({}))).fields,
+            None
+        );
         let long = new_event(Level::Info, "log", &"x ".repeat(1500), None);
         assert_eq!(long.msg.encode_utf16().count(), MSG_MAX + 1);
         assert!(long.msg.ends_with('…'));
@@ -948,7 +966,7 @@ mod tests {
 
     #[test]
     fn the_log_file_holds_the_ring_and_rotates_under_its_cap() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().expect("tempdir");
         let mut st = State::new();
         st.push(new_event(
             Level::Warn,
@@ -958,19 +976,29 @@ mod tests {
         ));
         st.attach(dir.path());
         let file = dir.path().join(LOG_FILE);
-        let text = fs::read_to_string(&file).unwrap();
+        let text = fs::read_to_string(&file).expect("log file");
         assert!(!text.contains(KEY));
-        let first: Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+        let first: Value =
+            serde_json::from_str(text.lines().next().expect("first line")).expect("json line");
         assert_eq!(first["msg"], "job failed");
         assert_eq!(first["fields"]["jobId"], JOB);
         assert_eq!(
-            first.as_object().unwrap().keys().collect::<Vec<_>>(),
+            first
+                .as_object()
+                .expect("object")
+                .keys()
+                .collect::<Vec<_>>(),
             ["ts", "level", "area", "msg", "fields"]
         );
 
         // Two flushes of 200 filler lines: the second no longer fits beside the first.
         for i in 0..400 {
-            let event = new_event(Level::Info, "log", &format!("filler {i} {}", "x".repeat(1000)), None);
+            let event = new_event(
+                Level::Info,
+                "log",
+                &format!("filler {i} {}", "x".repeat(1000)),
+                None,
+            );
             st.push(event);
             if i == 199 {
                 st.flush();
@@ -980,8 +1008,8 @@ mod tests {
         st.flush();
         let rotated = dir.path().join(format!("{LOG_FILE}.1"));
         assert!(rotated.exists(), "the full file rotated");
-        assert!(fs::metadata(&file).unwrap().len() <= FILE_MAX);
-        assert!(fs::metadata(&rotated).unwrap().len() <= FILE_MAX);
+        assert!(fs::metadata(&file).expect("log file").len() <= FILE_MAX);
+        assert!(fs::metadata(&rotated).expect("rotated file").len() <= FILE_MAX);
     }
 
     #[test]
@@ -996,11 +1024,16 @@ mod tests {
 
     #[test]
     fn a_multibyte_burst_keeps_the_file_under_its_cap() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().expect("tempdir");
         let mut st = State::new();
         st.attach(dir.path());
         for i in 0..150 {
-            st.push(new_event(Level::Warn, "test", &format!("{i} {}", "字幕".repeat(750)), None));
+            st.push(new_event(
+                Level::Warn,
+                "test",
+                &format!("{i} {}", "字幕".repeat(750)),
+                None,
+            ));
         }
         st.flush();
         for name in [LOG_FILE.to_owned(), format!("{LOG_FILE}.1")] {
@@ -1008,25 +1041,25 @@ mod tests {
             if !path.exists() {
                 continue;
             }
-            assert!(fs::metadata(&path).unwrap().len() <= FILE_MAX);
-            for line in fs::read_to_string(&path).unwrap().lines() {
-                serde_json::from_str::<Value>(line).unwrap();
+            assert!(fs::metadata(&path).expect("log file").len() <= FILE_MAX);
+            for line in fs::read_to_string(&path).expect("log file").lines() {
+                serde_json::from_str::<Value>(line).expect("json line");
             }
         }
-        let text = fs::read_to_string(dir.path().join(LOG_FILE)).unwrap();
+        let text = fs::read_to_string(dir.path().join(LOG_FILE)).expect("log file");
         assert!(text.contains("\"149 字幕"));
     }
 
     #[test]
     fn a_first_start_creates_the_log_file() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().expect("tempdir");
         let node = dir.path().join("node");
         let mut st = State::new();
         st.attach(&node);
         st.push(new_event(Level::Warn, "test", "first start", None));
         st.flush();
         assert!(st.file.is_some() && st.file_error.is_none());
-        let text = fs::read_to_string(node.join(LOG_FILE)).unwrap();
+        let text = fs::read_to_string(node.join(LOG_FILE)).expect("log file");
         assert!(text.contains("first start"));
     }
 
@@ -1034,6 +1067,9 @@ mod tests {
     fn iso_time_matches_to_iso_string() {
         let at = UNIX_EPOCH + Duration::from_millis(1_797_421_937_123);
         assert_eq!(iso_time(at), "2026-12-16T11:52:17.123Z");
-        assert_eq!(iso_time(UNIX_EPOCH + Duration::from_secs(951_782_400)), "2000-02-29T00:00:00.000Z");
+        assert_eq!(
+            iso_time(UNIX_EPOCH + Duration::from_secs(951_782_400)),
+            "2000-02-29T00:00:00.000Z"
+        );
     }
 }
