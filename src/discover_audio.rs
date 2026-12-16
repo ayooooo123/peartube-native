@@ -1907,58 +1907,6 @@ fn pick_best_youtube_audio_format(
     Some((url, dur_ms, ct, content_length))
 }
 
-/// The best adaptive audio format, else the HLS manifest: `VISIONOS` can answer with HLS only.
-fn pick_youtube_audio_stream_from_player(
-    player_data: &Value,
-    vid: &str,
-    prefer_webm: bool,
-) -> Option<ResolvedAudio> {
-    let ua = player_data
-        .get("_ytUserAgent")
-        .and_then(Value::as_str)
-        .unwrap_or(BROWSER_UA)
-        .to_owned();
-    let formats = player_data
-        .pointer("/streamingData/adaptiveFormats")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
-    let watch_url = format!("https://www.youtube.com/watch?v={vid}");
-    if let Some((stream_url, duration_ms, content_type, content_length)) =
-        pick_best_youtube_audio_format(formats, prefer_webm)
-    {
-        return Some(ResolvedAudio {
-            source: AudioSource::YouTube,
-            stream_url,
-            watch_url,
-            video_id: vid.to_owned(),
-            duration_ms,
-            user_agent: ua,
-            content_type,
-            content_length,
-            is_hls: false,
-        });
-    }
-    let hls_url = player_data
-        .pointer("/streamingData/hlsManifestUrl")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|u| u.starts_with("https://") || u.starts_with("http://"))?;
-    Some(ResolvedAudio {
-        source: AudioSource::YouTube,
-        stream_url: hls_url.to_owned(),
-        watch_url,
-        video_id: vid.to_owned(),
-        duration_ms: value_as_u64(player_data.pointer("/videoDetails/lengthSeconds"))
-            .unwrap_or(0)
-            .saturating_mul(1000),
-        user_agent: ua,
-        content_type: "application/vnd.apple.mpegurl".to_owned(),
-        content_length: None,
-        is_hls: true,
-    })
-}
-
 async fn resolve_youtube_direct(
     video: &DiscoverVideo,
     video_id: &str,
@@ -1987,9 +1935,33 @@ async fn resolve_youtube_direct(
     .await
     {
         Ok(player_data) => {
-            let resolved = pick_youtube_audio_stream_from_player(&player_data, &vid, prefer_webm)?;
-            record_success(AudioSource::YouTube);
-            Some(resolved)
+            let ua = player_data
+                .get("_ytUserAgent")
+                .and_then(Value::as_str)
+                .unwrap_or(BROWSER_UA)
+                .to_owned();
+            let formats = player_data
+                .pointer("/streamingData/adaptiveFormats")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            if let Some((stream_url, dur_ms, content_type, content_length)) =
+                pick_best_youtube_audio_format(formats, prefer_webm)
+            {
+                record_success(AudioSource::YouTube);
+                return Some(ResolvedAudio {
+                    source: AudioSource::YouTube,
+                    stream_url,
+                    watch_url: format!("https://www.youtube.com/watch?v={vid}"),
+                    video_id: vid,
+                    duration_ms: dur_ms,
+                    user_agent: ua,
+                    content_type,
+                    content_length,
+                    is_hls: false,
+                });
+            }
+            None
         }
         Err(err) => {
             if err.message().to_ascii_lowercase().contains("not a bot") {
@@ -2394,49 +2366,6 @@ mod tests {
                 .3,
             None
         );
-    }
-
-    #[test]
-    fn youtube_audio_falls_back_to_hls_manifest_when_direct_formats_missing() {
-        let hls = "https://manifest.googlevideo.com/api/manifest/hls_variant/id/VQH8ZTgna3Q/file/index.m3u8";
-        let hls_only = json!({
-            "videoDetails": { "lengthSeconds": "201" },
-            "streamingData": { "adaptiveFormats": [], "hlsManifestUrl": hls }
-        });
-        let resolved = pick_youtube_audio_stream_from_player(&hls_only, "VQH8ZTgna3Q", false)
-            .expect("expected hls fallback");
-        assert!(resolved.is_hls);
-        assert_eq!(resolved.stream_url, hls);
-        assert_eq!(resolved.content_type, "application/vnd.apple.mpegurl");
-        assert_eq!(resolved.duration_ms, 201_000);
-        assert!(resolved.content_length.is_none());
-
-        // A direct audio format still wins over the manifest.
-        let direct_and_hls = json!({
-            "streamingData": {
-                "adaptiveFormats": [{
-                    "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
-                    "bitrate": 128_000,
-                    "url": "https://rr1.googlevideo.com/aac128"
-                }],
-                "hlsManifestUrl": hls
-            }
-        });
-        let direct = pick_youtube_audio_stream_from_player(&direct_and_hls, "VQH8ZTgna3Q", false)
-            .expect("expected direct audio");
-        assert!(!direct.is_hls);
-        assert_eq!(direct.stream_url, "https://rr1.googlevideo.com/aac128");
-
-        // Video-only formats without a manifest resolve to nothing.
-        let video_only = json!({
-            "streamingData": {
-                "adaptiveFormats": [{
-                    "mimeType": "video/webm; codecs=\"vp9\"",
-                    "url": "https://rr1.googlevideo.com/v248"
-                }]
-            }
-        });
-        assert!(pick_youtube_audio_stream_from_player(&video_only, "VQH8ZTgna3Q", true).is_none());
     }
 
     #[test]

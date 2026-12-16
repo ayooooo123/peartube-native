@@ -37,8 +37,6 @@ note holds the rest. `PARITY.md` names the app PRs each Rust module absorbs.
 - `src/node/core-watch.js` for every Corestore core: the port logs core anomalies for blob cores only.
 - App #907 and #911: the blob garbage pass of a worklet that never suspends (the Android TV receiver). That
   engine is `js`, and the Rust store is TinyRocks.
-- VISIONOS: the Rust YouTube client is version 1.04 with the client and visitor in the body; the app still sends
-  1.02 with `x-youtube-client-name: 101` and `x-goog-visitor-id`. Waits for an owner decision.
 
 ## Not compared with the app
 
