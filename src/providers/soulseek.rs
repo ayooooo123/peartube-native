@@ -1940,8 +1940,7 @@ impl Provider {
         completed: u64,
     ) -> Result<usize, SoulseekError> {
         let mine = |row: &Value| placed_here(row, placed, folder_name);
-        let sha =
-            |value: Option<&Value>| value.filter(|sha| js_truthy(sha)).map(|sha| js_string(sha));
+        let sha = |value: Option<&Value>| value.filter(|sha| js_truthy(sha)).map(js_string);
         let wrote: HashMap<&str, Option<String>> = scanned
             .rows("items")
             .iter()
