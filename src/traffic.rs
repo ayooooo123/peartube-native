@@ -443,7 +443,7 @@ fn tick_state(sh: &Shared, st: &mut State) -> Vec<(String, bool)> {
     let live: Vec<u64> = st.conns.iter().map(|(id, _)| *id).collect();
     st.viewer_sent.retain(|id, _| live.contains(id));
     // Closed bulk connections go with no cap too: every relay is marked bulk now, and each
-    // reconnect would otherwise keep one more (the app's tick returns before this as well).
+    // reconnect would otherwise keep one more. Same as the app's `src/traffic.js` tick.
     let dead: Vec<u64> = st
         .bulk
         .iter()
