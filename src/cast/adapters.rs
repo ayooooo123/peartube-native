@@ -30,9 +30,12 @@ use super::controller::{CastController, ControllerOptions};
 use super::disk;
 use super::receiver::ReceiverOptions;
 use super::traits::{
-    CastPeer, ClearCacheOptions, EvictOptions, LanAddress, LanEndpoint, OpenedMedia, PeerConn,
-    PeerConnection, PeerStatus,
+    CastPeer, ClearCacheOptions, EvictOptions, HolderStop, LanAddress, LanEndpoint, OpenedMedia,
+    PeerConn, PeerConnection, PeerStatus,
 };
+
+#[path = "holders.rs"]
+mod holders;
 
 type NodeGetter = Arc<dyn Fn() -> Option<Arc<CoreNode>> + Send + Sync>;
 
@@ -99,11 +102,17 @@ impl PeerConnection for Conn {
 /// The node a receiver or controller drives, as [`CastPeer`] sees it.
 pub struct NodePeer {
     node: Arc<CoreNode>,
+    /// The holders casts through this peer stopped reading from, watched from the first
+    /// `join_holder` on.
+    left_holders: std::sync::OnceLock<Arc<holders::LeftHolders>>,
 }
 
 impl NodePeer {
     pub fn new(node: Arc<CoreNode>) -> Self {
-        Self { node }
+        Self {
+            node,
+            left_holders: std::sync::OnceLock::new(),
+        }
     }
 
     pub fn node(&self) -> &Arc<CoreNode> {
@@ -328,6 +337,26 @@ impl CastPeer for NodePeer {
         Box::pin(async move {
             let _ = node.warm(&raw).await;
         })
+    }
+    fn source_of(&self, key: &str) -> Option<String> {
+        self.node.source_of(key)
+    }
+    fn search_holders(&self, file: &str) -> Vec<String> {
+        self.node
+            .net()
+            .search
+            .get()
+            .map(|search| search.holders_of(file))
+            .unwrap_or_default()
+    }
+    fn join_holder(&self, key_hex: &str, entry: &crate::protocol::ParsedEntry) -> HolderStop {
+        let left = self
+            .left_holders
+            .get_or_init(|| Arc::new(holders::LeftHolders::new(&self.node)));
+        holders::join_holder(&self.node, left, key_hex, entry)
+    }
+    fn stream_progress(&self, core_key_hex: &str) -> Option<u64> {
+        self.node.stream_progress(core_key_hex)
     }
     fn close(&self) -> BoxFuture<'_, ()> {
         // The worker owns this node and closes it when the backend shuts down; a receiver or
