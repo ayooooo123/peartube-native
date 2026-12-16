@@ -117,8 +117,9 @@ mod tests {
             .await
             .expect_err("not admitted in 20 s");
         assert_eq!(err.code(), Some(CHANNEL_NOT_WRITABLE));
+        assert!(matches!(err, AppendError::NotWritable(_)), "typed refusal");
         let AppendError::NotWritable(refused) = err else {
-            unreachable!("CHANNEL_NOT_WRITABLE is only a NotWritable refusal");
+            return;
         };
         assert!(
             refused
