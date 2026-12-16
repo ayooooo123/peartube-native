@@ -307,7 +307,10 @@ fn validate_persisted_identity(value: &Value) -> bool {
         let Value::Array(keys) = former else {
             return false;
         };
-        if !keys.iter().all(|key| key.as_str().is_some_and(is_lower_hex64)) {
+        if !keys
+            .iter()
+            .all(|key| key.as_str().is_some_and(is_lower_hex64))
+        {
             return false;
         }
     }
@@ -1297,7 +1300,11 @@ mod tests {
     /// malformed `founded` does, and its bytes are kept aside.
     #[test]
     fn a_malformed_former_founded_list_refuses_the_start() {
-        for former in [json!("11".repeat(32)), json!(["XYZ"]), json!(["AB".repeat(32)])] {
+        for former in [
+            json!("11".repeat(32)),
+            json!(["XYZ"]),
+            json!(["AB".repeat(32)]),
+        ] {
             let dir = tempfile::tempdir().expect("tempdir");
             {
                 let mut identity = Identity::new(context(dir.path())).expect("identity");

@@ -117,10 +117,16 @@ mod tests {
             .await
             .expect_err("not admitted in 20 s");
         assert_eq!(err.code(), Some(CHANNEL_NOT_WRITABLE));
-        let AppendError::NotWritable(refused) = err else {
-            panic!("typed refusal");
-        };
-        assert!(refused.to_string().starts_with("This device cannot add to this channel"));
+        let refused = match err {
+            AppendError::NotWritable(refused) => Some(refused),
+            AppendError::Failed(_) => None,
+        }
+        .expect("typed refusal");
+        assert!(
+            refused
+                .to_string()
+                .starts_with("This device cannot add to this channel")
+        );
         assert_eq!(refused.landing.await, Ok(()), "the write still lands");
     }
 
