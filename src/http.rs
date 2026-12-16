@@ -4210,6 +4210,48 @@ mod discover_route_tests {
         assert!(is_owner_path("/v1/discover/thumb/0123456789abcdef0123"));
     }
 
+    /// app #900: `GET /v1/diagnostics` is an owner path, so a token-guarded relay refuses it
+    /// without the token and gives the owner the report.
+    #[tokio::test]
+    async fn diagnostics_route_answers_the_owner_only() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn get(addr: SocketAddr, auth: Option<&str>) -> String {
+            let mut stream = TcpStream::connect(addr).await.expect("connect");
+            let auth = auth.map_or_else(String::new, |auth| format!("Authorization: {auth}\r\n"));
+            let request = format!(
+                "GET /v1/diagnostics HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n{auth}\r\n"
+            );
+            stream.write_all(request.as_bytes()).await.expect("write");
+            let mut reply = String::new();
+            stream.read_to_string(&mut reply).await.expect("read");
+            reply
+        }
+
+        let token = "t".repeat(32);
+        let api = Arc::new(Api::<crate::node::core::CoreNode>::new(Options {
+            api_token: Some(token.clone()),
+            ..Options::default()
+        }));
+        let server = api
+            .serve(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .expect("bind api server");
+
+        let denied = get(server.addr(), None).await;
+        assert!(denied.starts_with("HTTP/1.1 401"), "{denied}");
+
+        let reply = get(server.addr(), Some(&format!("Bearer {token}"))).await;
+        assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+        let body = &reply[reply.find('{').expect("json body")..=reply.rfind('}').expect("json end")];
+        let report: Value = serde_json::from_str(body).expect("report json");
+        assert_eq!(report["format"], 1);
+        assert_eq!(report["engine"]["runtime"]["name"], "rust");
+        assert_eq!(report["channel"], Value::Null);
+        assert_eq!(report["jobs"], json!([]));
+        assert!(!reply.contains(&token));
+    }
+
     #[tokio::test]
     async fn api_server_suspend_closes_listener_and_resume_rebinds() {
         let api = Arc::new(Api::<crate::node::core::CoreNode>::new(Options::default()));
