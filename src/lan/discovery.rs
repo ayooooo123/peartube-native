@@ -1040,14 +1040,18 @@ mod tests {
             .expect("large peer opens");
         let (connected, mut connections) = tokio::sync::mpsc::unbounded_channel();
         let _small_listener = small.on_connection(Arc::new(move |connection| {
-            let _ = connected.send(connection);
+            if connected.send(connection).is_err() {
+                // The test has finished and dropped its receiver.
+            }
         }));
         let _large_listener = large.on_connection(Arc::new(|_| {}));
         let (seen, mut topics) = tokio::sync::mpsc::unbounded_channel();
         let _topic_listener = small.on_peer_topic(Arc::new(move |_mux, topic| {
             let seen = seen.clone();
             tokio::spawn(async move {
-                let _ = seen.send(topic);
+                if seen.send(topic).is_err() {
+                    // The test has finished and dropped its receiver.
+                }
             });
         }));
         let topic = [23; 32];
