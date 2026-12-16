@@ -436,6 +436,11 @@ impl Landings {
                 self.close_when_whole(hex);
                 continue;
             }
+            // `withCoreHeld`: no peer's request reopens the core while it is purged.
+            let _hold = match &self.replication {
+                Some(rep) => Some(rep.hold_core(&hex).await),
+                None => None,
+            };
             self.drop_landing(&hex);
             let discovery = hypercore::crypto::discovery_key(&hex);
             let _ = self.store.purge(&discovery).await;

@@ -34,8 +34,7 @@ use super::traits::{
     PeerConn, PeerConnection, PeerStatus,
 };
 
-#[path = "holders.rs"]
-mod holders;
+use super::holders;
 
 type NodeGetter = Arc<dyn Fn() -> Option<Arc<CoreNode>> + Send + Sync>;
 
