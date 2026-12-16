@@ -1074,24 +1074,23 @@ impl Channel {
         {
             return Err(ChannelError("Vault is locked".into()));
         }
-        let payload =
-            if !writable && can_claim && !is_claim {
-                match authority
-                    .as_ref()
-                    .and_then(|authority| authority.sign_claim(&self.primary_key, &writer_hex))
-                {
-                    Some(claim) => {
-                        let mut map = op;
-                        if let Value::Object(object) = &mut map {
-                            object.insert("claim".to_owned(), Value::String(claim));
-                        }
-                        map
+        let payload = if !writable && can_claim && !is_claim {
+            match authority
+                .as_ref()
+                .and_then(|authority| authority.sign_claim(&self.primary_key, &writer_hex))
+            {
+                Some(claim) => {
+                    let mut map = op;
+                    if let Value::Object(object) = &mut map {
+                        object.insert("claim".to_owned(), Value::String(claim));
                     }
-                    None => op,
+                    map
                 }
-            } else {
-                op
-            };
+                None => op,
+            }
+        } else {
+            op
+        };
         let text =
             serde_json::to_string(&payload).map_err(|error| ChannelError(error.to_string()))?;
         let raw = Bytes::from(text.into_bytes());

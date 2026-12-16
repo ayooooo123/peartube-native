@@ -702,11 +702,7 @@ impl<N: Node> Api<N> {
             None => None,
         };
         let jobs = self.jobs();
-        crate::diagnostics::report(
-            channel,
-            jobs.as_array().map_or(&[], Vec::as_slice),
-            extra,
-        )
+        crate::diagnostics::report(channel, jobs.as_array().map_or(&[], Vec::as_slice), extra)
     }
 
     pub(crate) fn segments_coordinator(&self) -> &Arc<crate::meta_segments::SegmentsCoordinator> {

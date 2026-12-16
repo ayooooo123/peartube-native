@@ -2154,7 +2154,11 @@ where
     /// run.
     fn landed(self: &Arc<Self>, id: &str) {
         if self.closed.load(Ordering::SeqCst)
-            || self.running.lock().expect("acquirer running").contains_key(id)
+            || self
+                .running
+                .lock()
+                .expect("acquirer running")
+                .contains_key(id)
         {
             return;
         }

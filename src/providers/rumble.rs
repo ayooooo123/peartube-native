@@ -18,8 +18,8 @@ use sha2::{Digest, Sha256};
 use url::Url;
 
 use super::staging::save_jobs::{
-    Counted, JOBS_KEPT, JOBS_MOST, Job, JobRecord, NoteKey, PlaceFile, SavedFile, fail_save, finish_save,
-    place_files, remove_scratch, skipped_note,
+    Counted, JOBS_KEPT, JOBS_MOST, Job, JobRecord, NoteKey, PlaceFile, SavedFile, fail_save,
+    finish_save, place_files, remove_scratch, skipped_note,
 };
 use super::staging::{Cancelled, Place, PlaceAndScan, Scan, safe_segment, split_ext};
 use super::youtube::{Backend, Fetch, Picture, ProgressFn, YoutubeError};
@@ -1179,9 +1179,9 @@ impl Provider {
             let (provider, job, placed) = (self.clone(), job.clone(), placed.clone());
             // Audio lands as an album under a pin; a video is a file of its own, named by a
             // sidecar.
-            let pin = plan.audio.then(|| {
-                json!({ "release": plan.entry_id, "title": plan.title, "artist": plan.artist })
-            });
+            let pin = plan.audio.then(
+                || json!({ "release": plan.entry_id, "title": plan.title, "artist": plan.artist }),
+            );
             let files: Vec<PlaceFile> = got
                 .iter()
                 .map(|(item, path, ext)| PlaceFile {

@@ -344,7 +344,8 @@ pub(crate) fn finish_save(
         })
     };
     let open = |name: &String| {
-        refused.iter().any(|(file, _)| file == name) || pending.iter().any(|late| &late.file == name)
+        refused.iter().any(|(file, _)| file == name)
+            || pending.iter().any(|late| &late.file == name)
     };
     let missed: Vec<&String> = if scan.recorded.is_some() {
         placed
@@ -416,7 +417,9 @@ pub(crate) fn finish_save(
             tokio::spawn(async move {
                 let op = late.written.await;
                 {
-                    let mut tally = tally.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let mut tally = tally
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
                     let mut record = job.record();
                     tally.0 -= 1;
                     match &op {

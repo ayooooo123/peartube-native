@@ -554,8 +554,10 @@ pub(crate) fn read_legacy_identity(dir: &Path) -> LegacyIdentity {
         if !vault
             && let Some(former) = map.get("formerFounded")
             && !former.as_array().is_some_and(|keys| {
-                keys.iter()
-                    .all(|key| key.as_str().is_some_and(|key| is_hex64(key) && key == key.to_ascii_lowercase()))
+                keys.iter().all(|key| {
+                    key.as_str()
+                        .is_some_and(|key| is_hex64(key) && key == key.to_ascii_lowercase())
+                })
             })
         {
             return Err("invalid formerFounded keys".to_owned());
@@ -892,7 +894,10 @@ fn discover_follows_moved(dir: &Path, import: Option<&FollowsImporter>) -> bool 
         let Some(rest) = name.strip_prefix("discover.") else {
             continue;
         };
-        let Some(tail) = rest.strip_prefix("json").or_else(|| rest.strip_prefix("enc")) else {
+        let Some(tail) = rest
+            .strip_prefix("json")
+            .or_else(|| rest.strip_prefix("enc"))
+        else {
             continue;
         };
         if tail.is_empty() {

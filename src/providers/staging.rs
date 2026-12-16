@@ -406,7 +406,12 @@ mod name_key_tests {
         free_paths(dir, &names)
             .expect("plan")
             .iter()
-            .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+            .map(|path| {
+                path.file_name()
+                    .expect("a file name")
+                    .to_string_lossy()
+                    .into_owned()
+            })
             .collect()
     }
 
@@ -473,7 +478,12 @@ mod name_key_tests {
         let pin = dir.join(ALBUM_PIN);
         std::fs::write(&pin, r#"{"release":"yt:abc","title":"Album"}"#).expect("pin");
         assert_eq!(pinned_release(dir), Ok(Some("yt:abc".to_owned())));
-        for text in ["{\"release\":\"yt:", "null\n", "{\"title\":\"Album\"}\n", "{\"release\":\"\"}\n"] {
+        for text in [
+            "{\"release\":\"yt:",
+            "null\n",
+            "{\"title\":\"Album\"}\n",
+            "{\"release\":\"\"}\n",
+        ] {
             std::fs::write(&pin, text).expect("bad pin");
             for _ in 0..2 {
                 let error = pinned_release(dir).expect_err(text);
@@ -482,7 +492,10 @@ mod name_key_tests {
             assert_eq!(std::fs::read_to_string(&pin).expect("kept"), text);
         }
         std::fs::remove_file(&pin).expect("rm");
-        assert!(pinned_release(dir).is_err(), "the pin is gone, the block stays");
+        assert!(
+            pinned_release(dir).is_err(),
+            "the pin is gone, the block stays"
+        );
         std::fs::write(&pin, r#"{"release":"yt:abc"}"#).expect("pin");
         assert_eq!(pinned_release(dir), Ok(Some("yt:abc".to_owned())));
         std::fs::remove_file(&pin).expect("rm");

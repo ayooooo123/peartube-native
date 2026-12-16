@@ -803,7 +803,11 @@ impl Shared {
 }
 
 /// `node.append(op)`: the channel write, then the local catalog and the app see it.
-async fn append_op(channel: Arc<Channel>, catalog: Arc<Catalog>, op: Value) -> Result<(), NodeError> {
+async fn append_op(
+    channel: Arc<Channel>,
+    catalog: Arc<Catalog>,
+    op: Value,
+) -> Result<(), NodeError> {
     channel.append(op.clone()).await?;
     match op.get("type").and_then(Value::as_str) {
         Some("announce") => catalog.record_local_announce(&op),
@@ -3320,12 +3324,13 @@ impl Node for CoreNode {
         let channel = self.channel();
         // The write runs on its own so it can still land after the caller stops waiting.
         let write = tokio::spawn(append_op(channel.clone(), self.catalog(), op));
-        let landing: futures_util::future::BoxFuture<'static, Result<(), String>> = Box::pin(async move {
-            match write.await {
-                Ok(result) => result.map_err(|error| error.to_string()),
-                Err(error) => Err(error.to_string()),
-            }
-        });
+        let landing: futures_util::future::BoxFuture<'static, Result<(), String>> =
+            Box::pin(async move {
+                match write.await {
+                    Ok(result) => result.map_err(|error| error.to_string()),
+                    Err(error) => Err(error.to_string()),
+                }
+            });
         let landing = futures_util::FutureExt::shared(landing);
         super::admission::bound_admission(landing, unadmitted_wait, || channel.writable()).await
     }
