@@ -896,16 +896,31 @@ pub async fn fetch_youtube_innertube_player(
     .await
 }
 
-async fn try_youtube_player_ladder(
-    video_id: &str,
-    clean_base: &str,
-    clients: &[YtInnerTubeClient],
-    initial_visitor: &str,
+/// One player request, tried against each client of the ladder in turn.
+#[derive(Clone, Copy)]
+struct YtLadderRequest<'a> {
+    video_id: &'a str,
+    clean_base: &'a str,
+    clients: &'a [YtInnerTubeClient],
     allow_private: bool,
     require_streams: bool,
     accept_streams: fn(&Value) -> bool,
     abort_on_bot_check: bool,
+}
+
+async fn try_youtube_player_ladder(
+    req: YtLadderRequest<'_>,
+    initial_visitor: &str,
 ) -> Result<(Value, String), HttpError> {
+    let YtLadderRequest {
+        video_id,
+        clean_base,
+        clients,
+        allow_private,
+        require_streams,
+        accept_streams,
+        abort_on_bot_check,
+    } = req;
     let mut active_visitor = initial_visitor.to_owned();
     let mut last_err: Option<HttpError> = None;
 
@@ -1129,35 +1144,22 @@ pub async fn fetch_youtube_innertube_player_accepting(
         saved_visitor.clone()
     };
 
-    let outcome = match try_youtube_player_ladder(
+    let ladder = YtLadderRequest {
         video_id,
         clean_base,
         clients,
-        &initial_visitor,
         allow_private,
-        opts.require_streams,
+        require_streams: opts.require_streams,
         accept_streams,
-        opts.prefer_seekable,
-    )
-    .await
-    {
+        abort_on_bot_check: opts.prefer_seekable,
+    };
+    let outcome = match try_youtube_player_ladder(ladder, &initial_visitor).await {
         Ok(ok) => Ok(ok),
         Err(first_err) if opts.prefer_seekable && !saved_visitor.is_empty() => {
             // Hold the fresh visitor in memory only; persist it only if the retry succeeds,
             // otherwise keep the cached visitor and restore the first error.
             if let Some(fresh_visitor) = fetch_youtube_visitor_id(clean_base, allow_private).await {
-                match try_youtube_player_ladder(
-                    video_id,
-                    clean_base,
-                    clients,
-                    &fresh_visitor,
-                    allow_private,
-                    opts.require_streams,
-                    accept_streams,
-                    opts.prefer_seekable,
-                )
-                .await
-                {
+                match try_youtube_player_ladder(ladder, &fresh_visitor).await {
                     Ok(ok) => Ok(ok),
                     Err(_) => Err(first_err),
                 }
