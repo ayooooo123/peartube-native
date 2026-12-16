@@ -3079,6 +3079,18 @@ impl CatalogBlobs for BlobOps {
             .map_or_else(String::new, |blobs| blobs.stream_url(entry))
     }
 
+    fn entry_health(&self, entry: &Announce) -> EntryHealth {
+        let Some(shared) = self.0.upgrade() else {
+            return EntryHealth::default();
+        };
+        let (Some(blobs), Some(net)) = (shared.blobs.get(), shared.net.get()) else {
+            return EntryHealth::default();
+        };
+        blobs.entry_health(entry, |_| {
+            net.connections().iter().filter(|c| c.is_lan()).count() as u64
+        })
+    }
+
     fn warm<'a>(&'a self, entry: &'a Announce) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
         Box::pin(async move {
             if let Some(blobs) = self.blobs() {
