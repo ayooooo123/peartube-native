@@ -172,8 +172,12 @@ async fn a_source_relay_does_not_count_a_replicas_backfill_as_a_viewer() {
 
     let replica = node(replica_dir.path(), &bootstrap, Some(&published.channel)).await;
     let (traffic, detach) = replica.traffic_gate(0.0);
-    let replica_plugin =
-        HiverelaySeeder::new(replica.clone(), traffic.clone(), HiverelayConfig::default(), None);
+    let replica_plugin = HiverelaySeeder::new(
+        replica.clone(),
+        traffic.clone(),
+        HiverelayConfig::default(),
+        None,
+    );
     wait_listed(&replica, &["imdb:tt0000009".to_owned()]).await;
 
     let deadline = Instant::now() + Duration::from_secs(20);

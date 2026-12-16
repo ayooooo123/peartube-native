@@ -1034,10 +1034,10 @@ mod tests {
         };
         let small = LanDiscovery::open_with_adapter(adapter(), small_key)
             .await
-            .unwrap();
+            .expect("small peer opens");
         let large = LanDiscovery::open_with_adapter(adapter(), large_key)
             .await
-            .unwrap();
+            .expect("large peer opens");
         let (connected, mut connections) = tokio::sync::mpsc::unbounded_channel();
         let _small_listener = small.on_connection(Arc::new(move |connection| {
             let _ = connected.send(connection);
@@ -1055,7 +1055,7 @@ mod tests {
         large.join(topic);
         let record = create_records(
             &large.inner.peer_key,
-            large.port().unwrap(),
+            large.port().expect("large peer port"),
             &[topic_token(&topic)],
         )
         .remove(0);
@@ -1080,7 +1080,10 @@ mod tests {
         let emitted = tokio::time::timeout(Duration::from_secs(5), topics.recv()).await;
         large.destroy().await;
         small.destroy().await;
-        assert!(sighting.is_ok(), "a sighting must not panic the mDNS thread");
+        assert!(
+            sighting.is_ok(),
+            "a sighting must not panic the mDNS thread"
+        );
         assert_eq!(emitted.ok().flatten(), Some(topic));
     }
 
