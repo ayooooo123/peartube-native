@@ -943,6 +943,25 @@ impl ApiServerTrait<CoreNode> for LoopbackApi {
         discover.is_some_and(|discover| discover.import_legacy_follows(dir))
     }
 
+    async fn remove_entries(
+        &self,
+        node: Arc<CoreNode>,
+        body: Value,
+    ) -> Option<Result<Value, String>> {
+        let api = {
+            let guard = self
+                .running
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            guard.as_ref().map(|running| Arc::clone(&running.api))
+        }?;
+        Some(
+            api.remove_entries(&node, &body)
+                .await
+                .map_err(|error| error.to_string()),
+        )
+    }
+
     async fn diagnostics(&self, extra: Value) -> Option<Value> {
         let api = {
             let guard = self

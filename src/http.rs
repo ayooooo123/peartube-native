@@ -702,11 +702,7 @@ impl<N: Node> Api<N> {
             None => None,
         };
         let jobs = self.jobs();
-        crate::diagnostics::report(
-            channel,
-            jobs.as_array().map_or(&[], Vec::as_slice),
-            extra,
-        )
+        crate::diagnostics::report(channel, jobs.as_array().map_or(&[], Vec::as_slice), extra)
     }
 
     pub(crate) fn segments_coordinator(&self) -> &Arc<crate::meta_segments::SegmentsCoordinator> {
@@ -2345,124 +2341,12 @@ impl<N: Node> Api<N> {
         Ok(None)
     }
 
-    /// `removeEntries`: one entry by `key`, every track of an album by `seriesKey`, or a list of
-    /// `ids` or of whole announce `keys`, in one request. Each file matched loses every announce
-    /// this relay's channel holds for it; the node then reclaims the file's blocks unless another
-    /// announce still points at them. A file this relay mirrored into its import folder or staging
-    /// is deleted, with its ledger row, so no later scan imports it again (`file: "deleted"`); one
-    /// the owner put in the import folder stays (`file: "kept"`). An entry from another channel is
-    /// that channel's to remove: it is listed in `notRemoved`, never touched.
-    async fn remove_entries(&self, node: &N, body: &Value) -> Result<Value, HttpError> {
-        let clean = |value: Option<&Value>| {
-            js_trim(value.and_then(Value::as_str).unwrap_or_default()).to_owned()
-        };
-        let list = |value: Option<&Value>| -> Vec<String> {
-            let items = value.and_then(Value::as_array).map(Vec::as_slice);
-            items
-                .unwrap_or_default()
-                .iter()
-                .map(|item| clean(Some(item)))
-                .filter(|item| !item.is_empty())
-                .take(2000)
-                .collect()
-        };
-        let key = clean(body.get("key"));
-        let series_key = clean(body.get("seriesKey")).to_lowercase();
-        let (ids, keys) = (list(body.get("ids")), list(body.get("keys")));
-        if key.is_empty() && series_key.is_empty() && ids.is_empty() && keys.is_empty() {
-            return Err(HttpError::new(
-                400,
-                "key, seriesKey, ids or keys is required",
-            ));
-        }
-        let own = node.status().await.channel;
-        let rows = node
-            .search(None, SearchOptions::default())
-            .await
-            .map_err(node_error)?;
-        let picked: Vec<&Entry> = rows
-            .iter()
-            .filter(|row| {
-                row.key == key
-                    || (!series_key.is_empty() && row.series_key == series_key)
-                    || ids.contains(&row.id)
-                    || keys.contains(&row.key)
-            })
-            .collect();
-        // A key the listing does not show (a duplicate announce, or one written before it) is
-        // still removed as asked.
-        if !key.is_empty() && picked.is_empty() {
-            node.remove(&key).await.map_err(node_error)?;
-            broadcast(&self.sse, "update");
-            return Ok(json!({ "removed": [{ "key": key }], "notRemoved": [], "filesDeleted": 0 }));
-        }
-        let reason = |error: N::Error| {
-            Some(error.to_string())
-                .filter(|message| !message.is_empty())
-                .unwrap_or_else(|| "Remove failed".to_owned())
-        };
-        let mut not_removed: Vec<Value> = picked
-            .iter()
-            .filter(|row| row.source != own)
-            .map(|row| json!({ "key": row.key, "id": row.id, "reason": "Published by another channel" }))
-            .collect();
-        // One row for every announce removed, so the count the caller reports is the count done.
-        // The reference tries again while a file it picked is still listed; each file is settled
-        // by its first try, removed or not, so one pass over the picked rows is all of it.
-        let mut removed: Vec<Map<String, Value>> = Vec::new();
-        let mut gone: Vec<(String, String)> = Vec::new();
-        for row in picked.iter().filter(|row| row.source == own) {
-            match node.remove(&row.key).await {
-                Ok(()) => {
-                    let named = row.music.as_ref().and_then(|music| music.title.as_ref());
-                    let title = named
-                        .filter(|title| !title.is_empty())
-                        .unwrap_or(&row.title);
-                    removed.push(object(json!({
-                        "key": row.key, "id": row.id, "sha256": row.sha256, "title": title,
-                    })));
-                    gone.push((row.id.clone(), row.sha256.clone()));
-                }
-                Err(error) => not_removed.push(json!({
-                    "key": row.key, "id": row.id, "reason": reason(error),
-                })),
-            }
-        }
-        // A key the listing collapses away (a sibling announce for the same file, which the
-        // catalog shows as one record) is still removed when the caller names it.
-        for unseen in keys
-            .iter()
-            .filter(|key| !picked.iter().any(|row| row.key == **key))
-        {
-            match node.remove(unseen).await {
-                Ok(()) => {
-                    removed.push(object(json!({
-                        "key": unseen, "id": null, "sha256": null, "title": null,
-                    })));
-                    // Its file is unknown: the app asks about `null/null`, which names none.
-                    gone.push(("null".to_owned(), "null".to_owned()));
-                }
-                Err(error) => not_removed.push(json!({
-                    "key": unseen, "id": null, "reason": reason(error),
-                })),
-            }
-        }
-        let fate = match &self.options.mirror {
-            Some(mirror) => mirror.forget_imported(gone.clone()).await,
-            None => Vec::new(),
-        };
-        let mut files_deleted = 0;
-        for (row, (id, sha256)) in removed.iter_mut().zip(&gone) {
-            let file_key = format!("{id}/{sha256}");
-            let file = fate
-                .iter()
-                .find(|(key, _)| *key == file_key)
-                .map(|(_, file)| *file);
-            files_deleted += usize::from(file == Some("deleted"));
-            row.insert("file".to_owned(), json!(file));
-        }
+    /// `POST /v1/entries/remove` and the worker's `remove`: the module's `remove_entries` with
+    /// this API's mirror. A removal tells the event stream.
+    pub async fn remove_entries(&self, node: &N, body: &Value) -> Result<Value, HttpError> {
+        let res = remove_entries(node, self.options.mirror.as_deref(), body).await?;
         broadcast(&self.sse, "update");
-        Ok(json!({ "removed": removed, "notRemoved": not_removed, "filesDeleted": files_deleted }))
+        Ok(res)
     }
 
     /// The bytes of one request body, as the app parses it.
@@ -3378,6 +3262,130 @@ impl<N: Node> Api<N> {
     }
 }
 
+/// `removeEntries`: one entry by `key`, every track of an album by `seriesKey`, or a list of
+/// `ids` or of whole announce `keys`, in one request. Each file matched loses every announce this
+/// node's channel holds for it; the node then reclaims the file's blocks unless another announce
+/// still points at them. A file the `mirror` placed in its import folder or staging is deleted,
+/// with its ledger row, so no later scan imports it again (`file: "deleted"`); one the owner put
+/// in the import folder stays (`file: "kept"`). An entry from another channel is that channel's to
+/// remove: it is listed in `notRemoved`, never touched. With no mirror no file is touched.
+pub async fn remove_entries<N: Node>(
+    node: &N,
+    mirror: Option<&dyn Mirror>,
+    body: &Value,
+) -> Result<Value, HttpError> {
+    let clean = |value: Option<&Value>| {
+        js_trim(value.and_then(Value::as_str).unwrap_or_default()).to_owned()
+    };
+    let list = |value: Option<&Value>| -> Vec<String> {
+        let items = value.and_then(Value::as_array).map(Vec::as_slice);
+        items
+            .unwrap_or_default()
+            .iter()
+            .map(|item| clean(Some(item)))
+            .filter(|item| !item.is_empty())
+            .take(2000)
+            .collect()
+    };
+    let key = clean(body.get("key"));
+    let series_key = clean(body.get("seriesKey")).to_lowercase();
+    let (ids, keys) = (list(body.get("ids")), list(body.get("keys")));
+    if key.is_empty() && series_key.is_empty() && ids.is_empty() && keys.is_empty() {
+        return Err(HttpError::new(
+            400,
+            "key, seriesKey, ids or keys is required",
+        ));
+    }
+    let own = node.status().await.channel;
+    let rows = node
+        .search(None, SearchOptions::default())
+        .await
+        .map_err(node_error)?;
+    let picked: Vec<&Entry> = rows
+        .iter()
+        .filter(|row| {
+            row.key == key
+                || (!series_key.is_empty() && row.series_key == series_key)
+                || ids.contains(&row.id)
+                || keys.contains(&row.key)
+        })
+        .collect();
+    // A key the listing does not show (a duplicate announce, or one written before it) is
+    // still removed as asked.
+    if !key.is_empty() && picked.is_empty() {
+        node.remove(&key).await.map_err(node_error)?;
+        return Ok(json!({ "removed": [{ "key": key }], "notRemoved": [], "filesDeleted": 0 }));
+    }
+    let reason = |error: N::Error| {
+        Some(error.to_string())
+            .filter(|message| !message.is_empty())
+            .unwrap_or_else(|| "Remove failed".to_owned())
+    };
+    let mut not_removed: Vec<Value> = picked
+        .iter()
+        .filter(|row| row.source != own)
+        .map(
+            |row| json!({ "key": row.key, "id": row.id, "reason": "Published by another channel" }),
+        )
+        .collect();
+    // One row for every announce removed, so the count the caller reports is the count done.
+    // The reference tries again while a file it picked is still listed; each file is settled
+    // by its first try, removed or not, so one pass over the picked rows is all of it.
+    let mut removed: Vec<Map<String, Value>> = Vec::new();
+    let mut gone: Vec<(String, String)> = Vec::new();
+    for row in picked.iter().filter(|row| row.source == own) {
+        match node.remove(&row.key).await {
+            Ok(()) => {
+                let named = row.music.as_ref().and_then(|music| music.title.as_ref());
+                let title = named
+                    .filter(|title| !title.is_empty())
+                    .unwrap_or(&row.title);
+                removed.push(object(json!({
+                    "key": row.key, "id": row.id, "sha256": row.sha256, "title": title,
+                })));
+                gone.push((row.id.clone(), row.sha256.clone()));
+            }
+            Err(error) => not_removed.push(json!({
+                "key": row.key, "id": row.id, "reason": reason(error),
+            })),
+        }
+    }
+    // A key the listing collapses away (a sibling announce for the same file, which the
+    // catalog shows as one record) is still removed when the caller names it.
+    for unseen in keys
+        .iter()
+        .filter(|key| !picked.iter().any(|row| row.key == **key))
+    {
+        match node.remove(unseen).await {
+            Ok(()) => {
+                removed.push(object(json!({
+                    "key": unseen, "id": null, "sha256": null, "title": null,
+                })));
+                // Its file is unknown: the app asks about `null/null`, which names none.
+                gone.push(("null".to_owned(), "null".to_owned()));
+            }
+            Err(error) => not_removed.push(json!({
+                "key": unseen, "id": null, "reason": reason(error),
+            })),
+        }
+    }
+    let fate = match mirror {
+        Some(mirror) => mirror.forget_imported(gone.clone()).await,
+        None => Vec::new(),
+    };
+    let mut files_deleted = 0;
+    for (row, (id, sha256)) in removed.iter_mut().zip(&gone) {
+        let file_key = format!("{id}/{sha256}");
+        let file = fate
+            .iter()
+            .find(|(key, _)| *key == file_key)
+            .map(|(_, file)| *file);
+        files_deleted += usize::from(file == Some("deleted"));
+        row.insert("file".to_owned(), json!(file));
+    }
+    Ok(json!({ "removed": removed, "notRemoved": not_removed, "filesDeleted": files_deleted }))
+}
+
 fn external_stream_token(path: &str) -> Option<&str> {
     let tok = path.strip_prefix("/v1/external/stream/")?;
     (tok.len() == 48 && tok.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))).then_some(tok)
@@ -4243,7 +4251,8 @@ mod discover_route_tests {
 
         let reply = get(server.addr(), Some(&format!("Bearer {token}"))).await;
         assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
-        let body = &reply[reply.find('{').expect("json body")..=reply.rfind('}').expect("json end")];
+        let body =
+            &reply[reply.find('{').expect("json body")..=reply.rfind('}').expect("json end")];
         let report: Value = serde_json::from_str(body).expect("report json");
         assert_eq!(report["format"], 1);
         assert_eq!(report["engine"]["runtime"]["name"], "rust");

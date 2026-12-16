@@ -723,6 +723,15 @@ pub trait ApiServer<N: crate::node::Node>: Send + Sync {
     fn import_legacy_follows(&self, _dir: &std::path::Path) -> bool {
         false
     }
+    /// `removeEntries(node, peerApi.state, …, body)` while the API runs, so a removed item's
+    /// staged or mirrored copy goes with it. `None` when no API runs.
+    fn remove_entries(
+        &self,
+        _node: std::sync::Arc<N>,
+        _body: Value,
+    ) -> impl Future<Output = Option<Result<Value, String>>> + Send {
+        async { None }
+    }
     fn close(&self) -> impl Future<Output = ()> + Send;
 }
 

@@ -2032,13 +2032,30 @@ where
         })
     }
 
-    /// `remove`: deletes an entry from the catalog this device writes.
+    /// `remove`: the library's Delete (`removeEntries`) for one key, so the copy this device
+    /// staged or mirrored for the item goes with its announces.
     pub async fn remove_entry(&mut self, request: KeyRequest) -> Result<RemoveReply, String> {
         let node = self.current()?;
-        node.remove(&request.key)
-            .await
-            .map_err(|error| error.to_string())?;
+        let body = json!({ "key": request.key });
+        let api = lock(&self.shared.api).clone();
+        let through_api = match api {
+            Some(api) => api.remove_entries(Arc::clone(&node), body.clone()).await,
+            None => None,
+        };
+        let res = match through_api {
+            Some(res) => res?,
+            None => crate::http::remove_entries(&*node, None, &body)
+                .await
+                .map_err(|error| error.to_string())?,
+        };
         self.update();
+        if res["removed"].as_array().is_none_or(Vec::is_empty) {
+            let reason = res["notRemoved"][0]["reason"]
+                .as_str()
+                .filter(|reason| !reason.is_empty())
+                .unwrap_or("Remove failed");
+            return Err(reason.to_owned());
+        }
         Ok(RemoveReply {
             removed: true,
             key: Some(request.key).filter(|key| !key.is_empty()),
