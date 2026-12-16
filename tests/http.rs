@@ -274,6 +274,7 @@ fn source(key: &str, alias: &str) -> Source {
 
 fn movie(stream: &str) -> Entry {
     Entry {
+        availability: None,
         key: "k1".to_owned(),
         id: "imdb:tt1234567".to_owned(),
         title: "Film".to_owned(),
@@ -300,6 +301,7 @@ fn movie(stream: &str) -> Entry {
 
 fn episode(stream: &str) -> Entry {
     Entry {
+        availability: None,
         key: "k2".to_owned(),
         id: "imdb:tt7654321:s01e02".to_owned(),
         title: "Show".to_owned(),

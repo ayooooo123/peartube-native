@@ -13,7 +13,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use futures_util::future::join_all;
 use serde_json::{Value, json};
 
-use super::api::{Announce, Blob, Entry, OpenUri, SearchOptions};
+use super::api::{
+    Announce, Availability, Blob, Entry, EntryHealth, OpenUri, SearchOptions, SwarmState,
+};
 use super::channel::Channel;
 use super::local_db::{LocalDb, LocalDbError};
 use super::sources::{Item, Sources};
@@ -37,9 +39,36 @@ fn parse_hex32(text: &str) -> Option<[u8; 32]> {
     Some(key)
 }
 
+/// A listing's playability from what is already open here (`entryHealth`): `seeders` counts peers
+/// holding the whole file, and a complete local copy plays offline whatever the swarm says.
+/// Settled needs a finished lookup and the ranges of every peer it found, both from the core that
+/// serves (after a failover, the other copy): a seeder that has not sent its ranges counts as 0
+/// whole peers, and Android hides a settled entry with no seeders.
+fn availability(entry: &Entry, health: &EntryHealth) -> Availability {
+    let open = health.open;
+    let seeders = if open { health.whole_peers } else { 0 };
+    let settled =
+        open && health.discovery_settled == Some(true) && health.ranges_known == Some(true);
+    let full_cache = entry.size > 0 && entry.cached_bytes >= entry.size;
+    Availability {
+        open,
+        seeders,
+        swarm_state: if settled {
+            SwarmState::Settled
+        } else {
+            SwarmState::Discovering
+        },
+        playable: entry.local || full_cache || (open && seeders > 0),
+    }
+}
+
 /// What the catalog asks of the blob store.
 pub trait CatalogBlobs: Send + Sync {
     fn owned(&self, blob: &[u8; 32]) -> bool;
+    /// `blobs.entryHealth(entry)`: what is already open here, from memory only.
+    fn entry_health(&self, _entry: &Announce) -> EntryHealth {
+        EntryHealth::default()
+    }
     fn slot_contains(&self, blob: &[u8; 32]) -> bool;
     fn is_kept(&self, _blob: &[u8; 32]) -> bool {
         false
@@ -670,6 +699,7 @@ impl Catalog {
                 year: info.year.clone(),
                 stream_url: self.blobs.stream_url(&announce),
                 magnet_url: format_watch_uri(&watch_entry(&announce), &item.source, "channel"),
+                availability: None,
             };
             let dedupe = format!("{}/{}", entry.id, entry.sha256);
             if !private_entry && announce.epoch.unwrap_or(0) == 0 && is_hex64(&announce.sha256) {
@@ -711,14 +741,15 @@ impl Catalog {
         files
     }
 
+    /// `entryView`'s live swarm playability, read only from in-memory state so listing the
+    /// catalog never triggers a DHT lookup or opens a closed core.
+    fn availability(&self, entry: &Entry, announce: &Announce) -> Availability {
+        availability(entry, &self.blobs.entry_health(announce))
+    }
+
     /// `search(id, { source, query, limit, offset })`.
     pub async fn search(&self, id: Option<&str>, options: SearchOptions) -> Vec<Entry> {
-        let mut list: Vec<Entry> = self
-            .collect(id, options.source.clone().flatten())
-            .await
-            .into_iter()
-            .map(|(entry, _)| entry)
-            .collect();
+        let mut list = self.collect(id, options.source.clone().flatten()).await;
         let query = options
             .query
             .clone()
@@ -727,7 +758,7 @@ impl Catalog {
             .trim()
             .to_lowercase();
         if !query.is_empty() {
-            list.retain(|entry| {
+            list.retain(|(entry, _)| {
                 entry.title.to_lowercase().contains(&query)
                     || entry.id.to_lowercase().contains(&query)
             });
@@ -749,7 +780,12 @@ impl Catalog {
                 list.into_iter().skip(offset).collect()
             };
         }
-        list
+        list.into_iter()
+            .map(|(mut entry, announce)| {
+                entry.availability = Some(self.availability(&entry, &announce));
+                entry
+            })
+            .collect()
     }
 
     /// `publicEntries()`: the announces global search may offer (`search`): public, from a
@@ -959,31 +995,32 @@ impl Catalog {
                 );
                 let magnet_url = format_watch_uri(&watch_entry(&announce), &source, "channel");
                 let pinned = self.blobs.is_pinned_key(&key);
-                Ok(OpenUri::Watch {
-                    entry: Entry {
-                        key,
-                        id: announce.id.clone(),
-                        title: clean_text(Some(&announce.title), &announce.id),
-                        size: announce.size,
-                        sha256: announce.sha256.clone(),
-                        local: self.blobs.owned(&blob),
-                        pinned: Some(pinned),
-                        cached_bytes: cached,
-                        private_entry: false,
-                        epoch: 0,
-                        locked: false,
-                        source,
-                        source_kind: "watch".to_owned(),
-                        music: None,
-                        season: info.season.map(u64::from),
-                        episode: info.episode.map(u64::from),
-                        series_key: info.series_key.clone(),
-                        base_title: info.base_title.clone(),
-                        year: info.year.clone(),
-                        stream_url: self.blobs.stream_url(&announce),
-                        magnet_url,
-                    },
-                })
+                let mut entry = Entry {
+                    key,
+                    id: announce.id.clone(),
+                    title: clean_text(Some(&announce.title), &announce.id),
+                    size: announce.size,
+                    sha256: announce.sha256.clone(),
+                    local: self.blobs.owned(&blob),
+                    pinned: Some(pinned),
+                    cached_bytes: cached,
+                    private_entry: false,
+                    epoch: 0,
+                    locked: false,
+                    source,
+                    source_kind: "watch".to_owned(),
+                    music: None,
+                    season: info.season.map(u64::from),
+                    episode: info.episode.map(u64::from),
+                    series_key: info.series_key.clone(),
+                    base_title: info.base_title.clone(),
+                    year: info.year.clone(),
+                    stream_url: self.blobs.stream_url(&announce),
+                    magnet_url,
+                    availability: None,
+                };
+                entry.availability = Some(self.availability(&entry, &announce));
+                Ok(OpenUri::Watch { entry })
             }
         }
     }
@@ -1220,6 +1257,223 @@ mod tests {
                 "byteLength": 28_500_000
             }
         })
+    }
+
+    /// App `test/catalog-availability.test.js` ("catalog availability: exact
+    /// open/seeders/swarmState/playable across every local/cache/swarm combination", "an opened
+    /// core with 0 whole peers after discovery settles reports settled/seeders:0/playable:false").
+    #[test]
+    fn availability_across_every_local_cache_and_swarm_combination() {
+        use super::availability;
+        use crate::node::api::{Entry, EntryHealth, SwarmState};
+        const SIZE: u64 = 28_000_000;
+        // (owned, cachedBytes)
+        let states = [
+            (true, SIZE),
+            (false, SIZE),
+            (false, SIZE / 2),
+            (false, 0),
+        ];
+        // (open, wholePeers, rangesKnown)
+        let mut swarms = vec![(false, 0, false)];
+        for whole_peers in [0, 2] {
+            for ranges_known in [false, true] {
+                swarms.push((true, whole_peers, ranges_known));
+            }
+        }
+        for (owned, cached) in states {
+            for &(open, whole_peers, ranges_known) in &swarms {
+                for settled in [false, true] {
+                    let entry: Entry = serde_json::from_value(json!({
+                        "key": "k", "id": "mb:avail:s01e01", "title": "Availability",
+                        "size": SIZE, "sha256": HEX_A, "local": owned,
+                        "cachedBytes": cached, "private": false, "epoch": 0, "locked": false,
+                        "source": "s", "sourceKind": "channel", "season": null, "episode": null,
+                        "seriesKey": "", "baseTitle": "", "year": null, "streamUrl": "",
+                        "magnetUrl": "",
+                    }))
+                    .expect("entry");
+                    let health = EntryHealth {
+                        open,
+                        whole_peers,
+                        discovery_settled: open.then_some(settled),
+                        ranges_known: open.then_some(ranges_known),
+                        ..EntryHealth::default()
+                    };
+                    let got = availability(&entry, &health);
+                    let case = format!(
+                        "owned={owned} cached={cached} open={open} whole={whole_peers} \
+                         ranges={ranges_known} settled={settled}"
+                    );
+                    let seeders = if open { whole_peers } else { 0 };
+                    assert_eq!(got.open, open, "open for {case}");
+                    assert_eq!(got.seeders, seeders, "seeders for {case}");
+                    assert_eq!(
+                        got.swarm_state,
+                        if open && settled && ranges_known {
+                            SwarmState::Settled
+                        } else {
+                            SwarmState::Discovering
+                        },
+                        "swarmState for {case}"
+                    );
+                    assert_eq!(
+                        got.playable,
+                        owned || cached >= SIZE || (open && seeders > 0),
+                        "playable for {case}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// App `test/catalog-availability.test.js` ("a complete local copy plays offline regardless
+    /// of open/seeders/discovery"): a listing carries the swarm fields.
+    #[tokio::test]
+    async fn a_listing_reports_that_a_complete_local_copy_plays_offline() {
+        use crate::node::Node;
+        use crate::node::api::{PutMeta, SearchOptions};
+        use crate::node::core::{NodeSource, create_node};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let node = create_node(json!({
+            "storage": dir.path(), "bootstrap": ["127.0.0.1:9"], "worklet": true,
+            "streamHost": "127.0.0.1", "streamPort": 0,
+        }))
+        .await
+        .expect("node");
+        node.publish(
+            PutMeta {
+                id: "mb:soadsteal:s01e01".into(),
+                title: "System of a Down · Steal This Album!".into(),
+                private_entry: None,
+                epoch: None,
+                store: None,
+                expected_size: None,
+                extra: serde_json::Map::new(),
+            },
+            NodeSource::bytes(vec![5u8; 4096]),
+        )
+        .await
+        .expect("publish");
+        let listed = node
+            .search(None, SearchOptions::default())
+            .await
+            .expect("search");
+        let row = serde_json::to_value(&listed[0]).expect("row");
+        assert_eq!(row["local"], json!(true));
+        assert!(row["open"].is_boolean(), "the listing says whether the core is open");
+        assert_eq!(row["seeders"], json!(0));
+        assert_eq!(row["swarmState"], json!("discovering"));
+        assert_eq!(row["playable"], json!(true), "a local copy plays offline");
+        node.close().await.expect("close");
+    }
+
+    /// App `test/catalog-synthetic-media.test.js` ("a synthetic flag keeps fixture media out of
+    /// normal browsing without title rules"): the fixture's title reads like real media, so only
+    /// the explicit flag tells them apart.
+    #[tokio::test]
+    async fn a_synthetic_flag_keeps_fixture_media_out_of_normal_browsing() {
+        use crate::node::Node;
+        use crate::node::api::{PutMeta, SearchOptions};
+        use crate::node::core::{NodeSource, create_node};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let open = |include_synthetic: bool| {
+            create_node(json!({
+                "storage": dir.path(), "bootstrap": ["127.0.0.1:9"], "worklet": true,
+                "streamHost": "127.0.0.1", "streamPort": 0, "includeSynthetic": include_synthetic,
+            }))
+        };
+        let meta = |id: &str, synthetic: Option<serde_json::Value>| PutMeta {
+            id: id.into(),
+            title: "Real Film".into(),
+            private_entry: None,
+            epoch: None,
+            store: None,
+            expected_size: None,
+            extra: synthetic
+                .map(|flag| serde_json::Map::from_iter([("synthetic".to_owned(), flag)]))
+                .unwrap_or_default(),
+        };
+        let bytes = || NodeSource::bytes(vec![9u8; 4096]);
+        let ids = |list: Vec<String>| {
+            let mut list = list;
+            list.sort();
+            list
+        };
+
+        let writer = open(true).await.expect("writer");
+        writer
+            .publish(meta("imdb:tt0111161", None), bytes())
+            .await
+            .expect("publish real");
+        writer
+            .publish(meta("imdb:tt0068646", Some(json!(true))), bytes())
+            .await
+            .expect("publish synthetic");
+        let refused = writer
+            .publish(meta("imdb:tt0071562", Some(json!("true"))), bytes())
+            .await
+            .err()
+            .map(|error| error.to_string());
+        assert!(
+            refused
+                .as_deref()
+                .is_some_and(|text| text.contains("synthetic must be true or false")),
+            "the writer refuses a flag that is not a boolean: {refused:?}"
+        );
+        let listed = writer
+            .search(None, SearchOptions::default())
+            .await
+            .expect("search");
+        assert_eq!(
+            ids(listed.into_iter().map(|entry| entry.id).collect()),
+            ["imdb:tt0068646", "imdb:tt0111161"],
+            "a test harness that opts in sees both entries"
+        );
+        let flags: std::collections::BTreeMap<String, Option<serde_json::Value>> = writer
+            .public_entries()
+            .await
+            .into_iter()
+            .map(|entry| (entry.id.clone(), entry.extra.get("synthetic").cloned()))
+            .collect();
+        assert_eq!(
+            flags,
+            std::collections::BTreeMap::from([
+                ("imdb:tt0068646".to_owned(), Some(json!(true))),
+                ("imdb:tt0111161".to_owned(), None),
+            ]),
+            "only the marked publish carries the flag"
+        );
+        writer.close().await.expect("close writer");
+
+        let normal = open(false).await.expect("normal");
+        let listed = normal
+            .search(None, SearchOptions::default())
+            .await
+            .expect("search");
+        assert_eq!(
+            ids(listed.into_iter().map(|entry| entry.id).collect()),
+            ["imdb:tt0111161"],
+            "normal browsing hides the synthetic entry"
+        );
+        let by_id = normal
+            .search(Some("imdb:tt0068646"), SearchOptions::default())
+            .await
+            .expect("search by id");
+        assert!(by_id.is_empty(), "an id lookup hides it too");
+        assert_eq!(
+            ids(normal
+                .public_entries()
+                .await
+                .into_iter()
+                .map(|entry| entry.id)
+                .collect()),
+            ["imdb:tt0111161"],
+            "global search never serves the synthetic entry to other peers"
+        );
+        normal.close().await.expect("close normal");
     }
 
     #[test]
