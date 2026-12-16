@@ -42,6 +42,8 @@ pub use crate::node::api::WorkerEvent as AppEvent;
 
 /// Longest a `suspend` waits before the peers are dropped.
 const MAX_LINGER_MS: u64 = 5_000;
+/// The answer to a vault unlock or setup that reaches the app after the host suspended it.
+const VAULT_SUSPENDED: &str = "The app is in the background: unlock the vault after it resumes";
 /// Bounded wall-clock teardown budget for shutdown across worker, backend, and FFI.
 pub(crate) const SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 /// The app's own close budget (`teardownMs`): 1 s inside the hosts' [`SHUTDOWN_TIMEOUT`] grace,
@@ -930,6 +932,16 @@ where
 
     fn is_suspended(&self) -> bool {
         self.shared.suspended.load(Ordering::Relaxed)
+    }
+
+    /// [`Self::suspend`] locks the vault, and it stays locked until the host resumes: a request
+    /// that reaches the loop after the suspend (a call racing it on another channel) must not
+    /// put the secret keys back in memory while the app is in the background.
+    fn refuse_vault_keys_in_background(&self) -> Result<(), String> {
+        if self.suspending.is_some() || self.is_suspended() {
+            return Err(VAULT_SUSPENDED.to_owned());
+        }
+        Ok(())
     }
 
     fn set_suspended(&self, suspended: bool) {
@@ -2091,6 +2103,7 @@ where
 
     /// `vaultSetup`.
     pub async fn vault_setup(&mut self, params: Value) -> Result<VaultSetupResult, String> {
+        self.refuse_vault_keys_in_background()?;
         let node = self.current()?;
         let res = node.setup_vault(params).await?;
         self.send(AppEvent::Vault {
@@ -2102,6 +2115,7 @@ where
 
     /// `vaultUnlock`.
     pub async fn vault_unlock(&mut self, params: Value) -> Result<VaultUnlockResult, String> {
+        self.refuse_vault_keys_in_background()?;
         let node = self.current()?;
         let res = node.unlock_vault(params).await?;
         self.send(AppEvent::Vault {
@@ -3612,6 +3626,68 @@ mod suspend_tests {
         let closing = host.clone();
         done(&on_thread(move || closing.shutdown()));
         assert_eq!(titles_after_reopen(dir.path()), ["imdb:tt0000001"]);
+    }
+
+    /// A vault unlock that reaches the loop after the host's suspend (an HRPC call racing it)
+    /// is refused: the vault the suspend locked stays locked until the host resumes.
+    #[test]
+    fn a_vault_unlock_after_a_suspend_leaves_the_vault_locked() {
+        fn unlock(host: &Arc<AppHost>) -> (Result<(), String>, bool) {
+            done(&call(
+                host,
+                Box::new(|app| {
+                    Box::pin(async move {
+                        let unlocked = app
+                            .vault_unlock(json!({ "passphrase": "suspend-pass" }))
+                            .await
+                            .map(|_| ());
+                        Ok((unlocked, app.vault_status().await?.locked))
+                    })
+                }),
+            ))
+            .expect("vault calls")
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cast_dir = dir.path().join("cast");
+        std::fs::create_dir_all(&cast_dir).expect("create cast dir");
+        let node_dir = dir.path().join("node").display().to_string();
+        let host = Arc::new(AppHost::spawn(Some(cast_dir.display().to_string())).expect("spawn"));
+        done(&call(
+            &host,
+            Box::new(move |app| {
+                Box::pin(async move {
+                    app.start(StartRequest {
+                        storage_dir: Some(node_dir),
+                        settings: json!({ "lanDiscovery": false, "bootstrap": ["127.0.0.1:9"] }),
+                        ..StartRequest::default()
+                    })
+                    .await?;
+                    app.vault_setup(json!({
+                        "slotKind": "passphrase",
+                        "slotLabel": "Test",
+                        "passphrase": "suspend-pass",
+                        "iterations": 10_000,
+                    }))
+                    .await?;
+                    Ok(())
+                })
+            }),
+        ))
+        .expect("start with a vault");
+
+        host.suspend(5_000);
+        until(&host, |app| app.suspending.is_some());
+        let (unlocked, locked) = unlock(&host);
+        assert_eq!(unlocked, Err(VAULT_SUSPENDED.to_owned()));
+        assert!(locked, "the vault stays locked while the app is suspended");
+
+        host.resume();
+        until(&host, |app| app.suspending.is_none() && !app.is_suspended());
+        let (unlocked, locked) = unlock(&host);
+        assert_eq!(unlocked, Ok(()));
+        assert!(!locked, "the vault unlocks after the resume");
+        host.shutdown();
     }
 
     /// A shutdown called from the loop thread does not join itself; the loop stops after it.
