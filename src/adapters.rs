@@ -1054,7 +1054,7 @@ mod clear_work_dirs_tests {
     fn clear(provider_jobs: &[(&str, Value)]) -> (tempfile::TempDir, PathBuf, u64) {
         let storage = tempfile::tempdir().expect("tempdir");
         let part = storage.path().join("youtube-work/job-1/video.part");
-        std::fs::create_dir_all(part.parent().unwrap()).expect("work dir");
+        std::fs::create_dir_all(part.parent().expect("part folder")).expect("work dir");
         std::fs::write(&part, vec![1u8; 4096]).expect("partial");
         let work_jobs: Vec<Value> = provider_jobs
             .iter()
@@ -1108,7 +1108,7 @@ mod clear_work_dirs_tests {
             (&rumble_part, 16 * 1024),
             (&staged, 24 * 1024),
         ] {
-            std::fs::create_dir_all(path.parent().unwrap()).expect("dir");
+            std::fs::create_dir_all(path.parent().expect("parent dir")).expect("dir");
             std::fs::write(path, vec![7u8; len]).expect("file");
         }
         let first = clear_work_dirs(dir, &[json!({"jobId": "j1", "status": "transferring"})]);

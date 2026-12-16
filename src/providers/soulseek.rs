@@ -4289,7 +4289,7 @@ mod placing_retention_tests {
         let root = root.path();
         let from = root.join(".slsk-job-x/One.flac");
         let album_dir = root.join("Album");
-        std::fs::create_dir(from.parent().unwrap()).expect("work dir");
+        std::fs::create_dir(from.parent().expect("part folder")).expect("work dir");
         std::fs::create_dir(&album_dir).expect("album");
         let part_dir = root.join(".slsk-part-x1Y2z3");
         std::fs::create_dir(&part_dir).expect("part dir");
