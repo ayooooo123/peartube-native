@@ -440,6 +440,21 @@ fn unmark_bulk_state(st: &mut State, id: u64) -> Option<(String, bool)> {
 fn tick_state(sh: &Shared, st: &mut State) -> Vec<(String, bool)> {
     let mut hooks = Vec::new();
     st.conns.retain(|(_, conn)| !conn.destroyed());
+    let live: Vec<u64> = st.conns.iter().map(|(id, _)| *id).collect();
+    st.viewer_sent.retain(|id, _| live.contains(id));
+    // Closed bulk connections go with no cap too: every relay is marked bulk now, and each
+    // reconnect would otherwise keep one more (the app's tick returns before this as well).
+    let dead: Vec<u64> = st
+        .bulk
+        .iter()
+        .filter(|b| b.conn.destroyed())
+        .map(|b| b.id)
+        .collect();
+    for id in dead {
+        if let Some(hook) = unmark_bulk_state(st, id) {
+            hooks.push(hook);
+        }
+    }
     let now = sh.clock.now_ms() as i64;
 
     let viewer_written: Vec<(u64, u64)> = st
@@ -470,22 +485,12 @@ fn tick_state(sh: &Shared, st: &mut State) -> Vec<(String, bool)> {
     }
 
     let mut sent = 0u64;
-    let mut dead = Vec::new();
     for bulk in st.bulk.iter_mut() {
-        if bulk.conn.destroyed() {
-            dead.push(bulk.id);
-            continue;
-        }
         let written = bulk.conn.raw_bytes_written();
         if !st.busy.contains_key(&bulk.id) {
             sent += written.saturating_sub(bulk.written);
         }
         bulk.written = written;
-    }
-    for id in dead {
-        if let Some(hook) = unmark_bulk_state(st, id) {
-            hooks.push(hook);
-        }
     }
 
     let tick_budget = if st.viewing {

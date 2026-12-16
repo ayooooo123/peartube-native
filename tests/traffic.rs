@@ -371,6 +371,54 @@ async fn marked_peers_follow_bulk_state() {
     assert!(!gate.info().peers_busy);
 }
 
+/// Every relay is marked bulk, so a gate with no upload cap must still drop a closed bulk
+/// connection: before, each reconnect kept one more and `bulkPeers` grew until shutdown.
+#[tokio::test]
+async fn a_closed_bulk_connection_is_dropped_without_an_upload_cap() {
+    let marks = Arc::new(Mutex::new(Vec::new()));
+    let hook_marks = marks.clone();
+    let gate = TrafficGate::new(Options {
+        upload_mbps: 0.0,
+        auto_tick: false,
+        clock: Arc::new(FakeClock::default()),
+        mark_bulk_peer: Some(Arc::new(move |key: &str, bulk| {
+            hook_marks.lock().unwrap().push((key.to_owned(), bulk));
+        })),
+        is_source_peer: Some(Arc::new(|_: &str| false)),
+        ..Options::default()
+    });
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let first = Arc::new(FakeConn::new(1, Some(unhex(KEY_A)), events.clone()));
+    gate.attach(first.clone());
+    gate.mark_bulk(first.clone());
+
+    // The peer reconnects: the old connection closes and a new one is marked.
+    first.destroyed.store(true, Ordering::Relaxed);
+    let second = Arc::new(FakeConn::new(2, Some(unhex(KEY_A)), events.clone()));
+    gate.attach(second.clone());
+    gate.mark_bulk(second.clone());
+    gate.tick();
+    assert_eq!(
+        gate.info().bulk_peers,
+        1,
+        "only the live connection stays bulk"
+    );
+
+    second.destroyed.store(true, Ordering::Relaxed);
+    gate.tick();
+    assert_eq!(gate.info().bulk_peers, 0);
+    assert_eq!(
+        marks.lock().unwrap().drain(..).collect::<Vec<_>>(),
+        vec![
+            (KEY_A.to_owned(), true),
+            (KEY_A.to_owned(), true),
+            (KEY_A.to_owned(), false)
+        ],
+        "the peer stops being bulk once its last connection closes"
+    );
+    gate.stop();
+}
+
 struct StreamConn {
     mux: Mux,
     raw: AtomicU64,
