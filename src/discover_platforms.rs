@@ -366,6 +366,52 @@ fn has_playable_youtube_url(data: &Value) -> bool {
             .is_some_and(|u| !u.is_empty())
 }
 
+const YT_WEBM_AUDIO_ITAGS: [u64; 3] = [251, 250, 249];
+
+fn has_url(f: &Value) -> bool {
+    f.get("url")
+        .and_then(Value::as_str)
+        .is_some_and(|u| !u.is_empty())
+}
+
+fn indexed_webm(f: &Value) -> bool {
+    has_url(f)
+        && value_as_u64(f.pointer("/indexRange/end")).is_some_and(|end| end > 0)
+        && value_as_u64(f.get("contentLength")).is_some_and(|len| len > 0)
+}
+
+fn is_m4a(f: &Value) -> bool {
+    has_url(f)
+        && (value_as_u64(f.get("itag")) == Some(140)
+            || f.get("mimeType")
+                .and_then(Value::as_str)
+                .is_some_and(|m| m.to_ascii_lowercase().starts_with("audio/mp4")))
+}
+
+/// True when the player response carries an audio stream the YouTube quality builder can
+/// select: an m4a track, or an indexed WebM audio track (itag 251/250/249).
+pub fn has_audio(data: &Value) -> bool {
+    data.pointer("/streamingData/adaptiveFormats")
+        .and_then(Value::as_array)
+        .is_some_and(|formats| {
+            formats.iter().any(|f| {
+                is_m4a(f)
+                    || (indexed_webm(f)
+                        && value_as_u64(f.get("itag"))
+                            .is_some_and(|itag| YT_WEBM_AUDIO_ITAGS.contains(&itag)))
+            })
+        })
+}
+
+/// True when the player response can be watched: a muxed stream with a URL, or an audio
+/// track for the adaptive qualities. An HLS manifest alone does not count.
+pub fn has_watch_stream(data: &Value) -> bool {
+    data.pointer("/streamingData/formats")
+        .and_then(Value::as_array)
+        .is_some_and(|muxed| muxed.iter().any(has_url))
+        || has_audio(data)
+}
+
 pub const DEFAULT_YT_API_BASE: &str = "https://www.youtube.com";
 pub const DEFAULT_ODYSEE_SEARCH_BASE: &str = "https://lighthouse.odysee.tv/search";
 pub const DEFAULT_ODYSEE_API_BASE: &str = "https://api.na-backend.odysee.com/api/v1/proxy";
@@ -857,6 +903,7 @@ async fn try_youtube_player_ladder(
     initial_visitor: &str,
     allow_private: bool,
     require_streams: bool,
+    accept_streams: fn(&Value) -> bool,
     abort_on_bot_check: bool,
 ) -> Result<(Value, String), HttpError> {
     let mut active_visitor = initial_visitor.to_owned();
@@ -995,7 +1042,7 @@ async fn try_youtube_player_ladder(
             last_err = Some(err);
             continue;
         }
-        if require_streams && !has_playable_youtube_url(&data) {
+        if require_streams && !accept_streams(&data) {
             last_err = Some(HttpError::new(
                 502,
                 "No playable stream formats found for this YouTube video",
@@ -1026,13 +1073,34 @@ pub async fn fetch_youtube_innertube_player_with_opts(
     allow_private: bool,
     opts: YoutubePlayerOptions,
 ) -> Result<Value, HttpError> {
+    fetch_youtube_innertube_player_accepting(
+        video_id,
+        api_base,
+        allow_private,
+        opts,
+        has_playable_youtube_url,
+    )
+    .await
+}
+
+/// Like [`fetch_youtube_innertube_player_with_opts`], but with `require_streams` a cached or
+/// fresh player response counts only when `accept_streams` accepts it (for example
+/// [`has_audio`] for audio requests, [`has_watch_stream`] for watch requests). Rejected
+/// responses move the ladder on to the next client.
+pub async fn fetch_youtube_innertube_player_accepting(
+    video_id: &str,
+    api_base: &str,
+    allow_private: bool,
+    opts: YoutubePlayerOptions,
+    accept_streams: fn(&Value) -> bool,
+) -> Result<Value, HttpError> {
     let clean_base = api_base.trim_end_matches('/');
     let cache_key = format!("{clean_base}|{video_id}");
     if !opts.force_refresh {
         let cached = YT_PLAYER_CACHE.lock().ok().and_then(|guard| {
             guard.get(&cache_key).and_then(|entry| {
                 if entry.at.elapsed() < YT_PLAYER_CACHE_TTL
-                    && (!opts.require_streams || has_playable_youtube_url(&entry.data))
+                    && (!opts.require_streams || accept_streams(&entry.data))
                     && (!opts.prefer_seekable || entry.seekable)
                 {
                     Some(entry.data.clone())
@@ -1068,6 +1136,7 @@ pub async fn fetch_youtube_innertube_player_with_opts(
         &initial_visitor,
         allow_private,
         opts.require_streams,
+        accept_streams,
         opts.prefer_seekable,
     )
     .await
@@ -1084,6 +1153,7 @@ pub async fn fetch_youtube_innertube_player_with_opts(
                     &fresh_visitor,
                     allow_private,
                     opts.require_streams,
+                    accept_streams,
                     opts.prefer_seekable,
                 )
                 .await
@@ -3414,6 +3484,149 @@ mod tests {
         .expect("retry should succeed");
         assert_eq!(ok["_ytUserAgent"], YT_VISIONOS_UA);
         assert_eq!(load_yt_visitor(&base), "CgtfreshGood3");
+
+        srv.abort();
+    }
+
+    /// Serves the queued `streamingData` replies to `/youtubei/v1/player` in order (the last
+    /// one repeats) and `{}` to every other path. Returns the base URL, the player call
+    /// count and the server task.
+    async fn serve_player_replies(
+        replies: Vec<Value>,
+    ) -> (
+        String,
+        std::sync::Arc<AtomicU64>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use std::sync::Arc;
+
+        use bytes::Bytes;
+        use http_body_util::Full;
+        use hyper::body::Incoming;
+        use hyper::server::conn::http1;
+        use hyper::service::service_fn;
+        use hyper::{Request, Response, StatusCode};
+        use hyper_util::rt::TokioIo;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let base = format!(
+            "http://127.0.0.1:{}",
+            listener.local_addr().expect("addr").port()
+        );
+        let calls = Arc::new(AtomicU64::new(0));
+        let replies = Arc::new(replies);
+        let calls_srv = Arc::clone(&calls);
+        let srv = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let calls_conn = Arc::clone(&calls_srv);
+                let replies_conn = Arc::clone(&replies);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let body = if req.uri().path() == "/youtubei/v1/player" {
+                            let n = calls_conn.fetch_add(1, Ordering::SeqCst) as usize;
+                            let reply = &replies_conn[n.min(replies_conn.len() - 1)];
+                            json!({ "streamingData": reply })
+                        } else {
+                            json!({})
+                        };
+                        async move {
+                            Ok::<_, std::convert::Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("content-type", "application/json")
+                                    .body(Full::new(Bytes::from(body.to_string())))
+                                    .expect("resp"),
+                            )
+                        }
+                    });
+                    let _ = http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+        (base, calls, srv)
+    }
+
+    /// A seekable player fetch, as the YouTube watch path makes it.
+    async fn seekable_player(
+        base: &str,
+        video_id: &str,
+        accept_streams: fn(&Value) -> bool,
+    ) -> Result<Value, HttpError> {
+        let opts = YoutubePlayerOptions {
+            force_refresh: false,
+            require_streams: true,
+            prefer_seekable: true,
+        };
+        fetch_youtube_innertube_player_accepting(video_id, base, true, opts, accept_streams).await
+    }
+
+    fn first_url<'a>(data: &'a Value, list: &str) -> &'a str {
+        data.pointer(&format!("/streamingData/{list}/0/url"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+    }
+
+    // Vectors from app test/discover-youtube-fallback.test.js ("audio requests skip cached
+    // video and keep trying until an audio quality is available").
+    #[tokio::test]
+    async fn youtube_audio_request_skips_cached_video_until_audio_is_available() {
+        let audio_url = "https://cdn.example/audio.m4a";
+        let video_url = "https://cdn.example/video.mp4";
+        let video = json!({ "formats": [{ "height": 360, "url": video_url }] });
+        let audio = json!({ "adaptiveFormats": [{ "itag": 140, "url": audio_url }] });
+        let webm_url = "https://cdn.example/audio.webm";
+        let incomplete = json!({ "adaptiveFormats": [{ "itag": 251, "url": webm_url }] });
+        let (base, calls, srv) =
+            serve_player_replies(vec![video.clone(), video, incomplete, audio]).await;
+
+        let watch = seekable_player(&base, "audFall1234", has_watch_stream)
+            .await
+            .expect("watch player");
+        assert!(first_url(&watch, "formats").starts_with(video_url));
+
+        let track = seekable_player(&base, "audFall1234", has_audio)
+            .await
+            .expect("audio player");
+        assert_eq!(first_url(&track, "adaptiveFormats"), audio_url);
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+
+        // The audio response is cached now, so a second audio request makes no player call.
+        let again = seekable_player(&base, "audFall1234", has_audio)
+            .await
+            .expect("cached audio player");
+        assert_eq!(first_url(&again, "adaptiveFormats"), audio_url);
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+
+        srv.abort();
+    }
+
+    // Vectors from app test/discover-youtube-fallback.test.js ("YouTube watch skips an
+    // unusable manifest and does not return video for audio-only playback").
+    #[tokio::test]
+    async fn youtube_watch_skips_manifest_only_reply_and_rejects_video_for_audio() {
+        let video_url = "https://cdn.example/video.mp4";
+        let video = json!({ "formats": [{ "height": 360, "url": video_url }] });
+        let manifest = json!({ "hlsManifestUrl": "https://cdn.example/live.m3u8" });
+        let (base, calls, srv) = serve_player_replies(vec![manifest, video]).await;
+
+        let watch = seekable_player(&base, "hlsOnly1234", has_watch_stream)
+            .await
+            .expect("watch player");
+        assert!(first_url(&watch, "formats").starts_with(video_url));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        let err = seekable_player(&base, "hlsOnly1234", has_audio)
+            .await
+            .expect_err("video-only replies must not satisfy an audio request");
+        assert_eq!(err.status(), 502);
+        assert!(
+            err.message().contains("No playable stream formats"),
+            "{}",
+            err.message()
+        );
 
         srv.abort();
     }
