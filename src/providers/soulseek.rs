@@ -546,6 +546,8 @@ struct JobRecord {
     placing: Option<Vec<Placing>>,
     /// The temp folder of the placement that runs.
     part_dir: Option<PartDir>,
+    /// True while a dismissal of this job runs: another one leaves the job to it.
+    dismissing: bool,
 }
 
 impl Job {
@@ -1257,6 +1259,7 @@ impl Provider {
                 saved: false,
                 placing: None,
                 part_dir: None,
+                dismissing: false,
             }),
         });
         {
@@ -2525,20 +2528,34 @@ impl Provider {
             Some("announcing") => Some(Value::Object(job.view(self.now()))),
             Some(_) => {
                 // A job with files not yet placed holds the only full copy: it goes only once the
-                // moves succeed.
-                let placing = job.record.lock().expect("soulseek job").placing.take();
+                // moves succeed. One dismissal runs at a time: one that comes while the moves run
+                // leaves the job to the first. The plan stays on the job until every file is in
+                // place, so a save, the list trim and a second dismissal keep the download folder.
+                let placing = {
+                    let mut record = job.record.lock().expect("soulseek job");
+                    if record.dismissing {
+                        None
+                    } else {
+                        record.dismissing = true;
+                        Some(record.placing.clone())
+                    }
+                };
+                let Some(placing) = placing else {
+                    return Some(Value::Object(job.view(self.now())));
+                };
                 if let Some(mut placing) = placing {
                     let failure = self.placer().finish_placing(&job.work_dir, &mut placing);
+                    let mut record = job.record.lock().expect("soulseek job");
                     if let Some(failure) = failure {
-                        {
-                            let mut record = job.record.lock().expect("soulseek job");
-                            record.placing = Some(placing);
-                            record.error = Some(placing_error(&failure));
-                        }
+                        record.placing = Some(placing);
+                        record.error = Some(placing_error(&failure));
+                        record.dismissing = false;
+                        drop(record);
                         self.save_jobs();
                         self.changed();
                         return Some(Value::Object(job.view(self.now())));
                     }
+                    record.placing = None;
                 }
                 if self.0.durable {
                     let _ = std::fs::remove_dir_all(&job.work_dir);
@@ -3335,6 +3352,7 @@ fn load_persisted_jobs(storage: &str, placer: &Placer<'_>, now: u64) -> Vec<Arc<
                 saved,
                 placing: placing.filter(|_| unplaced.is_some()),
                 part_dir: None,
+                dismissing: false,
             }),
         }));
     }
@@ -3862,6 +3880,85 @@ mod placing_retention_tests {
         );
         assert_eq!(sha_at(&placed), sha(&full));
         second.stop();
+    }
+
+    /// A second dismissal while the first one moves the files leaves the job to the first: it does
+    /// not delete the download folder that holds the only copy, and a save meanwhile keeps the plan.
+    #[tokio::test]
+    async fn a_second_dismissal_while_the_first_moves_the_files_keeps_the_only_copy() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let storage = root.path();
+        let full = track(3);
+        let (pending, pending_dir) = job_fixture(
+            storage,
+            "pending",
+            "failed",
+            0,
+            &[("01 - One.flac", &full)],
+            &[("01 - One.flac", "Artist/Album/01 - One.flac")],
+            None,
+        );
+        write_jobs(storage, &[&pending]);
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let entered_tx = Mutex::new(entered_tx);
+        let release_rx = Mutex::new(release_rx);
+        // Every move fails; the one armed move first waits for the test to release it.
+        let armed = Arc::new(AtomicBool::new(false));
+        let stalled: MoveFile = Arc::new({
+            let armed = armed.clone();
+            move |_from, _to, _part_dir| {
+                if armed.swap(false, Ordering::SeqCst) {
+                    entered_tx
+                        .lock()
+                        .expect("entered")
+                        .send(())
+                        .expect("the test waits for the move");
+                    release_rx
+                        .lock()
+                        .expect("release")
+                        .recv()
+                        .expect("the test releases the move");
+                }
+                Err(std::io::Error::other("disk is full"))
+            }
+        });
+        // The restore tries the moves once and keeps the job with its plan.
+        let provider = plugin(storage, &Arc::default(), &served(&[]), stalled);
+        assert!(provider.get_job("pending").is_some());
+        armed.store(true, Ordering::SeqCst);
+
+        let first = std::thread::spawn({
+            let provider = provider.clone();
+            move || provider.cancel_job("pending")
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the first dismissal moves the file");
+        let second = provider
+            .cancel_job("pending")
+            .expect("the job is still listed");
+        assert_eq!(
+            second["status"], "failed",
+            "a second dismissal leaves the job to the first"
+        );
+        assert!(
+            pending_dir.join("01 - One.flac").exists(),
+            "the only copy stays"
+        );
+        assert!(provider.save_jobs());
+        assert!(
+            saved_jobs(storage)[0]["placing"].is_array(),
+            "a save while the files move keeps the plan"
+        );
+
+        release_tx.send(()).expect("release the move");
+        let kept = first.join().expect("the first dismissal").expect("the job");
+        assert_eq!(kept["status"], "failed", "the failed move keeps the job");
+        assert_eq!(sha_at(&pending_dir.join("01 - One.flac")), sha(&full));
+        assert!(provider.get_job("pending").is_some());
+        assert!(saved_jobs(storage)[0]["placing"].is_array());
+        provider.stop();
     }
 
     #[tokio::test]
