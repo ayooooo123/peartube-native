@@ -717,6 +717,12 @@ pub trait ApiServer<N: crate::node::Node>: Send + Sync {
     fn diagnostics(&self, _extra: Value) -> impl Future<Output = Option<Value>> + Send {
         async { None }
     }
+    /// `peerApi.state.discover.importLegacyFollows(dir)`: merges a legacy store's Discover follows
+    /// into the running store before reclaim deletes that store. `false` (keep the folder) when
+    /// no API runs or the import did not land.
+    fn import_legacy_follows(&self, _dir: &std::path::Path) -> bool {
+        false
+    }
     fn close(&self) -> impl Future<Output = ()> + Send;
 }
 
