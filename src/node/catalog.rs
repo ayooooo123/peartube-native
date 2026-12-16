@@ -199,7 +199,9 @@ impl Catalog {
             .or_else(|| key.strip_prefix("tracker:"))?;
         let hex = rest.get(..64)?;
         (rest.as_bytes().get(64) == Some(&b'/')
-            && hex.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')))
+            && hex
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')))
         .then(|| hex.to_owned())
     }
 
