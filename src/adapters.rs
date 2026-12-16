@@ -956,7 +956,7 @@ impl ApiServerTrait<CoreNode> for LoopbackApi {
             guard.as_ref().map(|running| Arc::clone(&running.api))
         }?;
         Some(
-            api.remove_entries(&node, &body)
+            Box::pin(api.remove_entries(&node, &body))
                 .await
                 .map_err(|error| error.to_string()),
         )

@@ -1843,7 +1843,9 @@ impl<N: Node> Api<N> {
                 .clone()
                 .ok_or_else(|| HttpError::new(503, "Node still starting"))?;
             let body = self.read_body(req.body).await?;
-            return self.remove_entries(&node, &body).await.map(Some);
+            return remove_entries(&node, self.options.mirror.as_deref(), &body)
+                .await
+                .map(Some);
         }
         if path.starts_with("/v1/meta/") {
             return self.meta_route(req, node.as_ref()).await;

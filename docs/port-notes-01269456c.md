@@ -15,7 +15,6 @@ note holds the rest. `PARITY.md` names the app PRs each Rust module absorbs.
 | A legacy store that cannot be read is skipped. | It is quarantined, as before this range. | Kept from earlier Rust changes; stricter than the app. |
 | A revoked device and a pre-append `dry_run` rejection end a write in the app's own way. | Both answer `Err`. | Kept from earlier Rust changes. |
 | A reclaim imports follows from `discover.json` and `discover.enc`. | It imports `discover.json` only. | The port keeps one plaintext `discover.json` and has no `discover.enc`. |
-| A provider job without a note has no `note` key. | `note` is `null`. | The job is a typed struct. |
 | File-system errors carry Node's texts. | They carry the Rust `std::io::Error` texts. | Different runtimes. |
 | The mirror waits for a late library write on its promise. | It polls every 100 ms. | The late write is recorded in `MirrorFiles::landed_file`, which has no waiter. |
 | A Soulseek `placing` entry whose `from` is not text skips that one move. | It drops the whole entry. | The plan is parsed into typed moves. |
@@ -53,3 +52,5 @@ note holds the rest. `PARITY.md` names the app PRs each Rust module absorbs.
 - 2026-12-16: `PEARTUBE_APP=<app at 01269456c> node fixtures/gen/check.mjs`: before the bump, 12 match and 3 differ
   (`http` and `js`: watch results list `peers`, app #899; `identity`: `finalFile` lists `formerFounded`, app #894);
   after it, 15 of 15 match.
+- 2026-12-16: `JS_REF` is app `1dd01d927` (#914), which changes no contract file (`src`, `bin`, `worklet/worker.js`);
+  `check.mjs` at that commit: 15 of 15 match.
