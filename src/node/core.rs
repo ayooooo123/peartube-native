@@ -802,6 +802,56 @@ impl Shared {
     }
 }
 
+/// `ensureOwnerAndClaim`: the founder writes the owner record its view lacks; a device holding this
+/// channel's vault but no writer role sends its claim. The claim is not awaited: it lands only
+/// once this device's view holds the owner record, which can take a peer, and opening the node
+/// (or unlocking the vault) must not wait for one.
+async fn ensure_owner_and_claim(shared: &Shared, channel: &Arc<Channel>) -> Result<(), NodeError> {
+    if shared.closing.load(Ordering::Acquire) || lock(&shared.vault).is_none() {
+        return Ok(());
+    }
+    let primary = channel.primary_key();
+    let founded_here = shared
+        .identity
+        .lock()
+        .await
+        .as_ref()
+        .is_some_and(|identity| identity.founded_key() == primary);
+    if channel.writable()
+        && founded_here
+        && channel.view_get_timeout(b"meta/owner").await.is_none()
+    {
+        let owner = lock(&shared.vault)
+            .as_ref()
+            .map(|vault| vault.owner_public_key.clone());
+        if let Some(owner) = owner {
+            channel
+                .append(json!({ "type": "owner", "owner": owner }))
+                .await?;
+        }
+    }
+    if channel.writable() {
+        return Ok(());
+    }
+    let sig = lock(&shared.vault)
+        .as_ref()
+        .filter(|vault| vault.channel_key == primary)
+        .map(|vault| vault.sign_claim(&primary, &channel.local_key()));
+    if let Some(sig) = sig {
+        eprintln!("channel claim sent");
+        let channel = Arc::clone(channel);
+        tokio::spawn(async move {
+            if let Err(error) = channel
+                .append(json!({ "type": "claim", "sig": sig, "alias": "" }))
+                .await
+            {
+                eprintln!("channel claim failed: {error}");
+            }
+        });
+    }
+    Ok(())
+}
+
 /// `node.append(op)`: the channel write, then the local catalog and the app see it.
 async fn append_op(channel: Arc<Channel>, catalog: Arc<Catalog>, op: Value) -> Result<(), NodeError> {
     channel.append(op.clone()).await?;
@@ -1831,13 +1881,21 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
         .await;
     shared.watch_core_anomalies(channel.auto().bootstrap.core());
     shared.watch_core_anomalies(&channel.auto().local);
+    // `settleChannelFounder`: the active identity's genesis writer founds the channel, also over
+    // an earlier seed's channel (first launch); an older channel whose genesis key is still in the
+    // store must not take the record from the active identity.
+    let genesis = !is_guest && channel.signs_genesis();
     if !is_guest {
         let mut guard = shared.identity.lock().await;
         let identity = guard.as_mut().expect("identity constructed");
-        if !is_guest && channel.writable() && identity.founded_key().is_empty() {
+        let owns_record = identity.founded_key().is_empty()
+            || identity
+                .id_vault()
+                .is_some_and(|vault| vault.channel_key == primary_hex);
+        if genesis && owns_record {
             identity.mark_founded(&primary_hex);
         }
-        if !is_guest && identity.is_dirty() {
+        if identity.is_dirty() {
             let _ = identity.save_identity();
         }
         shared.refresh_from(identity);
@@ -1847,7 +1905,8 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
     let _ = shared.channel.set(channel.clone());
     channel.set_authority(Arc::new(Authority(weak.clone())));
 
-    if !is_guest && target_key.is_none() && channel.local_length() == 0 && channel.writable() {
+    // `founding`: opened as its founder, not by key.
+    if genesis && target_key.is_none() && channel.local_length() == 0 {
         let owner = lock(&shared.vault)
             .as_ref()
             .map(|vault| vault.owner_public_key.clone());
@@ -1878,25 +1937,8 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
     if !is_guest && !channel.has_entries() && !channel.records().await.is_empty() {
         channel.mark_has_entries();
     }
-    let founded_here = !is_guest && {
-        let guard = shared.identity.lock().await;
-        guard
-            .as_ref()
-            .is_some_and(|identity| identity.founded_key() == primary_hex)
-    };
-    if !is_guest
-        && channel.writable()
-        && founded_here
-        && channel.view_get_timeout(b"meta/owner").await.is_none()
-    {
-        let owner = lock(&shared.vault)
-            .as_ref()
-            .map(|vault| vault.owner_public_key.clone());
-        if let Some(owner) = owner {
-            channel
-                .append(json!({ "type": "owner", "owner": owner }))
-                .await?;
-        }
+    if !is_guest {
+        ensure_owner_and_claim(&shared, &channel).await?;
     }
 
     let bootstrap = super::network::bootstrap_list(options.get("bootstrap"));
@@ -2111,10 +2153,8 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
         storage: PathBuf::from(&storage_path),
         wal,
         join: join_opt,
-        has_tracker: options
-            .get("tracker")
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.trim().is_empty()),
+        tracker: tracker_opt.unwrap_or_default(),
+        found: found_opt,
         blind_mirror_account: options.get("blindMirrorAccount").is_some_and(js_truthy),
         account_key: options
             .get("accountKey")
@@ -3733,6 +3773,9 @@ impl Node for CoreNode {
     }
 
     async fn unlock_vault(&self, creds: Value) -> Result<VaultUnlockResult, String> {
+        if self.inner.closing.load(Ordering::Acquire) {
+            return Err("Node closing".to_owned());
+        }
         let res = {
             let mut guard = self.inner.identity.lock().await;
             let identity = guard.as_mut().expect("identity constructed");
@@ -3752,6 +3795,16 @@ impl Node for CoreNode {
         self.inner
             .vault_unlocks
             .send_modify(|count| *count = count.wrapping_add(1));
+        if let Some(channel) = self.inner.channel.get().cloned()
+            && !channel.is_guest()
+        {
+            let shared = Arc::clone(&self.inner);
+            tokio::spawn(async move {
+                if let Err(error) = ensure_owner_and_claim(&shared, &channel).await {
+                    eprintln!("channel owner/claim failed: {error}");
+                }
+            });
+        }
         Ok(res)
     }
 
@@ -4304,6 +4357,195 @@ fn api_meta(meta: super::api::PutMeta) -> BlobPutMeta {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Offline node options on `dir`, merged with `extra`.
+    fn offline(dir: &std::path::Path, extra: Value) -> Value {
+        let mut options = json!({ "storage": dir, "bootstrap": ["127.0.0.1:9"], "worklet": true });
+        if let (Value::Object(options), Value::Object(extra)) = (&mut options, extra) {
+            options.extend(extra);
+        }
+        options
+    }
+
+    fn announce_op(id: &str) -> Value {
+        json!({
+            "type": "announce", "id": id, "title": id, "size": 1,
+            "sha256": "33".repeat(32), "blobs": "22".repeat(32),
+            "blob": { "blockOffset": 0, "blockLength": 1, "byteOffset": 0, "byteLength": 1 }
+        })
+    }
+
+    /// `watch(positionMs)` in app `test/new-channel-after-first-launch.test.js`.
+    fn watch(position_ms: u64) -> Value {
+        json!({
+            "key": "imdb:tt0894001",
+            "id": "imdb:tt0894001",
+            "positionMs": position_ms,
+            "durationMs": 600_000,
+            "updatedAt": 1_700_000_000_000u64 + position_ms,
+        })
+    }
+
+    /// App #894 (`test/new-channel-after-first-launch.test.js`): "Create channel" after a first
+    /// launch opens the phrase's channel as its genesis writer, founds the account too, records
+    /// `founded` with the first launch's channel in `formerFounded`, and the next start still
+    /// writes to both.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_channel_created_after_the_first_launch_is_founded_with_its_account() {
+        use std::time::Duration;
+        const PHRASE: &str =
+            "legal winner thank year wave sausage worth useful legal winner thank yellow";
+        const WATCH_KEY: &str = "watch:imdb:tt0894001";
+        let channel_key = crate::mnemonic::derive_identity(PHRASE)
+            .expect("derive")
+            .channel_key
+            .clone();
+        let dir = tempfile::tempdir().unwrap();
+
+        let first = create_node(offline(dir.path(), json!({}))).await.unwrap();
+        let first_channel = first.status().await.channel;
+        assert_ne!(first_channel, channel_key);
+        first.close().await.unwrap();
+
+        let created = create_node(offline(
+            dir.path(),
+            json!({ "tracker": channel_key, "mnemonic": PHRASE, "found": true }),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(
+            created.status().await.writer,
+            channel_key,
+            "Create opens the channel as its genesis writer"
+        );
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            created.claim_with_mnemonic(PHRASE, "Phone"),
+        )
+        .await
+        .expect("the device claim took over 10 s")
+        .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            created.account_put(WATCH_KEY, watch(1_000)),
+        )
+        .await
+        .expect("the account write took over 10 s")
+        .expect("this device founded the account, so it indexes its own write");
+        created.close().await.unwrap();
+
+        let saved: Value = serde_json::from_slice(
+            &std::fs::read(dir.path().join("identity.json")).expect("identity.json"),
+        )
+        .unwrap();
+        assert_eq!(saved["founded"], channel_key.as_str());
+        assert_eq!(saved["formerFounded"], json!([first_channel]));
+
+        let next = create_node(offline(dir.path(), json!({ "tracker": channel_key })))
+            .await
+            .unwrap();
+        assert_eq!(
+            next.status().await.writer,
+            channel_key,
+            "the next start opens it as its genesis writer again"
+        );
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            next.account_put(WATCH_KEY, watch(2_000)),
+        )
+        .await
+        .expect("the next account write took over 10 s")
+        .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            next.append(announce_op("yt:newchannel1:s01e01")),
+        )
+        .await
+        .expect("the next write took over 10 s")
+        .unwrap();
+        next.close().await.unwrap();
+    }
+
+    /// `unclaimableFollower` in app `test/channel-unclaimable-append.test.js`: another identity
+    /// follows that channel as its own. The first directory keeps the owner's store.
+    async fn unclaimable_follower() -> (Arc<CoreNode>, [tempfile::TempDir; 2]) {
+        let owner_dir = tempfile::tempdir().unwrap();
+        let owner = create_node(offline(owner_dir.path(), json!({}))).await.unwrap();
+        let channel_key = owner.status().await.channel;
+        owner.close().await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let node = create_node(offline(dir.path(), json!({ "tracker": channel_key })))
+            .await
+            .unwrap();
+        assert!(!node.status().await.writable);
+        (node, [owner_dir, dir])
+    }
+
+    /// App #871: only the acquirer's admission wait is bounded; a plain write from a device that
+    /// can neither write nor claim keeps waiting for a grant instead of ending silently.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unclaimable_plain_write_keeps_waiting_for_a_grant() {
+        use std::time::Duration;
+        let (node, _dirs) = unclaimable_follower().await;
+        let waiting = tokio::time::timeout(
+            Duration::from_secs(8),
+            node.append(announce_op("yt:unclaimable01:s01e01")),
+        )
+        .await;
+        assert!(
+            waiting.is_err(),
+            "an unadmitted write must keep waiting, it ended as {waiting:?}"
+        );
+        node.close().await.unwrap();
+    }
+
+    /// App #892 (`test/channel-unclaimable-append.test.js`): a bounded write to a channel the
+    /// device can neither write nor claim fails as CHANNEL_NOT_WRITABLE once no grant arrives.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unclaimable_bounded_write_ends_as_not_writable() {
+        use std::time::Duration;
+        let (node, _dirs) = unclaimable_follower().await;
+        let bounded = tokio::time::timeout(
+            Duration::from_secs(3),
+            node.append_within(
+                announce_op("yt:unclaimable02:s01e01"),
+                Duration::from_millis(500),
+            ),
+        )
+        .await
+        .expect("the bounded write ends");
+        let Err(crate::node::admission::AppendError::NotWritable(not_writable)) = bounded else {
+            panic!("the bounded write ended as {bounded:?}");
+        };
+        assert_eq!(not_writable.code(), crate::node::admission::CHANNEL_NOT_WRITABLE);
+        node.close().await.unwrap();
+    }
+
+    /// App #832 (`test/account-shutdown.test.js`): once close starts, a late vault unlock and an
+    /// account write end with "Node closing" and change nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_closing_node_refuses_late_unlocks_and_account_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = create_node(offline(dir.path(), json!({ "masterSeed": "33".repeat(32) })))
+            .await
+            .unwrap();
+        node.setup_vault(json!({ "passphrase": "vault-pass", "iterations": 10_000 }))
+            .await
+            .unwrap();
+        node.lock_vault().await;
+        node.close().await.unwrap();
+        let unlocked = node
+            .unlock_vault(json!({ "passphrase": "vault-pass" }))
+            .await
+            .map(|_| ());
+        assert_eq!(unlocked, Err("Node closing".to_owned()));
+        let put = node
+            .account_put("watch:imdb:tt0832001", watch(20_000))
+            .await
+            .map(|_| ());
+        assert_eq!(put, Err("Node closing".to_owned()));
+        assert!(node.vault_status().await.locked, "the vault stays locked");
+    }
 
     #[tokio::test]
     async fn primary_catalog_cache_tracks_applied_heads() {

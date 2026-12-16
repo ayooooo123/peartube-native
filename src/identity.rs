@@ -124,6 +124,9 @@ pub struct Identity<C: Channel> {
     current_seed_hex: String,
     vault: Option<Vault>,
     founded_key: String,
+    /// Channels this device founded before `founded_key` replaced them, in the order they were
+    /// replaced; same-store migration still imports their items.
+    former_founded: Vec<String>,
     guest: bool,
     dirty: bool,
 }
@@ -147,6 +150,7 @@ pub struct SeedSwitch {
     vault_file: Option<Vec<u8>>,
     seed_hex: String,
     founded: String,
+    former_founded: Vec<String>,
 }
 
 impl SeedSwitch {
@@ -299,6 +303,14 @@ fn validate_persisted_identity(value: &Value) -> bool {
             return false;
         }
     }
+    if let Some(former) = map.get("formerFounded") {
+        let Value::Array(keys) = former else {
+            return false;
+        };
+        if !keys.iter().all(|key| key.as_str().is_some_and(is_lower_hex64)) {
+            return false;
+        }
+    }
     if let Some(keys) = map.get("accessKeys") {
         let Value::Object(keys) = keys else {
             return false;
@@ -314,6 +326,11 @@ fn validate_persisted_identity(value: &Value) -> bool {
         }
     }
     true
+}
+
+/// `HEX64.test(key)`: lowercase only, as a saved key is written.
+fn is_lower_hex64(key: &str) -> bool {
+    key.len() == 64 && key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn load_access_map(target: &mut Map<String, Value>, entries: Option<&Value>) {
@@ -433,6 +450,18 @@ impl<C: Channel> Identity<C> {
                 _ => String::new(),
             },
         };
+        let mut former_founded: Vec<String> = Vec::new();
+        for key in saved
+            .get("formerFounded")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            if !former_founded.iter().any(|seen| seen == key) {
+                former_founded.push(key.to_owned());
+            }
+        }
 
         let option_seed = ctx.master_seed.filter(|seed| !seed.is_empty());
         let option_phrase = ctx.mnemonic.filter(|phrase| !phrase.is_empty());
@@ -517,6 +546,7 @@ impl<C: Channel> Identity<C> {
             current_seed_hex,
             vault,
             founded_key,
+            former_founded,
             guest: ctx.guest,
             dirty,
         })
@@ -556,12 +586,22 @@ impl<C: Channel> Identity<C> {
         &self.founded_key
     }
 
-    /// `markFounded`.
+    /// `formerFoundedKeys()`.
+    pub fn former_founded_keys(&self) -> &[String] {
+        &self.former_founded
+    }
+
+    /// `markFounded`: the key it replaces joins the former founded keys.
     pub fn mark_founded(&mut self, key: &str) {
-        if self.founded_key != key {
-            self.founded_key = key.to_owned();
-            self.dirty = true;
+        if self.founded_key == key {
+            return;
         }
+        let previous = std::mem::replace(&mut self.founded_key, key.to_owned());
+        if !previous.is_empty() && !self.former_founded.contains(&previous) {
+            self.former_founded.push(previous);
+        }
+        self.former_founded.retain(|former| former != key);
+        self.dirty = true;
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -601,6 +641,15 @@ impl<C: Channel> Identity<C> {
             Value::String(master_seed.to_owned()),
         );
         payload.insert("founded".to_owned(), Value::String(founded.to_owned()));
+        payload.insert(
+            "formerFounded".to_owned(),
+            Value::Array(
+                self.former_founded
+                    .iter()
+                    .map(|key| Value::String(key.clone()))
+                    .collect(),
+            ),
+        );
         payload.insert("accessKeys".to_owned(), Value::Object(access_keys.clone()));
         let mut text = serde_json::to_string_pretty(&Value::Object(payload))
             .map_err(|e| IdentityError::new(e.to_string()))?;
@@ -977,6 +1026,7 @@ impl<C: Channel> Identity<C> {
             vault_file: None,
             seed_hex: self.current_seed_hex.clone(),
             founded: self.founded_key.clone(),
+            former_founded: self.former_founded.clone(),
         };
         snapshot.identity_file = read_if_present(&snapshot.identity_path)?;
         snapshot.vault_file = read_if_present(&snapshot.vault_path)?;
@@ -991,6 +1041,7 @@ impl<C: Channel> Identity<C> {
             failed.zeroize();
         }
         self.founded_key = std::mem::take(&mut snapshot.founded);
+        self.former_founded = std::mem::take(&mut snapshot.former_founded);
         self.current_seed_hex.zeroize();
         self.current_seed_hex.clear();
         if self.vault_mgr.is_locked() {
@@ -1202,6 +1253,72 @@ mod tests {
                 Poll::Ready(value) => return value,
                 Poll::Pending => std::thread::yield_now(),
             }
+        }
+    }
+
+    /// App #894 (`test/new-channel-after-first-launch.test.js`): "Create channel" after a first
+    /// launch founds the phrase's channel; identity.json then names it `founded` and keeps the
+    /// first launch's channel in `formerFounded`, which the next start reads back.
+    #[test]
+    fn a_replaced_founded_channel_stays_in_former_founded() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let first_launch = "11".repeat(32);
+        let created = crate::mnemonic::derive_identity(
+            "legal winner thank year wave sausage worth useful legal winner thank yellow",
+        )
+        .expect("derive")
+        .channel_key
+        .clone();
+        let read = || -> Value {
+            serde_json::from_slice(&std::fs::read(dir.path().join("identity.json")).expect("read"))
+                .expect("identity.json")
+        };
+        {
+            let mut identity = Identity::new(context(dir.path())).expect("identity");
+            identity.mark_founded(&first_launch);
+            identity.save_identity().expect("save");
+            identity.mark_founded(&created);
+            identity.save_identity().expect("save");
+        }
+        let saved = read();
+        assert_eq!(saved["founded"], created.as_str());
+        assert_eq!(saved["formerFounded"], json!([first_launch]));
+
+        // The next start reads the list back; founding the first channel again swaps them.
+        let mut identity = Identity::new(context(dir.path())).expect("reopen");
+        identity.mark_founded(&first_launch);
+        identity.save_identity().expect("save");
+        let saved = read();
+        assert_eq!(saved["founded"], first_launch.as_str());
+        assert_eq!(saved["formerFounded"], json!([created]));
+    }
+
+    /// App #894: a `formerFounded` that is not a list of channel keys stops the start, as a
+    /// malformed `founded` does, and its bytes are kept aside.
+    #[test]
+    fn a_malformed_former_founded_list_refuses_the_start() {
+        for former in [json!("11".repeat(32)), json!(["XYZ"]), json!(["AB".repeat(32)])] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            {
+                let mut identity = Identity::new(context(dir.path())).expect("identity");
+                identity.mark_founded(&"22".repeat(32));
+                identity.save_identity().expect("save");
+            }
+            let file = dir.path().join("identity.json");
+            let mut saved: Value =
+                serde_json::from_slice(&std::fs::read(&file).expect("read")).expect("json");
+            saved["formerFounded"] = former.clone();
+            let bytes = serde_json::to_vec(&saved).expect("encode");
+            std::fs::write(&file, &bytes).expect("write");
+            assert!(
+                Identity::new(context(dir.path())).is_err(),
+                "formerFounded {former} must refuse the start"
+            );
+            let kept = std::fs::read_dir(dir.path())
+                .expect("read dir")
+                .filter_map(Result::ok)
+                .any(|entry| std::fs::read(entry.path()).is_ok_and(|kept| kept == bytes));
+            assert!(kept, "the malformed bytes stay on disk");
         }
     }
 
