@@ -43,7 +43,7 @@ use super::staging::{
     ALBUM_PIN, Cancelled, Place, PlaceAndScan, PlaceError, Scan, format_album_dir, free_path,
     free_paths, is_release_id, note_mirrored, placed_here, safe_segment, split_ext,
 };
-use crate::acquire::RandomSource;
+use crate::acquire::{OsRandom, RandomSource};
 use crate::app_settings::{js_string, js_string_or_empty, js_truthy};
 use crate::identify::js_num;
 use crate::protocol::{MAX_TITLE, is_id, is_media_file, js_trim, truncate_utf16, utf16_len};
@@ -170,7 +170,6 @@ fn resolve(path: &Path) -> PathBuf {
 /// What placements in the import folder `root` use.
 struct Placer<'a> {
     root: &'a Path,
-    random: &'a dyn RandomSource,
     move_file: &'a MoveFile,
 }
 
@@ -185,9 +184,10 @@ impl Placer<'_> {
             use std::os::unix::fs::DirBuilderExt;
             builder.mode(0o700);
         }
+        // `mkdtempSync` and `randomUUID` of the OS, not the provider's job ids: a placement must
+        // not use up a job id.
         let dir = loop {
-            let suffix: String = self
-                .random
+            let suffix: String = OsRandom
                 .uuid_v4()
                 .chars()
                 .filter(char::is_ascii_alphanumeric)
@@ -200,7 +200,7 @@ impl Placer<'_> {
                 Err(error) => return Err(error),
             }
         };
-        let token = self.random.uuid_v4();
+        let token = OsRandom.uuid_v4();
         std::fs::write(dir.join(PART_OWNER), &token)?;
         Ok(PartDir {
             dir: dir.to_string_lossy().into_owned(),
@@ -725,7 +725,6 @@ impl Provider {
         let restored = if durable {
             let placer = Placer {
                 root: Path::new(&staging_root),
-                random: options.random.as_ref(),
                 move_file: &options.move_file,
             };
             load_persisted_jobs(&options.storage, &placer, (options.now_ms)())
@@ -785,7 +784,6 @@ impl Provider {
     fn placer(&self) -> Placer<'_> {
         Placer {
             root: Path::new(&self.0.staging_root),
-            random: self.0.random.as_ref(),
             move_file: &self.0.move_file,
         }
     }
@@ -3378,7 +3376,6 @@ fn natural_order(a: &str, b: &str) -> std::cmp::Ordering {
 #[cfg(test)]
 mod persisted_jobs_tests {
     use super::*;
-    use crate::acquire::OsRandom;
 
     const NOW: u64 = 1_700_000_000_000;
 
@@ -3387,7 +3384,6 @@ mod persisted_jobs_tests {
         let move_file = default_move_file();
         let placer = Placer {
             root: Path::new(storage),
-            random: &OsRandom,
             move_file: &move_file,
         };
         load_persisted_jobs(storage, &placer, NOW)

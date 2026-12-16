@@ -26,7 +26,7 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use super::staging::save_jobs::{
-    Counted, JOBS_KEPT, JOBS_MOST, Job, JobRecord, PlaceFile, SavedFile, fail_save, finish_save,
+    Counted, JOBS_KEPT, JOBS_MOST, Job, JobRecord, NoteKey, PlaceFile, SavedFile, fail_save, finish_save,
     place_files, remove_scratch, skipped_note,
 };
 use super::staging::{Cancelled, Place, PlaceAndScan, Scan, safe_segment, split_ext};
@@ -682,6 +682,7 @@ impl Provider {
                 error: None,
                 skipped: Vec::new(),
                 note: None,
+                note_key: NoteKey::Initial,
                 progress_at: now,
                 done: None,
             }),

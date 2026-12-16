@@ -56,6 +56,8 @@ pub(crate) struct JobRecord {
     /// Files that could not be saved or imported while the rest were: `{ track, title, error }`.
     pub skipped: Vec<Value>,
     pub note: Option<String>,
+    /// Where `note` stands among the job's keys (`delete job.note`, then a later `job.note = …`).
+    pub note_key: NoteKey,
     pub progress_at: u64,
     /// The size and the sha256 of each file the import added, once the import has answered.
     pub done: Option<(u64, Vec<Value>)>,
@@ -99,16 +101,31 @@ impl Job {
         out.insert("total".into(), json!(record.total));
         out.insert("error".into(), json!(record.error));
         out.insert("skipped".into(), json!(record.skipped));
-        out.insert("note".into(), json!(record.note));
+        if record.note_key == NoteKey::Initial {
+            out.insert("note".into(), json!(record.note));
+        }
         if let Some((size, sha256s)) = &record.done {
             out.insert("size".into(), json!(size));
             out.insert("sha256s".into(), json!(sha256s));
+        }
+        if record.note_key == NoteKey::Readded {
+            out.insert("note".into(), json!(record.note));
         }
         let idle = matches!(record.status, "queued" | "transferring")
             .then(|| now.saturating_sub(record.progress_at));
         out.insert("idleMs".into(), json!(idle));
         out
     }
+}
+
+/// The place of `note` among a job's keys: the app deletes the key when an answered import leaves
+/// nothing to say, and a later note is added after `size` and `sha256s`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum NoteKey {
+    #[default]
+    Initial,
+    Deleted,
+    Readded,
 }
 
 /// `job.note` for the `skipped` files: "2 of 9 tracks not saved: …" (`skippedNote`).
@@ -257,7 +274,15 @@ fn show(record: &mut JobRecord, left: usize, counted: &Counted) {
             counted.count, counted.noun
         ));
     }
-    record.note = (!notes.is_empty()).then(|| truncate_utf16(&notes.join(" "), 600));
+    if notes.is_empty() {
+        record.note = None;
+        record.note_key = NoteKey::Deleted;
+    } else {
+        record.note = Some(truncate_utf16(&notes.join(" "), 600));
+        if record.note_key == NoteKey::Deleted {
+            record.note_key = NoteKey::Readded;
+        }
+    }
     (record.status, record.phase) = if left > 0 {
         ("announcing", "importing")
     } else {
