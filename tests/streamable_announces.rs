@@ -800,7 +800,7 @@ fn catalog_search_never_probes_or_marks_local_zero_size_kept_blob() {
             })],
         );
 
-        let catalog = Catalog::new(channel.clone(), sources, blobs.clone(), None, None);
+        let catalog = Catalog::new(channel.clone(), sources, blobs.clone(), None, None, false);
 
         // Also append the zero-byte kept-blob announce directly into the primary channel so it
         // reaches Catalog::collect's raw probe and emit loops even outside catalog-cache.json.
@@ -1470,6 +1470,7 @@ async fn sources_live_full_and_incremental_refresh_filter_unstreamable() {
         trap_blobs,
         None,
         None,
+        false,
     );
 
     let bad_followed_key =
