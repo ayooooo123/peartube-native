@@ -1074,7 +1074,9 @@ impl AccountSync {
             }
         };
         if cancelled() {
-            let _ = bee.close().await;
+            if let Err(err) = bee.close().await {
+                eprintln!("closing the account bee of a cancelled open failed: {err}");
+            }
             account_wakeup.destroy();
             store.close().await;
             if let Some(mut v) = id_vault.take() {
@@ -1119,7 +1121,9 @@ impl AccountSync {
         // The lock's or the close's cleanup waits behind this open, but the swarm can already be
         // gone.
         if cancelled() {
-            let _ = bee.close().await;
+            if let Err(err) = bee.close().await {
+                eprintln!("closing the account bee of a cancelled open failed: {err}");
+            }
             account_wakeup.destroy();
             store.close().await;
             return Ok(());
