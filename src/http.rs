@@ -1843,9 +1843,7 @@ impl<N: Node> Api<N> {
                 .clone()
                 .ok_or_else(|| HttpError::new(503, "Node still starting"))?;
             let body = self.read_body(req.body).await?;
-            return remove_entries(&*node, self.options.mirror.as_deref(), &body)
-                .await
-                .map(Some);
+            return self.remove_entries(&node, &body).await.map(Some);
         }
         if path.starts_with("/v1/meta/") {
             return self.meta_route(req, node.as_ref()).await;
@@ -2346,7 +2344,9 @@ impl<N: Node> Api<N> {
     /// `POST /v1/entries/remove` and the worker's `remove`: the module's `remove_entries` with
     /// this API's mirror. A removal tells the event stream.
     pub async fn remove_entries(&self, node: &N, body: &Value) -> Result<Value, HttpError> {
-        let res = remove_entries(node, self.options.mirror.as_deref(), body).await?;
+        // Boxed: the removal future holds the node's search and remove futures; inline it would
+        // grow the route future of every request past a worker thread's stack.
+        let res = Box::pin(remove_entries(node, self.options.mirror.as_deref(), body)).await?;
         broadcast(&self.sse, "update");
         Ok(res)
     }
