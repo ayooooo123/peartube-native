@@ -4688,6 +4688,9 @@ where
             window_bytes,
         }) = slot.take()
         {
+            // JS `suspend()`: a request whose key is still resolving gets 503, also when another
+            // owner keeps the server alive past `try_unwrap`.
+            server.set_suspended(true);
             // Drop `ServerStreams` first so `Arc::try_unwrap` closes the listener and all sockets.
             lock(&self.inner.streams).take();
             match Arc::try_unwrap(server) {
