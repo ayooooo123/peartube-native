@@ -30,7 +30,8 @@ use crate::discover_platforms::{
     DEFAULT_ODYSEE_API_BASE, DEFAULT_ODYSEE_SITE, DEFAULT_YT_API_BASE, DirectVideoResolution,
     PlatformCreator, YT_ANDROID_UA, YoutubePlayerOptions, acquire_id_for,
     extract_chapters_from_description, extract_youtube_video_id, fetch_odysee_channel_page,
-    fetch_peertube_channel_page, fetch_youtube_innertube_player_with_opts, fetch_youtube_next_meta,
+    fetch_peertube_channel_page, fetch_youtube_innertube_player_accepting,
+    fetch_youtube_innertube_player_with_opts, fetch_youtube_next_meta, has_audio, has_watch_stream,
     parse_iso_ms, parse_peertube_channel_path, parse_peertube_video_path, resolve_odysee_creator,
     resolve_odysee_video, resolve_peertube_creator, resolve_peertube_video,
 };
@@ -3251,8 +3252,13 @@ impl DiscoverVideo {
         let video_id = extract_youtube_video_id(raw_url)
             .ok_or_else(|| HttpError::new(400, "Could not find a YouTube video ID in that link"))?;
         let register_thumb = |u: &str| ops.register_thumb(u);
+        let accept_streams: fn(&Value) -> bool = if audio_only || quality == "audio" {
+            has_audio
+        } else {
+            has_watch_stream
+        };
         let (player_res, mut next_meta) = tokio::join!(
-            fetch_youtube_innertube_player_with_opts(
+            fetch_youtube_innertube_player_accepting(
                 &video_id,
                 &self.config.youtube_api_base,
                 self.config.allow_private_urls,
@@ -3260,7 +3266,8 @@ impl DiscoverVideo {
                     force_refresh: false,
                     require_streams: true,
                     prefer_seekable: true,
-                }
+                },
+                accept_streams
             ),
             fetch_youtube_next_meta(
                 &video_id,
@@ -7141,6 +7148,83 @@ mod tests {
             "HLS stream must register as hls-ts, not http"
         );
         assert!(meta.hls);
+
+        srv.abort();
+    }
+
+    // Vectors from app test/discover-youtube-fallback.test.js ("audio requests skip cached
+    // video and keep trying until an audio quality is available").
+    #[tokio::test]
+    async fn youtube_audio_watch_skips_cached_video_until_audio_is_available() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let base = format!(
+            "http://127.0.0.1:{}",
+            listener.local_addr().expect("addr").port()
+        );
+        let audio_url = format!("{base}/audio.m4a");
+        let video = json!({ "formats": [{ "height": 360, "url": format!("{base}/video.mp4") }] });
+        let audio = json!({ "adaptiveFormats": [{ "itag": 140, "url": audio_url }] });
+        let webm_url = format!("{base}/audio.webm");
+        let incomplete = json!({ "adaptiveFormats": [{ "itag": 251, "url": webm_url }] });
+        let replies = Arc::new(Mutex::new(VecDeque::from([
+            video.clone(),
+            video,
+            incomplete,
+            audio,
+        ])));
+        let replies_srv = Arc::clone(&replies);
+        let srv = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let replies_conn = Arc::clone(&replies_srv);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let body = if req.uri().path() == "/youtubei/v1/player" {
+                            let reply = replies_conn.lock().expect("lock").pop_front();
+                            json!({ "streamingData": reply })
+                        } else {
+                            json!({})
+                        };
+                        async move {
+                            Ok::<_, std::convert::Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("content-type", "application/json")
+                                    .body(Full::new(Bytes::from(body.to_string())))
+                                    .expect("resp"),
+                            )
+                        }
+                    });
+                    let _ = http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        let mut cfg = DiscoverVideoConfig::new(true);
+        cfg.youtube_api_base = base;
+        let dv = DiscoverVideo::new(cfg);
+        let url = "https://www.youtube.com/watch?v=audFall1234";
+
+        let watch = dv
+            .watch(json!({ "url": url }), &DummyOps)
+            .await
+            .expect("watch");
+        assert_eq!(watch["selectedQuality"], "360p");
+
+        let track = dv
+            .watch(json!({ "url": url, "audioOnly": true }), &DummyOps)
+            .await
+            .expect("audio-only watch");
+        assert_eq!(track["selectedQuality"], "audio");
+        assert_eq!(track["directUrl"], audio_url);
+
+        let again = dv
+            .watch(json!({ "url": url, "quality": "audio" }), &DummyOps)
+            .await
+            .expect("audio quality watch");
+        assert_eq!(again["directUrl"], audio_url);
+        assert!(replies.lock().expect("lock").is_empty());
 
         srv.abort();
     }
