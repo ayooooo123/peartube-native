@@ -569,7 +569,9 @@ impl Backend {
         let deadline = std::time::Instant::now() + crate::app::SHUTDOWN_TIMEOUT;
         self.suspension
             .release_with_timeout(crate::app::SHUTDOWN_TIMEOUT);
-        let _ = self.ingress.send(Ingress::Shutdown);
+        if self.ingress.send(Ingress::Shutdown).is_err() {
+            eprintln!("backend: the ingress task ended before shutdown");
+        }
         if let Some(handle) = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             let done = self.done.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -635,12 +637,17 @@ async fn frontdoor<N, A>(
     while let Some(step) = ingress.recv().await {
         let bytes = match step {
             Ingress::Bytes(bytes) => bytes,
+            // The loop has ended once its receiver is gone; there is nothing left to forward.
             Ingress::Barrier(reached) => {
-                let _ = to_loop.send(Command::Barrier(reached));
+                if to_loop.send(Command::Barrier(reached)).is_err() {
+                    return;
+                }
                 continue;
             }
             Ingress::Shutdown => {
-                let _ = to_loop.send(Command::Shutdown);
+                if to_loop.send(Command::Shutdown).is_err() {
+                    return;
+                }
                 continue;
             }
         };

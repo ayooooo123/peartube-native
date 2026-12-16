@@ -1473,7 +1473,9 @@ impl Network {
                             if live(&network).is_none() {
                                 return;
                             }
-                            let _ = swarm.flush().await;
+                            if let Err(err) = swarm.flush().await {
+                                eprintln!("lookup round: the swarm flush failed: {err}");
+                            }
                             if let Some(network) = live(&network) {
                                 network.settle_round(&key, round);
                             }

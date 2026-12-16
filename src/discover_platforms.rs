@@ -3265,9 +3265,12 @@ mod tests {
                             )
                         }
                     });
-                    let _ = http1::Builder::new()
+                    if let Err(err) = http1::Builder::new()
                         .serve_connection(TokioIo::new(stream), svc)
-                        .await;
+                        .await
+                    {
+                        eprintln!("player test server connection: {err}");
+                    }
                 });
             }
         });

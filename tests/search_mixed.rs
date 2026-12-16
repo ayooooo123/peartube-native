@@ -214,7 +214,9 @@ fn js_relay_answers_a_rust_searcher() {
     );
     stop();
     runtime.block_on(tv.close()).expect("close");
-    let _ = std::fs::remove_dir_all(&tv_storage);
+    if let Err(err) = std::fs::remove_dir_all(&tv_storage) {
+        eprintln!("removing the TV storage failed: {err}");
+    }
 
     // A file the relay gets after a search that missed it shows up when the same search is
     // asked again.

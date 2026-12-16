@@ -552,7 +552,8 @@ impl Inner {
         let id = receiver_id.to_owned();
         let settle = done.clone();
         tokio::spawn(async move {
-            let _ = settle.await;
+            // Its caller reads the outcome; this task only waits for it to settle.
+            settle.map(drop).await;
             let mut opening = lock(&inner.opening);
             if opening.get(&id).is_some_and(|kept| kept.serial == serial) {
                 opening.remove(&id);
@@ -575,7 +576,8 @@ impl Inner {
         // The older one has lost to this one: it closes its channel once its open or command
         // settles.
         if let Some(older) = older {
-            let _ = older.await;
+            // The older attempt's caller reads its outcome; it only has to settle first.
+            older.map(drop).await;
         }
         if mine != self.attempt.load(Ordering::Acquire) {
             return Err(cast_error("A newer cast or stop replaced this one"));

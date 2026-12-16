@@ -137,7 +137,7 @@ mod tests {
             tokio::spawn(async move {
                 holds
                     .open_unheld(DISC, async {
-                        let _ = finished.await;
+                        finished.await.expect("the test finishes the open");
                     })
                     .await
                     .1
@@ -153,7 +153,7 @@ mod tests {
                 .is_err(),
             "the hold waits for the open in flight"
         );
-        let _ = finish.send(());
+        finish.send(()).expect("the open still waits");
         let unheld = open.await.expect("open task");
         assert!(!unheld, "an open that finished under a hold must not serve");
         let held = hold.await;

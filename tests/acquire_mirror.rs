@@ -588,14 +588,18 @@ struct Held {
 
 impl Held {
     fn release(&self) {
-        if let Some(settle) = self.settle.lock().unwrap().take() {
-            let _ = settle.send(true);
+        if let Some(settle) = self.settle.lock().unwrap().take()
+            && settle.send(true).is_err()
+        {
+            eprintln!("the held write was dropped before it landed");
         }
     }
 
     fn fail(&self) {
-        if let Some(settle) = self.settle.lock().unwrap().take() {
-            let _ = settle.send(false);
+        if let Some(settle) = self.settle.lock().unwrap().take()
+            && settle.send(false).is_err()
+        {
+            eprintln!("the held write was dropped before it failed");
         }
     }
 
@@ -737,7 +741,9 @@ impl Gate {
     fn settle(&self, key: &str, how: Settle) {
         let pending = self.pending.lock().unwrap().remove(key);
         let tx = pending.unwrap_or_else(|| panic!("{key} runs: {}", self.calls().join(", ")));
-        let _ = tx.send(how);
+        if tx.send(how).is_err() {
+            eprintln!("{key} was dropped before the test settled it");
+        }
     }
 }
 
@@ -929,7 +935,9 @@ impl Node for FakeNode {
         let stall = self.stall.lock().unwrap().clone();
         let next_put = stall.and_then(|stall| stall.next_put.lock().unwrap().take());
         if let Some(gate) = next_put {
-            let _ = gate.await;
+            if gate.await.is_err() {
+                eprintln!("the stall gate was dropped without a stop");
+            }
             return Err(AcquireError::Message("the process stopped".to_owned()));
         }
         let gate = self.gate.lock().unwrap().clone();
@@ -4385,7 +4393,9 @@ mod write_stall {
 
     /// One import, whose outcome a caller that polls does not need: the folder may be busy.
     async fn scan(host: &Host) {
-        let _ = host.run("watch-dir", Value::Null).await;
+        if let Err(err) = host.run("watch-dir", Value::Null).await {
+            eprintln!("watch-dir scan: {err:?}");
+        }
     }
 
     fn slsk_files(album: &str, tracks: &[&str]) -> Value {
@@ -4593,7 +4603,9 @@ mod write_stall {
             ["01 - One.flac"],
             "and no second copy was placed"
         );
-        let _ = stop.send(());
+        if stop.send(()).is_err() {
+            eprintln!("the stopped host had already ended");
+        }
         stopped_host.close().await;
         host.close().await;
     }
@@ -5657,7 +5669,9 @@ mod write_stall {
         if let Some(release) = release_id {
             payload["releaseId"] = json!(release);
         }
-        let _ = first.mirror_provider("soulseek", payload).await;
+        if let Err(err) = first.mirror_provider("soulseek", payload).await {
+            eprintln!("the first mirror ended with {err:?}");
+        }
         first.close().await;
         let saved: Value = serde_json::from_str(&text(&bench.jobs_file())).unwrap();
         let entry = saved["jobs"]

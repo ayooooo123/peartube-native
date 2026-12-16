@@ -83,8 +83,10 @@ async fn remove_deletes_the_staged_copy_of_the_removed_item_and_keeps_the_others
 
     let (tx, lines) = unbounded_channel::<Value>();
     let backend = Backend::spawn(json!({ "apiPort": 0 }), move |line| {
-        if let Ok(value) = serde_json::from_str::<Value>(line.trim()) {
-            let _ = tx.send(value);
+        if let Ok(value) = serde_json::from_str::<Value>(line.trim())
+            && tx.send(value).is_err()
+        {
+            eprintln!("a backend line arrived after the test stopped reading");
         }
     })
     .expect("spawn backend");

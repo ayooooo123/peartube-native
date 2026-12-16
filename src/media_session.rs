@@ -35,6 +35,14 @@ fn suspended_error() -> bare_rpc::RemoteError {
     bare_rpc::RemoteError::with_code(MEDIA_SUSPENDED_MESSAGE, MEDIA_SUSPENDED, 0)
 }
 
+/// Ends a read with `err`. A reader that has already gone cannot receive it, so a failed
+/// send is only logged.
+async fn abort_read(out: bare_rpc::OutgoingStream, err: bare_rpc::RemoteError) {
+    if let Err(send_err) = out.abort(err).await {
+        eprintln!("media read: the stream could not be ended: {send_err}");
+    }
+}
+
 /// Resolves once the manager suspends; the watch `Ref` it waits with is not `Send`, so it never
 /// lives past this future.
 async fn until_suspended(suspended: &mut tokio::sync::watch::Receiver<bool>) {
@@ -492,13 +500,11 @@ impl MediaSessionManager {
     ) {
         let mut suspended = self.suspended.subscribe();
         if *suspended.borrow_and_update() {
-            let _ = out.abort(suspended_error()).await;
+            abort_read(out, suspended_error()).await;
             return;
         }
         let Some(rec) = lock(&self.sessions).get(&req.handle).cloned() else {
-            let _ = out
-                .abort(bare_rpc::RemoteError::new("Unknown media handle"))
-                .await;
+            abort_read(out, bare_rpc::RemoteError::new("Unknown media handle")).await;
             return;
         };
 
@@ -563,7 +569,7 @@ impl MediaSessionManager {
             biased;
             () = until_suspended(&mut suspended) => {
                 bag.destroy("media suspended");
-                let _ = out.abort(suspended_error()).await;
+                abort_read(out, suspended_error()).await;
                 return;
             }
             _ = cancel.cancelled() => {
@@ -581,7 +587,7 @@ impl MediaSessionManager {
             Ok(s) => s,
             Err(err) => {
                 bag.destroy("open failed");
-                let _ = out.abort(bare_rpc::RemoteError::new(err.to_string())).await;
+                abort_read(out, bare_rpc::RemoteError::new(err.to_string())).await;
                 return;
             }
         };
@@ -592,7 +598,7 @@ impl MediaSessionManager {
                 biased;
                 () = until_suspended(&mut suspended) => {
                     bag.destroy("media suspended");
-                    let _ = out.abort(suspended_error()).await;
+                    abort_read(out, suspended_error()).await;
                     return;
                 }
                 _ = cancel.cancelled() => {
@@ -615,7 +621,7 @@ impl MediaSessionManager {
                 Err(err) => {
                     bag.destroy("read failed");
                     if !out.is_closed() && !cancel.is_cancelled() {
-                        let _ = out.abort(bare_rpc::RemoteError::new(err.to_string())).await;
+                        abort_read(out, bare_rpc::RemoteError::new(err.to_string())).await;
                     }
                     return;
                 }
