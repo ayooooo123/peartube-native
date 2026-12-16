@@ -1140,10 +1140,7 @@ impl ScopedReplication {
         let Ok(session) = opened else {
             return;
         };
-        if !unheld
-            || self.closing.load(Ordering::Acquire)
-            || mux.is_destroyed()
-            || !req.is_wanted()
+        if !unheld || self.closing.load(Ordering::Acquire) || mux.is_destroyed() || !req.is_wanted()
         {
             session.close();
             return;

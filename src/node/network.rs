@@ -3303,7 +3303,11 @@ mod tests {
         let mut announced = HashSet::new();
         demand.want(&[lan_token_of(2)], 1_000_000);
         demand.want(&[lan_token_of(3)], 1_000_000);
-        assert_eq!(demand.arm(1_000_000), Some(0), "the first wanted file goes at once");
+        assert_eq!(
+            demand.arm(1_000_000),
+            Some(0),
+            "the first wanted file goes at once"
+        );
         let (key, evict) = demand
             .next(1_000_000, &announced, Vec::new(), held)
             .expect("a wanted whole copy");
@@ -3324,7 +3328,11 @@ mod tests {
         announced.insert(key);
         demand.landed(key, true);
         demand.timer = false;
-        assert_eq!(demand.arm(1_000_000 + LAN_GAP_MS), None, "nothing else waits");
+        assert_eq!(
+            demand.arm(1_000_000 + LAN_GAP_MS),
+            None,
+            "nothing else waits"
+        );
     }
 
     /// App `test/lan-wanted.test.js` ("a relay announces a file a LAN peer asked for before the
@@ -3342,7 +3350,11 @@ mod tests {
             "nothing to announce before the cache hydrates"
         );
         demand.timer = false;
-        assert_eq!(demand.arm(1_000_200), Some(0), "the start wakes the waiting token");
+        assert_eq!(
+            demand.arm(1_000_200),
+            Some(0),
+            "the start wakes the waiting token"
+        );
         assert_eq!(
             demand.next(1_000_200, &announced, Vec::new(), || vec![film]),
             Some((film, None)),
@@ -3360,7 +3372,7 @@ mod tests {
         demand.want(&[lan_token_of(1), lan_token_of(2)], now);
         let (key, _) = demand
             .next(now, &announced, vec![[2; 32]], || vec![[1; 32]])
-            .unwrap();
+            .expect("a wanted file to announce");
         assert_eq!(key, [2; 32], "an owned file goes first");
         announced.insert(key);
         demand.landed(key, true);
@@ -3369,9 +3381,13 @@ mod tests {
             demand.want(&[lan_token_of(n)], now);
             let (key, evict) = demand
                 .next(now, &announced, Vec::new(), || vec![[n; 32]])
-                .unwrap();
+                .expect("a wanted file to announce");
             if n == 10 + LAN_SLOTS as u8 - 1 {
-                assert_eq!(evict, Some([2; 32]), "the oldest LAN announcement makes room");
+                assert_eq!(
+                    evict,
+                    Some([2; 32]),
+                    "the oldest LAN announcement makes room"
+                );
                 announced.remove(&[2; 32]);
             } else {
                 assert_eq!(evict, None);
@@ -3382,7 +3398,10 @@ mod tests {
         assert_eq!(demand.announced.len(), LAN_SLOTS);
         // The cached copy of [1; 32] waited behind the owned file; its token expires.
         now += LAN_DEMAND_TTL_MS + 1;
-        assert_eq!(demand.next(now, &announced, Vec::new(), || vec![[1; 32]]), None);
+        assert_eq!(
+            demand.next(now, &announced, Vec::new(), || vec![[1; 32]]),
+            None
+        );
         assert!(demand.tokens.is_empty());
     }
 
@@ -3409,7 +3428,10 @@ mod tests {
         let round = rounds.start(BLOB, TOPIC, []);
         rounds.end(&BLOB);
         rounds.settle(&BLOB, round, []);
-        assert!(rounds.verdict(&BLOB).is_none(), "a dropped lookup never settles");
+        assert!(
+            rounds.verdict(&BLOB).is_none(),
+            "a dropped lookup never settles"
+        );
     }
 
     /// A node announces only what it published: the title being watched is looked up, so the DHT
