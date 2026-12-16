@@ -128,7 +128,7 @@ pub fn move_into_place(
 }
 
 /// The move a provider uses unless its options name another.
-fn default_move_file() -> MoveFile {
+pub(crate) fn default_move_file() -> MoveFile {
     Arc::new(|from, to, part_dir| {
         move_into_place(from, to, part_dir, &|from, to| std::fs::rename(from, to))
     })
@@ -2748,6 +2748,11 @@ impl Provider {
                 })
                 .collect()
         };
+        #[cfg(test)]
+        if REFUSE_PLAN_SAVES.get() && snapshot.iter().any(|job| job.placing.is_some()) {
+            eprintln!("soulseek jobs save failed: no space left on device");
+            return false;
+        }
         let path = Path::new(&self.0.storage).join(JOBS_FILENAME);
         let payload = PersistedJobs {
             version: 1,
@@ -3389,6 +3394,12 @@ fn natural_order(a: &str, b: &str) -> std::cmp::Ordering {
 }
 
 #[cfg(test)]
+thread_local! {
+    /// Tests: each save of a job list that holds a placement plan fails on this thread, as on a full disk.
+    static REFUSE_PLAN_SAVES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
 mod persisted_jobs_tests {
     use super::*;
 
@@ -3464,6 +3475,1224 @@ mod persisted_jobs_tests {
             dir.path().join(JOBS_FILENAME).exists(),
             "a valid snapshot stays in place"
         );
+    }
+}
+
+// soulseek-placing-retention.test.js: a job with a pending `placing` holds the only full copy of its tracks in its
+// download folder. Neither the seven-day expiry, the job-list trim, nor a dismissal may delete that folder; all still
+// clean up finished jobs. A placement never puts one file over another, and a copy that stops part way is only in the
+// placement's own temp folder.
+#[cfg(test)]
+mod placing_retention_tests {
+    use std::collections::VecDeque;
+
+    use super::client::{ClientFuture, ClientState};
+    use super::rank::PeerFile;
+    use super::*;
+    use crate::acquire::OsRandom;
+    use crate::providers::staging::MIRRORED_LIST;
+
+    const NOW: u64 = 1_700_000_000_000;
+    const DAY: u64 = 24 * 60 * 60 * 1000;
+
+    fn track(seed: u8) -> Vec<u8> {
+        let mut bytes = b"fLaC".to_vec();
+        bytes.resize(4 + 64 * 1024, seed);
+        bytes
+    }
+
+    fn sha(bytes: &[u8]) -> String {
+        format!("{:x}", Sha256::digest(bytes))
+    }
+
+    fn sha_at(path: &Path) -> String {
+        assert!(path.exists(), "{} is there", path.display());
+        sha(&std::fs::read(path).expect("read"))
+    }
+
+    /// The names in `dir`, sorted.
+    fn names(dir: &Path) -> Vec<String> {
+        let mut out: Vec<String> = std::fs::read_dir(dir)
+            .expect("read dir")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    fn part_dirs(staging: &Path) -> Vec<String> {
+        names(staging)
+            .into_iter()
+            .filter(|name| name.starts_with(PART_DIR_PREFIX))
+            .collect()
+    }
+
+    /// A file of another program, under the name that the copy of an earlier version wrote its part copy to.
+    fn named_part(dir: &Path, name: &str) -> PathBuf {
+        dir.join(format!(".{name}.slsk-part"))
+    }
+
+    /// `A (2).flac` to `A (<last>).flac`: the numbered names that `free_path` gives after `A.flac`.
+    fn numbered(dir: &Path, stem: &str, last: u32) -> Vec<PathBuf> {
+        (2..=last)
+            .map(|n| dir.join(format!("{stem} ({n}).flac")))
+            .collect()
+    }
+
+    /// A rename that cannot move a file out of a download folder, as between two file systems.
+    fn cross_device_rename(from: &Path, to: &Path) -> std::io::Result<()> {
+        if from.to_string_lossy().contains(".slsk-job-") {
+            return Err(std::io::Error::other("cross-device link not permitted"));
+        }
+        std::fs::rename(from, to)
+    }
+
+    /// The bytes each peer file name gives, one entry per download; any other file gives `track(9)`.
+    type Served = Arc<Mutex<HashMap<String, VecDeque<Vec<u8>>>>>;
+
+    fn served(entries: &[(&str, &[&Vec<u8>])]) -> Served {
+        Arc::new(Mutex::new(
+            entries
+                .iter()
+                .map(|(name, data)| {
+                    let queue = data.iter().map(|bytes| (*bytes).clone()).collect();
+                    (format!("Music\\Artist - Album\\{name}"), queue)
+                })
+                .collect(),
+        ))
+    }
+
+    struct ServingClient(Served);
+
+    impl Client for ServingClient {
+        fn state(&self) -> ClientState {
+            ClientState {
+                connected: true,
+                logged_in: true,
+                listen_port: 0,
+            }
+        }
+
+        fn login<'a>(
+            &'a self,
+            _host: &'a str,
+            _port: u16,
+            _user: &'a str,
+            _pass: &'a str,
+        ) -> ClientFuture<'a, bool> {
+            Box::pin(async { Ok(true) })
+        }
+
+        fn search<'a>(&'a self, _query: &'a str, _wait_ms: u64) -> ClientFuture<'a, Vec<PeerFile>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn browse<'a>(
+            &'a self,
+            _user: &'a str,
+            _timeout_ms: u64,
+        ) -> ClientFuture<'a, Vec<PeerFile>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn download<'a>(
+            &'a self,
+            _user: &'a str,
+            filename: &'a str,
+            dest: &'a Path,
+            _cancel: Arc<AtomicBool>,
+            _progress: ProgressFn,
+        ) -> ClientFuture<'a, u64> {
+            let data = self
+                .0
+                .lock()
+                .expect("served")
+                .get_mut(filename)
+                .and_then(VecDeque::pop_front)
+                .unwrap_or_else(|| track(9));
+            let dest = dest.to_path_buf();
+            Box::pin(async move {
+                std::fs::write(&dest, &data).map_err(|error| error.to_string())?;
+                Ok(data.len() as u64)
+            })
+        }
+
+        fn close(&self) {}
+    }
+
+    struct ServingBackend(Served);
+
+    impl Backend for ServingBackend {
+        fn client(&self, _setup: ClientSetup) -> Arc<dyn Client> {
+            Arc::new(ServingClient(self.0.clone()))
+        }
+    }
+
+    /// `fail`: moves out of the pending job's download folder fail, as on a full disk. `stop`: the process stops
+    /// before the next move.
+    #[derive(Default)]
+    struct Moves {
+        fail: AtomicBool,
+        stop: AtomicBool,
+    }
+
+    fn rename_move() -> MoveFile {
+        Arc::new(|from, to, _part_dir| std::fs::rename(from, to))
+    }
+
+    /// A durable provider over `storage`; `inner` is the move that runs when neither of `moves` applies.
+    fn plugin(storage: &Path, moves: &Arc<Moves>, served: &Served, inner: MoveFile) -> Provider {
+        let mut options = Options::new(
+            storage.to_string_lossy(),
+            Some(Arc::new(ServingBackend(served.clone()))),
+            Arc::new(OsRandom),
+            Arc::new(|| NOW),
+        );
+        options.user = "tester".into();
+        options.pass = "secret".into();
+        options.durable = true;
+        let moves = moves.clone();
+        options.move_file = Arc::new(move |from, to, part_dir| {
+            if moves.stop.load(Ordering::SeqCst) {
+                return Err(std::io::Error::other("the process stopped"));
+            }
+            if moves.fail.load(Ordering::SeqCst)
+                && from.to_string_lossy().contains(".slsk-job-pending")
+            {
+                return Err(std::io::Error::other("disk is full"));
+            }
+            inner(from, to, part_dir)
+        });
+        Provider::new(options)
+    }
+
+    fn plain(storage: &Path) -> Provider {
+        plugin(storage, &Arc::default(), &served(&[]), rename_move())
+    }
+
+    fn failing_moves(storage: &Path) -> Provider {
+        let moves = Arc::new(Moves::default());
+        moves.fail.store(true, Ordering::SeqCst);
+        plugin(storage, &moves, &served(&[]), rename_move())
+    }
+
+    /// Writes one job's download folder: `files` are the names and bytes left in it. Answers the saved entry and
+    /// the folder.
+    fn job_fixture(
+        storage: &Path,
+        id: &str,
+        status: &str,
+        age_ms: u64,
+        files: &[(&str, &[u8])],
+        placing: &[(&str, &str)],
+        part_dir: Option<(&Path, &str)>,
+    ) -> (Value, PathBuf) {
+        let work_dir = storage.join(format!(".slsk-job-{id}"));
+        std::fs::create_dir_all(&work_dir).expect("work dir");
+        for (name, bytes) in files {
+            std::fs::write(work_dir.join(name), bytes).expect("download");
+        }
+        let at = NOW - age_ms;
+        let mut entry = json!({
+            "id": id,
+            "request": {
+                "username": "peer", "caller_id": "", "release": null, "title": format!("Artist - {id}"),
+                "track": null
+            },
+            "items": [{ "base": "01 - One.flac", "filename": format!("Music\\{id}\\01 - One.flac"), "size": 4 }],
+            "completed_files": [],
+            "status": status,
+            "created": at,
+            "updated": at,
+            "bytes": 4,
+            "total": 4,
+            "file": "",
+            "file_index": 0,
+            "error": if status == "failed" { json!("earlier failure") } else { Value::Null },
+            "note": null
+        });
+        if !placing.is_empty() {
+            entry["saved"] = json!(true);
+            entry["placing"] = placing
+                .iter()
+                .map(|(from, to)| json!({ "from": from, "to": to }))
+                .collect();
+        }
+        if let Some((dir, token)) = part_dir {
+            entry["part_dir"] = json!({ "dir": dir.to_string_lossy(), "token": token });
+        }
+        (entry, work_dir)
+    }
+
+    fn write_jobs(storage: &Path, entries: &[&Value]) {
+        std::fs::write(
+            storage.join(JOBS_FILENAME),
+            json!({ "version": 1, "jobs": entries }).to_string(),
+        )
+        .expect("jobs file");
+    }
+
+    fn saved_jobs(storage: &Path) -> Vec<Value> {
+        let text = std::fs::read_to_string(storage.join(JOBS_FILENAME)).expect("jobs file");
+        serde_json::from_str::<Value>(&text).expect("json")["jobs"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// The sha256 of every track in each album folder of the import folder, sorted.
+    fn staged_shas(storage: &Path) -> Vec<String> {
+        let root = storage.join("staging");
+        let mut out = Vec::new();
+        for album in names(&root) {
+            let dir = root.join(&album);
+            if !dir.is_dir() {
+                continue;
+            }
+            for name in names(&dir)
+                .into_iter()
+                .filter(|name| name.ends_with(".flac"))
+            {
+                out.push(sha_at(&dir.join(name)));
+            }
+        }
+        out.sort();
+        out
+    }
+
+    fn sorted_shas(tracks: &[&Vec<u8>]) -> Vec<String> {
+        let mut out: Vec<String> = tracks.iter().map(|bytes| sha(bytes)).collect();
+        out.sort();
+        out
+    }
+
+    fn album_files(names: &[&str]) -> Vec<Value> {
+        names
+            .iter()
+            .map(|name| json!({ "filename": format!("Music\\Artist - Album\\{name}"), "size": track(0).len() }))
+            .collect()
+    }
+
+    async fn mirror_album(provider: &Provider, names: &[&str]) -> Result<Value, SoulseekError> {
+        provider
+            .mirror(
+                &json!({
+                    "username": "peer", "title": "Artist - Album (2024)", "wait": true,
+                    "files": album_files(names)
+                }),
+                None,
+            )
+            .await
+    }
+
+    fn error_of(provider: &Provider, id: &str) -> String {
+        provider
+            .get_job(id)
+            .and_then(|job| job["error"].as_str().map(str::to_owned))
+            .unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn a_dismissal_keeps_a_job_whose_files_are_not_placed_yet_until_the_moves_succeed() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let storage = root.path();
+        let full = track(3);
+        let (pending, pending_dir) = job_fixture(
+            storage,
+            "pending",
+            "failed",
+            0,
+            &[("01 - One.flac", &full)],
+            &[("01 - One.flac", "Artist/Album/01 - One.flac")],
+            None,
+        );
+        let (finished, finished_dir) = job_fixture(
+            storage,
+            "finished",
+            "failed",
+            0,
+            &[("leftover.part", b"x")],
+            &[],
+            None,
+        );
+        write_jobs(storage, &[&pending, &finished]);
+        let moves = Arc::new(Moves::default());
+        moves.fail.store(true, Ordering::SeqCst);
+        let first = plugin(storage, &moves, &served(&[]), rename_move());
+
+        let kept = first.cancel_job("pending").expect("job");
+        assert_eq!(
+            kept["status"], "failed",
+            "the dismissal kept the job that holds the only copy"
+        );
+        let error = kept["error"].as_str().unwrap_or_default();
+        assert!(
+            error.contains("import folder failed: disk is full"),
+            "{error}"
+        );
+        assert!(first.get_job("pending").is_some());
+        assert_eq!(sha_at(&pending_dir.join("01 - One.flac")), sha(&full));
+        assert_eq!(
+            first.cancel_job("finished").expect("job")["status"],
+            "removed",
+            "a finished job is dismissed"
+        );
+        assert!(!finished_dir.exists(), "with its download folder");
+
+        // Once the move works, the dismissal places the file and removes the job.
+        moves.fail.store(false, Ordering::SeqCst);
+        assert_eq!(
+            first.cancel_job("pending").expect("job")["status"],
+            "removed"
+        );
+        let placed = storage.join("staging/Artist/Album/01 - One.flac");
+        assert_eq!(sha_at(&placed), sha(&full), "with every byte");
+        assert!(!pending_dir.exists());
+        first.stop();
+
+        let second = plain(storage);
+        assert!(
+            second.get_job("pending").is_none(),
+            "the dismissal holds across a restart"
+        );
+        assert_eq!(sha_at(&placed), sha(&full));
+        second.stop();
+    }
+
+    #[tokio::test]
+    async fn a_placement_gives_each_file_its_own_name() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let storage = root.path();
+        let [zero, old_one, new_one, new_two, two_one, two_two] =
+            [10, 11, 12, 13, 14, 15].map(track);
+        let served = served(&[
+            ("Zero.flac", &[&zero]),
+            ("One.flac", &[&old_one, &new_one, &two_one]),
+            ("One (2).flac", &[&new_two, &two_two]),
+        ]);
+        let moves = Arc::new(Moves::default());
+        let first = plugin(storage, &moves, &served, rename_move());
+        mirror_album(&first, &["Zero.flac", "One.flac"])
+            .await
+            .expect("first mirror");
+        mirror_album(&first, &["One.flac", "One (2).flac"])
+            .await
+            .expect("second mirror");
+        assert_eq!(
+            staged_shas(storage),
+            sorted_shas(&[&zero, &old_one, &new_one, &new_two]),
+            "every copy kept"
+        );
+
+        // The same album again, and the process stops after the plan is saved, before any file moves.
+        moves.stop.store(true, Ordering::SeqCst);
+        mirror_album(&first, &["One.flac", "One (2).flac"])
+            .await
+            .expect_err("the move stopped");
+        first.stop();
+        let second = plugin(storage, &Arc::default(), &served, rename_move());
+        assert_eq!(
+            staged_shas(storage),
+            sorted_shas(&[&zero, &old_one, &new_one, &new_two, &two_one, &two_two]),
+            "the restart placed both files, each under its own name"
+        );
+        second.stop();
+    }
+
+    #[tokio::test]
+    async fn a_placement_whose_plan_cannot_be_saved_moves_no_file_and_a_restart_keeps_the_download()
+    {
+        let root = tempfile::tempdir().expect("tempdir");
+        let storage = root.path();
+        let (one, two) = (track(70), track(71));
+        let served = served(&[("One.flac", &[&one]), ("Two.flac", &[&two])]);
+        let moved: Arc<Mutex<Vec<PathBuf>>> = Arc::default();
+        let recording: MoveFile = Arc::new({
+            let moved = moved.clone();
+            move |from, to, _part_dir| {
+                moved.lock().expect("moved").push(to.to_path_buf());
+                std::fs::rename(from, to)
+            }
+        });
+        let first = plugin(storage, &Arc::default(), &served, recording);
+        // Each save of the job list that holds a placement plan fails, as on a full disk; every other save works.
+        REFUSE_PLAN_SAVES.set(true);
+        let error = mirror_album(&first, &["One.flac", "Two.flac"])
+            .await
+            .expect_err("the plan was not saved");
+        assert!(
+            error
+                .message
+                .contains("could not be saved, so no file was moved"),
+            "{}",
+            error.message
+        );
+        assert!(moved.lock().expect("moved").is_empty(), "no file moved");
+        // Before any restart: the placement removed its temp folder and its record.
+        assert!(
+            part_dirs(&storage.join("staging")).is_empty(),
+            "the temp folder is gone before a restart"
+        );
+        assert_eq!(
+            saved_jobs(storage)[0]
+                .get("part_dir")
+                .cloned()
+                .unwrap_or(Value::Null),
+            Value::Null,
+            "no temp folder is recorded"
+        );
+        first.stop();
+        REFUSE_PLAN_SAVES.set(false);
+
+        let second = plugin(storage, &Arc::default(), &served, rename_move());
+        let work_dirs: Vec<String> = names(storage)
+            .into_iter()
+            .filter(|name| name.starts_with(".slsk-job-"))
+            .collect();
+        assert_eq!(work_dirs.len(), 1, "the download folder is still there");
+        let work_dir = storage.join(&work_dirs[0]);
+        let kept: Vec<String> = names(&work_dir)
+            .iter()
+            .map(|name| sha_at(&work_dir.join(name)))
+            .collect();
+        for (name, bytes) in [("one", &one), ("two", &two)] {
+            assert!(
+                kept.contains(&sha(bytes)),
+                "the download of {name} keeps its bytes"
+            );
+        }
+        assert!(
+            staged_shas(storage).is_empty(),
+            "no track is in an album folder"
+        );
+        let saved: Vec<Value> = saved_jobs(storage)
+            .iter()
+            .map(|job| {
+                json!([
+                    job["status"],
+                    job.get("saved").cloned().unwrap_or(json!(false)),
+                    job.get("placing").cloned().unwrap_or(Value::Null)
+                ])
+            })
+            .collect();
+        assert_eq!(
+            saved,
+            [json!(["failed", false, null])],
+            "the job is kept as failed, with no plan and not marked as saved"
+        );
+        assert!(
+            part_dirs(&storage.join("staging")).is_empty(),
+            "the temp folder of the placement is gone"
+        );
+        second.stop();
+    }
+
+    #[tokio::test]
+    async fn a_restore_keeps_every_file_it_did_not_put_at_a_planned_name_and_removes_only_its_own_temp_folder()
+     {
+        let root = tempfile::tempdir().expect("tempdir");
+        let storage = root.path();
+        let [one, two, three, four] = [20, 21, 22, 23].map(track);
+        let staging = storage.join("staging");
+        let album_dir = staging.join("Artist/Album");
+        std::fs::create_dir_all(&album_dir).expect("album");
+        // Another file with the same size, a larger file, and a shorter file that holds exactly the start of ours.
+        let same_size = track(30);
+        let mut larger = track(31);
+        larger.extend(std::iter::repeat_n(1u8, 1024));
+        let shorter_prefix = three[..1000].to_vec();
+        std::fs::write(album_dir.join("One.flac"), &same_size).expect("write");
+        std::fs::write(album_dir.join("Two.flac"), &larger).expect("write");
+        std::fs::write(album_dir.join("Three.flac"), &shorter_prefix).expect("write");
+        // Four.flac moved before the stop, so its download folder no longer has it.
+        std::fs::write(album_dir.join("Four.flac"), &four).expect("write");
+        // Files of another program under part-copy names, next to a file that still moves and next to one that
+        // moved.
+        let [foreign_one, foreign_four, foreign_folder] = [40, 41, 42].map(track);
+        std::fs::write(named_part(&album_dir, "One.flac"), &foreign_one).expect("write");
+        std::fs::write(named_part(&album_dir, "Four.flac"), &foreign_four).expect("write");
+        // The temp folder that the job recorded, with its token and a copy that stopped part way. Then two folders
+        // with the same kind of name: one that no job recorded, and one that a job recorded but that holds the files
+        // of another program.
+        let recorded = staging.join(".slsk-part-Ab12Cd");
+        let unrecorded = staging.join(".slsk-part-Zz99Yy");
+        let replaced = staging.join(".slsk-part-Qr34St");
+        for dir in [&recorded, &unrecorded, &replaced] {
+            std::fs::create_dir(dir).expect("part dir");
+        }
+        std::fs::write(recorded.join("owner"), "token-of-the-pending-job").expect("write");
+        std::fs::write(recorded.join("part"), &two[..1000]).expect("write");
+        std::fs::write(unrecorded.join("part"), &foreign_folder).expect("write");
+        std::fs::write(replaced.join("owner"), "another program").expect("write");
+        std::fs::write(replaced.join("part"), &foreign_folder).expect("write");
+        let plan: Vec<(&str, String)> = ["One.flac", "Two.flac", "Three.flac", "Four.flac"]
+            .iter()
+            .map(|name| (*name, format!("Artist/Album/{name}")))
+            .collect();
+        let plan: Vec<(&str, &str)> = plan.iter().map(|(from, to)| (*from, to.as_str())).collect();
+        let (pending, pending_dir) = job_fixture(
+            storage,
+            "pending",
+            "failed",
+            0,
+            &[
+                ("One.flac", &one),
+                ("Two.flac", &two),
+                ("Three.flac", &three),
+            ],
+            &plan,
+            Some((&recorded, "token-of-the-pending-job")),
+        );
+        let (other, _) = job_fixture(
+            storage,
+            "other",
+            "failed",
+            0,
+            &[],
+            &[],
+            Some((&replaced, "token-of-the-other-job")),
+        );
+        write_jobs(storage, &[&pending, &other]);
+
+        let restored = plain(storage);
+        let sha_of = |name: &str| sha_at(&album_dir.join(name));
+        assert_eq!(
+            sha_of("One.flac"),
+            sha(&same_size),
+            "a file with the same size keeps its bytes"
+        );
+        assert_eq!(
+            sha_of("One (2).flac"),
+            sha(&one),
+            "and the download takes a free name"
+        );
+        assert_eq!(
+            sha_of("Two.flac"),
+            sha(&larger),
+            "a larger file keeps its bytes"
+        );
+        assert_eq!(sha_of("Two (2).flac"), sha(&two));
+        assert_eq!(
+            sha_of("Three.flac"),
+            sha(&shorter_prefix),
+            "a shorter file with the same start keeps its bytes"
+        );
+        assert_eq!(sha_of("Three (2).flac"), sha(&three));
+        assert_eq!(
+            sha_of("Four.flac"),
+            sha(&four),
+            "a file moved before the stop stays"
+        );
+        for (name, bytes) in [
+            (".One.flac.slsk-part", &foreign_one),
+            (".Four.flac.slsk-part", &foreign_four),
+        ] {
+            assert_eq!(
+                sha_of(name),
+                sha(bytes),
+                "{name} of another program keeps its bytes"
+            );
+        }
+        assert!(
+            !recorded.exists(),
+            "the temp folder that the job recorded was removed"
+        );
+        for dir in [&unrecorded, &replaced] {
+            assert_eq!(
+                sha_at(&dir.join("part")),
+                sha(&foreign_folder),
+                "{} holds no token of a job, so it keeps its files",
+                dir.display()
+            );
+        }
+        assert_eq!(sha_at(&replaced.join("owner")), sha(b"another program"));
+        assert_eq!(
+            part_dirs(&staging),
+            [".slsk-part-Qr34St", ".slsk-part-Zz99Yy"],
+            "the restore removed the temp folder that it made itself"
+        );
+        assert!(!album_dir.join("Four (2).flac").exists());
+        assert!(
+            !pending_dir.exists(),
+            "every file moved, so the download folder went"
+        );
+        restored.stop();
+    }
+
+    #[tokio::test]
+    async fn the_seven_day_expiry_keeps_a_job_whose_files_are_not_placed_yet_and_still_removes_finished_jobs()
+     {
+        let root = tempfile::tempdir().expect("tempdir");
+        let storage = root.path();
+        let full = track(1);
+        let (pending, pending_dir) = job_fixture(
+            storage,
+            "pending",
+            "failed",
+            8 * DAY,
+            &[("01 - One.flac", &full)],
+            &[("01 - One.flac", "Artist/Album/01 - One.flac")],
+            None,
+        );
+        let (finished, finished_dir) = job_fixture(
+            storage,
+            "finished",
+            "done",
+            8 * DAY,
+            &[("leftover.part", b"x")],
+            &[],
+            None,
+        );
+        write_jobs(storage, &[&pending, &finished]);
+
+        // The first restart cannot move the file: the plan and the only full copy stay.
+        let first = failing_moves(storage);
+        let ids: Vec<Value> = first
+            .list_jobs()
+            .iter()
+            .map(|job| job["jobId"].clone())
+            .collect();
+        assert!(
+            ids.contains(&json!("pending")),
+            "the expiry kept the job that holds the only copy"
+        );
+        assert!(
+            !ids.contains(&json!("finished")),
+            "the expiry removed the finished job"
+        );
+        assert!(!finished_dir.exists(), "and its download folder");
+        let error = error_of(&first, "pending");
+        assert!(
+            error.contains("import folder failed: disk is full"),
+            "{error}"
+        );
+        assert_eq!(
+            sha_at(&pending_dir.join("01 - One.flac")),
+            sha(&full),
+            "the only full copy is kept"
+        );
+        first.stop();
+
+        // The next restart moves it: every byte reaches the import folder.
+        let second = plain(storage);
+        let error = error_of(&second, "pending");
+        assert!(
+            error.contains("closed before the file reached the library"),
+            "{error}"
+        );
+        let placed = storage.join("staging/Artist/Album/01 - One.flac");
+        assert_eq!(
+            sha_at(&placed),
+            sha(&full),
+            "the restart placed the file with every byte"
+        );
+        assert!(
+            !pending_dir.exists(),
+            "and then removed the empty download folder"
+        );
+        second.stop();
+    }
+
+    #[tokio::test]
+    async fn the_job_list_trim_keeps_a_job_whose_files_are_not_placed_yet_and_still_removes_finished_jobs()
+     {
+        let root = tempfile::tempdir().expect("tempdir");
+        let storage = root.path();
+        let full = track(2);
+        // The pending job comes first, so the trim reaches it before any finished job.
+        let (pending, pending_dir) = job_fixture(
+            storage,
+            "pending",
+            "failed",
+            0,
+            &[("01 - One.flac", &full)],
+            &[("01 - One.flac", "Artist/Album/01 - One.flac")],
+            None,
+        );
+        let finished: Vec<(Value, PathBuf)> = (0..50)
+            .map(|i| {
+                job_fixture(
+                    storage,
+                    &format!("finished-{i}"),
+                    "failed",
+                    0,
+                    &[("leftover.part", b"x")],
+                    &[],
+                    None,
+                )
+            })
+            .collect();
+        let mut entries = vec![&pending];
+        entries.extend(finished.iter().map(|(entry, _)| entry));
+        write_jobs(storage, &entries);
+
+        let first = failing_moves(storage);
+        assert_eq!(first.list_jobs().len(), 51);
+        // A new mirror trims the job list.
+        first
+            .mirror(
+                &json!({
+                    "username": "peer", "title": "Artist - New (2024)", "wait": true,
+                    "files": [{ "filename": "Music\\New\\01 - New.flac", "size": 4 }]
+                }),
+                None,
+            )
+            .await
+            .expect("new mirror");
+        let ids: Vec<Value> = first
+            .list_jobs()
+            .iter()
+            .map(|job| job["jobId"].clone())
+            .collect();
+        assert!(
+            ids.contains(&json!("pending")),
+            "the trim kept the job that holds the only copy"
+        );
+        let trimmed: Vec<&(Value, PathBuf)> = finished
+            .iter()
+            .filter(|(entry, _)| !ids.contains(&entry["id"]))
+            .collect();
+        assert!(!trimmed.is_empty(), "the trim removed finished jobs");
+        for (_, dir) in trimmed {
+            assert!(!dir.exists(), "and their download folders");
+        }
+        assert_eq!(
+            sha_at(&pending_dir.join("01 - One.flac")),
+            sha(&full),
+            "the only full copy is kept"
+        );
+        first.stop();
+
+        let second = plain(storage);
+        assert!(
+            second.get_job("pending").is_some(),
+            "the job is still in the saved job list"
+        );
+        let placed = storage.join("staging/Artist/Album/01 - One.flac");
+        assert_eq!(
+            sha_at(&placed),
+            sha(&full),
+            "the restart placed the file with every byte"
+        );
+        second.stop();
+    }
+
+    #[test]
+    fn a_move_between_file_systems_copies_through_its_own_temp_folder_and_never_replaces_a_file() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let root = root.path();
+        let from = root.join(".slsk-job-x/One.flac");
+        let album_dir = root.join("Album");
+        std::fs::create_dir(from.parent().unwrap()).expect("work dir");
+        std::fs::create_dir(&album_dir).expect("album");
+        let part_dir = root.join(".slsk-part-x1Y2z3");
+        std::fs::create_dir(&part_dir).expect("part dir");
+        let [ours, other, held] = [50, 51, 52].map(track);
+        std::fs::write(&from, &ours).expect("write");
+        std::fs::write(named_part(&album_dir, "One.flac"), &other).expect("write");
+        std::fs::write(album_dir.join("Two.flac"), &held).expect("write");
+
+        move_into_place(
+            &from,
+            &album_dir.join("One.flac"),
+            &part_dir,
+            &cross_device_rename,
+        )
+        .expect("moved");
+        assert_eq!(
+            sha_at(&album_dir.join("One.flac")),
+            sha(&ours),
+            "the copy arrived whole"
+        );
+        assert_eq!(
+            sha_at(&named_part(&album_dir, "One.flac")),
+            sha(&other),
+            "a file of another program under the part-copy name keeps its bytes"
+        );
+        assert!(!from.exists(), "the download moved");
+        assert!(names(&part_dir).is_empty(), "and left the temp folder");
+
+        // A file already at the destination stays, and so does the download, with a rename and with a copy.
+        std::fs::write(&from, &ours).expect("write");
+        let two = album_dir.join("Two.flac");
+        let renamed = move_into_place(&from, &two, &part_dir, &|from, to| {
+            std::fs::rename(from, to)
+        });
+        assert_eq!(
+            renamed.expect_err("taken").kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        let copied = move_into_place(&from, &two, &part_dir, &cross_device_rename);
+        assert_eq!(
+            copied.expect_err("taken").kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(
+            sha_at(&two),
+            sha(&held),
+            "the file at the destination keeps its bytes"
+        );
+        assert_eq!(sha_at(&from), sha(&ours), "the download keeps its bytes");
+    }
+
+    #[tokio::test]
+    async fn a_mirror_between_file_systems_copies_through_a_temp_folder_that_it_makes_and_then_removes()
+     {
+        let root = tempfile::tempdir().expect("tempdir");
+        let storage = root.path();
+        let staging = storage.join("staging");
+        let [zero, nine, one, two, other] = [60, 63, 61, 64, 62].map(track);
+        let served = served(&[
+            ("Zero.flac", &[&zero]),
+            ("Nine.flac", &[&nine]),
+            ("One.flac", &[&one]),
+            ("Two.flac", &[&two]),
+        ]);
+        let seen: Arc<Mutex<Vec<(PathBuf, bool)>>> = Arc::default();
+        let crossing: MoveFile = Arc::new({
+            let seen = seen.clone();
+            move |from, to, part_dir| {
+                seen.lock()
+                    .expect("seen")
+                    .push((part_dir.to_path_buf(), part_dir.exists()));
+                move_into_place(from, to, part_dir, &cross_device_rename)
+            }
+        });
+        let first = plugin(storage, &Arc::default(), &served, crossing);
+        mirror_album(&first, &["Zero.flac", "Nine.flac"])
+            .await
+            .expect("first mirror");
+        let album_name = names(&staging)
+            .into_iter()
+            .find(|name| !name.starts_with('.'))
+            .expect("the first file has an album folder");
+        let album_dir = staging.join(album_name);
+        std::fs::write(named_part(&album_dir, "One.flac"), &other).expect("write");
+        mirror_album(&first, &["One.flac", "Two.flac"])
+            .await
+            .expect("second mirror");
+        first.stop();
+
+        let seen = seen.lock().expect("seen").clone();
+        assert_eq!(seen.len(), 4, "each file moved once");
+        for (part_dir, existed) in seen {
+            assert_eq!(
+                part_dir.parent(),
+                Some(staging.as_path()),
+                "in a temp folder of the import folder"
+            );
+            assert!(existed, "that the placement made before the move");
+        }
+        assert!(
+            part_dirs(&staging).is_empty(),
+            "and removed after the moves"
+        );
+        let second = plugin(storage, &Arc::default(), &served, rename_move());
+        let placed: Vec<String> = ["Zero.flac", "Nine.flac", "One.flac", "Two.flac"]
+            .iter()
+            .map(|name| sha_at(&album_dir.join(name)))
+            .collect();
+        assert_eq!(
+            placed,
+            [&zero, &nine, &one, &two].map(|bytes| sha(bytes)),
+            "each copy arrived whole"
+        );
+        assert_eq!(
+            sha_at(&named_part(&album_dir, "One.flac")),
+            sha(&other),
+            "a file of another program under the part-copy name keeps its bytes after a restart"
+        );
+        second.stop();
+    }
+
+    #[test]
+    fn a_free_name_is_not_beside_a_sidecar_of_another_program_at_the_given_name_or_a_numbered_one()
+    {
+        let root = tempfile::tempdir().expect("tempdir");
+        let dir = root.path();
+        std::fs::write(dir.join("A.flac"), "theirs").expect("write");
+        std::fs::write(dir.join("A (2).flac.json"), r#"{"id":"theirs"}"#).expect("write");
+        std::fs::write(dir.join("B.flac.json"), r#"{"id":"theirs"}"#).expect("write");
+        assert_eq!(
+            free_path(dir, "A.flac", &[]).expect("free"),
+            dir.join("A (3).flac")
+        );
+        assert_eq!(
+            free_path(dir, "B.flac", &[]).expect("free"),
+            dir.join("B (2).flac")
+        );
+        assert_eq!(
+            free_path(dir, "C.flac", &[]).expect("free"),
+            dir.join("C.flac")
+        );
+    }
+
+    #[test]
+    fn a_free_name_checks_the_last_numbered_name_too_and_fails_when_every_name_is_taken() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let dir = root.path();
+        let mut up_to_998 = vec![dir.join("A.flac")];
+        up_to_998.extend(numbered(dir, "A", 998));
+        assert_eq!(
+            free_path(dir, "A.flac", &up_to_998).expect("a free last name"),
+            dir.join("A (999).flac")
+        );
+        let mut every = up_to_998.clone();
+        every.push(dir.join("A (999).flac"));
+        let error =
+            free_path(dir, "A.flac", &every).expect_err("a last name the same placement took");
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert!(
+            error.to_string().contains("No free name for “A.flac”"),
+            "{error}"
+        );
+        std::fs::write(dir.join("A (999).flac.json"), r#"{"id":"theirs"}"#).expect("write");
+        let error = free_path(dir, "A.flac", &up_to_998).expect_err("a last name beside a sidecar");
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("A (999).flac.json")).expect("read"),
+            r#"{"id":"theirs"}"#
+        );
+        assert_eq!(names(dir), ["A (999).flac.json"]);
+    }
+
+    /// A file of another program at `One.flac`, and a sidecar of another program at each numbered name: no name is
+    /// free. Answers the check that every one of them is as it was.
+    fn fill_names(album_dir: &Path) -> impl Fn() + use<> {
+        std::fs::create_dir_all(album_dir).expect("album");
+        let theirs = track(50);
+        std::fs::write(album_dir.join("One.flac"), &theirs).expect("write");
+        for path in numbered(album_dir, "One", 999) {
+            std::fs::write(format!("{}.json", path.display()), r#"{"id":"theirs"}"#)
+                .expect("write");
+        }
+        let album_dir = album_dir.to_path_buf();
+        move || {
+            assert_eq!(
+                sha_at(&album_dir.join("One.flac")),
+                sha(&theirs),
+                "their file keeps its bytes"
+            );
+            for path in numbered(&album_dir, "One", 999) {
+                assert!(!path.exists(), "nothing is placed at {}", path.display());
+                assert_eq!(
+                    std::fs::read_to_string(format!("{}.json", path.display())).expect("read"),
+                    r#"{"id":"theirs"}"#
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_restore_and_a_dismissal_with_no_free_name_keep_the_job_and_its_download() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let storage = root.path();
+        let check_theirs = fill_names(&storage.join("staging/Artist/Album"));
+        let ours = track(51);
+        let (pending, pending_dir) = job_fixture(
+            storage,
+            "pending",
+            "failed",
+            0,
+            &[("One.flac", &ours)],
+            &[("One.flac", "Artist/Album/One.flac")],
+            None,
+        );
+        write_jobs(storage, &[&pending]);
+
+        let restored = plain(storage);
+        let error = error_of(&restored, "pending");
+        assert!(error.contains("No free name for “One.flac”"), "{error}");
+        assert_eq!(
+            sha_at(&pending_dir.join("One.flac")),
+            sha(&ours),
+            "the download stays"
+        );
+        let kept = restored.cancel_job("pending").expect("job");
+        assert_eq!(kept["status"], "failed", "the dismissal keeps the job");
+        let error = kept["error"].as_str().unwrap_or_default();
+        assert!(error.contains("No free name"), "{error}");
+        assert_eq!(
+            sha_at(&pending_dir.join("One.flac")),
+            sha(&ours),
+            "and the download"
+        );
+        check_theirs();
+        restored.stop();
+        let plans: Vec<Value> = saved_jobs(storage)
+            .iter()
+            .map(|job| json!([job["id"], job["placing"].as_array().map(Vec::len)]))
+            .collect();
+        assert_eq!(plans, [json!(["pending", 1])], "the plan is still saved");
+    }
+
+    /// On Linux, `Clip.flac` and `clip.flac.json` are two files; on APFS or NTFS, the sidecar of another program
+    /// pairs with `Clip.flac`. A restore and a dismissal compare names in every case and Unicode form.
+    #[tokio::test]
+    async fn a_dismissal_after_a_failed_restore_does_not_place_a_planned_name_beside_a_sidecar_in_another_case()
+     {
+        let root = tempfile::tempdir().expect("tempdir");
+        let storage = root.path();
+        let album_dir = storage.join("staging/Artist/Album");
+        std::fs::create_dir_all(&album_dir).expect("album");
+        std::fs::write(album_dir.join("clip.flac.json"), r#"{"id":"theirs"}"#).expect("write");
+        let ours = track(60);
+        let (pending, _) = job_fixture(
+            storage,
+            "pending",
+            "failed",
+            0,
+            &[("Clip.flac", &ours)],
+            &[("Clip.flac", "Artist/Album/Clip.flac")],
+            None,
+        );
+        write_jobs(storage, &[&pending]);
+        let moves = Arc::new(Moves::default());
+        moves.fail.store(true, Ordering::SeqCst);
+        let restored = plugin(storage, &moves, &served(&[]), rename_move());
+        let error = error_of(&restored, "pending");
+        assert!(
+            error.contains("disk is full"),
+            "the restore moved nothing: {error}"
+        );
+
+        moves.fail.store(false, Ordering::SeqCst);
+        assert_eq!(
+            restored.cancel_job("pending").expect("job")["status"],
+            "removed"
+        );
+        let mut expected = vec![MIRRORED_LIST, "Clip (2).flac", "clip.flac.json"];
+        expected.sort_unstable();
+        assert_eq!(names(&album_dir), expected);
+        assert_eq!(sha_at(&album_dir.join("Clip (2).flac")), sha(&ours));
+        assert_eq!(
+            std::fs::read_to_string(album_dir.join("clip.flac.json")).expect("read"),
+            r#"{"id":"theirs"}"#
+        );
+        let listed: Value = serde_json::from_str(
+            &std::fs::read_to_string(album_dir.join(MIRRORED_LIST)).expect("list"),
+        )
+        .expect("json");
+        assert_eq!(listed, json!(["Clip (2).flac"]));
+        restored.stop();
+    }
+
+    #[tokio::test]
+    async fn a_restore_keeps_each_free_planned_name_a_plan_is_not_reserved_against_itself() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let storage = root.path();
+        let album_dir = storage.join("staging/Artist/Album");
+        let (clip, other) = (track(61), track(62));
+        let (pending, _) = job_fixture(
+            storage,
+            "pending",
+            "failed",
+            0,
+            &[("Clip.flac", &clip), ("Other.flac", &other)],
+            &[
+                ("Clip.flac", "Artist/Album/Clip.flac"),
+                ("Other.flac", "Artist/Album/Other.flac"),
+            ],
+            None,
+        );
+        write_jobs(storage, &[&pending]);
+
+        let restored = plain(storage);
+        assert_eq!(sha_at(&album_dir.join("Clip.flac")), sha(&clip));
+        assert_eq!(sha_at(&album_dir.join("Other.flac")), sha(&other));
+        let mut expected = vec![MIRRORED_LIST, "Clip.flac", "Other.flac"];
+        expected.sort_unstable();
+        assert_eq!(names(&album_dir), expected);
+        restored.stop();
+    }
+
+    #[tokio::test]
+    async fn a_restore_that_renames_a_file_skips_a_name_that_another_file_of_the_plan_holds_in_another_case()
+     {
+        let root = tempfile::tempdir().expect("tempdir");
+        let storage = root.path();
+        let album_dir = storage.join("staging/Artist/Album");
+        std::fs::create_dir_all(&album_dir).expect("album");
+        let theirs = track(63);
+        std::fs::write(album_dir.join("Song.flac"), &theirs).expect("write");
+        let (a, b) = (track(64), track(65));
+        // `a.flac` finds its planned name taken; `b.flac` still holds `song (2).flac` in the plan.
+        let (pending, _) = job_fixture(
+            storage,
+            "pending",
+            "failed",
+            0,
+            &[("a.flac", &a), ("b.flac", &b)],
+            &[
+                ("a.flac", "Artist/Album/Song.flac"),
+                ("b.flac", "Artist/Album/song (2).flac"),
+            ],
+            None,
+        );
+        write_jobs(storage, &[&pending]);
+
+        let restored = plain(storage);
+        assert_eq!(
+            sha_at(&album_dir.join("Song.flac")),
+            sha(&theirs),
+            "their file keeps its bytes"
+        );
+        assert_eq!(sha_at(&album_dir.join("Song (3).flac")), sha(&a));
+        assert_eq!(
+            sha_at(&album_dir.join("song (2).flac")),
+            sha(&b),
+            "the other plan keeps its name"
+        );
+        let mut expected = vec![MIRRORED_LIST, "Song.flac", "Song (3).flac", "song (2).flac"];
+        expected.sort_unstable();
+        assert_eq!(names(&album_dir), expected);
+        restored.stop();
+    }
+
+    #[tokio::test]
+    async fn a_mirror_with_no_free_name_fails_before_it_moves_a_file_and_keeps_every_download() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let storage = root.path();
+        // The mirror names the album folder after the folder on the peer.
+        let album_dir = storage.join("staging/Artist - Album");
+        let check_theirs = fill_names(&album_dir);
+        let (zero, one) = (track(52), track(53));
+        let served = served(&[("Zero.flac", &[&zero]), ("One.flac", &[&one])]);
+        let provider = plugin(storage, &Arc::default(), &served, rename_move());
+        let error = mirror_album(&provider, &["Zero.flac", "One.flac"])
+            .await
+            .expect_err("no free name");
+        assert!(
+            error.message.contains("No free name for “One.flac”"),
+            "{}",
+            error.message
+        );
+        assert_eq!(names(&storage.join("staging")), ["Artist - Album"]);
+        assert!(!album_dir.join("Zero.flac").exists(), "no file moved");
+        check_theirs();
+        let work_dirs: Vec<String> = names(storage)
+            .into_iter()
+            .filter(|name| name.starts_with(".slsk-job-"))
+            .collect();
+        assert_eq!(work_dirs.len(), 1);
+        let work_dir = storage.join(&work_dirs[0]);
+        let mut kept: Vec<String> = names(&work_dir)
+            .iter()
+            .map(|name| sha_at(&work_dir.join(name)))
+            .collect();
+        kept.sort();
+        assert_eq!(
+            kept,
+            sorted_shas(&[&zero, &one]),
+            "both downloads stay in the download folder"
+        );
+        provider.stop();
     }
 }
 

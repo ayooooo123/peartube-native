@@ -990,24 +990,10 @@ impl ApiServerTrait<CoreNode> for LoopbackApi {
         let Some((external, work_jobs, storage_dir)) = running else {
             return 0;
         };
-        let mut freed = external.clear_cache().await;
-        // A save job may still have files in its work folder until it ends: any status other than done, failed or
-        // cancelled is live.
-        let has_live_job = work_jobs.iter().any(|job| {
-            !matches!(
-                job.get("status").and_then(Value::as_str),
-                Some("done" | "failed" | "cancelled")
-            )
-        });
-        if !has_live_job {
-            for name in WORK_PROVIDERS {
-                freed = freed.saturating_add(crate::node::safe_dir_scan::purge_dir_contents_safe(
-                    &storage_dir.join(format!("{name}-work")),
-                    8,
-                ));
-            }
-        }
-        freed
+        external
+            .clear_cache()
+            .await
+            .saturating_add(clear_work_dirs(&storage_dir, &work_jobs))
     }
 
     async fn close(&self) {
@@ -1035,6 +1021,111 @@ impl ApiServerTrait<CoreNode> for LoopbackApi {
             running.acquirer.close();
             running.external.shutdown().await;
         }
+    }
+}
+
+/// Empties the `<name>-work` folders of [`WORK_PROVIDERS`] unless one of `work_jobs` (their save jobs) is live, and
+/// answers the bytes freed. A save job may still have files in its work folder until it ends: any status other than
+/// done, failed or cancelled is live.
+fn clear_work_dirs(storage_dir: &Path, work_jobs: &[Value]) -> u64 {
+    let has_live_job = work_jobs.iter().any(|job| {
+        !matches!(
+            job.get("status").and_then(Value::as_str),
+            Some("done" | "failed" | "cancelled")
+        )
+    });
+    if has_live_job {
+        return 0;
+    }
+    WORK_PROVIDERS.iter().fold(0u64, |freed, name| {
+        freed.saturating_add(crate::node::safe_dir_scan::purge_dir_contents_safe(
+            &storage_dir.join(format!("{name}-work")),
+            8,
+        ))
+    })
+}
+
+#[cfg(test)]
+mod clear_work_dirs_tests {
+    use super::*;
+
+    /// clear-cache-work-dirs.test.js `setup`: a 4096-byte partial in `youtube-work`, and the save jobs of each
+    /// plugin by name, listed for [`WORK_PROVIDERS`] as `list_provider_jobs_of` does.
+    fn clear(provider_jobs: &[(&str, Value)]) -> (tempfile::TempDir, PathBuf, u64) {
+        let storage = tempfile::tempdir().expect("tempdir");
+        let part = storage.path().join("youtube-work/job-1/video.part");
+        std::fs::create_dir_all(part.parent().unwrap()).expect("work dir");
+        std::fs::write(&part, vec![1u8; 4096]).expect("partial");
+        let work_jobs: Vec<Value> = provider_jobs
+            .iter()
+            .filter(|(name, _)| WORK_PROVIDERS.contains(name))
+            .map(|(_, job)| job.clone())
+            .collect();
+        let freed = clear_work_dirs(storage.path(), &work_jobs);
+        (storage, part, freed)
+    }
+
+    #[test]
+    fn clear_cache_keeps_the_work_folders_while_a_save_is_live() {
+        for (name, provider, status) in [
+            ("a YouTube save transfers", "youtube", "transferring"),
+            ("a Rumble save is queued", "rumble", "queued"),
+            ("a SoundCloud save announces", "soundcloud", "announcing"),
+        ] {
+            let (_storage, part, freed) =
+                clear(&[(provider, json!({"jobId": "p", "status": status}))]);
+            assert!(part.exists(), "the partial download stays while {name}");
+            assert_eq!(freed, 0, "{name}");
+        }
+    }
+
+    /// Neither an acquire job nor a Soulseek job writes a work folder; a queued Soulseek job is restored after every
+    /// restart. (Acquire jobs are never listed here: the acquirer is not asked.)
+    #[test]
+    fn clear_cache_empties_the_work_folders_while_only_other_jobs_are_live() {
+        let (_storage, part, freed) = clear(&[
+            ("youtube", json!({"jobId": "y", "status": "done"})),
+            ("rumble", json!({"jobId": "r", "status": "failed"})),
+            ("soundcloud", json!({"jobId": "s", "status": "cancelled"})),
+            ("soulseek", json!({"jobId": "q", "status": "queued"})),
+        ]);
+        assert!(!part.exists(), "the abandoned partial is gone");
+        assert!(freed >= 4096, "{freed}");
+    }
+
+    /// storage-clear-aux.test.js, the work-folder half (the meta, art and torrent caches and the symlink refusal
+    /// are in `tests/storage_clear_cache.rs`): while a provider save runs the work folders stay; once no save is
+    /// live they are emptied; staging is never touched.
+    #[test]
+    fn idle_work_dirs_are_reclaimed_only_once_no_provider_save_runs_and_staging_stays() {
+        let storage = tempfile::tempdir().expect("tempdir");
+        let dir = storage.path();
+        let yt_part = dir.join("youtube-work/abandoned.part");
+        let rumble_part = dir.join("rumble-work/abandoned.ts");
+        let staged = dir.join("staging/user-download.mkv");
+        for (path, len) in [
+            (&yt_part, 32 * 1024),
+            (&rumble_part, 16 * 1024),
+            (&staged, 24 * 1024),
+        ] {
+            std::fs::create_dir_all(path.parent().unwrap()).expect("dir");
+            std::fs::write(path, vec![7u8; len]).expect("file");
+        }
+        let first = clear_work_dirs(dir, &[json!({"jobId": "j1", "status": "transferring"})]);
+        assert_eq!(first, 0);
+        assert!(
+            yt_part.exists(),
+            "active provider save protects youtube-work"
+        );
+        assert!(staged.exists(), "staging file preserved");
+        let second = clear_work_dirs(dir, &[]);
+        assert!(
+            second >= 48 * 1024,
+            "expected idle work dirs reclaimed, got {second}"
+        );
+        assert!(!yt_part.exists(), "idle youtube-work cleared");
+        assert!(!rumble_part.exists(), "idle rumble-work cleared");
+        assert!(staged.exists(), "staging file still preserved");
     }
 }
 

@@ -762,6 +762,8 @@ pub struct SoulseekSettings {
     /// `None` on a host with no Soulseek client: the plugin then reports `unavailable`.
     pub backend: Option<Arc<dyn Backend>>,
     pub random: Arc<dyn RandomSource>,
+    /// `soulseekOpts.moveFile`: moves one saved file into the import folder.
+    pub move_file: soulseek::MoveFile,
 }
 
 impl Default for SoulseekSettings {
@@ -776,6 +778,7 @@ impl Default for SoulseekSettings {
             durable: false,
             backend: None,
             random: Arc::new(OsRandom),
+            move_file: soulseek::default_move_file(),
         }
     }
 }
@@ -1849,6 +1852,7 @@ where
             share: opts.soulseek.share,
             share_max_files: opts.soulseek.share_max_files,
             durable: opts.soulseek.durable,
+            move_file: opts.soulseek.move_file.clone(),
             onchange: opts.onchange.clone(),
             ..soulseek::Options::new(
                 opts.storage.clone(),
