@@ -3286,17 +3286,17 @@ mod tests {
         let film = [4; 32];
         let mut demand = LanDemand::default();
         let announced = HashSet::new();
-        demand.want(&[lan_token_of(4)], 1_000);
-        assert_eq!(demand.arm(1_000), Some(0));
+        demand.want(&[lan_token_of(4)], 1_000_000);
+        assert_eq!(demand.arm(1_000_000), Some(0));
         assert_eq!(
-            demand.next(1_000, &announced, Vec::new(), Vec::new),
+            demand.next(1_000_000, &announced, Vec::new(), Vec::new),
             None,
             "nothing to announce before the cache hydrates"
         );
         demand.timer = false;
-        assert_eq!(demand.arm(1_200), Some(0), "the start wakes the waiting token");
+        assert_eq!(demand.arm(1_000_200), Some(0), "the start wakes the waiting token");
         assert_eq!(
-            demand.next(1_200, &announced, Vec::new(), || vec![film]),
+            demand.next(1_000_200, &announced, Vec::new(), || vec![film]),
             Some((film, None)),
             "the film is announced once the node starts"
         );
