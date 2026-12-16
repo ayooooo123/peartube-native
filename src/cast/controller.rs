@@ -1239,22 +1239,13 @@ mod tests {
             describe_cast_link(&link),
             format!(
                 "watch {}… params=id,title,sha256,source,kind",
-                &"cd".repeat(4)
+                "cd".repeat(4)
             )
         );
-        let parsed = parse_uri(&link).expect("a watch link");
-        assert!(
-            matches!(parsed, ParsedUri::Watch { .. }),
-            "not a watch link: {parsed:?}"
-        );
-        let ParsedUri::Watch {
-            source_key, entry, ..
-        } = parsed
-        else {
-            unreachable!("checked above");
-        };
-        assert_eq!(source_key.as_deref(), Some(channel.as_str()));
-        assert!(!entry.title.is_empty() && title.starts_with(&entry.title));
+        let parsed = serde_json::to_value(parse_uri(&link).expect("a watch link")).expect("json");
+        assert_eq!(parsed["sourceKey"], json!(channel));
+        let cut = parsed["entry"]["title"].as_str().unwrap_or_default();
+        assert!(!cut.is_empty() && title.starts_with(cut));
 
         // A global-search hit: the title gives way before the relay hints do.
         let hints = vec!["12".repeat(32), "34".repeat(32)];
@@ -1272,7 +1263,7 @@ mod tests {
         );
         assert_eq!(
             describe_cast_link(&link),
-            format!("watch {}… params=id,title,peers(2)", &"cd".repeat(4))
+            format!("watch {}… params=id,title,peers(2)", "cd".repeat(4))
         );
         let parsed = serde_json::to_value(parse_uri(&link).expect("a watch link")).expect("json");
         assert_eq!(parsed["peers"], json!(hints));
