@@ -527,10 +527,8 @@ pub enum ParsedUri {
         source_key: Option<String>,
         #[serde(rename = "sourceKind")]
         source_kind: &'static str,
-        /// Keys of peers the link names as holding the file, at most two (`peers=`).
-        // Skipped while empty until the JS_REF bump regenerates `js-reference.json`; the app
-        // always lists `peers`, so integration drops this skip with that fixture.
-        #[serde(skip_serializing_if = "Vec::is_empty")]
+        /// Keys of peers the link names as holding the file, at most two (`peers=`); always
+        /// listed, empty when the link names none.
         peers: Vec<String>,
         entry: ParsedEntry,
     },

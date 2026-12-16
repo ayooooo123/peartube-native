@@ -255,7 +255,7 @@
             "access-control-expose-headers": "content-length, content-range, accept-ranges, content-disposition",
             "cross-origin-resource-policy": "cross-origin"
           },
-          "body": "{\"action\":\"watch\",\"sourceKey\":null,\"sourceKind\":\"channel\",\"entry\":{\"type\":\"announce\",\"id\":\"imdb:tt1234567\",\"title\":\"Film\",\"size\":3,\"sha256\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"blobs\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"blob\":{\"blockOffset\":0,\"blockLength\":1,\"byteOffset\":0,\"byteLength\":3}}}"
+          "body": "{\"action\":\"watch\",\"sourceKey\":null,\"sourceKind\":\"channel\",\"peers\":[],\"entry\":{\"type\":\"announce\",\"id\":\"imdb:tt1234567\",\"title\":\"Film\",\"size\":3,\"sha256\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"blobs\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"blob\":{\"blockOffset\":0,\"blockLength\":1,\"byteOffset\":0,\"byteLength\":3}}}"
         },
         {
           "method": "POST",
