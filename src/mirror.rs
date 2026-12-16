@@ -174,7 +174,9 @@ where
             let (node, op) = (self.node.clone(), op.clone());
             async move { node.append(op).await.map_err(|error| error.to_string()) }
         });
-        let attempt = write.clone().map(|result| result.map_err(AcquireError::Message));
+        let attempt = write
+            .clone()
+            .map(|result| result.map_err(AcquireError::Message));
         match announce_within(attempt, self.announce_timeout).await {
             Ok(()) => {
                 self.changed();

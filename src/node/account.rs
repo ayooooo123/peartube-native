@@ -141,7 +141,11 @@ async fn store_signs_genesis(ns: &Corestore, key_hex: &str) -> Result<bool, Stri
         return Ok(false);
     };
     let discovery = hypercore::crypto::discovery_key(&key);
-    if !ns.storage().has_core(&discovery).map_err(|e| e.to_string())? {
+    if !ns
+        .storage()
+        .has_core(&discovery)
+        .map_err(|e| e.to_string())?
+    {
         return Ok(false);
     }
     let mut opts = StoreGetOptions::key(key);
@@ -1370,9 +1374,7 @@ impl AccountSync {
         value: Value,
         expected_gen: Option<u64>,
     ) -> Result<AccountPutResult, String> {
-        let written = self
-            .write(logical_key, Some(&value), expected_gen)
-            .await?;
+        let written = self.write(logical_key, Some(&value), expected_gen).await?;
         Ok(AccountPutResult {
             key: logical_key.to_owned(),
             slot_key: written.slot_key,

@@ -82,12 +82,7 @@ impl StallGuard {
 
     /// `watch(core, { hex })`: starts the watch of one read at `now`, before its first network
     /// wait.
-    pub(crate) fn watch(
-        self: &Arc<Self>,
-        hex: &str,
-        now: u64,
-        peers: &[StallPeer],
-    ) -> StallWatch {
+    pub(crate) fn watch(self: &Arc<Self>, hex: &str, now: u64, peers: &[StallPeer]) -> StallWatch {
         let mut watch = StallWatch {
             guard: Arc::clone(self),
             hex: hex.to_owned(),
@@ -182,7 +177,11 @@ impl StallWatch {
         let longest = self.gaps.iter().copied().max().unwrap_or(0);
         let wait = self.guard.stall_ms.max(GAP_FACTOR * longest);
         let stalled = t.saturating_sub(self.last_block_at);
-        if stalled < wait || self.reported_at.is_some_and(|at| t.saturating_sub(at) < wait) {
+        if stalled < wait
+            || self
+                .reported_at
+                .is_some_and(|at| t.saturating_sub(at) < wait)
+        {
             return None;
         }
         self.reported_at = Some(t);
@@ -266,9 +265,9 @@ mod tests {
 
     impl Core {
         fn push(&self, key: u8, inflight: usize, cast: bool, processing: usize) -> usize {
-            let mut next = self.next_conn.lock().unwrap();
+            let mut next = self.next_conn.lock().expect("lock");
             *next += 1;
-            let mut peers = self.peers.lock().unwrap();
+            let mut peers = self.peers.lock().expect("lock");
             peers.push(Fake {
                 peer: StallPeer {
                     key: [key; 32],
@@ -285,7 +284,7 @@ mod tests {
             peers.len() - 1
         }
         fn with<R>(&self, i: usize, f: impl FnOnce(&mut Fake) -> R) -> R {
-            f(&mut self.peers.lock().unwrap()[i])
+            f(&mut self.peers.lock().expect("lock")[i])
         }
         fn destroyed(&self, i: usize) -> bool {
             self.with(i, |p| p.destroyed)
@@ -296,13 +295,13 @@ mod tests {
         fn peers(&self) -> Vec<StallPeer> {
             self.peers
                 .lock()
-                .unwrap()
+                .expect("lock")
                 .iter()
                 .map(|p| p.peer.clone())
                 .collect()
         }
         fn reset(&self, peer: &StallPeer) {
-            for p in self.peers.lock().unwrap().iter_mut() {
+            for p in self.peers.lock().expect("lock").iter_mut() {
                 if p.peer.conn == peer.conn {
                     p.destroyed = true;
                 }
@@ -362,7 +361,10 @@ mod tests {
             "no reset after 5 s of silence when blocks came every 2 s"
         );
         h.run_to(6000 + 6100, 100, |_, _| {});
-        assert!(h.core.destroyed(peer), "a reset once the silence passes 3 gaps");
+        assert!(
+            h.core.destroyed(peer),
+            "a reset once the silence passes 3 gaps"
+        );
     }
 
     #[test]
@@ -413,7 +415,11 @@ mod tests {
         h.run_to(15_000, 100, |_, _| {});
         h.block(peer);
         h.run_to(31_000, 100, |_, _| {});
-        assert!(h.logs.is_empty(), "a read the player holds back is no stall: {:?}", h.logs);
+        assert!(
+            h.logs.is_empty(),
+            "a read the player holds back is no stall: {:?}",
+            h.logs
+        );
         h.watch.resume(h.clock);
         h.run_to(31_200, 100, |_, _| {});
         h.block(peer);
@@ -445,7 +451,10 @@ mod tests {
         // Its data arrived, so no request counts, but the read waits while it is stored.
         let processing = h.core.push(4, 0, false, 2);
         h.run_to(2100, 100, |_, _| {});
-        assert!(!h.core.destroyed(cast), "closing the cast control link would end the cast");
+        assert!(
+            !h.core.destroyed(cast),
+            "closing the cast control link would end the cast"
+        );
         assert!(!h.core.destroyed(idle));
         assert!(h.core.destroyed(wedged));
         assert!(!h.core.destroyed(processing));
@@ -482,7 +491,7 @@ mod tests {
             }
             reset_at.push(now - 100);
             // Discovery dials the same peer again on a fresh connection.
-            let mut next = core.next_conn.lock().unwrap();
+            let mut next = core.next_conn.lock().expect("lock");
             *next += 1;
             core.with(0, |p| {
                 p.destroyed = false;

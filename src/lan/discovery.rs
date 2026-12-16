@@ -994,7 +994,7 @@ mod tests {
         );
         let relay = LanDiscovery::open_with_adapter(adapter, KeyPair::generate())
             .await
-            .unwrap();
+            .expect("open");
         let tv = hex(&KeyPair::generate().public_key);
         // A record with no address the relay can dial, as the TV's would be through a referer.
         let record = |topic: [u8; 32]| {

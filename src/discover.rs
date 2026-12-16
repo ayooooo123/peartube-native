@@ -2946,7 +2946,11 @@ mod tests {
         write_follows(dir.path(), creators);
 
         let host = DiscoverHost::open(dir.path(), false, Arc::new(|| None), Arc::new(|| None));
-        assert_eq!(listed_ids(&host), expected, "every follow stays in the loaded list");
+        assert_eq!(
+            listed_ids(&host),
+            expected,
+            "every follow stays in the loaded list"
+        );
         let rt = tokio::runtime::Runtime::new().expect("rt");
         assert!(
             rt.block_on(host.follow_creator(json!({
@@ -2959,7 +2963,11 @@ mod tests {
             "a new follow past the cap is refused"
         );
         let reopened = DiscoverHost::open(dir.path(), false, Arc::new(|| None), Arc::new(|| None));
-        assert_eq!(listed_ids(&reopened), expected, "every follow survives a restart");
+        assert_eq!(
+            listed_ids(&reopened),
+            expected,
+            "every follow survives a restart"
+        );
     }
 
     /// App #838 (`test/discover-upgrade-retention.test.js`): reclaim moves a legacy folder's
@@ -2975,23 +2983,26 @@ mod tests {
             creator
         };
         write_follows(dir.path(), vec![named(1, "Newer A"), named(3, "Newer C")]);
-        write_follows(legacy.path(), vec![named(1, "Legacy A"), named(2, "Legacy B")]);
+        write_follows(
+            legacy.path(),
+            vec![named(1, "Legacy A"), named(2, "Legacy B")],
+        );
         let host = DiscoverHost::open(dir.path(), false, Arc::new(|| None), Arc::new(|| None));
         assert!(host.import_legacy_follows(legacy.path()));
 
         let reopened = DiscoverHost::open(dir.path(), false, Arc::new(|| None), Arc::new(|| None));
-        let names: std::collections::BTreeMap<String, String> = reopened.list_creators()
-            ["creators"]
-            .as_array()
-            .expect("creators")
-            .iter()
-            .map(|c| {
-                (
-                    c["id"].as_str().unwrap_or_default().to_owned(),
-                    c["name"].as_str().unwrap_or_default().to_owned(),
-                )
-            })
-            .collect();
+        let names: std::collections::BTreeMap<String, String> =
+            reopened.list_creators()["creators"]
+                .as_array()
+                .expect("creators")
+                .iter()
+                .map(|c| {
+                    (
+                        c["id"].as_str().unwrap_or_default().to_owned(),
+                        c["name"].as_str().unwrap_or_default().to_owned(),
+                    )
+                })
+                .collect();
         let id = |n: u32| saved_creator(n)["id"].as_str().expect("id").to_owned();
         assert_eq!(
             names,

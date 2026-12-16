@@ -817,9 +817,7 @@ async fn ensure_owner_and_claim(shared: &Shared, channel: &Arc<Channel>) -> Resu
         .await
         .as_ref()
         .is_some_and(|identity| identity.founded_key() == primary);
-    if channel.writable()
-        && founded_here
-        && channel.view_get_timeout(b"meta/owner").await.is_none()
+    if channel.writable() && founded_here && channel.view_get_timeout(b"meta/owner").await.is_none()
     {
         let owner = lock(&shared.vault)
             .as_ref()
@@ -853,7 +851,11 @@ async fn ensure_owner_and_claim(shared: &Shared, channel: &Arc<Channel>) -> Resu
 }
 
 /// `node.append(op)`: the channel write, then the local catalog and the app see it.
-async fn append_op(channel: Arc<Channel>, catalog: Arc<Catalog>, op: Value) -> Result<(), NodeError> {
+async fn append_op(
+    channel: Arc<Channel>,
+    catalog: Arc<Catalog>,
+    op: Value,
+) -> Result<(), NodeError> {
     channel.append(op.clone()).await?;
     match op.get("type").and_then(Value::as_str) {
         Some("announce") => catalog.record_local_announce(&op),
@@ -3412,12 +3414,13 @@ impl Node for CoreNode {
         let channel = self.channel();
         // The write runs on its own so it can still land after the caller stops waiting.
         let write = tokio::spawn(append_op(channel.clone(), self.catalog(), op));
-        let landing: futures_util::future::BoxFuture<'static, Result<(), String>> = Box::pin(async move {
-            match write.await {
-                Ok(result) => result.map_err(|error| error.to_string()),
-                Err(error) => Err(error.to_string()),
-            }
-        });
+        let landing: futures_util::future::BoxFuture<'static, Result<(), String>> =
+            Box::pin(async move {
+                match write.await {
+                    Ok(result) => result.map_err(|error| error.to_string()),
+                    Err(error) => Err(error.to_string()),
+                }
+            });
         let landing = futures_util::FutureExt::shared(landing);
         super::admission::bound_admission(landing, unadmitted_wait, || channel.writable()).await
     }
@@ -4426,19 +4429,21 @@ mod tests {
             .expect("derive")
             .channel_key
             .clone();
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().expect("tempdir");
 
-        let first = create_node(offline(dir.path(), json!({}))).await.unwrap();
+        let first = create_node(offline(dir.path(), json!({})))
+            .await
+            .expect("first node");
         let first_channel = first.status().await.channel;
         assert_ne!(first_channel, channel_key);
-        first.close().await.unwrap();
+        first.close().await.expect("close");
 
         let created = create_node(offline(
             dir.path(),
             json!({ "tracker": channel_key, "mnemonic": PHRASE, "found": true }),
         ))
         .await
-        .unwrap();
+        .expect("created node");
         assert_eq!(
             created.status().await.writer,
             channel_key,
@@ -4450,7 +4455,7 @@ mod tests {
         )
         .await
         .expect("the device claim took over 10 s")
-        .unwrap();
+        .expect("the device claim");
         tokio::time::timeout(
             Duration::from_secs(10),
             created.account_put(WATCH_KEY, watch(1_000)),
@@ -4458,18 +4463,18 @@ mod tests {
         .await
         .expect("the account write took over 10 s")
         .expect("this device founded the account, so it indexes its own write");
-        created.close().await.unwrap();
+        created.close().await.expect("close");
 
         let saved: Value = serde_json::from_slice(
             &std::fs::read(dir.path().join("identity.json")).expect("identity.json"),
         )
-        .unwrap();
+        .expect("identity json");
         assert_eq!(saved["founded"], channel_key.as_str());
         assert_eq!(saved["formerFounded"], json!([first_channel]));
 
         let next = create_node(offline(dir.path(), json!({ "tracker": channel_key })))
             .await
-            .unwrap();
+            .expect("next node");
         assert_eq!(
             next.status().await.writer,
             channel_key,
@@ -4481,28 +4486,30 @@ mod tests {
         )
         .await
         .expect("the next account write took over 10 s")
-        .unwrap();
+        .expect("the next account write");
         tokio::time::timeout(
             Duration::from_secs(10),
             next.append(announce_op("yt:newchannel1:s01e01")),
         )
         .await
         .expect("the next write took over 10 s")
-        .unwrap();
-        next.close().await.unwrap();
+        .expect("the next write");
+        next.close().await.expect("close");
     }
 
     /// `unclaimableFollower` in app `test/channel-unclaimable-append.test.js`: another identity
     /// follows that channel as its own. The first directory keeps the owner's store.
     async fn unclaimable_follower() -> (Arc<CoreNode>, [tempfile::TempDir; 2]) {
-        let owner_dir = tempfile::tempdir().unwrap();
-        let owner = create_node(offline(owner_dir.path(), json!({}))).await.unwrap();
+        let owner_dir = tempfile::tempdir().expect("tempdir");
+        let owner = create_node(offline(owner_dir.path(), json!({})))
+            .await
+            .expect("owner node");
         let channel_key = owner.status().await.channel;
-        owner.close().await.unwrap();
-        let dir = tempfile::tempdir().unwrap();
+        owner.close().await.expect("close");
+        let dir = tempfile::tempdir().expect("tempdir");
         let node = create_node(offline(dir.path(), json!({ "tracker": channel_key })))
             .await
-            .unwrap();
+            .expect("follower node");
         assert!(!node.status().await.writable);
         (node, [owner_dir, dir])
     }
@@ -4522,7 +4529,7 @@ mod tests {
             waiting.is_err(),
             "an unadmitted write must keep waiting, it ended as {waiting:?}"
         );
-        node.close().await.unwrap();
+        node.close().await.expect("close");
     }
 
     /// App #892 (`test/channel-unclaimable-append.test.js`): a bounded write to a channel the
@@ -4540,26 +4547,34 @@ mod tests {
         )
         .await
         .expect("the bounded write ends");
-        let Err(crate::node::admission::AppendError::NotWritable(not_writable)) = bounded else {
-            panic!("the bounded write ended as {bounded:?}");
-        };
-        assert_eq!(not_writable.code(), crate::node::admission::CHANNEL_NOT_WRITABLE);
-        node.close().await.unwrap();
+        let not_writable = match bounded {
+            Err(crate::node::admission::AppendError::NotWritable(not_writable)) => Ok(not_writable),
+            other => Err(other),
+        }
+        .expect("the bounded write ends as NotWritable");
+        assert_eq!(
+            not_writable.code(),
+            crate::node::admission::CHANNEL_NOT_WRITABLE
+        );
+        node.close().await.expect("close");
     }
 
     /// App #832 (`test/account-shutdown.test.js`): once close starts, a late vault unlock and an
     /// account write end with "Node closing" and change nothing.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_closing_node_refuses_late_unlocks_and_account_writes() {
-        let dir = tempfile::tempdir().unwrap();
-        let node = create_node(offline(dir.path(), json!({ "masterSeed": "33".repeat(32) })))
-            .await
-            .unwrap();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let node = create_node(offline(
+            dir.path(),
+            json!({ "masterSeed": "33".repeat(32) }),
+        ))
+        .await
+        .expect("node");
         node.setup_vault(json!({ "passphrase": "vault-pass", "iterations": 10_000 }))
             .await
-            .unwrap();
+            .expect("vault setup");
         node.lock_vault().await;
-        node.close().await.unwrap();
+        node.close().await.expect("close");
         let unlocked = node
             .unlock_vault(json!({ "passphrase": "vault-pass" }))
             .await

@@ -1021,7 +1021,11 @@ mod tests {
 
         let drained = queue.drain_sealed_pending(&b.seal_public_key, &b.seal_secret_key);
         assert_eq!(ids(drained), ["imdb:tt0832002"]);
-        assert_eq!(queue.pending_count(), 2, "A's sealed records stay after B's drain");
+        assert_eq!(
+            queue.pending_count(),
+            2,
+            "A's sealed records stay after B's drain"
+        );
         assert!(
             queue
                 .drain_sealed_pending(&b.seal_public_key, &b.seal_secret_key)

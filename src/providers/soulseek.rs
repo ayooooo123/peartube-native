@@ -274,11 +274,14 @@ impl Placer<'_> {
         };
         // Every planned destination, then the name each file moved to: a file moved to a new name
         // does not take a name that another file of the plan holds, in any case or Unicode form.
-        let mut reserved: Vec<PathBuf> = placing.iter().map(|p| resolve(&root.join(&p.to))).collect();
+        let mut reserved: Vec<PathBuf> =
+            placing.iter().map(|p| resolve(&root.join(&p.to))).collect();
         let mut failure: Option<String> = None;
         for (i, p) in placing.iter_mut().enumerate() {
             let planned = reserved[i].clone();
-            let plain = Path::new(&p.from).file_name().and_then(|name| name.to_str())
+            let plain = Path::new(&p.from)
+                .file_name()
+                .and_then(|name| name.to_str())
                 == Some(p.from.as_str());
             if planned == root || !planned.starts_with(&root) || !plain {
                 continue;
@@ -1098,8 +1101,7 @@ impl Provider {
                 let record = job.record.lock().expect("soulseek job");
                 (record.status, record.placing.is_some())
             };
-            let over =
-                !placing && left > 32 && matches!(status, "done" | "failed" | "cancelled");
+            let over = !placing && left > 32 && matches!(status, "done" | "failed" | "cancelled");
             if over {
                 left -= 1;
                 if durable {
@@ -1335,8 +1337,9 @@ impl Provider {
                 record.error = Some(scrub(&failure.message, &secrets));
                 record.transient_failure = !record.saved && transient;
                 if record.saved {
-                    record.note =
-                        Some("The files are saved, and the next import tries them again.".to_owned());
+                    record.note = Some(
+                        "The files are saved, and the next import tries them again.".to_owned(),
+                    );
                 } else if self.0.durable {
                     record.note = Some("Progress saved — tap Retry to continue.".to_owned());
                 }
@@ -1832,22 +1835,26 @@ impl Provider {
                     });
                 }
                 let mut names = placed.lock().expect("placed names");
-                let moved = downloaded.iter().zip(&dests).try_for_each(|((_, tmp_path, _), dest)| {
-                    let dest_name = dest
-                        .file_name()
-                        .map(|name| name.to_string_lossy().into_owned())
-                        .unwrap_or_default();
-                    if !names.contains(&dest_name) {
-                        names.push(dest_name);
-                    }
-                    (provider.0.move_file)(tmp_path, dest, Path::new(&part_dir.dir))?;
-                    if let Some(sidecar) = &sidecar {
-                        let mut path = dest.clone().into_os_string();
-                        path.push(".json");
-                        std::fs::write(path, sidecar)?;
-                    }
-                    Ok(())
-                });
+                let moved =
+                    downloaded
+                        .iter()
+                        .zip(&dests)
+                        .try_for_each(|((_, tmp_path, _), dest)| {
+                            let dest_name = dest
+                                .file_name()
+                                .map(|name| name.to_string_lossy().into_owned())
+                                .unwrap_or_default();
+                            if !names.contains(&dest_name) {
+                                names.push(dest_name);
+                            }
+                            (provider.0.move_file)(tmp_path, dest, Path::new(&part_dir.dir))?;
+                            if let Some(sidecar) = &sidecar {
+                                let mut path = dest.clone().into_os_string();
+                                path.push(".json");
+                                std::fs::write(path, sidecar)?;
+                            }
+                            Ok(())
+                        });
                 provider.placer().remove_part_dir(Some(&part_dir));
                 job.record.lock().expect("soulseek job").part_dir = None;
                 moved.map_err(io)?;
@@ -1888,7 +1895,10 @@ impl Provider {
         out.insert("folder".into(), json!(folder_name));
         out.insert("files".into(), json!(files));
         out.insert("bytes".into(), json!(completed));
-        let ingested = scanned.result.get("ingested").filter(|count| js_truthy(count));
+        let ingested = scanned
+            .result
+            .get("ingested")
+            .filter(|count| js_truthy(count));
         out.insert("ingested".into(), ingested.cloned().unwrap_or(json!(0)));
         if pending > 0 {
             out.insert("pending".into(), json!(pending));
@@ -1932,11 +1942,8 @@ impl Provider {
         completed: u64,
     ) -> Result<usize, SoulseekError> {
         let mine = |row: &Value| placed_here(row, placed, folder_name);
-        let sha = |value: Option<&Value>| {
-            value
-                .filter(|sha| js_truthy(sha))
-                .map(|sha| js_string(sha))
-        };
+        let sha =
+            |value: Option<&Value>| value.filter(|sha| js_truthy(sha)).map(|sha| js_string(sha));
         let wrote: HashMap<&str, Option<String>> = scanned
             .rows("items")
             .iter()
@@ -1945,22 +1952,27 @@ impl Provider {
             .collect();
         let recorded = scanned.recorded.as_ref();
         let sha_of = |name: &str| {
-            wrote
-                .get(name)
-                .cloned()
-                .flatten()
-                .or_else(|| recorded.and_then(|recorded| recorded(&format!("{folder_name}/{name}"))))
+            wrote.get(name).cloned().flatten().or_else(|| {
+                recorded.and_then(|recorded| recorded(&format!("{folder_name}/{name}")))
+            })
         };
         let own_rel = |file: &str, rel: &str| {
             placed.iter().any(|name| name == file)
-                && rel.strip_prefix(folder_name).and_then(|rest| rest.strip_prefix('/')) == Some(file)
+                && rel
+                    .strip_prefix(folder_name)
+                    .and_then(|rest| rest.strip_prefix('/'))
+                    == Some(file)
         };
         let pending: Vec<_> = scanned
             .late
             .iter()
             .filter(|late| own_rel(&late.file, &late.rel))
             .collect();
-        let failed: Vec<&Value> = scanned.rows("failed").iter().filter(|row| mine(row)).collect();
+        let failed: Vec<&Value> = scanned
+            .rows("failed")
+            .iter()
+            .filter(|row| mine(row))
+            .collect();
         let open: HashSet<&str> = failed
             .iter()
             .filter_map(|row| row.get("file")?.as_str())
@@ -1980,7 +1992,11 @@ impl Provider {
             .iter()
             .map(|row| js_string_or_empty(row.get("error")))
             .collect();
-        refused.extend(missed.iter().map(|_| "the import did not reach it".to_owned()));
+        refused.extend(
+            missed
+                .iter()
+                .map(|_| "the import did not reach it".to_owned()),
+        );
         let shas: Vec<Value> = placed
             .iter()
             .filter(|name| !open.contains(name.as_str()))
@@ -3193,8 +3209,7 @@ fn load_persisted_jobs(storage: &str, placer: &Placer<'_>, now: u64) -> Vec<Arc<
         let stale = now.saturating_sub(entry.updated.max(entry.created)) > STALE_JOB_TTL_MS;
         // A job with a pending `placing` keeps its download folder at any age: it holds the only
         // full copy.
-        if entry.placing.is_none() && stale && matches!(entry.status.as_str(), "done" | "failed")
-        {
+        if entry.placing.is_none() && stale && matches!(entry.status.as_str(), "done" | "failed") {
             let _ = std::fs::remove_dir_all(&work_dir);
             continue;
         }

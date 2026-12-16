@@ -228,7 +228,9 @@ impl Catalog {
             .or_else(|| key.strip_prefix("tracker:"))?;
         let hex = rest.get(..64)?;
         (rest.as_bytes().get(64) == Some(&b'/')
-            && hex.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')))
+            && hex
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')))
         .then(|| hex.to_owned())
     }
 
@@ -1269,12 +1271,7 @@ mod tests {
         use crate::node::api::{Entry, EntryHealth, SwarmState};
         const SIZE: u64 = 28_000_000;
         // (owned, cachedBytes)
-        let states = [
-            (true, SIZE),
-            (false, SIZE),
-            (false, SIZE / 2),
-            (false, 0),
-        ];
+        let states = [(true, SIZE), (false, SIZE), (false, SIZE / 2), (false, 0)];
         // (open, wholePeers, rangesKnown)
         let mut swarms = vec![(false, 0, false)];
         for whole_peers in [0, 2] {
@@ -1363,7 +1360,10 @@ mod tests {
             .expect("search");
         let row = serde_json::to_value(&listed[0]).expect("row");
         assert_eq!(row["local"], json!(true));
-        assert!(row["open"].is_boolean(), "the listing says whether the core is open");
+        assert!(
+            row["open"].is_boolean(),
+            "the listing says whether the core is open"
+        );
         assert_eq!(row["seeders"], json!(0));
         assert_eq!(row["swarmState"], json!("discovering"));
         assert_eq!(row["playable"], json!(true), "a local copy plays offline");

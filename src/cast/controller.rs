@@ -95,7 +95,7 @@ pub fn describe_cast_link(link: &str) -> String {
     let Some(rest) = link
         .get(..11)
         .filter(|scheme| scheme.eq_ignore_ascii_case("peartube://"))
-        .map(|_| &link[11..])
+        .and_then(|_| link.get(11..))
     else {
         return unknown();
     };
@@ -1242,11 +1242,16 @@ mod tests {
                 &"cd".repeat(4)
             )
         );
+        let parsed = parse_uri(&link).expect("a watch link");
+        assert!(
+            matches!(parsed, ParsedUri::Watch { .. }),
+            "not a watch link: {parsed:?}"
+        );
         let ParsedUri::Watch {
             source_key, entry, ..
-        } = parse_uri(&link).expect("a watch link")
+        } = parsed
         else {
-            panic!("not a watch link");
+            unreachable!("checked above");
         };
         assert_eq!(source_key.as_deref(), Some(channel.as_str()));
         assert!(!entry.title.is_empty() && title.starts_with(&entry.title));

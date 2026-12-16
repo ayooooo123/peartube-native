@@ -566,8 +566,10 @@ pub(crate) fn read_legacy_identity(dir: &Path) -> LegacyIdentity {
         if !vault
             && let Some(former) = map.get("formerFounded")
             && !former.as_array().is_some_and(|keys| {
-                keys.iter()
-                    .all(|key| key.as_str().is_some_and(|key| is_hex64(key) && key == key.to_ascii_lowercase()))
+                keys.iter().all(|key| {
+                    key.as_str()
+                        .is_some_and(|key| is_hex64(key) && key == key.to_ascii_lowercase())
+                })
             })
         {
             return Err("invalid formerFounded keys".to_owned());
@@ -904,7 +906,10 @@ fn discover_follows_moved(dir: &Path, import: Option<&FollowsImporter>) -> bool 
         let Some(rest) = name.strip_prefix("discover.") else {
             continue;
         };
-        let Some(tail) = rest.strip_prefix("json").or_else(|| rest.strip_prefix("enc")) else {
+        let Some(tail) = rest
+            .strip_prefix("json")
+            .or_else(|| rest.strip_prefix("enc"))
+        else {
             continue;
         };
         if tail.is_empty() {
@@ -1471,15 +1476,16 @@ mod tests {
         let phrase_folder_key = "34".repeat(32);
         let root = tempfile::tempdir().expect("tempdir");
         let trackers = root.path().join("trackers");
-        let old_store = |name: &str, identity: serde_json::Value, vault: Option<serde_json::Value>| {
-            let dir = trackers.join(name);
-            std::fs::create_dir_all(dir.join("corestore")).expect("store dir");
-            std::fs::write(dir.join("identity.json"), identity.to_string()).expect("identity");
-            if let Some(vault) = vault {
-                std::fs::write(dir.join("vault.enc"), vault.to_string()).expect("vault");
-            }
-            dir
-        };
+        let old_store =
+            |name: &str, identity: serde_json::Value, vault: Option<serde_json::Value>| {
+                let dir = trackers.join(name);
+                std::fs::create_dir_all(dir.join("corestore")).expect("store dir");
+                std::fs::write(dir.join("identity.json"), identity.to_string()).expect("identity");
+                if let Some(vault) = vault {
+                    std::fs::write(dir.join("vault.enc"), vault.to_string()).expect("vault");
+                }
+                dir
+            };
         let seeded = |seed: &str| serde_json::json!({ "masterSeed": seed, "founded": "" });
         let node_dir = root.path().join("node");
         let adopt = |tracker: &str, seed: &str, phrase: &str| {
@@ -1493,10 +1499,14 @@ mod tests {
         assert_eq!(adopt("", SEED_B, ""), None);
         assert_eq!(adopt("", "", "not a valid phrase"), None);
         // A store that is not node/ never takes an old folder.
-        assert_eq!(adopt_legacy_node_store(&root.path().join("peer"), "", "", ""), None);
+        assert_eq!(
+            adopt_legacy_node_store(&root.path().join("peer"), "", "", ""),
+            None
+        );
         assert!(a.exists());
 
-        let phrase_seed = hex_encode(&crate::mnemonic::mnemonic_to_master_seed(PHRASE).expect("seed"));
+        let phrase_seed =
+            hex_encode(&crate::mnemonic::mnemonic_to_master_seed(PHRASE).expect("seed"));
         let linked = old_store("linked", seeded(&phrase_seed), None);
         let vaulted_key = channel_key_of(SEED_C).expect("channel of SEED_C");
         let vaulted = old_store(

@@ -7304,7 +7304,11 @@ mod tests {
                                     .header("retry-after", "soon<script>"),
                                 _ => Response::builder().status(StatusCode::OK),
                             };
-                            let body = if n < 2 { Bytes::new() } else { Bytes::from_static(VTT.as_bytes()) };
+                            let body = if n < 2 {
+                                Bytes::new()
+                            } else {
+                                Bytes::from_static(VTT.as_bytes())
+                            };
                             Ok::<_, std::convert::Infallible>(
                                 reply.body(Full::new(body)).expect("resp"),
                             )
@@ -7322,14 +7326,30 @@ mod tests {
         let token = path.strip_prefix("/v1/discover/sub/").expect("sub path");
 
         let limited = dv.serve_subtitle(&Method::GET, token).await;
-        assert_eq!(limited.status, 429, "the player can tell a rate limit from a missing track");
+        assert_eq!(
+            limited.status, 429,
+            "the player can tell a rate limit from a missing track"
+        );
         assert_eq!(limited.header("retry-after"), Some("30"));
         let odd = dv.serve_subtitle(&Method::GET, token).await;
         assert_eq!(odd.status, 429);
-        assert_eq!(odd.header("retry-after"), None, "an invalid Retry-After is not passed on");
+        assert_eq!(
+            odd.header("retry-after"),
+            None,
+            "an invalid Retry-After is not passed on"
+        );
         let loaded = dv.serve_subtitle(&Method::GET, token).await;
-        assert_eq!(loaded.status, 200, "the same track loads once the limit ends");
-        let body = loaded.body.into_http_body().collect().await.expect("body").to_bytes();
+        assert_eq!(
+            loaded.status, 200,
+            "the same track loads once the limit ends"
+        );
+        let body = loaded
+            .body
+            .into_http_body()
+            .collect()
+            .await
+            .expect("body")
+            .to_bytes();
         assert_eq!(&body[..], VTT.as_bytes());
         assert_eq!(calls.load(Ordering::SeqCst), 3);
         srv.abort();
@@ -7356,7 +7376,8 @@ mod tests {
     // test/discover-captions.test.js: privacy modes offer no caption tracks.
     #[test]
     fn without_subtitles_empties_offered_tracks_only() {
-        let reply = json!({ "title": "Captioned", "subtitles": [{ "lang": "en" }, { "lang": "de" }] });
+        let reply =
+            json!({ "title": "Captioned", "subtitles": [{ "lang": "en" }, { "lang": "de" }] });
         assert_eq!(
             without_subtitles(reply),
             json!({ "title": "Captioned", "subtitles": [] })
@@ -7401,7 +7422,10 @@ mod tests {
                 .await
                 .expect_err("an audio request must not get the video");
             assert_eq!(err.status(), 502);
-            assert!(err.message().starts_with("No direct playable video streams found"));
+            assert!(
+                err.message()
+                    .starts_with("No direct playable video streams found")
+            );
         }
         // Other sites keep the old fallback to the last quality.
         let other = dv
