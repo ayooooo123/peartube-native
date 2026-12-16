@@ -633,18 +633,21 @@ async fn frontdoor<N, A>(
     let mut framing = Framer::new();
     let mut lines = Vec::new();
     while let Some(step) = ingress.recv().await {
-        let bytes = match step {
-            Ingress::Bytes(bytes) => bytes,
-            Ingress::Barrier(reached) => {
-                let _ = to_loop.send(Command::Barrier(reached));
-                continue;
+        let forward = match step {
+            Ingress::Bytes(bytes) => {
+                framing.push(&bytes, |line| lines.push(line.to_owned()));
+                None
             }
-            Ingress::Shutdown => {
-                let _ = to_loop.send(Command::Shutdown);
-                continue;
-            }
+            Ingress::Barrier(reached) => Some(Command::Barrier(reached)),
+            Ingress::Shutdown => Some(Command::Shutdown),
         };
-        framing.push(&bytes, |line| lines.push(line.to_owned()));
+        // A closed loop ends the front door: the dropped barrier sender wakes its waiter, and
+        // nothing is left to shut down.
+        if let Some(step) = forward
+            && to_loop.send(step).is_err()
+        {
+            return;
+        }
         for line in lines.drain(..) {
             if let Some(id) = lifecycle::diagnostics_request(&line) {
                 let reporter = reporter.clone();
@@ -1387,7 +1390,8 @@ mod tests {
         };
         let (lines_tx, mut lines_rx) = tokio_mpsc::unbounded_channel::<String>();
         let backend = Backend::spawn_with(json!({}), adapters, move |line| {
-            let _ = lines_tx.send(line);
+            // The test stops reading once it has its reply.
+            lines_tx.send(line).unwrap_or_default();
         })
         .expect("spawn line backend");
 
