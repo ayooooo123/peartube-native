@@ -1,0 +1,55 @@
+# Catch-up to app `01269456c`: port notes
+
+`JS_REF` moved from `6c50ed138` to `01269456c` (app #827 to #912). The cast changes are in
+[`port-notes-cast.md`](port-notes-cast.md) and the LAN demand in [`port-notes-lan.md`](port-notes-lan.md); this
+note holds the rest. `PARITY.md` names the app PRs each Rust module absorbs.
+
+## Deliberate differences
+
+| JS | Rust | Why |
+| --- | --- | --- |
+| `rangesKnown(core, found)` checks that every peer has sent its sync, that no peer is longer than the local core, and that every peer discovery found has opened the core's channel. | `rangesKnown = peers >= found && (peers == 0 \|\| whole > 0)` | `hypercore-rs` keeps each peer's `remoteSynced` and remote key private. The stand-in never reports `true` with fewer peers than discovery found. |
+| A lookup round that fails leaves `isDiscoverySettled` false. | A round settles when peeroxide's `refresh` returns `Ok`, the swarm is not suspended, and the round is the latest. | peeroxide's `SwarmHandle::refresh` returns `Ok` after a failed lookup, so a failure cannot be seen. |
+| The stall guard checks every entry of `core.peers` and counts `rawBytesRead + bytesReceived` as received. | A core peer with no live connection on this node is left out, and `received` counts transport reads (`WireBytes` rx). | The peer stats come from `hypercore-rs` `Core::peer_stats` joined by remote key with `Network::stall_peers`. `hypercore-rs` counts data as processing from the channel reader until it is stored, which includes data queued for the core's actor. |
+| Sealed pending account lines are skipped while the account is idle or its `pendingRevision` moved. | Sealed pending lines drain only on unlock. | The Rust vault drains in one place, so the idle and revision skip has nothing to guard. |
+| A legacy store that cannot be read is skipped. | It is quarantined, as before this range. | Kept from earlier Rust changes; stricter than the app. |
+| A revoked device and a pre-append `dry_run` rejection end a write in the app's own way. | Both answer `Err`. | Kept from earlier Rust changes. |
+| A reclaim imports follows from `discover.json` and `discover.enc`. | It imports `discover.json` only. | The port keeps one plaintext `discover.json` and has no `discover.enc`. |
+| A provider job without a note has no `note` key. | `note` is `null`. | The job is a typed struct. |
+| File-system errors carry Node's texts. | They carry the Rust `std::io::Error` texts. | Different runtimes. |
+| The mirror waits for a late library write on its promise. | It polls every 100 ms. | The late write is recorded in `MirrorFiles::landed_file`, which has no waiter. |
+| A Soulseek `placing` entry whose `from` is not text skips that one move. | It drops the whole entry. | The plan is parsed into typed moves. |
+| `unchanged` falls back to the base name for a root file. | No base-name fallback. | Older than this range. |
+| `listProviderJobs(names)` takes an optional filter. | `list_provider_jobs()` keeps its signature; the filtered form is `list_provider_jobs_of(names)`. | The relay's callers stay unchanged. |
+| Diagnostics report the Bare runtime and version, and format log arguments with `formatArgs`. | They report the Rust engine's runtime and version, and log the text of each event. | No JS runtime. |
+| Diagnostics clip a long field by UTF-16 units. | They clip at whole characters. | A Rust `String` is UTF-8; a cut never splits a character. |
+| Node events are logged from the factory. | Node events are logged after the factory succeeds, from `App::start`. | The factory belongs to the node crate, which does not know the diagnostics sink. |
+| The worker reads the host's grace. | The grace is fixed at 15 s, and the close budget is 14 s. | Every host passes the same 15 s. |
+| A worker `remove` with no peer API still runs `removeEntries`. | With no API, `App::remove_entry` runs the same `removeEntries` without a mirror. | The mirror lives in the API; without it there is no staged copy to delete. |
+
+## Not ported
+
+- `repairUnannounced()` (`src/acquire.js`); see [`port-notes-external-meta.md`](port-notes-external-meta.md).
+- Rust ports of the app tests `acquire-announce-retry`, `library-write-stall`, `soulseek-placing-retention`,
+  `clear-cache-work-dirs` and `storage-clear-aux`. The behaviors have Rust unit tests in their modules;
+  `remove-staged-copy` is ported as `tests/remove_staged_copy.rs`.
+- `src/node/core-watch.js` for every Corestore core: the port logs core anomalies for blob cores only.
+- App #907 and #911: the blob garbage pass of a worklet that never suspends (the Android TV receiver). That
+  engine is `js`, and the Rust store is TinyRocks.
+- VISIONOS: the Rust YouTube client is version 1.04 with the client and visitor in the body; the app still sends
+  1.02 with `x-youtube-client-name: 101` and `x-goog-visitor-id`. Waits for an owner decision.
+
+## Not compared with the app
+
+- App #902, the claim at open and after unlock: proving that the claim lands needs a live owner over a testnet;
+  the offline test cannot see it, because Autobee holds an unadmitted optimistic write.
+- The `MEDIA_SUSPENDED` read path: the media session's unit tests cover it; no test drives it over a real HRPC
+  pair.
+- App #895 `remote-tokens` and the S1 `join_holder` against a JS relay: no interop case yet (the LAN harness needs
+  multicast; `tests/js/search-mixed.mjs` has a JS relay but no TV side).
+
+## Evidence
+
+- 2026-12-16: `PEARTUBE_APP=<app at 01269456c> node fixtures/gen/check.mjs`: before the bump, 12 match and 3 differ
+  (`http` and `js`: watch results list `peers`, app #899; `identity`: `finalFile` lists `formerFounded`, app #894);
+  after it, 15 of 15 match.

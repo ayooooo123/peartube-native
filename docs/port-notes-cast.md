@@ -147,6 +147,10 @@ Node hooks added for this port:
 | `interfaceAdapter`/`selfAddressAdapter` per host | one `mdns-sd` daemon per role, advertising the LAN IPv4 it was given | same simplification as the LAN port (see `docs/port-notes-lan.md`) |
 | `os.hostname()` default receiver name | callers pass `name`; `ReceiverOptions::default()` uses `"PearTube TV"` | `std` has no `gethostname` without `unsafe`; the worker always passes the TV name |
 | Physical disk reserve | read-ahead reserves 4/3 of new cached bytes and eviction budgets four rather than three logical windows | the storage engine gates blob relocation at 25% garbage, avoiding live-video rewrites while bounding retained garbage |
+| `loadIdleMs` is a receiver option | `LOAD_IDLE` is fixed at 120 s, the app's default | the app sets the option only in tests, and a new field would change every `ReceiverOptions` literal |
+| the idle load check compares `servedBytes` | it reads the stream's `last_reader_at` (moved by every HTTP read) and `stream_progress` | `Media` keeps its served bytes private |
+| the left-holder watch belongs to the node | it belongs to the `NodePeer` that ran the casts (one per receiver or controller) and unregisters its connection listener when that peer drops | `cast/holders.rs` is reached only through `CastPeer::join_holder` |
+| `startSession` returns a promise that runs whether or not the caller waits | `start_session` spawns its open; its settle removes the `opening` entry only while that entry is still its own | the same behavior without a caller-held future |
 | Receiver-only cache writes | only `App::open_receiver_node` passes `storageWal: false`; ordinary app and writer nodes retain the WAL | re-fetchable verified blocks need one flash write rather than WAL plus blob writes |
 
 ## Not ported
@@ -154,3 +158,5 @@ Node hooks added for this port:
 - The app's `#1`/`#2` cast e2e scenarios around a 3rd peer seeding and private-routing casts are
   covered by the JS suite; the Rust tests cover pairing, the control channel, the data path and
   both interop directions.
+- No interop test runs a JS relay that answered a global search against the Rust TV's `join_holder`
+  (app #899); `cast/holders.rs` has Rust tests only.
