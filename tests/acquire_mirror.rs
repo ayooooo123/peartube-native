@@ -2462,7 +2462,7 @@ async fn cancel_removes_an_announcing_job_whose_write_hangs_and_a_late_landing_d
     let (harness, gate, key) = announcing_job("hung", None);
     let acquirer = harness.acquirer.as_ref().unwrap();
     turns().await;
-    assert_eq!(gate.calls(), [key.clone()], "the announce runs");
+    assert_eq!(gate.calls(), [key.as_str()], "the announce runs");
     let removed = acquirer.cancel("hung").expect("cancel");
     assert_eq!(removed["status"], "removed");
     assert_eq!(removed["jobId"], "hung");
@@ -4799,7 +4799,7 @@ mod write_stall {
         assert!(no_retry(&failed));
         assert_eq!(
             names(&work_dir),
-            [left.clone()],
+            [left.as_str()],
             "the only full copy is kept"
         );
         assert_eq!(
