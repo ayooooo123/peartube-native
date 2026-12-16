@@ -950,12 +950,13 @@ impl CatalogService {
             Fetch(broadcast::Sender<BrowseInflightResult>),
         }
 
-        // The cache holds Cinemeta answers only, so P2P-only mode must not read it.
-        let Some(base) = Self::clearnet_base(node, settings) else {
-            return self.browse_peer_index(&query, media_type, node).await;
-        };
-
         loop {
+            // The cache holds Cinemeta answers only, so P2P-only mode must not read it. Checked on
+            // every pass: a request that waited on another one's fetch may have to fetch itself,
+            // and the user can turn P2P-only on while it waited.
+            let Some(base) = Self::clearnet_base(node, settings) else {
+                return self.browse_peer_index(&query, media_type, node).await;
+            };
             let cached = {
                 let guard = lock(&self.catalog_cache);
                 guard.get(&key).and_then(|c| {
@@ -2587,5 +2588,124 @@ mod tests {
         assert!(store2.art.get(&replaced_hash).is_none());
 
         handle.abort();
+    }
+
+    /// Settings whose P2P-only switch the test flips while a request waits.
+    struct LiveSettings {
+        cinemeta: String,
+        p2p_only: std::sync::atomic::AtomicBool,
+    }
+
+    impl ExternalSettings for LiveSettings {
+        fn cinemeta_url(&self) -> String {
+            self.cinemeta.clone()
+        }
+        fn p2p_only_metadata(&self) -> bool {
+            self.p2p_only.load(Ordering::SeqCst)
+        }
+    }
+
+    /// A browse waiting on another request's fetch must not fetch from Cinemeta itself once the
+    /// user turned P2P-only on: when the first request is cancelled, the waiter answers from the
+    /// peer index instead of retrying through the public network.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_waiting_browse_rechecks_p2p_only_before_it_fetches() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let first_started = Arc::new(tokio::sync::Notify::new());
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let server = {
+            let hits = Arc::clone(&hits);
+            let first_started = Arc::clone(&first_started);
+            tokio::spawn(async move {
+                loop {
+                    let Ok((stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let hits = Arc::clone(&hits);
+                    let first_started = Arc::clone(&first_started);
+                    tokio::spawn(async move {
+                        let svc = service_fn(move |_req: Request<Incoming>| {
+                            let hits = Arc::clone(&hits);
+                            let first_started = Arc::clone(&first_started);
+                            async move {
+                                // The first fetch hangs until it is cancelled; any later one
+                                // answers at once.
+                                if hits.fetch_add(1, Ordering::SeqCst) == 0 {
+                                    first_started.notify_one();
+                                    std::future::pending::<()>().await;
+                                }
+                                let body = json!({
+                                    "metas": [{ "id": "tt0133093", "type": "movie", "name": "The Matrix" }]
+                                });
+                                Ok::<_, std::convert::Infallible>(Response::new(Full::new(
+                                    Bytes::from(body.to_string()),
+                                )))
+                            }
+                        });
+                        if let Err(err) = http1::Builder::new()
+                            .serve_connection(TokioIo::new(stream), svc)
+                            .await
+                        {
+                            eprintln!("test server connection ended: {err}");
+                        }
+                    });
+                }
+            })
+        };
+
+        let svc = Arc::new(CatalogService::new(true));
+        let settings = Arc::new(LiveSettings {
+            cinemeta: format!("http://127.0.0.1:{port}"),
+            p2p_only: std::sync::atomic::AtomicBool::new(false),
+        });
+        let browse = |svc: &Arc<CatalogService>, settings: &Arc<LiveSettings>| {
+            let svc = Arc::clone(svc);
+            let settings = Arc::clone(settings);
+            tokio::spawn(async move {
+                let node = MockNode {
+                    entries: Vec::new(),
+                    private: false,
+                    meta: None,
+                };
+                svc.browse(
+                    CatalogBrowseQuery::default(),
+                    Some(&node),
+                    settings.as_ref(),
+                )
+                .await
+            })
+        };
+
+        let first = browse(&svc, &settings);
+        tokio::time::timeout(TEST_TIMEOUT, first_started.notified())
+            .await
+            .expect("the first browse reaches Cinemeta");
+        let waiter = browse(&svc, &settings);
+        let key = "movie:top:::0";
+        let deadline = Instant::now() + TEST_TIMEOUT;
+        while lock(&svc.browse_inflight)
+            .get(key)
+            .is_none_or(|tx| tx.receiver_count() == 0)
+        {
+            assert!(Instant::now() < deadline, "the second browse never waited");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        settings.p2p_only.store(true, Ordering::SeqCst);
+        first.abort();
+        let answer = tokio::time::timeout(TEST_TIMEOUT, waiter)
+            .await
+            .expect("the waiting browse answers")
+            .expect("the waiting browse task");
+
+        assert_eq!(answer.source, "p2p-only");
+        assert!(answer.items.is_empty());
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "no Cinemeta request after P2P-only was turned on"
+        );
+        server.abort();
     }
 }
