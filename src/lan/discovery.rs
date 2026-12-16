@@ -295,6 +295,8 @@ impl Inner {
         if self.destroyed.load(Ordering::Acquire) {
             return;
         }
+        // mdns-sd calls this on its own thread; topic listeners (wakeup) spawn tasks.
+        let _runtime = self.runtime.enter();
         // Ignore our own advertisement before allocating and validating its topic strings.
         if super::mdns::txt_get(&service.txt, "peerKey").eq_ignore_ascii_case(&self.peer_key) {
             return;
@@ -369,6 +371,7 @@ impl Inner {
         if self.destroyed.load(Ordering::Acquire) {
             return;
         }
+        let _runtime = self.runtime.enter();
         let Some(record) = service.parse() else {
             return;
         };
@@ -1010,6 +1013,75 @@ mod tests {
             connection.is_ok_and(|connection| connection.is_some()),
             "the fallback must dial, not re-arm another three-second timer",
         );
+    }
+
+    /// mdns-sd reports a sighting on its own thread. A second sighting of a connected peer hands
+    /// its topics to the listeners there, and protomux-wakeup's listener spawns a task: before,
+    /// that panicked with "no reactor running" and killed LAN discovery for the process.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_sighting_on_the_mdns_thread_reaches_listeners_that_spawn() {
+        use crate::lan::host::HostAdapter;
+        use crate::lan::mdns::Adapter;
+
+        let mut keys = [KeyPair::generate(), KeyPair::generate()];
+        keys.sort_by_key(|key| key.public_key);
+        let [small_key, large_key] = keys;
+        let adapter = || {
+            SelfAddressAdapter::with_adapter(
+                Adapter::Host(Arc::new(HostAdapter::new(|_| {}))),
+                Ipv4Addr::LOCALHOST,
+            )
+        };
+        let small = LanDiscovery::open_with_adapter(adapter(), small_key)
+            .await
+            .unwrap();
+        let large = LanDiscovery::open_with_adapter(adapter(), large_key)
+            .await
+            .unwrap();
+        let (connected, mut connections) = tokio::sync::mpsc::unbounded_channel();
+        let _small_listener = small.on_connection(Arc::new(move |connection| {
+            let _ = connected.send(connection);
+        }));
+        let _large_listener = large.on_connection(Arc::new(|_| {}));
+        let (seen, mut topics) = tokio::sync::mpsc::unbounded_channel();
+        let _topic_listener = small.on_peer_topic(Arc::new(move |_mux, topic| {
+            let seen = seen.clone();
+            tokio::spawn(async move {
+                let _ = seen.send(topic);
+            });
+        }));
+        let topic = [23; 32];
+        small.join(topic);
+        large.join(topic);
+        let record = create_records(
+            &large.inner.peer_key,
+            large.port().unwrap(),
+            &[topic_token(&topic)],
+        )
+        .remove(0);
+        let service = DiscoveredService {
+            name: record.name,
+            port: record.port,
+            addresses: vec![Ipv4Addr::LOCALHOST],
+            txt: record.txt,
+        };
+        // The smaller key dials at once.
+        Inner::on_service(&small.inner, &service);
+        let connection = tokio::time::timeout(Duration::from_secs(5), connections.recv()).await;
+        assert!(
+            connection.is_ok_and(|connection| connection.is_some()),
+            "premise: the smaller key dials the peer it sees"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        while topics.try_recv().is_ok() {}
+
+        let inner = small.inner.clone();
+        let sighting = std::thread::spawn(move || Inner::on_service(&inner, &service)).join();
+        let emitted = tokio::time::timeout(Duration::from_secs(5), topics.recv()).await;
+        large.destroy().await;
+        small.destroy().await;
+        assert!(sighting.is_ok(), "a sighting must not panic the mDNS thread");
+        assert_eq!(emitted.ok().flatten(), Some(topic));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
