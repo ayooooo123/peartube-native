@@ -2041,13 +2041,15 @@ where
         let node = self.current()?;
         let body = json!({ "key": request.key });
         let api = lock(&self.shared.api).clone();
+        // Boxed: both removal futures are large, and inline they would grow every future that
+        // awaits `remove_entry` (the worker's whole method dispatch) past a worker thread's stack.
         let through_api = match api {
-            Some(api) => api.remove_entries(Arc::clone(&node), body.clone()).await,
+            Some(api) => Box::pin(api.remove_entries(Arc::clone(&node), body.clone())).await,
             None => None,
         };
         let res = match through_api {
             Some(res) => res?,
-            None => crate::http::remove_entries(&*node, None, &body)
+            None => Box::pin(crate::http::remove_entries(&*node, None, &body))
                 .await
                 .map_err(|error| error.to_string())?,
         };
