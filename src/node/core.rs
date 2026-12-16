@@ -916,6 +916,18 @@ impl CoreNode {
         self.blobs().register_media_streams(streams);
     }
 
+    /// `streamProgress()`: the furthest byte a live HTTP or media-session stream read of core
+    /// `core_key_hex`, if one reads it.
+    pub fn stream_progress(&self, core_key_hex: &str) -> Option<u64> {
+        let key = parse_hex32(core_key_hex)?;
+        self.blobs().stream_progress().get(&key).copied()
+    }
+
+    /// `sourceOf(key)`: the channel a listing key comes from, or the source a watch link named.
+    pub fn source_of(&self, key: &str) -> Option<String> {
+        self.catalog().source_of(key)
+    }
+
     /// Triggers any storage compaction that was deferred while a media stream was active.
     pub fn on_stream_idle(&self) {
         self.blobs().on_stream_idle();
@@ -2136,7 +2148,8 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
     let search = crate::search::GlobalSearch::new(Arc::new(SearchOps {
         shared: weak.clone(),
         swarm: net.swarm().clone(),
-    }));
+    }))
+    .include_synthetic(options.get("includeSynthetic") == Some(&Value::Bool(true)));
     let _ = net.search.set(search.clone());
     {
         let search = search.clone();

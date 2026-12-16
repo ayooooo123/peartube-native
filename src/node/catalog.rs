@@ -1049,6 +1049,7 @@ fn watch_entry(entry: &Announce) -> WatchEntry {
             byte_offset: entry.blob.byte_offset,
             byte_length: entry.blob.byte_length,
         }),
+        synthetic: entry.extra.get("synthetic") == Some(&serde_json::Value::Bool(true)),
     }
 }
 
