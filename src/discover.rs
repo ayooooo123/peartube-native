@@ -2899,6 +2899,122 @@ mod tests {
         );
     }
 
+    /// `creator(n)` in app `test/discover-follow-cap-retention.test.js`.
+    fn saved_creator(n: u32) -> Value {
+        let channel_id = format!("UC{n:022}");
+        json!({
+            "id": format!("youtube:{channel_id}"),
+            "source": "youtube",
+            "name": format!("Creator {n}"),
+            "url": format!("https://www.youtube.com/channel/{channel_id}"),
+            "channelId": channel_id,
+            "avatarUrl": "",
+            "followedAt": 1_000 + n,
+        })
+    }
+
+    fn write_follows(dir: &Path, creators: Vec<Value>) {
+        std::fs::write(
+            dir.join("discover.json"),
+            json!({ "version": 1, "creators": creators }).to_string(),
+        )
+        .expect("write discover.json");
+    }
+
+    fn listed_ids(host: &DiscoverHost) -> Vec<String> {
+        let mut ids: Vec<String> = host.list_creators()["creators"]
+            .as_array()
+            .expect("creators")
+            .iter()
+            .filter_map(|c| c["id"].as_str().map(str::to_owned))
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    /// App #842 (`test/discover-follow-cap-retention.test.js`): a saved list past the follow cap
+    /// keeps every follow through a load and a restart; the cap holds only for a new follow.
+    #[test]
+    fn a_saved_list_past_the_follow_cap_keeps_every_follow() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let creators: Vec<Value> = (0..200).chain([500]).map(saved_creator).collect();
+        let mut expected: Vec<String> = creators
+            .iter()
+            .map(|c| c["id"].as_str().expect("id").to_owned())
+            .collect();
+        expected.sort();
+        write_follows(dir.path(), creators);
+
+        let host = DiscoverHost::open(dir.path(), false, Arc::new(|| None), Arc::new(|| None));
+        assert_eq!(listed_ids(&host), expected, "every follow stays in the loaded list");
+        let rt = tokio::runtime::Runtime::new().expect("rt");
+        assert!(
+            rt.block_on(host.follow_creator(json!({
+                "source": "youtube",
+                "channelId": "UCSJ4gkVC6NrvII8umztf0Ow",
+                "url": "https://www.youtube.com/channel/UCSJ4gkVC6NrvII8umztf0Ow",
+                "name": "Lofi Girl"
+            })))
+            .is_err(),
+            "a new follow past the cap is refused"
+        );
+        let reopened = DiscoverHost::open(dir.path(), false, Arc::new(|| None), Arc::new(|| None));
+        assert_eq!(listed_ids(&reopened), expected, "every follow survives a restart");
+    }
+
+    /// App #838 (`test/discover-upgrade-retention.test.js`): reclaim moves a legacy folder's
+    /// follows into the current store; a creator followed in both keeps the current entry, and an
+    /// import that would pass the follow cap moves nothing, so the folder stays.
+    #[test]
+    fn legacy_follows_import_keeps_newer_follows_and_the_cap() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let legacy = tempfile::tempdir().expect("legacy");
+        let named = |n: u32, name: &str| {
+            let mut creator = saved_creator(n);
+            creator["name"] = json!(name);
+            creator
+        };
+        write_follows(dir.path(), vec![named(1, "Newer A"), named(3, "Newer C")]);
+        write_follows(legacy.path(), vec![named(1, "Legacy A"), named(2, "Legacy B")]);
+        let host = DiscoverHost::open(dir.path(), false, Arc::new(|| None), Arc::new(|| None));
+        assert!(host.import_legacy_follows(legacy.path()));
+
+        let reopened = DiscoverHost::open(dir.path(), false, Arc::new(|| None), Arc::new(|| None));
+        let names: std::collections::BTreeMap<String, String> = reopened.list_creators()
+            ["creators"]
+            .as_array()
+            .expect("creators")
+            .iter()
+            .map(|c| {
+                (
+                    c["id"].as_str().unwrap_or_default().to_owned(),
+                    c["name"].as_str().unwrap_or_default().to_owned(),
+                )
+            })
+            .collect();
+        let id = |n: u32| saved_creator(n)["id"].as_str().expect("id").to_owned();
+        assert_eq!(
+            names,
+            [
+                (id(1), "Newer A".to_owned()),
+                (id(2), "Legacy B".to_owned()),
+                (id(3), "Newer C".to_owned()),
+            ]
+            .into_iter()
+            .collect()
+        );
+        // The same folder again has nothing missing.
+        assert!(reopened.import_legacy_follows(legacy.path()));
+
+        let full = tempfile::tempdir().expect("full");
+        write_follows(full.path(), (100..300).map(saved_creator).collect());
+        assert!(
+            !reopened.import_legacy_follows(full.path()),
+            "an import past the follow cap moves nothing"
+        );
+        assert_eq!(listed_ids(&reopened).len(), 3);
+    }
+
     #[test]
     fn discover_creators_persist_across_reopen() {
         let dir = tempfile::tempdir().expect("tempdir");

@@ -724,6 +724,13 @@ impl Channel {
         hex_encode(self.auto.local.key())
     }
 
+    /// `signsGenesis(bee)`: this store signs the base's genesis core, as its local writer. A
+    /// Create retried after a failed one reopens a bootstrap first opened by key without the
+    /// signer, and that bootstrap session stays read-only.
+    pub fn signs_genesis(&self) -> bool {
+        self.auto.local.writable() && *self.auto.local.key() == self.auto.key
+    }
+
     pub fn use_primary(&self) -> bool {
         self.use_primary.load(Ordering::Acquire)
     }

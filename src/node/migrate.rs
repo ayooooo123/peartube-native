@@ -250,12 +250,12 @@ fn entry_fingerprint(op: &Value) -> String {
     format!("{}\0{}\0{size}", text("id"), text("sha256"))
 }
 
-/// `discoverCandidateChannels(store, foundedHex, primaryKey)`: the channel this device founded, the
-/// legacy `tracker` channel and the guest channel, each when it holds blocks and is not the running
-/// one.
+/// `discoverCandidateChannels(store, foundedKeys, primaryKey)`: the channels this device founded
+/// (the current one and those it replaced), the legacy `tracker` channel and the guest channel,
+/// each when it holds blocks and is not the running one.
 async fn discover_candidate_channels(
     store: &Corestore,
-    founded: &str,
+    founded_keys: &[String],
     primary: &str,
 ) -> Result<Vec<(String, [u8; 32])>, String> {
     fn add(found: &mut Vec<(String, [u8; 32])>, primary: &str, ns: &str, key: [u8; 32]) {
@@ -264,9 +264,16 @@ async fn discover_candidate_channels(
         }
     }
     let mut found = Vec::new();
-    if founded != primary
-        && let Some(founded_key) = parse_hex32(founded)
-    {
+    for founded in founded_keys {
+        if !is_hex64(founded) || founded == primary {
+            continue;
+        }
+        let Some(founded_key) = parse_hex32(founded) else {
+            continue;
+        };
+        if found.iter().any(|(_, seen)| *seen == founded_key) {
+            continue;
+        }
         for ns in ["tracker".to_owned(), format!("channel:{founded}")] {
             let mut opts = StoreGetOptions::key(founded_key);
             opts.inactive = true;
@@ -317,12 +324,17 @@ async fn migrate_same_store(
     let (Some(blobs), Some(net)) = (shared.blobs.get(), shared.net.get()) else {
         return Err("Node is not open".to_owned());
     };
-    let founded = shared
+    let founded: Vec<String> = shared
         .identity
         .lock()
         .await
         .as_ref()
-        .map(|identity| identity.founded_key().to_owned())
+        .map(|identity| {
+            std::iter::once(identity.founded_key())
+                .chain(identity.former_founded_keys().iter().map(String::as_str))
+                .map(str::to_owned)
+                .collect()
+        })
         .unwrap_or_default();
     let store = shared.storage.store();
     let primary = channel.primary_key();
@@ -1159,7 +1171,10 @@ async fn migrate_legacy_dir(
     }
     let legacy = read_legacy_identity(legacy_dir);
     legacy.check()?;
-    let founded = legacy.founded.clone();
+    let founded: Vec<String> = std::iter::once(&legacy.founded)
+        .chain(&legacy.former_founded)
+        .cloned()
+        .collect();
     let old_store = Corestore::open_with_options(
         &cs_dir,
         hypercore::storage::StoreOptions {
@@ -1442,6 +1457,94 @@ async fn cleanup_ghost_sources(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// App #878 (`test/legacy-node-store.test.js`, "without a channel folder, only the old folder
+    /// of this account moves"): the start's seed, phrase or tracker picks the one old folder that
+    /// belongs to it, and an unproven account's folder stays.
+    #[test]
+    fn only_the_old_folder_of_this_account_moves_into_node() {
+        const SEED_A: &str = "abababababababababababababababababababababababababababababababab";
+        const SEED_B: &str = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
+        const SEED_C: &str = "efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef";
+        const PHRASE: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+        let followed_key = "12".repeat(32);
+        let phrase_folder_key = "34".repeat(32);
+        let root = tempfile::tempdir().expect("tempdir");
+        let trackers = root.path().join("trackers");
+        let old_store = |name: &str, identity: serde_json::Value, vault: Option<serde_json::Value>| {
+            let dir = trackers.join(name);
+            std::fs::create_dir_all(dir.join("corestore")).expect("store dir");
+            std::fs::write(dir.join("identity.json"), identity.to_string()).expect("identity");
+            if let Some(vault) = vault {
+                std::fs::write(dir.join("vault.enc"), vault.to_string()).expect("vault");
+            }
+            dir
+        };
+        let seeded = |seed: &str| serde_json::json!({ "masterSeed": seed, "founded": "" });
+        let node_dir = root.path().join("node");
+        let adopt = |tracker: &str, seed: &str, phrase: &str| {
+            adopt_legacy_node_store(&node_dir, tracker, seed, phrase)
+        };
+        let clear_node = || std::fs::remove_dir_all(&node_dir).expect("remove node/");
+
+        let a = old_store("channels-v2", seeded(SEED_A), None);
+        // A start that names another account never takes the one old folder.
+        assert_eq!(adopt("", "", PHRASE), None);
+        assert_eq!(adopt("", SEED_B, ""), None);
+        assert_eq!(adopt("", "", "not a valid phrase"), None);
+        // A store that is not node/ never takes an old folder.
+        assert_eq!(adopt_legacy_node_store(&root.path().join("peer"), "", "", ""), None);
+        assert!(a.exists());
+
+        let phrase_seed = hex_encode(&crate::mnemonic::mnemonic_to_master_seed(PHRASE).expect("seed"));
+        let linked = old_store("linked", seeded(&phrase_seed), None);
+        let vaulted_key = channel_key_of(SEED_C).expect("channel of SEED_C");
+        let vaulted = old_store(
+            "default",
+            seeded(""),
+            Some(serde_json::json!({
+                "v": 1, "nonce": "0".repeat(48), "ct": "sealed", "founded": "",
+                "channelKey": vaulted_key,
+            })),
+        );
+
+        // Several accounts and nothing to choose by: no folder moves.
+        assert_eq!(adopt("", "", ""), None);
+        assert!(a.exists() && linked.exists() && vaulted.exists());
+
+        // The recovery phrase names the account, not the folder.
+        assert_eq!(adopt("", "", PHRASE), Some(linked.clone()));
+        assert!(node_dir.join("corestore").exists());
+        clear_node();
+
+        // A vaulted folder keeps its seed encrypted; its vault header names the channel.
+        assert_eq!(adopt(&vaulted_key, SEED_B, ""), None);
+        assert!(vaulted.exists());
+        assert_eq!(adopt(&vaulted_key, SEED_C, ""), Some(vaulted.clone()));
+        clear_node();
+
+        // The node loads the start's seed over the folder's own, so a folder with another seed
+        // stays.
+        let followed = old_store(&followed_key, seeded(SEED_A), None);
+        assert_eq!(adopt(&followed_key, SEED_B, ""), None);
+        assert_eq!(adopt(&followed_key, "", PHRASE), None);
+        assert!(followed.exists());
+        // Older builds saved the recovery phrase itself; its seed counts as the folder's seed.
+        let phrase_only = old_store(
+            &phrase_folder_key,
+            serde_json::json!({ "mnemonic": PHRASE }),
+            None,
+        );
+        assert_eq!(adopt(&phrase_folder_key, SEED_B, ""), None);
+        assert_eq!(adopt(&phrase_folder_key, "", PHRASE), Some(phrase_only));
+        clear_node();
+        // A granted writer follows a channel that its own seed does not derive.
+        assert_eq!(adopt(&followed_key, SEED_A, ""), Some(followed));
+        clear_node();
+
+        // With one old account left, it moves when the start names no account.
+        assert_eq!(adopt("", "", ""), Some(a));
+    }
 
     #[test]
     fn legacy_dirs_skip_self_duplicates_markers_and_folders_without_a_store() {
