@@ -103,6 +103,15 @@ pub trait AppendAuthority: Send + Sync {
     fn epoch_access(&self, _epoch: u64) -> Option<(String, String)> {
         None
     }
+    /// `ctx.identity.isVaultLocked()`.
+    fn vault_locked(&self) -> bool {
+        false
+    }
+    /// Changes whenever `ctx.identity.idVault` is replaced (lock, unlock, seed switch): a write
+    /// compares it around its owner read.
+    fn vault_generation(&self) -> u64 {
+        0
+    }
 }
 
 /// `ctx.update()`: a change notification.
@@ -583,6 +592,8 @@ pub struct Channel {
     hooks: Hooks,
     tracker: Corestore,
     closing: Arc<AtomicBool>,
+    /// `channel.closing`: set once `close` starts, before the node's `closing` may be.
+    closed: AtomicBool,
     worklet: bool,
     replication: Option<Arc<ScopedReplication>>,
 }
@@ -650,6 +661,7 @@ impl Channel {
             hooks,
             tracker: store,
             closing,
+            closed: AtomicBool::new(false),
             worklet,
             replication,
         }))
@@ -994,16 +1006,76 @@ impl Channel {
 
     /// `append(op)`: durable, with the claim a linked device needs, guarded by a pre-append
     /// `dry_run` check so invalid, unauthorized, or no-op ops never grow the writer core.
+    ///
+    /// A write this device cannot get admitted (not a writer, and no claim apply accepts) waits
+    /// until a grant lands it, with no limit: a caller that must give up bounds it with
+    /// [`crate::node::admission::bound_admission`].
     pub async fn append(&self, op: Value) -> Result<(), ChannelError> {
+        // Checked when this node writes, not in `decode_op`: replicated apply must index the same
+        // ops as older nodes do.
+        if op.get("type").and_then(Value::as_str) == Some("announce")
+            && op.get("synthetic").is_some_and(|flag| !flag.is_boolean())
+        {
+            return Err(ChannelError("synthetic must be true or false".into()));
+        }
+        match self.start_write(op).await? {
+            Some((before, writable)) => self.landed(before, writable).await,
+            None => Ok(()),
+        }
+    }
+
+    /// The owner record a claim of another channel's vault needs, read with no timeout: a slow
+    /// record must not end the write. A lock or a seed switch during the read zeroized the vault
+    /// that would sign the claim, so the write ends there.
+    async fn claim_owner(
+        &self,
+        authority: &Arc<dyn AppendAuthority>,
+    ) -> Result<Option<String>, ChannelError> {
+        let generation = authority.vault_generation();
+        let owner = self.view().get(b"meta/owner").await?;
+        if authority.vault_generation() != generation {
+            return Err(ChannelError(if authority.vault_locked() {
+                "Vault is locked".into()
+            } else {
+                "Vault changed during the write".into()
+            }));
+        }
+        Ok(owner.map(|entry| String::from_utf8_lossy(&entry.value).trim().to_owned()))
+    }
+
+    /// Everything up to Autobee holding the op. `Some((before, writable))` once appended, `None`
+    /// when the dry-run accepts it as a no-op.
+    async fn start_write(&self, op: Value) -> Result<Option<(u64, bool)>, ChannelError> {
         let writer_hex = self.local_key();
         let authority = lock(&self.authority).clone();
         let writable = self.writable();
+        let vault_key = authority
+            .as_ref()
+            .and_then(|authority| authority.vault_channel_key());
+        // Read only when the vault is another channel's: this channel's vault claims without it,
+        // and a joiner that no peer has served the record yet would wait here with nothing written.
         let can_claim = match &authority {
-            Some(authority) => self.authority_matches_channel(authority).await,
-            None => false,
+            Some(_) if vault_key.as_deref() == Some(self.primary_key.as_str()) => true,
+            Some(authority) if !writable && vault_key.is_some() => {
+                let owner = self.claim_owner(authority).await?;
+                owner.is_some() && owner == authority.owner_public_key()
+            }
+            // A writer needs no claim.
+            _ => false,
         };
+        let is_claim = op.get("type").and_then(Value::as_str) == Some("claim");
+        // apply admits an unknown writer through a valid claim or a writer's grant. Without
+        // either, Autobee holds the write until a grant arrives.
+        let unadmitted = !writable && !can_claim && !is_claim;
+        if unadmitted
+            && authority
+                .as_ref()
+                .is_some_and(|authority| authority.vault_locked())
+        {
+            return Err(ChannelError("Vault is locked".into()));
+        }
         let payload =
-            if !writable && can_claim && op.get("type").and_then(Value::as_str) != Some("claim") {
+            if !writable && can_claim && !is_claim {
                 match authority
                     .as_ref()
                     .and_then(|authority| authority.sign_claim(&self.primary_key, &writer_hex))
@@ -1052,7 +1124,7 @@ impl Channel {
                         || key.starts_with("writer/")
                         || key.starts_with("revoked/");
                     if !system_protected && !self.view_has_key_timeout(key.as_bytes()).await {
-                        return Ok(());
+                        return Ok(None);
                     }
                 }
                 if matches!(op_type, "announce" | "source" | "owner" | "grant") {
@@ -1072,7 +1144,7 @@ impl Channel {
                     };
                     if authorized {
                         self.use_primary.store(true, Ordering::Release);
-                        return Ok(());
+                        return Ok(None);
                     }
                 }
                 return Err(ChannelError(format!(
@@ -1093,7 +1165,10 @@ impl Channel {
                 .await;
             let has_claim = decoded.get("claim").and_then(Value::as_str).is_some()
                 || decoded.get("sig").and_then(Value::as_str).is_some();
-            let should_dry_run = self.view().head().is_some_and(|head| head.length > 0)
+            // An unadmitted writer has no role yet, so the dry-run would drop the write that
+            // Autobee holds for a grant.
+            let should_dry_run = !unadmitted
+                && self.view().head().is_some_and(|head| head.length > 0)
                 && (has_writer_record
                     || (has_claim && self.view_has_key_timeout(b"meta/owner").await));
             if should_dry_run {
@@ -1124,6 +1199,12 @@ impl Channel {
             .append(vec![raw], !writable)
             .await
             .map_err(|error| ChannelError(error.to_string()))?;
+        Ok(Some((before, writable)))
+    }
+
+    /// Waits until the local core holds the write. An unadmitted write grows it only once a grant
+    /// lands, which can be never; it stops only when the node or this channel closes.
+    async fn landed(&self, before: u64, writable: bool) -> Result<(), ChannelError> {
         if writable {
             self.auto
                 .updated()
@@ -1132,18 +1213,13 @@ impl Channel {
         } else {
             let _ = tokio::time::timeout(Duration::from_secs(5), self.auto.updated()).await;
         }
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            if self.auto.local.length() > before {
-                break;
-            }
-            if self.closing.load(Ordering::Acquire) {
+        while self.auto.local.length() <= before {
+            // A failed open closes the channel before the node sets `closing`, and an update of a
+            // closed channel never advances: without the channel check the poll ran on forever.
+            if self.closing() || self.closed.load(Ordering::Acquire) {
                 return Err(ChannelError(
                     "Node closed before the write was durable".into(),
                 ));
-            }
-            if !writable && tokio::time::Instant::now() >= deadline {
-                break;
             }
             tokio::time::sleep(WRITE_POLL).await;
             let _ = tokio::time::timeout(APPLIED_TIMEOUT, self.auto.update()).await;
@@ -1427,6 +1503,7 @@ impl Channel {
 
     /// Closes the tracker (`channel.close()`).
     pub async fn close(&self) {
+        self.closed.store(true, Ordering::Release);
         let cores = std::mem::take(&mut *lock(&self.writer_cores));
         for (_, core) in cores {
             core.close();

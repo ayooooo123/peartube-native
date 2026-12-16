@@ -369,6 +369,18 @@ impl AppendAuthority for Authority {
             .map(|vault| vault.sign_claim(channel, writer))
     }
 
+    fn vault_locked(&self) -> bool {
+        self.0
+            .upgrade()
+            .is_some_and(|shared| shared.is_vault_locked())
+    }
+
+    fn vault_generation(&self) -> u64 {
+        self.0
+            .upgrade()
+            .map_or(0, |shared| shared.vault_generation.load(Ordering::Acquire))
+    }
+
     fn epoch_access(&self, epoch: u64) -> Option<(String, String)> {
         let shared = self.0.upgrade()?;
         let channel_key = shared.channel.get()?.primary_key();
@@ -618,6 +630,8 @@ pub struct Shared {
     pub pairing: OnceLock<Arc<DevicePairing>>,
     pub identity: tokio::sync::Mutex<Option<IdentityStore<ChannelHandle>>>,
     pub vault: Mutex<Option<crate::mnemonic::Identity>>,
+    /// Bumped whenever `vault` becomes another vault or none (lock, unlock, seed switch).
+    pub vault_generation: AtomicU64,
     pub vault_locked: AtomicBool,
     pub founded_key: Mutex<String>,
     pub access_keys: Mutex<Map<String, Value>>,
@@ -698,10 +712,19 @@ impl Shared {
     /// Copies the vault and saved access keys out for the synchronous callers.
     fn refresh_from(&self, identity: &IdentityStore<ChannelHandle>) {
         let mut slot = lock(&self.vault);
+        let next = identity.id_vault().cloned();
+        let same = match (slot.as_ref(), next.as_ref()) {
+            (Some(old), Some(new)) => old.master_seed == new.master_seed,
+            (None, None) => true,
+            _ => false,
+        };
+        if !same {
+            self.vault_generation.fetch_add(1, Ordering::AcqRel);
+        }
         if let Some(mut old) = slot.take() {
             old.zeroize();
         }
-        *slot = identity.id_vault().cloned();
+        *slot = next;
         self.vault_locked
             .store(identity.is_vault_locked(), Ordering::Release);
         // What Account Sync reads: `foundedKey() || vaultMetadata()?.founded || ''`.
@@ -777,6 +800,22 @@ impl Shared {
             )
             .await;
     }
+}
+
+/// `node.append(op)`: the channel write, then the local catalog and the app see it.
+async fn append_op(channel: Arc<Channel>, catalog: Arc<Catalog>, op: Value) -> Result<(), NodeError> {
+    channel.append(op.clone()).await?;
+    match op.get("type").and_then(Value::as_str) {
+        Some("announce") => catalog.record_local_announce(&op),
+        Some("remove") => {
+            if let Some(key) = op.get("key").and_then(Value::as_str) {
+                catalog.remove_local_announce(key);
+            }
+        }
+        _ => {}
+    }
+    channel.changed();
+    Ok(())
 }
 
 /// The real node: `createNode(opts)`.
@@ -1523,6 +1562,7 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
         pairing: OnceLock::new(),
         identity: tokio::sync::Mutex::new(None),
         vault: Mutex::new(None),
+        vault_generation: AtomicU64::new(0),
         vault_locked: AtomicBool::new(false),
         founded_key: Mutex::new(String::new()),
         access_keys: Mutex::new(Map::new()),
@@ -3269,18 +3309,25 @@ impl Node for CoreNode {
     }
 
     async fn append(&self, op: Value) -> Result<(), Self::Error> {
-        self.channel().append(op.clone()).await?;
-        match op.get("type").and_then(Value::as_str) {
-            Some("announce") => self.catalog().record_local_announce(&op),
-            Some("remove") => {
-                if let Some(key) = op.get("key").and_then(Value::as_str) {
-                    self.catalog().remove_local_announce(key);
-                }
+        append_op(self.channel(), self.catalog(), op).await
+    }
+
+    async fn append_within(
+        &self,
+        op: Value,
+        unadmitted_wait: Duration,
+    ) -> Result<(), super::admission::AppendError> {
+        let channel = self.channel();
+        // The write runs on its own so it can still land after the caller stops waiting.
+        let write = tokio::spawn(append_op(channel.clone(), self.catalog(), op));
+        let landing: futures_util::future::BoxFuture<'static, Result<(), String>> = Box::pin(async move {
+            match write.await {
+                Ok(result) => result.map_err(|error| error.to_string()),
+                Err(error) => Err(error.to_string()),
             }
-            _ => {}
-        }
-        self.channel().changed();
-        Ok(())
+        });
+        let landing = futures_util::FutureExt::shared(landing);
+        super::admission::bound_admission(landing, unadmitted_wait, || channel.writable()).await
     }
 
     async fn publish(
@@ -4076,9 +4123,15 @@ impl Node for CoreNode {
         &self,
         legacy_dirs: Vec<String>,
         protect_dirs: Vec<String>,
+        import_follows: Option<super::migrate::FollowsImporter>,
     ) -> Result<ReclaimLegacyStorageResult, String> {
-        super::migrate::reclaim_legacy_storage(Arc::clone(&self.inner), legacy_dirs, protect_dirs)
-            .await
+        super::migrate::reclaim_legacy_storage(
+            Arc::clone(&self.inner),
+            legacy_dirs,
+            protect_dirs,
+            import_follows,
+        )
+        .await
     }
 
     async fn has_blob_blocks(&self, blobs_hex: &str, block_offset: u64, block_length: u64) -> bool {

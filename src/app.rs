@@ -2385,7 +2385,7 @@ where
             protect_dirs.push(cast_dir);
         }
         let res = node
-            .reclaim_legacy_storage(request.legacy_dirs, protect_dirs)
+            .reclaim_legacy_storage(request.legacy_dirs, protect_dirs, None)
             .await?;
         if res.migrated > 0 || res.removed > 0 {
             self.update();
