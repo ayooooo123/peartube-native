@@ -54,3 +54,6 @@ note holds the rest. `PARITY.md` names the app PRs each Rust module absorbs.
   after it, 15 of 15 match.
 - 2026-12-16: `JS_REF` is app `1dd01d927` (#914), which changes no contract file (`src`, `bin`, `worklet/worker.js`);
   `check.mjs` at that commit: 15 of 15 match.
+- 2026-12-16: `JS_REF` is app `836f18c79` (app PR #917 on app main `cb4364688`). Its contract changes are
+  `src/traffic.js` (app #916, ported in native #134) and `src/peer-commands.js` `settings.update`, whose reply
+  `peer_commands` already matched. `check.mjs` at that commit: 15 of 15 match.
