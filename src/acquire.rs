@@ -19,6 +19,8 @@ use std::time::Duration;
 
 use crate::ssrf::{GuardedRequestError, private_urls_allowed, send_guarded_request};
 use bytes::Bytes;
+use futures_util::FutureExt;
+use futures_util::future::{BoxFuture, Shared};
 use http_body_util::Full;
 use hyper::body::{Body, Incoming};
 use rand::RngCore;
@@ -27,8 +29,10 @@ use tokio::io::{AsyncRead, ReadBuf};
 use tokio::sync::Notify;
 use tokio::time::{Instant, Sleep};
 
+use crate::diagnostics::{self, Level};
 use crate::identify::{self, DownloadProgress, Downloaded};
 use crate::node::Node;
+use crate::node::admission::{AppendError, CHANNEL_NOT_WRITABLE};
 use crate::node::api::PutMeta;
 use crate::node::hash_state::base64_encode;
 
@@ -38,6 +42,49 @@ pub const TERMINAL_STATUS: [u16; 6] = [400, 401, 403, 404, 410, 451];
 /// owner can end that failure.
 const ANNOUNCE_RETRY_MS: u64 = 3_000;
 const ANNOUNCE_RETRY_LOCKED_MS: u64 = 15_000;
+/// The code of an announce attempt that ran past its limit (`announceWithin`); the write keeps running.
+pub const ANNOUNCE_TIMEOUT: &str = "ANNOUNCE_TIMEOUT";
+/// `UNADMITTED_WAIT`: how long the acquirer's channel write waits to be admitted when this device is not a writer
+/// yet. It is under the 60 s announce attempt, so a job shows `CHANNEL_NOT_WRITABLE`.
+pub const UNADMITTED_WAIT: Duration = Duration::from_secs(20);
+
+/// What an announce attempt that ran past `limit` shows: "Adding to the library took over 60 s. It keeps trying."
+pub fn announce_timeout_message(limit: Duration) -> String {
+    format!(
+        "Adding to the library took over {} s. It keeps trying.",
+        limit.as_millis().div_ceil(1000)
+    )
+}
+
+/// A channel write that keeps running when its caller stops waiting: the outcome every caller of one write sees.
+pub type Write = Shared<BoxFuture<'static, Result<(), String>>>;
+
+/// Starts `append` as a task of its own, so a caller that gives up (`announce_within`) does not end the write.
+pub fn spawn_write<F>(append: F) -> Write
+where
+    F: Future<Output = Result<(), String>> + Send + 'static,
+{
+    let task = tokio::spawn(append);
+    async move { task.await.unwrap_or_else(|error| Err(error.to_string())) }
+        .boxed()
+        .shared()
+}
+
+/// `announceWithin`: waits for `write` up to `limit`, then gives up with [`ANNOUNCE_TIMEOUT`]. The write keeps
+/// running: a channel write waits on Autobee and has no limit of its own, and a saved file must not wait behind it
+/// at "Saving" forever.
+pub async fn announce_within(
+    write: impl Future<Output = Result<(), AcquireError>>,
+    limit: Duration,
+) -> Result<(), AcquireError> {
+    match tokio::time::timeout(limit, write).await {
+        Ok(result) => result,
+        Err(_) => Err(AcquireError::Coded {
+            code: ANNOUNCE_TIMEOUT,
+            message: announce_timeout_message(limit),
+        }),
+    }
+}
 /// The headers `merge_headers` starts from.
 pub const DEFAULT_HEADERS: [(&str, &str); 3] = [
     ("user-agent", "VLC/3.0.18 LibVLC/3.0.18"),
@@ -78,27 +125,42 @@ pub enum AcquireError {
     Source(SourceError),
     Message(String),
     Restart(String),
+    /// A failure the app tags with an `err.code` (`ANNOUNCE_TIMEOUT`).
+    Coded {
+        code: &'static str,
+        message: String,
+    },
 }
 
 impl AcquireError {
     pub fn message(&self) -> String {
         match self {
             Self::Source(error) => error.message.clone(),
-            Self::Message(message) | Self::Restart(message) => message.clone(),
+            Self::Message(message) | Self::Restart(message) | Self::Coded { message, .. } => {
+                message.clone()
+            }
+        }
+    }
+
+    /// The app's `err.code`, when the failure has one.
+    pub fn code(&self) -> Option<&'static str> {
+        match self {
+            Self::Coded { code, .. } => Some(code),
+            _ => None,
         }
     }
 
     pub fn status(&self) -> Option<u16> {
         match self {
             Self::Source(error) => error.status,
-            Self::Message(_) | Self::Restart(_) => None,
+            _ => None,
         }
     }
 
     pub fn retry_after(&self) -> Option<Duration> {
         match self {
             Self::Source(error) => error.retry_after,
-            Self::Message(_) | Self::Restart(_) => None,
+            _ => None,
         }
     }
 
@@ -455,10 +517,15 @@ impl Job {
 
     /// `job.retryAt > now`: the wait after a failed announce has not ended.
     fn waits_for_retry(&self, now: u64) -> bool {
+        self.retry_at() > now as f64
+    }
+
+    /// When a failed announce may run again (`retryAt || 0`).
+    fn retry_at(&self) -> f64 {
         self.extra
             .get("retryAt")
             .and_then(Value::as_f64)
-            .is_some_and(|at| at > now as f64)
+            .unwrap_or(0.0)
     }
 
     fn from_json(value: &Value) -> Option<Self> {
@@ -1691,6 +1758,8 @@ pub struct AcquireOptions {
     pub ubit_config_dir: Option<String>,
     pub on_done: Option<Arc<dyn Fn(Value, Value) + Send + Sync>>,
     pub copy_stall: Duration,
+    /// One attempt at the channel write of a stored file (`announceWithin`); the job then retries and shows why.
+    pub announce_timeout: Duration,
     pub now_ms: Arc<dyn Fn() -> u64 + Send + Sync>,
 }
 
@@ -1706,6 +1775,7 @@ impl Default for AcquireOptions {
             ubit_config_dir: None,
             on_done: None,
             copy_stall: Duration::from_millis(120_000),
+            announce_timeout: Duration::from_millis(60_000),
             now_ms: Arc::new(|| {
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -1713,6 +1783,26 @@ impl Default for AcquireOptions {
                     .unwrap_or(0)
             }),
         }
+    }
+}
+
+/// A job's channel write (`joinedWrites` entry): the bounded attempt every caller joins, and its refusal once the
+/// attempt ended with `CHANNEL_NOT_WRITABLE` while the write still runs.
+struct JoinedWrite {
+    attempt: Attempt,
+    refused: Arc<Mutex<Option<AcquireError>>>,
+}
+
+type Attempt = Shared<BoxFuture<'static, Result<(), AppendError>>>;
+
+/// A bounded write's failure as the job shows it: `CHANNEL_NOT_WRITABLE` keeps its code.
+fn append_error(error: AppendError) -> AcquireError {
+    match error {
+        AppendError::NotWritable(not_writable) => AcquireError::Coded {
+            code: CHANNEL_NOT_WRITABLE,
+            message: not_writable.to_string(),
+        },
+        AppendError::Failed(message) => AcquireError::Message(message),
     }
 }
 
@@ -1728,6 +1818,11 @@ struct Inner<N: Node> {
     source_errors: Mutex<HashMap<String, AcquireError>>,
     concurrency: AtomicUsize,
     running: Mutex<HashMap<String, Arc<Cancel>>>,
+    /// One channel write per job (`joinedWrites`): a retry joins the write that still runs instead of appending
+    /// the op a second time.
+    writes: Mutex<HashMap<String, JoinedWrite>>,
+    /// Whether the last slot went to an announce: free slots alternate between announces and downloads.
+    announced_last: AtomicBool,
     active: AtomicUsize,
     idle: Notify,
     closed: Arc<AtomicBool>,
@@ -1816,21 +1911,37 @@ where
                 if running.len() >= self.concurrency() {
                     return;
                 }
-                let index = jobs
-                    .iter()
-                    .position(|job| {
-                        job.status == JobStatus::Announcing
-                            && !running.contains_key(&job.job_id)
-                            && !job.waits_for_retry(now)
-                    })
-                    .or_else(|| {
-                        jobs.iter().position(|job| {
-                            job.status == JobStatus::Queued && !running.contains_key(&job.job_id)
-                        })
-                    });
+                // While announces and downloads both wait, free slots alternate between the two kinds: two stalled
+                // announces that take turns cannot hold one slot from a queued download for good, and a long queue
+                // cannot hold it from an announce. Among ready announces, the one that came due first (the lowest
+                // `retryAt`) goes first, so two that never land cannot take every turn from a third.
+                let mut announcing: Option<(usize, f64)> = None;
+                for (index, job) in jobs.iter().enumerate() {
+                    if job.status != JobStatus::Announcing
+                        || running.contains_key(&job.job_id)
+                        || job.waits_for_retry(now)
+                    {
+                        continue;
+                    }
+                    let due = job.retry_at();
+                    if announcing.is_none_or(|(_, best)| due < best) {
+                        announcing = Some((index, due));
+                    }
+                }
+                let announcing = announcing.map(|(index, _)| index);
+                let queued = jobs.iter().position(|job| {
+                    job.status == JobStatus::Queued && !running.contains_key(&job.job_id)
+                });
+                let index = if self.announced_last.load(Ordering::SeqCst) {
+                    queued.or(announcing)
+                } else {
+                    announcing.or(queued)
+                };
                 let Some(index) = index else {
                     return;
                 };
+                self.announced_last
+                    .store(Some(index) == announcing, Ordering::SeqCst);
                 let job = &mut jobs[index];
                 if job.source.as_ref().is_some_and(|source| !source.page) && job.store.is_none() {
                     job.store = Some(self.new_store());
@@ -1845,13 +1956,23 @@ where
                 } else {
                     JobStatus::Running
                 };
-                job.error = Some(Value::Null);
+                // An announce that failed keeps its reason on show until a retry lands.
+                if job.announce.is_none() {
+                    job.error = Some(Value::Null);
+                }
                 let id = job.job_id.clone();
+                let status = job.status;
                 let cancel = Arc::new(Cancel::new());
                 running.insert(id.clone(), cancel.clone());
-                (id, cancel)
+                (id, cancel, status)
             };
             self.save();
+            diagnostics::event(
+                Level::Info,
+                "acquire",
+                "job started",
+                Some(json!({ "jobId": picked.0, "status": picked.2.as_str() })),
+            );
             self.active.fetch_add(1, Ordering::SeqCst);
             let inner = self.clone();
             tokio::spawn(async move {
@@ -1950,30 +2071,126 @@ where
         let Some(announce) = self.snapshot(id).and_then(|job| job.announce) else {
             return Ok(());
         };
-        self.node
-            .append(announce.clone())
-            .await
-            .map_err(|error| AcquireError::Message(error.to_string()))?;
-        let size = announce.get("size").and_then(Value::as_u64);
-        let sha256 = announce
-            .get("sha256")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        self.with_job(id, |job| {
+        self.announce(id, announce).await?;
+        // Cancelled while its write ran: the job left the list, and a late landing must not bring it back.
+        let status = if self.mark_announced(id) {
+            JobStatus::Done
+        } else {
+            JobStatus::Removed
+        };
+        diagnostics::event(
+            Level::Info,
+            "acquire",
+            "job done",
+            Some(json!({ "jobId": id, "status": status.as_str() })),
+        );
+        Ok(())
+    }
+
+    /// `announce` (`joinedWrites`): the channel write of a job's announce, at most `announce_timeout` long. A
+    /// retry joins the write that still runs; a write that lands after every caller stopped waiting finishes its
+    /// job in [`Self::landed`].
+    async fn announce(self: &Arc<Self>, id: &str, op: Value) -> Result<(), AcquireError> {
+        let attempt = {
+            let mut writes = self.writes.lock().expect("acquirer writes");
+            match writes.get(id) {
+                Some(entry) => {
+                    // Refused for now and still running: a retry gets that refusal again at once.
+                    if let Some(refused) = entry.refused.lock().expect("refused write").clone() {
+                        return Err(refused);
+                    }
+                    entry.attempt.clone()
+                }
+                None => {
+                    let node = self.node.clone();
+                    let task =
+                        tokio::spawn(async move { node.append_within(op, UNADMITTED_WAIT).await });
+                    let attempt: Attempt = async move {
+                        task.await
+                            .unwrap_or_else(|error| Err(AppendError::Failed(error.to_string())))
+                    }
+                    .boxed()
+                    .shared();
+                    let refused = Arc::new(Mutex::new(None));
+                    writes.insert(
+                        id.to_owned(),
+                        JoinedWrite {
+                            attempt: attempt.clone(),
+                            refused: refused.clone(),
+                        },
+                    );
+                    let (inner, id, settled) =
+                        (Arc::downgrade(self), id.to_owned(), attempt.clone());
+                    tokio::spawn(async move {
+                        let landed = match settled.await {
+                            Ok(()) => true,
+                            Err(AppendError::NotWritable(not_writable)) => {
+                                let landing = not_writable.landing.clone();
+                                *refused.lock().expect("refused write") =
+                                    Some(append_error(AppendError::NotWritable(not_writable)));
+                                landing.await.is_ok()
+                            }
+                            Err(AppendError::Failed(_)) => false,
+                        };
+                        if let Some(inner) = inner.upgrade() {
+                            if landed {
+                                inner.landed(&id);
+                            }
+                            inner.writes.lock().expect("acquirer writes").remove(&id);
+                        }
+                    });
+                    attempt
+                }
+            }
+        };
+        announce_within(
+            attempt.map(|result| result.map_err(append_error)),
+            self.opts.announce_timeout,
+        )
+        .await
+    }
+
+    /// A write that lands after its run gave up finishes the job here; one a run still awaits is left to that
+    /// run.
+    fn landed(self: &Arc<Self>, id: &str) {
+        if self.closed.load(Ordering::SeqCst)
+            || self.running.lock().expect("acquirer running").contains_key(id)
+        {
+            return;
+        }
+        let pending = self.snapshot(id).is_some_and(|job| {
+            job.status == JobStatus::Announcing
+                || (job.status == JobStatus::Done
+                    && job.extra.get("announcedVerified") != Some(&json!(true)))
+        });
+        if pending && self.mark_announced(id) {
+            self.save();
+        }
+    }
+
+    /// `markAnnounced`: the job is done, its announce durable. False when the job left the list.
+    fn mark_announced(&self, id: &str) -> bool {
+        let Some((job, announce)) = self.with_job(id, |job| {
+            let announce = job.announce.clone().unwrap_or(Value::Null);
             job.status = JobStatus::Done;
+            job.error = Some(Value::Null);
             job.extra.insert("announcedVerified".into(), json!(true));
             job.extra.insert("retryAt".into(), json!(0));
-            job.size = size;
-            job.sha256 = sha256;
+            job.size = announce.get("size").and_then(Value::as_u64);
+            job.sha256 = announce
+                .get("sha256")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
             job.hash_state = Some(Value::Null);
             job.hash_bytes = Some(0);
-        });
-        if let Some(on_done) = &self.opts.on_done
-            && let Some(job) = self.snapshot(id)
-        {
-            on_done(job.public_json(), announce);
+            (job.public_json(), announce)
+        }) else {
+            return false;
+        };
+        if let Some(on_done) = &self.opts.on_done {
+            on_done(job, announce);
         }
-        Ok(())
+        true
     }
 
     async fn copy_existing(
@@ -2236,10 +2453,11 @@ where
     /// `run`'s catch: a dead-lettered source, a dropped half-written core, and a backoff retry.
     async fn fail(self: &Arc<Self>, id: &str, loaded: &Job, error: AcquireError) {
         let closed = self.closed.load(Ordering::SeqCst);
-        let wait_ms = if error
-            .message()
-            .to_ascii_lowercase()
-            .contains("vault is locked")
+        let wait_ms = if error.code() == Some(CHANNEL_NOT_WRITABLE)
+            || error
+                .message()
+                .to_ascii_lowercase()
+                .contains("vault is locked")
         {
             ANNOUNCE_RETRY_LOCKED_MS
         } else {
@@ -2275,6 +2493,22 @@ where
                 (job.clone(), waits)
             })
             .unwrap_or_else(|| (loaded.clone(), false));
+        let level = if job.status == JobStatus::Cancelled || closed {
+            Level::Info
+        } else {
+            Level::Warn
+        };
+        let mut failure = Map::new();
+        failure.insert("jobId".into(), json!(id));
+        failure.insert("status".into(), json!(job.status.as_str()));
+        if let Some(code) = error.code() {
+            failure.insert("code".into(), json!(code));
+        }
+        if let Some(http) = error.status() {
+            failure.insert("http".into(), json!(http));
+        }
+        failure.insert("reason".into(), json!(error.message()));
+        diagnostics::event(level, "acquire", "job failed", Some(Value::Object(failure)));
         if waits {
             let inner = Arc::downgrade(self);
             tokio::spawn(async move {
@@ -2467,6 +2701,8 @@ where
                 source_errors: Mutex::new(HashMap::new()),
                 concurrency: AtomicUsize::new(concurrency),
                 running: Mutex::new(HashMap::new()),
+                writes: Mutex::new(HashMap::new()),
+                announced_last: AtomicBool::new(false),
                 active: AtomicUsize::new(0),
                 idle: Notify::new(),
                 closed: Arc::new(AtomicBool::new(false)),
@@ -2515,14 +2751,18 @@ where
             music,
             store_key: private.then(|| hex(&inner.random.bytes(32))),
         });
+        let queued = json!({ "jobId": job_id, "plugin": job.plugin });
         inner.jobs.lock().expect("acquirer jobs").push(job);
         inner.save();
+        diagnostics::event(Level::Info, "acquire", "job queued", Some(queued));
         inner.next();
         self.get(&job_id)
             .ok_or_else(|| AcquireError::Message("job vanished".into()))
     }
 
-    /// `cancel`: stop a queued or running job; a finished/failed one is dismissed from the list.
+    /// `cancel`: stop a queued or running job; a finished, failed, cancelled or announcing one is dismissed from
+    /// the list. An announcing job gives up its slot at once and keeps its finished file: its write may be held by
+    /// Autobee and land later, and the library then refers to that core (its Remove reclaims it).
     pub fn cancel(&self, job_id: &str) -> Option<Value> {
         let inner = &self.inner;
         // The status is read and acted on under one lock: a run finishing in between must not be clobbered
@@ -2575,15 +2815,30 @@ where
             if let Some(blobs) = drop_existing {
                 inner.node.keep_copy(&blobs, false);
             }
-        } else if status != JobStatus::Announcing {
-            let removed = {
+            diagnostics::event(
+                Level::Info,
+                "acquire",
+                "job cancelled",
+                Some(json!({ "jobId": job_id, "was": status.as_str() })),
+            );
+        } else {
+            let (removed, was_running) = {
                 let mut jobs = inner.jobs.lock().expect("acquirer jobs");
                 let index = jobs.iter().position(|job| job.job_id == job_id)?;
                 let mut job = jobs.remove(index);
                 job.status = JobStatus::Removed;
-                job
+                let was_running = inner
+                    .running
+                    .lock()
+                    .expect("acquirer running")
+                    .remove(job_id)
+                    .is_some();
+                (job, was_running)
             };
             inner.save();
+            if was_running && !inner.node.closing() && !inner.closed.load(Ordering::SeqCst) {
+                inner.next();
+            }
             // A dismissed job that never announced leaves no core behind.
             if removed.announce.is_none() {
                 if let Some(store) = removed.store.clone() {
@@ -2664,8 +2919,8 @@ where
         self.inner.next();
     }
 
-    /// `kick`: end the wait of every failed announce and start what fits. A vault unlock and
-    /// `POST /v1/jobs/resume` call it. The app's `repairUnannounced()` is not ported.
+    /// `kick`: end the wait of every failed announce and start what fits; a retry joins a write that still runs.
+    /// A vault unlock and `POST /v1/jobs/resume` call it. The app's `repairUnannounced()` is not ported.
     pub fn kick(&self) {
         let inner = &self.inner;
         if inner.closed.load(Ordering::SeqCst) || inner.node.closing() {

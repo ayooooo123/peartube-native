@@ -32,6 +32,10 @@ use crate::protocol::API_PORT;
 use crate::providers::{soulseek, youtube};
 use crate::settings::{CINEMETA_URL, Settings};
 
+/// The providers whose save jobs write `<name>-work`. Acquire jobs use their own `ubit-dl-*` folders and Soulseek
+/// uses `.slsk-job-*`, so neither of them holds Clear Cache back.
+const WORK_PROVIDERS: [&str; 3] = ["youtube", "rumble", "soundcloud"];
+
 /// `state.posterUrl` / `state.backdropUrl`: Metahub's artwork host, addressed by IMDb id.
 fn metahub(kind: &str, size: &str) -> ArtLookup {
     let base = format!("https://images.metahub.space/{kind}/{size}/");
@@ -220,6 +224,7 @@ struct RunningApi {
     acquirer: Acquirer<CoreNode>,
     mirror: Arc<MirrorHost<CoreNode>>,
     external: Arc<ExternalHost>,
+    discover: Arc<crate::discover::DiscoverHost>,
     account_sync: tokio::task::JoinHandle<()>,
     vault_unlock: tokio::task::JoinHandle<()>,
     pair_notify: tokio::task::JoinHandle<()>,
@@ -715,7 +720,7 @@ impl ApiServerTrait<CoreNode> for LoopbackApi {
                     })
                 }),
             )),
-            discover: Some(discover),
+            discover: Some(discover.clone()),
             external: Some(external.clone()),
             ..Options::default()
         };
@@ -799,6 +804,7 @@ impl ApiServerTrait<CoreNode> for LoopbackApi {
             acquirer,
             mirror,
             external,
+            discover,
             account_sync,
             vault_unlock,
             pair_notify,
@@ -926,6 +932,28 @@ impl ApiServerTrait<CoreNode> for LoopbackApi {
         mirror.staged_copies(drop).await.map(Some)
     }
 
+    fn import_legacy_follows(&self, dir: &std::path::Path) -> bool {
+        let discover = {
+            let guard = self
+                .running
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            guard.as_ref().map(|running| Arc::clone(&running.discover))
+        };
+        discover.is_some_and(|discover| discover.import_legacy_follows(dir))
+    }
+
+    async fn diagnostics(&self, extra: Value) -> Option<Value> {
+        let api = {
+            let guard = self
+                .running
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            guard.as_ref().map(|running| Arc::clone(&running.api))
+        }?;
+        Some(api.diagnostics_report(extra).await)
+    }
+
     async fn clear_aux_cache(&self) -> u64 {
         let running = {
             let guard = self
@@ -935,26 +963,27 @@ impl ApiServerTrait<CoreNode> for LoopbackApi {
             guard.as_ref().map(|running| {
                 (
                     Arc::clone(&running.external),
-                    running.acquirer.list(),
-                    running.mirror.list_provider_jobs(),
+                    running.mirror.list_provider_jobs_of(&WORK_PROVIDERS),
                     running.node.storage_dir().to_path_buf(),
                 )
             })
         };
-        let Some((external, acquire_jobs, provider_jobs, storage_dir)) = running else {
+        let Some((external, work_jobs, storage_dir)) = running else {
             return 0;
         };
         let mut freed = external.clear_cache().await;
-        let has_active_job = acquire_jobs.iter().chain(provider_jobs.iter()).any(|job| {
-            matches!(
-                job.get("state").and_then(Value::as_str),
-                Some("queued" | "running")
+        // A save job may still have files in its work folder until it ends: any status other than done, failed or
+        // cancelled is live.
+        let has_live_job = work_jobs.iter().any(|job| {
+            !matches!(
+                job.get("status").and_then(Value::as_str),
+                Some("done" | "failed" | "cancelled")
             )
         });
-        if !has_active_job {
-            for name in ["youtube-work", "rumble-work", "soundcloud-work"] {
+        if !has_live_job {
+            for name in WORK_PROVIDERS {
                 freed = freed.saturating_add(crate::node::safe_dir_scan::purge_dir_contents_safe(
-                    &storage_dir.join(name),
+                    &storage_dir.join(format!("{name}-work")),
                     8,
                 ));
             }
