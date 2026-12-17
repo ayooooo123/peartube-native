@@ -147,3 +147,5 @@ emptied still goes to the folder that was chosen at start.
   `castOnLan` moves the LAN there. A host shutdown answers `Node closed` to a call still running 2 s after the close.
   A call beside the loop asks for `update` on the app's conditions, and the loop runs it ahead of the reply (it ran
   after every write beside the loop, failed ones too).
+- 2026-12-17: `JS_REF` is app `0c5418ba2` (app PR #919 head). Its contract change is the Soulseek import folder rule
+  above (`src/providers/soulseek.js`); the port has it. `check.mjs` at that commit: 15 of 15 match.
