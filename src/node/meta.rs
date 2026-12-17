@@ -39,6 +39,7 @@ use crate::meta_wire::{
     encode_list, encode_meta_op, fold_prefix3, fold_text, meta_discovery_topic,
     shard_index_for_hash_hex,
 };
+use crate::node::cleanup_gate::{self, CleanupGates};
 use crate::node::meta_helpers::{
     ArtDiskCache, CacheLocalMetaInput, CacheLocalMetaResult, MAX_BUCKET_CAP, MetaApply, MetaBatch,
     MetaBatchHook, MetaCardWithSource, MetaDetailWithSource, MetaGrantResult, MetaListWithCards,
@@ -287,6 +288,12 @@ pub struct MetaStore {
     /// Ordered list of active metadata source keys (preserves subscription priority order).
     source_order: Mutex<Vec<String>>,
     sources: Mutex<HashMap<String, Arc<MetaSource>>>,
+    /// Removals still closing, by key. Taken under `sources`, as the source goes, so an add of
+    /// the key that finds no source finds the gate.
+    removing: CleanupGates,
+    /// Lets a test hold a removal at the start of its close.
+    #[cfg(test)]
+    close_hold: tokio::sync::Mutex<()>,
     shard_pool: Mutex<ShardPool>,
     peer_mesh: OnceLock<Arc<MetaPeerMesh>>,
     conn_unsub: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
@@ -325,6 +332,9 @@ impl MetaStore {
             closed: AtomicBool::new(false),
             source_order: Mutex::new(Vec::new()),
             sources: Mutex::new(HashMap::new()),
+            removing: CleanupGates::default(),
+            #[cfg(test)]
+            close_hold: tokio::sync::Mutex::new(()),
             shard_pool: Mutex::new(ShardPool::new()),
             peer_mesh: OnceLock::new(),
             conn_unsub: Mutex::new(None),
@@ -821,7 +831,21 @@ impl MetaStore {
         seed_full: Option<bool>,
     ) -> Result<MetaSourceInfo, String> {
         let parsed = parse_meta_spec(key_or_uri, alias, seed_full)?;
-        let existing = lock(&self.sources).get(&parsed.key).cloned();
+        let existing = loop {
+            let removing = {
+                let sources = lock(&self.sources);
+                if let Some(src) = sources.get(&parsed.key) {
+                    break Some(Arc::clone(src));
+                }
+                self.removing.pending(&parsed.key)
+            };
+            match removing {
+                // A removal of this channel is still closing: its topic leave and unregistering
+                // end before the channel opens again, or they undo the new subscription.
+                Some(gate) => cleanup_gate::ended(gate).await,
+                None => break None,
+            }
+        };
         if let Some(src) = existing {
             if !parsed.alias.is_empty() {
                 *lock(&src.alias) = parsed.alias;
@@ -851,6 +875,8 @@ impl MetaStore {
     }
 
     async fn close_source_record(&self, src: &MetaSource) {
+        #[cfg(test)]
+        drop(self.close_hold.lock().await);
         src.closed.store(true, Ordering::Release);
         let scope_id = format!("meta:{}", src.key);
         let disc = hypercore::crypto::discovery_key(&src.bee.key);
@@ -881,13 +907,18 @@ impl MetaStore {
     /// Removes and closes a subscribed metadata channel.
     pub async fn remove_source(&self, key: &str) -> Result<bool, String> {
         let k = key.trim().to_ascii_lowercase();
-        let removed = lock(&self.sources).remove(&k);
+        // Held to the end of the close: an add of this channel sent meanwhile waits for it.
+        let removed = {
+            let mut sources = lock(&self.sources);
+            sources.remove(&k).map(|src| (src, self.removing.begin(&k)))
+        };
         lock(&self.source_order).retain(|entry| entry != &k);
-        let Some(src) = removed else {
+        let Some((src, closing)) = removed else {
             return Ok(false);
         };
         self.caches.removed.clear_source(&k);
         self.close_source_record(&src).await;
+        drop(closing);
         (self.deps.update)();
         Ok(true)
     }
@@ -2108,6 +2139,65 @@ mod tests {
             "the cached snapshot bee kept the root it opened with"
         );
         session.close();
+        node.close().await.expect("close node");
+    }
+    /// An add of a metadata channel sent while its removal still closes waits for that close.
+    /// Side by side, the add opened the channel and registered its scope, and the close then
+    /// unregistered it, so the channel subscribed again replicated nothing until a restart.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_resubscribe_waits_for_the_removal_in_flight() {
+        const LONG: Duration = Duration::from_secs(20);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let node = create_node(json!({
+            "storage": dir.path(), "bootstrap": ["127.0.0.1:9"], "worklet": false
+        }))
+        .await
+        .expect("node");
+        let meta = Arc::clone(node.meta());
+        let key = meta.create_channel(None).await.expect("meta channel").key;
+        let scope = format!("meta:{key}");
+        let disc = hypercore::crypto::discovery_key(&parse_hex32(&key).expect("channel key"));
+        let scoped = |meta: &MetaStore| {
+            meta.deps
+                .replication
+                .scopes_for_discovery(&disc)
+                .contains(&scope)
+        };
+        assert!(scoped(&meta), "the channel's scope is registered");
+
+        let hold = meta.close_hold.lock().await;
+        let removing = tokio::spawn({
+            let (meta, key) = (Arc::clone(&meta), key.clone());
+            async move { meta.remove_source(&key).await }
+        });
+        tokio::time::timeout(LONG, async {
+            while meta.require_source(&key).is_ok() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the removal takes the source");
+        let adding = tokio::spawn({
+            let (meta, key) = (Arc::clone(&meta), key.clone());
+            async move { meta.add_source(&key, None).await }
+        });
+        // An add that does not wait opens the channel here.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        drop(hold);
+        let removed = tokio::time::timeout(LONG, removing)
+            .await
+            .expect("the removal ends")
+            .expect("the removal task");
+        assert_eq!(removed, Ok(true));
+        tokio::time::timeout(LONG, adding)
+            .await
+            .expect("the add ends")
+            .expect("the add task")
+            .expect("the add");
+        assert!(
+            scoped(&meta),
+            "the removal unregistered the channel subscribed again"
+        );
         node.close().await.expect("close node");
     }
 }

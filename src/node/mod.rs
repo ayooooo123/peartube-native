@@ -533,6 +533,7 @@ pub mod admission;
 pub mod blobs;
 pub mod catalog;
 pub mod channel;
+mod cleanup_gate;
 pub mod core;
 pub mod dht_cache;
 pub mod factory;

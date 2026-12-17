@@ -20,6 +20,7 @@ use serde_json::{Value, json};
 
 use super::api::{DiscoveredSource, Removed, Source, SourceObject, SourceSpec};
 use super::apply::Apply;
+use super::cleanup_gate::{self, CleanupGates, Gate};
 use super::local_db::{LocalDb, LocalDbError};
 use super::replication::ScopedReplication;
 use crate::protocol::{clean_text, decode_op, is_system_view_key};
@@ -42,13 +43,9 @@ const FLUSH_INTERVAL_MS: u64 = 10_000;
 /// announced or looked up on the public DHT.
 pub type FlushHook = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
 
-/// `ctx.net.leaveOverlayTopic(id)`, ended once the topic is gone: a join of the same topic made
-/// before then is undone by it.
+/// `ctx.net.leaveOverlayTopic(id)`: the unfollow's cleanup goes on once it ended.
 pub type LeaveTopicHook =
     Arc<dyn Fn(String) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
-
-/// Held by an unfollow until its cleanup ended; a follow of the same channel waits for it.
-type UnfollowGate = Arc<tokio::sync::Mutex<()>>;
 
 /// `ctx.channel.releaseLanding(channelHex, { purge })`.
 pub type ReleaseLandingHook =
@@ -255,28 +252,6 @@ fn rebuild_indexes(cache: &mut Cache) {
     }
 }
 
-/// An unfollow's cleanup in flight. Dropped as it ends, or as the call is dropped (a shutdown
-/// answers a call beside the loop and drops it), it takes its gate out of the map before it
-/// lets the follows waiting on it go.
-struct Unfollowing<'a> {
-    sources: &'a Sources,
-    key: String,
-    gate: UnfollowGate,
-    _held: tokio::sync::OwnedMutexGuard<()>,
-}
-
-impl Drop for Unfollowing<'_> {
-    fn drop(&mut self) {
-        let mut unfollowing = lock(&self.sources.unfollowing);
-        if unfollowing
-            .get(&self.key)
-            .is_some_and(|gate| Arc::ptr_eq(gate, &self.gate))
-        {
-            unfollowing.remove(&self.key);
-        }
-    }
-}
-
 /// What the pool needs from the node.
 pub struct SourcesDeps {
     pub store: Corestore,
@@ -316,7 +291,7 @@ pub struct Sources {
     pool: tokio::sync::Mutex<()>,
     /// Unfollows still cleaning up, by key. Taken under `records`, as the record goes, so a
     /// follow of the key that finds no record finds the gate.
-    unfollowing: Mutex<HashMap<String, UnfollowGate>>,
+    unfollowing: CleanupGates,
 }
 
 impl Sources {
@@ -365,7 +340,7 @@ impl Sources {
             sync_semaphore: Arc::new(tokio::sync::Semaphore::new(sync_permits)),
             last_flush_at: AtomicU64::new(0),
             pool: tokio::sync::Mutex::new(()),
-            unfollowing: Mutex::new(HashMap::new()),
+            unfollowing: CleanupGates::default(),
         });
         for spec in initial {
             // No unfollow runs yet.
@@ -471,7 +446,7 @@ impl Sources {
 
     /// Follows `spec`'s channel: whether it was followed already, or the gate of an unfollow of
     /// it still cleaning up. An invalid key follows nothing.
-    fn ensure(&self, spec: &SourceSpec) -> Result<bool, UnfollowGate> {
+    fn ensure(&self, spec: &SourceSpec) -> Result<bool, Gate> {
         let (key, alias) = match spec {
             SourceSpec::Uri(text) => (text.trim().to_lowercase(), String::new()),
             SourceSpec::Object(object) => {
@@ -490,8 +465,8 @@ impl Sources {
         }
         let mut records = lock(&self.records);
         let existed = records.contains_key(&key);
-        if !existed && let Some(gate) = lock(&self.unfollowing).get(&key) {
-            return Err(gate.clone());
+        if !existed && let Some(gate) = self.unfollowing.pending(&key) {
+            return Err(gate);
         }
         let record = records.entry(key.clone()).or_insert_with(|| {
             let record = Arc::new(SourceRecord {
@@ -1017,7 +992,7 @@ impl Sources {
                 Ok(existed) => break existed,
                 // An unfollow of this channel is still cleaning up: its topic leave and purge
                 // end before the channel is followed again, or they undo the new follow.
-                Err(gate) => drop(gate.lock().await),
+                Err(gate) => cleanup_gate::ended(gate).await,
             }
         };
         if !existed {
@@ -1055,24 +1030,14 @@ impl Sources {
         let key = key.trim().to_lowercase();
         // Held to the end of the cleanup, topic leave included: a follow of this channel sent
         // meanwhile waits for it (`add`), or it joined the topic this cleanup then left.
-        let gate = UnfollowGate::default();
-        let held = gate.clone().lock_owned().await;
-        let record = {
+        let removed = {
             let mut records = lock(&self.records);
-            let record = records.remove(&key);
-            if record.is_some() {
-                lock(&self.unfollowing).insert(key.clone(), gate.clone());
-            }
-            record
+            records
+                .remove(&key)
+                .map(|record| (record, self.unfollowing.begin(&key)))
         };
-        let Some(record) = record else {
+        let Some((record, cleaning)) = removed else {
             return Removed { removed: false };
-        };
-        let cleaning = Unfollowing {
-            sources: self,
-            key: key.clone(),
-            gate,
-            _held: held,
         };
         lock(&self.saved).remove(&key);
         lock(&self.dirty_channels).remove(&key);
