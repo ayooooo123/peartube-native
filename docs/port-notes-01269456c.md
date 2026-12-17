@@ -19,6 +19,7 @@ note holds the rest. `PARITY.md` names the app PRs each Rust module absorbs.
 | The mirror waits for a late library write on its promise. | It polls every 100 ms. | The late write is recorded in `MirrorFiles::landed_file`, which has no waiter. |
 | A Soulseek `placing` entry whose `from` is not text skips that one move. | It drops the whole entry. | The plan is parsed into typed moves. |
 | A durable Soulseek download that retries only logs in again (`ensureLoggedIn`, `src/providers/soulseek.js:1137`); it never resets the client. | From its second attempt on, a retry resets the client (`reset_client_if_idle`), and closes it only while it is still the client the download failed on. | A replacement client that a settings change opened stays open, so a search or browse on it does not end with `session-closed`. |
+| A Soulseek job list save takes its snapshot and writes the file in one synchronous turn (`saveJobs`, `src/providers/soulseek.js:735-771`). | A save lock covers each save from its snapshot to its write. | The Rust snapshot and the write run on different threads; without the lock an older snapshot could replace a newer placement plan on disk. |
 | `unchanged` falls back to the base name for a root file. | No base-name fallback. | Older than this range. |
 | `listProviderJobs(names)` takes an optional filter. | `list_provider_jobs()` keeps its signature; the filtered form is `list_provider_jobs_of(names)`. | The relay's callers stay unchanged. |
 | Diagnostics report the Bare runtime and version, and format log arguments with `formatArgs`. | They report the Rust engine's runtime and version, and log the text of each event. | No JS runtime. |
@@ -68,3 +69,7 @@ note holds the rest. `PARITY.md` names the app PRs each Rust module absorbs.
   `media_session`) and `src/cast.js` (a load whose blob core does not open leaves its holders, ported as
   `cast/receiver`). The Soulseek durable-retry reset is a Rust-only fix with no app counterpart (see Deliberate
   differences). `check.mjs` at that commit: 15 of 15 match.
+- 2026-12-17: `JS_REF` is app `879c771ea` (app PR #919 head). Its contract changes are `src/media-session.js`
+  (`916c5f679`: the read loop races its stop once, not each write; the port keeps the per-write race, with the same
+  result) and `src/providers/soulseek.js` (`879c771ea`: each moved file goes on the list of mirrored files as it
+  lands, ported as `providers::soulseek`). `check.mjs` at that commit: 15 of 15 match.
