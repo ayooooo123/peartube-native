@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 
 use super::api::{DiscoveredSource, Removed, Source, SourceObject, SourceSpec};
 use super::apply::Apply;
-use super::cleanup_gate::{self, CleanupGates, Gate};
+use super::key_order::KeyOrder;
 use super::local_db::{LocalDb, LocalDbError};
 use super::replication::ScopedReplication;
 use crate::protocol::{clean_text, decode_op, is_system_view_key};
@@ -289,9 +289,8 @@ pub struct Sources {
     /// `withPoolLock`: one channel opens at a time, so the room an open makes under the cap is
     /// its own; two opens side by side both found room and woke more channels than the cap.
     pool: tokio::sync::Mutex<()>,
-    /// Unfollows still cleaning up, by key. Taken under `records`, as the record goes, so a
-    /// follow of the key that finds no record finds the gate.
-    unfollowing: CleanupGates,
+    /// Follows and unfollows of each channel, one after another in request order.
+    order: KeyOrder,
 }
 
 impl Sources {
@@ -340,11 +339,10 @@ impl Sources {
             sync_semaphore: Arc::new(tokio::sync::Semaphore::new(sync_permits)),
             last_flush_at: AtomicU64::new(0),
             pool: tokio::sync::Mutex::new(()),
-            unfollowing: CleanupGates::default(),
+            order: KeyOrder::default(),
         });
         for spec in initial {
-            // No unfollow runs yet.
-            sources.ensure(spec).ok();
+            sources.ensure(spec);
         }
         sources
     }
@@ -444,9 +442,8 @@ impl Sources {
         .await;
     }
 
-    /// Follows `spec`'s channel: whether it was followed already, or the gate of an unfollow of
-    /// it still cleaning up. An invalid key follows nothing.
-    fn ensure(&self, spec: &SourceSpec) -> Result<bool, Gate> {
+    /// Follows `spec`'s channel: whether it was followed already. An invalid key follows nothing.
+    fn ensure(&self, spec: &SourceSpec) -> bool {
         let (key, alias) = match spec {
             SourceSpec::Uri(text) => (text.trim().to_lowercase(), String::new()),
             SourceSpec::Object(object) => {
@@ -461,13 +458,10 @@ impl Sources {
             }
         };
         if !crate::protocol::is_hex64(&key) {
-            return Ok(false);
+            return false;
         }
         let mut records = lock(&self.records);
         let existed = records.contains_key(&key);
-        if !existed && let Some(gate) = self.unfollowing.pending(&key) {
-            return Err(gate);
-        }
         let record = records.entry(key.clone()).or_insert_with(|| {
             let record = Arc::new(SourceRecord {
                 key: key.clone(),
@@ -486,7 +480,7 @@ impl Sources {
         if !alias.is_empty() {
             record.set_alias(&alias);
         }
-        Ok(existed)
+        existed
     }
 
     fn load_cached(&self, record: &SourceRecord) {
@@ -987,14 +981,10 @@ impl Sources {
         if !crate::protocol::is_hex64(&key) {
             return Err("Expected a channel source, not a watch URI".into());
         }
-        let existed = loop {
-            match self.ensure(&spec) {
-                Ok(existed) => break existed,
-                // An unfollow of this channel is still cleaning up: its topic leave and purge
-                // end before the channel is followed again, or they undo the new follow.
-                Err(gate) => cleanup_gate::ended(gate).await,
-            }
-        };
+        // After the unfollows of this channel sent before it, topic leave and purge included,
+        // and before those sent after it (see `KeyOrder`).
+        let _turn = self.order.turn(&key).await;
+        let existed = self.ensure(&spec);
         if !existed {
             if wake {
                 self.wake(&key, true).await;
@@ -1029,14 +1019,11 @@ impl Sources {
     pub async fn remove(&self, key: &str) -> Removed {
         let key = key.trim().to_lowercase();
         // Held to the end of the cleanup, topic leave included: a follow of this channel sent
-        // meanwhile waits for it (`add`), or it joined the topic this cleanup then left.
-        let removed = {
-            let mut records = lock(&self.records);
-            records
-                .remove(&key)
-                .map(|record| (record, self.unfollowing.begin(&key)))
-        };
-        let Some((record, cleaning)) = removed else {
+        // meanwhile waits for it, or it joined the topic this cleanup then left; and this waits
+        // for a follow sent before it, or it found no record and the follow then made one.
+        let turn = self.order.turn(&key).await;
+        let removed = lock(&self.records).remove(&key);
+        let Some(record) = removed else {
             return Removed { removed: false };
         };
         lock(&self.saved).remove(&key);
@@ -1051,7 +1038,7 @@ impl Sources {
         // An unfollowed channel's landing goes back to the peers that serve it.
         self.hibernate_with(&record, true).await;
         (self.deps.leave_topic)(format!("channel:{key}")).await;
-        drop(cleaning);
+        drop(turn);
         (self.deps.update)();
         Removed { removed: true }
     }
@@ -1818,6 +1805,24 @@ mod tests {
             let (sources, key) = (self.sources.clone(), key.to_owned());
             tokio::spawn(async move { sources.wake(&key, true).await.is_some() })
         }
+
+        fn follow(&self, key: &str) -> tokio::task::JoinHandle<Result<Source, String>> {
+            let (sources, key) = (self.sources.clone(), key.to_owned());
+            tokio::spawn(async move {
+                let spec = SourceSpec::Object(SourceObject {
+                    uri: None,
+                    key: Some(key),
+                    kind: Some("channel".to_owned()),
+                    alias: None,
+                });
+                sources.add(spec, true).await
+            })
+        }
+
+        fn unfollow(&self, key: &str) -> tokio::task::JoinHandle<bool> {
+            let (sources, key) = (self.sources.clone(), key.to_owned());
+            tokio::spawn(async move { sources.remove(&key).await.removed })
+        }
     }
 
     async fn ended<T>(task: tokio::task::JoinHandle<T>) -> T {
@@ -1925,25 +1930,11 @@ mod tests {
         let key = pool.awake.clone();
         let topic = format!("channel:{key}");
         assert!(lock(&pool.topics).contains(&topic));
-        let removing = tokio::spawn({
-            let (sources, key) = (pool.sources.clone(), key.clone());
-            async move { sources.remove(&key).await.removed }
-        });
+        let removing = pool.unfollow(&key);
         tokio::time::timeout(LONG, pool.held.notified())
             .await
             .expect("the unfollow purges the landing");
-        let following = tokio::spawn({
-            let (sources, key) = (pool.sources.clone(), key.clone());
-            async move {
-                let spec = SourceSpec::Object(SourceObject {
-                    uri: None,
-                    key: Some(key),
-                    kind: Some("channel".to_owned()),
-                    alias: None,
-                });
-                sources.add(spec, true).await
-            }
-        });
+        let following = pool.follow(&key);
         // A follow that does not wait wakes the channel and joins its topic here.
         tokio::time::sleep(Duration::from_millis(500)).await;
         pool.hold.add_permits(1);
@@ -1953,6 +1944,39 @@ mod tests {
         assert!(
             lock(&pool.topics).contains(&topic),
             "the unfollow left the topic of the channel followed again"
+        );
+    }
+
+    /// Unfollow, follow and unfollow again while the first unfollow still cleans up. The second
+    /// unfollow found no record (the follow waited for the cleanup), answered `removed: false`,
+    /// and the follow then followed the channel the user unfollowed last.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unfollow_sent_after_a_waiting_refollow_runs_after_it() {
+        let pool = Pool::open().await;
+        let key = pool.awake.clone();
+        let topic = format!("channel:{key}");
+        let removing = pool.unfollow(&key);
+        tokio::time::timeout(LONG, pool.held.notified())
+            .await
+            .expect("the unfollow purges the landing");
+        let following = pool.follow(&key);
+        // The follow takes its place before the second unfollow is sent.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let unfollowing = pool.unfollow(&key);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            !unfollowing.is_finished(),
+            "the second unfollow answered before the follow sent ahead of it"
+        );
+        pool.hold.add_permits(1);
+        assert!(ended(removing).await);
+        ended(following).await.expect("the follow");
+        // The second unfollow purges the landing of the channel the follow woke.
+        pool.hold.add_permits(1);
+        assert!(ended(unfollowing).await, "the second unfollow");
+        assert!(
+            pool.sources.get(&key).is_none() && !lock(&pool.topics).contains(&topic),
+            "the channel unfollowed last is still followed"
         );
     }
 }
