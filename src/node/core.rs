@@ -2060,13 +2060,13 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
             leave_topic: {
                 let weak = weak.clone();
                 Arc::new(move |id: String| {
-                    let Some(net) = weak.upgrade().and_then(|shared| shared.net.get().cloned())
-                    else {
-                        return;
-                    };
-                    tokio::spawn(async move {
-                        net.leave_overlay_topic(&id).await;
+                    let net = weak.upgrade().and_then(|shared| shared.net.get().cloned());
+                    let future: Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(async move {
+                        if let Some(net) = net {
+                            net.leave_overlay_topic(&id).await;
+                        }
                     });
+                    future
                 })
             },
             make_apply: {
