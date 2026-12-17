@@ -39,6 +39,9 @@ note holds the rest. `PARITY.md` names the app PRs each Rust module absorbs.
   `CHANNEL_NOT_WRITABLE` through Cancel, the Clear Cache vector with a live acquire job, and the four
   file-system fault vectors of `library-write-stall`. `remove-staged-copy` is ported as
   `tests/remove_staged_copy.rs`.
+- A worker `remove` that waits for a write grant (app #871) runs beside the loop in the line and HRPC backends;
+  the in-process `AppHost` (the Mac app) still runs it inside its loop, so a call made there waits behind it. See
+  README “Known gaps”.
 - `src/node/core-watch.js` for every Corestore core: the port logs core anomalies for blob cores only.
 - App #907 and #911: the blob garbage pass of a worklet that never suspends (the Android TV receiver). That
   engine is `js`, and the Rust store is TinyRocks.
@@ -94,3 +97,9 @@ note holds the rest. `PARITY.md` names the app PRs each Rust module absorbs.
   and through a later placement that lands. `tests/soulseek_fixtures.rs` (`jobs_file`) checks that the port writes
   the same text at each step (on Unix), restores the app's failed list and finishes its plan, and still loads a
   snake_case list. `check.mjs` at that commit: 15 of 15 match.
+- 2026-12-17: `JS_REF` is app `e951f2c2c` (app PR #919 head). Its contract change is the temp folder of a Soulseek
+  placement: `removePartDir` answers whether nothing of the placement can be left, and a folder that does not go
+  keeps its `partDir` record (end of a placement, restart; a dismissal that finishes the plan removes it).
+  `isDirectory` replaces a `statSync` option that bare-fs lacks; the port uses `Path::is_dir`. The backend runs a
+  `remove` that waits for a grant beside the worker loop, and a host shutdown ends it (worker row in `PARITY.md`).
+  `check.mjs` at that commit: 15 of 15 match.
