@@ -2322,6 +2322,29 @@ async fn guest_receiver_qr_link_migrates_media_across_distinct_stores() {
     .expect("approve receiver");
     assert_eq!(approved.linked, Some(true), "{approved:?}");
 
+    // The TV host starts the linked node on the worker's `linked` pair event
+    // (TvFirstRunState.kt `finalizeCandidateLink`), which also records the guest handoff. The
+    // phone's approval can return before the TV has seen it.
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let linked = events.lock().expect("events").iter().any(|ev| {
+                ev.get("event").and_then(Value::as_str) == Some("pairEvent")
+                    && ev
+                        .get("pairEvent")
+                        .and_then(|d| d.get("type"))
+                        .and_then(Value::as_str)
+                        == Some("linked")
+            });
+            if linked {
+                break;
+            }
+            let msg = line_rx.recv().await.expect("backend open");
+            events.lock().expect("events").push(msg);
+        }
+    })
+    .await
+    .expect("backend linked pair event");
+
     // Start the linked node under a distinct trackers dir (selecting `trackers/linked`, != receiver_dir).
     let started_linked = backend_rpc(
         &backend,
@@ -2395,7 +2418,19 @@ async fn guest_receiver_qr_link_migrates_media_across_distinct_stores() {
         "migrated video bytes must match original guest media after receiver store removal"
     );
 
-    // A follow-up explicit migration is a clean no-op.
+    // A follow-up explicit migration is a clean no-op. The automatic run can still be finishing
+    // after it wrote the marker, and a call during a run shares that run and its result
+    // (`migrateLocalLibrary` coalesces, as `if (inflight) return inflight` does in the app's
+    // src/node/migrate.js), so the call after that one is the fresh run.
+    let _ = backend_rpc(
+        &backend,
+        &next_id,
+        &events,
+        &mut line_rx,
+        "migrateLocalLibrary",
+        json!({}),
+    )
+    .await;
     let rerun = backend_rpc(
         &backend,
         &next_id,
