@@ -36,9 +36,11 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::Notify;
 
-use self::client::{Backend, Client, ClientSetup, Phase, Progress, ProgressFn};
+use self::client::{
+    Backend, Client, ClientFuture, ClientSetup, ClientState, Phase, Progress, ProgressFn,
+};
 use self::place::{LoneTrack, peer_folder_hint, place_single_track};
-use self::rank::{Candidate, ShareList, rank, share_list};
+use self::rank::{Candidate, PeerFile, ShareList, rank, share_list};
 use super::staging::{
     ALBUM_PIN, Cancelled, Place, PlaceAndScan, PlaceError, Scan, format_album_dir, free_path,
     free_paths, is_release_id, note_mirrored, placed_here, safe_segment, split_ext,
@@ -60,6 +62,11 @@ const TAG_READ_LIMIT: u64 = 1024 * 1024;
 const BROWSE_TIMEOUT_MS: u64 = 30_000;
 const BROWSE_TTL_MS: u64 = 5 * 60_000;
 const BROWSE_CACHE_MAX: usize = 16;
+/// The client drops a closed session's pending replies, so calls still waiting on it end with this
+/// reason and message instead (status 503), as soulseek.js's `SESSION_CLOSED` does.
+const SESSION_CLOSED: &str = "session-closed";
+const SESSION_CLOSED_MESSAGE: &str =
+    "The Soulseek connection closed before the request finished. Try again.";
 // A download whose peer never answers (no queue place, no transfer) or says "ready" but never opens
 // the file connection is failed with the reason; a peer that reported a queue place is waited on.
 const NO_ANSWER_MS: u64 = 3 * 60_000;
@@ -483,8 +490,11 @@ struct State {
     closed: bool,
     /// Jobs in the order they were made, for `/v1/jobs`.
     jobs: Vec<Arc<Job>>,
-    /// Share lists by username, oldest first.
-    browse_cache: Vec<(String, u64, BrowseFuture)>,
+    /// Share lists by username, oldest first: the user, when the browse started, the browse's
+    /// number (`browse_seq`) and its answer.
+    browse_cache: Vec<(String, u64, u64, BrowseFuture)>,
+    /// The number the next browse takes, so a failed browse removes only its own entry.
+    browse_seq: u64,
     // Files this relay has seen a peer share (search hits, browse replies), so a mirror request
     // that names a file by its bare name, or without a size, still asks for the peer's real path
     // and can show a percentage from the start.
@@ -764,6 +774,7 @@ impl Provider {
                 closed: false,
                 jobs: restored,
                 browse_cache: Vec::new(),
+                browse_seq: 0,
                 seen_files: HashMap::new(),
                 inbound_failures: 0,
                 last_inbound_failure: None,
@@ -819,6 +830,8 @@ impl Provider {
     fn close_client(state: &mut State) {
         state.login = None;
         state.client_key.clear();
+        // A peer's cached browse came over the closed session: the next browse asks again.
+        state.browse_cache.clear();
         if let Some(client) = state.client.take() {
             client.close();
         }
@@ -855,11 +868,12 @@ impl Provider {
             let client = match &state.client {
                 Some(client) => client.clone(),
                 None => {
-                    let client = backend.client(ClientSetup {
-                        listen_port: self.0.listen_port,
-                        share: self.0.share,
-                        share_max_files: self.0.share_max_files,
-                    });
+                    let client: Arc<dyn Client> =
+                        Arc::new(Closable::new(backend.client(ClientSetup {
+                            listen_port: self.0.listen_port,
+                            share: self.0.share,
+                            share_max_files: self.0.share_max_files,
+                        })));
                     state.client = Some(client.clone());
                     state.client_key = want;
                     client
@@ -878,19 +892,32 @@ impl Provider {
                         let failure = match client.login(&host, port, &user, &pass).await {
                             Ok(true) => None,
                             Ok(false) => Some("Soulseek login rejected".to_owned()),
-                            Err(message) if message.is_empty() => {
-                                Some("Soulseek login failed".to_owned())
-                            }
-                            Err(message) => Some(message),
+                            Err(message) => match session_closed(&message) {
+                                Some(error) => return Err(error),
+                                None if message.is_empty() => {
+                                    Some("Soulseek login failed".to_owned())
+                                }
+                                None => Some(message),
+                            },
                         };
                         let mut state = this.state();
+                        // A sign-in outlived by its client (closed on a settings change) must not
+                        // close the next client or drop its sign-in.
+                        let current = state
+                            .client
+                            .as_ref()
+                            .is_some_and(|now| Arc::ptr_eq(now, &client));
                         match failure {
                             None => {
-                                state.login = None;
+                                if current {
+                                    state.login = None;
+                                }
                                 Ok(client)
                             }
                             Some(message) => {
-                                Self::close_client(&mut state);
+                                if current {
+                                    Self::close_client(&mut state);
+                                }
                                 Err(SoulseekError::status(
                                     502,
                                     scrub(&message, &state.creds.secrets()),
@@ -940,6 +967,9 @@ impl Provider {
             self.0.search_timeout_ms
         };
         let hits = client.search(query, wait_ms).await.map_err(|message| {
+            if let Some(error) = session_closed(&message) {
+                return error;
+            }
             let message = if message.is_empty() {
                 "Soulseek search failed"
             } else {
@@ -1043,16 +1073,21 @@ impl Provider {
             state
                 .browse_cache
                 .iter()
-                .find(|(name, at, _)| {
+                .find(|(name, at, _, _)| {
                     name == user && !refresh && now.saturating_sub(*at) < BROWSE_TTL_MS
                 })
-                .map(|(_, _, answer)| answer.clone())
+                .map(|(_, _, _, answer)| answer.clone())
         };
         if let Some(answer) = hit {
             return Ok((answer.await?, true));
         }
         let client = self.logged_in().await?;
         let at = self.now();
+        let seq = {
+            let mut state = self.state();
+            state.browse_seq += 1;
+            state.browse_seq
+        };
         let this = self.clone();
         let name = user.to_owned();
         let answer: BrowseFuture = async move {
@@ -1063,9 +1098,13 @@ impl Provider {
                     Ok(Arc::new(Browsed { list, at }))
                 }
                 Err(message) => {
+                    // Only this browse's entry: a retry on a new client may already be cached.
                     this.state()
                         .browse_cache
-                        .retain(|(user, _, _)| *user != name);
+                        .retain(|(_, _, other, _)| *other != seq);
+                    if let Some(error) = session_closed(&message) {
+                        return Err(error);
+                    }
                     let port = this.advertised_port();
                     let secrets = this.state().creds.secrets();
                     let error = peer_error(&message, &name, port, &secrets);
@@ -1079,10 +1118,10 @@ impl Provider {
         .shared();
         {
             let mut state = self.state();
-            state.browse_cache.retain(|(name, _, _)| name != user);
+            state.browse_cache.retain(|(name, _, _, _)| name != user);
             state
                 .browse_cache
-                .push((user.to_owned(), at, answer.clone()));
+                .push((user.to_owned(), at, seq, answer.clone()));
             let over = state.browse_cache.len().saturating_sub(BROWSE_CACHE_MAX);
             state.browse_cache.drain(..over);
         }
@@ -2198,11 +2237,13 @@ impl Provider {
                 return outcome.map(|size| (size, active_client));
             };
             let is_wake_recovery = err.reason == Some("wake-recovery");
-            let retryable = if self.0.durable {
-                is_transient_error(&err)
-            } else {
-                contains_ignore_case(&err.message, "server session disconnected")
-            };
+            // A download cut off by a settings change starts again on the new connection.
+            let retryable = err.reason == Some(SESSION_CLOSED)
+                || if self.0.durable {
+                    is_transient_error(&err)
+                } else {
+                    contains_ignore_case(&err.message, "server session disconnected")
+                };
             if self.stopped(job) || !retryable {
                 return Err(err);
             }
@@ -2353,7 +2394,9 @@ impl Provider {
             tokio::select! {
                 done = &mut download => {
                     break done.map_err(|message| {
-                        peer_error(&message, username, port, &self.state().creds.secrets())
+                        session_closed(&message).unwrap_or_else(|| {
+                            peer_error(&message, username, port, &self.state().creds.secrets())
+                        })
                     });
                 }
                 () = &mut wake, if durable => {
@@ -2915,7 +2958,6 @@ impl Provider {
                     }
                 }
             }
-            state.browse_cache.clear();
             Self::close_client(&mut state);
         }
         self.0.wake.notify_waiters();
@@ -3185,6 +3227,81 @@ fn retry_backoff_ms(durable: bool, attempt: usize) -> u64 {
             .unwrap_or(300_000)
     } else {
         2_000u64 * (attempt as u64 + 1)
+    }
+}
+
+/// The typed error for a call that its client's close ended (`SESSION_CLOSED`).
+fn session_closed(message: &str) -> Option<SoulseekError> {
+    (message == SESSION_CLOSED_MESSAGE).then(|| SoulseekError {
+        message: message.to_owned(),
+        status: Some(503),
+        reason: Some(SESSION_CLOSED),
+    })
+}
+
+/// A client whose calls end with `SESSION_CLOSED_MESSAGE` once it is closed, whatever the backend
+/// does with them (`whileOpen` in soulseek.js).
+struct Closable {
+    inner: Arc<dyn Client>,
+    closed: tokio::sync::watch::Sender<bool>,
+}
+
+impl Closable {
+    fn new(inner: Arc<dyn Client>) -> Self {
+        Self {
+            inner,
+            closed: tokio::sync::watch::Sender::new(false),
+        }
+    }
+
+    fn guard<'a, T: Send + 'a>(&self, call: ClientFuture<'a, T>) -> ClientFuture<'a, T> {
+        let mut closed = self.closed.subscribe();
+        Box::pin(async move {
+            tokio::select! {
+                out = call => out,
+                _ = closed.wait_for(|closed| *closed) => Err(SESSION_CLOSED_MESSAGE.to_owned()),
+            }
+        })
+    }
+}
+
+impl Client for Closable {
+    fn state(&self) -> ClientState {
+        self.inner.state()
+    }
+
+    fn login<'a>(
+        &'a self,
+        host: &'a str,
+        port: u16,
+        user: &'a str,
+        pass: &'a str,
+    ) -> ClientFuture<'a, bool> {
+        self.guard(self.inner.login(host, port, user, pass))
+    }
+
+    fn search<'a>(&'a self, query: &'a str, wait_ms: u64) -> ClientFuture<'a, Vec<PeerFile>> {
+        self.guard(self.inner.search(query, wait_ms))
+    }
+
+    fn browse<'a>(&'a self, user: &'a str, timeout_ms: u64) -> ClientFuture<'a, Vec<PeerFile>> {
+        self.guard(self.inner.browse(user, timeout_ms))
+    }
+
+    fn download<'a>(
+        &'a self,
+        user: &'a str,
+        filename: &'a str,
+        dest: &'a Path,
+        cancel: Arc<AtomicBool>,
+        progress: ProgressFn,
+    ) -> ClientFuture<'a, u64> {
+        self.guard(self.inner.download(user, filename, dest, cancel, progress))
+    }
+
+    fn close(&self) {
+        self.closed.send_replace(true);
+        self.inner.close();
     }
 }
 
@@ -4899,6 +5016,190 @@ mod tests {
         assert_eq!(res["files"], 2);
         assert_eq!(res["bytes"], 18);
         assert_eq!(attempts.load(Ordering::SeqCst), 3);
+    }
+
+    /// The first client never answers, like the addon after `close()`; later ones answer at once.
+    /// `calls` counts the calls each client took.
+    struct ReconfigureClient {
+        first: bool,
+        calls: Arc<AtomicU32>,
+    }
+
+    impl Client for ReconfigureClient {
+        fn state(&self) -> ClientState {
+            ClientState {
+                connected: true,
+                logged_in: true,
+                listen_port: 55_000,
+            }
+        }
+
+        fn login<'a>(
+            &'a self,
+            _host: &'a str,
+            _port: u16,
+            _user: &'a str,
+            _pass: &'a str,
+        ) -> ClientFuture<'a, bool> {
+            Box::pin(async { Ok(true) })
+        }
+
+        fn search<'a>(&'a self, _query: &'a str, _wait_ms: u64) -> ClientFuture<'a, Vec<PeerFile>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.first {
+                return Box::pin(std::future::pending());
+            }
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn browse<'a>(
+            &'a self,
+            user: &'a str,
+            _timeout_ms: u64,
+        ) -> ClientFuture<'a, Vec<PeerFile>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.first {
+                return Box::pin(std::future::pending());
+            }
+            let file = PeerFile {
+                username: user.to_owned(),
+                slots: true,
+                filename: "Music\\Album\\01 - One.flac".to_owned(),
+                size: 9,
+                ..PeerFile::default()
+            };
+            Box::pin(async move { Ok(vec![file]) })
+        }
+
+        fn download<'a>(
+            &'a self,
+            _user: &'a str,
+            _filename: &'a str,
+            dest: &'a Path,
+            _cancel: Arc<AtomicBool>,
+            progress: ProgressFn,
+        ) -> ClientFuture<'a, u64> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            // A queue place counts as an answer, so the watchdog keeps waiting: only the close
+            // can end the first client's download.
+            progress(Progress {
+                phase: Phase::Queued,
+                bytes: 0,
+                total: 9,
+                queue: Some(3),
+            });
+            if self.first {
+                return Box::pin(std::future::pending());
+            }
+            let dest = dest.to_path_buf();
+            Box::pin(async move {
+                std::fs::write(&dest, b"flac-data").map_err(|e| e.to_string())?;
+                Ok(9)
+            })
+        }
+
+        fn close(&self) {}
+    }
+
+    struct ReconfigureBackend {
+        made: Arc<AtomicU32>,
+        calls: [Arc<AtomicU32>; 2],
+    }
+
+    impl Backend for ReconfigureBackend {
+        fn client(&self, _setup: ClientSetup) -> Arc<dyn Client> {
+            let index = self.made.fetch_add(1, Ordering::SeqCst) as usize;
+            Arc::new(ReconfigureClient {
+                first: index == 0,
+                calls: self.calls[index.min(1)].clone(),
+            })
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_settings_change_ends_pending_calls_and_a_retry_asks_again() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let made = Arc::new(AtomicU32::new(0));
+        let calls = [Arc::new(AtomicU32::new(0)), Arc::new(AtomicU32::new(0))];
+        let mut opts = Options::new(
+            dir.path().to_string_lossy(),
+            Some(Arc::new(ReconfigureBackend {
+                made: made.clone(),
+                calls: calls.clone(),
+            })),
+            Arc::new(OsRandom),
+            Arc::new(|| 1_700_000_000_000),
+        );
+        opts.user = "alice".into();
+        opts.pass = "secret".into();
+        let provider = Provider::new(opts);
+        let spawn = |payload: Value, action: &'static str| {
+            let provider = provider.clone();
+            tokio::spawn(async move {
+                match action {
+                    "browse" => provider.browse(&payload).await,
+                    "search" => provider.search(&payload).await,
+                    _ => provider.mirror(&payload, None).await,
+                }
+            })
+        };
+        let browsing = spawn(json!({ "username": "bob" }), "browse");
+        let searching = spawn(json!({ "query": "album" }), "search");
+        let mirroring = spawn(
+            json!({
+                "username": "bob",
+                "title": "Album (2001)",
+                "files": [{ "filename": "Music\\Album\\01 - One.flac", "size": 9 }],
+                "wait": true
+            }),
+            "mirror",
+        );
+        for _ in 0..1000 {
+            if calls[0].load(Ordering::SeqCst) == 3 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            calls[0].load(Ordering::SeqCst),
+            3,
+            "the browse, search and download reached the first client"
+        );
+
+        provider.configure(Some("carol"), Some("other"), None);
+        for (name, call) in [("browse", browsing), ("search", searching)] {
+            let error = tokio::time::timeout(Duration::from_secs(1), call)
+                .await
+                .expect("a call on the closed client ends within 1 s")
+                .expect("task")
+                .expect_err("a closed client's call fails");
+            assert_eq!(error.reason, Some(SESSION_CLOSED), "{name}");
+            assert_eq!(error.status, Some(503), "{name}");
+        }
+
+        let retry = tokio::time::timeout(
+            Duration::from_secs(1),
+            provider.browse(&json!({ "username": "bob" })),
+        )
+        .await
+        .expect("a retried browse is not handed the closed client's request")
+        .expect("retry");
+        assert_eq!(retry["cached"], false);
+        assert_eq!(retry["tracks"], 1);
+        assert_eq!(
+            made.load(Ordering::SeqCst),
+            2,
+            "the retry signs in on a new client"
+        );
+
+        let mirror = tokio::time::timeout(Duration::from_secs(10), mirroring)
+            .await
+            .expect("the download on the closed client does not hang the mirror")
+            .expect("task");
+        assert!(
+            mirror.is_ok(),
+            "mirror restarts on the new client: {mirror:?}"
+        );
     }
 
     type ScriptMap = Arc<Mutex<HashMap<String, Vec<Result<Vec<u8>, String>>>>>;
