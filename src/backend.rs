@@ -17,7 +17,7 @@ use crate::hrpc_server::{
 };
 use crate::ipc::Framer;
 use crate::ipc_hrpc::HrpcClient;
-use crate::lifecycle;
+use crate::lifecycle::{self, Reply};
 use crate::media_session::MediaSessionManager;
 use crate::peer_commands::PeerCommands;
 use crate::suspend::{Lifecycle, Suspension};
@@ -111,6 +111,35 @@ enum Command {
     /// Answered when the loop reaches it: every earlier command is done.
     Barrier(mpsc::SyncSender<()>),
     Shutdown,
+}
+
+/// Who a reply goes to: a line's id, or an HRPC call's waiter.
+enum Answer {
+    Line(Option<Value>),
+    Call(oneshot::Sender<Result<Value, String>>),
+}
+
+impl Answer {
+    fn send(self, reply: Result<Value, String>, line: impl FnOnce(String)) {
+        match self {
+            Self::Line(id) => line(crate::ipc::response(id, reply)),
+            // The caller may have stopped waiting.
+            Self::Call(waiter) => drop(waiter.send(reply)),
+        }
+    }
+}
+
+/// The writes running beside a loop, each with who it answers.
+type Writes = tokio::task::JoinSet<(Answer, Result<Value, String>)>;
+
+/// A call's reply now, or its write started beside the loop.
+fn answer_or_start(writes: &mut Writes, to: Answer, reply: Reply, line: impl FnOnce(String)) {
+    match reply {
+        Reply::Ready(reply) => to.send(reply, line),
+        Reply::Pending(write) => {
+            writes.spawn(async move { (to, write.await) });
+        }
+    }
 }
 
 /// Everything the worker drives: the node factory, the clock it schedules on, LAN discovery, the
@@ -338,6 +367,8 @@ impl Backend {
                     }));
                     let _ = ready_tx.send(Ok(Arc::clone(&ingress)));
 
+                    let mut writes = Writes::new();
+                    let line_out = |line: String| write_bytes_sink(&sink, line.into_bytes());
                     loop {
                         while let Some(timer) = app.take_due() {
                             app.timer(timer).await;
@@ -348,16 +379,16 @@ impl Backend {
                             command = incoming.recv() => match command {
                                 None => break,
                                 Some(Command::Line(line)) => {
-                                    let response = lifecycle::input(&mut app, &line).await;
+                                    let request = lifecycle::input(&mut app, &line).await;
                                     drain_bytes_events(&mut event_rx, &emit, &sink);
-                                    if let Some(response) = response {
-                                        write_bytes_sink(&sink, response.into_bytes());
+                                    if let Some((id, reply)) = request {
+                                        answer_or_start(&mut writes, Answer::Line(id), reply, line_out);
                                     }
                                 }
                                 Some(Command::AppCall { method, params, reply }) => {
-                                    let res = lifecycle::call(&mut app, &method, params).await;
+                                    let res = lifecycle::begin(&mut app, &method, params).await;
                                     drain_bytes_events(&mut event_rx, &emit, &sink);
-                                    let _ = reply.send(res);
+                                    answer_or_start(&mut writes, Answer::Call(reply), res, line_out);
                                 }
                                 Some(Command::HostEvent(value)) => {
                                     app.host_event(value).await;
@@ -377,9 +408,20 @@ impl Backend {
                                     *emit.lock().unwrap_or_else(|e| e.into_inner()) =
                                         BytesEmitMode::Closed;
                                     app.shutdown().await;
+                                    // The close ended every write still waiting.
+                                    while let Some(done) = writes.join_next().await {
+                                        if let Ok((to, res)) = done {
+                                            to.send(res, line_out);
+                                        }
+                                    }
                                     break;
                                 }
                             },
+                            Some(Ok((to, res))) = writes.join_next(), if !writes.is_empty() => {
+                                app.changed();
+                                drain_bytes_events(&mut event_rx, &emit, &sink);
+                                to.send(res, line_out);
+                            }
                             () = clock.wait_until(deadline.unwrap_or(u64::MAX)), if deadline.is_some() => {},
                             Some(()) = change_rx.recv() => app.changed(),
                             Some(event) = event_rx.recv() => {
@@ -466,6 +508,7 @@ impl Backend {
                         move |line: String| write(&answer_sink, line),
                     ));
                     let write = |line: String| write(&sink, line);
+                    let mut writes = Writes::new();
                     loop {
                         while let Some(timer) = app.take_due() {
                             app.timer(timer).await;
@@ -476,16 +519,16 @@ impl Backend {
                             command = incoming.recv() => match command {
                                 None => break,
                                 Some(Command::Line(line)) => {
-                                    let response = lifecycle::input(&mut app, &line).await;
+                                    let request = lifecycle::input(&mut app, &line).await;
                                     write_events(&mut event_rx, &write);
-                                    if let Some(response) = response {
-                                        write(response);
+                                    if let Some((id, reply)) = request {
+                                        answer_or_start(&mut writes, Answer::Line(id), reply, write);
                                     }
                                 }
                                 Some(Command::AppCall { method, params, reply }) => {
-                                    let res = lifecycle::call(&mut app, &method, params).await;
+                                    let res = lifecycle::begin(&mut app, &method, params).await;
                                     write_events(&mut event_rx, &write);
-                                    let _ = reply.send(res);
+                                    answer_or_start(&mut writes, Answer::Call(reply), res, write);
                                 }
                                 Some(Command::HostEvent(value)) => {
                                     app.host_event(value).await;
@@ -499,9 +542,20 @@ impl Backend {
                                 }
                                 Some(Command::Shutdown) => {
                                     app.shutdown().await;
+                                    // The close ended every write still waiting.
+                                    while let Some(done) = writes.join_next().await {
+                                        if let Ok((to, res)) = done {
+                                            to.send(res, write);
+                                        }
+                                    }
                                     break;
                                 }
                             },
+                            Some(Ok((to, res))) = writes.join_next(), if !writes.is_empty() => {
+                                app.changed();
+                                write_events(&mut event_rx, &write);
+                                to.send(res, write);
+                            }
                             () = clock.wait_until(deadline.unwrap_or(u64::MAX)), if deadline.is_some() => {},
                             Some(()) = change_rx.recv() => app.changed(),
                             Some(event) = event_rx.recv() => {
@@ -622,7 +676,8 @@ fn adapters<L>(
 /// Frames the host's lines ahead of the app loop. `worker.js` answers `diagnostics` outside
 /// `serial`, so that request is answered here at once, even while the loop is inside a call;
 /// every other line, and the steps sent after them, reach the loop in order. A shutdown also
-/// starts the node's close here, so a call that waits in the loop ends and the loop reaches it.
+/// starts the node's close here, so a write that waits for a grant ends and the teardown, which
+/// waits for it, finishes.
 async fn frontdoor<N, A>(
     mut ingress: tokio_mpsc::UnboundedReceiver<Ingress>,
     to_loop: tokio_mpsc::UnboundedSender<Command>,
@@ -1636,6 +1691,8 @@ mod tests {
     struct LineNode {
         backend: Backend,
         lines: std::sync::mpsc::Receiver<String>,
+        /// Replies read while waiting for another one.
+        early: std::cell::RefCell<Vec<Value>>,
     }
 
     impl LineNode {
@@ -1654,7 +1711,11 @@ mod tests {
                 drop(lines_tx.send(line));
             })
             .expect("spawn line backend");
-            let node = Self { backend, lines };
+            let node = Self {
+                backend,
+                lines,
+                early: std::cell::RefCell::default(),
+            };
             let start = json!({
                 "id": 1,
                 "method": "start",
@@ -1670,6 +1731,10 @@ mod tests {
 
         /// The answer to request `id`, if it comes `within`.
         fn reply(&self, id: u64, within: Duration) -> Option<Value> {
+            let mut early = self.early.borrow_mut();
+            if let Some(at) = early.iter().position(|message| message["id"] == id) {
+                return Some(early.swap_remove(at));
+            }
             let deadline = Instant::now() + within;
             loop {
                 let wait = deadline.saturating_duration_since(Instant::now());
@@ -1678,16 +1743,16 @@ mod tests {
                 if message["id"] == id {
                     return Some(message);
                 }
+                if !message["id"].is_null() {
+                    early.push(message);
+                }
             }
         }
     }
 
-    /// App #871: a remove from a device that can neither write nor claim the channel waits for a
-    /// grant with no limit. `worker.js` runs it outside `serial`, so its teardown never waits
-    /// behind it and the close it starts ends the write. Here the write holds the loop; the
-    /// host's shutdown must still end it and stop the backend well inside its budget.
-    #[test]
-    fn shutdown_ends_a_remove_that_waits_for_a_grant() {
+    /// A follower that can neither write nor claim the channel, with request 2 a remove that
+    /// waits for a grant with no limit (app #871), and the folder the follower keeps.
+    fn ungranted_remove() -> (LineNode, tempfile::TempDir) {
         let settings = |extra: Value| {
             let mut settings = json!({ "lanDiscovery": false, "bootstrap": ["127.0.0.1:9"] });
             if let (Value::Object(settings), Value::Object(extra)) = (&mut settings, extra) {
@@ -1723,7 +1788,15 @@ mod tests {
             follower.reply(2, Duration::from_secs(2)).is_none(),
             "an unadmitted remove must wait for a grant"
         );
+        (follower, dir)
+    }
 
+    /// `worker.js` runs the remove outside `serial`, so its teardown never waits behind it and
+    /// the close it starts ends the write: the host's shutdown must stop the backend well inside
+    /// its budget and answer the remove.
+    #[test]
+    fn shutdown_ends_a_remove_that_waits_for_a_grant() {
+        let (follower, _dir) = ungranted_remove();
         let began = Instant::now();
         follower.backend.shutdown();
         let took = began.elapsed();
@@ -1740,5 +1813,29 @@ mod tests {
                 .contains("Node closed before the write was durable"),
             "the remove must end with the close: {removed}"
         );
+    }
+
+    /// `worker.js` runs the remove outside `serial`, and suspend (`lifecycle.js`) leaves a waiting
+    /// write alone: the suspend and the calls after it go on, and the write still waits.
+    #[test]
+    fn a_suspend_goes_on_while_a_remove_waits_for_a_grant() {
+        let (follower, _dir) = ungranted_remove();
+        follower.backend.suspend(0);
+        let status = json!({ "id": 3, "method": "vaultStatus" });
+        follower
+            .backend
+            .send(&status.to_string())
+            .expect("send vaultStatus");
+        // The loop answers this line only once it has handled the suspend sent before it.
+        assert!(
+            follower.reply(3, Duration::from_secs(10)).is_some(),
+            "the suspend and the call after it waited behind the remove"
+        );
+        follower.backend.resume();
+        assert!(
+            follower.reply(2, Duration::from_secs(1)).is_none(),
+            "the suspend ended the remove"
+        );
+        follower.backend.shutdown();
     }
 }

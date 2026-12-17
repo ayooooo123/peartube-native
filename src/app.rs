@@ -592,8 +592,9 @@ struct Shared<N: Node, A> {
 
 /// Starts the node's close beside the app loop. `worker.js` runs a write outside `serial`, so its
 /// teardown (`serial(close)`) never waits behind that write, and the close it starts ends the
-/// write. Here every call runs in the loop: a host's shutdown marks the node closing first, so a
-/// call that waits (a write with no grant) ends and the loop reaches the shutdown behind it.
+/// write. A host's shutdown marks the node closing first, so a write that waits (a remove with no
+/// grant) ends, whether it holds the loop (an [`AppHost`] call) or the backend's teardown waits
+/// for it.
 pub(crate) struct NodeCloser<N: Node, A> {
     shared: Arc<Shared<N, A>>,
 }
@@ -2082,34 +2083,42 @@ where
 
     /// `remove`: the library's Delete (`removeEntries`) for one key, so the copy this device
     /// staged or mirrored for the item goes with its announces.
-    pub async fn remove_entry(&mut self, request: KeyRequest) -> Result<RemoveReply, String> {
-        let node = self.current()?;
-        let body = json!({ "key": request.key });
+    ///
+    /// `worker.js` runs it outside `serial`: a device with no grant waits for one with no limit
+    /// (app #871) while suspend, resume and every other call go on. So the node and the API are
+    /// taken here, and the returned write runs beside the app loop; [`Self::changed`] after it.
+    pub fn remove_entry(
+        &self,
+        request: KeyRequest,
+    ) -> impl Future<Output = Result<RemoveReply, String>> + Send + 'static {
+        let node = self.current();
         let api = lock(&self.shared.api).clone();
-        // Boxed: both removal futures are large, and inline they would grow every future that
-        // awaits `remove_entry` (the worker's whole method dispatch) past a worker thread's stack.
-        let through_api = match api {
-            Some(api) => Box::pin(api.remove_entries(Arc::clone(&node), body.clone())).await,
-            None => None,
-        };
-        let res = match through_api {
-            Some(res) => res?,
-            None => Box::pin(crate::http::remove_entries(&*node, None, &body))
-                .await
-                .map_err(|error| error.to_string())?,
-        };
-        self.update();
-        if res["removed"].as_array().is_none_or(Vec::is_empty) {
-            let reason = res["notRemoved"][0]["reason"]
-                .as_str()
-                .filter(|reason| !reason.is_empty())
-                .unwrap_or("Remove failed");
-            return Err(reason.to_owned());
+        async move {
+            let node = node?;
+            let body = json!({ "key": request.key });
+            // Boxed: both removal futures are large, and inline they would grow the write's task.
+            let through_api = match api {
+                Some(api) => Box::pin(api.remove_entries(Arc::clone(&node), body.clone())).await,
+                None => None,
+            };
+            let res = match through_api {
+                Some(res) => res?,
+                None => Box::pin(crate::http::remove_entries(&*node, None, &body))
+                    .await
+                    .map_err(|error| error.to_string())?,
+            };
+            if res["removed"].as_array().is_none_or(Vec::is_empty) {
+                let reason = res["notRemoved"][0]["reason"]
+                    .as_str()
+                    .filter(|reason| !reason.is_empty())
+                    .unwrap_or("Remove failed");
+                return Err(reason.to_owned());
+            }
+            Ok(RemoveReply {
+                removed: true,
+                key: Some(request.key).filter(|key| !key.is_empty()),
+            })
         }
-        Ok(RemoveReply {
-            removed: true,
-            key: Some(request.key).filter(|key| !key.is_empty()),
-        })
     }
 
     /// `identity`. The 12-word recovery phrase is never revealed here.
