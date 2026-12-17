@@ -104,7 +104,7 @@ was saved before any byte lands.
 
 | What | Made by | Record | Saved before data lands |
 |---|---|---|---|
-| Temp folder `.slsk-part-XXXXXX` of a first placement | `place` → `recordPartDir` / `record_part_dir` with the plan | `partDir` on the job, its `owner` token in the folder | Yes: the plan and the record are one save; a failed save removes the folder and moves nothing |
+| Temp folder `.slsk-part-XXXXXX` of a first placement | `place` → `recordPartDir` / `record_part_dir` with the plan | `partDir` on the job, its `owner` token in the folder | Yes: the plan and the record are one save, made before the folder (since the placement matrix round; before, a stop between the folder and the save left a folder with no record); a failed save makes no folder and moves nothing, and a folder that cannot be made takes its record away again |
 | Temp folder of a restart recovery | `loadPersistedJobs` → `finishPlacing` → `recordPartDir` | The same | Yes, since app PR #919 r10 (before, its record was never saved). A plan without `root` (made before plans named their import folder) gets the folder it places into in the same save, so a later start that falls back to another folder still finds the temp folder (r11) |
 | Temp folder of a dismissal that finishes a plan | `cancelJob` / `cancel_job` → `finishPlacing` → `recordPartDir` | The same | Yes, since app PR #919 r10 |
 | `part` file, the copy of a move across file systems | `moveFile` / `move_file` inside the recorded temp folder, renamed to its name once whole | The temp folder's record | Yes: it is only written inside a recorded folder |
@@ -114,6 +114,16 @@ was saved before any byte lands.
 Outside Soulseek, `placeFiles` in `src/providers/save-jobs.js` (the other save providers) copies straight to the final
 name when a rename crosses file systems, with no temp folder and no record: a stop in the middle of that copy leaves a
 partial file in the import folder. Not changed here.
+
+The placement matrix test (`a placement that stops at any step keeps the placement rules in every state of the drive`
+in `test/soulseek-placing-retention.test.js`, `a_placement_that_stops_at_any_step_keeps_the_placement_rules_in_every_state_of_the_drive`
+in `src/providers/soulseek.rs`) stops a restart's recovery and a dismissal at each step (before and after the record
+save, before the copy, in the middle of the copy, after the move, before and after the last save). The next start meets
+the drive up, offline with the fallback folder, as an empty mount, unreadable (Unix, not as root), or the plan without
+`root`; later the drive is back. Every cell checks the same rules: a temp folder has its record, nothing lands outside
+the plan's folder, the job, plan and download stay until the track is placed, and the track ends placed once with no
+part copy left. A plan without `root` whose stop came before that folder was saved places into the folder of the next
+start, the fallback folder when the drive is offline: it names no other folder.
 
 ## Not ported
 
