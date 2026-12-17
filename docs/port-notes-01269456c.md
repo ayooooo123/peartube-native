@@ -44,7 +44,12 @@ download folder and the temp folder record stay, and the job error is "the impor
 | First placement of a download (`place`), and a retry, which downloads again: only a failed job without a plan can retry | Current import folder, of any kind | Made (`mkdir -p` of the album folder) | Places if it can write there, else the job fails without a plan | Places | The album folder fails, so the job fails without a plan | Places | Places in it; a taken name gets a free one |
 | Restart recovery, and dismissal finishing a plan (`finishPlacing`) | Another import folder | Waits | Waits | Waits | The temp folder fails, so it waits with that error | Places, and makes the album folder | Places |
 | The same | `<storage>/staging` | Made, then places | Places if it can write there, else waits with the error | Places | The temp folder fails, so it waits | Places | Places |
-| Stale temp folder removal (`removeStalePartDir`), before both of the above | Any | Makes nothing; the record stays | The record stays | The record stays | The record stays while the folder cannot go | The record stays unless the folder is ours and goes | It goes if ours; a missing one counts as gone |
+| Stale temp folder removal (`removeStalePartDir`), before both of the above | Another import folder | Makes nothing; the record stays | The record stays | The record stays | The record stays while the folder cannot go | It goes if ours; a missing one counts as gone | It goes if ours; a missing one counts as gone |
+| The same | `<storage>/staging` | A missing one counts as gone | The record stays | A missing one counts as gone | The record stays while the folder cannot go | It goes if ours; a missing one counts as gone | It goes if ours; a missing one counts as gone |
+
+A plan whose temp folder record stays does not place: it waits with "the temp folder <dir> of an earlier placement
+could not be removed", so a new temp folder never takes the record of an old part copy. "A missing one counts as gone"
+uses the same test as placing (`importFolderUp` / `import_folder_up`).
 
 The first placement's choice of the current folder is the mirror's, at start (`writableDir` in `src/mirror.js`,
 `writable_dir` in `mirror.rs`). It is not in this rule: a download that lands after the watch folder has gone or
@@ -88,6 +93,25 @@ the loop ran on another thread with no order against the next line.
 | `accountPut`, `accountDelete` | The account | Each other, `start` | The account's `serial` | `Account::lifecycle` |
 | Any call against a later `suspend`, `resume` or `close` | | | The first part lands first; the rest runs on, and the close ends it with the node | The first part lands first; the rest runs on, and a host shutdown answers `Node closed` 2 s after the close |
 | Any call against an earlier `init`, `start` or `receiverStart` | The node | Every call | `current()` waits for `serial.idle()` | The loop runs the step to its end before it reads the next line |
+
+## Soulseek temp files under an import folder
+
+Every temp folder or partial file that a Soulseek placement makes under an import folder, and the durable record that
+lets a restart find and remove it. Both engines (app PR #919). A record is "durable" when the job list that holds it
+was saved before any byte lands.
+
+| What | Made by | Record | Saved before data lands |
+|---|---|---|---|
+| Temp folder `.slsk-part-XXXXXX` of a first placement | `place` → `recordPartDir` / `record_part_dir` with the plan | `partDir` on the job, its `owner` token in the folder | Yes: the plan and the record are one save; a failed save removes the folder and moves nothing |
+| Temp folder of a restart recovery | `loadPersistedJobs` → `finishPlacing` → `recordPartDir` | The same | Yes, since app PR #919 r10 (before, its record was never saved) |
+| Temp folder of a dismissal that finishes a plan | `cancelJob` / `cancel_job` → `finishPlacing` → `recordPartDir` | The same | Yes, since app PR #919 r10 |
+| `part` file, the copy of a move across file systems | `moveFile` / `move_file` inside the recorded temp folder, renamed to its name once whole | The temp folder's record | Yes: it is only written inside a recorded folder |
+| Album folder, album pin, mirrored list, `.json` sidecar | First placement, before and with the moves | Not temp: album data, removed with the album by the mirrored list | Not applicable |
+| Download folder `.slsk-job-<id>` and its `.part` files | The download | The job itself | Under `<storage>`, not an import folder |
+
+Outside Soulseek, `placeFiles` in `src/providers/save-jobs.js` (the other save providers) copies straight to the final
+name when a rename crosses file systems, with no temp folder and no record: a stop in the middle of that copy leaves a
+partial file in the import folder. Not changed here.
 
 ## Not ported
 
