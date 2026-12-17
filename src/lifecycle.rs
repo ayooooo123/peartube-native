@@ -120,7 +120,9 @@ pub(crate) const VAULT_KEYS: [&str; 2] = ["vaultSetup", "vaultUnlock"];
 /// every other call starts there and ends beside the loop, as `worker.js` runs it outside
 /// `serial`, so suspend, resume and every other call go on while it waits: a channel write from a
 /// device with no grant waits for one with no limit (app #871), a pairing join looks for its
-/// inviter.
+/// inviter. The backend goes on once the call ran up to its first wait (`answer_or_start`), as
+/// `worker.js` runs each call up to its first pending `await` before the next: a `vaultLock`
+/// sent before a `start` has locked the vault that start reads.
 ///
 /// A cast call first takes the app's cast controller in the loop ([`App::cast_for`]), as a sender
 /// turns LAN discovery on there; the call itself then runs beside the loop.

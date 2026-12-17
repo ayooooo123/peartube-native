@@ -1,6 +1,9 @@
 //! Thread-owned runtime and host-facing transport.
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::{
     fmt,
     sync::{Mutex, mpsc},
@@ -140,7 +143,12 @@ const CALLS_GRACE: Duration = Duration::from_secs(2);
 
 /// A call's reply now, or the call started beside the loop. It answers "Node closed" once `ended`
 /// is set and it has not ended.
-fn answer_or_start(
+///
+/// A started call has run up to its first wait when this returns, as `worker.js` runs a call up
+/// to its first pending `await` before the next one: what it changes without waiting (a vault
+/// lock, a pairing session ended, a channel unfollowed) is changed before any call or lifecycle
+/// step sent after it, and a tokio lock it waits for is granted to it before a later call's.
+async fn answer_or_start(
     writes: &mut Writes,
     ended: &watch::Sender<bool>,
     to: Answer,
@@ -151,14 +159,40 @@ fn answer_or_start(
         Reply::Ready(reply) => to.send(reply, line),
         Reply::Pending(call) => {
             let mut ended = ended.subscribe();
+            let (begun, first_wait) = oneshot::channel();
             writes.spawn(async move {
+                let call = Begun {
+                    call,
+                    begun: Some(begun),
+                };
                 tokio::select! {
                     biased;
                     reply = call => (to, reply),
                     _ = ended.wait_for(|ended| *ended) => (to, Err("Node closed".to_owned())),
                 }
             });
+            // It answers without a send only if the runtime dropped the call unpolled.
+            first_wait.await.ok();
         }
+    }
+}
+
+/// A started call that says when its first poll ended: it ran up to its first wait, or to its end.
+struct Begun {
+    call: lifecycle::Pending,
+    begun: Option<oneshot::Sender<()>>,
+}
+
+impl Future for Begun {
+    type Output = Result<Value, String>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let polled = self.call.as_mut().poll(cx);
+        if let Some(begun) = self.begun.take() {
+            // The loop stopped waiting only if it ended.
+            begun.send(()).ok();
+        }
+        polled
     }
 }
 
@@ -443,7 +477,7 @@ impl Backend {
                                     }
                                     drain_bytes_events(&mut event_rx, &emit, &sink);
                                     if let Some((id, reply)) = request {
-                                        answer_or_start(&mut writes, &ended, Answer::Line(id), reply, line_out);
+                                        answer_or_start(&mut writes, &ended, Answer::Line(id), reply, line_out).await;
                                     }
                                 }
                                 Some(Command::AppCall { method, params, reply }) => {
@@ -453,7 +487,7 @@ impl Backend {
                                         app.changed();
                                     }
                                     drain_bytes_events(&mut event_rx, &emit, &sink);
-                                    answer_or_start(&mut writes, &ended, Answer::Call(reply), res, line_out);
+                                    answer_or_start(&mut writes, &ended, Answer::Call(reply), res, line_out).await;
                                 }
                                 Some(Command::HostEvent(value)) => {
                                     app.host_event(value).await;
@@ -593,7 +627,7 @@ impl Backend {
                                     }
                                     write_events(&mut event_rx, &write);
                                     if let Some((id, reply)) = request {
-                                        answer_or_start(&mut writes, &ended, Answer::Line(id), reply, write);
+                                        answer_or_start(&mut writes, &ended, Answer::Line(id), reply, write).await;
                                     }
                                 }
                                 Some(Command::AppCall { method, params, reply }) => {
@@ -603,7 +637,7 @@ impl Backend {
                                         app.changed();
                                     }
                                     write_events(&mut event_rx, &write);
-                                    answer_or_start(&mut writes, &ended, Answer::Call(reply), res, write);
+                                    answer_or_start(&mut writes, &ended, Answer::Call(reply), res, write).await;
                                 }
                                 Some(Command::HostEvent(value)) => {
                                     app.host_event(value).await;
@@ -1359,12 +1393,61 @@ mod tests {
     use serde_json::{Value, json};
     use tokio::sync::{Notify, mpsc as tokio_mpsc};
 
-    use super::{Adapters, Backend, BackendError, MissingNode, Unconfigured};
+    use super::{
+        Adapters, Answer, Backend, BackendError, MissingNode, Unconfigured, Writes, answer_or_start,
+    };
     use crate::app::SystemClock;
     use crate::ipc_hrpc::HrpcClient;
     use crate::ipc_schema::peartube_ipc::{ArtGetReq, ControlReq, MediaCloseReq};
     use crate::media_session::MediaSessionManager;
     use crate::peer_commands::PeerCommands;
+
+    /// A call the loop starts has run up to its first wait before the loop goes on, as
+    /// `worker.js` runs each call up to its first pending `await` before the next. Started on a
+    /// worker and left there, a `vaultLock` sent just before a `start` could lock the vault after
+    /// that start read it unlocked and carried its key into the node it reopened.
+    #[test]
+    fn a_started_call_runs_up_to_its_first_wait_before_the_loop_goes_on() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let mut writes = Writes::new();
+            let (ended, _) = tokio::sync::watch::channel(false);
+            let locked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let (release, released) = tokio::sync::oneshot::channel::<()>();
+            let call: crate::lifecycle::Pending = Box::pin({
+                let locked = locked.clone();
+                async move {
+                    locked.store(true, std::sync::atomic::Ordering::Release);
+                    released.await.ok();
+                    Ok::<Value, String>(Value::Bool(true))
+                }
+            });
+            let (answer, answered) = tokio::sync::oneshot::channel();
+            answer_or_start(
+                &mut writes,
+                &ended,
+                Answer::Call(answer),
+                crate::lifecycle::Reply::Pending(call),
+                |_| {},
+            )
+            .await;
+            assert!(
+                locked.load(std::sync::atomic::Ordering::Acquire),
+                "the loop went on before the call ran up to its first wait"
+            );
+            release.send(()).ok();
+            let (to, reply) = tokio::time::timeout(Duration::from_secs(5), writes.join_next())
+                .await
+                .expect("the call ends")
+                .expect("one call")
+                .expect("the call does not panic");
+            to.send(reply, |_| {});
+            assert_eq!(answered.await.expect("an answer"), Ok(Value::Bool(true)));
+        });
+    }
 
     struct BlockingFactory {
         entered: Arc<Notify>,
