@@ -4555,7 +4555,7 @@ mod placing_retention_tests {
         let kept = |why: &str| {
             plain(storage).stop();
             assert_eq!(
-                saved_jobs(storage)[0].get("part_dir"),
+                saved_jobs(storage)[0].get("partDir"),
                 Some(&json!({ "dir": part.to_string_lossy(), "token": "token" })),
                 "{why}: the record of the temp folder stays"
             );
@@ -4588,7 +4588,7 @@ mod placing_retention_tests {
             sha_at(&watch.join("Artist/Album/01 - One.flac")),
             sha(&full)
         );
-        assert_eq!(saved_jobs(storage)[0].get("part_dir"), None);
+        assert_eq!(saved_jobs(storage)[0].get("partDir"), None);
     }
 
     /// A restart that sweeps another import folder (the one of the plan is gone or read-only)
