@@ -183,7 +183,7 @@ async fn end_calls(writes: &mut Writes, ended: &watch::Sender<bool>, line: impl 
     }
 }
 
-/// Whether a call beside the loop asked for an `update` as it ended (see [`App::changed`]).
+/// Whether a call asked for an `update` as it ended (see [`App::changed`]).
 fn changed(change_rx: &mut tokio_mpsc::UnboundedReceiver<()>) -> bool {
     let mut changed = false;
     while change_rx.try_recv().is_ok() {
@@ -437,6 +437,10 @@ impl Backend {
                                 None => break,
                                 Some(Command::Line(line)) => {
                                     let request = lifecycle::input(&mut app, &line).await;
+                                    // A call the loop ran asks for its `update` before its reply.
+                                    if changed(&mut change_rx) {
+                                        app.changed();
+                                    }
                                     drain_bytes_events(&mut event_rx, &emit, &sink);
                                     if let Some((id, reply)) = request {
                                         answer_or_start(&mut writes, &ended, Answer::Line(id), reply, line_out);
@@ -444,6 +448,10 @@ impl Backend {
                                 }
                                 Some(Command::AppCall { method, params, reply }) => {
                                     let res = lifecycle::begin(&mut app, &method, params).await;
+                                    // A call the loop ran asks for its `update` before its reply.
+                                    if changed(&mut change_rx) {
+                                        app.changed();
+                                    }
                                     drain_bytes_events(&mut event_rx, &emit, &sink);
                                     answer_or_start(&mut writes, &ended, Answer::Call(reply), res, line_out);
                                 }
@@ -579,6 +587,10 @@ impl Backend {
                                 None => break,
                                 Some(Command::Line(line)) => {
                                     let request = lifecycle::input(&mut app, &line).await;
+                                    // A call the loop ran asks for its `update` before its reply.
+                                    if changed(&mut change_rx) {
+                                        app.changed();
+                                    }
                                     write_events(&mut event_rx, &write);
                                     if let Some((id, reply)) = request {
                                         answer_or_start(&mut writes, &ended, Answer::Line(id), reply, write);
@@ -586,6 +598,10 @@ impl Backend {
                                 }
                                 Some(Command::AppCall { method, params, reply }) => {
                                     let res = lifecycle::begin(&mut app, &method, params).await;
+                                    // A call the loop ran asks for its `update` before its reply.
+                                    if changed(&mut change_rx) {
+                                        app.changed();
+                                    }
                                     write_events(&mut event_rx, &write);
                                     answer_or_start(&mut writes, &ended, Answer::Call(reply), res, write);
                                 }

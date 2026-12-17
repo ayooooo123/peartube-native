@@ -110,10 +110,17 @@ where
 /// after them starts before they ended. Suspend, resume and close are the host's own commands.
 pub(crate) const SERIAL: [&str; 3] = ["init", "start", "receiverStart"];
 
-/// One call as the loop runs it. A method of [`SERIAL`] runs there to its end; every other call
-/// starts there and ends beside the loop, as `worker.js` runs it outside `serial`, so suspend,
-/// resume and every other call go on while it waits: a channel write from a device with no grant
-/// waits for one with no limit (app #871), a pairing join looks for its inviter.
+/// The calls that also run to their end in the loop, though `worker.js` runs them outside
+/// `serial`: the port locks the vault when the host suspends and then refuses them, so one the
+/// host sent before `suspend` must end before the suspend runs (`PARITY.md`, vault keys across
+/// suspend).
+pub(crate) const VAULT_KEYS: [&str; 2] = ["vaultSetup", "vaultUnlock"];
+
+/// One call as the loop runs it. A method of [`SERIAL`] or [`VAULT_KEYS`] runs there to its end;
+/// every other call starts there and ends beside the loop, as `worker.js` runs it outside
+/// `serial`, so suspend, resume and every other call go on while it waits: a channel write from a
+/// device with no grant waits for one with no limit (app #871), a pairing join looks for its
+/// inviter.
 ///
 /// A cast call first takes the app's cast controller in the loop ([`App::cast_for`]), as a sender
 /// turns LAN discovery on there; the call itself then runs beside the loop.
@@ -130,7 +137,7 @@ where
     A: ApiServer<N> + 'static,
     K: CastFactory<N> + 'static,
 {
-    if SERIAL.contains(&method) {
+    if SERIAL.contains(&method) || VAULT_KEYS.contains(&method) {
         return Reply::Ready(traced(method.to_owned(), dispatch(app, method, params)).await);
     }
     if let Some(on_lan) = cast_step(method, &params) {
@@ -197,7 +204,8 @@ fn start_cast(method: &str, params: Value, cast: Arc<dyn Cast>) -> Reply {
     }
 }
 
-/// A call that runs beside the loop: every method but [`SERIAL`]'s and the cast calls.
+/// A call that runs beside the loop: every method but those of [`SERIAL`] and [`VAULT_KEYS`] and
+/// the cast calls.
 ///
 /// Every call polls `begin`, and a debug build gives a frame a slot for each temporary built in
 /// it: built in `begin`, these futures overflowed the loop thread's stack. So they are built in
@@ -276,8 +284,6 @@ where
         ),
         "ensureVault" => beside(method, Ok(boxed(app, |app| app.ensure_vault()))),
         "vaultStatus" => beside(method, Ok(boxed(app, |app| app.vault_status()))),
-        "vaultSetup" => beside(method, Ok(boxed(app, |app| app.vault_setup(params)))),
-        "vaultUnlock" => beside(method, Ok(boxed(app, |app| app.vault_unlock(params)))),
         "vaultLock" => beside(method, Ok(boxed(app, |app| app.vault_lock()))),
         "vaultAddSlot" => beside(method, Ok(boxed(app, |app| app.vault_add_slot(params)))),
         "vaultRemoveSlot" => beside(
@@ -430,7 +436,7 @@ async fn traced(
     reply
 }
 
-/// The methods of [`SERIAL`], run to their end in the loop.
+/// The methods of [`SERIAL`] and [`VAULT_KEYS`], run to their end in the loop.
 async fn dispatch<N, F, C, L, A, K>(
     app: &mut App<N, F, C, L, A, K>,
     method: &str,
@@ -448,6 +454,8 @@ where
         "init" => with(params, app, |app, request| app.init(request)).await,
         "start" => with(params, app, |app, request| app.start(request)).await,
         "receiverStart" => with(params, app, |app, request| app.receiver_start(request)).await,
+        "vaultSetup" => value(boxed(&*app, |app| app.vault_setup(params)).await),
+        "vaultUnlock" => value(boxed(&*app, |app| app.vault_unlock(params)).await),
         other => Err(format!("Unknown method {other}")),
     }
 }
