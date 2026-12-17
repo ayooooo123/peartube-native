@@ -881,7 +881,7 @@ impl MetaStore {
         let scope_id = format!("meta:{}", src.key);
         let disc = hypercore::crypto::discovery_key(&src.bee.key);
         let topic = meta_discovery_topic(&src.bee.key);
-        self.deps.net.leave_overlay_topic(&scope_id).await;
+        self.deps.net.leave_overlay_topic(&scope_id);
         self.deps.replication.unregister_topic(disc, &scope_id);
         self.deps.replication.unregister_topic(topic, &scope_id);
 

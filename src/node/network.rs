@@ -488,11 +488,11 @@ fn verdict_stands(found: &[[u8; 32]], connected: &[[u8; 32]]) -> bool {
 /// A session's hold on one topic of the swarm that routes this node, from
 /// [`Network::join_session_topic`].
 pub enum TopicJoin {
-    /// The public swarm's join runs on a task of its own: the leave goes after it.
+    /// One of the topic's sessions that the network counts (`join_session_topic`).
     Public {
         swarm: Box<SwarmHandle>,
         topic: [u8; 32],
-        join: tokio::task::JoinHandle<()>,
+        network: Weak<Network>,
     },
     #[cfg(feature = "peeroxide-dht")]
     Private(crate::private_overlay::TopicSession),
@@ -514,11 +514,10 @@ impl TopicJoin {
     /// `sess.destroy()`: gives the topic up.
     pub fn leave(self) {
         match self {
-            Self::Public { swarm, topic, join } => {
-                tokio::spawn(async move {
-                    let _ = join.await;
-                    let _ = swarm.leave(topic).await;
-                });
+            Self::Public { topic, network, .. } => {
+                if let Some(network) = network.upgrade() {
+                    network.leave_session_topic(topic);
+                }
             }
             #[cfg(feature = "peeroxide-dht")]
             Self::Private(session) => session.destroy(),
@@ -569,6 +568,15 @@ struct BucketEntry {
     client: bool,
 }
 
+/// The swarm joins (`true`) and leaves (`false`) the topic worker ran, in its order.
+#[cfg(test)]
+static SWARM_TOPICS: Mutex<Vec<([u8; 32], bool)>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn record_swarm_topic(topic: [u8; 32], join: bool) {
+    lock(&SWARM_TOPICS).push((topic, join));
+}
+
 /// One swarm operation for the ordered worker: a DHT topic, or a peer named by its key. The swarm
 /// actor handles its own command channel in send order, but two detached tasks would be polled in
 /// any order; this queue sends in the order `Network` committed the state change. So a release's
@@ -592,6 +600,16 @@ enum TopicCommand {
     },
     Leave {
         topic: [u8; 32],
+    },
+    /// An overlay topic's join (`join_overlay_topic_with_topic`), then its late grants.
+    JoinOverlay {
+        topic: [u8; 32],
+    },
+    /// A session topic's join (`join_session_topic`), then `listen()` for a server.
+    JoinSession {
+        topic: [u8; 32],
+        server: bool,
+        client: bool,
     },
     /// `swarm.joinPeer(key)`.
     JoinPeer {
@@ -1181,6 +1199,8 @@ pub struct Network {
     /// A relay's job: announce the complete copies this node caches, not only what it published.
     announce_cache: bool,
     overlay_topics: Mutex<HashMap<String, [u8; 32]>>,
+    /// The public swarm's sessions on each session topic (`join_session_topic`).
+    session_topics: Mutex<HashMap<[u8; 32], usize>>,
     /// Rate limit per overlay topic for on-demand playback refreshes (`5_000` ms).
     last_overlay_refresh: Mutex<HashMap<String, u64>>,
     /// Rate limit per content lookup topic for repeated playback attempts (`5_000` ms).
@@ -1381,6 +1401,7 @@ impl Network {
             content_index: Mutex::new(None),
             announce_cache,
             overlay_topics: Mutex::new(HashMap::new()),
+            session_topics: Mutex::new(HashMap::new()),
             last_overlay_refresh: Mutex::new(HashMap::new()),
             last_lookup_refresh: Mutex::new(HashMap::new()),
             rounds: Mutex::default(),
@@ -1438,6 +1459,8 @@ impl Network {
                         if worker_closing.load(Ordering::Acquire) {
                             continue;
                         }
+                        #[cfg(test)]
+                        record_swarm_topic(topic, true);
                         let mut opts = JoinOpts::default();
                         opts.server = server;
                         opts.client = client;
@@ -1484,7 +1507,48 @@ impl Network {
                         });
                     }
                     TopicCommand::Leave { topic } => {
+                        #[cfg(test)]
+                        record_swarm_topic(topic, false);
                         let _ = worker_swarm.leave(topic).await;
+                    }
+                    TopicCommand::JoinOverlay { topic } => {
+                        if worker_closing.load(Ordering::Acquire) {
+                            continue;
+                        }
+                        #[cfg(test)]
+                        record_swarm_topic(topic, true);
+                        let mut opts = JoinOpts::default();
+                        opts.server = true;
+                        opts.client = true;
+                        worker_swarm.join(topic, opts).await.ok();
+                        if let Some(network) = worker_network.upgrade() {
+                            tokio::spawn(network.grant_announcers(topic));
+                        }
+                    }
+                    TopicCommand::JoinSession {
+                        topic,
+                        server,
+                        client,
+                    } => {
+                        if worker_closing.load(Ordering::Acquire) {
+                            continue;
+                        }
+                        #[cfg(test)]
+                        record_swarm_topic(topic, true);
+                        let mut opts = JoinOpts::default();
+                        opts.server = server;
+                        opts.client = client;
+                        worker_swarm.join(topic, opts).await.ok();
+                        // Hyperswarm keeps listening once a server join has run, but peeroxide
+                        // stops serving the node's key when its last server topic goes unless
+                        // `listen()` ran. So a TV stays reachable by key after its QR session
+                        // ends, as in the app.
+                        if server && let Err(error) = worker_swarm.listen().await {
+                            crate::relay::log(
+                                "session topic listen failed",
+                                serde_json::json!({ "error": error.to_string() }),
+                            );
+                        }
                     }
                     TopicCommand::JoinPeer { key } => {
                         if worker_closing.load(Ordering::Acquire) {
@@ -1902,7 +1966,9 @@ impl Network {
     }
 
     /// `joinOverlayTopic(id, keyBuf, discKey)`: join with an explicit discovery topic (used by
-    /// `meta:*` channels whose discovery topic is `meta_discovery_topic(key)`).
+    /// `meta:*` channels whose discovery topic is `meta_discovery_topic(key)`). The join is
+    /// recorded, and reaches the swarm, under the `overlay_topics` lock that a leave of the id
+    /// takes too, so the swarm sees joins and leaves of an id in the order the map does.
     pub fn join_overlay_topic_with_topic(&self, id: &str, key: [u8; 32], topic: [u8; 32]) {
         let scope = scope_of_overlay_id(id);
         if !self.can_announce() {
@@ -1914,10 +1980,8 @@ impl Network {
             let Some(private) = private else {
                 return;
             };
-            if lock(&self.overlay_topics)
-                .insert(id.to_owned(), key)
-                .is_some()
-            {
+            let mut topics = lock(&self.overlay_topics);
+            if topics.insert(id.to_owned(), key).is_some() {
                 return;
             }
             lock(&self.overlay_disc_keys).insert(id.to_owned(), topic);
@@ -1930,47 +1994,37 @@ impl Network {
             return;
         }
         topics.insert(id.to_owned(), key);
-        drop(topics);
         lock(&self.overlay_disc_keys).insert(id.to_owned(), topic);
         self.replication.register_topic(topic, &scope);
-        let swarm = self.swarm.clone();
         if let Some(lan) = lock(&self.lan).as_ref().map(|state| state.binding.clone()) {
             lan.join(topic);
         }
-        let closing = self.closing.clone();
-        let weak = self.weak.clone();
-        tokio::spawn(async move {
-            if closing.load(Ordering::Acquire) {
-                return;
-            }
-            let mut opts = JoinOpts::default();
-            opts.server = true;
-            opts.client = true;
-            let _ = swarm.join(topic, opts).await;
-            let Some(net) = weak.upgrade() else {
-                return;
-            };
-            if closing.load(Ordering::Acquire) || lock(&net.connections).is_empty() {
-                return;
-            }
-            // `peeroxide` deduplicates connections by peer public key without re-emitting an
-            // already-open connection when a new topic matches it. Query the DHT for peers
-            // announcing `topic` and grant the topic on matching existing connections (e.g.
-            // upgrading a strict search-only connection when the user later follows that relay).
-            let Some(announced) = net.announcers(topic).await else {
-                return;
-            };
-            let matched: Vec<ConnectionHandle> = lock(&net.connections)
-                .iter()
-                .filter(|conn| {
-                    !conn.0.closed.load(Ordering::Acquire) && announced.contains(&conn.0.peer)
-                })
-                .cloned()
-                .collect();
-            for conn in matched {
-                net.grant_late_topic(&conn, topic);
-            }
-        });
+        self.topic_commands
+            .send(TopicCommand::JoinOverlay { topic })
+            .ok();
+    }
+
+    /// After an overlay join: `peeroxide` deduplicates connections by peer public key without
+    /// re-emitting an already-open connection when a new topic matches it. Query the DHT for
+    /// peers announcing `topic` and grant the topic on matching existing connections (e.g.
+    /// upgrading a strict search-only connection when the user later follows that relay).
+    async fn grant_announcers(self: Arc<Self>, topic: [u8; 32]) {
+        if self.closing.load(Ordering::Acquire) || lock(&self.connections).is_empty() {
+            return;
+        }
+        let Some(announced) = self.announcers(topic).await else {
+            return;
+        };
+        let matched: Vec<ConnectionHandle> = lock(&self.connections)
+            .iter()
+            .filter(|conn| {
+                !conn.0.closed.load(Ordering::Acquire) && announced.contains(&conn.0.peer)
+            })
+            .cloned()
+            .collect();
+        for conn in matched {
+            self.grant_late_topic(&conn, topic);
+        }
     }
 
     /// Trigger an immediate upstream Hyperswarm discovery refresh on a joined overlay topic
@@ -2047,6 +2101,9 @@ impl Network {
     /// it leaves: the public swarm's join, or under `privateRouting` the private overlay's, which
     /// finds the topic's peers through the rendezvous at its guards. A private-routed node whose
     /// overlay did not start joins nothing: the public DHT is not its route.
+    ///
+    /// As Hyperswarm does, the public swarm counts a topic's sessions and leaves the topic when
+    /// the last one ends: a pairing retry joins the topic its previous attempt still holds.
     pub fn join_session_topic(
         &self,
         topic: [u8; 32],
@@ -2060,89 +2117,93 @@ impl Network {
             }
             return None;
         }
-        let swarm = self.swarm.clone();
-        let join = tokio::spawn(async move {
-            let mut opts = JoinOpts::default();
-            opts.server = server;
-            opts.client = client;
-            let _ = swarm.join(topic, opts).await;
-            // Hyperswarm keeps listening once a server join has run, but peeroxide stops serving
-            // the node's key when its last server topic goes unless `listen()` ran. So a TV
-            // stays reachable by key after its QR session ends, as in the app.
-            if server && let Err(error) = swarm.listen().await {
-                crate::relay::log(
-                    "session topic listen failed",
-                    serde_json::json!({ "error": error.to_string() }),
-                );
-            }
-        });
+        let mut sessions = lock(&self.session_topics);
+        *sessions.entry(topic).or_default() += 1;
+        // Queued under the count, so the swarm sees the joins and leaves in the count's order.
+        self.topic_commands
+            .send(TopicCommand::JoinSession {
+                topic,
+                server,
+                client,
+            })
+            .ok();
         Some(TopicJoin::Public {
             swarm: Box::new(self.swarm.clone()),
             topic,
-            join,
+            network: self.weak.clone(),
         })
     }
 
-    pub async fn leave_overlay_topic(&self, id: &str) {
+    /// Ends one session on `topic`: the last one leaves it.
+    fn leave_session_topic(&self, topic: [u8; 32]) {
+        let mut sessions = lock(&self.session_topics);
+        let Some(count) = sessions.get_mut(&topic) else {
+            return;
+        };
+        *count -= 1;
+        if *count == 0 {
+            sessions.remove(&topic);
+            self.queue_topic_leave(topic);
+        }
+    }
+
+    /// `leaveOverlayTopic(id)`. Synchronous: the leave reaches the swarm, through the topic worker
+    /// or the private overlay, under the `overlay_topics` lock a join of the id takes too, so a
+    /// join made after it is not undone by it.
+    pub fn leave_overlay_topic(&self, id: &str) {
         lock(&self.last_overlay_refresh).remove(id);
-        let (topic, still_held_for_scope, still_held_on_topic) = {
+        let announce = self.can_announce();
+        let private = if announce {
+            None
+        } else {
+            lock(&self.private).clone()
+        };
+        let scope = scope_of_overlay_id(id);
+        let swarm_left = {
             let mut topics = lock(&self.overlay_topics);
             let mut discs = lock(&self.overlay_disc_keys);
             let key = topics.remove(id);
             let removed_topic = discs
                 .remove(id)
                 .or_else(|| key.map(|k| hypercore::crypto::discovery_key(&k)));
-            let scope = scope_of_overlay_id(id);
+            let held_topic = |oid: &String, held: &[u8; 32]| {
+                discs
+                    .get(oid)
+                    .copied()
+                    .unwrap_or_else(|| hypercore::crypto::discovery_key(held))
+            };
             let still_scope = removed_topic.is_some_and(|t| {
                 topics.iter().any(|(oid, held)| {
-                    let held_t = discs
-                        .get(oid)
-                        .copied()
-                        .unwrap_or_else(|| hypercore::crypto::discovery_key(held));
-                    scope_of_overlay_id(oid) == scope && held_t == t
+                    scope_of_overlay_id(oid) == scope && held_topic(oid, held) == t
                 })
             });
-            let still_topic = removed_topic.is_some_and(|t| {
-                topics.iter().any(|(oid, held)| {
-                    let held_t = discs
-                        .get(oid)
-                        .copied()
-                        .unwrap_or_else(|| hypercore::crypto::discovery_key(held));
-                    held_t == t
-                })
-            });
-            (removed_topic, still_scope, still_topic)
+            let still_topic = removed_topic
+                .is_some_and(|t| topics.iter().any(|(oid, held)| held_topic(oid, held) == t));
+            if let Some(topic) = removed_topic
+                && !still_scope
+            {
+                self.replication.unregister_topic(topic, &scope);
+            }
+            if let Some(private) = private {
+                private.leave_source(id);
+            }
+            let swarm_left = removed_topic.filter(|_| announce && !still_topic);
+            if let Some(topic) = swarm_left {
+                self.queue_topic_leave(topic);
+            }
+            swarm_left
         };
         if let Some(rest) = id.strip_prefix("source-swarm:")
             && let Some(source_key) = parse_hex32(rest)
         {
             lock(&self.ephemeral_sources).retain(|held| held != &source_key);
         }
-        if let Some(topic) = topic {
-            if !still_held_for_scope {
-                self.replication
-                    .unregister_topic(topic, &scope_of_overlay_id(id));
-            }
-            if !self.can_announce() {
-                let private = { lock(&self.private).clone() };
-                if let Some(private) = private {
-                    private.leave_source(id).await;
-                }
-                return;
-            }
-            if !still_held_on_topic {
-                let _ = self.swarm.leave(topic).await;
-                let still_lan = lock(&self.lan_topics).values().any(|held| held == &topic);
-                if !still_lan
-                    && let Some(lan) = lock(&self.lan).as_ref().map(|state| state.binding.clone())
-                {
-                    lan.leave(topic);
-                }
-            }
-        } else if !self.can_announce() {
-            let private = { lock(&self.private).clone() };
-            if let Some(private) = private {
-                private.leave_source(id).await;
+        if let Some(topic) = swarm_left {
+            let still_lan = lock(&self.lan_topics).values().any(|held| held == &topic);
+            if !still_lan
+                && let Some(lan) = lock(&self.lan).as_ref().map(|state| state.binding.clone())
+            {
+                lan.leave(topic);
             }
         }
     }
@@ -2171,13 +2232,7 @@ impl Network {
         let id = format!("source-swarm:{}", hex(&source_key));
         self.join_overlay_topic(&id, source_key);
         for old in evicted {
-            let Some(net) = self.weak.upgrade() else {
-                break;
-            };
-            let drop_id = format!("source-swarm:{}", hex(&old));
-            tokio::spawn(async move {
-                net.leave_overlay_topic(&drop_id).await;
-            });
+            self.leave_overlay_topic(&format!("source-swarm:{}", hex(&old)));
         }
         true
     }
@@ -2193,8 +2248,7 @@ impl Network {
         if !removed {
             return false;
         }
-        self.leave_overlay_topic(&format!("source-swarm:{}", hex(&source_key)))
-            .await;
+        self.leave_overlay_topic(&format!("source-swarm:{}", hex(&source_key)));
         true
     }
 
@@ -3703,6 +3757,86 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(10), network.close())
             .await
             .expect("the network closes");
+    }
+
+    /// The swarm joins (`true`) and leaves (`false`) of `topic` so far.
+    fn swarm_topic_ops(topic: &[u8; 32]) -> Vec<bool> {
+        lock(&SWARM_TOPICS)
+            .iter()
+            .filter(|(held, _)| held == topic)
+            .map(|(_, join)| *join)
+            .collect()
+    }
+
+    /// Waits until the topic worker ran `count` swarm operations on `topic`, then lets any
+    /// operation still due land.
+    async fn swarm_topic_settled(topic: &[u8; 32], count: usize) -> Vec<bool> {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while swarm_topic_ops(topic).len() < count {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the topic worker runs the operations");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        swarm_topic_ops(topic)
+    }
+
+    /// Two sessions on one pairing topic, as a dialer's retry of an invite holds while the
+    /// attempt before it still ends: the first one's leave keeps the topic the second holds.
+    #[tokio::test]
+    async fn a_session_leave_keeps_the_topic_another_session_holds() {
+        let (network, _storage, _blackhole) = open_blackholed().await;
+        let topic = [0x5a; 32];
+        let first = network
+            .join_session_topic(topic, false, true)
+            .expect("a public session");
+        swarm_topic_settled(&topic, 1).await;
+        let second = network
+            .join_session_topic(topic, false, true)
+            .expect("a public session");
+        first.leave();
+        let ops = swarm_topic_settled(&topic, 2).await;
+        assert_eq!(
+            ops.last(),
+            Some(&true),
+            "the first session's leave left the topic the second holds: {ops:?}"
+        );
+        second.leave();
+        let ops = swarm_topic_settled(&topic, ops.len() + 1).await;
+        assert_eq!(
+            ops.last(),
+            Some(&false),
+            "the last session leaves the topic"
+        );
+        close_within(&network).await;
+    }
+
+    /// A watch link to the channel an eviction just dropped joins its swarm again. Left on a
+    /// task of its own, the eviction's leave ran after the rejoin found the topic still held,
+    /// and took the topic out of the map, the swarm and the watch-link list.
+    #[tokio::test]
+    async fn a_watch_link_reopened_after_its_eviction_keeps_its_swarm() {
+        let (network, _storage, _blackhole) = open_blackholed().await;
+        let keys: Vec<[u8; 32]> = (0..=MAX_EPHEMERAL_SOURCES)
+            .map(|i| [0xe0 + i as u8; 32])
+            .collect();
+        for key in &keys {
+            assert!(network.join_ephemeral_source(*key));
+        }
+        // The last join evicted keys[0]: open it again before the eviction's work could run.
+        assert!(network.join_ephemeral_source(keys[0]));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let id = format!("source-swarm:{}", hex(&keys[0]));
+        assert!(
+            lock(&network.overlay_topics).contains_key(&id),
+            "the eviction's leave dropped the topic of the reopened watch link"
+        );
+        assert!(
+            lock(&network.ephemeral_sources).contains(&keys[0]),
+            "the eviction's leave dropped the reopened watch link"
+        );
+        close_within(&network).await;
     }
 
     /// A connection that `network`'s replication serves, as `accept` attaches one, with the

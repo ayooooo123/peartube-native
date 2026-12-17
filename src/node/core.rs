@@ -2063,7 +2063,7 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
                     let net = weak.upgrade().and_then(|shared| shared.net.get().cloned());
                     let future: Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(async move {
                         if let Some(net) = net {
-                            net.leave_overlay_topic(&id).await;
+                            net.leave_overlay_topic(&id);
                         }
                     });
                     future
@@ -3146,7 +3146,7 @@ impl CatalogBlobs for BlobOps {
             return;
         };
         let id = format!("source-swarm:{}", hex(source));
-        tokio::spawn(async move { net.leave_overlay_topic(&id).await });
+        net.leave_overlay_topic(&id);
     }
 
     fn join_source_swarm(&self, source: &[u8; 32]) {

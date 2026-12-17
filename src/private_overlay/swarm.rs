@@ -144,7 +144,7 @@ impl SourceHandle {
     /// `handle.destroy()`.
     pub async fn destroy(&self) {
         match &self.id {
-            Some(id) => self.inner.leave_source(id).await,
+            Some(id) => self.inner.leave_source(id),
             None => self.inner.leave_topic(&self.topic),
         }
     }
@@ -1351,8 +1351,8 @@ impl SwarmInner {
         while work.next().await.is_some() {}
     }
 
-    /// `leaveSource(id)`.
-    async fn leave_source(self: &Arc<Self>, id: &str) {
+    /// `leaveSource(id)`: synchronous, so a join of the id made after it is not undone by it.
+    fn leave_source(self: &Arc<Self>, id: &str) {
         let source = self
             .joined
             .lock()
@@ -1663,8 +1663,8 @@ impl PrivateSwarm {
     }
 
     /// `swarm.leaveSource(id)`.
-    pub async fn leave_source(&self, id: &str) {
-        self.inner.leave_source(id).await;
+    pub fn leave_source(&self, id: &str) {
+        self.inner.leave_source(id);
     }
 
     /// `swarm.join(topic, { server, client })`: a session on `topic`. While a server session is
@@ -1857,7 +1857,7 @@ impl PrivateSwarm {
             .cloned()
             .collect();
         for id in ids {
-            self.inner.leave_source(&id).await;
+            self.inner.leave_source(&id);
         }
         let topics: Vec<[u8; 32]> = self
             .inner
