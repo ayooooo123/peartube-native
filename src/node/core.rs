@@ -2707,11 +2707,10 @@ impl PairHost for PairHostImpl {
         })
     }
 
-    fn network(&self) -> Arc<Network> {
+    fn network(&self) -> Option<Arc<Network>> {
         self.0
             .upgrade()
             .and_then(|shared| shared.net.get().cloned())
-            .expect("network open")
     }
 
     fn update(&self) {

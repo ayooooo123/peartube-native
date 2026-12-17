@@ -248,7 +248,10 @@ impl CandidateHost {
             .filter(|&ms| ms > 0)
             .unwrap_or(PAIR_CANDIDATE_REVEAL_TIMEOUT_MS)
             .clamp(100, 120_000);
-        let net = self.ctx.network();
+        let net = self
+            .ctx
+            .network()
+            .ok_or_else(|| CodedError::new("Node closed"))?;
         let lan = net.lan_endpoint();
         let mut invite = create_pair_candidate_invite(
             None,
@@ -489,7 +492,10 @@ impl CandidateHost {
         req: PairCandidateOffer,
         control: Control,
     ) -> PairCandidateOfferAck {
-        let local_pub = self.ctx.network().peer_key();
+        let Some(net) = self.ctx.network() else {
+            return reject_offer("node_closed");
+        };
+        let local_pub = net.peer_key();
         let (ack, event) = {
             let mut st = lock(&self.state);
             let Some(cur) = st.active.as_mut().filter(|cur| now_ms() <= cur.expires_at) else {
@@ -606,7 +612,10 @@ impl CandidateHost {
     }
 
     fn handle_reveal(&self, conn_id: u64, req: PairCandidateReveal) -> PairCandidateRevealAck {
-        let local_pub = self.ctx.network().peer_key();
+        let Some(net) = self.ctx.network() else {
+            return reveal_ack("node_closed");
+        };
+        let local_pub = net.peer_key();
         let event = {
             let mut st = lock(&self.state);
             let Some(cur) = st.active.as_mut().filter(|cur| now_ms() <= cur.expires_at) else {
@@ -667,7 +676,10 @@ impl CandidateHost {
     /// The checks of `deliver` up to the seed switch, all under one lock so that nothing ends
     /// the session between them.
     fn gate_deliver(&self, conn_id: u64, req: &PairCandidateDeliver) -> DeliverGate {
-        let local_pub = self.ctx.network().peer_key();
+        let Some(net) = self.ctx.network() else {
+            return DeliverGate::Reply(deliver_result(false, "node_closed", false));
+        };
+        let local_pub = net.peer_key();
         let mut st = lock(&self.state);
         let Some(cur) = st.active.as_mut() else {
             return DeliverGate::Reply(deliver_result(false, "invalid_session", false));
@@ -957,8 +969,9 @@ impl CandidateHost {
             );
             peer.control.close();
         }
-        let net = self.ctx.network();
-        net.release_lan_topic(HOST_LAN_TOPIC_ID);
+        if let Some(net) = self.ctx.network() {
+            net.release_lan_topic(HOST_LAN_TOPIC_ID);
+        }
         if let Some(join) = cur.join.take()
             && !self.ctx.closing()
         {
