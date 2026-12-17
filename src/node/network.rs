@@ -806,7 +806,7 @@ impl PrivateOverlay {
     async fn destroy(&self) {}
     async fn suspend(&self) {}
     async fn resume(&self) {}
-    async fn leave_source(&self, _id: &str) {}
+    fn leave_source(&self, _id: &str) {}
     fn join_source(&self, _id: &str, _key: &[u8; 32]) {}
     fn join_peer(&self, _key: [u8; 32]) {}
 }
@@ -2151,6 +2151,18 @@ impl Network {
     /// or the private overlay, under the `overlay_topics` lock a join of the id takes too, so a
     /// join made after it is not undone by it.
     pub fn leave_overlay_topic(&self, id: &str) {
+        if let Some(rest) = id.strip_prefix("source-swarm:")
+            && let Some(source_key) = parse_hex32(rest)
+        {
+            let mut list = lock(&self.ephemeral_sources);
+            list.retain(|held| held != &source_key);
+            self.leave_overlay(id);
+        } else {
+            self.leave_overlay(id);
+        }
+    }
+
+    fn leave_overlay(&self, id: &str) {
         lock(&self.last_overlay_refresh).remove(id);
         let announce = self.can_announce();
         let private = if announce {
@@ -2193,11 +2205,6 @@ impl Network {
             }
             swarm_left
         };
-        if let Some(rest) = id.strip_prefix("source-swarm:")
-            && let Some(source_key) = parse_hex32(rest)
-        {
-            lock(&self.ephemeral_sources).retain(|held| held != &source_key);
-        }
         if let Some(topic) = swarm_left {
             let still_lan = lock(&self.lan_topics).values().any(|held| held == &topic);
             if !still_lan
@@ -2215,40 +2222,31 @@ impl Network {
         if self.closing.load(Ordering::Acquire) {
             return false;
         }
-        let evicted = {
-            let mut list = lock(&self.ephemeral_sources);
-            if let Some(pos) = list.iter().position(|held| held == &source_key) {
-                let item = list.remove(pos);
-                list.push(item);
-                return true;
-            }
-            list.push(source_key);
-            let mut dropped = Vec::new();
-            while list.len() > MAX_EPHEMERAL_SOURCES {
-                dropped.push(list.remove(0));
-            }
-            dropped
-        };
+        // Commit LRU and topic changes together, including across concurrent opens.
+        let mut list = lock(&self.ephemeral_sources);
+        if let Some(pos) = list.iter().position(|held| held == &source_key) {
+            let item = list.remove(pos);
+            list.push(item);
+            return true;
+        }
+        list.push(source_key);
         let id = format!("source-swarm:{}", hex(&source_key));
         self.join_overlay_topic(&id, source_key);
-        for old in evicted {
-            self.leave_overlay_topic(&format!("source-swarm:{}", hex(&old)));
+        if list.len() > MAX_EPHEMERAL_SOURCES {
+            let old = list.remove(0);
+            self.leave_overlay(&format!("source-swarm:{}", hex(&old)));
         }
         true
     }
 
     /// Leaves an ephemeral watch-link source swarm.
     pub async fn leave_ephemeral_source(&self, source_key: [u8; 32]) -> bool {
-        let removed = {
-            let mut list = lock(&self.ephemeral_sources);
-            let before = list.len();
-            list.retain(|held| held != &source_key);
-            list.len() < before
-        };
-        if !removed {
+        let mut list = lock(&self.ephemeral_sources);
+        let Some(pos) = list.iter().position(|held| held == &source_key) else {
             return false;
-        }
-        self.leave_overlay_topic(&format!("source-swarm:{}", hex(&source_key)));
+        };
+        list.remove(pos);
+        self.leave_overlay(&format!("source-swarm:{}", hex(&source_key)));
         true
     }
 
