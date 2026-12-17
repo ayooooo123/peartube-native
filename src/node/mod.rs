@@ -474,6 +474,10 @@ pub trait Node: Send + Sync + 'static {
     fn resume_blob_server(&self) -> impl Future<Output = ()> + Send {
         async {}
     }
+    /// The start of `close()` (`ctx.life.closing = true`), from outside the worker loop: a call
+    /// that still waits, such as a write waiting for a grant that may never come, ends with
+    /// "Node closed before the write was durable", so the loop reaches its shutdown.
+    fn begin_close(&self) {}
     fn close(&self) -> impl Future<Output = Result<(), Self::Error>> + Send;
 }
 

@@ -4365,6 +4365,10 @@ impl Node for CoreNode {
         }
     }
 
+    fn begin_close(&self) {
+        self.inner.closing.store(true, Ordering::Release);
+    }
+
     async fn close(&self) -> Result<(), Self::Error> {
         CoreNode::close(self).await
     }
