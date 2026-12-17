@@ -905,7 +905,7 @@ async fn start_private(
             ..WireBytes::default()
         };
         let mux = private_mux(stream, is_initiator, handshake_hash, peer, &bytes);
-        let handle = network.wire(
+        network.wire(
             mux,
             peer,
             false,
@@ -915,15 +915,6 @@ async fn start_private(
             Some(bytes),
             topics,
         );
-        network.private_peers.fetch_add(1, Ordering::AcqRel);
-        let watched = handle.mux().clone();
-        let weak = network.weak.clone();
-        tokio::spawn(async move {
-            watched.closed().await;
-            if let Some(network) = weak.upgrade() {
-                network.private_peers.fetch_sub(1, Ordering::AcqRel);
-            }
-        });
     });
     let topic_weak = network.weak.clone();
     let topic_hook: crate::private_overlay::swarm::PeerTopicHook = Arc::new(move |peer, topic| {
@@ -1178,7 +1169,6 @@ pub struct Network {
     private: Mutex<Option<PrivateOverlay>>,
     private_rx: Arc<AtomicU64>,
     private_tx: Arc<AtomicU64>,
-    private_peers: Arc<AtomicU64>,
     connections: Mutex<Vec<ConnectionHandle>>,
     listeners: Mutex<Vec<(u64, Listener)>>,
     disconnects: Mutex<Vec<(u64, DisconnectListener)>>,
@@ -1381,7 +1371,6 @@ impl Network {
             private: Mutex::new(None),
             private_rx: Arc::new(AtomicU64::new(0)),
             private_tx: Arc::new(AtomicU64::new(0)),
-            private_peers: Arc::new(AtomicU64::new(0)),
             connections: Mutex::new(Vec::new()),
             listeners: Mutex::new(Vec::new()),
             disconnects: Mutex::new(Vec::new()),
@@ -3016,7 +3005,6 @@ impl Network {
         let (lan_rx, lan_tx) = self.lan_totals();
         let private_rx = self.private_rx.load(Ordering::Relaxed);
         let private_tx = self.private_tx.load(Ordering::Relaxed);
-        let private_peers = self.private_peers.load(Ordering::Relaxed);
         let (rx, tx) = (
             public_rx + lan_rx + private_rx,
             public_tx + lan_tx + private_tx,
@@ -3046,6 +3034,12 @@ impl Network {
         let public_peers = connections
             .iter()
             .filter(|connection| !connection.is_lan() && !connection.is_private())
+            .count() as u64;
+        // The overlay's live connections, as the app counts `swarm.connections`: a counter
+        // bumped after `wire` published a connection read zero while a pairing on it finished.
+        let private_peers = connections
+            .iter()
+            .filter(|connection| connection.is_private())
             .count() as u64;
         let public_route = traffic[0].route(public_peers, public_rx, public_tx);
         let private_route = traffic[2].route(private_peers, private_rx, private_tx);
