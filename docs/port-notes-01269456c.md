@@ -29,6 +29,7 @@ note holds the rest. `PARITY.md` names the app PRs each Rust module absorbs.
 | Diagnostics clip a long field by UTF-16 units. | They clip at whole characters. | A Rust `String` is UTF-8; a cut never splits a character. |
 | Node events are logged from the factory. | Node events are logged after the factory succeeds, from `App::start`. | The factory belongs to the node crate, which does not know the diagnostics sink. |
 | The worker reads the host's grace. | The grace is fixed at 15 s, and the close budget is 14 s. | Every host passes the same 15 s. |
+| A call still running when the worker closes ends with the node, or never answers once the worklet ends. | The backend answers `Node closed` to a call still running 2 s after the app's close. | A host's shutdown answers every call beside the loop, and a call that waits on no node (a `pairJoin` looking for its inviter) would hold it. |
 | A worker `remove` with no peer API still runs `removeEntries`. | With no API, `App::remove_entry` runs the same `removeEntries` without a mirror. | The mirror lives in the API; without it there is no staged copy to delete. |
 
 ## Not ported
@@ -39,9 +40,9 @@ note holds the rest. `PARITY.md` names the app PRs each Rust module absorbs.
   `CHANNEL_NOT_WRITABLE` through Cancel, the Clear Cache vector with a live acquire job, and the four
   file-system fault vectors of `library-write-stall`. `remove-staged-copy` is ported as
   `tests/remove_staged_copy.rs`.
-- A worker `remove`, `revokeWriter`, `renameWriter`, `rotateEpoch`, `migrateLocalLibrary` or `claimDevice` whose write waits for a
-  grant (app #871) runs beside the loop in the line and HRPC backends; the in-process `AppHost` (the Mac app) still
-  runs it inside its loop, so a call made there waits behind it. See README “Known gaps”.
+- Every worker call but `init`, `start` and `receiverStart` runs beside the loop in the line and HRPC backends; the
+  in-process `AppHost` (the Mac app) still runs each inside its loop, so a call made there waits behind one that
+  waits for a grant or an inviter. See README “Known gaps”.
 - `src/node/core-watch.js` for every Corestore core: the port logs core anomalies for blob cores only.
 - App #907 and #911: the blob garbage pass of a worklet that never suspends (the Android TV receiver). That
   engine is `js`, and the Rust store is TinyRocks.
@@ -116,3 +117,10 @@ note holds the rest. `PARITY.md` names the app PRs each Rust module absorbs.
   `finalizeClaim` in `src/index.js` takes none: a follower restoring its channel's seed while no peer serves the owner
   record no longer holds a suspend. `revokeWriter` and `renameWriter` apply in request order, from the worker and the
   HTTP API: a rename reads the role it grants again, so beside a revoke its grant could admit the writer back.
+- 2026-12-17: the backends route a worker call by the app's rule: `init`, `start` and `receiverStart` run in the loop
+  (`worker.js` runs them in `serial`), and every other call runs beside it. `pairJoin` looked for its inviter for up
+  to 30 s inside the loop, and `accountPut`, `addSource`, `openUri` and `registerExternalLegacyDirs` (which pushes the
+  recovered configs to Account Sync) could append there. A cast call takes the controller in the loop first, as
+  `castOnLan` moves the LAN there. A host shutdown answers `Node closed` to a call still running 2 s after the close.
+  A call beside the loop asks for `update` on the app's conditions, and the loop runs it ahead of the reply (it ran
+  after every write beside the loop, failed ones too).

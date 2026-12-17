@@ -1,33 +1,36 @@
 //! The line protocol over [`crate::app::App`]: `worklet/worker.js`'s wire format.
 //!
 //! Mobile and relay hosts hand the backend newline-delimited JSON and read lines back. Everything
-//! a line can ask for is a typed [`App`] method; this module only decodes the params into the
-//! method's request and serializes its reply.
+//! a line can ask for is a typed [`App`] method (a cast call, a function of [`crate::app`] over
+//! the app's cast controller); this module only decodes the params into the method's request,
+//! routes the call into the loop or beside it, and serializes its reply.
 
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
-use crate::app::{App, AppEvent};
+use crate::app::{self, App, AppEvent};
 use crate::diagnostics::{self, Level};
 use crate::ipc::{self, Incoming};
 use crate::node::Node;
 use crate::node::api::{
-    ApiServer, CastFactory, Clock, LanFactory, NodeFactory, PairAcceptOptions, SourceSpec,
+    ApiServer, Cast, CastFactory, Clock, LanFactory, NodeFactory, PairAcceptOptions, SourceSpec,
 };
+use crate::protocol;
 
-/// A write that runs beside the app loop and answers when it ends.
+/// A call that runs beside the app loop and answers when it ends.
 pub(crate) type Pending = Pin<Box<dyn Future<Output = Result<Value, String>> + Send>>;
 
 /// A call as the loop runs it: answered there, or started there and answered beside it.
 pub(crate) enum Reply {
     Ready(Result<Value, String>),
-    /// `worker.js` runs node writes outside `serial`: a write from a device with no grant waits
-    /// for one with no limit (app #871) while suspend, resume and every other call go on. The
-    /// loop calls [`App::changed`] once it ends, the update the write's `notify` asks for.
+    /// `worker.js` runs every call but `serial`'s outside it: a write from a device with no grant
+    /// waits for one with no limit (app #871) while suspend, resume and every other call go on.
+    /// The update a call asks for as it ends reaches the loop on the app's `changes`.
     Pending(Pending),
 }
 
@@ -82,7 +85,7 @@ pub(crate) fn diagnostics_request(line: &str) -> Option<Option<Value>> {
     }
 }
 
-/// One call, to its end: a pending write is awaited here, as a test drives an app.
+/// One call, to its end: a call beside the loop is awaited here, as a test drives an app.
 #[cfg(test)]
 pub(crate) async fn call<N, F, C, L, A, K>(
     app: &mut App<N, F, C, L, A, K>,
@@ -99,17 +102,21 @@ where
 {
     match begin(app, method, params).await {
         Reply::Ready(reply) => reply,
-        Reply::Pending(write) => {
-            let reply = write.await;
-            app.changed();
-            reply
-        }
+        Reply::Pending(call) => call.await,
     }
 }
 
-/// One call as the loop runs it. The worker methods whose channel write can wait for a grant with
-/// no limit (app #871) run outside `serial` in `worker.js` and `node-methods.js`: they start here
-/// and end beside the loop, so suspend, resume and every other call go on meanwhile.
+/// The calls `worker.js` runs inside `serial`: the loop runs them to their end, and no call
+/// after them starts before they ended. Suspend, resume and close are the host's own commands.
+pub(crate) const SERIAL: [&str; 3] = ["init", "start", "receiverStart"];
+
+/// One call as the loop runs it. A method of [`SERIAL`] runs there to its end; every other call
+/// starts there and ends beside the loop, as `worker.js` runs it outside `serial`, so suspend,
+/// resume and every other call go on while it waits: a channel write from a device with no grant
+/// waits for one with no limit (app #871), a pairing join looks for its inviter.
+///
+/// A cast call first takes the app's cast controller in the loop ([`App::cast_for`]), as a sender
+/// turns LAN discovery on there; the call itself then runs beside the loop.
 pub(crate) async fn begin<N, F, C, L, A, K>(
     app: &mut App<N, F, C, L, A, K>,
     method: &str,
@@ -123,23 +130,84 @@ where
     A: ApiServer<N> + 'static,
     K: CastFactory<N> + 'static,
 {
-    match start_beside(app, method, params) {
-        Ok(reply) => reply,
-        Err(params) => Reply::Ready(traced(method.to_owned(), dispatch(app, method, params)).await),
+    if SERIAL.contains(&method) {
+        return Reply::Ready(traced(method.to_owned(), dispatch(app, method, params)).await);
+    }
+    if let Some(on_lan) = cast_step(method, &params) {
+        return match boxed(&mut *app, |app| app.cast_for(on_lan)).await {
+            Ok(cast) => start_cast(method, params, cast),
+            Err(error) => failed(method, error),
+        };
+    }
+    start_beside(app, method, params)
+}
+
+/// Whether `method` takes the cast controller first, and whether it turns LAN discovery on
+/// (`castOnLan`) as it does.
+fn cast_step(method: &str, params: &Value) -> Option<bool> {
+    match method {
+        "castPair" | "castPlay" | "castAttach" => Some(true),
+        "castStatus" | "castRemove" | "castControl" | "castStop" | "receiverReportState" => {
+            Some(false)
+        }
+        "openUri" => params
+            .get("uri")
+            .and_then(Value::as_str)
+            .is_some_and(|uri| {
+                matches!(
+                    protocol::parse_uri(uri),
+                    Ok(protocol::ParsedUri::Receiver { .. })
+                )
+            })
+            .then_some(false),
+        _ => None,
     }
 }
 
-/// The reply of a call that runs beside the loop, or `params` back for any other method.
+/// A cast call, beside the loop with the controller [`begin`] took for it.
+#[inline(never)]
+fn start_cast(method: &str, params: Value, cast: Arc<dyn Cast>) -> Reply {
+    match method {
+        "castStatus" => beside(method, Ok(boxed(cast, app::cast_status))),
+        "castPair" => beside(method, Ok(boxed(cast, |cast| app::cast_pair(cast, params)))),
+        "castRemove" => beside(
+            method,
+            decode(params).map(|request| boxed(cast, |cast| app::cast_remove(cast, request))),
+        ),
+        "castPlay" => beside(method, Ok(boxed(cast, |cast| app::cast_play(cast, params)))),
+        "castAttach" => beside(
+            method,
+            Ok(boxed(cast, |cast| app::cast_attach(cast, params))),
+        ),
+        "castControl" => beside(
+            method,
+            Ok(boxed(cast, |cast| app::cast_control(cast, params))),
+        ),
+        "castStop" => beside(method, Ok(boxed(cast, |cast| app::cast_stop(cast, params)))),
+        "receiverReportState" => beside(
+            method,
+            Ok(boxed(cast, |cast| app::receiver_report_state(cast, params))),
+        ),
+        "openUri" => beside(
+            method,
+            decode(params)
+                .map(|request| boxed(cast, |cast| app::pair_receiver_link(cast, request))),
+        ),
+        other => failed(method, format!("Unknown method {other}")),
+    }
+}
+
+/// A call that runs beside the loop: every method but [`SERIAL`]'s and the cast calls.
 ///
-/// Every call polls `begin`, and a debug build gives its frame a slot for each temporary built
-/// in it: built there, these write futures overflowed the loop thread's stack. So they are built
-/// in this frame, which ends before `dispatch` runs, and each is boxed where it is made.
+/// Every call polls `begin`, and a debug build gives a frame a slot for each temporary built in
+/// it: built in `begin`, these futures overflowed the loop thread's stack. So they are built in
+/// this frame, which ends before the call runs, and each is boxed where it is made.
 #[inline(never)]
 fn start_beside<N, F, C, L, A, K>(
-    app: &App<N, F, C, L, A, K>,
+    app: &mut App<N, F, C, L, A, K>,
     method: &str,
     params: Value,
-) -> Result<Reply, Value>
+) -> Reply
 where
     N: Node + 'static,
     F: NodeFactory<Node = N> + 'static,
@@ -148,41 +216,187 @@ where
     A: ApiServer<N> + 'static,
     K: CastFactory<N> + 'static,
 {
-    Ok(match method {
+    if method == "registerExternalLegacyDirs" {
+        return beside(
+            method,
+            request(params, app, |app, request| {
+                app.register_external_legacy_dirs(request)
+            }),
+        );
+    }
+    let app = &*app;
+    match method {
+        "normalizeSettings" => beside(
+            method,
+            request(params, app, |app, request| app.normalize_settings(request)),
+        ),
+        "status" => beside(method, Ok(boxed(app, |app| app.status()))),
+        "diagnostics" => beside(
+            method,
+            Ok(boxed(app, |app| {
+                let report = app.diagnostics();
+                async move { Ok::<_, String>(report.await) }
+            })),
+        ),
+        "search" => beside(
+            method,
+            request(params, app, |app, request| app.search(request)),
+        ),
+        "searchGlobal" => beside(
+            method,
+            request(params, app, |app, request| app.search_global(request)),
+        ),
+        "focusSource" => beside(
+            method,
+            request(params, app, |app, request| app.focus_source(request)),
+        ),
+        "setPlayerActive" => beside(
+            method,
+            request(params, app, |app, request| app.set_player_active(request)),
+        ),
+        "warm" => beside(
+            method,
+            request(params, app, |app, request| app.warm(request)),
+        ),
+        "addSource" => beside(
+            method,
+            request(params, app, |app, spec: SourceSpec| app.add_source(spec)),
+        ),
+        "removeSource" => beside(
+            method,
+            request(params, app, |app, request| app.remove_source(request)),
+        ),
         "remove" => beside(
             method,
-            decode(params).map(|request| Box::pin(app.remove_entry(request))),
+            request(params, app, |app, request| app.remove_entry(request)),
+        ),
+        "identity" => beside(
+            method,
+            request(params, app, |app, request| app.identity(request)),
+        ),
+        "ensureVault" => beside(method, Ok(boxed(app, |app| app.ensure_vault()))),
+        "vaultStatus" => beside(method, Ok(boxed(app, |app| app.vault_status()))),
+        "vaultSetup" => beside(method, Ok(boxed(app, |app| app.vault_setup(params)))),
+        "vaultUnlock" => beside(method, Ok(boxed(app, |app| app.vault_unlock(params)))),
+        "vaultLock" => beside(method, Ok(boxed(app, |app| app.vault_lock()))),
+        "vaultAddSlot" => beside(method, Ok(boxed(app, |app| app.vault_add_slot(params)))),
+        "vaultRemoveSlot" => beside(
+            method,
+            request(params, app, |app, request| app.vault_remove_slot(request)),
+        ),
+        "vaultSealPending" => beside(
+            method,
+            request(params, app, |app, request| app.vault_seal_pending(request)),
+        ),
+        "accountSyncStatus" => beside(method, Ok(boxed(app, |app| app.account_sync_status()))),
+        "accountState" => beside(method, Ok(boxed(app, |app| app.account_state()))),
+        "accountPut" => beside(
+            method,
+            request(params, app, |app, request| app.account_put(request)),
+        ),
+        "accountDelete" => beside(
+            method,
+            request(params, app, |app, request| app.account_delete(request)),
+        ),
+        "pairStart" => beside(
+            method,
+            request(params, app, |app, request| app.pair_start(request)),
+        ),
+        "pairCancel" => beside(
+            method,
+            request(params, app, |app, request| app.pair_cancel(request)),
+        ),
+        "pairStatus" => beside(method, Ok(boxed(app, |app| app.pair_status()))),
+        "pairApprove" => beside(
+            method,
+            request(params, app, |app, request| app.pair_approve(request)),
+        ),
+        "pairDeny" => beside(
+            method,
+            request(params, app, |app, request| app.pair_deny(request)),
+        ),
+        "pairJoin" => beside(
+            method,
+            request(params, app, |app, request| app.pair_join(request)),
+        ),
+        "pairAccept" => {
+            let options = PairAcceptOptions::from_value(&params);
+            beside(method, Ok(boxed(app, |app| app.pair_accept(options))))
+        }
+        "migrateLocalLibrary" => beside(
+            method,
+            request(params, app, |app, request| {
+                app.migrate_local_library(request)
+            }),
+        ),
+        "reclaimLegacyStorage" => beside(
+            method,
+            request(params, app, |app, request| {
+                app.reclaim_legacy_storage(request)
+            }),
+        ),
+        "stagedCopies" => beside(
+            method,
+            request(params, app, |app, request| app.staged_copies(request)),
+        ),
+        "generateRecoveryPhrase" => beside(
+            method,
+            request(params, app, |app, request| {
+                std::future::ready(app.generate_recovery_phrase(request))
+            }),
+        ),
+        "claimDevice" => beside(
+            method,
+            request(params, app, |app, request| app.claim_device(request)),
         ),
         "revokeWriter" => beside(
             method,
-            decode(params).map(|request| Box::pin(app.revoke_writer(request))),
+            request(params, app, |app, request| app.revoke_writer(request)),
         ),
         "renameWriter" => beside(
             method,
-            decode(params).map(|request| Box::pin(app.rename_writer(request))),
+            request(params, app, |app, request| app.rename_writer(request)),
         ),
-        "rotateEpoch" => beside(method, Ok(Box::pin(app.rotate_epoch()))),
-        "claimDevice" => beside(
+        "rotateEpoch" => beside(method, Ok(boxed(app, |app| app.rotate_epoch()))),
+        "clearCache" => beside(
             method,
-            decode(params).map(|request| Box::pin(app.claim_device(request))),
+            request(params, app, |app, request| app.clear_cache(request)),
         ),
-        "migrateLocalLibrary" => beside(
+        "pin" => beside(
             method,
-            decode(params).map(|request| Box::pin(app.migrate_local_library(request))),
+            request(params, app, |app, request| app.pin(request)),
         ),
-        _ => return Err(params),
-    })
+        "pins" => beside(method, Ok(boxed(app, |app| app.pins()))),
+        "storageBreakdown" => beside(method, Ok(boxed(app, |app| app.storage_breakdown()))),
+        "setCacheMax" => beside(
+            method,
+            request(params, app, |app, request| app.set_cache_max(request)),
+        ),
+        "openUri" => beside(
+            method,
+            request(params, app, |app, request| app.open_uri(request)),
+        ),
+        other => failed(method, format!("Unknown method {other}")),
+    }
 }
 
-/// A call that runs beside the loop: `write`, or the decode error it failed with.
-fn beside<T, W>(method: &str, write: Result<Pin<Box<W>>, String>) -> Reply
+/// A call that runs beside the loop: `call`, or the decode error it failed with.
+fn beside<T, W>(method: &str, call: Result<Pin<Box<W>>, String>) -> Reply
 where
     T: Serialize,
     W: Future<Output = Result<T, String>> + Send + 'static,
 {
     Reply::Pending(Box::pin(traced(method.to_owned(), async move {
-        value(write?.await)
+        value(call?.await)
     })))
+}
+
+/// A call that failed before it started, answered as one that ran beside the loop.
+fn failed(method: &str, error: String) -> Reply {
+    Reply::Pending(Box::pin(traced(
+        method.to_owned(),
+        std::future::ready(Err(error)),
+    )))
 }
 
 /// `traced(method, fn)`: one call, with a log event when it fails or is still running after
@@ -216,6 +430,7 @@ async fn traced(
     reply
 }
 
+/// The methods of [`SERIAL`], run to their end in the loop.
 async fn dispatch<N, F, C, L, A, K>(
     app: &mut App<N, F, C, L, A, K>,
     method: &str,
@@ -232,79 +447,24 @@ where
     match method {
         "init" => with(params, app, |app, request| app.init(request)).await,
         "start" => with(params, app, |app, request| app.start(request)).await,
-        "normalizeSettings" => {
-            with(params, app, |app, request| app.normalize_settings(request)).await
-        }
-        "status" => value(boxed(app, |app| app.status()).await),
-        "diagnostics" => Ok(boxed(app, |app| app.diagnostics()).await),
-        "search" => with(params, app, |app, request| app.search(request)).await,
-        "searchGlobal" => with(params, app, |app, request| app.search_global(request)).await,
-        "focusSource" => with(params, app, |app, request| app.focus_source(request)).await,
-        "setPlayerActive" => with(params, app, |app, request| app.set_player_active(request)).await,
-        "warm" => with(params, app, |app, request| app.warm(request)).await,
-        "addSource" => with(params, app, |app, spec: SourceSpec| app.add_source(spec)).await,
-        "removeSource" => with(params, app, |app, request| app.remove_source(request)).await,
-        "identity" => with(params, app, |app, request| app.identity(request)).await,
-        "ensureVault" => value(boxed(app, |app| app.ensure_vault()).await),
-        "vaultStatus" => value(boxed(app, |app| app.vault_status()).await),
-        "vaultSetup" => value(boxed(app, move |app| app.vault_setup(params)).await),
-        "vaultUnlock" => value(boxed(app, move |app| app.vault_unlock(params)).await),
-        "vaultLock" => value(boxed(app, |app| app.vault_lock()).await),
-        "vaultAddSlot" => value(boxed(app, move |app| app.vault_add_slot(params)).await),
-        "vaultRemoveSlot" => with(params, app, |app, request| app.vault_remove_slot(request)).await,
-        "vaultSealPending" => {
-            with(params, app, |app, request| app.vault_seal_pending(request)).await
-        }
-        "accountSyncStatus" => value(boxed(app, |app| app.account_sync_status()).await),
-        "accountState" => value(boxed(app, |app| app.account_state()).await),
-        "accountPut" => with(params, app, |app, request| app.account_put(request)).await,
-        "accountDelete" => with(params, app, |app, request| app.account_delete(request)).await,
-        "pairStart" => with(params, app, |app, request| app.pair_start(request)).await,
-        "pairCancel" => with(params, app, |app, request| app.pair_cancel(request)).await,
-        "pairStatus" => value(boxed(app, |app| app.pair_status()).await),
-        "pairApprove" => with(params, app, |app, request| app.pair_approve(request)).await,
-        "pairDeny" => with(params, app, |app, request| app.pair_deny(request)).await,
-        "pairJoin" => with(params, app, |app, request| app.pair_join(request)).await,
-        "pairAccept" => {
-            let options = PairAcceptOptions::from_value(&params);
-            value(boxed(app, move |app| app.pair_accept(options)).await)
-        }
-        "reclaimLegacyStorage" => {
-            with(params, app, |app, request| {
-                app.reclaim_legacy_storage(request)
-            })
-            .await
-        }
-        "stagedCopies" => with(params, app, |app, request| app.staged_copies(request)).await,
-        "generateRecoveryPhrase" => {
-            with(params, app, |app, request| {
-                app.generate_recovery_phrase(request)
-            })
-            .await
-        }
-        "clearCache" => with(params, app, |app, request| app.clear_cache(request)).await,
-        "pin" => with(params, app, |app, request| app.pin(request)).await,
-        "pins" => value(boxed(app, |app| app.pins()).await),
-        "storageBreakdown" => boxed(app, |app| app.storage_breakdown()).await,
-        "setCacheMax" => with(params, app, |app, request| app.set_cache_max(request)).await,
-        "castStatus" => value(boxed(app, |app| app.cast_status()).await),
-        "castPair" => value(boxed(app, move |app| app.cast_pair(params)).await),
-        "castRemove" => with(params, app, |app, request| app.cast_remove(request)).await,
-        "castPlay" => boxed(app, move |app| app.cast_play(params)).await,
-        "castAttach" => boxed(app, move |app| app.cast_attach(params)).await,
-        "castControl" => boxed(app, move |app| app.cast_control(params)).await,
-        "castStop" => boxed(app, move |app| app.cast_stop(params)).await,
         "receiverStart" => with(params, app, |app, request| app.receiver_start(request)).await,
-        "registerExternalLegacyDirs" => {
-            with(params, app, |app, request| {
-                app.register_external_legacy_dirs(request)
-            })
-            .await
-        }
-        "receiverReportState" => boxed(app, move |app| app.receiver_report_state(params)).await,
-        "openUri" => with(params, app, |app, request| app.open_uri(request)).await,
         other => Err(format!("Unknown method {other}")),
     }
+}
+
+/// `make(subject, request)`'s future for the request decoded from `params`, built and boxed by
+/// [`boxed`].
+fn request<S, T, W>(
+    params: Value,
+    subject: S,
+    make: impl FnOnce(S, T) -> W,
+) -> Result<Pin<Box<W>>, String>
+where
+    T: DeserializeOwned,
+    W: Future,
+{
+    let request = decode(params)?;
+    Ok(boxed(subject, move |subject| make(subject, request)))
 }
 
 /// A method that takes `T` decoded from `params`, its future built and boxed by [`boxed`].
