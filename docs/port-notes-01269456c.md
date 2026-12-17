@@ -20,6 +20,8 @@ note holds the rest. `PARITY.md` names the app PRs each Rust module absorbs.
 | A Soulseek `placing` entry whose `from` is not text skips that one move; an `identity` that is not text is ignored, and a first entry whose `root` is not text places in the current import folder. | It drops the whole entry. | The plan is parsed into typed moves. Neither engine writes such an entry. |
 | A durable Soulseek download that retries only logs in again (`ensureLoggedIn`, `src/providers/soulseek.js:1137`); it never resets the client. | From its second attempt on, a retry resets the client (`reset_client_if_idle`), and closes it only while it is still the client the download failed on. | A replacement client that a settings change opened stays open, so a search or browse on it does not end with `session-closed`. |
 | A Soulseek job list save takes its snapshot and writes the file in one synchronous turn (`saveJobs`, `src/providers/soulseek.js:735-771`). | A save lock covers each save from its snapshot to its write. | The Rust snapshot and the write run on different threads; without the lock an older snapshot could replace a newer placement plan on disk. |
+| A Soulseek job's saved `request` holds `username`, `callerId`, `callerRelease`, `rawTitle` and `callerTrack` (`src/providers/soulseek.js:1618`). | It also saves the caller's `artist` and `album` hints after them, only when the caller gave one. | The port uses them when a peer's tags and folders name no artist or album. The app ignores the two keys and keeps them when it saves the job again. |
+| A Soulseek job list entry is skipped only when it has no `id`, no `request.username`, or no items with text `base` and `filename`; any other field takes a default. | The same entries load, and the port also loads the snake_case job list that its earlier versions wrote (`completed_files`, `file_index`, `part_dir`, `transient_failure`, `auto_resumes`, and `caller_id`, `release`, `title`, `track` in the request). | An install that ran an earlier port keeps its jobs; the port writes the app's names from then on. |
 | A Soulseek placement checks for a cancel and places in the same tick (`src/mirror.js:759`), so a cancel cannot land between them. | The placement checks for a cancel and marks the import started under one job lock, before it writes anything; a later cancel finds the import started and leaves the job alone. | The Rust check and the writes run on different threads; without the lock a late cancel dropped the job from the saved list while its files still landed, with no plan for a restart to finish. |
 | `unchanged` falls back to the base name for a root file. | No base-name fallback. | Older than this range. |
 | `listProviderJobs(names)` takes an optional filter. | `list_provider_jobs()` keeps its signature; the filtered form is `list_provider_jobs_of(names)`. | The relay's callers stay unchanged. |
@@ -84,3 +86,11 @@ note holds the rest. `PARITY.md` names the app PRs each Rust module absorbs.
   download's file name), `to` (relative to the import folder), `root` (the resolved import folder), then `sidecar`
   (`{"id","title"}`, single non-album file only) and `identity` (see above) only when set. `check.mjs` at that commit:
   15 of 15 match.
+- 2026-12-17: the Soulseek jobs file. The port wrote its own snake_case names, so the app dropped the request
+  fields, `completedFiles` and `fileIndex` of a list the port wrote, and the port dropped every job of a list the
+  app wrote (and left its downloads in `.slsk-job-<id>/`). The port now writes the app's file key for key.
+  `fixtures/gen/soulseek.mjs` records, as `jobsFiles`, the file the app's plugin writes at app `0da05f82d` through
+  a placement whose second move fails (the plan saved before the first move, the failed placement and its files)
+  and through a later placement that lands. `tests/soulseek_fixtures.rs` (`jobs_file`) checks that the port writes
+  the same text at each step (on Unix), restores the app's failed list and finishes its plan, and still loads a
+  snake_case list. `check.mjs` at that commit: 15 of 15 match.

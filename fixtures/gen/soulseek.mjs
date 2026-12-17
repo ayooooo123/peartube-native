@@ -1,8 +1,13 @@
 // Generates soulseek-reference.json from the app's own src/providers/soulseek.js and src/providers/staging.js:
 // where `placeSingleTrack` puts a lone track, the order `normalizeSoulseekCandidates` ranks search hits in,
 // `normalizeSoulseekBrowse`, and what every source provider shares about the import folder (the names of the two
-// dot files, which release ids a pin may hold, and how a folder or file name is cut to fit).
-import { writeFileSync } from 'node:fs'
+// dot files, which release ids a pin may hold, and how a folder or file name is cut to fit). `jobsFiles` is the
+// durable job list (`soulseek-jobs.json`) that the app's own plugin writes through a placement whose second move
+// fails, and through a later one that lands.
+import { mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, relative } from 'node:path'
+import { mock } from 'node:test'
 import { load, outFile } from './app.mjs'
 
 const soulseek = await load('src/providers/soulseek.js')
@@ -201,6 +206,92 @@ const albumDirs = [
   { artist: '', album: '', year: null, fallbackTitle: '' }
 ].map(input => ({ input, expected: formatAlbumDir(input) }))
 
+// The job list as the app writes it, with what changes from run to run put in words: the storage folder, the
+// random ids (numbered by first appearance), the temp folder's random name and the files' identities on disk.
+const UUID = /[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}/g
+const JOBS_NOW = 1_700_000_000_000
+const normalizeJobs = (text, storage) => {
+  const ids = new Map()
+  return text
+    .replaceAll(storage, '<storage>')
+    .replace(UUID, (id) => {
+      if (!ids.has(id)) ids.set(id, `<uuid-${ids.size + 1}>`)
+      return ids.get(id)
+    })
+    .replace(/\.slsk-part-[A-Za-z0-9]{6}/g, '.slsk-part-<part>')
+    .replace(/"identity":"\d+:\d+"/g, '"identity":"<identity>"')
+}
+// Every file under `dir` but the job list, by path, with its text.
+const filesUnder = (dir, base = dir) =>
+  readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+    const path = join(dir, entry.name)
+    if (entry.isDirectory()) return filesUnder(path, base)
+    const rel = relative(base, path)
+    return rel === 'soulseek-jobs.json' ? [] : [{ path: rel, text: readFileSync(path, 'utf8') }]
+  }).sort((a, b) => (a.path < b.path ? -1 : 1))
+
+async function jobsFileRun () {
+  mock.timers.enable({ apis: ['Date'], now: JOBS_NOW })
+  const storage = mkdtempSync(join(tmpdir(), 'pt-slsk-jobs-'))
+  const readJobs = () => normalizeJobs(readFileSync(join(storage, 'soulseek-jobs.json'), 'utf8'), storage)
+  // A peer that sends `track <filename>` for each file.
+  class Soulseek {
+    state () { return { connected: true, logged_in: true, listen_port: 0 } }
+    async login () { return { logged_in: true } }
+    async search () { return [] }
+    async browse () { return [] }
+    async download (_user, filename, dest) {
+      const bytes = Buffer.from(`track ${filename}`)
+      writeFileSync(dest, bytes)
+      return { path: dest, size: bytes.length }
+    }
+    close () {}
+  }
+  const out = {}
+  let moves = 0
+  const plugin = soulseek.createSoulseekPlugin({
+    storage,
+    slskUser: 'alice',
+    slskPass: 'hunter2secret',
+    persistJobs: true,
+    loadAddon: async () => ({ Soulseek }),
+    // The first move sees the plan saved; the second fails, as on a full disk; later moves land.
+    moveFile: (from, to) => {
+      moves++
+      if (moves === 1) out.planSaved = readJobs()
+      if (moves === 2) throw new Error('disk is full')
+      renameSync(from, to)
+    }
+  })
+  const file = (path) => ({ filename: path, size: Buffer.byteLength(`track ${path}`) })
+  try {
+    await plugin.mirror({
+      username: 'bob',
+      wait: true,
+      files: [file('@@m\\Artist\\Album (2001)\\01 - One.flac'), file('@@m\\Artist\\Album (2001)\\02 - Two.flac')]
+    })
+    throw new Error('the placement was meant to fail')
+  } catch (err) {
+    if (err.message !== 'disk is full') throw err
+  }
+  out.failed = readJobs()
+  out.failedFiles = filesUnder(storage).map(({ path, text }) => ({ path: normalizeJobs(path, storage), text }))
+  await plugin.mirror({
+    username: 'carol',
+    id: 'ALBUM:0123456789abcdef0123:S01E09',
+    releaseId: '01234567-89ab-cdef-0123-456789abcdef',
+    title: '  My Title  ',
+    wait: true,
+    files: [file('@@m\\Other\\Single (1999)\\09 - Nine.flac')]
+  })
+  out.done = readJobs()
+  plugin.stop()
+  mock.timers.reset()
+  rmSync(storage, { recursive: true, force: true })
+  return out
+}
+const jobsFiles = await jobsFileRun()
+
 const reference = {
   constants: {
     SOULSEEK_SEARCH_CAP: soulseek.SOULSEEK_SEARCH_CAP,
@@ -215,7 +306,8 @@ const reference = {
   albumDirs,
   placed,
   candidates,
-  browse
+  browse,
+  jobsFiles
 }
 // JSON drops a property that is undefined without a word: a name the app moved to another file would thin this
 // reference out and the comparison with it.
