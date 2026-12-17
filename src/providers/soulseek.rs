@@ -709,6 +709,9 @@ struct Inner {
     wake: Arc<Notify>,
     place_and_scan: Mutex<Option<PlaceAndScan>>,
     state: Mutex<State>,
+    /// Held from a save's snapshot of the job list to its write, so the saves write in the
+    /// order of their snapshots: an older snapshot never replaces a newer plan on disk.
+    saving: Mutex<()>,
 }
 
 /// The provider (`createSoulseekPlugin`'s result).
@@ -765,6 +768,7 @@ impl Provider {
             move_file: options.move_file,
             wake: Arc::new(Notify::new()),
             place_and_scan: Mutex::new(None),
+            saving: Mutex::new(()),
             state: Mutex::new(State {
                 creds,
                 availability: Availability::Unknown,
@@ -2784,6 +2788,7 @@ impl Provider {
         if !self.0.durable {
             return true;
         }
+        let _saving = self.0.saving.lock().expect("soulseek save");
         let now = self.now();
         let snapshot: Vec<PersistedJob> = {
             let state = self.state();
@@ -2819,6 +2824,13 @@ impl Provider {
                 })
                 .collect()
         };
+        #[cfg(test)]
+        PAUSE_SAVE.with_borrow_mut(|pause| {
+            if let Some((paused, release)) = pause.take() {
+                paused.send(()).expect("the test waits for the snapshot");
+                release.recv().expect("the test releases the save");
+            }
+        });
         #[cfg(test)]
         if REFUSE_PLAN_SAVES.get() && snapshot.iter().any(|job| job.placing.is_some()) {
             eprintln!("soulseek jobs save failed: no space left on device");
@@ -3539,10 +3551,17 @@ fn natural_order(a: &str, b: &str) -> std::cmp::Ordering {
     a.len().cmp(&b.len())
 }
 
+/// Tests: a paused save's signal that it has its snapshot, and the test's release.
+#[cfg(test)]
+type SavePause = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
+
 #[cfg(test)]
 thread_local! {
     /// Tests: each save of a job list that holds a placement plan fails on this thread, as on a full disk.
     static REFUSE_PLAN_SAVES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Tests: the next save on this thread signals once it has its snapshot, then waits to be
+    /// released before it writes.
+    static PAUSE_SAVE: std::cell::RefCell<Option<SavePause>> = const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
@@ -4069,6 +4088,68 @@ mod placing_retention_tests {
         assert_eq!(tracks.len(), 2, "the restart moved the second file");
         assert_eq!(listed(&album_dir), tracks);
         second.stop();
+    }
+
+    /// Two saves at once write in the order of their snapshots: an older snapshot never replaces
+    /// a newer placement plan on disk.
+    #[tokio::test]
+    async fn a_save_with_an_older_snapshot_does_not_replace_a_newer_plan() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let storage = root.path();
+        let (pending, _) = job_fixture(
+            storage,
+            "pending",
+            "failed",
+            0,
+            &[("01 - One.flac", &track(3))],
+            &[],
+            None,
+        );
+        write_jobs(storage, &[&pending]);
+        let provider = plain(storage);
+        let (paused_tx, paused_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let older = std::thread::spawn({
+            let provider = provider.clone();
+            move || {
+                PAUSE_SAVE.set(Some((paused_tx, release_rx)));
+                provider.save_jobs()
+            }
+        });
+        paused_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the older save has its snapshot");
+        provider
+            .job("pending")
+            .expect("job")
+            .record
+            .lock()
+            .expect("soulseek job")
+            .placing = Some(vec![Placing {
+            from: "01 - One.flac".into(),
+            to: "Artist/Album/01 - One.flac".into(),
+            sidecar: None,
+        }]);
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let newer = std::thread::spawn({
+            let provider = provider.clone();
+            move || {
+                let saved = provider.save_jobs();
+                done_tx.send(()).expect("the test waits for the newer save");
+                saved
+            }
+        });
+        // Saves without an order let the newer one write first: it gets the chance here (a slow
+        // disk sync can take a while). Ordered saves hold the newer one until the older writes.
+        let newer_first = done_rx.recv_timeout(Duration::from_secs(2)).is_ok();
+        release_tx.send(()).expect("release the older save");
+        assert!(older.join().expect("older save"));
+        assert!(newer.join().expect("newer save"));
+        assert!(
+            saved_jobs(storage)[0]["placing"].is_array(),
+            "the newer plan is on disk (the newer save wrote first: {newer_first})"
+        );
+        provider.stop();
     }
 
     /// A second dismissal while the first one moves the files leaves the job to the first: it does
