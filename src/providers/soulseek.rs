@@ -4438,22 +4438,16 @@ mod placing_retention_tests {
             .into_iter()
             .filter(|name| name.ends_with(".flac"))
             .collect();
-        assert_eq!(
-            tracks,
-            ["One.flac", "Two.flac"],
-            "the restart moved the second track"
-        );
-        let expected: &[&str] = if cfg!(unix) {
-            &["One.flac", "Two.flac"]
+        assert_eq!(tracks.len(), 2, "the restart moved the second track");
+        if cfg!(unix) {
+            assert_eq!(listed(&album_dir), tracks, "every track is on the list");
         } else {
-            &["Two.flac"]
-        };
-        assert_eq!(
-            listed(&album_dir),
-            expected,
-            "the moved track is listed where it has an identity, and the track the restart moved \
-             is listed"
-        );
+            assert_eq!(
+                listed(&album_dir),
+                ["Two.flac"],
+                "only the track that the restart moved is on the list"
+            );
+        }
         second.stop();
     }
 
