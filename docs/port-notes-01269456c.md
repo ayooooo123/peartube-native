@@ -116,3 +116,6 @@ note holds the rest. `PARITY.md` names the app PRs each Rust module absorbs.
   `finalizeClaim` in `src/index.js` takes none: a follower restoring its channel's seed while no peer serves the owner
   record no longer holds a suspend. `revokeWriter` and `renameWriter` apply in request order, from the worker and the
   HTTP API: a rename reads the role it grants again, so beside a revoke its grant could admit the writer back.
+- 2026-12-17: `JS_REF` is app `65b78a92a` (app PR #919 head). Its contract changes are the writer order
+  (`createWriterOrder` in `src/node/devices.js`, used by `src/index.js`) and the Soulseek empty-mount wait for the
+  current import folder (`a09e09f32`); the port has both. `check.mjs` at that commit: 15 of 15 match.
