@@ -1365,11 +1365,12 @@ impl<N: Node> Api<N> {
                 && let Some(writer) = hex_tail(path, "/v1/identity/writers/", 64)
             {
                 let purge = query(url, "purge").as_deref() == Some("1");
-                let revoked = value(
-                    node.revoke_writer(&writer, purge)
-                        .await
-                        .map_err(node_error)?,
-                )?;
+                // In the order of the node's writer changes, as the app loop runs them.
+                let mut turn = node.writer_turn();
+                turn.ready().await;
+                let revoked = node.revoke_writer(&writer, purge).await;
+                drop(turn);
+                let revoked = value(revoked.map_err(node_error)?)?;
                 broadcast(&self.sse, "update");
                 let identity = value(node.identity(false).await.map_err(node_error)?)?;
                 return Ok(Some(merge(revoked, identity)));
@@ -1383,11 +1384,11 @@ impl<N: Node> Api<N> {
                 } else {
                     text(&body, "alias")
                 };
-                let renamed = value(
-                    node.rename_writer(&writer, &name)
-                        .await
-                        .map_err(node_error)?,
-                )?;
+                let mut turn = node.writer_turn();
+                turn.ready().await;
+                let renamed = node.rename_writer(&writer, &name).await;
+                drop(turn);
+                let renamed = value(renamed.map_err(node_error)?)?;
                 broadcast(&self.sse, "update");
                 let identity = value(node.identity(false).await.map_err(node_error)?)?;
                 return Ok(Some(merge(renamed, identity)));

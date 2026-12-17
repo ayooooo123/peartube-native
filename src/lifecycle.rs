@@ -162,6 +162,10 @@ where
             decode(params).map(|request| Box::pin(app.rename_writer(request))),
         ),
         "rotateEpoch" => beside(method, Ok(Box::pin(app.rotate_epoch()))),
+        "claimDevice" => beside(
+            method,
+            decode(params).map(|request| Box::pin(app.claim_device(request))),
+        ),
         "migrateLocalLibrary" => beside(
             method,
             decode(params).map(|request| Box::pin(app.migrate_local_library(request))),
@@ -278,7 +282,6 @@ where
             })
             .await
         }
-        "claimDevice" => with(params, app, |app, request| app.claim_device(request)).await,
         "clearCache" => with(params, app, |app, request| app.clear_cache(request)).await,
         "pin" => with(params, app, |app, request| app.pin(request)).await,
         "pins" => value(boxed(app, |app| app.pins()).await),

@@ -1848,6 +1848,63 @@ mod tests {
         );
     }
 
+    /// `node-methods.js` runs `claimDevice` outside `serial`, and `finalizeClaim` holds no lock
+    /// across its append: while the claim of a follower restoring its channel's seed waits for an
+    /// owner record no peer serves, the suspend and the vault call after it go on, and shutdown
+    /// ends the claim.
+    #[test]
+    fn a_suspend_goes_on_while_a_device_claim_waits_for_the_owner_record() {
+        let seed = "77".repeat(32);
+        let channel = crate::mnemonic::derive_identity_from_seed_hex(&seed)
+            .expect("the seed's identity")
+            .channel_key;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (follower, started) = LineNode::start(
+            dir.path(),
+            json!({ "lanDiscovery": false, "bootstrap": ["127.0.0.1:9"], "tracker": channel }),
+        );
+        assert_eq!(
+            started["writable"], false,
+            "the follower must not be a writer"
+        );
+        let claim = json!({ "id": 2, "method": "claimDevice", "params": { "masterSeed": seed } });
+        follower
+            .backend
+            .send(&claim.to_string())
+            .expect("send the claim");
+        assert!(
+            follower.reply(2, Duration::from_secs(2)).is_none(),
+            "a claim with no owner record must wait for it"
+        );
+        follower.backend.suspend(0);
+        let status = json!({ "id": 3, "method": "vaultStatus" });
+        follower
+            .backend
+            .send(&status.to_string())
+            .expect("send vaultStatus");
+        assert!(
+            follower.reply(3, Duration::from_secs(10)).is_some(),
+            "the suspend and the vault call after it waited behind the device claim"
+        );
+        follower.backend.resume();
+        let began = Instant::now();
+        follower.backend.shutdown();
+        let took = began.elapsed();
+        assert!(
+            took < Duration::from_secs(8),
+            "shutdown waited {took:?} behind the device claim"
+        );
+        let claimed = follower
+            .reply(2, Duration::from_secs(1))
+            .expect("the shutdown answers the device claim");
+        assert!(
+            claimed["error"]
+                .to_string()
+                .contains("Node closed before the write was durable"),
+            "the device claim must end with the close: {claimed}"
+        );
+    }
+
     /// `worker.js` runs the remove outside `serial`, so its teardown never waits behind it and
     /// the close it starts ends the write: the host's shutdown must stop the backend well inside
     /// its budget and answer the remove.

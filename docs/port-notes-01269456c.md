@@ -39,7 +39,7 @@ note holds the rest. `PARITY.md` names the app PRs each Rust module absorbs.
   `CHANNEL_NOT_WRITABLE` through Cancel, the Clear Cache vector with a live acquire job, and the four
   file-system fault vectors of `library-write-stall`. `remove-staged-copy` is ported as
   `tests/remove_staged_copy.rs`.
-- A worker `remove`, `revokeWriter`, `renameWriter`, `rotateEpoch` or `migrateLocalLibrary` whose write waits for a
+- A worker `remove`, `revokeWriter`, `renameWriter`, `rotateEpoch`, `migrateLocalLibrary` or `claimDevice` whose write waits for a
   grant (app #871) runs beside the loop in the line and HRPC backends; the in-process `AppHost` (the Mac app) still
   runs it inside its loop, so a call made there waits behind it. See README “Known gaps”.
 - `src/node/core-watch.js` for every Corestore core: the port logs core anomalies for blob cores only.
@@ -112,3 +112,7 @@ note holds the rest. `PARITY.md` names the app PRs each Rust module absorbs.
   loop. A relay stop gives the lifecycle step in flight 2 s, then begins the node's close under it, as
   `shutdown()` in `bin/relay.js` races `lifecycle` against 2 s: a startup directory publication that waits for a
   grant no longer holds the stop. A claim's `meta/owner` read ends with the close too, as do the account reads before an account write (`appendOp` reads a snapshot the closing session ends).
+- 2026-12-17: `claimDevice` runs beside the worker loop too, and its claim appends without the identity lock, as
+  `finalizeClaim` in `src/index.js` takes none: a follower restoring its channel's seed while no peer serves the owner
+  record no longer holds a suspend. `revokeWriter` and `renameWriter` apply in request order, from the worker and the
+  HTTP API: a rename reads the role it grants again, so beside a revoke its grant could admit the writer back.

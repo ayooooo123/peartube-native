@@ -644,6 +644,8 @@ pub struct Shared {
     pub vault_unlocks: watch::Sender<u64>,
     pub primary_alias: Mutex<String>,
     pub close_started: Mutex<bool>,
+    /// The order of `revokeWriter` and `renameWriter`, from the app loop and the HTTP API.
+    pub writer_order: super::WriterOrder,
     pub swarm_cell: OnceLock<NetworkSwarm>,
     pub dht: OnceLock<peeroxide_dht::hyperdht::HyperDhtHandle>,
     pub blob_server: OnceLock<std::net::SocketAddr>,
@@ -1639,6 +1641,7 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
         vault_unlocks: watch::channel(0u64).0,
         primary_alias: Mutex::new(String::new()),
         close_started: Mutex::new(false),
+        writer_order: super::WriterOrder::default(),
         swarm_cell: OnceLock::new(),
         dht: OnceLock::new(),
         blob_server: OnceLock::new(),
@@ -2505,18 +2508,19 @@ impl PairHost for PairHostImpl {
             let Some(shared) = weak.upgrade() else {
                 return Err("Node closed".to_owned());
             };
-            let value = {
+            // The claim appends without the identity lock, as `finalizeClaim` takes none.
+            let claim = {
                 let mut guard = shared.identity.lock().await;
                 let identity = guard
                     .as_mut()
                     .ok_or_else(|| "Identity unavailable".to_owned())?;
-                let value = identity
+                let claim = identity
                     .claim_with_seed(&master_seed, &alias)
-                    .await
                     .map_err(|e| e.to_string())?;
                 shared.refresh_from(identity);
-                value
+                claim
             };
+            let value = claim.append().await.map_err(|e| e.to_string())?;
             Ok(value
                 .get("reopenNeeded")
                 .and_then(Value::as_bool)
@@ -4037,6 +4041,10 @@ impl Node for CoreNode {
         serde_json::from_value(value).map_err(|error| NodeError(error.to_string()))
     }
 
+    fn writer_turn(&self) -> super::WriterTurn {
+        self.inner.writer_order.turn()
+    }
+
     async fn revoke_writer(
         &self,
         writer: &str,
@@ -4072,13 +4080,17 @@ impl Node for CoreNode {
     }
 
     async fn claim_with_seed(&self, master_seed: &str, alias: &str) -> Result<Claim, Self::Error> {
-        let value = {
+        // The claim appends without the identity lock, as `finalizeClaim` takes none: a claim
+        // whose owner record no peer serves yet waits for it with no limit, and suspend and the
+        // vault calls need that lock meanwhile.
+        let claim = {
             let mut guard = self.inner.identity.lock().await;
             let identity = guard.as_mut().expect("identity constructed");
-            let value = identity.claim_with_seed(master_seed, alias).await?;
+            let claim = identity.claim_with_seed(master_seed, alias)?;
             self.inner.refresh_from(identity);
-            value
+            claim
         };
+        let value = claim.append().await?;
         let reopen_needed = value
             .get("reopenNeeded")
             .and_then(Value::as_bool)
@@ -4154,13 +4166,15 @@ impl Node for CoreNode {
     }
 
     async fn claim_with_mnemonic(&self, mnemonic: &str, alias: &str) -> Result<Claim, Self::Error> {
-        let value = {
+        // Like `claim_with_seed`, the claim appends without the identity lock.
+        let claim = {
             let mut guard = self.inner.identity.lock().await;
             let identity = guard.as_mut().expect("identity constructed");
-            let value = identity.claim_with_mnemonic(mnemonic, alias).await?;
+            let claim = identity.claim_with_mnemonic(mnemonic, alias)?;
             self.inner.refresh_from(identity);
-            value
+            claim
         };
+        let value = claim.append().await?;
         let reopen_needed = value
             .get("reopenNeeded")
             .and_then(Value::as_bool)

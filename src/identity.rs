@@ -137,6 +137,43 @@ impl<C: Channel> EpochRotation<C> {
     }
 }
 
+/// The rest of `finalizeClaim` once the seed switched: the claim op, when this device is not a
+/// writer yet, and the reply.
+///
+/// It holds no identity, as `finalizeClaim` takes no lock: a claim whose owner record no peer
+/// serves yet waits for it with no limit, and in JS the vault calls go on meanwhile.
+pub struct DeviceClaim<C> {
+    channel: C,
+    op: Option<Value>,
+    /// The vault's channel, when it is not the open one: the claim needs a reopen there.
+    reopen: Option<String>,
+}
+
+impl<C: Channel> DeviceClaim<C> {
+    /// Appends the claim op, if any; the `claimWithSeed` reply once it landed.
+    pub async fn append(mut self) -> Result<Value, IdentityError> {
+        let mut out = Map::new();
+        if let Some(channel) = self.reopen {
+            out.insert("claimed".to_owned(), Value::Bool(false));
+            out.insert("reopenNeeded".to_owned(), Value::Bool(true));
+            out.insert("channel".to_owned(), Value::String(channel));
+            return Ok(Value::Object(out));
+        }
+        if let Some(op) = self.op {
+            self.channel.append(op).await.map_err(IdentityError::new)?;
+        }
+        self.channel.update();
+        out.insert("claimed".to_owned(), Value::Bool(true));
+        out.insert("reopenNeeded".to_owned(), Value::Bool(false));
+        out.insert(
+            "channel".to_owned(),
+            Value::String(self.channel.primary_key()),
+        );
+        out.insert("writer".to_owned(), Value::String(self.channel.local_key()));
+        Ok(Value::Object(out))
+    }
+}
+
 /// `createIdentity(ctx)`: the vault, the saved subscriber keys and the channel calls that use them.
 pub struct Identity<C: Channel> {
     channel: C,
@@ -894,24 +931,24 @@ impl<C: Channel> Identity<C> {
         res
     }
 
-    async fn finalize_claim(&mut self, alias: &str) -> Result<Value, IdentityError> {
-        let channel_key = self
-            .vault
-            .as_ref()
-            .expect("just derived")
-            .channel_key
-            .clone();
+    /// `finalizeClaim` up to its append: the claim op, signed by the vault just switched to, that
+    /// [`DeviceClaim::append`] writes.
+    fn finalize_claim(&self, alias: &str) -> DeviceClaim<C>
+    where
+        C: Clone,
+    {
+        let vault = self.vault.as_ref().expect("just derived");
         let primary = self.channel.primary_key();
-        let mut out = Map::new();
-        if channel_key != primary {
-            out.insert("claimed".to_owned(), Value::Bool(false));
-            out.insert("reopenNeeded".to_owned(), Value::Bool(true));
-            out.insert("channel".to_owned(), Value::String(channel_key));
-            return Ok(Value::Object(out));
+        let channel = self.channel.clone();
+        if vault.channel_key != primary {
+            return DeviceClaim {
+                channel,
+                op: None,
+                reopen: Some(vault.channel_key.clone()),
+            };
         }
-        if !self.channel.writable() {
+        let op = (!self.channel.writable()).then(|| {
             let writer = self.channel.local_key();
-            let vault = self.vault.as_ref().expect("just derived");
             let mut op = Map::new();
             op.insert("type".to_owned(), Value::String("claim".to_owned()));
             op.insert(
@@ -922,37 +959,41 @@ impl<C: Channel> Identity<C> {
                 "alias".to_owned(),
                 Value::String(clean_text(Some(alias), "")),
             );
-            self.channel
-                .append(Value::Object(op))
-                .await
-                .map_err(IdentityError::new)?;
+            Value::Object(op)
+        });
+        DeviceClaim {
+            channel,
+            op,
+            reopen: None,
         }
-        self.channel.update();
-        out.insert("claimed".to_owned(), Value::Bool(true));
-        out.insert("reopenNeeded".to_owned(), Value::Bool(false));
-        out.insert("channel".to_owned(), Value::String(primary));
-        out.insert("writer".to_owned(), Value::String(self.channel.local_key()));
-        Ok(Value::Object(out))
     }
 
-    /// `claimWithSeed`: adopt a 64-hex master seed, then claim the open channel for it when it matches.
-    pub async fn claim_with_seed(
+    /// `claimWithSeed` up to its append: adopt a 64-hex master seed, then claim the open channel
+    /// for it when it matches, through [`DeviceClaim::append`].
+    pub fn claim_with_seed(
         &mut self,
         seed_hex: &str,
         alias: &str,
-    ) -> Result<Value, IdentityError> {
+    ) -> Result<DeviceClaim<C>, IdentityError>
+    where
+        C: Clone,
+    {
         self.switch_master_seed(seed_hex)?;
-        self.finalize_claim(alias).await
+        Ok(self.finalize_claim(alias))
     }
 
-    /// `claimWithMnemonic`: adopt a phrase (converting to `masterSeed`), then claim the open channel for it when it matches.
-    pub async fn claim_with_mnemonic(
+    /// `claimWithMnemonic` up to its append: adopt a phrase (converting to `masterSeed`), then
+    /// claim the open channel for it when it matches, through [`DeviceClaim::append`].
+    pub fn claim_with_mnemonic(
         &mut self,
         phrase: &str,
         alias: &str,
-    ) -> Result<Value, IdentityError> {
+    ) -> Result<DeviceClaim<C>, IdentityError>
+    where
+        C: Clone,
+    {
         self.switch_mnemonic(phrase)?;
-        self.finalize_claim(alias).await
+        Ok(self.finalize_claim(alias))
     }
 
     /// `rotateEpoch` up to its append: the next epoch, appended by [`EpochRotation::append`];
