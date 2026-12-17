@@ -19,6 +19,9 @@ pub trait PutSource: Send {
     fn on_hash_state(&mut self, state: &[u8], bytes: u64);
 }
 
+/// The answer to a vault unlock or setup while [`Node::hold_vault_keys`] holds them.
+pub const VAULT_KEYS_HELD: &str = "The app is in the background: unlock the vault after it resumes";
+
 /// Application-facing operations and native handles returned by `createNode`.
 /// Native handles and streams are deliberately not JSON values.
 pub trait Node: Send + Sync + 'static {
@@ -248,6 +251,10 @@ pub trait Node: Send + Sync + 'static {
     fn reopen_vault_key(&self) -> impl Future<Output = Option<String>> + Send {
         async { None }
     }
+    /// While `held`, `setup_vault` and `unlock_vault` answer [`VAULT_KEYS_HELD`]: the app locked
+    /// the vault for the background, and every caller (the host's lines, HRPC, the loopback HTTP
+    /// API) waits for the resume. A node with no vault has no keys to hold.
+    fn hold_vault_keys(&self, _held: bool) {}
     fn add_vault_slot(
         &self,
         _slot_opts: Value,

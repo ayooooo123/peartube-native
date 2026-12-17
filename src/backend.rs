@@ -1444,90 +1444,186 @@ mod tests {
         backend.shutdown();
     }
 
+    /// A line backend on a real node and loopback API, with a passphrase vault set up and locked.
+    struct LockedVault {
+        backend: Backend,
+        lines: std::sync::mpsc::Receiver<String>,
+        api_url: String,
+        dir: tempfile::TempDir,
+    }
+
+    impl LockedVault {
+        const PASSPHRASE: &str = "backend-pass";
+
+        fn start() -> Self {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let adapters = Adapters {
+                factory: Arc::new(crate::node::factory::Factory),
+                clock: Arc::new(SystemClock),
+                lan: Arc::new(Unconfigured),
+                api: Some(Arc::new(crate::adapters::LoopbackApi::new(0))),
+                cast: None::<Arc<Unconfigured>>,
+            };
+            let (lines_tx, lines) = std::sync::mpsc::channel::<String>();
+            let backend = Backend::spawn_with(json!({}), adapters, move |line| {
+                // The test stops reading once it has its answers; later lines have nowhere to go.
+                drop(lines_tx.send(line));
+            })
+            .expect("spawn line backend");
+            let mut vault = Self {
+                backend,
+                lines,
+                api_url: String::new(),
+                dir,
+            };
+            let start = json!({
+                "id": 1,
+                "method": "start",
+                "params": {
+                    "storageDir": vault.dir.path(),
+                    "settings": { "lanDiscovery": false, "bootstrap": ["127.0.0.1:9"] },
+                },
+            });
+            let started = vault.call(&start);
+            assert!(started["error"].is_null(), "start failed: {started}");
+            vault.api_url = started["result"]["apiUrl"]
+                .as_str()
+                .expect("the start reports the loopback API")
+                .to_owned();
+            let set_up = vault.call(&json!({
+                "id": 2,
+                "method": "vaultSetup",
+                "params": {
+                    "slotKind": "passphrase",
+                    "slotLabel": "Test",
+                    "passphrase": Self::PASSPHRASE,
+                    "iterations": 10_000,
+                },
+            }));
+            assert!(set_up["error"].is_null(), "vault setup failed: {set_up}");
+            assert_eq!(
+                vault.call(&json!({ "id": 3, "method": "vaultLock" }))["result"]["locked"],
+                true
+            );
+            vault
+        }
+
+        fn reply(&self, id: u64) -> Value {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            loop {
+                let wait = deadline.saturating_duration_since(Instant::now());
+                let line = self.lines.recv_timeout(wait).expect("a reply in time");
+                let message: Value = serde_json::from_str(&line).expect("line json");
+                if message["id"] == id {
+                    return message;
+                }
+            }
+        }
+
+        fn call(&self, request: &Value) -> Value {
+            self.backend
+                .send(&request.to_string())
+                .expect("send request");
+            self.reply(request["id"].as_u64().expect("request id"))
+        }
+
+        fn locked(&self, id: u64) -> Value {
+            self.call(&json!({ "id": id, "method": "vaultStatus" }))["result"]["locked"].clone()
+        }
+
+        fn unlock_request(id: u64) -> Value {
+            json!({
+                "id": id,
+                "method": "vaultUnlock",
+                "params": { "passphrase": Self::PASSPHRASE },
+            })
+        }
+
+        /// `POST /v1/vault/unlock` on the loopback API: the status line and the body.
+        fn http_unlock(&self) -> (String, String) {
+            use std::io::{Read, Write};
+            let addr = self
+                .api_url
+                .strip_prefix("http://")
+                .expect("a plain loopback URL");
+            let body = json!({ "passphrase": Self::PASSPHRASE }).to_string();
+            let mut stream = std::net::TcpStream::connect(addr).expect("connect to the API");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(30)))
+                .expect("read timeout");
+            write!(
+                stream,
+                "POST /v1/vault/unlock HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .expect("send the request");
+            let mut response = String::new();
+            stream
+                .read_to_string(&mut response)
+                .expect("read the response");
+            let (head, body) = response.split_once("\r\n\r\n").expect("an HTTP response");
+            let status = head.lines().next().unwrap_or_default().to_owned();
+            (status, body.to_owned())
+        }
+    }
+
     /// A vault unlock the host sent before `suspend` reaches the loop before that suspend, so it
     /// succeeds and the suspend then locks the vault. A long batch ahead of it keeps the front
     /// door busy while the suspension thread forwards the step.
     #[test]
     fn a_vault_unlock_sent_before_suspend_is_handled_before_it() {
         const QUEUED: u64 = 20_000;
-        let dir = tempfile::tempdir().expect("tempdir");
-        let adapters = Adapters {
-            factory: Arc::new(crate::node::factory::Factory),
-            clock: Arc::new(SystemClock),
-            lan: Arc::new(Unconfigured),
-            api: Some(Arc::new(crate::adapters::LoopbackApi::new(0))),
-            cast: None::<Arc<Unconfigured>>,
-        };
-        let (lines_tx, lines_rx) = std::sync::mpsc::channel::<String>();
-        let backend = Backend::spawn_with(json!({}), adapters, move |line| {
-            // The test stops reading once it has its answers; later lines have nowhere to go.
-            drop(lines_tx.send(line));
-        })
-        .expect("spawn line backend");
-        let reply = |id: u64| -> Value {
-            let deadline = Instant::now() + Duration::from_secs(60);
-            loop {
-                let wait = deadline.saturating_duration_since(Instant::now());
-                let line = lines_rx.recv_timeout(wait).expect("a reply in time");
-                let message: Value = serde_json::from_str(&line).expect("line json");
-                if message["id"] == id {
-                    return message;
-                }
-            }
-        };
-        let start = json!({
-            "id": 1,
-            "method": "start",
-            "params": {
-                "storageDir": dir.path(),
-                "settings": { "lanDiscovery": false, "bootstrap": ["127.0.0.1:9"] },
-            },
-        });
-        backend.send(&start.to_string()).expect("send start");
-        let started = reply(1);
-        assert!(started["error"].is_null(), "start failed: {started}");
-        let setup = json!({
-            "id": 2,
-            "method": "vaultSetup",
-            "params": { "slotKind": "passphrase", "slotLabel": "Test", "passphrase": "backend-pass", "iterations": 10_000 },
-        });
-        backend.send(&setup.to_string()).expect("send setup");
-        let set_up = reply(2);
-        assert!(set_up["error"].is_null(), "vault setup failed: {set_up}");
-        backend
-            .send(r#"{"id":3,"method":"vaultLock"}"#)
-            .expect("send lock");
-        assert_eq!(reply(3)["result"]["locked"], true);
-
+        let vault = LockedVault::start();
         let unlock_id = 10 + QUEUED;
         let mut batch = String::new();
         for id in 10..unlock_id {
             batch.push_str(&json!({ "id": id, "method": "vaultStatus" }).to_string());
             batch.push('\n');
         }
-        let unlock = json!({
-            "id": unlock_id,
-            "method": "vaultUnlock",
-            "params": { "passphrase": "backend-pass" },
-        });
-        batch.push_str(&unlock.to_string());
+        batch.push_str(&LockedVault::unlock_request(unlock_id).to_string());
         batch.push('\n');
-        backend.send_bytes(batch.into_bytes()).expect("send batch");
-        backend.suspend(5_000);
-        let unlocked = reply(unlock_id);
+        vault
+            .backend
+            .send_bytes(batch.into_bytes())
+            .expect("send batch");
+        vault.backend.suspend(5_000);
+        let unlocked = vault.reply(unlock_id);
         assert!(
             unlocked["error"].is_null(),
             "the unlock sent before suspend was refused: {unlocked}"
         );
-        backend
-            .send(r#"{"id":4,"method":"vaultStatus"}"#)
-            .expect("send status");
-        assert_eq!(
-            reply(4)["result"]["locked"],
-            true,
-            "the suspend did not lock the vault"
+        assert_eq!(vault.locked(4), true, "the suspend did not lock the vault");
+        vault.backend.resume();
+        vault.backend.shutdown();
+    }
+
+    /// The loopback HTTP API stays up for the suspend's linger, and its vault unlock waits for
+    /// the resume, as the host's own does.
+    #[test]
+    fn a_vault_unlock_over_http_waits_for_the_resume() {
+        let vault = LockedVault::start();
+        vault.backend.suspend(5_000);
+        // Once the loop answers this line, it has handled the suspend sent before it.
+        assert_eq!(vault.locked(10), true);
+        let (status, body) = vault.http_unlock();
+        assert!(
+            !status.contains(" 200 "),
+            "the HTTP unlock went through in the background: {status} {body}"
         );
-        backend.resume();
-        backend.shutdown();
+        assert!(
+            body.contains(crate::node::VAULT_KEYS_HELD),
+            "unexpected refusal: {status} {body}"
+        );
+        assert_eq!(vault.locked(11), true, "the HTTP unlock opened the vault");
+
+        vault.backend.resume();
+        assert_eq!(vault.locked(12), true);
+        let (status, body) = vault.http_unlock();
+        assert!(
+            status.contains(" 200 "),
+            "after the resume: {status} {body}"
+        );
+        assert_eq!(vault.locked(13), false);
+        vault.backend.shutdown();
     }
 }
