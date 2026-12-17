@@ -256,14 +256,14 @@ impl Placer<'_> {
     /// Removes the two files that a placement puts in its temp folder, then the folder if it is
     /// empty. A folder is the placement's only when it is directly in the import folder and its
     /// `owner` file holds the recorded token. Any other folder, and any other file in it, stays.
-    fn remove_part_dir(&self, record: Option<&PartDir>) {
-        let Some(record) = record else { return };
+    fn remove_part_dir(&self, record: Option<&PartDir>) -> bool {
+        let Some(record) = record else { return true };
         let dir = Path::new(&record.dir);
         let name = dir.file_name().map(|name| name.to_string_lossy());
         if resolve(dir).parent() != Some(resolve(self.root).as_path())
             || !name.is_some_and(|name| is_part_dir_name(&name))
         {
-            return;
+            return true;
         }
         let removed = (|| {
             if std::fs::read_to_string(dir.join(PART_OWNER))? != record.token {
@@ -276,10 +276,14 @@ impl Placer<'_> {
             std::fs::remove_file(dir.join(PART_OWNER))?;
             std::fs::remove_dir(dir)
         })();
-        if let Err(error) = removed
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            eprintln!("soulseek temp folder removal failed: {error}");
+        match removed {
+            Ok(()) => true,
+            // The folder is gone, unless the import folder is: an offline drive still holds it.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => self.root.is_dir(),
+            Err(error) => {
+                eprintln!("soulseek temp folder removal failed: {error}");
+                false
+            }
         }
     }
 
@@ -1999,8 +2003,11 @@ impl Provider {
                         Ok(())
                     },
                 );
-                provider.placer().remove_part_dir(Some(&part_dir));
-                job.record.lock().expect("soulseek job").part_dir = None;
+                // A temp folder that does not go (the drive went offline) keeps its record, so a
+                // restart removes the copy that a stopped move left in it.
+                if provider.placer().remove_part_dir(Some(&part_dir)) {
+                    job.record.lock().expect("soulseek job").part_dir = None;
+                }
                 moved.map_err(io)?;
                 drop(names);
                 job.record.lock().expect("soulseek job").placing = None;
@@ -2711,6 +2718,17 @@ impl Provider {
                         return Some(Value::Object(job.view(self.now())));
                     }
                     record.placing = None;
+                    // The import folder of the plan is back: so is a temp folder that a restart
+                    // could not remove.
+                    let part_root = plan_root(&placing).map_or_else(
+                        || resolve(self.placer().root),
+                        |root| resolve(Path::new(root)),
+                    );
+                    Placer {
+                        root: &part_root,
+                        move_file: &self.0.move_file,
+                    }
+                    .remove_part_dir(record.part_dir.take().as_ref());
                 }
                 if self.0.durable {
                     let _ = std::fs::remove_dir_all(&job.work_dir);
@@ -3490,15 +3508,19 @@ fn load_persisted_jobs(storage: &str, placer: &Placer<'_>, now: u64) -> Vec<Arc<
             .as_deref()
             .and_then(plan_root)
             .map_or_else(|| resolve(placer.root), |root| resolve(Path::new(root)));
-        Placer {
-            root: &part_root,
-            move_file: placer.move_file,
-        }
-        .remove_part_dir(entry.part_dir.as_ref());
         let mut placing = entry.placing;
         let unplaced = placing
             .as_mut()
             .and_then(|placing| placer.finish_placing(&work_dir, placing));
+        // Its record stays while the folder does not go (the drive is offline or read-only): it
+        // is the only way to find the copy that a stopped move left there.
+        let part_dir = entry.part_dir.filter(|record| {
+            !Placer {
+                root: &part_root,
+                move_file: placer.move_file,
+            }
+            .remove_part_dir(Some(record))
+        });
         let error = match &unplaced {
             Some(failure) => Some(placing_error(failure)),
             None if closed_while_saving || had_placing => Some(
@@ -3599,7 +3621,7 @@ fn load_persisted_jobs(storage: &str, placer: &Placer<'_>, now: u64) -> Vec<Arc<
                 durable: true,
                 saved,
                 placing: placing.filter(|_| unplaced.is_some()),
-                part_dir: None,
+                part_dir,
                 dismissing: false,
             }),
         }));
@@ -4485,6 +4507,65 @@ mod placing_retention_tests {
             "the restart placed both files, each under its own name"
         );
         second.stop();
+    }
+
+    /// A restart while the drive of the plan's import folder is offline or read-only keeps the
+    /// record of the temp folder that a stopped copy left there, and removes it once it can.
+    #[tokio::test]
+    async fn a_temp_folder_on_an_offline_drive_keeps_its_record() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let storage = root.path();
+        let watch = root.path().join("watch");
+        let part = watch.join(".slsk-part-Abc123");
+        let full = track(79);
+        let (mut entry, _work_dir) = job_fixture(
+            storage,
+            "offline",
+            "failed",
+            0,
+            &[("01 - One.flac", &full)],
+            &[("01 - One.flac", "Artist/Album/01 - One.flac")],
+            Some((&part, "token")),
+        );
+        entry["placing"][0]["root"] = json!(watch.to_string_lossy());
+        write_jobs(storage, &[&entry]);
+        let kept = |why: &str| {
+            plain(storage).stop();
+            assert_eq!(
+                saved_jobs(storage)[0].get("part_dir"),
+                Some(&json!({ "dir": part.to_string_lossy(), "token": "token" })),
+                "{why}: the record of the temp folder stays"
+            );
+        };
+
+        kept("offline");
+        // The drive is back, with the folder and the copy that the stopped move left in it.
+        std::fs::create_dir_all(&part).expect("temp folder");
+        std::fs::write(part.join(PART_OWNER), "token").expect("owner");
+        std::fs::write(part.join(PART_FILE), &full[..10]).expect("part copy");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // A read-only drive: neither folder takes a change.
+            for dir in [&part, &watch] {
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555))
+                    .expect("read-only");
+            }
+            kept("read-only");
+            assert!(part.join(PART_FILE).exists());
+            for dir in [&watch, &part] {
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755))
+                    .expect("writable");
+            }
+        }
+
+        plain(storage).stop();
+        assert!(!part.exists(), "the temp folder and its copy are gone");
+        assert_eq!(
+            sha_at(&watch.join("Artist/Album/01 - One.flac")),
+            sha(&full)
+        );
+        assert_eq!(saved_jobs(storage)[0].get("part_dir"), None);
     }
 
     /// A restart that sweeps another import folder (the one of the plan is gone or read-only)
