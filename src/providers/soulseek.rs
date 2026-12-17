@@ -3646,19 +3646,21 @@ fn natural_parts(name: &str) -> Vec<Result<f64, Vec<u16>>> {
     let mut parts = Vec::new();
     let mut rest = lower.as_str();
     loop {
-        let text = rest
-            .find(|c: char| c.is_ascii_digit())
-            .unwrap_or(rest.len());
-        parts.push(Err(rest[..text].encode_utf16().collect()));
-        rest = &rest[text..];
+        let (text, tail) = rest.split_at(
+            rest.find(|c: char| c.is_ascii_digit())
+                .unwrap_or(rest.len()),
+        );
+        parts.push(Err(text.encode_utf16().collect()));
+        rest = tail;
         if rest.is_empty() {
             return parts;
         }
-        let digits = rest
-            .find(|c: char| !c.is_ascii_digit())
-            .unwrap_or(rest.len());
-        parts.push(Ok(rest[..digits].parse().unwrap_or(f64::INFINITY)));
-        rest = &rest[digits..];
+        let (digits, tail) = rest.split_at(
+            rest.find(|c: char| !c.is_ascii_digit())
+                .unwrap_or(rest.len()),
+        );
+        parts.push(Ok(digits.parse().unwrap_or(f64::INFINITY)));
+        rest = tail;
     }
 }
 
