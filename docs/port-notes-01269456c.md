@@ -17,7 +17,7 @@ note holds the rest. `PARITY.md` names the app PRs each Rust module absorbs.
 | A reclaim imports follows from `discover.json` and `discover.enc`. | It imports `discover.json` only. | The port keeps one plaintext `discover.json` and has no `discover.enc`. |
 | File-system errors carry Node's texts. | They carry the Rust `std::io::Error` texts. | Different runtimes. |
 | The mirror waits for a late library write on its promise. | It polls every 100 ms. | The late write is recorded in `MirrorFiles::landed_file`, which has no waiter. |
-| A Soulseek `placing` entry whose `from` is not text skips that one move; an `identity` that is not text is ignored. | It drops the whole entry. | The plan is parsed into typed moves. Neither engine writes such an entry. |
+| A Soulseek `placing` entry whose `from` is not text skips that one move; an `identity` that is not text is ignored, and a first entry whose `root` is not text places in the current import folder. | It drops the whole entry. | The plan is parsed into typed moves. Neither engine writes such an entry. |
 | A durable Soulseek download that retries only logs in again (`ensureLoggedIn`, `src/providers/soulseek.js:1137`); it never resets the client. | From its second attempt on, a retry resets the client (`reset_client_if_idle`), and closes it only while it is still the client the download failed on. | A replacement client that a settings change opened stays open, so a search or browse on it does not end with `session-closed`. |
 | A Soulseek job list save takes its snapshot and writes the file in one synchronous turn (`saveJobs`, `src/providers/soulseek.js:735-771`). | A save lock covers each save from its snapshot to its write. | The Rust snapshot and the write run on different threads; without the lock an older snapshot could replace a newer placement plan on disk. |
 | A Soulseek placement checks for a cancel and places in the same tick (`src/mirror.js:759`), so a cancel cannot land between them. | The placement checks for a cancel and marks the import started under one job lock, before it writes anything; a later cancel finds the import started and leaves the job alone. | The Rust check and the writes run on different threads; without the lock a late cancel dropped the job from the saved list while its files still landed, with no plan for a restart to finish. |
@@ -78,3 +78,9 @@ note holds the rest. `PARITY.md` names the app PRs each Rust module absorbs.
   Soulseek `placing` entry (`src/providers/soulseek.js` `fileIdentity`). The port writes the same bytes: `dev:ino` in
   decimal from `lstat`, left out off Unix, for anything but a plain file, and when either number is past 2^53 − 1,
   which the port now checks as well (`identity_of`). `check.mjs` at that commit: 15 of 15 match.
+- 2026-12-17: `JS_REF` is app `0da05f82d` (app PR #919 head). Its contract change is the `root` of a Soulseek
+  `placing` entry (`planRoot`, `finishPlacing`, `makePartDir(root)`, `removePartDir(record, root)`) and a restored job
+  with a plan counting as saved. Both engines write a plan entry with the same keys in the same order: `from` (the
+  download's file name), `to` (relative to the import folder), `root` (the resolved import folder), then `sidecar`
+  (`{"id","title"}`, single non-album file only) and `identity` (see above) only when set. `check.mjs` at that commit:
+  15 of 15 match.
