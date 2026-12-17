@@ -386,7 +386,9 @@ pub trait PairHost: Send + Sync + 'static {
     /// Opens and joins the vault's account for `token`; the joined account key, `None` without an
     /// account.
     fn open_account_join(&self, token: u64) -> BoxFuture<'static, Result<Option<String>, String>>;
-    fn network(&self) -> Arc<Network>;
+    /// The node's network; `None` once the node is gone, when a late timer or close handler
+    /// has nothing left to release.
+    fn network(&self) -> Option<Arc<Network>>;
     fn update(&self);
 }
 
@@ -494,13 +496,15 @@ impl DevicePairing {
         });
 
         let weak_conn = pairing.weak.clone();
-        let unlisten = pairing.host.network().on_connection(Arc::new(move |conn| {
-            if let Some(pairing) = weak_conn.upgrade() {
-                pairing.serve_pair_on_conn(&conn);
-                pairing.cand_host.serve_on_conn(&conn);
-            }
-        }));
-        *lock(&pairing.conn_unlisten) = Some(unlisten);
+        if let Some(net) = pairing.host.network() {
+            let unlisten = net.on_connection(Arc::new(move |conn| {
+                if let Some(pairing) = weak_conn.upgrade() {
+                    pairing.serve_pair_on_conn(&conn);
+                    pairing.cand_host.serve_on_conn(&conn);
+                }
+            }));
+            *lock(&pairing.conn_unlisten) = Some(unlisten);
+        }
         pairing
     }
 
@@ -617,14 +621,15 @@ impl DevicePairing {
                 let _ = reply.send(denied_decision(deny_reason));
             }
         }
-        let net = self.host.network();
-        net.release_lan_topic(PAIR_INVITER_LAN_TOPIC_ID);
-        if cur.joined_swarm && !self.host.closing() {
-            let topic = cur.pair_topic;
-            let swarm = net.swarm().clone();
-            tokio::spawn(async move {
-                let _ = swarm.leave(topic).await;
-            });
+        if let Some(net) = self.host.network() {
+            net.release_lan_topic(PAIR_INVITER_LAN_TOPIC_ID);
+            if cur.joined_swarm && !self.host.closing() {
+                let topic = cur.pair_topic;
+                let swarm = net.swarm().clone();
+                tokio::spawn(async move {
+                    let _ = swarm.leave(topic).await;
+                });
+            }
         }
         cur.invite_secret.zeroize();
         cur.invite_auth_key.zeroize();
@@ -699,7 +704,10 @@ impl DevicePairing {
         let Some(remote_pub) = crate::traffic::Connection::remote_public_key(conn) else {
             return Ok(denied_decision("Invalid pairing session"));
         };
-        let local_pub = self.host.network().peer_key();
+        let Some(net) = self.host.network() else {
+            return Ok(denied_decision("Node closed"));
+        };
+        let local_pub = net.peer_key();
         let rx = {
             let mut st = lock(&self.state);
             let Some(cur) = st.active.as_mut() else {
@@ -813,7 +821,7 @@ impl DevicePairing {
             .filter(|&ms| ms > 0)
             .unwrap_or(PAIR_DEFAULT_TTL_MS)
             .clamp(15_000, 15 * 60_000);
-        let net = self.host.network();
+        let net = self.host.network().ok_or("Node closed")?;
         let lan_ep = net.lan_endpoint();
         let invite = create_pair_invite(
             None,
@@ -1064,7 +1072,7 @@ impl DevicePairing {
         pair_topic: [u8; 32],
         timeout: Duration,
     ) -> Result<ConnectionHandle, String> {
-        let net = self.host.network();
+        let net = self.host.network().ok_or("Node closed")?;
         let target_key = parse_hex32(peer_key);
         let matches_conn = move |conn: &ConnectionHandle| -> bool {
             if conn.destroyed() {
@@ -1161,7 +1169,11 @@ impl DevicePairing {
         let clean_dev_name = clean_name(opts.device_name.as_deref(), "New Device");
         let timeout_ms = opts.timeout_ms.filter(|&ms| ms > 0).unwrap_or(120_000);
         let apply_now = opts.apply_now.unwrap_or(true);
-        let net = self.host.network();
+        let Some(net) = self.host.network() else {
+            invite.zeroize();
+            keys.zeroize();
+            return Err("Node closed".to_owned());
+        };
         let joined_swarm = !net.private_routing();
         if joined_swarm {
             net.join_lan_topic(PAIR_JOIN_LAN_TOPIC_ID, keys.pair_topic);
@@ -1465,8 +1477,8 @@ mod tests {
         ) -> BoxFuture<'static, Result<Option<String>, String>> {
             Box::pin(async { Ok(None) })
         }
-        fn network(&self) -> Arc<Network> {
-            Arc::clone(&self.network)
+        fn network(&self) -> Option<Arc<Network>> {
+            Some(Arc::clone(&self.network))
         }
         fn update(&self) {}
     }

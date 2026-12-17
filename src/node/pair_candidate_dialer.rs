@@ -155,7 +155,9 @@ impl CandidateDialer {
     }
 
     fn leave(&self, join: Option<TopicJoin>) {
-        self.ctx.network().release_lan_topic(DIAL_LAN_TOPIC_ID);
+        if let Some(net) = self.ctx.network() {
+            net.release_lan_topic(DIAL_LAN_TOPIC_ID);
+        }
         if let Some(join) = join
             && !self.ctx.closing()
         {
@@ -317,11 +319,15 @@ impl CandidateDialer {
             &clean_name(Some(name), "PearTube Phone"),
             PAIR_CANDIDATE_MAX_NAME_BYTES,
         );
+        let Some(net) = self.ctx.network() else {
+            invite.zeroize();
+            keys.zeroize();
+            return Err(CodedError::new("Node closed"));
+        };
         let replaced = lock(&self.state).accepting.take();
         if let Some(prev) = replaced {
             self.teardown(prev, "replaced");
         }
-        let net = self.ctx.network();
         let join = net.join_session_topic(keys.pair_topic, false, true);
         net.join_lan_topic(DIAL_LAN_TOPIC_ID, keys.pair_topic);
         let dial = PairDial {
@@ -426,7 +432,10 @@ impl CandidateDialer {
         nonce_o: &mut Zeroizing<[u8; 32]>,
         opened: &mut Option<Control>,
     ) -> Result<Handshake, CodedError> {
-        let net = self.ctx.network();
+        let net = self
+            .ctx
+            .network()
+            .ok_or_else(|| CodedError::new("Node closed"))?;
         let local_pub = net.peer_key();
         let mut skip = HashSet::new();
         let (conn, tv_pub, ack, nonce_o_commit) = loop {
