@@ -20,7 +20,7 @@ use tokio::sync::{broadcast, oneshot, watch};
 use zeroize::Zeroize;
 
 use super::api::{CodedError, LanEndpoint, present_nullable};
-use super::network::{ConnectionHandle, Network};
+use super::network::{ConnectionHandle, Network, TopicJoin, TopicRefresh};
 use super::pair_candidate_dialer::CandidateDialer;
 use super::pair_candidate_host::CandidateHost;
 use crate::app_settings::js_string_or_empty;
@@ -430,6 +430,10 @@ impl Drop for ActiveSession {
 struct State {
     active: Option<ActiveSession>,
     joining: Option<PairJoining>,
+    /// The `pairJoin` attempt that set `joining`: an attempt that ends clears only its own.
+    joining_attempt: u64,
+    /// The last `pairJoin` attempt's number.
+    join_attempts: u64,
     served: HashMap<u64, ServeHandle>,
 }
 
@@ -1069,7 +1073,7 @@ impl DevicePairing {
         peer_key: &str,
         lan_host: &str,
         lan_port: u16,
-        pair_topic: [u8; 32],
+        refresh: Option<TopicRefresh>,
         timeout: Duration,
     ) -> Result<ConnectionHandle, String> {
         let net = self.host.network().ok_or("Node closed")?;
@@ -1125,13 +1129,8 @@ impl DevicePairing {
             interval.tick().await;
             loop {
                 interval.tick().await;
-                if !refresh_net.private_routing() {
-                    let swarm = refresh_net.swarm();
-                    let _ = swarm.leave(pair_topic).await;
-                    let mut opts = JoinOpts::default();
-                    opts.server = true;
-                    opts.client = true;
-                    let _ = swarm.join(pair_topic, opts).await;
+                if let Some(refresh) = &refresh {
+                    refresh.refresh().await;
                 }
                 if !refresh_peer_key.is_empty() {
                     refresh_net.join_peer(&refresh_peer_key, false);
@@ -1174,14 +1173,21 @@ impl DevicePairing {
             keys.zeroize();
             return Err("Node closed".to_owned());
         };
-        let joined_swarm = !net.private_routing();
-        if joined_swarm {
-            net.join_lan_topic(PAIR_JOIN_LAN_TOPIC_ID, keys.pair_topic);
-            let mut join_opts = JoinOpts::default();
-            join_opts.server = true;
-            join_opts.client = true;
-            let _ = net.swarm().join(keys.pair_topic, join_opts).await;
-        }
+        // Attempts run side by side (a retry with another code while the first still looks for
+        // its inviter): each holds its own LAN topic and topic session, and clears only the
+        // verification code it set, or the first one's end undid the retry's.
+        let attempt = {
+            let mut st = lock(&self.state);
+            st.join_attempts += 1;
+            st.join_attempts
+        };
+        let lan_topic_id = format!("{PAIR_JOIN_LAN_TOPIC_ID}:{attempt}");
+        let topic_join = if net.private_routing() {
+            None
+        } else {
+            net.join_lan_topic(&lan_topic_id, keys.pair_topic);
+            net.join_session_topic(keys.pair_topic, true, true)
+        };
 
         let mut ctrl_slot: Option<Control> = None;
         let mut session_key: Option<[u8; 32]> = None;
@@ -1192,7 +1198,7 @@ impl DevicePairing {
                     &invite.peer_key,
                     &invite.lan_host,
                     invite.lan_port,
-                    keys.pair_topic,
+                    topic_join.as_ref().map(TopicJoin::refresher),
                     Duration::from_millis(timeout_ms.min(30_000)),
                 )
                 .await?;
@@ -1227,11 +1233,15 @@ impl DevicePairing {
                 &nonce_c,
                 None,
             );
-            lock(&self.state).joining = Some(PairJoining {
-                sas_code: sas_code.clone(),
-                device_name: clean_dev_name.clone(),
-                started_at: now_ms(),
-            });
+            {
+                let mut st = lock(&self.state);
+                st.joining = Some(PairJoining {
+                    sas_code: sas_code.clone(),
+                    device_name: clean_dev_name.clone(),
+                    started_at: now_ms(),
+                });
+                st.joining_attempt = attempt;
+            }
             self.notify();
 
             let req = PairRequest {
@@ -1338,19 +1348,20 @@ impl DevicePairing {
         }
         .await;
 
-        lock(&self.state).joining = None;
+        {
+            let mut st = lock(&self.state);
+            if st.joining_attempt == attempt {
+                st.joining = None;
+            }
+        }
         if let Some(ctrl) = ctrl_slot.take() {
             ctrl.close();
         }
-        if joined_swarm {
-            net.release_lan_topic(PAIR_JOIN_LAN_TOPIC_ID);
-            if !self.host.closing() {
-                let topic = keys.pair_topic;
-                let swarm = net.swarm().clone();
-                tokio::spawn(async move {
-                    let _ = swarm.leave(topic).await;
-                });
-            }
+        net.release_lan_topic(&lan_topic_id);
+        if let Some(join) = topic_join
+            && !self.host.closing()
+        {
+            join.leave();
         }
         if let Some(mut sk) = session_key.take() {
             sk.zeroize();
@@ -1559,6 +1570,86 @@ mod tests {
 
         follower.close().await.unwrap();
         owner.close().await.unwrap();
+    }
+
+    /// A `pairJoin` or a `pairAccept` that fails beside another one still looking for its device
+    /// releases only its own LAN topic hold. Both held one id, so the first to end released the
+    /// other's, and the LAN no longer found that one's device.
+    #[tokio::test]
+    async fn a_failed_dial_keeps_the_lan_topic_of_the_dial_beside_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let node = create_node(json!({
+            "storage": dir.path(),
+            "bootstrap": ["127.0.0.1:9"],
+            "worklet": true,
+        }))
+        .await
+        .expect("create_node");
+        let net = node.net();
+        let vault = derive_identity_from_seed_hex(&"77".repeat(32)).expect("derive vault");
+        let host = Arc::new(FakeHost::new(
+            Arc::clone(&net),
+            vault.channel_key.clone(),
+            Some(vault),
+            true,
+        ));
+        let pairing = DevicePairing::create(host);
+        // A device that is nowhere: a dial to it waits until its timeout.
+        let nowhere = "ab".repeat(32);
+
+        let waiting = crate::pairing::create_pair_invite(None, None, &nowhere, "", 0);
+        let waiting_topic = derive_pair_keys(&waiting.invite_secret).pair_topic;
+        let mut joining = std::pin::pin!(pairing.join(PairJoinOptions {
+            uri: Some(waiting.uri.clone()),
+            timeout_ms: Some(60_000),
+            ..PairJoinOptions::default()
+        }));
+        assert!(futures_util::poll!(&mut joining).is_pending());
+        assert!(net.lan_holds(waiting_topic));
+        let failing = crate::pairing::create_pair_invite(None, None, &nowhere, "", 0);
+        let failed = pairing
+            .join(PairJoinOptions {
+                uri: Some(failing.uri.clone()),
+                timeout_ms: Some(200),
+                ..PairJoinOptions::default()
+            })
+            .await;
+        assert!(failed.is_err(), "{failed:?}");
+        assert!(
+            net.lan_holds(waiting_topic),
+            "the failed join released the LAN topic of the join beside it"
+        );
+
+        let accept = |uri: String, timeout_ms: u64| PairAcceptOptions {
+            uri,
+            phone_name: "Phone".to_owned(),
+            device_name: String::new(),
+            timeout_ms: Some(timeout_ms),
+        };
+        let tv = crate::pairing::create_pair_candidate_invite(None, None, &nowhere, "", 0)
+            .expect("TV invite");
+        let tv_topic = crate::pairing::derive_pair_candidate_keys(&tv.candidate_secret).pair_topic;
+        let mut accepting = std::pin::pin!(
+            pairing
+                .cand_dialer
+                .accept(accept(tv.qr_payload.clone(), 60_000))
+        );
+        assert!(futures_util::poll!(&mut accepting).is_pending());
+        assert!(net.lan_holds(tv_topic));
+        let other = crate::pairing::create_pair_candidate_invite(None, None, &nowhere, "", 0)
+            .expect("TV invite");
+        let failed = pairing
+            .cand_dialer
+            .accept(accept(other.qr_payload.clone(), 200))
+            .await;
+        assert!(failed.is_err(), "{failed:?}");
+        assert!(
+            net.lan_holds(tv_topic),
+            "the failed accept released the LAN topic of the accept beside it"
+        );
+
+        pairing.close();
+        node.close().await.expect("close node");
     }
 
     #[tokio::test]

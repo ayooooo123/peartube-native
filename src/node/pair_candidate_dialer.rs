@@ -67,6 +67,8 @@ struct Accepting {
     ctrl: Control,
     /// The pair topic's join on the swarm that routes this node, when the dial joined one.
     join: Option<TopicJoin>,
+    /// This dial's hold on the pair topic's LAN join.
+    lan_topic_id: String,
     state: &'static str,
 }
 
@@ -90,6 +92,8 @@ impl Accepting {
 struct DialerState {
     accepting: Option<Accepting>,
     next_generation: u64,
+    /// The last dial's number, which names its LAN topic hold.
+    dials: u64,
 }
 
 /// What the handshake learned from the TV.
@@ -151,12 +155,14 @@ impl CandidateDialer {
             );
         }
         acc.ctrl.close();
-        self.leave(acc.join.take());
+        self.leave(acc.join.take(), &acc.lan_topic_id);
     }
 
-    fn leave(&self, join: Option<TopicJoin>) {
+    /// Ends a dial's holds on its pair topic. Each dial holds the LAN topic under its own id: two
+    /// accepts run side by side, and the first one's end released the other's hold.
+    fn leave(&self, join: Option<TopicJoin>, lan_topic_id: &str) {
         if let Some(net) = self.ctx.network() {
-            net.release_lan_topic(DIAL_LAN_TOPIC_ID);
+            net.release_lan_topic(lan_topic_id);
         }
         if let Some(join) = join
             && !self.ctx.closing()
@@ -328,15 +334,20 @@ impl CandidateDialer {
         if let Some(prev) = replaced {
             self.teardown(prev, "replaced");
         }
+        let lan_topic_id = {
+            let mut st = lock(&self.state);
+            st.dials += 1;
+            format!("{DIAL_LAN_TOPIC_ID}:{}", st.dials)
+        };
         let join = net.join_session_topic(keys.pair_topic, false, true);
-        net.join_lan_topic(DIAL_LAN_TOPIC_ID, keys.pair_topic);
+        net.join_lan_topic(&lan_topic_id, keys.pair_topic);
         let dial = PairDial {
             target: Some(tv_pub),
             lan_host: invite.lan_host.clone(),
             lan_port: invite.lan_port,
             pair_topic: keys.pair_topic,
             refresh: join.as_ref().map(TopicJoin::refresher),
-            lan_topic_id: DIAL_LAN_TOPIC_ID,
+            lan_topic_id,
             deadline: Instant::now() + Duration::from_millis(opts.timeout_ms.unwrap_or(120_000)),
             spec: &PAIR_CANDIDATE_SPEC,
             unreachable: UNREACHABLE,
@@ -359,7 +370,7 @@ impl CandidateDialer {
                 if let Some(ctrl) = opened {
                     ctrl.close();
                 }
-                self.leave(join);
+                self.leave(join, &dial.lan_topic_id);
                 invite.zeroize();
                 keys.zeroize();
                 return Err(error);
@@ -394,6 +405,7 @@ impl CandidateDialer {
             conn: done.conn,
             ctrl: done.ctrl,
             join,
+            lan_topic_id: dial.lan_topic_id,
             state: "sas",
         };
         invite.zeroize();
