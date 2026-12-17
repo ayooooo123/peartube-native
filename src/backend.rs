@@ -1817,6 +1817,8 @@ mod tests {
             unlocked["error"].is_null(),
             "the unlock sent before suspend was refused: {unlocked}"
         );
+        // The suspension thread hands the suspend to the loop on its own time.
+        vault.backend.caught_up();
         assert_eq!(vault.locked(4), true, "the suspend did not lock the vault");
         vault.backend.resume();
         vault.backend.shutdown();
@@ -1828,7 +1830,9 @@ mod tests {
     fn a_vault_unlock_over_http_waits_for_the_resume() {
         let vault = LockedVault::start();
         vault.backend.suspend(5_000);
-        // Once the loop answers this line, it has handled the suspend sent before it.
+        // The suspension thread hands the suspend to the loop on its own time: a line sent after
+        // it can reach the loop first.
+        vault.backend.caught_up();
         assert_eq!(vault.locked(10), true);
         let (status, body) = vault.http_unlock();
         assert!(
@@ -1842,6 +1846,7 @@ mod tests {
         assert_eq!(vault.locked(11), true, "the HTTP unlock opened the vault");
 
         vault.backend.resume();
+        vault.backend.caught_up();
         assert_eq!(vault.locked(12), true);
         let (status, body) = vault.http_unlock();
         assert!(
