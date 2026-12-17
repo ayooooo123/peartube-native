@@ -2186,11 +2186,20 @@ impl Provider {
         })
     }
 
-    /// Drops the shared Soulseek client if no *other* job is actively transferring right now, so
-    /// the next `logged_in()` opens a clean server/peer session after a stall or network switch.
-    fn reset_client_if_idle(&self, caller_job_id: &str) {
+    /// Drops the shared Soulseek client if it is still `failed`, the one the caller's download
+    /// failed on, and no *other* job is actively transferring right now, so the next
+    /// `logged_in()` opens a clean server/peer session after a stall or network switch. A client
+    /// that a settings change already replaced is left alone: the new one serves other calls.
+    fn reset_client_if_idle(&self, caller_job_id: &str, failed: &Arc<dyn Client>) {
         let now = self.now();
         let mut state = self.state();
+        let current = state
+            .client
+            .as_ref()
+            .is_some_and(|client| Arc::ptr_eq(client, failed));
+        if !current {
+            return;
+        }
         let other_transferring = state.jobs.iter().any(|other| {
             if other.id == caller_job_id {
                 return false;
@@ -2292,7 +2301,7 @@ impl Provider {
                     || attempt >= 1
                     || matches!(err.reason, Some("stalled" | "no-answer" | "no-inbound")))
             {
-                self.reset_client_if_idle(&job.id);
+                self.reset_client_if_idle(&job.id, &active_client);
             }
             active_client = if self.0.durable {
                 self.login_with_backoff(job).await?
@@ -5022,6 +5031,7 @@ mod tests {
     /// `calls` counts the calls each client took.
     struct ReconfigureClient {
         first: bool,
+        search_pends: bool,
         calls: Arc<AtomicU32>,
     }
 
@@ -5046,7 +5056,7 @@ mod tests {
 
         fn search<'a>(&'a self, _query: &'a str, _wait_ms: u64) -> ClientFuture<'a, Vec<PeerFile>> {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            if self.first {
+            if self.search_pends {
                 return Box::pin(std::future::pending());
             }
             Box::pin(async { Ok(Vec::new()) })
@@ -5104,6 +5114,8 @@ mod tests {
     struct ReconfigureBackend {
         made: Arc<AtomicU32>,
         calls: [Arc<AtomicU32>; 2],
+        /// Whether a later client's search waits for an answer that never comes, too.
+        later_search_pends: bool,
     }
 
     impl Backend for ReconfigureBackend {
@@ -5111,6 +5123,7 @@ mod tests {
             let index = self.made.fetch_add(1, Ordering::SeqCst) as usize;
             Arc::new(ReconfigureClient {
                 first: index == 0,
+                search_pends: index == 0 || self.later_search_pends,
                 calls: self.calls[index.min(1)].clone(),
             })
         }
@@ -5126,6 +5139,7 @@ mod tests {
             Some(Arc::new(ReconfigureBackend {
                 made: made.clone(),
                 calls: calls.clone(),
+                later_search_pends: false,
             })),
             Arc::new(OsRandom),
             Arc::new(|| 1_700_000_000_000),
@@ -5199,6 +5213,92 @@ mod tests {
         assert!(
             mirror.is_ok(),
             "mirror restarts on the new client: {mirror:?}"
+        );
+    }
+
+    /// A durable download that a settings change cut off retries on the new client and does not
+    /// close it: a search that the new client is running meanwhile goes on.
+    #[tokio::test(start_paused = true)]
+    async fn a_durable_retry_after_a_settings_change_keeps_the_new_client() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let made = Arc::new(AtomicU32::new(0));
+        let calls = [Arc::new(AtomicU32::new(0)), Arc::new(AtomicU32::new(0))];
+        let mut opts = Options::new(
+            dir.path().to_string_lossy(),
+            Some(Arc::new(ReconfigureBackend {
+                made: made.clone(),
+                calls: calls.clone(),
+                later_search_pends: true,
+            })),
+            Arc::new(OsRandom),
+            Arc::new(|| 1_700_000_000_000),
+        );
+        opts.user = "alice".into();
+        opts.pass = "secret".into();
+        opts.durable = true;
+        let provider = Provider::new(opts);
+        let mirroring = tokio::spawn({
+            let provider = provider.clone();
+            async move {
+                provider
+                    .mirror(
+                        &json!({
+                            "username": "bob",
+                            "title": "Album (2001)",
+                            "files": [{ "filename": "Music\\Album\\01 - One.flac", "size": 9 }],
+                            "wait": true
+                        }),
+                        None,
+                    )
+                    .await
+            }
+        });
+        for _ in 0..1000 {
+            if calls[0].load(Ordering::SeqCst) == 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            calls[0].load(Ordering::SeqCst),
+            1,
+            "the download reached the first client"
+        );
+
+        provider.configure(Some("carol"), Some("other"), None);
+        let searching = tokio::spawn({
+            let provider = provider.clone();
+            async move { provider.search(&json!({ "query": "album" })).await }
+        });
+        for _ in 0..1000 {
+            if calls[1].load(Ordering::SeqCst) == 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            calls[1].load(Ordering::SeqCst),
+            1,
+            "the search reached the new client"
+        );
+
+        let mirror = tokio::time::timeout(Duration::from_secs(60), mirroring)
+            .await
+            .expect("the download retries on the new client")
+            .expect("task");
+        assert!(
+            mirror.is_ok(),
+            "mirror finishes on the new client: {mirror:?}"
+        );
+        assert_eq!(
+            made.load(Ordering::SeqCst),
+            2,
+            "the retry signs in once, on the new client"
+        );
+        let search = tokio::time::timeout(Duration::from_secs(1), searching).await;
+        assert!(
+            search.is_err(),
+            "the new client's search goes on: {search:?}"
         );
     }
 
