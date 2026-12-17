@@ -7,6 +7,7 @@
 // Startup prints one line: {"bootstrap": [...]}. Then each stdin line is one command
 // {"id": N, "op": "...", ...} and each stdout line is {"id": N, "ok": true, "result": ...} or
 // {"id": N, "ok": false, "error": "..."}. Closing stdin stops the process.
+import './stdout-for-replies.mjs'
 import { createRequire } from 'node:module'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
