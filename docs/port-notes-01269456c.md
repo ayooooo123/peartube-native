@@ -219,3 +219,6 @@ partial file in the import folder. Not changed here.
   An unfollow could end while the channel's open was in flight, and the open then joined the unfollowed channel's
   topic again. Two opens could put the pool over its cap, and an open could hand out a bee that a sleep then closed.
   JS orders all four (`current()` and the promise chain of `serial`, `src.opening`, `withPoolLock`, `src.closing`).
+- 2026-12-17: `JS_REF` is app `2f7dda893` (app PR #919 head). Its contract change is the Soulseek temp folder record
+  (the "Soulseek temp files under an import folder" table above, `src/providers/soulseek.js`); the port has it.
+  `check.mjs` at that commit: 15 of 15 match.
