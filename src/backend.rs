@@ -1,9 +1,7 @@
 //! Thread-owned runtime and host-facing transport.
 
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
+use std::task::Poll;
 use std::{
     fmt,
     sync::{Mutex, mpsc},
@@ -141,59 +139,39 @@ type Writes = tokio::task::JoinSet<(Answer, Result<Value, String>)>;
 /// its inviter, a cast) answers "Node closed" after this.
 const CALLS_GRACE: Duration = Duration::from_secs(2);
 
-/// A call's reply now, or the call started beside the loop. It answers "Node closed" once `ended`
-/// is set and it has not ended.
+/// A call's reply now, or the call started beside the loop, which answers "Node closed" once
+/// `ended` is set and it has not ended. The loop sends a reply returned here as it sends one a
+/// call beside it ends with.
 ///
-/// A started call has run up to its first wait when this returns, as `worker.js` runs a call up
+/// The loop polls a call once before it starts it beside the loop, as `worker.js` runs a call up
 /// to its first pending `await` before the next one: what it changes without waiting (a vault
 /// lock, a pairing session ended, a channel unfollowed) is changed before any call or lifecycle
-/// step sent after it, and a tokio lock it waits for is granted to it before a later call's.
+/// step sent after it, and a tokio lock it waits for is granted to it before a later call's. A
+/// call that ends without waiting is answered here, so two such calls answer in request order,
+/// as the app answers a `status` and a `search` sent in one write.
 async fn answer_or_start(
     writes: &mut Writes,
     ended: &watch::Sender<bool>,
     to: Answer,
     reply: Reply,
-    line: impl FnOnce(String),
-) {
-    match reply {
-        Reply::Ready(reply) => to.send(reply, line),
-        Reply::Pending(call) => {
-            let mut ended = ended.subscribe();
-            let (begun, first_wait) = oneshot::channel();
-            writes.spawn(async move {
-                let call = Begun {
-                    call,
-                    begun: Some(begun),
-                };
-                tokio::select! {
-                    biased;
-                    reply = call => (to, reply),
-                    _ = ended.wait_for(|ended| *ended) => (to, Err("Node closed".to_owned())),
-                }
-            });
-            // It answers without a send only if the runtime dropped the call unpolled.
-            first_wait.await.ok();
-        }
+) -> Option<(Answer, Result<Value, String>)> {
+    let mut call = match reply {
+        Reply::Ready(reply) => return Some((to, reply)),
+        Reply::Pending(call) => call,
+    };
+    if let Poll::Ready(reply) = std::future::poll_fn(|cx| Poll::Ready(call.as_mut().poll(cx))).await
+    {
+        return Some((to, reply));
     }
-}
-
-/// A started call that says when its first poll ended: it ran up to its first wait, or to its end.
-struct Begun {
-    call: lifecycle::Pending,
-    begun: Option<oneshot::Sender<()>>,
-}
-
-impl Future for Begun {
-    type Output = Result<Value, String>;
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let polled = self.call.as_mut().poll(cx);
-        if let Some(begun) = self.begun.take() {
-            // The loop stopped waiting only if it ended.
-            begun.send(()).ok();
+    let mut ended = ended.subscribe();
+    writes.spawn(async move {
+        tokio::select! {
+            biased;
+            reply = call => (to, reply),
+            _ = ended.wait_for(|ended| *ended) => (to, Err("Node closed".to_owned())),
         }
-        polled
-    }
+    });
+    None
 }
 
 /// Answers every call still running beside the loop once the app closed: each answers as it
@@ -471,23 +449,27 @@ impl Backend {
                                 None => break,
                                 Some(Command::Line(line)) => {
                                     let request = lifecycle::input(&mut app, &line).await;
-                                    // A call the loop ran asks for its `update` before its reply.
-                                    if changed(&mut change_rx) {
-                                        app.changed();
-                                    }
-                                    drain_bytes_events(&mut event_rx, &emit, &sink);
-                                    if let Some((id, reply)) = request {
-                                        answer_or_start(&mut writes, &ended, Answer::Line(id), reply, line_out).await;
+                                    if let Some((id, reply)) = request
+                                        && let Some((to, res)) = answer_or_start(&mut writes, &ended, Answer::Line(id), reply).await
+                                    {
+                                        // A call asks for its `update` before its reply.
+                                        if changed(&mut change_rx) {
+                                            app.changed();
+                                        }
+                                        drain_bytes_events(&mut event_rx, &emit, &sink);
+                                        to.send(res, line_out);
                                     }
                                 }
                                 Some(Command::AppCall { method, params, reply }) => {
                                     let res = lifecycle::begin(&mut app, &method, params).await;
-                                    // A call the loop ran asks for its `update` before its reply.
-                                    if changed(&mut change_rx) {
-                                        app.changed();
+                                    if let Some((to, res)) = answer_or_start(&mut writes, &ended, Answer::Call(reply), res).await {
+                                        // A call asks for its `update` before its reply.
+                                        if changed(&mut change_rx) {
+                                            app.changed();
+                                        }
+                                        drain_bytes_events(&mut event_rx, &emit, &sink);
+                                        to.send(res, line_out);
                                     }
-                                    drain_bytes_events(&mut event_rx, &emit, &sink);
-                                    answer_or_start(&mut writes, &ended, Answer::Call(reply), res, line_out).await;
                                 }
                                 Some(Command::HostEvent(value)) => {
                                     app.host_event(value).await;
@@ -621,23 +603,27 @@ impl Backend {
                                 None => break,
                                 Some(Command::Line(line)) => {
                                     let request = lifecycle::input(&mut app, &line).await;
-                                    // A call the loop ran asks for its `update` before its reply.
-                                    if changed(&mut change_rx) {
-                                        app.changed();
-                                    }
-                                    write_events(&mut event_rx, &write);
-                                    if let Some((id, reply)) = request {
-                                        answer_or_start(&mut writes, &ended, Answer::Line(id), reply, write).await;
+                                    if let Some((id, reply)) = request
+                                        && let Some((to, res)) = answer_or_start(&mut writes, &ended, Answer::Line(id), reply).await
+                                    {
+                                        // A call asks for its `update` before its reply.
+                                        if changed(&mut change_rx) {
+                                            app.changed();
+                                        }
+                                        write_events(&mut event_rx, &write);
+                                        to.send(res, write);
                                     }
                                 }
                                 Some(Command::AppCall { method, params, reply }) => {
                                     let res = lifecycle::begin(&mut app, &method, params).await;
-                                    // A call the loop ran asks for its `update` before its reply.
-                                    if changed(&mut change_rx) {
-                                        app.changed();
+                                    if let Some((to, res)) = answer_or_start(&mut writes, &ended, Answer::Call(reply), res).await {
+                                        // A call asks for its `update` before its reply.
+                                        if changed(&mut change_rx) {
+                                            app.changed();
+                                        }
+                                        write_events(&mut event_rx, &write);
+                                        to.send(res, write);
                                     }
-                                    write_events(&mut event_rx, &write);
-                                    answer_or_start(&mut writes, &ended, Answer::Call(reply), res, write).await;
                                 }
                                 Some(Command::HostEvent(value)) => {
                                     app.host_event(value).await;
@@ -1426,14 +1412,14 @@ mod tests {
                 }
             });
             let (answer, answered) = tokio::sync::oneshot::channel();
-            answer_or_start(
+            let started = answer_or_start(
                 &mut writes,
                 &ended,
                 Answer::Call(answer),
                 crate::lifecycle::Reply::Pending(call),
-                |_| {},
             )
             .await;
+            assert!(started.is_none(), "a call that waits answers as it ends");
             assert!(
                 locked.load(std::sync::atomic::Ordering::Acquire),
                 "the loop went on before the call ran up to its first wait"
@@ -1444,6 +1430,36 @@ mod tests {
                 .expect("the call ends")
                 .expect("one call")
                 .expect("the call does not panic");
+            to.send(reply, |_| {});
+            assert_eq!(answered.await.expect("an answer"), Ok(Value::Bool(true)));
+        });
+    }
+
+    /// A call that ends without waiting answers before the loop reads the next line, so two
+    /// such calls sent in one write answer in request order, as `worker.js` answers a `status`
+    /// and a `search` (`worker_matches_worker_js_line_for_line`). Left to end on a worker, the
+    /// later one could answer first.
+    #[test]
+    fn a_call_that_ends_without_waiting_answers_before_the_next_line() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let mut writes = Writes::new();
+            let (ended, _) = tokio::sync::watch::channel(false);
+            let call: crate::lifecycle::Pending =
+                Box::pin(async { Ok::<Value, String>(Value::Bool(true)) });
+            let (answer, answered) = tokio::sync::oneshot::channel();
+            let (to, reply) = answer_or_start(
+                &mut writes,
+                &ended,
+                Answer::Call(answer),
+                crate::lifecycle::Reply::Pending(call),
+            )
+            .await
+            .expect("the call answers before the loop goes on");
+            assert!(writes.is_empty());
             to.send(reply, |_| {});
             assert_eq!(answered.await.expect("an answer"), Ok(Value::Bool(true)));
         });
