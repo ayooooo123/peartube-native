@@ -5,11 +5,12 @@ use std::{
     fmt,
     sync::{Mutex, mpsc},
     thread::{self, JoinHandle},
+    time::Duration,
 };
 
 use bytes::Bytes;
 use serde_json::Value;
-use tokio::sync::{mpsc as tokio_mpsc, oneshot};
+use tokio::sync::{mpsc as tokio_mpsc, oneshot, watch};
 
 use crate::app::{App, DiagnosticsReporter, NodeCloser, SystemClock};
 use crate::hrpc_server::{
@@ -129,17 +130,66 @@ impl Answer {
     }
 }
 
-/// The writes running beside a loop, each with who it answers.
+/// The calls running beside a loop, each with who it answers.
 type Writes = tokio::task::JoinSet<(Answer, Result<Value, String>)>;
 
-/// A call's reply now, or its write started beside the loop.
-fn answer_or_start(writes: &mut Writes, to: Answer, reply: Reply, line: impl FnOnce(String)) {
+/// How long a shutdown waits, once the app closed, for the calls still running beside the loop.
+/// The close ends each wait on the node; a call that waits on none (a pairing join looking for
+/// its inviter, a cast) answers "Node closed" after this.
+const CALLS_GRACE: Duration = Duration::from_secs(2);
+
+/// A call's reply now, or the call started beside the loop. It answers "Node closed" once `ended`
+/// is set and it has not ended.
+fn answer_or_start(
+    writes: &mut Writes,
+    ended: &watch::Sender<bool>,
+    to: Answer,
+    reply: Reply,
+    line: impl FnOnce(String),
+) {
     match reply {
         Reply::Ready(reply) => to.send(reply, line),
-        Reply::Pending(write) => {
-            writes.spawn(async move { (to, write.await) });
+        Reply::Pending(call) => {
+            let mut ended = ended.subscribe();
+            writes.spawn(async move {
+                tokio::select! {
+                    biased;
+                    reply = call => (to, reply),
+                    _ = ended.wait_for(|ended| *ended) => (to, Err("Node closed".to_owned())),
+                }
+            });
         }
     }
+}
+
+/// Answers every call still running beside the loop once the app closed: each answers as it
+/// ends, and those still running after [`CALLS_GRACE`] answer "Node closed".
+async fn end_calls(writes: &mut Writes, ended: &watch::Sender<bool>, line: impl Fn(String) + Copy) {
+    let grace = tokio::time::sleep(CALLS_GRACE);
+    tokio::pin!(grace);
+    let mut late = false;
+    loop {
+        tokio::select! {
+            done = writes.join_next() => match done {
+                Some(Ok((to, res))) => to.send(res, line),
+                Some(Err(_)) => {}
+                None => break,
+            },
+            () = &mut grace, if !late => {
+                late = true;
+                ended.send_modify(|ended| *ended = true);
+            }
+        }
+    }
+}
+
+/// Whether a call beside the loop asked for an `update` as it ended (see [`App::changed`]).
+fn changed(change_rx: &mut tokio_mpsc::UnboundedReceiver<()>) -> bool {
+    let mut changed = false;
+    while change_rx.try_recv().is_ok() {
+        changed = true;
+    }
+    changed
 }
 
 /// Everything the worker drives: the node factory, the clock it schedules on, LAN discovery, the
@@ -368,6 +418,7 @@ impl Backend {
                     let _ = ready_tx.send(Ok(Arc::clone(&ingress)));
 
                     let mut writes = Writes::new();
+                    let (ended, _) = watch::channel(false);
                     let mut barriers = Vec::new();
                     let line_out = |line: String| write_bytes_sink(&sink, line.into_bytes());
                     loop {
@@ -388,13 +439,13 @@ impl Backend {
                                     let request = lifecycle::input(&mut app, &line).await;
                                     drain_bytes_events(&mut event_rx, &emit, &sink);
                                     if let Some((id, reply)) = request {
-                                        answer_or_start(&mut writes, Answer::Line(id), reply, line_out);
+                                        answer_or_start(&mut writes, &ended, Answer::Line(id), reply, line_out);
                                     }
                                 }
                                 Some(Command::AppCall { method, params, reply }) => {
                                     let res = lifecycle::begin(&mut app, &method, params).await;
                                     drain_bytes_events(&mut event_rx, &emit, &sink);
-                                    answer_or_start(&mut writes, Answer::Call(reply), res, line_out);
+                                    answer_or_start(&mut writes, &ended, Answer::Call(reply), res, line_out);
                                 }
                                 Some(Command::HostEvent(value)) => {
                                     app.host_event(value).await;
@@ -412,17 +463,14 @@ impl Backend {
                                     *emit.lock().unwrap_or_else(|e| e.into_inner()) =
                                         BytesEmitMode::Closed;
                                     app.shutdown().await;
-                                    // The close ended every write still waiting.
-                                    while let Some(done) = writes.join_next().await {
-                                        if let Ok((to, res)) = done {
-                                            to.send(res, line_out);
-                                        }
-                                    }
+                                    end_calls(&mut writes, &ended, line_out).await;
                                     break;
                                 }
                             },
                             Some(Ok((to, res))) = writes.join_next(), if !writes.is_empty() => {
-                                app.changed();
+                                if changed(&mut change_rx) {
+                                    app.changed();
+                                }
                                 drain_bytes_events(&mut event_rx, &emit, &sink);
                                 to.send(res, line_out);
                             }
@@ -513,6 +561,7 @@ impl Backend {
                     ));
                     let write = |line: String| write(&sink, line);
                     let mut writes = Writes::new();
+                    let (ended, _) = watch::channel(false);
                     let mut barriers = Vec::new();
                     loop {
                         while let Some(timer) = app.take_due() {
@@ -532,13 +581,13 @@ impl Backend {
                                     let request = lifecycle::input(&mut app, &line).await;
                                     write_events(&mut event_rx, &write);
                                     if let Some((id, reply)) = request {
-                                        answer_or_start(&mut writes, Answer::Line(id), reply, write);
+                                        answer_or_start(&mut writes, &ended, Answer::Line(id), reply, write);
                                     }
                                 }
                                 Some(Command::AppCall { method, params, reply }) => {
                                     let res = lifecycle::begin(&mut app, &method, params).await;
                                     write_events(&mut event_rx, &write);
-                                    answer_or_start(&mut writes, Answer::Call(reply), res, write);
+                                    answer_or_start(&mut writes, &ended, Answer::Call(reply), res, write);
                                 }
                                 Some(Command::HostEvent(value)) => {
                                     app.host_event(value).await;
@@ -550,17 +599,14 @@ impl Backend {
                                 Some(Command::Barrier(reached)) => barriers.push(reached),
                                 Some(Command::Shutdown) => {
                                     app.shutdown().await;
-                                    // The close ended every write still waiting.
-                                    while let Some(done) = writes.join_next().await {
-                                        if let Ok((to, res)) = done {
-                                            to.send(res, write);
-                                        }
-                                    }
+                                    end_calls(&mut writes, &ended, write).await;
                                     break;
                                 }
                             },
                             Some(Ok((to, res))) = writes.join_next(), if !writes.is_empty() => {
-                                app.changed();
+                                if changed(&mut change_rx) {
+                                    app.changed();
+                                }
                                 write_events(&mut event_rx, &write);
                                 to.send(res, write);
                             }
@@ -1902,6 +1948,49 @@ mod tests {
                 .to_string()
                 .contains("Node closed before the write was durable"),
             "the device claim must end with the close: {claimed}"
+        );
+    }
+
+    /// `node-methods.js` runs `pairJoin` outside `serial`, like every call but `init`, `start`
+    /// and `receiverStart`: while a join looks for an inviter no peer serves, the suspend and the
+    /// vault call after it go on, and shutdown answers the join.
+    #[test]
+    fn a_suspend_goes_on_while_a_pairing_join_looks_for_its_inviter() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (node, _) = LineNode::start(
+            dir.path(),
+            json!({ "lanDiscovery": false, "bootstrap": ["127.0.0.1:9"] }),
+        );
+        let invite = crate::pairing::create_pair_invite(None, None, &"ab".repeat(32), "", 0);
+        let join = json!({ "id": 2, "method": "pairJoin", "params": { "uri": invite.uri } });
+        node.backend.send(&join.to_string()).expect("send the join");
+        assert!(
+            node.reply(2, Duration::from_secs(2)).is_none(),
+            "a join with no inviter must look for one"
+        );
+        node.backend.suspend(0);
+        let status = json!({ "id": 3, "method": "vaultStatus" });
+        node.backend
+            .send(&status.to_string())
+            .expect("send vaultStatus");
+        assert!(
+            node.reply(3, Duration::from_secs(10)).is_some(),
+            "the suspend and the vault call after it waited behind the pairing join"
+        );
+        node.backend.resume();
+        let began = Instant::now();
+        node.backend.shutdown();
+        let took = began.elapsed();
+        assert!(
+            took < Duration::from_secs(8),
+            "shutdown waited {took:?} behind the pairing join"
+        );
+        let joined = node
+            .reply(2, Duration::from_secs(1))
+            .expect("the shutdown answers the pairing join");
+        assert!(
+            !joined["error"].is_null(),
+            "a join with no inviter cannot succeed: {joined}"
         );
     }
 
