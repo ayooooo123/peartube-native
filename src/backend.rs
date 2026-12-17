@@ -11,7 +11,7 @@ use bytes::Bytes;
 use serde_json::Value;
 use tokio::sync::{mpsc as tokio_mpsc, oneshot};
 
-use crate::app::{App, DiagnosticsReporter, SystemClock};
+use crate::app::{App, DiagnosticsReporter, NodeCloser, SystemClock};
 use crate::hrpc_server::{
     WorkerHrpcHandler, attach_hrpc, emit_worker_event_value, is_binary_rpc_header,
 };
@@ -292,6 +292,7 @@ impl Backend {
                         ingress_rx,
                         loop_commands.clone(),
                         app.diagnostics_reporter(),
+                        app.node_closer(),
                         move |line: String| write_bytes_sink(&answer_sink, line.into_bytes()),
                     ));
                     let call_tx = loop_commands.clone();
@@ -461,6 +462,7 @@ impl Backend {
                         ingress_rx,
                         commands,
                         app.diagnostics_reporter(),
+                        app.node_closer(),
                         move |line: String| write(&answer_sink, line),
                     ));
                     let write = |line: String| write(&sink, line);
@@ -619,11 +621,13 @@ fn adapters<L>(
 
 /// Frames the host's lines ahead of the app loop. `worker.js` answers `diagnostics` outside
 /// `serial`, so that request is answered here at once, even while the loop is inside a call;
-/// every other line, and the steps sent after them, reach the loop in order.
+/// every other line, and the steps sent after them, reach the loop in order. A shutdown also
+/// starts the node's close here, so a call that waits in the loop ends and the loop reaches it.
 async fn frontdoor<N, A>(
     mut ingress: tokio_mpsc::UnboundedReceiver<Ingress>,
     to_loop: tokio_mpsc::UnboundedSender<Command>,
     reporter: DiagnosticsReporter<N, A>,
+    closer: NodeCloser<N, A>,
     answer: impl Fn(String) + Clone + Send + Sync + 'static,
 ) where
     N: crate::node::Node + 'static,
@@ -652,6 +656,7 @@ async fn frontdoor<N, A>(
                 continue;
             }
             Ingress::Shutdown => {
+                closer.begin();
                 if to_loop.send(Command::Shutdown).is_err() {
                     return;
                 }
@@ -1625,5 +1630,115 @@ mod tests {
         );
         assert_eq!(vault.locked(13), false);
         vault.backend.shutdown();
+    }
+
+    /// A line backend on a real node and loopback API, started on `dir` with `settings`.
+    struct LineNode {
+        backend: Backend,
+        lines: std::sync::mpsc::Receiver<String>,
+    }
+
+    impl LineNode {
+        /// The backend and its `start` result.
+        fn start(dir: &std::path::Path, settings: Value) -> (Self, Value) {
+            let adapters = Adapters {
+                factory: Arc::new(crate::node::factory::Factory),
+                clock: Arc::new(SystemClock),
+                lan: Arc::new(Unconfigured),
+                api: Some(Arc::new(crate::adapters::LoopbackApi::new(0))),
+                cast: None::<Arc<Unconfigured>>,
+            };
+            let (lines_tx, lines) = std::sync::mpsc::channel::<String>();
+            let backend = Backend::spawn_with(json!({}), adapters, move |line| {
+                // The test stops reading once it has its answers; later lines have nowhere to go.
+                drop(lines_tx.send(line));
+            })
+            .expect("spawn line backend");
+            let node = Self { backend, lines };
+            let start = json!({
+                "id": 1,
+                "method": "start",
+                "params": { "storageDir": dir, "settings": settings },
+            });
+            node.backend.send(&start.to_string()).expect("send start");
+            let mut started = node
+                .reply(1, Duration::from_secs(60))
+                .expect("the start answers");
+            assert!(started["error"].is_null(), "start failed: {started}");
+            (node, started["result"].take())
+        }
+
+        /// The answer to request `id`, if it comes `within`.
+        fn reply(&self, id: u64, within: Duration) -> Option<Value> {
+            let deadline = Instant::now() + within;
+            loop {
+                let wait = deadline.saturating_duration_since(Instant::now());
+                let line = self.lines.recv_timeout(wait).ok()?;
+                let message: Value = serde_json::from_str(&line).expect("line json");
+                if message["id"] == id {
+                    return Some(message);
+                }
+            }
+        }
+    }
+
+    /// App #871: a remove from a device that can neither write nor claim the channel waits for a
+    /// grant with no limit. `worker.js` runs it outside `serial`, so its teardown never waits
+    /// behind it and the close it starts ends the write. Here the write holds the loop; the
+    /// host's shutdown must still end it and stop the backend well inside its budget.
+    #[test]
+    fn shutdown_ends_a_remove_that_waits_for_a_grant() {
+        let settings = |extra: Value| {
+            let mut settings = json!({ "lanDiscovery": false, "bootstrap": ["127.0.0.1:9"] });
+            if let (Value::Object(settings), Value::Object(extra)) = (&mut settings, extra) {
+                settings.extend(extra);
+            }
+            settings
+        };
+        let owner_dir = tempfile::tempdir().expect("tempdir");
+        let (owner, started) = LineNode::start(owner_dir.path(), settings(json!({})));
+        let channel = started["channel"]
+            .as_str()
+            .expect("the owner's channel")
+            .to_owned();
+        owner.backend.shutdown();
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (follower, started) =
+            LineNode::start(dir.path(), settings(json!({ "tracker": channel })));
+        assert_eq!(
+            started["writable"], false,
+            "the follower must not be a writer"
+        );
+        let remove = json!({
+            "id": 2,
+            "method": "remove",
+            "params": { "key": "yt:ungranted01:s01e01" },
+        });
+        follower
+            .backend
+            .send(&remove.to_string())
+            .expect("send remove");
+        assert!(
+            follower.reply(2, Duration::from_secs(2)).is_none(),
+            "an unadmitted remove must wait for a grant"
+        );
+
+        let began = Instant::now();
+        follower.backend.shutdown();
+        let took = began.elapsed();
+        assert!(
+            took < Duration::from_secs(8),
+            "shutdown waited {took:?} behind the remove"
+        );
+        let removed = follower
+            .reply(2, Duration::from_secs(1))
+            .expect("the shutdown answers the remove");
+        assert!(
+            removed["error"]
+                .to_string()
+                .contains("Node closed before the write was durable"),
+            "the remove must end with the close: {removed}"
+        );
     }
 }

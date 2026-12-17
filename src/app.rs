@@ -590,6 +590,22 @@ struct Shared<N: Node, A> {
     node_owner: Mutex<Option<Owner>>,
 }
 
+/// Starts the node's close beside the app loop. `worker.js` runs a write outside `serial`, so its
+/// teardown (`serial(close)`) never waits behind that write, and the close it starts ends the
+/// write. Here every call runs in the loop: a host's shutdown marks the node closing first, so a
+/// call that waits (a write with no grant) ends and the loop reaches the shutdown behind it.
+pub(crate) struct NodeCloser<N: Node, A> {
+    shared: Arc<Shared<N, A>>,
+}
+
+impl<N: Node, A> NodeCloser<N, A> {
+    pub(crate) fn begin(&self) {
+        if let Some(node) = lock(&self.shared.node).clone() {
+            node.begin_close();
+        }
+    }
+}
+
 /// Answers `diagnostics` beside the app loop: `worker.js` never queues it behind `serial`, so a
 /// report comes back while a start or a call hangs there.
 pub(crate) struct DiagnosticsReporter<N: Node, A> {
@@ -905,6 +921,14 @@ where
     /// The handle a host answers `diagnostics` with outside this app's loop.
     pub(crate) fn diagnostics_reporter(&self) -> DiagnosticsReporter<N, A> {
         DiagnosticsReporter {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+
+    /// The handle that starts the node's close outside this app's loop, as a host's shutdown
+    /// does while a call still holds the loop.
+    pub(crate) fn node_closer(&self) -> NodeCloser<N, A> {
+        NodeCloser {
             shared: Arc::clone(&self.shared),
         }
     }
@@ -2847,6 +2871,8 @@ enum Command {
 /// A [`NativeApp`] on its own thread, called and subscribed to by typed messages.
 pub struct AppHost {
     commands: UnboundedSender<Command>,
+    /// The shutdown starts the node's close beside the loop, which a call may still hold.
+    closer: NodeCloser<crate::node::core::CoreNode, crate::adapters::LoopbackApi>,
     suspension: Suspension,
     subscribers: Arc<Mutex<Vec<Subscriber>>>,
     thread: Mutex<Option<JoinHandle<()>>>,
@@ -2877,10 +2903,7 @@ impl AppHost {
             .spawn(move || {
                 let _done = SignalOnDrop::new(done_tx);
                 let runtime = match crate::backend::runtime() {
-                    Ok(runtime) => {
-                        let _ = ready.send(Ok(()));
-                        runtime
-                    }
+                    Ok(runtime) => runtime,
                     Err(error) => {
                         let _ = ready.send(Err(error.to_string()));
                         return;
@@ -2901,6 +2924,10 @@ impl AppHost {
                         changes,
                         parker,
                     );
+                    // `spawn` returned when nobody waits for this answer: there is no host.
+                    if ready.send(Ok(app.node_closer())).is_err() {
+                        return;
+                    }
                     let _ = app
                         .init(InitRequest {
                             cast_storage,
@@ -2935,12 +2962,13 @@ impl AppHost {
                 });
             })
             .map_err(|error| error.to_string())?;
-        started
+        let closer = started
             .recv()
             .map_err(|error| error.to_string())?
             .map_err(|error: String| error)?;
         Ok(Self {
             commands,
+            closer,
             suspension,
             subscribers,
             thread: Mutex::new(Some(thread)),
@@ -2999,6 +3027,7 @@ impl AppHost {
     pub fn shutdown(&self) {
         let deadline = std::time::Instant::now() + SHUTDOWN_TIMEOUT;
         self.suspension.release_with_timeout(SHUTDOWN_TIMEOUT);
+        self.closer.begin();
         let _ = self.commands.send(Command::Shutdown);
         if let Some(handle) = lock(&self.thread).take() {
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
