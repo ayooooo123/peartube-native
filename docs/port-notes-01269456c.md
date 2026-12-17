@@ -50,6 +50,45 @@ The first placement's choice of the current folder is the mirror's, at start (`w
 `writable_dir` in `mirror.rs`). It is not in this rule: a download that lands after the watch folder has gone or
 emptied still goes to the folder that was chosen at start.
 
+## Calls beside the worker loop: order
+
+`worker.js` runs only `init`, `start` and `receiverStart` in `serial`. Every other call does `await current()`,
+which waits for `serial.idle()`, and then runs outside `serial`. JS runs the part of a call before its first pending
+`await` before it reads the next line, so that part lands before any later call and any later `serial` step
+(`createQueue` in `worklet/helpers.js` chains the steps on promises). The parts after a pending `await` run side by
+side, and only a lock of the module orders them. The port runs `vaultSetup` and `vaultUnlock` in the loop as well;
+that is a native choice for the vault-keys row in `PARITY.md` (the port locks the vault at a suspend), not a `serial`
+rule of `worker.js`. The backends go on to the next line once a call beside the loop has run up to its first wait
+(`backend::answer_or_start`), and a tokio lock it waits for is granted in request order. Before this, a call beside
+the loop ran on another thread with no order against the next line.
+
+"First part" below is the part before the first wait. "Both side by side" marks a pair neither engine orders.
+
+| Calls | State they write | Who reads it | JS order | Rust order |
+| --- | --- | --- | --- | --- |
+| `vaultLock`, then `start`, `receiverStart` or `vaultUnlock` | The identity's vault keys | `start` copies the unlocked key (`node.vaultStatus().locked`, `reopenVaultKey()`, `worker.js:377`); `vaultUnlock` | `lockVault()` is synchronous after `current()` (`node-methods.js:101`) | The identity lock is the call's first wait and is granted in request order, so the keys are gone before `start` reads them (`a_started_call_runs_up_to_its_first_wait_before_the_loop_goes_on`) |
+| `ensureVault`, `vaultAddSlot`, `vaultRemoveSlot`, then any vault call or `start` | The vault file and slots | The next vault call, `start` | Synchronous after `current()` (`node-methods.js:80-122`) | The same identity lock, in request order |
+| `vaultSetup`, `vaultUnlock`, then anything | The vault keys, sealed pending lines | Everything | Synchronous after `current()` | Run to their end in the loop (`lifecycle::VAULT_KEYS`) |
+| `vaultLock`'s account close against an account write | The account session | Account reads and writes | The account's `serial` (`src/node/account.js:58`) | `Account::lifecycle`, a tokio lock granted in order |
+| `normalizeSettings` | Nothing (it answers the normalized settings) | | | |
+| `setCacheMax`, then `clearCache`, `pin` or `storageBreakdown` | The blob cache ceiling (in memory) | The blob store's eviction | `setCacheMaxBytes` is synchronous | Synchronous in the first part |
+| `registerExternalLegacyDirs`, then `reclaimLegacyStorage` or `migrateLocalLibrary` | The remembered legacy folders | Reclaim and migration | Synchronous | Remembered in the loop, recovered beside it |
+| `addSource`, `openUri` of a channel, then `removeSource`, `focusSource`, `search` | The followed list | Every source call | `ensureSourceRecord` is synchronous; the open is not | The record is added in the first part |
+| `removeSource` against an open of the same channel in flight | The followed list, the channel's bee, topic and landing | The open | `removeSource` awaits `src.opening` (`src/node/sources.js:372-389`) | `remove` waits for the record's `opening` lock (this round; it did not wait, so the open joined the unfollowed channel's topic again: `an_unfollow_waits_for_the_open_in_flight`) |
+| Two opens (`addSource`, `focusSource`, `search`, startup wakes) | The awake channels under the cap | The cap check | `withPoolLock`: one open at a time | `Sources::pool` (this round; both opens found room and the pool went over the cap: `channels_open_one_at_a_time_under_the_cap`) |
+| An open against the same channel going to sleep (a pool victim) | The channel's bee | The caller of the open | `wakeSource` awaits `src.closing` | The record's `closing` lock (this round; the open handed out the bee the sleep then closed: `a_wake_waits_for_the_sleep_in_flight`) |
+| `revokeWriter`, `renameWriter` | The writer roles | Each other | `inWriterOrder` (`src/index.js:491-492`) | `WriterOrder` |
+| `rotateEpoch`, `claimDevice` against writer calls | Roles, epoch, owner record | | Both side by side | Both side by side |
+| `pairStart`, `pairCancel`, `pairDeny`, then pairing calls | The pairing session | `pairStatus`, `pairApprove`, `pairJoin` | Synchronous after `current()` (`src/node/pairing.js:252,358,394`) | Synchronous in the first part |
+| `pairJoin`, `pairAccept`, `pairApprove` against `pairCancel` | The pairing session | | A cancel ends the inviter session; a `join` in flight runs on | The same |
+| `castRemove`, then cast calls | The saved receivers | `castStatus`, `castPlay` | `removeReceiver` is synchronous after `ensureCast()` | The controller is taken in the loop and the removal is synchronous in the first part |
+| `castPair` against `castRemove` | The saved receivers | | Both side by side after the pairing's network wait | The same |
+| `migrateLocalLibrary`, `reclaimLegacyStorage` | The running channel, the legacy folders | Each other | A second call joins the running migration (`inflight`, `src/node/migrate.js:425`); the reclaim's folder removal runs side by side | The same (`migrate.rs` in-flight run) |
+| `clearCache`, `pin` | Blob cores, pins | Each other, `storageBreakdown` | Both side by side after their first wait | The same |
+| `accountPut`, `accountDelete` | The account | Each other, `start` | The account's `serial` | `Account::lifecycle` |
+| Any call against a later `suspend`, `resume` or `close` | | | The first part lands first; the rest runs on, and the close ends it with the node | The first part lands first; the rest runs on, and a host shutdown answers `Node closed` 2 s after the close |
+| Any call against an earlier `init`, `start` or `receiverStart` | The node | Every call | `current()` waits for `serial.idle()` | The loop runs the step to its end before it reads the next line |
+
 ## Not ported
 
 - `repairUnannounced()` (`src/acquire.js`); see [`port-notes-external-meta.md`](port-notes-external-meta.md).
@@ -59,9 +98,9 @@ emptied still goes to the folder that was chosen at start.
   file-system fault vectors of `library-write-stall`. `remove-staged-copy` is ported as
   `tests/remove_staged_copy.rs`.
 - Every worker call but `init`, `start`, `receiverStart`, `vaultSetup` and `vaultUnlock` runs beside the loop in the
-  line and HRPC backends; the vault two stay there because the port locks the vault at a suspend and refuses them
-  after it. The in-process `AppHost` (the Mac app) still runs each call inside its loop, so a call made there waits
-  behind one that waits for a grant or an inviter. See README “Known gaps”.
+  line and HRPC backends. `worker.js` runs the vault two outside `serial`; the port keeps them in the loop because it
+  locks the vault at a suspend and refuses them after it. The in-process `AppHost` (the Mac app) still runs each
+  call inside its loop, so a call made there waits behind one that waits for a grant or an inviter. See README “Known gaps”.
 - `src/node/core-watch.js` for every Corestore core: the port logs core anomalies for blob cores only.
 - App #907 and #911: the blob garbage pass of a worklet that never suspends (the Android TV receiver). That
   engine is `js`, and the Rust store is TinyRocks.
@@ -140,7 +179,9 @@ emptied still goes to the folder that was chosen at start.
   (`createWriterOrder` in `src/node/devices.js`, used by `src/index.js`) and the Soulseek empty-mount wait for the
   current import folder (`a09e09f32`); the port has both. `check.mjs` at that commit: 15 of 15 match.
 - 2026-12-17: the backends route a worker call by the app's rule: `init`, `start` and `receiverStart` run in the loop
-  (`worker.js` runs them in `serial`), with `vaultSetup` and `vaultUnlock`, and every other call runs beside it.
+  (`worker.js` runs them in `serial`), and every other call runs beside it. The port also runs `vaultSetup` and
+  `vaultUnlock` in the loop, though `worker.js` runs them outside `serial` (see the vault-keys row in `PARITY.md`);
+  the messages of commits `9508731` and `b692088` read as if `worker.js` kept them in `serial`; it does not.
   `pairJoin` looked for its inviter for up to 30 s inside the loop, `reclaimLegacyStorage` joined a migration whose
   channel appends wait for a grant, and `accountPut`, `addSource`, `openUri` and `registerExternalLegacyDirs` (which
   pushes the recovered configs to Account Sync) could append there. A cast call takes the controller in the loop first, as
@@ -149,3 +190,8 @@ emptied still goes to the folder that was chosen at start.
   after every write beside the loop, failed ones too).
 - 2026-12-17: `JS_REF` is app `0c5418ba2` (app PR #919 head). Its contract change is the Soulseek import folder rule
   above (`src/providers/soulseek.js`); the port has it. `check.mjs` at that commit: 15 of 15 match.
+- 2026-12-17: calls beside the loop are ordered as `worker.js` orders them (the table above). A `vaultLock` sent
+  before a `start` could run after the start had copied the unlocked key, and the start reopened the vault with it.
+  An unfollow could end while the channel's open was in flight, and the open then joined the unfollowed channel's
+  topic again. Two opens could put the pool over its cap, and an open could hand out a bee that a sleep then closed.
+  JS orders all four (`current()` and the promise chain of `serial`, `src.opening`, `withPoolLock`, `src.closing`).
