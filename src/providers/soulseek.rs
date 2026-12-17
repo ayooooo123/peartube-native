@@ -81,8 +81,8 @@ const STALE_JOB_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 const JOBS_FILENAME: &str = "soulseek-jobs.json";
 
 // The temp folder a placement makes for itself in the import folder. Its `owner` file holds a
-// random token that the job records before the first copy: a name alone does not make a folder the
-// job's.
+// random token that the job records before it makes the folder: a name alone does not make a folder
+// the job's.
 const PART_DIR_PREFIX: &str = ".slsk-part-";
 const PART_OWNER: &str = "owner";
 const PART_FILE: &str = "part";
@@ -217,22 +217,11 @@ struct Placer<'a> {
 }
 
 impl Placer<'_> {
-    /// A new temp folder for one placement. It is in the import folder, so that its copies are on
-    /// the file system of the album folders.
-    fn make_part_dir(&self) -> std::io::Result<PartDir> {
-        #[cfg(test)]
-        if REFUSE_PART_DIRS.get() {
-            return Err(std::io::Error::other("no space left on device"));
-        }
+    /// The record of a new temp folder for one placement (`freePartDir`): a name that no file in
+    /// the import folder takes, so that its copies are on the file system of the album folders.
+    fn new_part_dir(&self) -> std::io::Result<PartDir> {
         std::fs::create_dir_all(self.root)?;
-        let mut builder = std::fs::DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        // `mkdtempSync` and `randomUUID` of the OS, not the provider's job ids: a placement must
-        // not use up a job id.
+        // The OS's random, not the provider's job ids: a placement must not use up a job id.
         let dir = loop {
             let suffix: String = OsRandom
                 .uuid_v4()
@@ -241,17 +230,40 @@ impl Placer<'_> {
                 .take(6)
                 .collect();
             let dir = self.root.join(format!("{PART_DIR_PREFIX}{suffix}"));
-            match builder.create(&dir) {
-                Ok(()) => break dir,
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(error) => return Err(error),
+            if !dir.exists() {
+                break dir;
             }
         };
-        let token = OsRandom.uuid_v4();
-        std::fs::write(dir.join(PART_OWNER), &token)?;
         Ok(PartDir {
             dir: dir.to_string_lossy().into_owned(),
-            token,
+            token: OsRandom.uuid_v4(),
+        })
+    }
+
+    /// Makes the temp folder of `part` with its `owner` file. On an error, answers whether the
+    /// folder is gone (`removeEmptyDir`): a folder that this call made goes again.
+    fn make_part_dir(&self, part: &PartDir) -> Result<(), (std::io::Error, bool)> {
+        #[cfg(test)]
+        if REFUSE_PART_DIRS.get() {
+            return Err((std::io::Error::other("no space left on device"), true));
+        }
+        let dir = Path::new(&part.dir);
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(dir).map_err(|error| (error, true))?;
+        std::fs::write(dir.join(PART_OWNER), &part.token).map_err(|error| {
+            let removed = match std::fs::remove_file(dir.join(PART_OWNER)) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+                _ => std::fs::remove_dir(dir),
+            };
+            if let Err(error) = &removed {
+                eprintln!("soulseek temp folder removal failed: {error}");
+            }
+            (error, removed.is_ok())
         })
     }
 
@@ -955,12 +967,12 @@ impl Provider {
         }
     }
 
-    /// `recordPartDir`: makes the temp folder of a placement of `job` in the import folder
-    /// `root`, and saves its record on the job list, with `plan` (the plan of a first placement,
-    /// which marks the job saved), before any file is copied into it: a stop in the middle of a
-    /// copy leaves a part copy that a restart can find and remove. An error when the folder cannot
-    /// be made or the list cannot be saved; then nothing of the placement is left, and the job is
-    /// as it was.
+    /// `recordPartDir`: saves the record of a new temp folder of a placement of `job` on the job
+    /// list, with `plan` (the plan of a first placement, which marks the job saved), then makes
+    /// the folder, in the import folder `root`. A stop at any point leaves no temp folder without
+    /// its record, and a stop in the middle of a copy leaves a part copy that a restart can find
+    /// and remove. An error when the list cannot be saved or the folder cannot be made; then
+    /// nothing of the placement is left, and the job is as it was.
     fn record_part_dir(
         &self,
         job: &Job,
@@ -968,7 +980,7 @@ impl Provider {
         plan: Option<Vec<Placing>>,
     ) -> Result<PartDir, String> {
         let placer = self.placer_at(root);
-        let part_dir = placer.make_part_dir().map_err(|error| error.to_string())?;
+        let part_dir = placer.new_part_dir().map_err(|error| error.to_string())?;
         let first = plan.is_some();
         let (part_before, placing_before, saved_before) = {
             let mut record = job.record.lock().expect("soulseek job");
@@ -982,20 +994,33 @@ impl Provider {
                 None => (part, None, record.saved),
             }
         };
-        if self.save_jobs() {
-            return Ok(part_dir);
+        let restore = || {
+            let mut record = job.record.lock().expect("soulseek job");
+            record.part_dir = part_before;
+            if first {
+                record.placing = placing_before;
+                record.saved = saved_before;
+            }
+        };
+        if !self.save_jobs() {
+            restore();
+            return Err(
+                "The job list could not be saved, so no file was moved. The download is kept."
+                    .to_owned(),
+            );
         }
-        placer.remove_part_dir(Some(&part_dir));
-        let mut record = job.record.lock().expect("soulseek job");
-        record.part_dir = part_before;
-        if first {
-            record.placing = placing_before;
-            record.saved = saved_before;
+        match placer.make_part_dir(&part_dir) {
+            Ok(()) => Ok(part_dir),
+            Err((error, gone)) => {
+                // The record goes with the folder. If this save fails, the record of a folder
+                // that is not there goes at the next start that finds the import folder.
+                if gone {
+                    restore();
+                    self.save_jobs();
+                }
+                Err(error.to_string())
+            }
         }
-        Err(
-            "The job list could not be saved, so no file was moved. The download is kept."
-                .to_owned(),
-        )
     }
 
     /// `finishPlacing`: a placement of `job` that the process did not finish (`placing` was saved
@@ -3114,8 +3139,21 @@ impl Provider {
             .map_err(|error| error.to_string())
             .and_then(|mut bytes| {
                 bytes.push(b'\n');
+                #[cfg(test)]
+                WATCH_SAVES.with_borrow_mut(|watch| {
+                    if let Some(watch) = watch {
+                        watch(&bytes, false);
+                    }
+                });
                 crate::external::store::write_json_state(&path, &bytes)
-                    .map_err(|error| error.message().to_string())
+                    .map_err(|error| error.message().to_string())?;
+                #[cfg(test)]
+                WATCH_SAVES.with_borrow_mut(|watch| {
+                    if let Some(watch) = watch {
+                        watch(&bytes, true);
+                    }
+                });
+                Ok(())
             });
         match saved {
             Ok(()) => true,
@@ -3831,6 +3869,10 @@ fn natural_order(a: &str, b: &str) -> std::cmp::Ordering {
 #[cfg(test)]
 type SavePause = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
 
+/// Tests: what sees the job list of each save, and whether it is written yet.
+#[cfg(test)]
+type SaveWatch = Box<dyn FnMut(&[u8], bool)>;
+
 #[cfg(test)]
 thread_local! {
     /// Tests: each save of a job list that holds a placement plan fails on this thread, as on a full disk.
@@ -3840,6 +3882,9 @@ thread_local! {
     /// Tests: the next save on this thread signals once it has its snapshot, then waits to be
     /// released before it writes.
     static PAUSE_SAVE: std::cell::RefCell<Option<SavePause>> = const { std::cell::RefCell::new(None) };
+    /// Tests: sees each job list that a save on this thread writes, before (`false`) and after
+    /// (`true`) the write.
+    static WATCH_SAVES: std::cell::RefCell<Option<SaveWatch>> = const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
@@ -5091,6 +5136,522 @@ mod placing_retention_tests {
         let placed = &saved_jobs(storage)[0];
         assert_eq!(placed.get("partDir"), None);
         assert_eq!(placed.get("placing"), None);
+    }
+
+    /// The steps where a placement can stop, in order.
+    const STOPS: [&str; 7] = [
+        "before the record",
+        "after the record",
+        "before the copy",
+        "mid-copy",
+        "after the move",
+        "before the last save",
+        "after the last save",
+    ];
+
+    /// Copies the files and folders of `from` into `to`.
+    fn copy_tree(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).expect("copy folder");
+        for entry in std::fs::read_dir(from).expect("read dir") {
+            let entry = entry.expect("entry");
+            let target = to.join(entry.file_name());
+            if entry.file_type().expect("file type").is_dir() {
+                copy_tree(&entry.path(), &target);
+            } else {
+                std::fs::copy(entry.path(), &target).expect("copy");
+            }
+        }
+    }
+
+    /// Every file under `dir`; none when it is not there.
+    fn files_under(dir: &Path) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return out;
+        };
+        for entry in entries {
+            let path = entry.expect("entry").path();
+            if path.is_dir() {
+                out.extend(files_under(&path));
+            } else {
+                out.push(path);
+            }
+        }
+        out
+    }
+
+    fn set_mode(path: &Path, mode: u32) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("chmod");
+        }
+        #[cfg(not(unix))]
+        {
+            let mut permissions = std::fs::metadata(path).expect("metadata").permissions();
+            permissions.set_readonly(mode & 0o200 == 0);
+            std::fs::set_permissions(path, permissions).expect("chmod");
+        }
+    }
+
+    /// Whether a folder without permissions is unreadable here (not as root, not off Unix).
+    fn can_lock() -> bool {
+        if !cfg!(unix) {
+            return false;
+        }
+        let probe = tempfile::tempdir().expect("tempdir");
+        set_mode(probe.path(), 0);
+        let locked = std::fs::read_dir(probe.path()).is_err();
+        set_mode(probe.path(), 0o755);
+        locked
+    }
+
+    /// A durable provider whose import folder is `root`, with the move `move_file`.
+    fn start_at(storage: &Path, root: &Path, move_file: MoveFile) -> Provider {
+        let mut options = Options::new(
+            storage.to_string_lossy(),
+            Some(Arc::new(ServingBackend(served(&[])))),
+            Arc::new(OsRandom),
+            Arc::new(|| NOW),
+        );
+        options.user = "tester".into();
+        options.pass = "secret".into();
+        options.durable = true;
+        options.staging_root = Some(root.to_string_lossy().into_owned());
+        options.move_file = move_file;
+        Provider::new(options)
+    }
+
+    /// Where the stopping placement is, and the snapshot it takes at `stop_at`.
+    #[derive(Default)]
+    struct Stage {
+        taken: bool,
+        moved: bool,
+        recorded: bool,
+        last: bool,
+        at: Option<&'static str>,
+    }
+
+    struct Snapshot {
+        storage: PathBuf,
+        copy: PathBuf,
+        stop_at: &'static str,
+    }
+
+    impl Snapshot {
+        fn take(&self, stage: &mut Stage, at: &str) {
+            if at == self.stop_at && !stage.taken {
+                stage.taken = true;
+                copy_tree(&self.storage, &self.copy);
+            }
+        }
+    }
+
+    /// One cell of the placement matrix, after the stop.
+    struct MatrixCell {
+        jobs_file: PathBuf,
+        watch: PathBuf,
+        offline: PathBuf,
+        staging: PathBuf,
+        download: PathBuf,
+        full: String,
+        drive: &'static str,
+        home_is_watch: bool,
+    }
+
+    macro_rules! rule {
+        ($cond:expr, $($message:tt)+) => {
+            if !$cond {
+                return Err(format!($($message)+));
+            }
+        };
+    }
+
+    impl MatrixCell {
+        /// The start with the drive in its state (and a dismissal), then the drive is back.
+        fn follow(&self, kind: &str, storage: &Path) -> Result<(), String> {
+            self.down();
+            let first_root = if self.drive == "up" || self.drive == "empty mount" {
+                &self.watch
+            } else {
+                &self.staging
+            };
+            let first = start_at(storage, first_root, rename_move());
+            if kind == "dismissal" {
+                first.cancel_job("cell");
+            }
+            self.check(
+                &format!("the start with the drive {}", self.drive),
+                self.drive == "up" || !self.home_is_watch,
+            )?;
+            if kind == "dismissal" {
+                self.back()?;
+                first.cancel_job("cell");
+                self.check("the dismissal once the drive is back", true)?;
+            }
+            first.stop();
+            if kind == "restart" {
+                self.back()?;
+            }
+            start_at(storage, &self.watch, rename_move()).stop();
+            self.check("the start once the drive is back", true)
+        }
+
+        fn down(&self) {
+            match self.drive {
+                "up" => {}
+                "unreadable" => set_mode(&self.watch, 0),
+                drive => {
+                    std::fs::rename(&self.watch, &self.offline).expect("offline");
+                    if drive == "empty mount" {
+                        std::fs::create_dir(&self.watch).expect("empty mount");
+                    }
+                }
+            }
+        }
+
+        fn back(&self) -> Result<(), String> {
+            match self.drive {
+                "up" => {}
+                "unreadable" => set_mode(&self.watch, 0o755),
+                drive => {
+                    if drive == "empty mount" {
+                        std::fs::remove_dir(&self.watch).map_err(|error| error.to_string())?;
+                    }
+                    std::fs::rename(&self.offline, &self.watch)
+                        .map_err(|error| error.to_string())?;
+                }
+            }
+            Ok(())
+        }
+
+        fn check(&self, phase: &str, placed: bool) -> Result<(), String> {
+            let locked = self.drive == "unreadable"
+                && self.watch.exists()
+                && std::fs::read_dir(&self.watch).is_err();
+            if locked {
+                set_mode(&self.watch, 0o755);
+            }
+            let kept = self.rules(phase, placed);
+            if locked {
+                set_mode(&self.watch, 0);
+            }
+            kept
+        }
+
+        fn rules(&self, phase: &str, placed: bool) -> Result<(), String> {
+            let saved = std::fs::read_to_string(&self.jobs_file)
+                .ok()
+                .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+                .and_then(|list| {
+                    list["jobs"]
+                        .as_array()?
+                        .iter()
+                        .find(|job| job["id"] == "cell")
+                        .cloned()
+                });
+            let field = |name: &str| {
+                saved
+                    .as_ref()
+                    .and_then(|job| job.get(name))
+                    .filter(|value| !value.is_null())
+                    .cloned()
+            };
+            let disk = if self.offline.exists() {
+                &self.offline
+            } else {
+                &self.watch
+            };
+            // I1
+            for (dir, named) in [(disk, &self.watch), (&self.staging, &self.staging)] {
+                let found: Vec<String> = std::fs::read_dir(dir)
+                    .map(|entries| {
+                        entries
+                            .map(|entry| {
+                                entry
+                                    .expect("entry")
+                                    .file_name()
+                                    .to_string_lossy()
+                                    .into_owned()
+                            })
+                            .filter(|name| name.starts_with(PART_DIR_PREFIX))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                for name in found {
+                    let record = field("partDir");
+                    rule!(
+                        record.as_ref().and_then(|record| record["dir"].as_str())
+                            == Some(named.join(&name).to_string_lossy().as_ref()),
+                        "{phase}: I1 {name} has its record"
+                    );
+                }
+            }
+            // I2
+            let flacs = |dir: &Path| -> Vec<PathBuf> {
+                files_under(dir)
+                    .into_iter()
+                    .filter(|path| {
+                        let path = path.to_string_lossy();
+                        path.ends_with(".flac") && !path.contains(PART_DIR_PREFIX)
+                    })
+                    .collect()
+            };
+            let outside = if self.home_is_watch {
+                files_under(&self.staging)
+            } else {
+                flacs(disk)
+            };
+            rule!(
+                outside.is_empty(),
+                "{phase}: I2 nothing outside the plan's import folder: {outside:?}"
+            );
+            if *disk == self.offline && self.drive != "empty mount" {
+                rule!(
+                    !self.watch.exists(),
+                    "{phase}: I2 no folder where the drive was"
+                );
+            }
+            if *disk == self.offline && self.drive == "empty mount" {
+                rule!(
+                    names(&self.watch).is_empty(),
+                    "{phase}: I2 nothing in the empty mount"
+                );
+            }
+            // I3
+            let home = if self.home_is_watch {
+                disk
+            } else {
+                &self.staging
+            };
+            let copies: Vec<(PathBuf, String)> = flacs(home)
+                .into_iter()
+                .map(|path| {
+                    let bytes = std::fs::read(&path).expect("copy");
+                    let relative = path
+                        .strip_prefix(home)
+                        .expect("in the folder")
+                        .to_path_buf();
+                    (relative, sha(&bytes))
+                })
+                .collect();
+            if !copies.iter().any(|(_, hash)| *hash == self.full) {
+                rule!(
+                    field("placing").is_some_and(|plan| plan.is_array()),
+                    "{phase}: I3 the plan stays"
+                );
+                rule!(
+                    std::fs::read(&self.download).is_ok_and(|bytes| sha(&bytes) == self.full),
+                    "{phase}: I3 the download stays"
+                );
+            }
+            // I4
+            if placed {
+                rule!(
+                    copies
+                        == [(
+                            PathBuf::from("Artist/Album/01 - One.flac"),
+                            self.full.clone()
+                        )],
+                    "{phase}: I4 the track is placed once: {copies:?}"
+                );
+                let parts: Vec<PathBuf> = files_under(disk)
+                    .into_iter()
+                    .chain(files_under(&self.staging))
+                    .filter(|path| {
+                        path.to_string_lossy().contains(PART_DIR_PREFIX)
+                            || path.file_name().is_some_and(|name| name == PART_FILE)
+                    })
+                    .collect();
+                rule!(
+                    parts.is_empty(),
+                    "{phase}: I4 no part copy is left: {parts:?}"
+                );
+                rule!(field("placing").is_none(), "{phase}: I4 the plan is done");
+                rule!(
+                    field("partDir").is_none(),
+                    "{phase}: I4 the temp folder record is done"
+                );
+            }
+            Ok(())
+        }
+    }
+
+    /// Runs one cell: a placement of `kind` stops at `stop_at`; the next start meets the drive
+    /// `drive`; later the drive is back. Answers the first rule it breaks.
+    fn placement_cell(
+        kind: &str,
+        stop_at: &'static str,
+        drive: &'static str,
+    ) -> Result<(), String> {
+        let root = tempfile::tempdir().expect("tempdir");
+        let storage = root.path();
+        let snapshot_dir = tempfile::tempdir().expect("tempdir");
+        let watch = storage.join("watch");
+        let offline = storage.join("watch-offline");
+        let staging = storage.join("staging");
+        let full = track(88);
+        let legacy = drive == "legacy";
+        std::fs::create_dir_all(&watch).expect("watch");
+        std::fs::write(watch.join("library.txt"), "the library").expect("library");
+        let (mut entry, work_dir) = job_fixture(
+            storage,
+            "cell",
+            "failed",
+            0,
+            &[("01 - One.flac", &full)],
+            &[("01 - One.flac", "Artist/Album/01 - One.flac")],
+            None,
+        );
+        if !legacy {
+            entry["placing"][0]["root"] = json!(resolve(&watch).to_string_lossy());
+        }
+        write_jobs(storage, &[&entry]);
+
+        // The stopping placement. The process stops at `stop_at`: the files stay as they are at
+        // that moment.
+        let snapshot = Arc::new(Snapshot {
+            storage: storage.to_path_buf(),
+            copy: snapshot_dir.path().join("storage"),
+            stop_at,
+        });
+        let stage: Arc<Mutex<Stage>> = Arc::default();
+        let stopping: MoveFile = Arc::new({
+            let (snapshot, stage, half) = (snapshot.clone(), stage.clone(), full[..10].to_vec());
+            move |from, to, part_dir| {
+                let mut stage = stage.lock().expect("stage");
+                snapshot.take(&mut stage, "before the copy");
+                std::fs::write(part_dir.join(PART_FILE), &half)?;
+                snapshot.take(&mut stage, "mid-copy");
+                std::fs::remove_file(part_dir.join(PART_FILE))?;
+                std::fs::rename(from, to)?;
+                stage.moved = true;
+                snapshot.take(&mut stage, "after the move");
+                Ok(())
+            }
+        });
+        if kind == "dismissal" {
+            std::fs::rename(&watch, &offline).expect("offline");
+        }
+        WATCH_SAVES.set(Some(Box::new({
+            let (snapshot, stage) = (snapshot.clone(), stage.clone());
+            move |bytes: &[u8], written: bool| {
+                let mut stage = stage.lock().expect("stage");
+                if written {
+                    if let Some(at) = stage.at.take() {
+                        snapshot.take(&mut stage, &format!("after the {at}"));
+                    }
+                    return;
+                }
+                let job = serde_json::from_slice::<Value>(bytes)
+                    .ok()
+                    .and_then(|list| {
+                        list["jobs"]
+                            .as_array()?
+                            .iter()
+                            .find(|job| job["id"] == "cell")
+                            .cloned()
+                    });
+                let has = |name: &str| {
+                    job.as_ref()
+                        .and_then(|job| job.get(name))
+                        .is_some_and(|value| !value.is_null())
+                };
+                stage.at = if !stage.recorded && has("partDir") {
+                    stage.recorded = true;
+                    Some("record")
+                } else if stage.moved && !stage.last && !has("placing") {
+                    stage.last = true;
+                    Some("last save")
+                } else {
+                    None
+                };
+                if let Some(at) = stage.at {
+                    snapshot.take(&mut stage, &format!("before the {at}"));
+                }
+            }
+        })));
+        if kind == "restart" {
+            start_at(storage, &watch, stopping).stop();
+        } else {
+            // The start meets no import folder and waits; the drive is back, and the dismissal
+            // places.
+            let run = start_at(storage, &watch, stopping);
+            std::fs::rename(&offline, &watch).expect("back");
+            run.cancel_job("cell");
+            run.stop();
+        }
+        WATCH_SAVES.set(None);
+        rule!(
+            stage.lock().expect("stage").taken,
+            "the placement reached \"{stop_at}\""
+        );
+        std::fs::remove_dir_all(storage).expect("clear");
+        copy_tree(&snapshot.copy, storage);
+
+        let cell = MatrixCell {
+            jobs_file: storage.join(JOBS_FILENAME),
+            watch: watch.clone(),
+            offline: offline.clone(),
+            staging: staging.clone(),
+            download: work_dir.join("01 - One.flac"),
+            full: sha(&full),
+            drive,
+            home_is_watch: !(legacy && stop_at == "before the record"),
+        };
+        let kept = cell.follow(kind, storage);
+        for dir in [&watch, &offline] {
+            if dir.exists() {
+                set_mode(dir, 0o755);
+            }
+        }
+        kept
+    }
+
+    /// The placement matrix. A placement (a restart's recovery, or a dismissal) stops at each of
+    /// its steps; the next start meets the plan's import folder in each state; later the drive is
+    /// back. After every start and dismissal:
+    /// (I1) a temp folder in an import folder has its record on the job list;
+    /// (I2) nothing lands outside the plan's import folder: nothing in the fallback folder, nothing
+    /// in an empty mount, and no folder made where an offline drive was;
+    /// (I3) until the track is placed, the job, its plan and its download stay;
+    /// (I4) once the drive is back, the track is placed once and no part copy is left.
+    /// A plan saved before plans named their import folder (`legacy`) places into the folder of
+    /// the start that recovers it. If the stop came before that folder was saved, the next start,
+    /// with the drive offline, falls back and places there.
+    #[tokio::test]
+    async fn a_placement_that_stops_at_any_step_keeps_the_placement_rules_in_every_state_of_the_drive()
+     {
+        let mut drives = vec!["up", "offline", "empty mount"];
+        if can_lock() {
+            drives.push("unreadable");
+        }
+        drives.push("legacy");
+        let mut failed = Vec::new();
+        let mut table = format!("{:<10}{:<22}", "placement", "stop");
+        for drive in &drives {
+            table += &format!("{drive:<12}");
+        }
+        for kind in ["restart", "dismissal"] {
+            for stop_at in STOPS {
+                table += &format!("\n{kind:<10}{stop_at:<22}");
+                for drive in &drives {
+                    match placement_cell(kind, stop_at, drive) {
+                        Ok(()) => table += &format!("{:<12}", "pass"),
+                        Err(broken) => {
+                            table += &format!("{:<12}", "FAIL");
+                            failed.push(format!("{kind} / {stop_at} / {drive}: {broken}"));
+                        }
+                    }
+                }
+            }
+        }
+        eprintln!("{table}");
+        assert!(
+            failed.is_empty(),
+            "every cell keeps the rules:\n{}",
+            failed.join("\n")
+        );
     }
 
     /// A restart while the drive of the plan's import folder is offline or read-only keeps the
