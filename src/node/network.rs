@@ -2081,6 +2081,12 @@ impl Network {
         }
     }
 
+    /// Whether a hold keeps `topic` joined on the LAN.
+    #[cfg(test)]
+    pub(crate) fn lan_holds(&self, topic: [u8; 32]) -> bool {
+        lock(&self.lan_topics).values().any(|held| held == &topic)
+    }
+
     /// `leaveLanTopic(id)`: drops one hold on a LAN-only topic; the LAN leaves it once its last
     /// hold goes.
     pub fn release_lan_topic(&self, id: &str) {

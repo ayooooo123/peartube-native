@@ -35,8 +35,8 @@ use peartube_native::mnemonic::{derive_identity, generate_recovery_phrase};
 use peartube_native::node::Node;
 use peartube_native::node::account::AccountState;
 use peartube_native::node::api::{
-    ApiServer as _, Entry, MigrateOptions, OpenUri, PairAcceptOptions, PairLinkCheck,
-    PairStartOptions, PairStatus, PutMeta, SearchOptions, SourceSpec, VerifyLink,
+    ApiServer as _, Entry, MigrateOptions, OpenUri, PairAcceptOptions, PairJoinOptions,
+    PairLinkCheck, PairStartOptions, PairStatus, PutMeta, SearchOptions, SourceSpec, VerifyLink,
 };
 use peartube_native::node::core::{CoreNode, NodeSource, create_node};
 use peartube_native::node::meta_helpers::parse_hex32;
@@ -45,7 +45,7 @@ use peartube_native::pairing::{
     PAIR_CANDIDATE_MAX_CIPHERTEXT_BYTES, PAIR_CANDIDATE_MAX_NAME_BYTES, PAIR_DEFAULT_TTL_MS,
     PairCandidateAck, PairKeys, compute_pair_candidate_ack_mac, compute_pair_candidate_offer_mac,
     compute_pair_nonce_commit, compute_pair_request_mac, compute_pair_sas_code,
-    create_pair_candidate_invite, derive_pair_candidate_keys, derive_pair_keys,
+    create_pair_candidate_invite, create_pair_invite, derive_pair_candidate_keys, derive_pair_keys,
     derive_pair_session_key, encrypt_pair_payload, parse_pair_candidate_invite,
 };
 use peartube_native::peer_commands::PeerCommands;
@@ -956,6 +956,93 @@ async fn a_deny_or_a_cancel_ends_the_session_without_a_seed() {
 
     tv.close().await.expect("close TV");
     phone.close().await.expect("close phone");
+}
+
+/// Two `pairJoin` attempts side by side (a retry with another code while the first still
+/// waits): the one that fails clears only its own state. It cleared the verification code of the
+/// attempt still waiting for the owner, so the joining device showed none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_join_keeps_the_code_of_the_join_beside_it() {
+    let udx = libudx::UdxRuntime::new().expect("udx");
+    let bootstrap = testnet(&udx).await;
+    let owner_dir = tempfile::tempdir().expect("owner dir");
+    let device_dir = tempfile::tempdir().expect("device dir");
+    let owner = seeded(owner_dir.path(), PHRASE_PHONE, &bootstrap).await;
+    let device = guest(device_dir.path(), &bootstrap).await;
+
+    let started = owner
+        .pair_start(PairStartOptions {
+            device_name: Some("Owner".to_owned()),
+            ..PairStartOptions::default()
+        })
+        .await
+        .expect("start");
+    let joining = tokio::spawn({
+        let (device, uri) = (Arc::clone(&device), started.uri.clone());
+        async move {
+            device
+                .pair_join(PairJoinOptions {
+                    uri,
+                    device_name: Some("New Device".to_owned()),
+                    timeout_ms: Some(60_000),
+                    apply_now: Some(false),
+                    ..PairJoinOptions::default()
+                })
+                .await
+        }
+    });
+    // The code the device shows and the request the owner holds, once they match. A request whose
+    // connection the swarm dropped goes again with a new code, which replaces both.
+    let shown_request = async || {
+        for _ in 0..100 {
+            let shown = device.pair_status().await.joining.map(|j| j.sas_code);
+            if let Some(request) = owner.pair_status().await.pending_request
+                && shown.as_deref() == Some(request.sas_code.as_str())
+            {
+                return Some(request);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        None
+    };
+    wait_for!(
+        "the owner to see the join's request",
+        owner.pair_status().await.pending_request
+    );
+    assert!(
+        shown_request().await.is_some(),
+        "the device shows no code of its request"
+    );
+
+    // An invite of a device that is nowhere: this join fails once it looked for it.
+    let nowhere = create_pair_invite(None, None, &"ab".repeat(32), "", 0);
+    let failed = within(
+        "the join of a device that is nowhere",
+        device.pair_join(PairJoinOptions {
+            uri: Some(nowhere.uri.clone()),
+            timeout_ms: Some(1_000),
+            ..PairJoinOptions::default()
+        }),
+    )
+    .await;
+    assert!(failed.is_err(), "{failed:?}");
+    let request = shown_request().await;
+    assert!(
+        request.is_some(),
+        "the failed join cleared the code of the join still waiting"
+    );
+    let request = request.expect("the request the device shows");
+
+    owner
+        .pair_deny(&request.request_id, "denied")
+        .await
+        .expect("deny");
+    let denied = within("the denied join", joining).await.expect("join task");
+    assert!(denied.is_err(), "{denied:?}");
+    assert!(device.pair_status().await.joining.is_none());
+
+    device.close().await.expect("close device");
+    owner.close().await.expect("close owner");
 }
 
 /// The app's test 7b: a failed `verifyLink` after the switch puts the guest back as it was.
