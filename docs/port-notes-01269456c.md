@@ -17,11 +17,10 @@ note holds the rest. `PARITY.md` names the app PRs each Rust module absorbs.
 | A reclaim imports follows from `discover.json` and `discover.enc`. | It imports `discover.json` only. | The port keeps one plaintext `discover.json` and has no `discover.enc`. |
 | File-system errors carry Node's texts. | They carry the Rust `std::io::Error` texts. | Different runtimes. |
 | The mirror waits for a late library write on its promise. | It polls every 100 ms. | The late write is recorded in `MirrorFiles::landed_file`, which has no waiter. |
-| A Soulseek `placing` entry whose `from` is not text skips that one move. | It drops the whole entry. | The plan is parsed into typed moves. |
+| A Soulseek `placing` entry whose `from` is not text skips that one move; an `identity` that is not text is ignored. | It drops the whole entry. | The plan is parsed into typed moves. Neither engine writes such an entry. |
 | A durable Soulseek download that retries only logs in again (`ensureLoggedIn`, `src/providers/soulseek.js:1137`); it never resets the client. | From its second attempt on, a retry resets the client (`reset_client_if_idle`), and closes it only while it is still the client the download failed on. | A replacement client that a settings change opened stays open, so a search or browse on it does not end with `session-closed`. |
 | A Soulseek job list save takes its snapshot and writes the file in one synchronous turn (`saveJobs`, `src/providers/soulseek.js:735-771`). | A save lock covers each save from its snapshot to its write. | The Rust snapshot and the write run on different threads; without the lock an older snapshot could replace a newer placement plan on disk. |
 | A Soulseek placement checks for a cancel and places in the same tick (`src/mirror.js:759`), so a cancel cannot land between them. | The placement checks for a cancel and marks the import started under one job lock, before it writes anything; a later cancel finds the import started and leaves the job alone. | The Rust check and the writes run on different threads; without the lock a late cancel dropped the job from the saved list while its files still landed, with no plan for a restart to finish. |
-| A `placing` entry in the Soulseek jobs file has `from`, `to` and the other plan fields. | An entry may also carry `identity` (`"<dev>:<ino>"` of the download, kept by a rename and retaken after a copy across file systems); the field is left out when unknown and optional on read. A recovery that finds a file with that identity at `to` lists it, and the plan stays until the list write lands. | Storage-format addition, so a moved track whose list write failed (a full disk) is not kept for good. The app's engine ignores the field today; app #919 (pending) adds the same field and rule. |
 | `unchanged` falls back to the base name for a root file. | No base-name fallback. | Older than this range. |
 | `listProviderJobs(names)` takes an optional filter. | `list_provider_jobs()` keeps its signature; the filtered form is `list_provider_jobs_of(names)`. | The relay's callers stay unchanged. |
 | Diagnostics report the Bare runtime and version, and format log arguments with `formatArgs`. | They report the Rust engine's runtime and version, and log the text of each event. | No JS runtime. |
@@ -75,3 +74,7 @@ note holds the rest. `PARITY.md` names the app PRs each Rust module absorbs.
   (`916c5f679`: the read loop races its stop once, not each write; the port keeps the per-write race, with the same
   result) and `src/providers/soulseek.js` (`879c771ea`: each moved file goes on the list of mirrored files as it
   lands, ported as `providers::soulseek`). `check.mjs` at that commit: 15 of 15 match.
+- 2026-12-17: `JS_REF` is app `0b35f5708` (app PR #919 head). Its contract change is the optional `identity` of a
+  Soulseek `placing` entry (`src/providers/soulseek.js` `fileIdentity`). The port writes the same bytes: `dev:ino` in
+  decimal from `lstat`, left out off Unix, for anything but a plain file, and when either number is past 2^53 − 1,
+  which the port now checks as well (`identity_of`). `check.mjs` at that commit: 15 of 15 match.

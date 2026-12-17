@@ -161,8 +161,18 @@ struct Placing {
 fn file_identity(path: &Path) -> Option<String> {
     use std::os::unix::fs::MetadataExt;
     let meta = std::fs::symlink_metadata(path).ok()?;
-    meta.is_file()
-        .then(|| format!("{}:{}", meta.dev(), meta.ino()))
+    if !meta.is_file() {
+        return None;
+    }
+    identity_of(meta.dev(), meta.ino())
+}
+
+/// `dev:ino` in decimal, `None` past `Number.MAX_SAFE_INTEGER`: the app's stat cannot hold such a
+/// number exactly and writes no identity for it (`fileIdentity`, `src/providers/soulseek.js`).
+#[cfg(unix)]
+fn identity_of(dev: u64, ino: u64) -> Option<String> {
+    const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
+    (dev <= MAX_SAFE_INTEGER && ino <= MAX_SAFE_INTEGER).then(|| format!("{dev}:{ino}"))
 }
 
 /// No identity off Unix: a recovery then lists only the files that it moves itself.
@@ -5231,6 +5241,18 @@ mod tests {
     use crate::acquire::OsRandom;
     use crate::providers::soulseek::client::{ClientFuture, ClientSetup, ClientState};
     use crate::providers::soulseek::rank::PeerFile;
+
+    #[cfg(unix)]
+    #[test]
+    fn an_identity_past_the_apps_safe_integers_is_left_out() {
+        let max = (1u64 << 53) - 1;
+        assert_eq!(
+            identity_of(66306, max).as_deref(),
+            Some("66306:9007199254740991")
+        );
+        assert_eq!(identity_of(66306, max + 1), None);
+        assert_eq!(identity_of(max + 1, 12), None);
+    }
 
     struct FlakySessionClient {
         attempts: Arc<AtomicU32>,

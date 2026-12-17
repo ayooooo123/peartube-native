@@ -1,7 +1,7 @@
 {
   "meta": {
     "source": "fixtures/gen/gen.mjs from the PEARTUBE_APP checkout",
-    "commit": "879c771ea38240e19e33744105e7a27dabaf5f50",
+    "commit": "0b35f5708c842d0899e2ba1d504608abc1890e06",
     "node": "v24.18.0",
     "hypercore": "github:ayooooo123/hypercore#7d69eaf3e3a4350cf0fd84e2b2983e498fced7e7",
     "hypercoreCrypto": "^3.7.0",
