@@ -59,7 +59,9 @@ which waits for `serial.idle()`, and then runs outside `serial`. JS runs the par
 side, and only a lock of the module orders them. The port runs `vaultSetup` and `vaultUnlock` in the loop as well;
 that is a native choice for the vault-keys row in `PARITY.md` (the port locks the vault at a suspend), not a `serial`
 rule of `worker.js`. The backends go on to the next line once a call beside the loop has run up to its first wait
-(`backend::answer_or_start`), and a tokio lock it waits for is granted in request order. Before this, a call beside
+(`backend::answer_or_start`), and a tokio lock it waits for is granted in request order. A call that ends without
+waiting is answered before the next line, so two such calls sent in one write answer in request order, as the app
+answers the `status` and `search` of `tests/ipc.rs` (`worker_matches_worker_js_line_for_line`). Before this, a call beside
 the loop ran on another thread with no order against the next line.
 
 "First part" below is the part before the first wait. "Both side by side" marks a pair neither engine orders.
