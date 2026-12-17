@@ -291,9 +291,6 @@ pub struct MetaStore {
     /// Removals still closing, by key. Taken under `sources`, as the source goes, so an add of
     /// the key that finds no source finds the gate.
     removing: CleanupGates,
-    /// Lets a test hold a removal at the start of its close.
-    #[cfg(test)]
-    close_hold: tokio::sync::Mutex<()>,
     shard_pool: Mutex<ShardPool>,
     peer_mesh: OnceLock<Arc<MetaPeerMesh>>,
     conn_unsub: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
@@ -333,8 +330,6 @@ impl MetaStore {
             source_order: Mutex::new(Vec::new()),
             sources: Mutex::new(HashMap::new()),
             removing: CleanupGates::default(),
-            #[cfg(test)]
-            close_hold: tokio::sync::Mutex::new(()),
             shard_pool: Mutex::new(ShardPool::new()),
             peer_mesh: OnceLock::new(),
             conn_unsub: Mutex::new(None),
@@ -875,8 +870,9 @@ impl MetaStore {
     }
 
     async fn close_source_record(&self, src: &MetaSource) {
+        // Let the resubscribe test pause here with the old wakeup still registered.
         #[cfg(test)]
-        drop(self.close_hold.lock().await);
+        tokio::task::yield_now().await;
         src.closed.store(true, Ordering::Release);
         let scope_id = format!("meta:{}", src.key);
         let disc = hypercore::crypto::discovery_key(&src.bee.key);
@@ -2144,9 +2140,8 @@ mod tests {
     /// An add of a metadata channel sent while its removal still closes waits for that close.
     /// Side by side, the add opened the channel and registered its scope, and the close then
     /// unregistered it, so the channel subscribed again replicated nothing until a restart.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[tokio::test]
     async fn a_resubscribe_waits_for_the_removal_in_flight() {
-        const LONG: Duration = Duration::from_secs(20);
         let dir = tempfile::tempdir().expect("tempdir");
         let node = create_node(json!({
             "storage": dir.path(), "bootstrap": ["127.0.0.1:9"], "worklet": false
@@ -2165,35 +2160,23 @@ mod tests {
         };
         assert!(scoped(&meta), "the channel's scope is registered");
 
-        let hold = meta.close_hold.lock().await;
-        let removing = tokio::spawn({
-            let (meta, key) = (Arc::clone(&meta), key.clone());
-            async move { meta.remove_source(&key).await }
-        });
-        tokio::time::timeout(LONG, async {
-            while meta.require_source(&key).is_ok() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("the removal takes the source");
-        let adding = tokio::spawn({
-            let (meta, key) = (Arc::clone(&meta), key.clone());
-            async move { meta.add_source(&key, None).await }
-        });
-        // An add that does not wait opens the channel here.
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        drop(hold);
-        let removed = tokio::time::timeout(LONG, removing)
-            .await
-            .expect("the removal ends")
-            .expect("the removal task");
-        assert_eq!(removed, Ok(true));
-        tokio::time::timeout(LONG, adding)
-            .await
-            .expect("the add ends")
-            .expect("the add task")
-            .expect("the add");
+        let mut removing = std::pin::pin!(meta.remove_source(&key));
+        assert!(futures_util::poll!(&mut removing).is_pending());
+        assert!(meta.require_source(&key).is_err());
+
+        // No background task runs between these polls. Opening takes the scope's wakeup
+        // before its first await; it must not acquire the one about to be destroyed.
+        let wakeup = meta.deps.replication.wakeup_for(&scope);
+        let holders = Arc::strong_count(&wakeup);
+        let mut adding = std::pin::pin!(meta.add_source(&key, None));
+        assert!(futures_util::poll!(&mut adding).is_pending());
+        assert_eq!(
+            Arc::strong_count(&wakeup),
+            holders,
+            "the new subscription acquired the retiring wakeup"
+        );
+        assert_eq!(removing.await, Ok(true));
+        adding.await.expect("the add");
         assert!(
             scoped(&meta),
             "the removal unregistered the channel subscribed again"
