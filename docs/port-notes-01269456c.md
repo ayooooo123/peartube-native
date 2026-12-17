@@ -57,3 +57,8 @@ note holds the rest. `PARITY.md` names the app PRs each Rust module absorbs.
 - 2026-12-16: `JS_REF` is app `836f18c79` (app PR #917 on app main `cb4364688`). Its contract changes are
   `src/traffic.js` (app #916, ported in native #134) and `src/peer-commands.js` `settings.update`, whose reply
   `peer_commands` already matched. `check.mjs` at that commit: 15 of 15 match.
+- 2026-12-16: `JS_REF` is app `7748c8c4c` (app PR #918, on top of app #917 `88261c6f9`). Its contract changes are
+  `src/providers/soulseek.js` (a closed client ends its pending calls with `reason: 'session-closed'`, ported as
+  `providers::soulseek`) and `src/node/migrate.js` (a marker is trusted only with `unmigrated: 0`, ported as
+  `node/migrate`); the `settings.update` reply of app #917 is unchanged since `836f18c79`. `check.mjs` at that
+  commit: 15 of 15 match.
