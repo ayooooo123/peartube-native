@@ -1020,7 +1020,17 @@ impl Provider {
             Ok(root) => root,
             Err(error) => return Some(error),
         };
-        let part_dir = match self.record_part_dir(job, &root, None) {
+        // A plan from before plans named their import folder takes the one it places into, in the
+        // same save as the record of the temp folder: a later start that falls back to another
+        // folder (the drive is offline) still looks for the temp folder, and places, there.
+        let named = plan_root(&placing).is_some();
+        if !named {
+            let saved_root = root.to_string_lossy().into_owned();
+            for p in &mut placing {
+                p.root = Some(saved_root.clone());
+            }
+        }
+        let part_dir = match self.record_part_dir(job, &root, (!named).then(|| placing.clone())) {
             Ok(part_dir) => part_dir,
             Err(error) => return Some(error),
         };
@@ -4374,27 +4384,33 @@ mod placing_retention_tests {
         second.stop();
     }
 
-    /// A track that moved while the list write after it failed (a full disk) stays the mirror's:
-    /// the restart finds it at its planned name by the identity in the plan and lists it, so a
-    /// removal can delete it.
-    #[cfg(unix)]
+    /// A track that moved while the list write after it failed stays the mirror's: the restart
+    /// finds it at its planned name by the identity in the plan and lists it, so a removal can
+    /// delete it. Off Unix a file has no identity ([`file_identity`]): the restart cannot tell the
+    /// moved track from another file at its name, so it leaves that file unlisted and lists only
+    /// the track that it moves itself.
     #[tokio::test]
     async fn a_track_whose_list_write_failed_after_its_move_is_listed_by_the_restart() {
-        use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir().expect("tempdir");
         let storage = root.path();
         let (one, two) = (track(74), track(75));
         let served = served(&[("One.flac", &[&one]), ("Two.flac", &[&two])]);
         let moved: Arc<Mutex<Vec<PathBuf>>> = Arc::default();
-        // The first move lands; then the album folder takes no new file, as on a full disk, so
-        // the list write after the move fails.
+        // The first move lands; then a folder takes the name of the list, so the list write after
+        // the move fails.
         let full_after_move: MoveFile = Arc::new({
             let moved = moved.clone();
             move |from, to, _part_dir| {
                 std::fs::rename(from, to)?;
                 moved.lock().expect("moved").push(to.to_path_buf());
-                let dir = to.parent().expect("album folder");
-                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555))
+                let list = to.parent().expect("album folder").join(MIRRORED_LIST);
+                match std::fs::remove_file(&list) {
+                    Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                        return Err(error);
+                    }
+                    _ => {}
+                }
+                std::fs::create_dir_all(list.join("taken"))
             }
         });
         let first = plugin(storage, &Arc::default(), &served, full_after_move);
@@ -4405,8 +4421,10 @@ mod placing_retention_tests {
             .and_then(|path| path.parent())
             .expect("a track moved")
             .to_path_buf();
-        std::fs::set_permissions(&album_dir, std::fs::Permissions::from_mode(0o755))
-            .expect("the folder takes files again");
+        // The folder goes, and the list's write block with it: the list can be written again.
+        let list = album_dir.join(MIRRORED_LIST);
+        std::fs::remove_dir_all(&list).expect("the folder at the list goes");
+        crate::external::store::clear_state_file_block(&list);
         assert_eq!(placed.len(), 1, "one track moved");
         result.expect_err("the list write failed");
         assert!(
@@ -4420,8 +4438,22 @@ mod placing_retention_tests {
             .into_iter()
             .filter(|name| name.ends_with(".flac"))
             .collect();
-        assert_eq!(tracks.len(), 2, "the restart moved the second track");
-        assert_eq!(listed(&album_dir), tracks, "every track is on the list");
+        assert_eq!(
+            tracks,
+            ["One.flac", "Two.flac"],
+            "the restart moved the second track"
+        );
+        let expected: &[&str] = if cfg!(unix) {
+            &["One.flac", "Two.flac"]
+        } else {
+            &["Two.flac"]
+        };
+        assert_eq!(
+            listed(&album_dir),
+            expected,
+            "the moved track is listed where it has an identity, and the track the restart moved \
+             is listed"
+        );
         second.stop();
     }
 
@@ -4958,6 +4990,113 @@ mod placing_retention_tests {
         );
         assert_eq!(part_dirs(&staging), Vec::<String>::new());
         assert_eq!(saved_jobs(storage)[0].get("partDir"), None);
+    }
+
+    /// A plan from before plans named their import folder takes the one that its recovery places
+    /// into, saved with the record of the temp folder: a later start that falls back to another
+    /// folder while the drive is offline keeps both, and once the drive is back a start removes
+    /// the part copy and places the file there.
+    #[tokio::test]
+    async fn a_recovery_of_a_plan_without_its_import_folder_saves_that_folder_with_its_temp_folder()
+    {
+        let root = tempfile::tempdir().expect("tempdir");
+        let storage = root.path();
+        let watch = storage.join("watch");
+        let offline = storage.join("watch-offline");
+        let jobs_file = storage.join(JOBS_FILENAME);
+        let full = track(87);
+        std::fs::create_dir_all(&watch).expect("watch");
+        std::fs::write(watch.join("library.txt"), "the library").expect("library");
+        let (entry, work_dir) = job_fixture(
+            storage,
+            "legacy",
+            "failed",
+            0,
+            &[("01 - One.flac", &full)],
+            &[("01 - One.flac", "Artist/Album/01 - One.flac")],
+            None,
+        );
+        write_jobs(storage, &[&entry]);
+        // The process stops while it copies: the job list and the temp folder stay as they are at
+        // that moment.
+        let stop: Arc<Mutex<Option<(PathBuf, String)>>> = Arc::default();
+        let stopping: MoveFile = Arc::new({
+            let (stop, jobs_file, half) = (stop.clone(), jobs_file.clone(), full[..10].to_vec());
+            move |_from, _to, part_dir| {
+                std::fs::write(part_dir.join(PART_FILE), &half)?;
+                let jobs = std::fs::read_to_string(&jobs_file)?;
+                *stop.lock().expect("stop") = Some((part_dir.to_path_buf(), jobs));
+                Err(std::io::Error::other("the process stopped"))
+            }
+        });
+        let mut options = Options::new(
+            storage.to_string_lossy(),
+            Some(Arc::new(ServingBackend(served(&[])))),
+            Arc::new(OsRandom),
+            Arc::new(|| NOW),
+        );
+        options.user = "tester".into();
+        options.pass = "secret".into();
+        options.durable = true;
+        options.staging_root = Some(watch.to_string_lossy().into_owned());
+        options.move_file = stopping;
+        Provider::new(options).stop();
+        let (part, jobs) = stop
+            .lock()
+            .expect("stop")
+            .clone()
+            .expect("the recovery copied");
+        let saved: Value = serde_json::from_str(&jobs).expect("json");
+        let saved = &saved["jobs"][0];
+        assert_eq!(
+            saved["placing"][0]["root"].as_str(),
+            Some(resolve(&watch).to_string_lossy().as_ref()),
+            "the plan names the folder it places into"
+        );
+        assert_eq!(
+            saved["partDir"]["dir"].as_str(),
+            Some(part.to_string_lossy().as_ref()),
+            "the temp folder was on the job list before the copy"
+        );
+        std::fs::write(&jobs_file, &jobs).expect("jobs file");
+        std::fs::create_dir_all(&part).expect("temp folder");
+        std::fs::write(
+            part.join(PART_OWNER),
+            saved["partDir"]["token"].as_str().expect("token"),
+        )
+        .expect("owner");
+        std::fs::write(part.join(PART_FILE), &full[..10]).expect("part copy");
+
+        // The drive is offline: the start falls back to the storage's own folder.
+        std::fs::rename(&watch, &offline).expect("offline");
+        plain(storage).stop();
+        let waiting = &saved_jobs(storage)[0];
+        assert_eq!(
+            waiting["partDir"], saved["partDir"],
+            "the record of the temp folder stays"
+        );
+        assert!(waiting["placing"].is_array(), "the plan stays");
+        assert_eq!(
+            sha_at(&work_dir.join("01 - One.flac")),
+            sha(&full),
+            "the download stays"
+        );
+        assert!(
+            !storage.join("staging/Artist").exists(),
+            "nothing went to the fallback folder"
+        );
+
+        // The drive is back; the start still falls back, and the plan's own folder is used.
+        std::fs::rename(&offline, &watch).expect("back");
+        plain(storage).stop();
+        assert!(!part.exists(), "the temp folder and its copy are gone");
+        assert_eq!(
+            sha_at(&watch.join("Artist/Album/01 - One.flac")),
+            sha(&full)
+        );
+        let placed = &saved_jobs(storage)[0];
+        assert_eq!(placed.get("partDir"), None);
+        assert_eq!(placed.get("placing"), None);
     }
 
     /// A restart while the drive of the plan's import folder is offline or read-only keeps the
