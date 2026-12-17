@@ -149,6 +149,26 @@ struct Placing {
     to: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sidecar: Option<String>,
+    /// The download's [`file_identity`]: once `from` is gone, a file at `to` with this identity
+    /// is this download, so a recovery can still put it on the list of mirrored files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    identity: Option<String>,
+}
+
+/// A file's identity on disk (`dev:ino`), `None` for anything but a plain file. A rename keeps it:
+/// a placement that finds it at the planned name knows that the file there is its download.
+#[cfg(unix)]
+fn file_identity(path: &Path) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    meta.is_file()
+        .then(|| format!("{}:{}", meta.dev(), meta.ino()))
+}
+
+/// No identity off Unix: a recovery then lists only the files that it moves itself.
+#[cfg(not(unix))]
+fn file_identity(_path: &Path) -> Option<String> {
+    None
 }
 
 /// A placement's temp folder and the token in its `owner` file.
@@ -247,9 +267,8 @@ impl Placer<'_> {
 
     /// Moves one saved download `src` to its `planned` name, or to a free name ([`free_path`]) when
     /// a file or a sidecar in the folder, or a path in `reserved`, takes that name in any case or
-    /// Unicode form. Returns where it went; `None` when `src` is gone: nothing then shows which file
-    /// at the planned name is this download, so no file there is marked as mirrored or gets a
-    /// sidecar.
+    /// Unicode form. Returns where it went; `None` when `src` is gone: then only the plan's
+    /// identity ([`file_identity`]) shows which file at the planned name is this download.
     fn place_saved(
         &self,
         src: &Path,
@@ -308,11 +327,25 @@ impl Placer<'_> {
                     Path::new(&part_dir.dir),
                 )
                 .and_then(|dst| {
-                    let Some(dst) = dst else { return Ok(()) };
-                    reserved[i] = dst.clone();
-                    if let Ok(rel) = dst.strip_prefix(&root) {
-                        p.to = rel.to_string_lossy().into_owned();
-                    }
+                    let dst = match dst {
+                        Some(dst) => {
+                            reserved[i] = dst.clone();
+                            if let Ok(rel) = dst.strip_prefix(&root) {
+                                p.to = rel.to_string_lossy().into_owned();
+                            }
+                            // A copy across file systems is a new file: a list write that fails
+                            // below keeps the proof of which file at `to` is this download.
+                            p.identity = file_identity(&dst);
+                            dst
+                        }
+                        // The download moved before the stop, and the list write after it may not
+                        // have landed: the file at the planned name is this download only when it
+                        // has the identity in the plan.
+                        None if p.identity.is_some() && file_identity(&planned) == p.identity => {
+                            planned
+                        }
+                        None => return Ok(()),
+                    };
                     let mut sidecar = dst.clone().into_os_string();
                     sidecar.push(".json");
                     if let Some(text) = &p.sidecar
@@ -1864,6 +1897,7 @@ impl Provider {
                             .to_string_lossy()
                             .into_owned(),
                         sidecar: sidecar.clone(),
+                        identity: file_identity(tmp_path),
                     })
                     .collect();
                 job.record.lock().expect("soulseek job").placing = Some(plan);
@@ -1889,30 +1923,41 @@ impl Provider {
                     });
                 }
                 let mut names = placed.lock().expect("placed names");
-                let moved =
-                    downloaded
-                        .iter()
-                        .zip(&dests)
-                        .try_for_each(|((_, tmp_path, _), dest)| {
-                            let dest_name = dest
-                                .file_name()
-                                .map(|name| name.to_string_lossy().into_owned())
-                                .unwrap_or_default();
-                            if !names.contains(&dest_name) {
-                                names.push(dest_name.clone());
-                            }
-                            (provider.0.move_file)(tmp_path, dest, Path::new(&part_dir.dir))?;
-                            // Each file goes on the list once it is in the folder: when a later
-                            // move fails, the recovery skips this file (its download is gone), so
-                            // only the list shows that removal may delete it.
-                            note_mirrored(&album_dir, std::slice::from_ref(&dest_name))?;
-                            if let Some(sidecar) = &sidecar {
-                                let mut path = dest.clone().into_os_string();
-                                path.push(".json");
-                                std::fs::write(path, sidecar)?;
-                            }
-                            Ok(())
-                        });
+                let moved = downloaded.iter().zip(&dests).enumerate().try_for_each(
+                    |(i, ((_, tmp_path, _), dest))| {
+                        let dest_name = dest
+                            .file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        if !names.contains(&dest_name) {
+                            names.push(dest_name.clone());
+                        }
+                        (provider.0.move_file)(tmp_path, dest, Path::new(&part_dir.dir))?;
+                        // A copy across file systems is a new file: the plan takes its identity,
+                        // so a list write that fails below leaves the proof of which file at
+                        // `to` is this download (the failed job's save writes the plan).
+                        if let Some(planned) = job
+                            .record
+                            .lock()
+                            .expect("soulseek job")
+                            .placing
+                            .as_mut()
+                            .and_then(|plan| plan.get_mut(i))
+                        {
+                            planned.identity = file_identity(dest);
+                        }
+                        // Each file goes on the list once it is in the folder: when a later move
+                        // fails, the recovery skips this file (its download is gone), so only the
+                        // list, or the identity in the plan, shows that removal may delete it.
+                        note_mirrored(&album_dir, std::slice::from_ref(&dest_name))?;
+                        if let Some(sidecar) = &sidecar {
+                            let mut path = dest.clone().into_os_string();
+                            path.push(".json");
+                            std::fs::write(path, sidecar)?;
+                        }
+                        Ok(())
+                    },
+                );
                 provider.placer().remove_part_dir(Some(&part_dir));
                 job.record.lock().expect("soulseek job").part_dir = None;
                 moved.map_err(io)?;
@@ -4100,6 +4145,57 @@ mod placing_retention_tests {
         second.stop();
     }
 
+    /// A track that moved while the list write after it failed (a full disk) stays the mirror's:
+    /// the restart finds it at its planned name by the identity in the plan and lists it, so a
+    /// removal can delete it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_track_whose_list_write_failed_after_its_move_is_listed_by_the_restart() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().expect("tempdir");
+        let storage = root.path();
+        let (one, two) = (track(74), track(75));
+        let served = served(&[("One.flac", &[&one]), ("Two.flac", &[&two])]);
+        let moved: Arc<Mutex<Vec<PathBuf>>> = Arc::default();
+        // The first move lands; then the album folder takes no new file, as on a full disk, so
+        // the list write after the move fails.
+        let full_after_move: MoveFile = Arc::new({
+            let moved = moved.clone();
+            move |from, to, _part_dir| {
+                std::fs::rename(from, to)?;
+                moved.lock().expect("moved").push(to.to_path_buf());
+                let dir = to.parent().expect("album folder");
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555))
+            }
+        });
+        let first = plugin(storage, &Arc::default(), &served, full_after_move);
+        let result = mirror_album(&first, &["One.flac", "Two.flac"]).await;
+        let placed = moved.lock().expect("moved").clone();
+        let album_dir = placed
+            .first()
+            .and_then(|path| path.parent())
+            .expect("a track moved")
+            .to_path_buf();
+        std::fs::set_permissions(&album_dir, std::fs::Permissions::from_mode(0o755))
+            .expect("the folder takes files again");
+        assert_eq!(placed.len(), 1, "one track moved");
+        result.expect_err("the list write failed");
+        assert!(
+            listed(&album_dir).is_empty(),
+            "the failed write listed nothing"
+        );
+        first.stop();
+
+        let second = plugin(storage, &Arc::default(), &served, rename_move());
+        let tracks: Vec<String> = names(&album_dir)
+            .into_iter()
+            .filter(|name| name.ends_with(".flac"))
+            .collect();
+        assert_eq!(tracks.len(), 2, "the restart moved the second track");
+        assert_eq!(listed(&album_dir), tracks, "every track is on the list");
+        second.stop();
+    }
+
     /// A cancel that lands after the host's last check, while the job still waits for the folder,
     /// wins: nothing is placed. A cancelled job is not saved, so a placement for it would have no
     /// plan to finish after a stop.
@@ -4193,6 +4289,7 @@ mod placing_retention_tests {
             from: "01 - One.flac".into(),
             to: "Artist/Album/01 - One.flac".into(),
             sidecar: None,
+            identity: None,
         }]);
         let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
         let newer = std::thread::spawn({
