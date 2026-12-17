@@ -402,7 +402,11 @@ mod jobs_file {
         let mut out = String::new();
         let mut rest = text.as_str();
         while !rest.is_empty() {
-            if let Some(id) = rest.get(..36).filter(|head| is_uuid_v4(head)) {
+            if let Some((id, tail)) = rest
+                .get(..36)
+                .filter(|head| is_uuid_v4(head))
+                .zip(rest.get(36..))
+            {
                 let n = match ids.iter().position(|seen| seen == id) {
                     Some(n) => n,
                     None => {
@@ -411,32 +415,38 @@ mod jobs_file {
                     }
                 };
                 out.push_str(&format!("<uuid-{}>", n + 1));
-                rest = &rest[36..];
+                rest = tail;
                 continue;
             }
             const PART: &str = ".slsk-part-";
-            if let Some(after) = rest.strip_prefix(PART)
-                && after.len() >= 6
-                && after.as_bytes()[..6].iter().all(u8::is_ascii_alphanumeric)
+            if let Some(tail) = rest
+                .strip_prefix(PART)
+                .filter(|after| {
+                    after
+                        .get(..6)
+                        .is_some_and(|name| name.bytes().all(|b| b.is_ascii_alphanumeric()))
+                })
+                .and_then(|after| after.get(6..))
             {
                 out.push_str(".slsk-part-<part>");
-                rest = &after[6..];
+                rest = tail;
                 continue;
             }
             const IDENTITY: &str = "\"identity\":\"";
-            if let Some(after) = rest.strip_prefix(IDENTITY)
-                && let Some(end) = after.find('"')
-                && after[..end]
+            if let Some((value, tail)) = rest
+                .strip_prefix(IDENTITY)
+                .and_then(|after| after.split_once('"'))
+                && value
                     .split_once(':')
                     .is_some_and(|(dev, ino)| all_digits(dev) && all_digits(ino))
             {
                 out.push_str("\"identity\":\"<identity>\"");
-                rest = &after[end + 1..];
+                rest = tail;
                 continue;
             }
-            let ch = rest.chars().next().expect("not empty");
-            out.push(ch);
-            rest = &rest[ch.len_utf8()..];
+            let mut chars = rest.chars();
+            out.extend(chars.next());
+            rest = chars.as_str();
         }
         out
     }
