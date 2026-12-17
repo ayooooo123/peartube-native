@@ -42,8 +42,6 @@ pub use crate::node::api::WorkerEvent as AppEvent;
 
 /// Longest a `suspend` waits before the peers are dropped.
 const MAX_LINGER_MS: u64 = 5_000;
-/// The answer to a vault unlock or setup that reaches the app after the host suspended it.
-const VAULT_SUSPENDED: &str = "The app is in the background: unlock the vault after it resumes";
 /// Bounded wall-clock teardown budget for shutdown across worker, backend, and FFI.
 pub(crate) const SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 /// The app's own close budget (`teardownMs`): 1 s inside the hosts' [`SHUTDOWN_TIMEOUT`] grace,
@@ -816,11 +814,14 @@ where
     /// suspension thread's number for this host suspend. Secret vault keys are zeroized
     /// immediately on suspend, before the linger window, even if media stays active.
     pub(crate) async fn suspend(&mut self, linger_ms: u64, generation: u64) {
-        if let Some(node) = self.node()
-            && node.vault_status().await.configured
-        {
-            let vault = node.lock_vault().await;
-            self.send(AppEvent::Vault { vault });
+        if let Some(node) = self.node() {
+            // Held before the lock: an unlock racing this suspend from another task either
+            // finishes first and is locked here, or is refused.
+            node.hold_vault_keys(true);
+            if node.vault_status().await.configured {
+                let vault = node.lock_vault().await;
+                self.send(AppEvent::Vault { vault });
+            }
         }
         let pending = self.suspending.take();
         self.cancel(pending);
@@ -835,6 +836,9 @@ where
         let pending = self.suspending.take();
         self.cancel(pending);
         self.set_suspended(false);
+        if let Some(node) = self.node() {
+            node.hold_vault_keys(false);
+        }
         if let Some(error) = store_error {
             self.fatal(error);
             return;
@@ -934,14 +938,12 @@ where
         self.shared.suspended.load(Ordering::Relaxed)
     }
 
-    /// [`Self::suspend`] locks the vault, and it stays locked until the host resumes: a request
-    /// that reaches the loop after the suspend (a call racing it on another channel) must not
-    /// put the secret keys back in memory while the app is in the background.
-    fn refuse_vault_keys_in_background(&self) -> Result<(), String> {
-        if self.suspending.is_some() || self.is_suspended() {
-            return Err(VAULT_SUSPENDED.to_owned());
-        }
-        Ok(())
+    /// [`Self::suspend`] locks the vault, and it stays locked until the host resumes: no request
+    /// (a call racing the suspend on another channel, the loopback HTTP API, a `start` with a
+    /// `vaultKey`) puts the secret keys back in memory while the app is in the background. The
+    /// node enforces it ([`Node::hold_vault_keys`]); a node attached meanwhile inherits it.
+    fn vault_keys_held(&self) -> bool {
+        self.suspending.is_some() || self.is_suspended()
     }
 
     fn set_suspended(&self, suspended: bool) {
@@ -1128,6 +1130,7 @@ where
     }
 
     async fn attach_node(&mut self, node: Arc<N>, owner: Owner) {
+        node.hold_vault_keys(self.vault_keys_held());
         self.set_node(Some(node.clone()));
         self.set_node_owner(Some(owner));
         let changes = self.changes.clone();
@@ -1356,7 +1359,7 @@ where
         let vault_key = request
             .and_then(|req| req.vault_key.as_deref())
             .map(str::trim)
-            .filter(|key| !key.is_empty())
+            .filter(|key| !key.is_empty() && !self.vault_keys_held())
             .map(str::to_owned);
         if let Some(settings) = clean_settings {
             self.last_settings = Some(settings);
@@ -1627,8 +1630,14 @@ where
             request.keep_current_storage,
             self.current_storage_dir.as_deref(),
         )?;
-        let explicit_vault_key = request.vault_key.filter(|k| !k.is_empty());
-        let carry_vault_key = if explicit_vault_key.is_none() {
+        // A start in the background opens the node locked: its vault key waits for the resume,
+        // as an unlock does (`vault_keys_held`).
+        let keys_held = self.vault_keys_held();
+        let explicit_vault_key = request
+            .vault_key
+            .filter(|k| !k.is_empty())
+            .filter(|_| !keys_held);
+        let carry_vault_key = if explicit_vault_key.is_none() && !keys_held {
             if let Some(node) = self.node() {
                 if !node.vault_status().await.locked {
                     node.reopen_vault_key().await
@@ -2103,7 +2112,6 @@ where
 
     /// `vaultSetup`.
     pub async fn vault_setup(&mut self, params: Value) -> Result<VaultSetupResult, String> {
-        self.refuse_vault_keys_in_background()?;
         let node = self.current()?;
         let res = node.setup_vault(params).await?;
         self.send(AppEvent::Vault {
@@ -2115,7 +2123,6 @@ where
 
     /// `vaultUnlock`.
     pub async fn vault_unlock(&mut self, params: Value) -> Result<VaultUnlockResult, String> {
-        self.refuse_vault_keys_in_background()?;
         let node = self.current()?;
         let res = node.unlock_vault(params).await?;
         self.send(AppEvent::Vault {
@@ -3679,7 +3686,7 @@ mod suspend_tests {
         host.suspend(5_000);
         until(&host, |app| app.suspending.is_some());
         let (unlocked, locked) = unlock(&host);
-        assert_eq!(unlocked, Err(VAULT_SUSPENDED.to_owned()));
+        assert_eq!(unlocked, Err(crate::node::VAULT_KEYS_HELD.to_owned()));
         assert!(locked, "the vault stays locked while the app is suspended");
 
         host.resume();
@@ -3687,6 +3694,76 @@ mod suspend_tests {
         let (unlocked, locked) = unlock(&host);
         assert_eq!(unlocked, Ok(()));
         assert!(!locked, "the vault unlocks after the resume");
+        host.shutdown();
+    }
+
+    /// A `start` with the vault's key while the app is in the background opens the node locked;
+    /// the same key unlocks it once the app resumes.
+    #[test]
+    fn a_start_with_a_vault_key_after_a_suspend_leaves_the_vault_locked() {
+        /// Starts on `node_dir` and answers whether the vault is locked.
+        fn start(host: &Arc<AppHost>, node_dir: &str, vault_key: Option<String>) -> bool {
+            let node_dir = node_dir.to_owned();
+            done(&call(
+                host,
+                Box::new(move |app| {
+                    Box::pin(async move {
+                        app.start(StartRequest {
+                            storage_dir: Some(node_dir),
+                            settings: json!({ "lanDiscovery": false, "bootstrap": ["127.0.0.1:9"] }),
+                            vault_key,
+                            ..StartRequest::default()
+                        })
+                        .await?;
+                        Ok(app.vault_status().await?.locked)
+                    })
+                }),
+            ))
+            .expect("start")
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cast_dir = dir.path().join("cast");
+        std::fs::create_dir_all(&cast_dir).expect("create cast dir");
+        let node_dir = dir.path().join("node").display().to_string();
+        let host = Arc::new(AppHost::spawn(Some(cast_dir.display().to_string())).expect("spawn"));
+        start(&host, &node_dir, None);
+        let key = done(&call(
+            &host,
+            Box::new(|app| {
+                Box::pin(async move {
+                    app.vault_setup(json!({
+                        "slotKind": "passphrase",
+                        "slotLabel": "Test",
+                        "passphrase": "suspend-pass",
+                        "iterations": 10_000,
+                    }))
+                    .await?;
+                    let key = app
+                        .current()?
+                        .reopen_vault_key()
+                        .await
+                        .ok_or("an unlocked vault has a key")?;
+                    app.vault_lock().await?;
+                    Ok(key)
+                })
+            }),
+        ))
+        .expect("a vault key");
+
+        host.suspend(5_000);
+        until(&host, |app| app.suspending.is_some());
+        assert!(
+            start(&host, &node_dir, Some(key.clone())),
+            "a start in the background unlocked the vault"
+        );
+
+        host.resume();
+        until(&host, |app| app.suspending.is_none() && !app.is_suspended());
+        assert!(
+            !start(&host, &node_dir, Some(key)),
+            "the key unlocks the vault after the resume"
+        );
         host.shutdown();
     }
 

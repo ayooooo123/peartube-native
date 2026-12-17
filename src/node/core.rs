@@ -633,6 +633,9 @@ pub struct Shared {
     /// Bumped whenever `vault` becomes another vault or none (lock, unlock, seed switch).
     pub vault_generation: AtomicU64,
     pub vault_locked: AtomicBool,
+    /// [`Node::hold_vault_keys`]. Read under the `identity` lock, so an unlock either finishes
+    /// before the app's suspend locks the vault or sees the hold.
+    vault_keys_held: AtomicBool,
     pub founded_key: Mutex<String>,
     pub access_keys: Mutex<Map<String, Value>>,
     pub handle: ChannelHandle,
@@ -1628,6 +1631,7 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
         vault: Mutex::new(None),
         vault_generation: AtomicU64::new(0),
         vault_locked: AtomicBool::new(false),
+        vault_keys_held: AtomicBool::new(false),
         founded_key: Mutex::new(String::new()),
         access_keys: Mutex::new(Map::new()),
         handle: handle.clone(),
@@ -3783,6 +3787,9 @@ impl Node for CoreNode {
     async fn setup_vault(&self, opts: Value) -> Result<VaultSetupResult, String> {
         let res = {
             let mut guard = self.inner.identity.lock().await;
+            if self.inner.vault_keys_held.load(Ordering::Acquire) {
+                return Err(super::VAULT_KEYS_HELD.to_owned());
+            }
             let identity = guard.as_mut().expect("identity constructed");
             let res = identity.setup_vault(&opts).map_err(|e| e.to_string())?;
             self.inner.refresh_from(identity);
@@ -3807,6 +3814,9 @@ impl Node for CoreNode {
         }
         let res = {
             let mut guard = self.inner.identity.lock().await;
+            if self.inner.vault_keys_held.load(Ordering::Acquire) {
+                return Err(super::VAULT_KEYS_HELD.to_owned());
+            }
             let identity = guard.as_mut().expect("identity constructed");
             let res = identity.unlock_vault(&creds).map_err(|e| e.to_string())?;
             self.inner.refresh_from(identity);
@@ -3835,6 +3845,10 @@ impl Node for CoreNode {
             });
         }
         Ok(res)
+    }
+
+    fn hold_vault_keys(&self, held: bool) {
+        self.inner.vault_keys_held.store(held, Ordering::Release);
     }
 
     async fn lock_vault(&self) -> VaultStatus {
