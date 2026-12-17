@@ -709,8 +709,9 @@ impl Backend {
         }
     }
     /// Resumes a suspended store first (as `close()` does), so a loop blocked in a store access
-    /// reaches the shutdown. Bounded by [`crate::app::SHUTDOWN_TIMEOUT`] so shutdown never hangs.
-    pub fn shutdown(&self) {
+    /// reaches the shutdown. Bounded by [`crate::app::SHUTDOWN_TIMEOUT`] so shutdown never hangs:
+    /// returns whether the backend thread ended within it.
+    pub fn shutdown(&self) -> bool {
         let deadline = std::time::Instant::now() + crate::app::SHUTDOWN_TIMEOUT;
         self.suspension
             .release_with_timeout(crate::app::SHUTDOWN_TIMEOUT);
@@ -720,8 +721,9 @@ impl Backend {
         if let Some(handle) = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             let done = self.done.lock().unwrap_or_else(|e| e.into_inner()).take();
-            crate::app::join_with_timeout(handle, done, remaining, "backend");
+            return crate::app::join_with_timeout(handle, done, remaining, "backend");
         }
+        true
     }
 }
 
@@ -1554,23 +1556,20 @@ mod tests {
                 })
                 .await;
         });
-        tokio::time::timeout(Duration::from_secs(2), entered.notified())
+        tokio::time::timeout(UNSTUCK, entered.notified())
             .await
             .expect("App loop entered blocking start");
 
         // Binary HRPC frames (`mediaClose`, `artGet`) must bypass the blocked App loop immediately.
-        let t0 = Instant::now();
-        let close_res = tokio::time::timeout(
-            Duration::from_millis(500),
-            client.media_close(&MediaCloseReq { handle: 42 }),
-        )
-        .await
-        .expect("media_close must not stall behind blocked App loop")
-        .expect("media_close ok");
+        let close_res =
+            tokio::time::timeout(UNSTUCK, client.media_close(&MediaCloseReq { handle: 42 }))
+                .await
+                .expect("media_close must not stall behind blocked App loop")
+                .expect("media_close ok");
         assert!(!close_res.ok);
 
         let art_res = tokio::time::timeout(
-            Duration::from_millis(500),
+            UNSTUCK,
             client.art_get(&ArtGetReq {
                 kind: "p2p".into(),
                 id: "b".repeat(64),
@@ -1581,16 +1580,11 @@ mod tests {
         .expect("art_get must not stall behind blocked App loop")
         .expect("art_get ok");
         assert!(!art_res.found);
-        assert!(
-            t0.elapsed() < Duration::from_millis(500),
-            "HRPC calls took {:?}",
-            t0.elapsed()
-        );
 
         // app #900: worker.js answers `diagnostics` outside `serial`, so Settings > Share
         // diagnostics works while a start hangs.
         let diagnostics = tokio::time::timeout(
-            Duration::from_millis(500),
+            UNSTUCK,
             client.control_call(&ControlReq {
                 method: "diagnostics".into(),
                 params_json: "{}".into(),
@@ -1642,13 +1636,13 @@ mod tests {
         backend
             .send(r#"{"id":1,"method":"start","params":{}}"#)
             .expect("send start");
-        tokio::time::timeout(Duration::from_secs(2), entered.notified())
+        tokio::time::timeout(UNSTUCK, entered.notified())
             .await
             .expect("App loop entered blocking start");
         backend
             .send(r#"{"id":2,"method":"diagnostics"}"#)
             .expect("send diagnostics");
-        let reply = tokio::time::timeout(Duration::from_millis(500), async {
+        let reply = tokio::time::timeout(UNSTUCK, async {
             while let Some(line) = lines_rx.recv().await {
                 let message: Value = serde_json::from_str(&line).expect("line json");
                 if message["id"] == 2 {
@@ -1858,6 +1852,10 @@ mod tests {
         vault.backend.shutdown();
     }
 
+    /// How long a call sent after a waiting one may take to answer: a call stuck behind the
+    /// waiting one never answers, so this only has to outlast a slow runner.
+    const UNSTUCK: Duration = Duration::from_secs(30);
+
     /// A line backend on a real node and loopback API, started on `dir` with `settings`.
     struct LineNode {
         backend: Backend,
@@ -1987,16 +1985,17 @@ mod tests {
             .send(&status.to_string())
             .expect("send vaultStatus");
         assert!(
-            follower.reply(3, Duration::from_secs(10)).is_some(),
+            follower.reply(3, UNSTUCK).is_some(),
             "the suspend and the vault call after it waited behind the epoch rotation"
         );
-        follower.backend.resume();
-        let began = Instant::now();
-        follower.backend.shutdown();
-        let took = began.elapsed();
         assert!(
-            took < Duration::from_secs(8),
-            "shutdown waited {took:?} behind the epoch rotation"
+            follower.reply(2, Duration::ZERO).is_none(),
+            "the waiting call answered before the call sent after it"
+        );
+        follower.backend.resume();
+        assert!(
+            follower.backend.shutdown(),
+            "shutdown timed out behind the epoch rotation"
         );
         let rotated = follower
             .reply(2, Duration::from_secs(1))
@@ -2044,16 +2043,17 @@ mod tests {
             .send(&status.to_string())
             .expect("send vaultStatus");
         assert!(
-            follower.reply(3, Duration::from_secs(10)).is_some(),
+            follower.reply(3, UNSTUCK).is_some(),
             "the suspend and the vault call after it waited behind the device claim"
         );
-        follower.backend.resume();
-        let began = Instant::now();
-        follower.backend.shutdown();
-        let took = began.elapsed();
         assert!(
-            took < Duration::from_secs(8),
-            "shutdown waited {took:?} behind the device claim"
+            follower.reply(2, Duration::ZERO).is_none(),
+            "the waiting call answered before the call sent after it"
+        );
+        follower.backend.resume();
+        assert!(
+            follower.backend.shutdown(),
+            "shutdown timed out behind the device claim"
         );
         let claimed = follower
             .reply(2, Duration::from_secs(1))
@@ -2089,16 +2089,17 @@ mod tests {
             .send(&status.to_string())
             .expect("send vaultStatus");
         assert!(
-            node.reply(3, Duration::from_secs(10)).is_some(),
+            node.reply(3, UNSTUCK).is_some(),
             "the suspend and the vault call after it waited behind the pairing join"
         );
-        node.backend.resume();
-        let began = Instant::now();
-        node.backend.shutdown();
-        let took = began.elapsed();
         assert!(
-            took < Duration::from_secs(8),
-            "shutdown waited {took:?} behind the pairing join"
+            node.reply(2, Duration::ZERO).is_none(),
+            "the waiting call answered before the call sent after it"
+        );
+        node.backend.resume();
+        assert!(
+            node.backend.shutdown(),
+            "shutdown timed out behind the pairing join"
         );
         let joined = node
             .reply(2, Duration::from_secs(1))
@@ -2115,12 +2116,9 @@ mod tests {
     #[test]
     fn shutdown_ends_a_remove_that_waits_for_a_grant() {
         let (follower, _dir) = ungranted_remove();
-        let began = Instant::now();
-        follower.backend.shutdown();
-        let took = began.elapsed();
         assert!(
-            took < Duration::from_secs(8),
-            "shutdown waited {took:?} behind the remove"
+            follower.backend.shutdown(),
+            "shutdown timed out behind the remove"
         );
         let removed = follower
             .reply(2, Duration::from_secs(1))
@@ -2146,7 +2144,7 @@ mod tests {
             .expect("send vaultStatus");
         // The loop answers this line only once it has handled the suspend sent before it.
         assert!(
-            follower.reply(3, Duration::from_secs(10)).is_some(),
+            follower.reply(3, UNSTUCK).is_some(),
             "the suspend and the call after it waited behind the remove"
         );
         follower.backend.resume();

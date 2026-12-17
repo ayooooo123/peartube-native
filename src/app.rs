@@ -76,15 +76,16 @@ impl Drop for SignalOnDrop {
 }
 
 /// Waits up to `timeout` for a thread guarded by [`SignalOnDrop`] to finish before joining;
-/// logs a warning and detaches on timeout so shutdown never hangs indefinitely.
+/// logs a warning and detaches on timeout so shutdown never hangs indefinitely. Returns whether
+/// it joined the thread.
 pub(crate) fn join_with_timeout(
     handle: JoinHandle<()>,
     done: Option<std_mpsc::Receiver<()>>,
     timeout: std::time::Duration,
     label: &str,
-) {
+) -> bool {
     if handle.thread().id() == thread::current().id() {
-        return;
+        return false;
     }
     let finished = match done {
         Some(rx) => match rx.recv_timeout(timeout) {
@@ -110,6 +111,7 @@ pub(crate) fn join_with_timeout(
         );
     }
     crate::diagnostics::flush();
+    finished
 }
 /// Re-check the device's address on this cadence.
 const LAN_POLL_MS: u64 = 10_000;
@@ -5163,12 +5165,12 @@ mod suspend_tests {
             let _done = SignalOnDrop::new(tx);
         });
         let start = std::time::Instant::now();
-        join_with_timeout(
+        assert!(join_with_timeout(
             fast,
             Some(rx),
             std::time::Duration::from_secs(2),
             "test-fast",
-        );
+        ));
         assert!(start.elapsed() < std::time::Duration::from_secs(1));
 
         let (tx, rx) = std_mpsc::sync_channel(1);
@@ -5180,12 +5182,12 @@ mod suspend_tests {
                 .is_ok();
         });
         let start = std::time::Instant::now();
-        join_with_timeout(
+        assert!(!join_with_timeout(
             stalled,
             Some(rx),
             std::time::Duration::from_millis(50),
             "test-stalled",
-        );
+        ));
         assert!(
             start.elapsed() < std::time::Duration::from_secs(1),
             "timed join must return promptly when thread stalls"
