@@ -4,6 +4,7 @@
 //! a line can ask for is a typed [`App`] method; this module only decodes the params into the
 //! method's request and serializes its reply.
 
+use std::pin::Pin;
 use std::time::Duration;
 
 use serde::Serialize;
@@ -18,13 +19,25 @@ use crate::node::api::{
     ApiServer, CastFactory, Clock, LanFactory, NodeFactory, PairAcceptOptions, SourceSpec,
 };
 
-/// Handle one input line; answers with the response line when the input was a request.
+/// A write that runs beside the app loop and answers when it ends.
+pub(crate) type Pending = Pin<Box<dyn Future<Output = Result<Value, String>> + Send>>;
+
+/// A call as the loop runs it: answered there, or started there and answered beside it.
+pub(crate) enum Reply {
+    Ready(Result<Value, String>),
+    /// `worker.js` runs node writes outside `serial`: a remove from a device with no grant waits
+    /// for one with no limit (app #871) while suspend, resume and every other call go on. The
+    /// loop calls [`App::changed`] once it ends, the update the write's `notify` asks for.
+    Pending(Pending),
+}
+
+/// Handle one input line; answers with the request's id and reply when the input was a request.
 ///
-/// The host writes the events the app emitted, in order, ahead of this response.
+/// The host writes the events the app emitted, in order, ahead of a ready reply.
 pub(crate) async fn input<N, F, C, L, A, K>(
     app: &mut App<N, F, C, L, A, K>,
     line: &str,
-) -> Option<String>
+) -> Option<(Option<Value>, Reply)>
 where
     N: Node + 'static,
     F: NodeFactory<Node = N> + 'static,
@@ -43,8 +56,7 @@ where
             None
         }
         Incoming::Request { id, method, params } => {
-            let response = ipc::response(id, call(app, &method_name(&method), params).await);
-            Some(response)
+            Some((id, begin(app, &method_name(&method), params).await))
         }
     }
 }
@@ -70,8 +82,8 @@ pub(crate) fn diagnostics_request(line: &str) -> Option<Option<Value>> {
     }
 }
 
-/// `traced(method, fn)`: one call, with a log event when it fails or is still running after
-/// [`SLOW_CALL`]. Params are never logged: they carry seeds, vault keys and settings.
+/// One call, to its end: a pending write is awaited here, as a test drives an app.
+#[cfg(test)]
 pub(crate) async fn call<N, F, C, L, A, K>(
     app: &mut App<N, F, C, L, A, K>,
     method: &str,
@@ -85,8 +97,48 @@ where
     A: ApiServer<N> + 'static,
     K: CastFactory<N> + 'static,
 {
+    match begin(app, method, params).await {
+        Reply::Ready(reply) => reply,
+        Reply::Pending(write) => {
+            let reply = write.await;
+            app.changed();
+            reply
+        }
+    }
+}
+
+/// One call as the loop runs it. `remove` is the one worker method that writes the channel, so
+/// the one that can wait for a grant: it starts here and ends beside the loop.
+pub(crate) async fn begin<N, F, C, L, A, K>(
+    app: &mut App<N, F, C, L, A, K>,
+    method: &str,
+    params: Value,
+) -> Reply
+where
+    N: Node + 'static,
+    F: NodeFactory<Node = N> + 'static,
+    C: Clock + 'static,
+    L: LanFactory<N> + 'static,
+    A: ApiServer<N> + 'static,
+    K: CastFactory<N> + 'static,
+{
+    if method == "remove" {
+        let write = decode(params).map(|request| app.remove_entry(request));
+        return Reply::Pending(Box::pin(traced(method.to_owned(), async move {
+            value(write?.await)
+        })));
+    }
+    Reply::Ready(traced(method.to_owned(), dispatch(app, method, params)).await)
+}
+
+/// `traced(method, fn)`: one call, with a log event when it fails or is still running after
+/// [`SLOW_CALL`]. Params are never logged: they carry seeds, vault keys and settings.
+async fn traced(
+    method: String,
+    reply: impl Future<Output = Result<Value, String>>,
+) -> Result<Value, String> {
     let slow = {
-        let method = method.to_owned();
+        let method = method.clone();
         tokio::spawn(async move {
             tokio::time::sleep(SLOW_CALL).await;
             diagnostics::event(
@@ -97,7 +149,7 @@ where
             );
         })
     };
-    let reply = dispatch(app, method, params).await;
+    let reply = reply.await;
     slow.abort();
     if let Err(error) = &reply {
         diagnostics::event(
@@ -136,7 +188,6 @@ where
         "warm" => value(app.warm(decode(params)?).await),
         "addSource" => value(app.add_source(decode::<SourceSpec>(params)?).await),
         "removeSource" => value(app.remove_source(decode(params)?).await),
-        "remove" => value(app.remove_entry(decode(params)?).await),
         "identity" => value(app.identity(decode(params)?).await),
         "ensureVault" => value(app.ensure_vault().await),
         "vaultStatus" => value(app.vault_status().await),
