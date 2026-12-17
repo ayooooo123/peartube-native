@@ -82,6 +82,7 @@ the loop ran on another thread with no order against the next line.
 | `registerExternalLegacyDirs`, then `reclaimLegacyStorage` or `migrateLocalLibrary` | The remembered legacy folders | Reclaim and migration | Synchronous | Remembered in the loop, recovered beside it |
 | `addSource`, `openUri` of a channel, then `removeSource`, `focusSource`, `search` | The followed list | Every source call | `ensureSourceRecord` is synchronous; the open is not | The record is added in the first part |
 | `removeSource` against an open of the same channel in flight | The followed list, the channel's bee, topic and landing | The open | `removeSource` awaits `src.opening` (`src/node/sources.js:372-389`) | `remove` waits for the record's `opening` lock (this round; it did not wait, so the open joined the unfollowed channel's topic again: `an_unfollow_waits_for_the_open_in_flight`) |
+| `addSource` against a `removeSource` of the same channel still cleaning up | The channel's topic, wakeup and landing | The new follow | Both side by side: `addSource` makes a new record while the old one's `hibernateSource` and `leaveOverlayTopic` run, so the old cleanup leaves the topic the new follow joined (`src/node/sources.js:372-387`) | `add` waits for the unfollow's gate, which `remove` takes as the record goes and holds through the topic leave, which it now awaits (`a_refollow_waits_for_the_unfollow_in_flight`). The app gets the same wait in its fix branch. |
 | Two opens (`addSource`, `focusSource`, `search`, startup wakes) | The awake channels under the cap | The cap check | `withPoolLock`: one open at a time | `Sources::pool` (this round; both opens found room and the pool went over the cap: `channels_open_one_at_a_time_under_the_cap`) |
 | An open against the same channel going to sleep (a pool victim) | The channel's bee | The caller of the open | `wakeSource` awaits `src.closing` | The record's `closing` lock (this round; the open handed out the bee the sleep then closed: `a_wake_waits_for_the_sleep_in_flight`) |
 | `revokeWriter`, `renameWriter` | The writer roles | Each other | `inWriterOrder` (`src/index.js:491-492`) | `WriterOrder` |
@@ -95,6 +96,25 @@ the loop ran on another thread with no order against the next line.
 | `accountPut`, `accountDelete` | The account | Each other, `start` | The account's `serial` | `Account::lifecycle` |
 | Any call against a later `suspend`, `resume` or `close` | | | The first part lands first; the rest runs on, and the close ends it with the node | The first part lands first; the rest runs on, and a host shutdown answers `Node closed` 2 s after the close |
 | Any call against an earlier `init`, `start` or `receiverStart` | The node | Every call | `current()` waits for `serial.idle()` | The loop runs the step to its end before it reads the next line |
+
+## Topic join and leave after a rejoin
+
+Every topic or subscription that one path joins and another leaves, checked for a leave that lands after the same
+topic was joined again and undoes the new join. "Ordered" means the later join always reaches the swarm after the
+leave. peeroxide runs swarm commands in the order they were sent and does not count joins; a Hyperswarm
+`PeerDiscovery` counts its sessions, so in the app a stale `destroy()` ends only its own session.
+
+| Pair | App | Port before this round | Port now |
+| --- | --- | --- | --- |
+| Follow and unfollow (`channel:<key>`) | Race: a refollow during the unfollow's cleanup is undone (`src/node/sources.js:372-387`, `joinOverlayTopic` returns early while the old id is held) | Race: the same, and `leave_topic` spawned the leave, so its bookkeeping ran later still | Ordered: `add` waits for the unfollow's gate; `remove` awaits the leave (`a_refollow_waits_for_the_unfollow_in_flight`) |
+| Wake and sleep of one channel | Ordered: `leaveOverlayTopic` deletes the id synchronously, and `wakeSource` awaits `src.closing` | Race: the spawned leave could remove the id after a wake that waited for the sleep had joined (a join of a held id does nothing) | Ordered: `hibernate_with` awaits the leave under the record's `closing` lock; `wake` joins before it publishes the bee, so a sleep that takes the bee leaves after the join |
+| Metadata channel add and remove (`meta:<key>`) | Topic ordered: the leave's bookkeeping runs before the first `await`. The cleanup's `destroyWakeup(scopeId)` runs after `bee.close()`, so a re-add during it loses its wakeup | Topic ordered: `close_source_record` awaits `leave_overlay_topic` before its first other wait. `unregister_topic` and `unregister_scope` run after waits, so a re-add during the cleanup loses its replication scope | Unchanged. debt: a metadata channel added again while its removal still closes cores loses replication until restart (both engines) |
+| Watch link swarm eviction (`source-swarm:<key>`) | Ordered: the evicted id is deleted synchronously | Race: `join_ephemeral_source` spawns the evicted id's leave; a rejoin of that key before the task first runs joins nothing, and the leave then removes the topic and the list entry | Unchanged. debt: the window is the time to the spawned task's first poll and needs a concurrent open of the evicted watch link. `leave_source_swarm` has no caller |
+| Pairing session topics | Ordered: each `swarm.join` is its own session | Race: `TopicJoin::leave` sends its leave from a task; a session joining the same topic within that time loses it. Each invite has a fresh topic, so only a dialer retrying the same invite at once can hit it | Unchanged. debt: same window, dialer retry only |
+| Video and content bucket topics, blob swarm | Hyperswarm sessions | Ordered: every join and leave goes through the ordered topic worker (`TopicCommand`) under the content lock | Unchanged |
+| LAN topics (`lan_topics`, mDNS and isolated LAN DHT) | Counted by id | Ordered: synchronous joins and leaves, counted by id | Unchanged |
+| Private overlay sources (`joinSource`, `leaveSource`) | Ordered: the id is deleted synchronously | Ordered when the leave is awaited: `leave_source` removes the id before its first wait. The spawned leaves above are the exceptions | Ordered for channels and metadata channels |
+| Account topic | Ordered: the leave is awaited before the next account joins | Ordered: `swarm.leave` is sent before the next join, even when its 2 s wait ends first | Unchanged |
 
 ## Soulseek temp files under an import folder
 
