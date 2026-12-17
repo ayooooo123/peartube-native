@@ -1763,6 +1763,16 @@ mod tests {
     /// A follower that can neither write nor claim the channel, with request 2 a remove that
     /// waits for a grant with no limit (app #871), and the folder the follower keeps.
     fn ungranted_remove() -> (LineNode, tempfile::TempDir) {
+        ungranted(
+            json!({}),
+            json!({ "method": "remove", "params": { "key": "yt:ungranted01:s01e01" } }),
+        )
+    }
+
+    /// A follower started with `extra` settings that can neither write nor claim the channel,
+    /// with request 2 the `call` that waits for a grant with no limit (app #871), and the folder
+    /// the follower keeps.
+    fn ungranted(extra: Value, call: Value) -> (LineNode, tempfile::TempDir) {
         let settings = |extra: Value| {
             let mut settings = json!({ "lanDiscovery": false, "bootstrap": ["127.0.0.1:9"] });
             if let (Value::Object(settings), Value::Object(extra)) = (&mut settings, extra) {
@@ -1779,26 +1789,63 @@ mod tests {
         owner.backend.shutdown();
 
         let dir = tempfile::tempdir().expect("tempdir");
-        let (follower, started) =
-            LineNode::start(dir.path(), settings(json!({ "tracker": channel })));
+        let mut follower_settings = settings(extra);
+        follower_settings["tracker"] = json!(channel);
+        let (follower, started) = LineNode::start(dir.path(), follower_settings);
         assert_eq!(
             started["writable"], false,
             "the follower must not be a writer"
         );
-        let remove = json!({
-            "id": 2,
-            "method": "remove",
-            "params": { "key": "yt:ungranted01:s01e01" },
-        });
+        let mut call = call;
+        call["id"] = json!(2);
         follower
             .backend
-            .send(&remove.to_string())
-            .expect("send remove");
+            .send(&call.to_string())
+            .expect("send the call");
         assert!(
             follower.reply(2, Duration::from_secs(2)).is_none(),
-            "an unadmitted remove must wait for a grant"
+            "an unadmitted {} must wait for a grant",
+            call["method"]
         );
         (follower, dir)
+    }
+
+    /// `node-methods.js` runs `rotateEpoch` outside `serial`, and its append holds no lock that
+    /// a vault call needs: while the epoch write waits for a grant, the suspend and the vault
+    /// call after it go on, and shutdown ends the write.
+    #[test]
+    fn a_suspend_goes_on_while_an_epoch_rotation_waits_for_a_grant() {
+        let (follower, _dir) = ungranted(
+            json!({ "masterSeed": "44".repeat(32) }),
+            json!({ "method": "rotateEpoch" }),
+        );
+        follower.backend.suspend(0);
+        let status = json!({ "id": 3, "method": "vaultStatus" });
+        follower
+            .backend
+            .send(&status.to_string())
+            .expect("send vaultStatus");
+        assert!(
+            follower.reply(3, Duration::from_secs(10)).is_some(),
+            "the suspend and the vault call after it waited behind the epoch rotation"
+        );
+        follower.backend.resume();
+        let began = Instant::now();
+        follower.backend.shutdown();
+        let took = began.elapsed();
+        assert!(
+            took < Duration::from_secs(8),
+            "shutdown waited {took:?} behind the epoch rotation"
+        );
+        let rotated = follower
+            .reply(2, Duration::from_secs(1))
+            .expect("the shutdown answers the epoch rotation");
+        assert!(
+            rotated["error"]
+                .to_string()
+                .contains("Node closed before the write was durable"),
+            "the epoch rotation must end with the close: {rotated}"
+        );
     }
 
     /// `worker.js` runs the remove outside `serial`, so its teardown never waits behind it and

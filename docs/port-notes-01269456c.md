@@ -39,9 +39,9 @@ note holds the rest. `PARITY.md` names the app PRs each Rust module absorbs.
   `CHANNEL_NOT_WRITABLE` through Cancel, the Clear Cache vector with a live acquire job, and the four
   file-system fault vectors of `library-write-stall`. `remove-staged-copy` is ported as
   `tests/remove_staged_copy.rs`.
-- A worker `remove` that waits for a write grant (app #871) runs beside the loop in the line and HRPC backends;
-  the in-process `AppHost` (the Mac app) still runs it inside its loop, so a call made there waits behind it. See
-  README “Known gaps”.
+- A worker `remove`, `revokeWriter`, `renameWriter`, `rotateEpoch` or `migrateLocalLibrary` whose write waits for a
+  grant (app #871) runs beside the loop in the line and HRPC backends; the in-process `AppHost` (the Mac app) still
+  runs it inside its loop, so a call made there waits behind it. See README “Known gaps”.
 - `src/node/core-watch.js` for every Corestore core: the port logs core anomalies for blob cores only.
 - App #907 and #911: the blob garbage pass of a worklet that never suspends (the Android TV receiver). That
   engine is `js`, and the Rust store is TinyRocks.
@@ -103,3 +103,7 @@ note holds the rest. `PARITY.md` names the app PRs each Rust module absorbs.
   `isDirectory` replaces a `statSync` option that bare-fs lacks; the port uses `Path::is_dir`. The backend runs a
   `remove` that waits for a grant beside the worker loop, and a host shutdown ends it (worker row in `PARITY.md`).
   `check.mjs` at that commit: 15 of 15 match.
+- 2026-12-17: `revokeWriter`, `renameWriter`, `rotateEpoch` and `migrateLocalLibrary` also run beside the worker
+  loop. A relay stop gives the lifecycle step in flight 2 s, then begins the node's close under it, as
+  `shutdown()` in `bin/relay.js` races `lifecycle` against 2 s: a startup directory publication that waits for a
+  grant no longer holds the stop. A claim's `meta/owner` read ends with the close too.

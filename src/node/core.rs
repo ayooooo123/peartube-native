@@ -4174,10 +4174,18 @@ impl Node for CoreNode {
     }
 
     async fn rotate_epoch(&self) -> Result<Epoch, Self::Error> {
+        // The append runs without the identity lock: on a device with no grant it waits with no
+        // limit (app #871), and vaultStatus, the vault calls and the claims go on meanwhile.
+        let rotation = {
+            let mut guard = self.inner.identity.lock().await;
+            let identity = guard.as_mut().expect("identity constructed");
+            identity.rotate_epoch().await?
+        };
+        let epoch = rotation.append().await?;
         let value = {
             let mut guard = self.inner.identity.lock().await;
             let identity = guard.as_mut().expect("identity constructed");
-            let value = identity.rotate_epoch().await?;
+            let value = identity.rotated_epoch(epoch)?;
             self.inner.refresh_from(identity);
             value
         };
@@ -4574,6 +4582,46 @@ mod tests {
             crate::node::admission::CHANNEL_NOT_WRITABLE
         );
         node.close().await.expect("close");
+    }
+
+    /// `rotateEpoch` in `src/index.js` takes no lock across its append: while the epoch write of a
+    /// device with no grant waits for one (app #871), the vault still answers, and the close ends
+    /// the write.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_vault_answers_while_an_epoch_rotation_waits_for_a_grant() {
+        use std::time::Duration;
+        let owner_dir = tempfile::tempdir().expect("tempdir");
+        let owner = create_node(offline(owner_dir.path(), json!({})))
+            .await
+            .expect("owner node");
+        let channel_key = owner.status().await.channel;
+        owner.close().await.expect("close");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let node = create_node(offline(
+            dir.path(),
+            json!({ "tracker": channel_key, "masterSeed": "44".repeat(32) }),
+        ))
+        .await
+        .expect("follower node");
+        assert!(!node.status().await.writable);
+        let rotating = tokio::spawn({
+            let node = Arc::clone(&node);
+            async move { node.rotate_epoch().await.map(|_| ()) }
+        });
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(
+            !rotating.is_finished(),
+            "the epoch write must wait for a grant"
+        );
+        tokio::time::timeout(Duration::from_secs(5), node.vault_status())
+            .await
+            .expect("vaultStatus waited behind the epoch rotation");
+        node.close().await.expect("close");
+        let ended = tokio::time::timeout(Duration::from_secs(5), rotating)
+            .await
+            .expect("the close ends the epoch write")
+            .expect("the rotation task");
+        assert!(ended.is_err(), "the epoch write cannot land: {ended:?}");
     }
 
     /// App #832 (`test/account-shutdown.test.js`): once close starts, a late vault unlock and an

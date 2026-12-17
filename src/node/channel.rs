@@ -1044,7 +1044,7 @@ impl Channel {
         authority: &Arc<dyn AppendAuthority>,
     ) -> Result<Option<String>, ChannelError> {
         let generation = authority.vault_generation();
-        let owner = self.view().get(b"meta/owner").await?;
+        let owner = self.until_closing(self.view().get(b"meta/owner")).await??;
         if authority.vault_generation() != generation {
             return Err(ChannelError(if authority.vault_locked() {
                 "Vault is locked".into()
@@ -1053,6 +1053,23 @@ impl Channel {
             }));
         }
         Ok(owner.map(|entry| String::from_utf8_lossy(&entry.value).trim().to_owned()))
+    }
+
+    /// `work`, or an error once the node begins to close. The claim's owner read waits for a peer
+    /// that serves `meta/owner`, with no limit; a write that waits there must end with the close
+    /// like one that waits for its grant.
+    async fn until_closing<T>(&self, work: impl Future<Output = T>) -> Result<T, ChannelError> {
+        let mut work = std::pin::pin!(work);
+        loop {
+            if self.closing() || self.closed.load(Ordering::Acquire) {
+                return Err(ChannelError(
+                    "Node closed before the write was durable".into(),
+                ));
+            }
+            if let Ok(out) = tokio::time::timeout(WRITE_POLL, work.as_mut()).await {
+                return Ok(out);
+            }
+        }
     }
 
     /// Everything up to Autobee holding the op. `Some((before, writable))` once appended, `None`

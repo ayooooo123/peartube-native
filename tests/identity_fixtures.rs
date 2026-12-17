@@ -195,7 +195,11 @@ fn run_step(
             step["alias"].as_str().unwrap_or_default(),
         ))
         .map_err(|error| error.message().to_owned()),
-        "rotate" => block_on(identity.rotate_epoch()).map_err(|error| error.message().to_owned()),
+        "rotate" => block_on(async {
+            let epoch = identity.rotate_epoch().await?.append().await?;
+            identity.rotated_epoch(epoch)
+        })
+        .map_err(|error| error.message().to_owned()),
         "addAccessKey" => block_on(identity.add_access_key(&step["request"]))
             .map_err(|error| error.message().to_owned()),
         "ensureVault" => {
