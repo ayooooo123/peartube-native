@@ -2360,52 +2360,71 @@ where
         })
     }
 
-    /// `claimDevice`.
-    pub async fn claim_device(&mut self, request: ClaimDeviceRequest) -> Result<Claim, String> {
-        let node = self.current()?;
-        let res = if !request.master_seed.trim().is_empty() {
-            node.claim_with_seed(&request.master_seed, &request.alias)
-                .await
-                .map_err(|error| error.to_string())?
-        } else {
-            node.claim_with_mnemonic(&request.mnemonic, &request.alias)
-                .await
-                .map_err(|error| error.to_string())?
-        };
-        if !res.reopen_needed {
-            let _ = node.account_claim_device(&request.alias).await;
+    /// `claimDevice`. Like [`Self::rotate_epoch`], it runs beside the app loop: the claim of a
+    /// device whose owner record no peer serves yet waits for it with no limit.
+    pub fn claim_device(
+        &self,
+        request: ClaimDeviceRequest,
+    ) -> impl Future<Output = Result<Claim, String>> + Send + 'static {
+        let node = self.current();
+        async move {
+            let node = node?;
+            let res = if !request.master_seed.trim().is_empty() {
+                Box::pin(node.claim_with_seed(&request.master_seed, &request.alias))
+                    .await
+                    .map_err(|error| error.to_string())?
+            } else {
+                Box::pin(node.claim_with_mnemonic(&request.mnemonic, &request.alias))
+                    .await
+                    .map_err(|error| error.to_string())?
+            };
+            if !res.reopen_needed {
+                // `.catch(() => {})` in `node-methods.js`.
+                drop(Box::pin(node.account_claim_device(&request.alias)).await);
+            }
+            Ok(res)
         }
-        self.update();
-        Ok(res)
     }
 
-    /// `revokeWriter`. Like [`Self::rotate_epoch`], it runs beside the app loop.
+    /// `revokeWriter`. Like [`Self::rotate_epoch`], it runs beside the app loop, in the order of
+    /// the node's writer changes taken here (see [`crate::node::WriterOrder`]).
     pub fn revoke_writer(
         &self,
         request: RevokeWriterRequest,
     ) -> impl Future<Output = Result<Revoke, String>> + Send + 'static {
         let node = self.current();
+        let mut turn = node.as_ref().map(|node| node.writer_turn()).ok();
         let purge = request
             .purge_entries
             .as_ref()
             .is_some_and(app_settings::js_truthy);
         async move {
-            Box::pin(node?.revoke_writer(&request.writer, purge))
-                .await
-                .map_err(|error| error.to_string())
+            let node = node?;
+            if let Some(turn) = &mut turn {
+                turn.ready().await;
+            }
+            let revoked = Box::pin(node.revoke_writer(&request.writer, purge)).await;
+            drop(turn);
+            revoked.map_err(|error| error.to_string())
         }
     }
 
-    /// `renameWriter`. Like [`Self::rotate_epoch`], it runs beside the app loop.
+    /// `renameWriter`. Like [`Self::revoke_writer`], it runs beside the app loop, in the order
+    /// of the node's writer changes.
     pub fn rename_writer(
         &self,
         request: RenameWriterRequest,
     ) -> impl Future<Output = Result<Rename, String>> + Send + 'static {
         let node = self.current();
+        let mut turn = node.as_ref().map(|node| node.writer_turn()).ok();
         async move {
-            Box::pin(node?.rename_writer(&request.writer, &request.name))
-                .await
-                .map_err(|error| error.to_string())
+            let node = node?;
+            if let Some(turn) = &mut turn {
+                turn.ready().await;
+            }
+            let renamed = Box::pin(node.rename_writer(&request.writer, &request.name)).await;
+            drop(turn);
+            renamed.map_err(|error| error.to_string())
         }
     }
 
@@ -4781,6 +4800,7 @@ mod suspend_tests {
                         ("renameWriter", json!({ "writer": writer, "name": "TV" })),
                         ("rotateEpoch", Value::Null),
                         ("migrateLocalLibrary", json!({})),
+                        ("claimDevice", json!({ "masterSeed": "77".repeat(32) })),
                     ] {
                         let reply = crate::lifecycle::begin(app, method, params).await;
                         if matches!(reply, crate::lifecycle::Reply::Ready(_)) {
@@ -4793,6 +4813,79 @@ mod suspend_tests {
         ))
         .expect("the calls begin");
         assert!(inline.is_empty(), "these calls ran in the loop: {inline:?}");
+        host.shutdown();
+    }
+
+    /// `renameWriter` reads a writer's role and grants it again. It starts once a `revokeWriter`
+    /// of the same writer requested before it ended, so its grant never lands after the revoke
+    /// and admits the writer back.
+    #[test]
+    fn a_rename_waits_for_the_revoke_requested_before_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cast_dir = dir.path().join("cast");
+        std::fs::create_dir_all(&cast_dir).expect("create cast dir");
+        let node_dir = dir.path().join("node").display().to_string();
+        let host = Arc::new(AppHost::spawn(Some(cast_dir.display().to_string())).expect("spawn"));
+        let (early, renamed, admitted) = done(&call(
+            &host,
+            Box::new(move |app| {
+                Box::pin(async move {
+                    app.start(StartRequest {
+                        storage_dir: Some(node_dir),
+                        settings: json!({ "lanDiscovery": false, "bootstrap": ["127.0.0.1:9"] }),
+                        ..StartRequest::default()
+                    })
+                    .await?;
+                    let node = app.current()?;
+                    let writer = "12".repeat(32);
+                    node.grant_writer(&writer, "writer", "Phone")
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    let crate::lifecycle::Reply::Pending(revoke) =
+                        crate::lifecycle::begin(app, "revokeWriter", json!({ "writer": writer }))
+                            .await
+                    else {
+                        return Err("revokeWriter ran in the loop".to_owned());
+                    };
+                    let crate::lifecycle::Reply::Pending(mut rename) = crate::lifecycle::begin(
+                        app,
+                        "renameWriter",
+                        json!({ "writer": writer, "name": "TV" }),
+                    )
+                    .await
+                    else {
+                        return Err("renameWriter ran in the loop".to_owned());
+                    };
+                    let early = tokio::time::timeout(Duration::from_secs(3), &mut rename)
+                        .await
+                        .ok();
+                    if early.is_some() {
+                        // The revoke may now wait for a removal the rename's grant undid.
+                        return Ok((early, Ok(Value::Null), true));
+                    }
+                    revoke.await?;
+                    let renamed = rename.await;
+                    let admitted = node
+                        .identity(false)
+                        .await
+                        .map_err(|error| error.to_string())?
+                        .writers
+                        .iter()
+                        .any(|listed| listed.key == writer);
+                    Ok((early, renamed, admitted))
+                })
+            }),
+        ))
+        .expect("the writer changes");
+        assert!(
+            early.is_none(),
+            "the rename ran before the revoke requested ahead of it: {early:?}"
+        );
+        assert!(
+            renamed.is_err(),
+            "the rename found the revoked writer: {renamed:?}"
+        );
+        assert!(!admitted, "the revoked writer was admitted back");
         host.shutdown();
     }
 

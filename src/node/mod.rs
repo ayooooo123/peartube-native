@@ -19,6 +19,48 @@ pub trait PutSource: Send {
     fn on_hash_state(&mut self, state: &[u8], bytes: u64);
 }
 
+/// The order of a node's writer changes, fixed when each is requested.
+///
+/// `renameWriter` reads a writer's role and grants it again: run beside a `revokeWriter` of the
+/// same writer, its grant could land after the revoke and admit the writer back. So each change
+/// starts once the one requested before it ended.
+#[derive(Default)]
+pub struct WriterOrder(std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>);
+
+impl WriterOrder {
+    /// The next place in the order; it ends when the [`WriterTurn`] drops.
+    pub fn turn(&self) -> WriterTurn {
+        let (done, next) = tokio::sync::oneshot::channel();
+        let before = self
+            .0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .replace(next);
+        WriterTurn {
+            before,
+            _done: Some(done),
+        }
+    }
+}
+
+/// A writer change's place in its node's [`WriterOrder`]. The default waits for nothing.
+#[derive(Default)]
+pub struct WriterTurn {
+    before: Option<tokio::sync::oneshot::Receiver<()>>,
+    /// Dropped with the turn, which lets the next change start.
+    _done: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+impl WriterTurn {
+    /// Waits until the change requested before this one ended.
+    pub async fn ready(&mut self) {
+        if let Some(before) = self.before.take() {
+            // The sender never sends: its drop is the end of the change before.
+            drop(before.await);
+        }
+    }
+}
+
 /// The answer to a vault unlock or setup while [`Node::hold_vault_keys`] holds them.
 pub const VAULT_KEYS_HELD: &str = "The app is in the background: unlock the vault after it resumes";
 
@@ -364,6 +406,11 @@ pub trait Node: Send + Sync + 'static {
         role: &str,
         alias: &str,
     ) -> impl Future<Output = Result<Grant, Self::Error>> + Send;
+    /// The next place in the order of this node's writer changes (see [`WriterOrder`]): take it
+    /// when `revokeWriter` or `renameWriter` is requested, and hold it until the change ends.
+    fn writer_turn(&self) -> WriterTurn {
+        WriterTurn::default()
+    }
     fn revoke_writer(
         &self,
         writer: &str,
