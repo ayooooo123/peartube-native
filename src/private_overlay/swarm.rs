@@ -492,11 +492,16 @@ impl SwarmInner {
     }
 
     /// `admitInnerStream(enc, expectedRemoteKey, topic)`: waits for `enc.opened`, then admits.
+    /// The peer of this side's own dial (`dialed`) leaves `dialing` only then, so no second dial
+    /// to it starts while the handshake runs. The app's `dialCard` clears `dialingPeers` once the
+    /// circuit is set up, and a second dial in that window (the pair topic's poll and the dial
+    /// of the QR's key, say) replaces the first stream when it opens, with every channel on it.
     fn admit_inner_stream(
         self: &Arc<Self>,
         pending: PendingNoise,
         expected: Option<[u8; 32]>,
         topic: Option<[u8; 32]>,
+        dialed: Option<[u8; 32]>,
     ) {
         let inner = Arc::clone(self);
         let close = Arc::clone(&pending.close);
@@ -505,6 +510,13 @@ impl SwarmInner {
             match pending.opened.await {
                 Ok(opened) => inner.admit_opened(opened, close, closed, expected, topic),
                 Err(_) => close(),
+            }
+            if let Some(peer) = dialed {
+                inner
+                    .dialing
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&peer);
             }
         });
     }
@@ -1154,19 +1166,14 @@ impl SwarmInner {
                     guard.untrack(udx_id);
                     close();
                 });
-                self.admit_inner_stream(pending, Some(card.inner_public_key), topic);
+                self.admit_inner_stream(pending, Some(peer), topic, Some(peer));
                 raw = None;
                 Ok(())
             }
             .await;
             match result {
-                Ok(()) => {
-                    self.dialing
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(&peer);
-                    return;
-                }
+                // The admission clears `dialing` once the handshake settles.
+                Ok(()) => return,
                 Err(Error::Rejected("Non-diverse hop")) => {
                     if let Some(stream) = &raw {
                         stream.destroy();
@@ -1500,7 +1507,7 @@ async fn inc_open(inner: Arc<SwarmInner>, guard: Arc<Guard>, open: GuardOpen) ->
             close();
             stream.destroy();
         });
-        inner.admit_inner_stream(pending, None, None);
+        inner.admit_inner_stream(pending, None, None, None);
         Ok::<u32, Error>(udx_id)
     }
     .await;
