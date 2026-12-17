@@ -4983,11 +4983,13 @@ mod suspend_tests {
     }
 
     /// `worker.js` runs only `init`, `start` and `receiverStart` inside `serial`. The loop runs
-    /// those to their end and only starts every other call of `worker.js` and `node-methods.js`
-    /// (and the host's `registerExternalLegacyDirs`), which runs beside it: a write from a device
-    /// with no grant waits for one with no limit (app #871), a pairing join for its inviter.
+    /// those to their end, and `vaultSetup` and `vaultUnlock`, which a later suspend refuses
+    /// (`lifecycle::VAULT_KEYS`). It only starts every other call of `worker.js` and
+    /// `node-methods.js` (and the host's `registerExternalLegacyDirs`), which runs beside it: a
+    /// write from a device with no grant waits for one with no limit (app #871), a pairing join
+    /// for its inviter, a reclaim for the migration it joins.
     #[test]
-    fn only_the_serial_calls_run_in_the_loop() {
+    fn only_the_serial_and_vault_key_calls_run_in_the_loop() {
         let dir = tempfile::tempdir().expect("tempdir");
         let host = Arc::new(AppHost::spawn(Some(dir.path().display().to_string())).expect("spawn"));
         let in_loop = done(&call(
@@ -5068,7 +5070,16 @@ mod suspend_tests {
             }),
         ))
         .expect("the calls begin");
-        assert_eq!(in_loop, ["init", "start", "receiverStart"]);
+        assert_eq!(
+            in_loop,
+            [
+                "init",
+                "start",
+                "receiverStart",
+                "vaultSetup",
+                "vaultUnlock"
+            ]
+        );
         host.shutdown();
     }
 
