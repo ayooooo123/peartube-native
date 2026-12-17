@@ -264,4 +264,6 @@ start, the fallback folder when the drive is offline: it names no other folder.
   the same. Both engines now run the calls on a key in request order (`KeyOrder`; the app's `createKeyOrder`,
   `src/node/key-order.js`, on its fix branch). Two `pairJoin`s side by side shared one LAN hold id and one
   verification code, so the first to end released the other's LAN topic and cleared its code; each attempt now owns
-  its hold and its code in both engines.
+  its hold and its code in both engines. The port's `pairJoin` also failed when the swarm dropped the connection
+  its request went on (a duplicate connection); it now sends the request again on another connection, and without a
+  target after an "Invalid pairing session" answer, as `runPairJoin` and `openPairProtoChannel` do.
