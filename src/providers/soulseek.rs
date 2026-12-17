@@ -1885,9 +1885,13 @@ impl Provider {
                                 .map(|name| name.to_string_lossy().into_owned())
                                 .unwrap_or_default();
                             if !names.contains(&dest_name) {
-                                names.push(dest_name);
+                                names.push(dest_name.clone());
                             }
                             (provider.0.move_file)(tmp_path, dest, Path::new(&part_dir.dir))?;
+                            // Each file goes on the list once it is in the folder: when a later
+                            // move fails, the recovery skips this file (its download is gone), so
+                            // only the list shows that removal may delete it.
+                            note_mirrored(&album_dir, std::slice::from_ref(&dest_name))?;
                             if let Some(sidecar) = &sidecar {
                                 let mut path = dest.clone().into_os_string();
                                 path.push(".json");
@@ -1898,7 +1902,6 @@ impl Provider {
                 provider.placer().remove_part_dir(Some(&part_dir));
                 job.record.lock().expect("soulseek job").part_dir = None;
                 moved.map_err(io)?;
-                note_mirrored(&album_dir, &names).map_err(io)?;
                 drop(names);
                 job.record.lock().expect("soulseek job").placing = None;
                 provider.save_jobs();
@@ -4005,6 +4008,66 @@ mod placing_retention_tests {
             "the dismissal holds across a restart"
         );
         assert_eq!(sha_at(&placed), sha(&full));
+        second.stop();
+    }
+
+    /// The names on an album folder's list of mirrored files, empty without a list.
+    fn listed(album_dir: &Path) -> Vec<String> {
+        let Ok(text) = std::fs::read_to_string(album_dir.join(MIRRORED_LIST)) else {
+            return Vec::new();
+        };
+        let mut names: Vec<String> = serde_json::from_str(&text).expect("list");
+        names.sort();
+        names
+    }
+
+    /// A placement that stops after its first move lists the file it moved: the recovery skips
+    /// that file (its download is gone), so only the list lets a removal delete it.
+    #[tokio::test]
+    async fn a_placement_that_fails_halfway_lists_each_file_it_moved() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let storage = root.path();
+        let (one, two) = (track(72), track(73));
+        let served = served(&[("One.flac", &[&one]), ("Two.flac", &[&two])]);
+        let moved: Arc<Mutex<Vec<PathBuf>>> = Arc::default();
+        let second_fails: MoveFile = Arc::new({
+            let moved = moved.clone();
+            move |from, to, _part_dir| {
+                let mut moved = moved.lock().expect("moved");
+                if moved.len() == 1 {
+                    return Err(std::io::Error::other("disk is full"));
+                }
+                moved.push(to.to_path_buf());
+                std::fs::rename(from, to)
+            }
+        });
+        let first = plugin(storage, &Arc::default(), &served, second_fails);
+        mirror_album(&first, &["One.flac", "Two.flac"])
+            .await
+            .expect_err("the second move failed");
+        let placed = moved.lock().expect("moved").clone();
+        assert_eq!(placed.len(), 1, "one file moved");
+        let album_dir = placed[0].parent().expect("album folder").to_path_buf();
+        let name = placed[0]
+            .file_name()
+            .expect("name")
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(
+            listed(&album_dir),
+            vec![name],
+            "the moved file is on the list"
+        );
+        first.stop();
+
+        // The restart finishes the placement: every track in the folder is on the list.
+        let second = plugin(storage, &Arc::default(), &served, rename_move());
+        let tracks: Vec<String> = names(&album_dir)
+            .into_iter()
+            .filter(|name| name.ends_with(".flac"))
+            .collect();
+        assert_eq!(tracks.len(), 2, "the restart moved the second file");
+        assert_eq!(listed(&album_dir), tracks);
         second.stop();
     }
 
