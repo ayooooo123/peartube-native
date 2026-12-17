@@ -2301,11 +2301,16 @@ where
     }
 
     /// `migrateLocalLibrary`, with `defaultLegacyDirs(lastTrackersDir, lastDefaultFolder, legacyDirs)`.
-    pub async fn migrate_local_library(
-        &mut self,
+    ///
+    /// `node-methods.js` runs it outside `serial`, and each copied entry is a channel write that
+    /// waits for a grant with no limit on a device that has none (app #871). So the folders and
+    /// the node are taken here, and the returned migration runs beside the app loop;
+    /// [`Self::changed`] after it.
+    pub fn migrate_local_library(
+        &self,
         request: MigrateLocalLibraryRequest,
-    ) -> Result<MigrateResult, String> {
-        let node = self.current()?;
+    ) -> impl Future<Output = Result<MigrateResult, String>> + Send + 'static {
+        let node = self.current();
         let mut legacy_dirs = request.legacy_dirs;
         if let Some(trackers_dir) = self.last_trackers_dir.as_deref() {
             if let Some(folder) = self
@@ -2319,24 +2324,26 @@ where
                 legacy_dirs.push(app_settings::join(trackers_dir, folder));
             }
         }
-        let channel = node.status().await.channel;
-        if let Some(handoff) = lock(&self.shared.pending_guest_handoff).clone()
-            && !channel.is_empty()
-            && handoff.channel_key == channel
-        {
-            legacy_dirs.push(handoff.source_dir);
-        }
-        let res = node
-            .migrate_local_library(MigrateOptions {
+        let handoff = lock(&self.shared.pending_guest_handoff).clone();
+        let cleanup_ghosts = app_settings::js_truthy(&request.cleanup_ghosts);
+        let force = app_settings::js_truthy(&request.force);
+        async move {
+            let node = node?;
+            if let Some(handoff) = handoff {
+                let channel = node.status().await.channel;
+                if !channel.is_empty() && handoff.channel_key == channel {
+                    legacy_dirs.push(handoff.source_dir);
+                }
+            }
+            // Boxed, like each write here: the node's future is large, and inline it would grow
+            // the loop's frame that starts the write.
+            Box::pin(node.migrate_local_library(MigrateOptions {
                 legacy_dirs,
-                cleanup_ghosts: app_settings::js_truthy(&request.cleanup_ghosts),
-                force: app_settings::js_truthy(&request.force),
-            })
-            .await?;
-        if res.migrated > 0 || !res.cleaned_sources.is_empty() {
-            self.update();
+                cleanup_ghosts,
+                force,
+            }))
+            .await
         }
-        Ok(res)
     }
 
     /// `generateRecoveryPhrase`: generates a show-once 12/24-word recovery phrase without storing it.
@@ -2372,43 +2379,48 @@ where
         Ok(res)
     }
 
-    /// `revokeWriter`.
-    pub async fn revoke_writer(&mut self, request: RevokeWriterRequest) -> Result<Revoke, String> {
-        let node = self.current()?;
-        let revoke = node
-            .revoke_writer(
-                &request.writer,
-                request
-                    .purge_entries
-                    .as_ref()
-                    .is_some_and(app_settings::js_truthy),
-            )
-            .await
-            .map_err(|error| error.to_string())?;
-        self.update();
-        Ok(revoke)
+    /// `revokeWriter`. Like [`Self::rotate_epoch`], it runs beside the app loop.
+    pub fn revoke_writer(
+        &self,
+        request: RevokeWriterRequest,
+    ) -> impl Future<Output = Result<Revoke, String>> + Send + 'static {
+        let node = self.current();
+        let purge = request
+            .purge_entries
+            .as_ref()
+            .is_some_and(app_settings::js_truthy);
+        async move {
+            Box::pin(node?.revoke_writer(&request.writer, purge))
+                .await
+                .map_err(|error| error.to_string())
+        }
     }
 
-    /// `renameWriter`.
-    pub async fn rename_writer(&mut self, request: RenameWriterRequest) -> Result<Rename, String> {
-        let node = self.current()?;
-        let renamed = node
-            .rename_writer(&request.writer, &request.name)
-            .await
-            .map_err(|error| error.to_string())?;
-        self.update();
-        Ok(renamed)
+    /// `renameWriter`. Like [`Self::rotate_epoch`], it runs beside the app loop.
+    pub fn rename_writer(
+        &self,
+        request: RenameWriterRequest,
+    ) -> impl Future<Output = Result<Rename, String>> + Send + 'static {
+        let node = self.current();
+        async move {
+            Box::pin(node?.rename_writer(&request.writer, &request.name))
+                .await
+                .map_err(|error| error.to_string())
+        }
     }
 
     /// `rotateEpoch`.
-    pub async fn rotate_epoch(&mut self) -> Result<Epoch, String> {
-        let node = self.current()?;
-        let epoch = node
-            .rotate_epoch()
-            .await
-            .map_err(|error| error.to_string())?;
-        self.update();
-        Ok(epoch)
+    ///
+    /// `node-methods.js` runs it outside `serial`, and on a device with no grant its channel
+    /// write waits for one with no limit (app #871). So the node is taken here, and the returned
+    /// write runs beside the app loop; [`Self::changed`] after it.
+    pub fn rotate_epoch(&self) -> impl Future<Output = Result<Epoch, String>> + Send + 'static {
+        let node = self.current();
+        async move {
+            Box::pin(node?.rotate_epoch())
+                .await
+                .map_err(|error| error.to_string())
+        }
     }
 
     /// `clearCache`: one entry's cache, or every entry's when no key is given.
@@ -4747,6 +4759,40 @@ mod suspend_tests {
             !trimmed_store.exists(),
             "keepCurrentStorage must not create or reopen a trimmed sibling store directory"
         );
+        host.shutdown();
+    }
+
+    /// `worker.js` and `node-methods.js` run these calls outside `serial`, and on a device with no
+    /// grant their channel writes wait for one with no limit (app #871): the loop only starts
+    /// each, and the write runs beside it.
+    #[test]
+    fn calls_that_can_wait_for_a_grant_run_beside_the_loop() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let host = Arc::new(AppHost::spawn(Some(dir.path().display().to_string())).expect("spawn"));
+        let inline = done(&call(
+            &host,
+            Box::new(move |app| {
+                Box::pin(async move {
+                    let writer = "11".repeat(32);
+                    let mut inline = Vec::new();
+                    for (method, params) in [
+                        ("remove", json!({ "key": "yt:beside01:s01e01" })),
+                        ("revokeWriter", json!({ "writer": writer })),
+                        ("renameWriter", json!({ "writer": writer, "name": "TV" })),
+                        ("rotateEpoch", Value::Null),
+                        ("migrateLocalLibrary", json!({})),
+                    ] {
+                        let reply = crate::lifecycle::begin(app, method, params).await;
+                        if matches!(reply, crate::lifecycle::Reply::Ready(_)) {
+                            inline.push(method);
+                        }
+                    }
+                    Ok(inline)
+                })
+            }),
+        ))
+        .expect("the calls begin");
+        assert!(inline.is_empty(), "these calls ran in the loop: {inline:?}");
         host.shutdown();
     }
 

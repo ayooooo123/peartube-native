@@ -114,6 +114,29 @@ impl From<VaultError> for IdentityError {
     }
 }
 
+/// A `rotateEpoch` whose checks passed, with its epoch op still to append.
+///
+/// It holds no identity: on a device with no grant the append waits for one with no limit (app
+/// #871), and in JS the vault calls go on meanwhile.
+pub struct EpochRotation<C> {
+    channel: C,
+    epoch: u64,
+}
+
+impl<C: Channel> EpochRotation<C> {
+    /// Appends the epoch op; the epoch once it landed.
+    pub async fn append(mut self) -> Result<u64, IdentityError> {
+        let mut op = Map::new();
+        op.insert("type".to_owned(), Value::String("epoch".to_owned()));
+        op.insert("epoch".to_owned(), Value::from(self.epoch));
+        self.channel
+            .append(Value::Object(op))
+            .await
+            .map_err(IdentityError::new)?;
+        Ok(self.epoch)
+    }
+}
+
 /// `createIdentity(ctx)`: the vault, the saved subscriber keys and the channel calls that use them.
 pub struct Identity<C: Channel> {
     channel: C,
@@ -932,8 +955,12 @@ impl<C: Channel> Identity<C> {
         self.finalize_claim(alias).await
     }
 
-    /// `rotateEpoch`: append the next epoch and hand back its access link.
-    pub async fn rotate_epoch(&mut self) -> Result<Value, IdentityError> {
+    /// `rotateEpoch` up to its append: the next epoch, appended by [`EpochRotation::append`];
+    /// [`Self::rotated_epoch`] then hands back its access link.
+    pub async fn rotate_epoch(&mut self) -> Result<EpochRotation<C>, IdentityError>
+    where
+        C: Clone,
+    {
         if self.vault_mgr.is_locked() {
             return Err(IdentityError::new("Vault is locked"));
         }
@@ -942,29 +969,30 @@ impl<C: Channel> Identity<C> {
                 "Account vault required to rotate subscriber epochs",
             ));
         }
-        let next_epoch = self.channel.current_channel_epoch().await + 1;
-        let mut op = Map::new();
-        op.insert("type".to_owned(), Value::String("epoch".to_owned()));
-        op.insert("epoch".to_owned(), Value::from(next_epoch));
-        self.channel
-            .append(Value::Object(op))
-            .await
-            .map_err(IdentityError::new)?;
+        let epoch = self.channel.current_channel_epoch().await + 1;
+        Ok(EpochRotation {
+            channel: self.channel.clone(),
+            epoch,
+        })
+    }
+
+    /// The rest of `rotateEpoch` once `epoch` landed: its access link, from the vault as it is
+    /// now; a vault that locked while the append waited gives none.
+    pub fn rotated_epoch(&mut self, epoch: u64) -> Result<Value, IdentityError> {
+        let Some(vault) = self.vault.as_ref() else {
+            return Err(IdentityError::new(
+                "Vault locked while rotating subscriber epochs",
+            ));
+        };
         let primary = self.channel.primary_key();
-        let epoch_key = hex_encode(
-            &self
-                .vault
-                .as_ref()
-                .expect("checked above")
-                .epoch_key(&primary, next_epoch),
-        );
+        let epoch_key = hex_encode(&vault.epoch_key(&primary, epoch));
         self.channel.update();
         let mut out = Map::new();
-        out.insert("epoch".to_owned(), Value::from(next_epoch));
+        out.insert("epoch".to_owned(), Value::from(epoch));
         out.insert("epochKey".to_owned(), Value::String(epoch_key.clone()));
         out.insert(
             "accessUri".to_owned(),
-            Value::String(format_access_uri(&primary, next_epoch, &epoch_key)),
+            Value::String(format_access_uri(&primary, epoch, &epoch_key)),
         );
         Ok(Value::Object(out))
     }
@@ -1166,6 +1194,7 @@ mod tests {
     use super::*;
     use std::path::Path;
 
+    #[derive(Clone)]
     struct MockChannel;
 
     impl Channel for MockChannel {
@@ -1205,6 +1234,7 @@ mod tests {
         }
     }
 
+    #[derive(Clone)]
     struct FailingChannel;
 
     impl Channel for FailingChannel {
@@ -1461,7 +1491,8 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let mut identity = Identity::new(failing_context(dir.path())).expect("identity");
         identity.ensure_vault().expect("unlocked vault");
-        let error = block_on(identity.rotate_epoch()).expect_err("append failure must surface");
+        let rotation = block_on(identity.rotate_epoch()).expect("an unlocked vault rotates");
+        let error = block_on(rotation.append()).expect_err("append failure must surface");
         assert_eq!(error.message(), "append failed");
     }
 }

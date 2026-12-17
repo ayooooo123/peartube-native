@@ -80,6 +80,9 @@ struct Replication {
 const RUNNING: u8 = 0;
 const STOPPING: u8 = 1;
 const STOPPED: u8 = 2;
+/// `Promise.race([lifecycle, 2 s])` in `shutdown()`: how long a stop waits for the lifecycle step
+/// in flight to end by itself before it closes the node under it.
+const STEP_GRACE: Duration = Duration::from_secs(2);
 
 struct Inner {
     env: HashMap<String, String>,
@@ -527,7 +530,18 @@ impl Relay {
             // End a startup import between files before waiting for the step that uses it.
             host.close().await;
         }
-        let mut open = self.0.open.lock().await;
+        // A step in flight gets `STEP_GRACE` to end by itself. One that still waits, such as a
+        // directory publication waiting for a grant that never comes (app #871), ends with the
+        // close begun here, and then hands over the turn.
+        let mut open = match tokio::time::timeout(STEP_GRACE, self.0.open.lock()).await {
+            Ok(open) => open,
+            Err(_) => {
+                if let Some(node) = self.0.api.node() {
+                    node.begin_close();
+                }
+                self.0.open.lock().await
+            }
+        };
         self.close_locked(&mut open, host.as_ref()).await;
         self.stop_guard().await;
         self.0.external.shutdown().await;
@@ -752,8 +766,19 @@ impl Relay {
             let _ = node.meta().add_source(&saved_local.key, None).await;
         }
         let sources = node.list_sources().await;
-        if let Err(error) = self.sync_directory(&node, &sources).await {
+        if self.running().is_ok()
+            && let Err(error) = self.sync_directory(&node, &sources).await
+        {
             log("directory sync failed", json!({ "error": error }));
+        }
+        // Shutdown may have interrupted publication before an Open exists for close_locked.
+        // Release the resources already opened without starting plugins on a closing node.
+        if self.running().is_err() {
+            self.0.api.clear_node();
+            self.0.api.set_blob(None);
+            cast.close().await;
+            node.close().await.map_err(|error| error.to_string())?;
+            return Ok(());
         }
 
         *self.0.cast_host.lock().unwrap() = lan_host.clone();
@@ -2659,6 +2684,71 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(5), shutdown.as_mut())
             .await
             .expect("the shutdown completes");
+    }
+
+    /// `shutdown()` in `bin/relay.js` gives the step in flight 2 s, then stops the node under it:
+    /// a start whose directory publication waits for a grant that never comes (app #871), on a
+    /// channel the relay follows but cannot write, must not hold the stop.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_shutdown_ends_a_start_whose_directory_publication_waits_for_a_grant() {
+        let key = |seed: &str| {
+            crate::mnemonic::derive_identity_from_seed_hex(&seed.repeat(32))
+                .expect("derive a channel key")
+                .channel_key
+        };
+        let storage = tempfile::tempdir().expect("a temporary storage folder");
+        let env: HashMap<String, String> = [
+            ("PEARTUBE_STORAGE", storage.path().display().to_string()),
+            ("PEARTUBE_API_HOST", "127.0.0.1".into()),
+            ("PEARTUBE_API_PORT", "0".into()),
+            ("PEARTUBE_STREAM_HOST", "127.0.0.1".into()),
+            ("PEARTUBE_STREAM_PORT", "0".into()),
+            ("PEARTUBE_HTTPS_PORT", "0".into()),
+            ("PEARTUBE_BOOTSTRAP", "127.0.0.1:9".into()),
+            ("PEARTUBE_LAN", "0".into()),
+            ("PEARTUBE_CHANNEL", key("55")),
+            ("PEARTUBE_SOURCES", key("66")),
+            ("PEARTUBE_DIRECTORY", "1".into()),
+        ]
+        .into_iter()
+        .map(|(name, value)| (name.to_owned(), value))
+        .collect();
+        let relay = Relay::listen(env)
+            .await
+            .expect("the API listens on loopback");
+        let starting = tokio::spawn({
+            let relay = relay.clone();
+            async move { relay.start().await }
+        });
+
+        // The directory sync saves its list just before it publishes the followed source.
+        let listed = storage.path().join("directory.json");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        while !listed.exists() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the start never reached the directory sync"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            !starting.is_finished(),
+            "the publication must wait for a grant"
+        );
+
+        let began = std::time::Instant::now();
+        let stopped = tokio::time::timeout(Duration::from_secs(10), relay.shutdown()).await;
+        assert!(
+            stopped.is_ok(),
+            "the shutdown waited {:?} behind the directory publication",
+            began.elapsed()
+        );
+        tokio::time::timeout(Duration::from_secs(10), starting)
+            .await
+            .expect("the start ends after the shutdown")
+            .expect("the start task")
+            .expect("the start reports its status");
     }
 
     #[test]

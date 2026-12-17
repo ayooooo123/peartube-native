@@ -25,7 +25,7 @@ pub(crate) type Pending = Pin<Box<dyn Future<Output = Result<Value, String>> + S
 /// A call as the loop runs it: answered there, or started there and answered beside it.
 pub(crate) enum Reply {
     Ready(Result<Value, String>),
-    /// `worker.js` runs node writes outside `serial`: a remove from a device with no grant waits
+    /// `worker.js` runs node writes outside `serial`: a write from a device with no grant waits
     /// for one with no limit (app #871) while suspend, resume and every other call go on. The
     /// loop calls [`App::changed`] once it ends, the update the write's `notify` asks for.
     Pending(Pending),
@@ -107,8 +107,9 @@ where
     }
 }
 
-/// One call as the loop runs it. `remove` is the one worker method that writes the channel, so
-/// the one that can wait for a grant: it starts here and ends beside the loop.
+/// One call as the loop runs it. The worker methods whose channel write can wait for a grant with
+/// no limit (app #871) run outside `serial` in `worker.js` and `node-methods.js`: they start here
+/// and end beside the loop, so suspend, resume and every other call go on meanwhile.
 pub(crate) async fn begin<N, F, C, L, A, K>(
     app: &mut App<N, F, C, L, A, K>,
     method: &str,
@@ -122,13 +123,37 @@ where
     A: ApiServer<N> + 'static,
     K: CastFactory<N> + 'static,
 {
-    if method == "remove" {
-        let write = decode(params).map(|request| app.remove_entry(request));
-        return Reply::Pending(Box::pin(traced(method.to_owned(), async move {
-            value(write?.await)
-        })));
+    match method {
+        "remove" => beside(
+            method,
+            decode(params).map(|request| app.remove_entry(request)),
+        ),
+        "revokeWriter" => beside(
+            method,
+            decode(params).map(|request| app.revoke_writer(request)),
+        ),
+        "renameWriter" => beside(
+            method,
+            decode(params).map(|request| app.rename_writer(request)),
+        ),
+        "rotateEpoch" => beside(method, Ok(app.rotate_epoch())),
+        "migrateLocalLibrary" => beside(
+            method,
+            decode(params).map(|request| app.migrate_local_library(request)),
+        ),
+        _ => Reply::Ready(traced(method.to_owned(), dispatch(app, method, params)).await),
     }
-    Reply::Ready(traced(method.to_owned(), dispatch(app, method, params)).await)
+}
+
+/// A call that runs beside the loop: `write`, or the decode error it failed with.
+fn beside<T, W>(method: &str, write: Result<W, String>) -> Reply
+where
+    T: Serialize,
+    W: Future<Output = Result<T, String>> + Send + 'static,
+{
+    Reply::Pending(Box::pin(traced(method.to_owned(), async move {
+        value(write?.await)
+    })))
 }
 
 /// `traced(method, fn)`: one call, with a log event when it fails or is still running after
@@ -211,14 +236,10 @@ where
             app.pair_accept(PairAcceptOptions::from_value(&params))
                 .await,
         ),
-        "migrateLocalLibrary" => value(app.migrate_local_library(decode(params)?).await),
         "reclaimLegacyStorage" => value(app.reclaim_legacy_storage(decode(params)?).await),
         "stagedCopies" => value(app.staged_copies(decode(params)?).await),
         "generateRecoveryPhrase" => value(app.generate_recovery_phrase(decode(params)?).await),
         "claimDevice" => value(app.claim_device(decode(params)?).await),
-        "revokeWriter" => value(app.revoke_writer(decode(params)?).await),
-        "renameWriter" => value(app.rename_writer(decode(params)?).await),
-        "rotateEpoch" => value(app.rotate_epoch().await),
         "clearCache" => value(app.clear_cache(decode(params)?).await),
         "pin" => value(app.pin(decode(params)?).await),
         "pins" => value(app.pins().await),
