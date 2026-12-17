@@ -267,3 +267,7 @@ start, the fallback folder when the drive is offline: it names no other folder.
   its hold and its code in both engines. The port's `pairJoin` also failed when the swarm dropped the connection
   its request went on (a duplicate connection); it now sends the request again on another connection, and without a
   target after an "Invalid pairing session" answer, as `runPairJoin` and `openPairProtoChannel` do.
+- 2026-12-17: `JS_REF` is app `c76f25d32` (app PR #919 head). Its contract changes are the Soulseek record saved
+  before the temp folder (`a4646fa9d`), follows, unfollows and metadata adds and removals in request order per key
+  (`25fc5ca27`, `src/node/key-order.js`), and a state of its own for each `pairJoin` and `pairAccept` attempt
+  (`b71083091`); the port has all three. `check.mjs` at that commit: 15 of 15 match.
