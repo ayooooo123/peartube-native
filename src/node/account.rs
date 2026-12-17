@@ -1238,6 +1238,21 @@ impl AccountSync {
         self.close_unlocked().await;
     }
 
+    /// Runs a pre-append read of the account view until it ends or the account closes. A read of
+    /// a block no peer serves waits with no limit; `appendOp` in `src/node/account.js` reads a view
+    /// snapshot that the closing session ends.
+    async fn until_closed<T>(&self, read: impl Future<Output = T>) -> Result<T, String> {
+        let mut read = std::pin::pin!(read);
+        loop {
+            if self.host.closing() || lock(&self.state).bee.is_none() {
+                return Err("Account sync closed before write was durable".to_owned());
+            }
+            if let Ok(done) = tokio::time::timeout(APPLIED_TIMEOUT, read.as_mut()).await {
+                return Ok(done);
+            }
+        }
+    }
+
     async fn append_op(&self, op: Value) -> Result<(), String> {
         self.append_op_with_generation(op, None).await
     }
@@ -1288,9 +1303,9 @@ impl AccountSync {
         // Pre-append `dry_run` guard: prevent invalid, unauthorized, or stale-rev no-op ops
         // from growing the account writer core.
         if writable {
-            let would_mutate = bee
-                .dry_run(vec![raw.clone()], false)
-                .await
+            let would_mutate = self
+                .until_closed(bee.dry_run(vec![raw.clone()], false))
+                .await?
                 .map_err(|e| e.to_string())?;
             if !would_mutate {
                 return Err(format!(
@@ -1298,18 +1313,16 @@ impl AccountSync {
                 ));
             }
         } else if bee.view.view().head().is_some_and(|head| head.length > 0)
-            && bee
-                .view
-                .view()
-                .get(b"meta/owner")
-                .await
+            && self
+                .until_closed(bee.view.view().get(b"meta/owner"))
+                .await?
                 .ok()
                 .flatten()
                 .is_some()
         {
-            let would_mutate = bee
-                .dry_run(vec![raw.clone()], true)
-                .await
+            let would_mutate = self
+                .until_closed(bee.dry_run(vec![raw.clone()], true))
+                .await?
                 .map_err(|e| e.to_string())?;
             if !would_mutate {
                 return Err(format!(

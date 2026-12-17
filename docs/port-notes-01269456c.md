@@ -111,4 +111,4 @@ note holds the rest. `PARITY.md` names the app PRs each Rust module absorbs.
 - 2026-12-17: `revokeWriter`, `renameWriter`, `rotateEpoch` and `migrateLocalLibrary` also run beside the worker
   loop. A relay stop gives the lifecycle step in flight 2 s, then begins the node's close under it, as
   `shutdown()` in `bin/relay.js` races `lifecycle` against 2 s: a startup directory publication that waits for a
-  grant no longer holds the stop. A claim's `meta/owner` read ends with the close too.
+  grant no longer holds the stop. A claim's `meta/owner` read ends with the close too, as do the account reads before an account write (`appendOp` reads a snapshot the closing session ends).
