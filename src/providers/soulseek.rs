@@ -692,26 +692,34 @@ struct Item {
     /// The name it is saved under.
     base: String,
     /// Its size, 0 until someone states it.
+    #[serde(default)]
     size: u64,
 }
 
-/// What a mirror was asked for, read from its payload.
+/// What a mirror was asked for, read from its payload. Saved under the app's names
+/// (`{ username, callerId, callerRelease, rawTitle, callerTrack }`); a job list that an earlier
+/// port wrote under its own names (`caller_id`, `release`, `title`, `track`) still loads.
 #[derive(Clone, Serialize, Deserialize)]
 struct Request {
     username: String,
     /// The caller's id, lowercased, or empty.
+    #[serde(rename = "callerId", alias = "caller_id", default)]
     caller_id: String,
     /// The album release the caller named.
+    #[serde(rename = "callerRelease", alias = "release", default)]
     release: Option<String>,
+    #[serde(rename = "rawTitle", alias = "title", default)]
     title: String,
-    /// Optional artist hint supplied by the caller when peer tags/folders omit it.
-    #[serde(default)]
-    artist: String,
-    /// Optional album hint supplied by the caller when peer tags/folders omit it.
-    #[serde(default)]
-    album: String,
     /// The track number in the caller's id (`mb:<release>:s01e05`).
+    #[serde(rename = "callerTrack", alias = "track", default)]
     track: Option<u32>,
+    /// Optional artist hint supplied by the caller when peer tags/folders omit it. The app's
+    /// request has no such field: it is saved only when the caller gave one.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    artist: String,
+    /// Optional album hint supplied by the caller when peer tags/folders omit it; saved likewise.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    album: String,
 }
 
 /// On-disk snapshot of durable Soulseek jobs (`<storage>/soulseek-jobs.json`).
@@ -721,31 +729,44 @@ struct PersistedJobs {
     jobs: Vec<PersistedJob>,
 }
 
+/// One saved job, written key for key as the app's `saveJobs` writes it, so either engine loads
+/// the other's list. The snake_case names of an earlier port still load.
 #[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct PersistedJob {
     id: String,
     request: Request,
     items: Vec<Item>,
+    #[serde(alias = "completed_files", default)]
     completed_files: Vec<String>,
+    #[serde(default)]
     status: String,
+    #[serde(default)]
     created: u64,
+    #[serde(default)]
     updated: u64,
+    #[serde(default)]
     bytes: u64,
+    #[serde(default)]
     total: Option<u64>,
+    #[serde(default)]
     file: String,
+    #[serde(alias = "file_index", default)]
     file_index: usize,
+    #[serde(default)]
     error: Option<String>,
+    #[serde(default)]
     note: Option<String>,
-    #[serde(default)]
-    transient_failure: bool,
-    #[serde(default)]
-    auto_resumes: u32,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     saved: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     placing: Option<Vec<Placing>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(alias = "part_dir", default, skip_serializing_if = "Option::is_none")]
     part_dir: Option<PartDir>,
+    #[serde(alias = "transient_failure", default)]
+    transient_failure: bool,
+    #[serde(alias = "auto_resumes", default)]
+    auto_resumes: u32,
 }
 
 /// What a download run keeps between progress reports.
@@ -2908,14 +2929,14 @@ impl Provider {
                         bytes: record.bytes,
                         total: record.total,
                         file: record.file.clone(),
-                        file_index: record.file_index,
-                        error: record.error.clone(),
-                        note: record.note.clone(),
-                        transient_failure: record.transient_failure,
-                        auto_resumes: record.auto_resumes,
+                        file_index: record.file_index.max(1),
+                        error: record.error.clone().filter(|error| !error.is_empty()),
+                        note: record.note.clone().filter(|note| !note.is_empty()),
                         saved: record.saved,
                         placing: record.placing.clone(),
                         part_dir: record.part_dir.clone(),
+                        transient_failure: record.transient_failure,
+                        auto_resumes: record.auto_resumes,
                     })
                 })
                 .collect()
@@ -3458,7 +3479,7 @@ fn load_persisted_jobs(storage: &str, placer: &Placer<'_>, now: u64) -> Vec<Arc<
         let Ok(entry) = serde_json::from_value::<PersistedJob>(entry) else {
             continue;
         };
-        if entry.items.is_empty() {
+        if entry.id.is_empty() || entry.request.username.is_empty() || entry.items.is_empty() {
             continue;
         }
         let work_dir = Path::new(storage).join(format!(".slsk-job-{}", entry.id));
@@ -4660,7 +4681,7 @@ mod placing_retention_tests {
         );
         assert_eq!(
             saved_jobs(storage)[0]
-                .get("part_dir")
+                .get("partDir")
                 .cloned()
                 .unwrap_or(Value::Null),
             Value::Null,
