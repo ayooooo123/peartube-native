@@ -322,9 +322,7 @@ impl Placer<'_> {
         let root = placing
             .and_then(plan_root)
             .map_or_else(|| resolve(self.root), |root| resolve(Path::new(root)));
-        let album = placing
-            .and_then(|placing| placing.first())
-            .and_then(|p| root.join(&p.to).parent().map(Path::to_path_buf));
+        let album = placing.and_then(|placing| plan_album(&root, placing));
         Placer {
             root: &root,
             move_file: self.move_file,
@@ -343,7 +341,14 @@ impl Placer<'_> {
             plan_root(placing).map_or_else(|| current.clone(), |root| resolve(Path::new(root)));
         // A plan for another import folder waits while that folder is gone: a folder made here
         // would hold the files where no import looks. A read-only one fails below, and waits too.
-        if root != current && !root.is_dir() {
+        // So does one with no entry at all while the album folder of the plan is missing: an
+        // unmounted drive can leave its empty mount folder, and the files would go to the disk
+        // under it. An album folder deleted from a library that holds anything still places.
+        let unmounted = || {
+            plan_album(&root, placing).is_none_or(|album| !album.is_dir())
+                && std::fs::read_dir(&root).is_ok_and(|mut entries| entries.next().is_none())
+        };
+        if root != current && (!root.is_dir() || unmounted()) {
             return Some(format!(
                 "the import folder {} is not available",
                 root.display()
@@ -426,6 +431,14 @@ impl Placer<'_> {
         }
         failure
     }
+}
+
+/// The album folder of a plan in its import folder `root`: the placement made it before its temp
+/// folder.
+fn plan_album(root: &Path, placing: &[Placing]) -> Option<PathBuf> {
+    placing
+        .first()
+        .and_then(|p| root.join(&p.to).parent().map(Path::to_path_buf))
 }
 
 /// The import folder that a plan was made in, when the plan records it.
@@ -4551,6 +4564,44 @@ mod placing_retention_tests {
         second.stop();
     }
 
+    /// A restart with an empty mount folder for the plan's import folder (an unmounted drive, its
+    /// album folder missing) places nothing there and keeps the plan and the download, until the
+    /// folder holds any entry.
+    #[tokio::test]
+    async fn a_plan_waits_while_its_import_folder_is_an_empty_mount_folder() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let storage = root.path();
+        let watch = root.path().join("watch");
+        std::fs::create_dir(&watch).expect("empty mount folder");
+        let full = track(82);
+        let (mut entry, work_dir) = job_fixture(
+            storage,
+            "mount",
+            "failed",
+            0,
+            &[("01 - One.flac", &full)],
+            &[("01 - One.flac", "Artist/Album/01 - One.flac")],
+            None,
+        );
+        entry["placing"][0]["root"] = json!(watch.to_string_lossy());
+        write_jobs(storage, &[&entry]);
+        plain(storage).stop();
+        assert!(names(&watch).is_empty(), "nothing went to the mount folder");
+        let saved = &saved_jobs(storage)[0];
+        assert!(saved["placing"].is_array(), "the plan stays");
+        let error = saved["error"].as_str().unwrap_or_default();
+        assert!(error.contains("is not available"), "{error}");
+        assert_eq!(sha_at(&work_dir.join("01 - One.flac")), sha(&full));
+
+        // The drive is mounted: its folder holds something.
+        std::fs::write(watch.join("library.txt"), "").expect("library entry");
+        plain(storage).stop();
+        let album = watch.join("Artist/Album");
+        assert_eq!(sha_at(&album.join("01 - One.flac")), sha(&full));
+        assert_eq!(listed(&album), ["01 - One.flac"]);
+        assert_eq!(saved_jobs(storage)[0].get("placing"), None);
+    }
+
     /// An unmounted drive can leave an empty mount folder: a temp folder that is not found there
     /// is not proven gone, so the restart keeps its record.
     #[tokio::test]
@@ -4653,7 +4704,9 @@ mod placing_retention_tests {
         };
 
         kept("offline");
-        // The drive is back, with the folder and the copy that the stopped move left in it.
+        // The drive is back, with the album folder that the placement made, and the temp folder
+        // and the copy that the stopped move left.
+        std::fs::create_dir_all(watch.join("Artist/Album")).expect("album folder");
         std::fs::create_dir_all(&part).expect("temp folder");
         std::fs::write(part.join(PART_OWNER), "token").expect("owner");
         std::fs::write(part.join(PART_FILE), &full[..10]).expect("part copy");
@@ -4721,6 +4774,8 @@ mod placing_retention_tests {
         let error = waits("gone");
         assert!(error.contains("is not available"), "{error}");
         std::fs::create_dir(&watch).expect("watch");
+        // A mounted drive: its folder holds something.
+        std::fs::write(watch.join("library.txt"), "").expect("library entry");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
