@@ -1802,6 +1802,17 @@ impl Provider {
                     message: error.to_string(),
                     status: None,
                 };
+                // The import starts in one step with the last check for a cancel, before anything
+                // is written: a cancel that came after the host's check wins here, and one that
+                // comes later finds the import started (`cancel_job`). A cancelled job is not
+                // saved, so a placement for it would have no plan to finish after a stop.
+                {
+                    let mut record = job.record.lock().expect("soulseek job");
+                    if record.cancelled {
+                        return Err(PlaceError::cancelled());
+                    }
+                    record.phase = "importing";
+                }
                 std::fs::create_dir_all(&album_dir).map_err(io)?;
                 // The list comes before the pin: a folder with a pin and no list counts every file
                 // in it as mirrored, and a stop before the moves must not leave the files of
@@ -1861,7 +1872,6 @@ impl Provider {
                 let was_saved = {
                     let mut record = job.record.lock().expect("soulseek job");
                     record.part_dir = Some(part_dir.clone());
-                    record.phase = "importing";
                     std::mem::replace(&mut record.saved, true)
                 };
                 // A plan that is not saved cannot finish after a stop between two moves: no file
@@ -4088,6 +4098,60 @@ mod placing_retention_tests {
         assert_eq!(tracks.len(), 2, "the restart moved the second file");
         assert_eq!(listed(&album_dir), tracks);
         second.stop();
+    }
+
+    /// A cancel that lands after the host's last check, while the job still waits for the folder,
+    /// wins: nothing is placed. A cancelled job is not saved, so a placement for it would have no
+    /// plan to finish after a stop.
+    #[tokio::test]
+    async fn a_cancel_after_the_hosts_last_check_places_nothing() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let storage = root.path();
+        let (one, two) = (track(76), track(77));
+        let served = served(&[("One.flac", &[&one]), ("Two.flac", &[&two])]);
+        let moved: Arc<Mutex<Vec<PathBuf>>> = Arc::default();
+        let recording: MoveFile = Arc::new({
+            let moved = moved.clone();
+            move |from, to, _part_dir| {
+                moved.lock().expect("moved").push(to.to_path_buf());
+                std::fs::rename(from, to)
+            }
+        });
+        let provider = plugin(storage, &Arc::default(), &served, recording);
+        let host: PlaceAndScan = Arc::new({
+            let provider = provider.clone();
+            move |place, cancelled, _await_late| {
+                let provider = provider.clone();
+                Box::pin(async move {
+                    assert!(!cancelled(), "the host's last check passes");
+                    let id = provider.list_jobs()[0]["jobId"]
+                        .as_str()
+                        .expect("job id")
+                        .to_owned();
+                    let view = provider.cancel_job(&id).expect("job");
+                    assert_eq!(view["status"], "cancelled", "the job still waits");
+                    place()?;
+                    Ok(Scan::empty())
+                })
+            }
+        });
+        let result = provider
+            .mirror(
+                &json!({
+                    "username": "peer", "title": "Artist - Album (2024)", "wait": true,
+                    "files": album_files(&["One.flac", "Two.flac"])
+                }),
+                Some(host),
+            )
+            .await;
+        assert!(moved.lock().expect("moved").is_empty(), "no file moved");
+        assert!(
+            !storage.join("staging").exists(),
+            "nothing is written in the import folder"
+        );
+        let error = result.expect_err("the cancel won");
+        assert!(error.message.contains("Cancelled"), "{}", error.message);
+        provider.stop();
     }
 
     /// Two saves at once write in the order of their snapshots: an older snapshot never replaces
