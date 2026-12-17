@@ -368,12 +368,18 @@ impl Backend {
                     let _ = ready_tx.send(Ok(Arc::clone(&ingress)));
 
                     let mut writes = Writes::new();
+                    let mut barriers = Vec::new();
                     let line_out = |line: String| write_bytes_sink(&sink, line.into_bytes());
                     loop {
                         while let Some(timer) = app.take_due() {
                             app.timer(timer).await;
                         }
                         drain_bytes_events(&mut event_rx, &emit, &sink);
+                        // Release fake-clock callers only after the writes have answered and
+                        // their events have drained. Keep serving lifecycle commands meanwhile.
+                        if writes.is_empty() {
+                            barriers.clear();
+                        }
                         let deadline = app.next_deadline();
                         tokio::select! {
                             command = incoming.recv() => match command {
@@ -397,9 +403,7 @@ impl Backend {
                                     app.suspend(linger, generation).await
                                 }
                                 Some(Command::Resume(error)) => app.resume(error).await,
-                                Some(Command::Barrier(reached)) => {
-                                    let _ = reached.send(());
-                                }
+                                Some(Command::Barrier(reached)) => barriers.push(reached),
                                 Some(Command::Shutdown) => {
                                     media.abort_all(None, None);
                                     peer.set_api(None);
@@ -509,11 +513,17 @@ impl Backend {
                     ));
                     let write = |line: String| write(&sink, line);
                     let mut writes = Writes::new();
+                    let mut barriers = Vec::new();
                     loop {
                         while let Some(timer) = app.take_due() {
                             app.timer(timer).await;
                         }
                         write_events(&mut event_rx, &write);
+                        // Release fake-clock callers only after the writes have answered and
+                        // their events have drained. Keep serving lifecycle commands meanwhile.
+                        if writes.is_empty() {
+                            barriers.clear();
+                        }
                         let deadline = app.next_deadline();
                         tokio::select! {
                             command = incoming.recv() => match command {
@@ -537,9 +547,7 @@ impl Backend {
                                     app.suspend(linger, generation).await
                                 }
                                 Some(Command::Resume(error)) => app.resume(error).await,
-                                Some(Command::Barrier(reached)) => {
-                                    let _ = reached.send(());
-                                }
+                                Some(Command::Barrier(reached)) => barriers.push(reached),
                                 Some(Command::Shutdown) => {
                                     app.shutdown().await;
                                     // The close ended every write still waiting.
@@ -604,14 +612,16 @@ impl Backend {
     pub fn resume(&self) {
         self.suspension.resume();
     }
-    /// Blocks until the loop ran every line, `suspend` and `resume` sent so far. Hosts do not
+    /// Blocks until the loop ran every line, `suspend` and `resume` and all writes answered.
+    /// A write waiting for a grant can therefore hold the caller indefinitely. Hosts do not
     /// need it. A test that steps a fake clock calls it before the clock moves: the suspension
     /// thread hands a lifecycle step to the loop on its own time, and a clock step that ran
     /// first would pass the linger timer by. Never call it from the line sink: the loop answers.
     #[doc(hidden)]
     pub fn caught_up(&self) {
         self.suspension.settle();
-        let (reached, applied) = mpsc::sync_channel(1);
+        // The loop drops the sender when caught up, or on shutdown.
+        let (reached, applied) = mpsc::sync_channel(0);
         if self.ingress.send(Ingress::Barrier(reached)).is_ok() {
             let _ = applied.recv();
         }
