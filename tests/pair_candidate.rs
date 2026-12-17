@@ -2286,7 +2286,7 @@ async fn guest_receiver_qr_link_migrates_media_across_distinct_stores() {
         json!({
             "guest": true,
             "peerStorage": receiver_dir.display().to_string(),
-            "settings": { "bootstrap": bootstrap, "lan": false }
+            "settings": { "bootstrap": bootstrap, "lanDiscovery": false }
         }),
     )
     .await;
@@ -2359,7 +2359,7 @@ async fn guest_receiver_qr_link_migrates_media_across_distinct_stores() {
             "settings": {
                 "masterSeed": phone_id.master_seed_hex(),
                 "bootstrap": bootstrap,
-                "lan": false
+                "lanDiscovery": false
             }
         }),
     )
@@ -2533,7 +2533,7 @@ async fn unrelated_account_start_does_not_migrate_prior_receiver_media() {
             "settings": {
                 "masterSeed": acct_a.master_seed_hex(),
                 "bootstrap": bootstrap,
-                "lan": false
+                "lanDiscovery": false
             }
         }),
     )
@@ -2552,7 +2552,7 @@ async fn unrelated_account_start_does_not_migrate_prior_receiver_media() {
             "settings": {
                 "masterSeed": acct_b.master_seed_hex(),
                 "bootstrap": bootstrap,
-                "lan": false
+                "lanDiscovery": false
             }
         }),
     )
@@ -3623,7 +3623,7 @@ async fn locked_matching_destination_preserves_guest_handoff_until_unlock() {
         json!({
             "guest": true,
             "peerStorage": storage(receiver_dir.path()),
-            "settings": { "bootstrap": bootstrap, "lan": false }
+            "settings": { "bootstrap": bootstrap, "lanDiscovery": false }
         }),
     )
     .await;
@@ -3681,7 +3681,7 @@ async fn locked_matching_destination_preserves_guest_handoff_until_unlock() {
         json!({
             "trackersDir": storage(trackers_dir.path()),
             "defaultFolder": "default",
-            "settings": { "bootstrap": bootstrap, "lan": false }
+            "settings": { "bootstrap": bootstrap, "lanDiscovery": false }
         }),
     )
     .await;

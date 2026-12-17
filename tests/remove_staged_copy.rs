@@ -100,7 +100,7 @@ async fn remove_deletes_the_staged_copy_of_the_removed_item_and_keeps_the_others
         "start",
         json!({
             "storageDir": storage.display().to_string(),
-            "settings": { "bootstrap": ["127.0.0.1:9"], "lan": false }
+            "settings": { "bootstrap": ["127.0.0.1:9"], "lanDiscovery": false }
         }),
     )
     .await
