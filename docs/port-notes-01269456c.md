@@ -244,3 +244,7 @@ partial file in the import folder. Not changed here.
 - 2026-12-17: `JS_REF` is app `2f7dda893` (app PR #919 head). Its contract change is the Soulseek temp folder record
   (the "Soulseek temp files under an import folder" table above, `src/providers/soulseek.js`); the port has it.
   `check.mjs` at that commit: 15 of 15 match.
+- 2026-12-17: `JS_REF` is app `6d2985051` (app PR #919 head). Its contract changes are the refollow wait for the
+  unfollow's cleanup (`src/node/sources.js`, `0fb412e44`), the metadata add wait for the removal's wakeup
+  (`src/node/meta.js`, `6d2985051`) and a legacy Soulseek plan's import folder saved with its temp folder record
+  (`src/providers/soulseek.js`, `1ad405a6f`); the port has all three. `check.mjs` at that commit: 15 of 15 match.
