@@ -147,6 +147,10 @@ pub(crate) fn default_move_file() -> MoveFile {
 struct Placing {
     from: String,
     to: String,
+    /// The import folder at plan time (absolute): `to` is relative to it. A restart can sweep
+    /// another folder (this one was read-only or gone), and the files still go here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    root: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sidecar: Option<String>,
     /// The download's [`file_identity`]: once `from` is gone, a file at `to` with this identity
@@ -214,6 +218,10 @@ impl Placer<'_> {
     /// A new temp folder for one placement. It is in the import folder, so that its copies are on
     /// the file system of the album folders.
     fn make_part_dir(&self) -> std::io::Result<PartDir> {
+        #[cfg(test)]
+        if REFUSE_PART_DIRS.get() {
+            return Err(std::io::Error::other("no space left on device"));
+        }
         std::fs::create_dir_all(self.root)?;
         let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
@@ -303,8 +311,22 @@ impl Placer<'_> {
     /// first error: then the plan and the download folder stay, because the download folder can
     /// hold the only full copy of a track.
     fn finish_placing(&self, work_dir: &Path, placing: &mut [Placing]) -> Option<String> {
-        let root = resolve(self.root);
-        let part_dir = match self.make_part_dir() {
+        let current = resolve(self.root);
+        let root =
+            plan_root(placing).map_or_else(|| current.clone(), |root| resolve(Path::new(root)));
+        // A plan for another import folder waits while that folder is gone: a folder made here
+        // would hold the files where no import looks. A read-only one fails below, and waits too.
+        if root != current && !root.is_dir() {
+            return Some(format!(
+                "the import folder {} is not available",
+                root.display()
+            ));
+        }
+        let placer = Placer {
+            root: &root,
+            move_file: self.move_file,
+        };
+        let part_dir = match placer.make_part_dir() {
             Ok(part_dir) => part_dir,
             Err(error) => return Some(error.to_string()),
         };
@@ -329,7 +351,7 @@ impl Placer<'_> {
                 .filter(|(j, _)| *j != i)
                 .map(|(_, path)| path.clone())
                 .collect();
-            let placed = self
+            let placed = placer
                 .place_saved(
                     &work_dir.join(&p.from),
                     &planned,
@@ -371,12 +393,17 @@ impl Placer<'_> {
                 eprintln!("soulseek placement finish failed: {message}");
             }
         }
-        self.remove_part_dir(Some(&part_dir));
+        placer.remove_part_dir(Some(&part_dir));
         if failure.is_none() {
             let _ = std::fs::remove_dir_all(work_dir);
         }
         failure
     }
+}
+
+/// The import folder that a plan was made in, when the plan records it.
+fn plan_root(placing: &[Placing]) -> Option<&str> {
+    placing.first().and_then(|p| p.root.as_deref())
 }
 
 /// A request the provider refuses or could not finish. `status` is the HTTP status the app's error
@@ -1889,6 +1916,9 @@ impl Provider {
                     .collect();
                 let dests = free_paths(&album_dir, &wanted).map_err(io)?;
                 let root = Path::new(&provider.0.staging_root);
+                // The temp folder comes first: a placement that cannot make it has set nothing, so
+                // the job keeps no plan and may still be retried.
+                let part_dir = provider.placer().make_part_dir().map_err(io)?;
                 // The plan is saved before the first file moves: a process that stops between two
                 // moves, or before the next save, comes back with `placing` and finishes the moves
                 // (`finish_placing`). It must not download again: the next import adds the files.
@@ -1906,15 +1936,16 @@ impl Provider {
                             .unwrap_or(dest)
                             .to_string_lossy()
                             .into_owned(),
+                        root: Some(resolve(root).to_string_lossy().into_owned()),
                         sidecar: sidecar.clone(),
                         identity: file_identity(tmp_path),
                     })
                     .collect();
-                job.record.lock().expect("soulseek job").placing = Some(plan);
-                // The temp folder is recorded with the plan, before any copy into it.
-                let part_dir = provider.placer().make_part_dir().map_err(io)?;
+                // The plan, its temp folder and `saved` are set in one step: a job with a plan is
+                // saved, so it is never downloaded again (`retry_job`).
                 let was_saved = {
                     let mut record = job.record.lock().expect("soulseek job");
+                    record.placing = Some(plan);
                     record.part_dir = Some(part_dir.clone());
                     std::mem::replace(&mut record.saved, true)
                 };
@@ -3445,14 +3476,25 @@ fn load_persisted_jobs(storage: &str, placer: &Placer<'_>, now: u64) -> Vec<Arc<
             _ => continue,
         };
         // A saved album whose library write still ran at close: the next import adds its files;
-        // a new download would place a second copy.
-        let saved = entry.saved;
+        // a new download would place a second copy. A job with a plan is saved too, also one that
+        // an earlier version left unsaved: the plan puts its files in the import folder.
+        let had_placing = entry.placing.is_some();
+        let saved = entry.saved || had_placing;
         let closed_while_saving = saved && status == "queued";
         if closed_while_saving {
             status = "failed";
         }
-        placer.remove_part_dir(entry.part_dir.as_ref());
-        let had_placing = entry.placing.is_some();
+        // The temp folder is in the import folder that the plan was made in.
+        let part_root = entry
+            .placing
+            .as_deref()
+            .and_then(plan_root)
+            .map_or_else(|| resolve(placer.root), |root| resolve(Path::new(root)));
+        Placer {
+            root: &part_root,
+            move_file: placer.move_file,
+        }
+        .remove_part_dir(entry.part_dir.as_ref());
         let mut placing = entry.placing;
         let unplaced = placing
             .as_mut()
@@ -3624,6 +3666,8 @@ type SavePause = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
 thread_local! {
     /// Tests: each save of a job list that holds a placement plan fails on this thread, as on a full disk.
     static REFUSE_PLAN_SAVES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Tests: each new placement temp folder fails on this thread, as on a full disk.
+    static REFUSE_PART_DIRS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Tests: the next save on this thread signals once it has its snapshot, then waits to be
     /// released before it writes.
     static PAUSE_SAVE: std::cell::RefCell<Option<SavePause>> = const { std::cell::RefCell::new(None) };
@@ -4298,6 +4342,7 @@ mod placing_retention_tests {
             .placing = Some(vec![Placing {
             from: "01 - One.flac".into(),
             to: "Artist/Album/01 - One.flac".into(),
+            root: None,
             sidecar: None,
             identity: None,
         }]);
@@ -4440,6 +4485,143 @@ mod placing_retention_tests {
             "the restart placed both files, each under its own name"
         );
         second.stop();
+    }
+
+    /// A restart that sweeps another import folder (the one of the plan is gone or read-only)
+    /// keeps the plan and the download until that folder is back, then places the files there.
+    #[tokio::test]
+    async fn a_plan_for_an_import_folder_that_is_gone_waits_for_it() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let storage = root.path();
+        let watch = root.path().join("watch");
+        let full = track(76);
+        let (mut entry, work_dir) = job_fixture(
+            storage,
+            "away",
+            "failed",
+            0,
+            &[("01 - One.flac", &full)],
+            &[("01 - One.flac", "Artist/Album/01 - One.flac")],
+            None,
+        );
+        entry["placing"][0]["root"] = json!(watch.to_string_lossy());
+        write_jobs(storage, &[&entry]);
+        let waits = |why: &str| {
+            let provider = plain(storage);
+            provider.stop();
+            let saved = &saved_jobs(storage)[0];
+            assert!(saved["placing"].is_array(), "{why}: the plan stays");
+            assert_eq!(
+                sha_at(&work_dir.join("01 - One.flac")),
+                sha(&full),
+                "{why}: the download stays"
+            );
+            assert!(
+                !storage.join("staging/Artist").exists(),
+                "{why}: nothing went to the folder of this start"
+            );
+            saved["error"].as_str().unwrap_or_default().to_owned()
+        };
+
+        let error = waits("gone");
+        assert!(error.contains("is not available"), "{error}");
+        std::fs::create_dir(&watch).expect("watch");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&watch, std::fs::Permissions::from_mode(0o555))
+                .expect("read-only");
+            waits("read-only");
+            std::fs::set_permissions(&watch, std::fs::Permissions::from_mode(0o755))
+                .expect("writable");
+        }
+
+        let back = plain(storage);
+        back.stop();
+        let album = watch.join("Artist/Album");
+        assert_eq!(sha_at(&album.join("01 - One.flac")), sha(&full));
+        assert_eq!(listed(&album), ["01 - One.flac"]);
+        assert_eq!(saved_jobs(storage)[0].get("placing"), None);
+        assert!(!work_dir.exists());
+    }
+
+    /// A placement whose temp folder cannot be made has set no plan: a restart does not move the
+    /// download of a job that a retry may download again.
+    #[tokio::test]
+    async fn a_placement_whose_temp_folder_fails_keeps_no_plan() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let storage = root.path();
+        let one = track(77);
+        let served = served(&[("01 - One.flac", &[&one])]);
+        let first = plugin(storage, &Arc::default(), &served, rename_move());
+        REFUSE_PART_DIRS.set(true);
+        let error = mirror_album(&first, &["01 - One.flac"])
+            .await
+            .expect_err("no temp folder");
+        REFUSE_PART_DIRS.set(false);
+        assert!(error.message.contains("no space left"), "{}", error.message);
+        first.stop();
+        let saved = &saved_jobs(storage)[0];
+        assert_eq!(
+            json!([
+                saved["status"],
+                saved.get("saved").cloned().unwrap_or(json!(false)),
+                saved.get("placing").cloned().unwrap_or(Value::Null)
+            ]),
+            json!(["failed", false, null]),
+            "the job keeps no plan and is not marked as saved"
+        );
+
+        let second = plugin(storage, &Arc::default(), &served, rename_move());
+        second.stop();
+        let work_dirs: Vec<String> = names(storage)
+            .into_iter()
+            .filter(|name| name.starts_with(".slsk-job-"))
+            .collect();
+        assert_eq!(work_dirs.len(), 1, "the download folder is still there");
+        let work_dir = storage.join(&work_dirs[0]);
+        let kept: Vec<String> = names(&work_dir)
+            .iter()
+            .map(|name| sha_at(&work_dir.join(name)))
+            .collect();
+        assert!(
+            kept.contains(&sha(&one)),
+            "the restart moved no track of a retryable job"
+        );
+    }
+
+    /// A plan saved without `saved` (as an earlier version could) still marks its job saved: the
+    /// restart places the files, so a retry would download them again.
+    #[tokio::test]
+    async fn a_restored_plan_is_never_downloaded_again() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let storage = root.path();
+        let full = track(78);
+        let (mut entry, _work_dir) = job_fixture(
+            storage,
+            "unsaved",
+            "failed",
+            0,
+            &[("01 - One.flac", &full)],
+            &[("01 - One.flac", "Artist/Album/01 - One.flac")],
+            None,
+        );
+        entry
+            .as_object_mut()
+            .expect("entry")
+            .remove("saved")
+            .expect("saved");
+        write_jobs(storage, &[&entry]);
+        let provider = plain(storage);
+        assert_eq!(
+            sha_at(&storage.join("staging/Artist/Album/01 - One.flac")),
+            sha(&full),
+            "the restart placed the file"
+        );
+        let view = provider.retry_job("unsaved", None).expect("job");
+        provider.stop();
+        assert_eq!(view["status"], "failed", "the retry is refused");
+        assert_eq!(saved_jobs(storage)[0]["saved"], true);
     }
 
     #[tokio::test]
