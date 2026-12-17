@@ -212,6 +212,8 @@ fn resolve(path: &Path) -> PathBuf {
 struct Placer<'a> {
     root: &'a Path,
     move_file: &'a MoveFile,
+    /// The relay's storage folder: its `staging` folder is never a mount.
+    storage: &'a str,
 }
 
 impl Placer<'_> {
@@ -326,6 +328,7 @@ impl Placer<'_> {
         Placer {
             root: &root,
             move_file: self.move_file,
+            storage: self.storage,
         }
         .remove_part_dir(record, album.as_deref())
     }
@@ -341,14 +344,17 @@ impl Placer<'_> {
             plan_root(placing).map_or_else(|| current.clone(), |root| resolve(Path::new(root)));
         // A plan for another import folder waits while that folder is gone: a folder made here
         // would hold the files where no import looks. A read-only one fails below, and waits too.
-        // So does one with no entry at all while the album folder of the plan is missing: an
-        // unmounted drive can leave its empty mount folder, and the files would go to the disk
-        // under it. An album folder deleted from a library that holds anything still places.
+        // Any import folder but the storage's own `staging` waits while it holds no entry at all
+        // and the album folder of the plan is missing: an unmounted drive can leave its empty
+        // mount folder, which the host then takes as the import folder, and the files would go to
+        // the disk under it. An album folder deleted from a library that holds anything still
+        // places.
         let unmounted = || {
-            plan_album(&root, placing).is_none_or(|album| !album.is_dir())
+            root != resolve(Path::new(&join(self.storage, "staging")))
+                && plan_album(&root, placing).is_none_or(|album| !album.is_dir())
                 && std::fs::read_dir(&root).is_ok_and(|mut entries| entries.next().is_none())
         };
-        if root != current && (!root.is_dir() || unmounted()) {
+        if (root != current && !root.is_dir()) || unmounted() {
             return Some(format!(
                 "the import folder {} is not available",
                 root.display()
@@ -357,6 +363,7 @@ impl Placer<'_> {
         let placer = Placer {
             root: &root,
             move_file: self.move_file,
+            storage: self.storage,
         };
         let part_dir = match placer.make_part_dir() {
             Ok(part_dir) => part_dir,
@@ -875,6 +882,7 @@ impl Provider {
             let placer = Placer {
                 root: Path::new(&staging_root),
                 move_file: &options.move_file,
+                storage: &options.storage,
             };
             load_persisted_jobs(&options.storage, &placer, (options.now_ms)())
         } else {
@@ -936,6 +944,7 @@ impl Provider {
         Placer {
             root: Path::new(&self.0.staging_root),
             move_file: &self.0.move_file,
+            storage: &self.0.storage,
         }
     }
 
@@ -3762,6 +3771,7 @@ mod persisted_jobs_tests {
         let placer = Placer {
             root: Path::new(storage),
             move_file: &move_file,
+            storage,
         };
         load_persisted_jobs(storage, &placer, NOW)
     }
@@ -4025,6 +4035,21 @@ mod placing_retention_tests {
 
     fn plain(storage: &Path) -> Provider {
         plugin(storage, &Arc::default(), &served(&[]), rename_move())
+    }
+
+    /// A plugin whose import folder is `root`, as the host passes a writable `watch-dir`.
+    fn plain_at(storage: &Path, root: &Path) -> Provider {
+        let mut options = Options::new(
+            storage.to_string_lossy(),
+            Some(Arc::new(ServingBackend(served(&[])))),
+            Arc::new(OsRandom),
+            Arc::new(|| NOW),
+        );
+        options.user = "tester".into();
+        options.pass = "secret".into();
+        options.durable = true;
+        options.staging_root = Some(root.to_string_lossy().into_owned());
+        Provider::new(options)
     }
 
     fn failing_moves(storage: &Path) -> Provider {
@@ -4599,6 +4624,76 @@ mod placing_retention_tests {
         let album = watch.join("Artist/Album");
         assert_eq!(sha_at(&album.join("01 - One.flac")), sha(&full));
         assert_eq!(listed(&album), ["01 - One.flac"]);
+        assert_eq!(saved_jobs(storage)[0].get("placing"), None);
+    }
+
+    /// The host takes a writable empty mount folder (an unmounted drive) as the import folder: a
+    /// restart places nothing there while the album folder of the plan is missing, and keeps the
+    /// plan and the download until the folder holds any entry.
+    #[tokio::test]
+    async fn a_plan_waits_while_the_current_import_folder_is_an_empty_mount_folder() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let storage = root.path();
+        let watch = resolve(&root.path().join("watch"));
+        std::fs::create_dir(&watch).expect("empty mount folder");
+        let full = track(83);
+        let (mut entry, work_dir) = job_fixture(
+            storage,
+            "current",
+            "failed",
+            0,
+            &[("01 - One.flac", &full)],
+            &[("01 - One.flac", "Artist/Album/01 - One.flac")],
+            None,
+        );
+        entry["placing"][0]["root"] = json!(watch.to_string_lossy());
+        write_jobs(storage, &[&entry]);
+        plain_at(storage, &watch).stop();
+        assert!(names(&watch).is_empty(), "nothing went to the mount folder");
+        let saved = &saved_jobs(storage)[0];
+        assert!(saved["placing"].is_array(), "the plan stays");
+        let error = saved["error"].as_str().unwrap_or_default();
+        assert!(error.contains("is not available"), "{error}");
+        assert_eq!(sha_at(&work_dir.join("01 - One.flac")), sha(&full));
+
+        // The drive is mounted: its folder holds something.
+        std::fs::write(watch.join("library.txt"), "").expect("library entry");
+        plain_at(storage, &watch).stop();
+        let album = watch.join("Artist/Album");
+        assert_eq!(sha_at(&album.join("01 - One.flac")), sha(&full));
+        assert_eq!(saved_jobs(storage)[0].get("placing"), None);
+    }
+
+    /// The storage's own `staging` folder is never a mount: a plan for it places even while it
+    /// is empty and the import folder is another one.
+    #[tokio::test]
+    async fn an_empty_storage_staging_folder_still_takes_its_plan() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let storage = root.path();
+        let staging = resolve(&storage.join("staging"));
+        std::fs::create_dir(&staging).expect("empty staging folder");
+        let watch = storage.join("watch");
+        std::fs::create_dir(&watch).expect("import folder");
+        std::fs::write(watch.join("library.txt"), "").expect("library entry");
+        let full = track(84);
+        let (mut entry, _work_dir) = job_fixture(
+            storage,
+            "own",
+            "failed",
+            0,
+            &[("01 - One.flac", &full)],
+            &[("01 - One.flac", "Artist/Album/01 - One.flac")],
+            None,
+        );
+        entry["placing"][0]["root"] = json!(staging.to_string_lossy());
+        write_jobs(storage, &[&entry]);
+        plain_at(storage, &watch).stop();
+        let placed = staging.join("Artist/Album/01 - One.flac");
+        assert!(
+            placed.exists(),
+            "the plan placed into the storage's staging folder"
+        );
+        assert_eq!(sha_at(&placed), sha(&full));
         assert_eq!(saved_jobs(storage)[0].get("placing"), None);
     }
 
