@@ -339,22 +339,16 @@ impl Placer<'_> {
     /// first error: then the plan and the download folder stay, because the download folder can
     /// hold the only full copy of a track.
     fn finish_placing(&self, work_dir: &Path, placing: &mut [Placing]) -> Option<String> {
-        let current = resolve(self.root);
         let root =
-            plan_root(placing).map_or_else(|| current.clone(), |root| resolve(Path::new(root)));
-        // A plan for another import folder waits while that folder is gone: a folder made here
-        // would hold the files where no import looks. A read-only one fails below, and waits too.
-        // Any import folder but the storage's own `staging` waits while it holds no entry at all
-        // and the album folder of the plan is missing: an unmounted drive can leave its empty
-        // mount folder, which the host then takes as the import folder, and the files would go to
-        // the disk under it. An album folder deleted from a library that holds anything still
-        // places.
-        let unmounted = || {
-            root != resolve(Path::new(&join(self.storage, "staging")))
-                && plan_album(&root, placing).is_none_or(|album| !album.is_dir())
-                && std::fs::read_dir(&root).is_ok_and(|mut entries| entries.next().is_none())
-        };
-        if (root != current && !root.is_dir()) || unmounted() {
+            plan_root(placing).map_or_else(|| resolve(self.root), |root| resolve(Path::new(root)));
+        // Only the storage's own `staging` folder is never a mount: it may be made here. Any other
+        // import folder, the current one too, waits while it is missing, cannot be read or holds
+        // no entry at all: an unmounted drive leaves no folder or an empty one, and the files
+        // would go to the disk under it, where no import looks once the drive is back. The album
+        // folder of a plan is an entry, so a folder that holds it places; so does a library that
+        // holds anything after its album folder was deleted. A read-only folder fails below, and
+        // waits too.
+        if root != resolve(Path::new(&join(self.storage, "staging"))) && !has_entries(&root) {
             return Some(format!(
                 "the import folder {} is not available",
                 root.display()
@@ -438,6 +432,12 @@ impl Placer<'_> {
         }
         failure
     }
+}
+
+/// `hasEntries`: whether `path` is a folder that can be read and holds an entry. A missing,
+/// unreadable or empty folder answers false.
+fn has_entries(path: &Path) -> bool {
+    std::fs::read_dir(path).is_ok_and(|mut entries| entries.next().is_some())
 }
 
 /// The album folder of a plan in its import folder `root`: the placement made it before its temp
@@ -4662,6 +4662,47 @@ mod placing_retention_tests {
         let album = watch.join("Artist/Album");
         assert_eq!(sha_at(&album.join("01 - One.flac")), sha(&full));
         assert_eq!(saved_jobs(storage)[0].get("placing"), None);
+    }
+
+    /// The current import folder can go after the start (an unmounted drive): a restart and a
+    /// dismissal wait and make no folder there, and the dismissal places the plan once the folder
+    /// is back.
+    #[tokio::test]
+    async fn a_plan_waits_while_the_current_import_folder_is_gone_after_the_start() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let storage = root.path();
+        let watch = resolve(&root.path().join("watch"));
+        let full = track(85);
+        let (mut entry, work_dir) = job_fixture(
+            storage,
+            "gone",
+            "failed",
+            0,
+            &[("01 - One.flac", &full)],
+            &[("01 - One.flac", "Artist/Album/01 - One.flac")],
+            None,
+        );
+        entry["placing"][0]["root"] = json!(watch.to_string_lossy());
+        write_jobs(storage, &[&entry]);
+        let first = plain_at(storage, &watch);
+        assert!(!watch.exists(), "the restart made no import folder");
+
+        let kept = first.cancel_job("gone").expect("job");
+        assert_eq!(kept["status"], "failed", "the dismissal kept the job");
+        let error = kept["error"].as_str().unwrap_or_default();
+        assert!(error.contains("is not available"), "{error}");
+        assert!(!watch.exists(), "the dismissal made no import folder");
+        assert_eq!(sha_at(&work_dir.join("01 - One.flac")), sha(&full));
+
+        // The drive is back: its folder holds something.
+        std::fs::create_dir(&watch).expect("watch");
+        std::fs::write(watch.join("library.txt"), "").expect("library entry");
+        assert_eq!(first.cancel_job("gone").expect("job")["status"], "removed");
+        assert_eq!(
+            sha_at(&watch.join("Artist/Album/01 - One.flac")),
+            sha(&full)
+        );
+        first.stop();
     }
 
     /// The storage's own `staging` folder is never a mount: a plan for it places even while it

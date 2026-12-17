@@ -31,6 +31,24 @@ note holds the rest. `PARITY.md` names the app PRs each Rust module absorbs.
 | The worker reads the host's grace. | The grace is fixed at 15 s, and the close budget is 14 s. | Every host passes the same 15 s. |
 | A worker `remove` with no peer API still runs `removeEntries`. | With no API, `App::remove_entry` runs the same `removeEntries` without a mirror. | The mirror lives in the API; without it there is no staged copy to delete. |
 
+## Soulseek import folder rule
+
+Both engines follow this table (`finishPlacing` / `finish_placing`, app PR #919). "Waits" means that the plan, the
+download folder and the temp folder record stay, and the job error is "the import folder <root> is not available".
+"Another import folder" covers both the current watch folder and the folder that an older plan names. Only
+`<storage>/staging` is never a mount.
+
+| Path | Kind | Missing | Unreadable | Empty | Read-only, with entries | Entries, no album folder | Album folder present |
+|---|---|---|---|---|---|---|---|
+| First placement of a download (`place`), and a retry, which downloads again: only a failed job without a plan can retry | Current import folder, of any kind | Made (`mkdir -p` of the album folder) | Places if it can write there, else the job fails without a plan | Places | The album folder fails, so the job fails without a plan | Places | Places in it; a taken name gets a free one |
+| Restart recovery, and dismissal finishing a plan (`finishPlacing`) | Another import folder | Waits | Waits | Waits | The temp folder fails, so it waits with that error | Places, and makes the album folder | Places |
+| The same | `<storage>/staging` | Made, then places | Places if it can write there, else waits with the error | Places | The temp folder fails, so it waits | Places | Places |
+| Stale temp folder removal (`removeStalePartDir`), before both of the above | Any | Makes nothing; the record stays | The record stays | The record stays | The record stays while the folder cannot go | The record stays unless the folder is ours and goes | It goes if ours; a missing one counts as gone |
+
+The first placement's choice of the current folder is the mirror's, at start (`writableDir` in `src/mirror.js`,
+`writable_dir` in `mirror.rs`). It is not in this rule: a download that lands after the watch folder has gone or
+emptied still goes to the folder that was chosen at start.
+
 ## Not ported
 
 - `repairUnannounced()` (`src/acquire.js`); see [`port-notes-external-meta.md`](port-notes-external-meta.md).
