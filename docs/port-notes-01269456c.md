@@ -103,6 +103,11 @@ note holds the rest. `PARITY.md` names the app PRs each Rust module absorbs.
   `isDirectory` replaces a `statSync` option that bare-fs lacks; the port uses `Path::is_dir`. The backend runs a
   `remove` that waits for a grant beside the worker loop, and a host shutdown ends it (worker row in `PARITY.md`).
   `check.mjs` at that commit: 15 of 15 match.
+- 2026-12-17: `JS_REF` is app `37f8ec775` (app PR #919 head). Its contract changes are three Soulseek rules, ported
+  in the same round: a restart or a dismissal that finishes a plan removes the stale temp folder first
+  (`removeStalePartDir`); a temp folder that is not found counts as gone only while the plan's album folder
+  (`planAlbum`) is there; and a plan for another import folder waits while that folder is empty and the album folder
+  is missing. `check.mjs` at that commit: 15 of 15 match, `jobsFiles` included.
 - 2026-12-17: `revokeWriter`, `renameWriter`, `rotateEpoch` and `migrateLocalLibrary` also run beside the worker
   loop. A relay stop gives the lifecycle step in flight 2 s, then begins the node's close under it, as
   `shutdown()` in `bin/relay.js` races `lifecycle` against 2 s: a startup directory publication that waits for a
