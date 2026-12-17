@@ -383,6 +383,22 @@ impl Inner {
         *lock(&self.active) = None;
     }
 
+    /// A load that fails before it plays leaves the holders it joined: it never gets a seq, so the
+    /// idle check never ends it. A newer load or a stop already left them (`end_load`), and the
+    /// holders are then the newer load's own.
+    fn leave_failed_load(&self, load: u64) {
+        let holders = {
+            let mut current = lock(&self.load);
+            if self.loads.load(Ordering::Acquire) != load {
+                return;
+            }
+            std::mem::take(&mut current.holders)
+        };
+        for leave in holders {
+            leave();
+        }
+    }
+
     /// `checkLoad`: a load that a newer load, a stop or close overtook while it waited goes no
     /// further: it must not install its film or start the player after them.
     fn check_load(&self, load: u64) -> Result<(), CastError> {
@@ -469,7 +485,13 @@ impl Inner {
                 .map(|hex| self.peer.join_holder(hex, &watch))
                 .collect();
         }
-        let core = self.peer.blob_core(&blobs).await?;
+        let core = match self.peer.blob_core(&blobs).await {
+            Ok(core) => core,
+            Err(err) => {
+                self.leave_failed_load(load);
+                return Err(err);
+            }
+        };
         self.check_load(load)?;
         let token = random_hex(16);
         let media = Arc::new(Media::new(
@@ -1240,15 +1262,31 @@ mod tests {
         gate: tokio::sync::Semaphore,
         joined: Mutex<Vec<String>>,
         left: Arc<Mutex<Vec<String>>>,
+        /// The film whose core does not open, once `core_gate` lets its open go.
+        failing_core: Option<String>,
+        core_gate: tokio::sync::Semaphore,
+        /// Told when the failing film's open starts waiting.
+        core_waiting: tokio::sync::Notify,
     }
 
     impl SlowPeer {
         fn new(opens: usize) -> Arc<Self> {
-            Arc::new(Self {
+            Arc::new(Self::build(opens, None, 0))
+        }
+
+        fn failing_core(blobs: &str, core_opens: usize) -> Arc<Self> {
+            Arc::new(Self::build(16, Some(blobs.to_owned()), core_opens))
+        }
+
+        fn build(opens: usize, failing_core: Option<String>, core_opens: usize) -> Self {
+            Self {
                 gate: tokio::sync::Semaphore::new(opens),
                 joined: Mutex::default(),
                 left: Arc::default(),
-            })
+                failing_core,
+                core_gate: tokio::sync::Semaphore::new(core_opens),
+                core_waiting: tokio::sync::Notify::new(),
+            }
         }
     }
 
@@ -1301,8 +1339,16 @@ mod tests {
                 }))
             })
         }
-        fn blob_core(&self, _blobs_hex: &str) -> BoxFuture<'_, Result<Option<Core>, CastError>> {
-            Box::pin(async { Ok(None) })
+        fn blob_core(&self, blobs_hex: &str) -> BoxFuture<'_, Result<Option<Core>, CastError>> {
+            let fails = self.failing_core.as_deref() == Some(blobs_hex);
+            Box::pin(async move {
+                if !fails {
+                    return Ok(None);
+                }
+                self.core_waiting.notify_one();
+                let _permit = self.core_gate.acquire().await;
+                Err(CastError::new("The film's core did not open", 503))
+            })
         }
         fn clear_cache(&self, _opts: ClearCacheOptions) -> BoxFuture<'_, ()> {
             Box::pin(async {})
@@ -1353,10 +1399,72 @@ mod tests {
     /// The film `test/cast-search-holder.test.js` casts: a global-search hit, with the relay that
     /// answered it as its holder.
     fn held_link(relay: &str) -> String {
+        film_link(&"ab".repeat(32), relay)
+    }
+
+    fn film_link(blobs: &str, relay: &str) -> String {
         format!(
-            "peartube://watch/{}:0:1:0:9?id=imdb%3Att0111161&title=Harbour%20Light&peers={relay}",
-            "ab".repeat(32)
+            "peartube://watch/{blobs}:0:1:0:9?id=imdb%3Att0111161&title=Harbour%20Light&peers={relay}"
         )
+    }
+
+    fn load_cmd(link: &str) -> Value {
+        json!({
+            "action": "load",
+            "entry": { "id": "imdb:tt0111161", "title": "Harbour Light" },
+            "magnetUrl": link
+        })
+    }
+
+    /// A load whose film's core does not open leaves the relays it joined: it never plays, so no
+    /// stop and no idle check would end it.
+    #[tokio::test]
+    async fn a_load_whose_film_does_not_open_leaves_its_holders() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let peer = SlowPeer::failing_core(&"ab".repeat(32), 1);
+        let (tv, commands) = slow_receiver(dir.path(), peer.clone()).await;
+        let relay = "cd".repeat(32);
+        let failed = tv.command(&load_cmd(&held_link(&relay))).await;
+        assert_eq!(failed.map_err(|error| error.status).err(), Some(503));
+        assert_eq!(*lock(&peer.joined), vec![relay.clone()]);
+        assert_eq!(*lock(&peer.left), vec![relay]);
+        assert!(
+            lock(&commands).iter().all(|cmd| cmd["action"] != "load"),
+            "the player never got the failed load"
+        );
+        tv.close().await;
+    }
+
+    /// A load whose film fails after a newer load replaced it leaves the newer load's relays.
+    #[tokio::test]
+    async fn a_failed_load_keeps_the_relays_of_the_load_that_replaced_it() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let peer = SlowPeer::failing_core(&"ab".repeat(32), 0);
+        let (tv, _commands) = slow_receiver(dir.path(), peer.clone()).await;
+        let tv = Arc::new(tv);
+        let old_relay = "cd".repeat(32);
+        let new_relay = "ef".repeat(32);
+        let failing = {
+            let tv = tv.clone();
+            let cmd = load_cmd(&held_link(&old_relay));
+            tokio::spawn(async move { tv.command(&cmd).await })
+        };
+        peer.core_waiting.notified().await;
+        tv.command(&load_cmd(&film_link(&"12".repeat(32), &new_relay)))
+            .await
+            .expect("newer load");
+        assert_eq!(*lock(&peer.left), vec![old_relay.clone()]);
+
+        peer.core_gate.add_permits(1);
+        let failed = failing.await.expect("load task");
+        assert_eq!(failed.map_err(|error| error.status).err(), Some(503));
+        assert_eq!(*lock(&peer.joined), vec![old_relay.clone(), new_relay]);
+        assert_eq!(
+            *lock(&peer.left),
+            vec![old_relay],
+            "the newer load still reads from its relay"
+        );
+        tv.close().await;
     }
 
     /// `a load that a stop overtook starts no playback` (`test/cast-search-holder.test.js`).
