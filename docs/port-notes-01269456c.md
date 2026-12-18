@@ -304,6 +304,7 @@ start, the fallback folder when the drive is offline: it names no other folder.
   the app's check order (`servePairOnConn`). A `pairJoin` cut off by the HTTP suspend dropped its LAN hold, topic
   session and listener; it now runs on a task of its own once it holds them and releases them when it ends, as the
   app's promise does. Both engines run the same matrix (`test/pair-attempts.test.js`, `src/node/pair_matrix.rs`).
-- 2026-12-18: `JS_REF` is app `08e8166b8` (app PR #919 head). Its contract changes are the access link in the
-  channel's order (`7eda75493`), `grantWriter` and the pairing grant in the writer order (`6de3668a1`) and overlapping
-  pairing attempts kept apart (`f24351394`); the port has all three. `check.mjs` at that commit: 15 of 15 match.
+- 2026-12-18: `JS_REF` is app `62c8dffbf` (app PR #919 head; after `08e8166b8` only app tests change). Its contract
+  changes are the access link in the channel's order (`7eda75493`), `grantWriter` and the pairing grant in the writer
+  order (`6de3668a1`) and overlapping pairing attempts kept apart (`f24351394`); the port has all three. `check.mjs`
+  at `62c8dffbf`: 15 of 15 match.
