@@ -6,7 +6,7 @@
 //! vault, and immediately claims ownership. In candidate mode the TV shows a QR and the phone that
 //! reads it delivers its vault (see `pair_candidate_host` and `pair_candidate_dialer`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
@@ -27,7 +27,7 @@ use super::pair_candidate_host::CandidateHost;
 use super::pair_transport::{PairDial, is_conn_closed_err, open_pair_proto_channel};
 use crate::app_settings::js_string_or_empty;
 use crate::control_channel::{
-    Control, ControlHandlers, RequestHandler, ServeHandle, Spec, serve_channel,
+    Control, ControlHandlers, OpenHandler, RequestHandler, ServeHandle, Spec, serve_channel,
 };
 use crate::control_protocol::Body;
 use crate::identity::SeedSwitch;
@@ -36,9 +36,9 @@ use crate::mnemonic::{
     validate_mnemonic,
 };
 use crate::pairing::{
-    PAIR_DEFAULT_TTL_MS, compute_pair_request_mac, compute_pair_sas_code, create_pair_invite,
-    decrypt_pair_payload, derive_pair_keys, derive_pair_session_key, encrypt_pair_payload,
-    parse_pair_invite,
+    PAIR_DEFAULT_TTL_MS, PairKeys, ParsedPairInvite, compute_pair_request_mac,
+    compute_pair_sas_code, create_pair_invite, decrypt_pair_payload, derive_pair_keys,
+    derive_pair_session_key, encrypt_pair_payload, parse_pair_invite,
 };
 use crate::protocol::{clean_name, hex_decode, hex_encode, is_hex64};
 use crate::traffic::Connection as _;
@@ -400,6 +400,9 @@ struct PendingRequest {
     request_id: String,
     device_name: String,
     sas_code: String,
+    /// The connection and channel the request came on: the request ends when they close.
+    conn: ConnectionHandle,
+    control: Control,
     candidate_pub: [u8; 32],
     nonce_c: [u8; 32],
     channel_writer_key_hex: String,
@@ -433,12 +436,36 @@ impl Drop for ActiveSession {
 #[derive(Default)]
 struct State {
     active: Option<ActiveSession>,
-    joining: Option<PairJoining>,
-    /// The `pairJoin` attempt that set `joining`: an attempt that ends clears only its own.
-    joining_attempt: u64,
+    /// Each live `pairJoin` attempt's verification code, by attempt number. Attempts run side by
+    /// side (a retry with another code while the first still looks for its inviter): the device
+    /// shows the newest attempt's code, so a late answer of an older one neither replaces it
+    /// nor clears it.
+    joins: BTreeMap<u64, Option<PairJoining>>,
     /// The last `pairJoin` attempt's number.
     join_attempts: u64,
     served: HashMap<u64, ServeHandle>,
+}
+
+impl State {
+    /// The code the device shows: the newest live attempt's.
+    fn shown_joining(&self) -> Option<PairJoining> {
+        self.joins
+            .last_key_value()
+            .and_then(|(_, code)| code.clone())
+    }
+}
+
+/// A `pairJoin` attempt once it holds its pair topic: what its task owns and releases.
+struct JoinRun {
+    attempt: u64,
+    net: Arc<Network>,
+    invite: ParsedPairInvite,
+    keys: PairKeys,
+    device_name: String,
+    apply_now: bool,
+    topic_join: Option<TopicJoin>,
+    lan_topic_id: String,
+    dial: PairDial,
 }
 
 type ChangeListener = Arc<dyn Fn(PairStatus) + Send + Sync>;
@@ -569,7 +596,7 @@ impl DevicePairing {
                 state: Some(host.state.to_owned()),
                 phone_connected: Some(host.phone_connected),
                 sas_code: Some(host.sas_code),
-                joining: lock(&self.state).joining.clone(),
+                joining: lock(&self.state).shown_joining(),
                 accepting,
                 last_event,
                 ..PairStatus::default()
@@ -591,13 +618,13 @@ impl DevicePairing {
                     channel_writer_key: p.channel_writer_key_hex.clone(),
                     peer_key: hex_encode(&p.candidate_pub),
                 }),
-                joining: st.joining.clone(),
+                joining: st.shown_joining(),
                 accepting,
                 last_event,
                 ..PairStatus::default()
             },
             None => PairStatus {
-                joining: st.joining.clone(),
+                joining: st.shown_joining(),
                 accepting,
                 last_event,
                 ..PairStatus::default()
@@ -659,7 +686,7 @@ impl DevicePairing {
         }
         let weak = self.weak.clone();
         let conn_for_handler = conn.clone();
-        let on_request: RequestHandler = Arc::new(move |op, body, _ctrl: Control| {
+        let on_request: RequestHandler = Arc::new(move |op, body, ctrl: Control| {
             let weak = weak.clone();
             let conn = conn_for_handler.clone();
             Box::pin(async move {
@@ -673,10 +700,18 @@ impl DevicePairing {
                     return Err("Invalid pairing request".to_owned());
                 };
                 pairing
-                    .handle_pair_request(&conn, req)
+                    .handle_pair_request(&conn, ctrl, req)
                     .await
                     .map(Into::into)
             })
+        });
+        // `onClose`: the request waiting on this connection ends with it, so the device's retry
+        // on another connection is not refused as a second device.
+        let weak = self.weak.clone();
+        let on_close: OpenHandler = Arc::new(move |_ctrl: Control| {
+            if let Some(pairing) = weak.upgrade() {
+                pairing.on_pair_channel_close(conn_id);
+            }
         });
 
         let handle = serve_channel(
@@ -687,7 +722,7 @@ impl DevicePairing {
                 on_request: Some(on_request),
                 on_event: None,
                 on_open: None,
-                on_close: None,
+                on_close: Some(on_close),
             },
         );
         {
@@ -704,14 +739,31 @@ impl DevicePairing {
         });
     }
 
+    /// The pairing channel of `conn_id` closed: a request waiting on it ends
+    /// (`servePairOnConn`'s `onClose`).
+    fn on_pair_channel_close(&self, conn_id: u64) {
+        let closed = {
+            let mut st = lock(&self.state);
+            st.active
+                .as_mut()
+                .and_then(|cur| cur.pending.take_if(|p| p.conn.id() == conn_id))
+        };
+        let Some(mut pending) = closed else {
+            return;
+        };
+        pending.timer.abort();
+        if let Some(reply) = pending.reply.take() {
+            let _ = reply.send(denied_decision("Pairing connection closed"));
+        }
+        self.notify();
+    }
+
     async fn handle_pair_request(
         &self,
         conn: &ConnectionHandle,
+        control: Control,
         req: PairRequest,
     ) -> Result<PairDecision, String> {
-        let Some(remote_pub) = crate::traffic::Connection::remote_public_key(conn) else {
-            return Ok(denied_decision("Invalid pairing session"));
-        };
         let Some(net) = self.host.network() else {
             return Ok(denied_decision("Node closed"));
         };
@@ -724,11 +776,9 @@ impl DevicePairing {
             if now_ms() > cur.expires_at {
                 return Ok(denied_decision("Pairing session expired or inactive"));
             }
-            if cur.pending.is_some() {
-                return Ok(denied_decision(
-                    "Another device is already waiting for approval",
-                ));
-            }
+            let Some(remote_pub) = crate::traffic::Connection::remote_public_key(conn) else {
+                return Ok(denied_decision("Invalid pairing session"));
+            };
             if !ct_eq(&req.session_id, &cur.session_id) {
                 return Ok(denied_decision("Invalid pairing session"));
             }
@@ -743,6 +793,24 @@ impl DevicePairing {
             );
             if !ct_eq(&expected_mac, &req.mac) {
                 return Ok(denied_decision("Pairing authentication failed"));
+            }
+            // One request waits at a time. One whose channel or connection went, or one of the
+            // same device (its retry on another connection), gives way to this one.
+            if let Some(p) = cur.pending.as_ref() {
+                let stale = p.control.is_closed()
+                    || p.conn.destroyed()
+                    || ct_eq(&p.candidate_pub, &remote_pub);
+                if !stale {
+                    return Ok(denied_decision(
+                        "Another device is already waiting for approval",
+                    ));
+                }
+            }
+            if let Some(mut replaced) = cur.pending.take() {
+                replaced.timer.abort();
+                if let Some(reply) = replaced.reply.take() {
+                    let _ = reply.send(denied_decision("Pairing connection replaced"));
+                }
             }
             let sas_code = compute_pair_sas_code(
                 &cur.invite_auth_key,
@@ -788,6 +856,8 @@ impl DevicePairing {
                 request_id,
                 device_name,
                 sas_code,
+                conn: conn.clone(),
+                control,
                 candidate_pub: remote_pub,
                 nonce_c: req.nonce_c,
                 channel_writer_key_hex: hex_encode(&req.channel_writer_key),
@@ -1072,18 +1142,21 @@ impl DevicePairing {
         })
     }
 
-    /// Clears the verification code `attempt` set. A `pairJoin` beside it (a retry with another
-    /// code while this one still looks for its inviter) owns the code once it set one, and the
-    /// device shows that one until it ends.
-    fn clear_joining(&self, attempt: u64) {
-        let mut st = lock(&self.state);
-        if st.joining_attempt == attempt {
-            st.joining = None;
+    /// Sets or clears the verification code of `attempt` while it runs.
+    fn set_joining(&self, attempt: u64, code: Option<PairJoining>) {
+        if let Some(slot) = lock(&self.state).joins.get_mut(&attempt) {
+            *slot = code;
         }
     }
 
-    /// Joins an active pairing session as the candidate device (`pairJoin`).
+    /// Joins an active pairing session as the candidate device (`pairJoin`). Once the attempt
+    /// holds its pair topic it runs on a task of its own: a caller that goes away (an HTTP
+    /// request the app's suspend cut off) does not stop it halfway, and it releases its holds
+    /// when it ends, as the app's promise does.
     pub async fn join(&self, opts: PairJoinOptions) -> Result<PairJoinResult, String> {
+        let Some(pairing) = self.weak.upgrade() else {
+            return Err("Node closed".to_owned());
+        };
         let raw_input = opts
             .uri
             .as_deref()
@@ -1110,7 +1183,9 @@ impl DevicePairing {
         let attempt = {
             let mut st = lock(&self.state);
             st.join_attempts += 1;
-            st.join_attempts
+            let attempt = st.join_attempts;
+            st.joins.insert(attempt, None);
+            attempt
         };
         let lan_topic_id = format!("{PAIR_JOIN_LAN_TOPIC_ID}:{attempt}");
         let topic_join = if net.private_routing() {
@@ -1130,7 +1205,35 @@ impl DevicePairing {
             spec: &PAIR_SPEC,
             unreachable: PAIR_UNREACHABLE,
         };
+        let run = JoinRun {
+            attempt,
+            net,
+            invite,
+            keys,
+            device_name: clean_dev_name,
+            apply_now,
+            topic_join,
+            lan_topic_id,
+            dial,
+        };
+        tokio::spawn(async move { pairing.run_join(run).await })
+            .await
+            .unwrap_or_else(|error| Err(format!("Pairing stopped: {error}")))
+    }
 
+    /// `runPairJoin` from the first dial to the release of the attempt's holds.
+    async fn run_join(&self, run: JoinRun) -> Result<PairJoinResult, String> {
+        let JoinRun {
+            attempt,
+            net,
+            mut invite,
+            mut keys,
+            device_name: clean_dev_name,
+            apply_now,
+            topic_join,
+            lan_topic_id,
+            dial,
+        } = run;
         let mut ctrl_slot: Option<Control> = None;
         let mut session_key: Option<[u8; 32]> = None;
 
@@ -1172,15 +1275,14 @@ impl DevicePairing {
                     &nonce_c,
                     None,
                 );
-                {
-                    let mut st = lock(&self.state);
-                    st.joining = Some(PairJoining {
+                self.set_joining(
+                    attempt,
+                    Some(PairJoining {
                         sas_code: sas_code.clone(),
                         device_name: clean_dev_name.clone(),
                         started_at: now_ms(),
-                    });
-                    st.joining_attempt = attempt;
-                }
+                    }),
+                );
                 self.notify();
 
                 let req = PairRequest {
@@ -1201,7 +1303,7 @@ impl DevicePairing {
                     Err(error) => {
                         ctrl.close();
                         ctrl_slot = None;
-                        self.clear_joining(attempt);
+                        self.set_joining(attempt, None);
                         self.notify();
                         if self.host.closing()
                             || Instant::now() >= dial.deadline
@@ -1220,7 +1322,7 @@ impl DevicePairing {
                 if retry && Instant::now() < dial.deadline {
                     ctrl.close();
                     ctrl_slot = None;
-                    self.clear_joining(attempt);
+                    self.set_joining(attempt, None);
                     self.notify();
                     skip.insert(conn.id());
                     continue;
@@ -1315,7 +1417,7 @@ impl DevicePairing {
         }
         .await;
 
-        self.clear_joining(attempt);
+        lock(&self.state).joins.remove(&attempt);
         if let Some(ctrl) = ctrl_slot.take() {
             ctrl.close();
         }
@@ -1352,6 +1454,7 @@ mod tests {
     use super::*;
     use crate::node::Node as _;
     use crate::node::core::create_node;
+    use protomux::{Mux, StreamInfo};
 
     type RecordedGrant = (String, String, String, bool);
 
@@ -1454,6 +1557,35 @@ mod tests {
             Some(Arc::clone(&self.network))
         }
         fn update(&self) {}
+    }
+
+    /// A pairing channel from `peer` over an in-memory connection, as a request's connection and
+    /// channel; the remote half that keeps it open comes with it.
+    async fn request_channel(peer: [u8; 32]) -> (ConnectionHandle, Control, (Mux, ServeHandle)) {
+        let ((ar, aw), (br, bw)) = protomux::memory::duplex(64);
+        let local = Mux::new(
+            ar,
+            aw,
+            StreamInfo {
+                is_initiator: true,
+                ..StreamInfo::default()
+            },
+        );
+        let remote = Mux::new(br, bw, StreamInfo::default());
+        let served = serve_channel(&remote, &PAIR_SPEC, ControlHandlers::default());
+        let control = crate::control_channel::open_channel(
+            &local,
+            &PAIR_SPEC,
+            ControlHandlers::default(),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("pairing channel");
+        (
+            ConnectionHandle::for_test(peer, local, false, Vec::new()),
+            control,
+            (remote, served),
+        )
     }
 
     #[tokio::test]
@@ -1638,6 +1770,7 @@ mod tests {
 
         let candidate_pub = [0xABu8; 32];
         let zero_writer = "00".repeat(32);
+        let (conn, control, _link) = request_channel(candidate_pub).await;
         {
             let mut st = lock(&pairing.state);
             let cur = st.active.as_mut().expect("active session");
@@ -1646,6 +1779,8 @@ mod tests {
                 request_id: "req-test-1".to_owned(),
                 device_name: "Cross-Channel Phone".to_owned(),
                 sas_code: "0420".to_owned(),
+                conn,
+                control,
                 candidate_pub,
                 nonce_c: [0x22; 32],
                 channel_writer_key_hex: zero_writer.clone(),
@@ -1695,6 +1830,7 @@ mod tests {
 
         let candidate_writer = "cc".repeat(32);
         let (tx, rx) = oneshot::channel();
+        let (conn, control, _link) = request_channel([0xCDu8; 32]).await;
         {
             let mut st = lock(&pairing.state);
             let cur = st.active.as_mut().expect("active session");
@@ -1702,6 +1838,8 @@ mod tests {
                 request_id: "req-approve-indexer".to_owned(),
                 device_name: "Paired Phone".to_owned(),
                 sas_code: "1337".to_owned(),
+                conn,
+                control,
                 candidate_pub: [0xCDu8; 32],
                 nonce_c: [0x33; 32],
                 channel_writer_key_hex: candidate_writer.clone(),

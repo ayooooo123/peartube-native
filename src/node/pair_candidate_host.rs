@@ -430,17 +430,17 @@ impl CandidateHost {
         };
         let on_event: EventHandler = {
             let weak = self.weak.clone();
-            Arc::new(move |_op, body, _control| {
+            Arc::new(move |_op, body, control: Control| {
                 if let (Some(host), Body::PairCandidateResult(res)) = (weak.upgrade(), body) {
-                    host.on_remote_result(conn_id, res);
+                    host.on_remote_result(control.id(), res);
                 }
             })
         };
         let on_close: OpenHandler = {
             let weak = self.weak.clone();
-            Arc::new(move |_control| {
+            Arc::new(move |control: Control| {
                 if let Some(host) = weak.upgrade() {
-                    host.on_peer_close(conn_id);
+                    host.on_peer_close(control.id());
                 }
             })
         };
@@ -453,27 +453,29 @@ impl CandidateHost {
         }
     }
 
-    /// The generation of the running session when `conn_id` is its phone and no deliver runs.
-    /// A deliver in flight ignores the phone's close and `result` (it ends the session itself).
-    fn idle_peer_session(&self, conn_id: u64) -> Option<u64> {
+    /// The generation of the running session when `channel` is the one its phone's offer came
+    /// on and no deliver runs. A deliver in flight ignores the phone's close and `result` (it
+    /// ends the session itself); another channel's, even on the same connection, is not the
+    /// phone's.
+    fn idle_peer_session(&self, channel: u64) -> Option<u64> {
         lock(&self.state)
             .active
             .as_ref()
             .filter(|cur| {
-                !cur.delivering && cur.peer.as_ref().is_some_and(|p| p.conn_id == conn_id)
+                !cur.delivering && cur.peer.as_ref().is_some_and(|p| p.control.id() == channel)
             })
             .map(|cur| cur.generation)
     }
 
-    fn on_peer_close(&self, conn_id: u64) {
-        if let Some(generation) = self.idle_peer_session(conn_id) {
+    fn on_peer_close(&self, channel: u64) {
+        if let Some(generation) = self.idle_peer_session(channel) {
             self.fail_active(generation, "disconnected", "connection", false, false);
         }
         self.peer_closes.send_modify(|n| *n = n.wrapping_add(1));
     }
 
-    fn on_remote_result(&self, conn_id: u64, res: PairCandidateResult) {
-        let Some(generation) = self.idle_peer_session(conn_id) else {
+    fn on_remote_result(&self, channel: u64, res: PairCandidateResult) {
+        let Some(generation) = self.idle_peer_session(channel) else {
             return;
         };
         let reason = if res.reason.is_empty() {

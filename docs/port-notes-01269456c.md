@@ -89,7 +89,7 @@ the loop ran on another thread with no order against the next line.
 | `rotateEpoch`, `claimDevice` against writer calls | Roles, epoch, owner record | | Both side by side | Both side by side |
 | `pairStart`, `pairCancel`, `pairDeny`, then pairing calls | The pairing session | `pairStatus`, `pairApprove`, `pairJoin` | Synchronous after `current()` (`src/node/pairing.js:252,358,394`) | Synchronous in the first part |
 | `pairJoin`, `pairAccept`, `pairApprove` against `pairCancel` | The pairing session | | A cancel ends the inviter session; a `join` in flight runs on | The same |
-| Two `pairJoin`s, or two `pairAccept`s, side by side | The verification code (`joining`), the pair topic's LAN hold | | The app's fix branch gives each attempt its own LAN hold id (`pair:join:<n>`, `pair-cand:dial:<n>`) and clears `joining` only for the attempt that set it. Before it, both held one id, so the first to end released the other's LAN topic, and a failed join cleared the code of the one still waiting | The same (`a_failed_dial_keeps_the_lan_topic_of_the_dial_beside_it`, `a_failed_join_keeps_the_code_of_the_join_beside_it`). The join's pair topic is a counted session topic, refreshed while it looks for its inviter, as the app's `swarm.join` session is |
+| Two `pairJoin`s, or two `pairAccept`s, side by side | The verification code (`joining`), the pair topic's LAN hold | | The app's fix branch gives each attempt its own LAN hold id (`pair:join:<n>`, `pair-cand:dial:<n>`) and a code of its own; from `f24351394` the device shows the newest live attempt's code. Before it, both held one id, so the first to end released the other's LAN topic, and a failed join cleared the code of the one still waiting | The same (`a_failed_dial_keeps_the_lan_topic_of_the_dial_beside_it`, `a_failed_join_keeps_the_code_of_the_join_beside_it`). The join's pair topic is a counted session topic, refreshed while it looks for its inviter, as the app's `swarm.join` session is |
 | `castRemove`, then cast calls | The saved receivers | `castStatus`, `castPlay` | `removeReceiver` is synchronous after `ensureCast()` | The controller is taken in the loop and the removal is synchronous in the first part |
 | `castPair` against `castRemove` | The saved receivers | | Both side by side after the pairing's network wait | The same |
 | `migrateLocalLibrary`, `reclaimLegacyStorage` | The running channel, the legacy folders | Each other | A second call joins the running migration (`inflight`, `src/node/migrate.js:425`); the reclaim's folder removal runs side by side | The same (`migrate.rs` in-flight run) |
@@ -295,3 +295,12 @@ start, the fallback folder when the drive is offline: it names no other folder.
   sent after the link could end first and the link then followed the channel again. A `grantWriter` (HTTP) or a
   pairing grant ran outside the writer order, so a rename could grant back the role a grant took away. Both engines
   fix both (app branch `fix/js-link-writer-order`); see the tables above.
+- 2026-12-18: two pairing attempts side by side still broke each other. In both engines an older `pairJoin`'s late
+  answer replaced the newer one's code and its end cleared it, and a TV's `result` on one `pairAccept`'s channel ended
+  the accept waiting for approval. App `f24351394` keeps each live attempt's code and shows the newest one, and
+  matches `result` and close to the session's channel in the dialer and the candidate host; the port does the same.
+  The port's inviter kept a request whose connection closed and refused the device's retry as "Another device is
+  already waiting for approval"; it now ends the request on close and lets the same device's retry replace it, in
+  the app's check order (`servePairOnConn`). A `pairJoin` cut off by the HTTP suspend dropped its LAN hold, topic
+  session and listener; it now runs on a task of its own once it holds them and releases them when it ends, as the
+  app's promise does. Both engines run the same matrix (`test/pair-attempts.test.js`, `src/node/pair_matrix.rs`).
