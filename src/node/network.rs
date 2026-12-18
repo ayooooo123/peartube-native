@@ -1223,9 +1223,10 @@ pub struct Network {
     explicit_peers: Mutex<HashMap<[u8; 32], u64>>,
     /// The number of the next join that names a peer in `explicit_peers`.
     next_explicit_join: AtomicU64,
-    /// The peers that pairing dials named for themselves (`hold_peer`), by dial. A dial that
-    /// found its peer already named by something else holds nothing here.
-    peer_holds: Mutex<HashMap<String, String>>,
+    /// Who joined each peer by key (`join_peer`): the node API (`node`), cast (`cast`,
+    /// `cast:holder`), the relay seeder (`relay`) and each pairing dial (its LAN topic id). The
+    /// swarm leaves a peer only when its last owner leaves it, in both routing modes.
+    peer_owners: Mutex<HashMap<[u8; 32], HashSet<String>>>,
     /// LAN-only topics (`joinLanTopic`): never announced on the DHT, joined by mDNS peers.
     lan_topics: Mutex<HashMap<String, [u8; 32]>>,
     allowed: Mutex<Option<HashSet<String>>>,
@@ -1415,7 +1416,7 @@ impl Network {
             content_buckets: Mutex::new(Vec::new()),
             explicit_peers: Mutex::new(HashMap::new()),
             next_explicit_join: AtomicU64::new(0),
-            peer_holds: Mutex::new(HashMap::new()),
+            peer_owners: Mutex::new(HashMap::new()),
             lan_topics: Mutex::new(HashMap::new()),
             allowed: Mutex::new(allowed),
             lan: Mutex::new(None),
@@ -2836,12 +2837,13 @@ impl Network {
         }
     }
 
-    /// `joinPeer`: dial a peer by key and wire the resulting stream into replication.
+    /// `joinPeer`: `owner` dials a peer by key, and the resulting stream is wired into
+    /// replication. The peer stays joined until its last owner leaves it (`leave_peer`).
     ///
     /// Returns whether a dial was started. A private-routed node dials through the private
     /// overlay only, never the public DHT, and dials nothing when the overlay did not start.
-    pub fn join_peer(&self, key_hex: &str, lan_first: bool) -> bool {
-        let Some((started, _)) = self.join_peer_inner(key_hex, lan_first) else {
+    pub fn join_peer(&self, owner: &str, key_hex: &str, lan_first: bool) -> bool {
+        let Some((started, _)) = self.join_peer_inner(owner, key_hex, lan_first) else {
             return false;
         };
         started
@@ -2851,15 +2853,17 @@ impl Network {
     /// the swarm to dial.
     pub fn join_peer_with_handle(
         &self,
+        owner: &str,
         key_hex: &str,
         lan_first: bool,
     ) -> Option<tokio::task::JoinHandle<bool>> {
-        self.join_peer_inner(key_hex, lan_first)
+        self.join_peer_inner(owner, key_hex, lan_first)
             .and_then(|(_, h)| h)
     }
 
     fn join_peer_inner(
         &self,
+        owner: &str,
         key_hex: &str,
         lan_first: bool,
     ) -> Option<(bool, Option<tokio::task::JoinHandle<bool>>)> {
@@ -2867,6 +2871,10 @@ impl Network {
         if key == self.peer_key() {
             return Some((false, None));
         }
+        // Held while the swarm names the peer, so that a last owner's leave and this join name
+        // and unname the peer in the order they took their owners.
+        let mut owners = lock(&self.peer_owners);
+        owners.entry(key).or_default().insert(owner.to_owned());
         if !self.can_announce() {
             let private = { lock(&self.private).clone() }?;
             private.join_peer(key);
@@ -2894,12 +2902,21 @@ impl Network {
         Some((true, None))
     }
 
-    /// `leavePeer`: the swarm stops dialing a peer that `join_peer` named. An open connection
-    /// stays.
-    pub fn leave_peer(&self, key_hex: &str) {
+    /// `leavePeer`: `owner` no longer needs the peer it joined. The swarm stops dialing the peer
+    /// when no other owner still joins it; an owner that did not join the peer leaves nothing. An
+    /// open connection stays.
+    pub fn leave_peer(&self, owner: &str, key_hex: &str) {
         let Some(key) = parse_hex32(key_hex) else {
             return;
         };
+        let mut owners = lock(&self.peer_owners);
+        let Some(joined) = owners.get_mut(&key) else {
+            return;
+        };
+        if !joined.remove(owner) || !joined.is_empty() {
+            return;
+        }
+        owners.remove(&key);
         if !self.can_announce() {
             let private = { lock(&self.private).clone() };
             if let Some(private) = private {
@@ -2912,37 +2929,23 @@ impl Network {
         let _ = self.topic_commands.send(TopicCommand::LeavePeer { key });
     }
 
-    /// Whether `join_peer` named this peer and no `leave_peer` came since (`peerInfo.explicit`).
+    /// Whether `join_peer` named this peer on the public swarm and no `leave_peer` came since
+    /// (`peerInfo.explicit`).
     pub fn is_explicit_peer(&self, key_hex: &str) -> bool {
         parse_hex32(key_hex).is_some_and(|key| lock(&self.explicit_peers).contains_key(&key))
     }
 
-    /// `holdPeer`: a pairing dial `hold` joins its peer. The dial owns the peer's name when no
-    /// other part of the node had named the peer, or another dial owns it.
-    pub fn hold_peer(&self, hold: &str, key_hex: &str) {
-        {
-            let mut holds = lock(&self.peer_holds);
-            if !holds.contains_key(hold)
-                && (holds.values().any(|held| held == key_hex) || !self.is_explicit_peer(key_hex))
-            {
-                holds.insert(hold.to_owned(), key_hex.to_owned());
-            }
-        }
-        self.join_peer(key_hex, false);
-    }
-
-    /// `releasePeer`: the dial `hold` ended. The swarm leaves its peer when that dial named the
-    /// peer and no other dial still holds it, so a peer named elsewhere stays named.
-    pub fn release_peer(&self, hold: &str) {
-        let left = {
-            let mut holds = lock(&self.peer_holds);
-            holds
-                .remove(hold)
-                .filter(|key| !holds.values().any(|held| held == key))
+    /// Whether the swarm in use dials this peer by key: the public swarm, or with private routing
+    /// on, the private overlay.
+    pub fn names_peer(&self, key_hex: &str) -> bool {
+        let Some(key) = parse_hex32(key_hex) else {
+            return false;
         };
-        if let Some(key_hex) = left {
-            self.leave_peer(&key_hex);
+        if self.can_announce() {
+            return lock(&self.explicit_peers).contains_key(&key);
         }
+        let private = { lock(&self.private).clone() };
+        private.is_some_and(|private| private.names_peer(key))
     }
 
     pub fn has_lan_peer(&self, peer: &[u8; 32]) -> bool {
@@ -3934,9 +3937,9 @@ mod tests {
         let key = hex(&peer);
 
         let left = network
-            .join_peer_with_handle(&key, true)
+            .join_peer_with_handle("cast", &key, true)
             .expect("a LAN-first join defers its public dial");
-        network.leave_peer(&key);
+        network.leave_peer("cast", &key);
         assert!(
             !fallback_dialed(left).await,
             "the fallback of a left peer does not dial"
@@ -3944,11 +3947,11 @@ mod tests {
         assert!(!lock(&network.explicit_peers).contains_key(&peer));
 
         let stale = network
-            .join_peer_with_handle(&key, true)
+            .join_peer_with_handle("cast", &key, true)
             .expect("a LAN-first join defers its public dial");
-        network.leave_peer(&key);
+        network.leave_peer("cast", &key);
         let fresh = network
-            .join_peer_with_handle(&key, true)
+            .join_peer_with_handle("cast", &key, true)
             .expect("a LAN-first join defers its public dial");
         assert!(
             !fallback_dialed(stale).await,
@@ -3963,32 +3966,53 @@ mod tests {
         close_within(&network).await;
     }
 
-    /// A pairing dial's end leaves the peer only when pairing named it, and only with its last
-    /// dial: a peer that another part of the node joined stays named.
+    /// Each part of the node that joins a peer leaves only its own join: pairing's end keeps
+    /// cast's join and its pending LAN-first fallback, whichever joined first, and the swarm
+    /// leaves the peer with its last owner.
     #[tokio::test]
-    async fn a_pairing_dial_leaves_only_the_peer_it_named() {
+    async fn a_peer_stays_joined_until_its_last_owner_leaves() {
         let (network, _storage, _blackhole) = open_blackholed().await;
         let key = hex(&[56u8; 32]);
 
-        network.hold_peer("pair:join:1", &key);
-        network.hold_peer("pair:join:2", &key);
-        network.release_peer("pair:join:1");
+        // Pairing first, then cast.
+        network.join_peer("pair:join:1", &key, false);
+        let fallback = network
+            .join_peer_with_handle("cast", &key, true)
+            .expect("a LAN-first join defers its public dial");
+        network.leave_peer("pair:join:1", &key);
+        assert!(network.names_peer(&key), "pairing's end left cast's join");
         assert!(
-            network.is_explicit_peer(&key),
-            "the dial beside it still holds the peer"
+            fallback_dialed(fallback).await,
+            "pairing's end cancelled cast's LAN-first fallback"
         );
-        network.release_peer("pair:join:2");
+        network.leave_peer("cast", &key);
         assert!(
-            !network.is_explicit_peer(&key),
-            "the last dial's end leaves the peer"
+            !network.names_peer(&key),
+            "the last owner's leave left the peer"
         );
 
-        network.join_peer(&key, false);
-        network.hold_peer("pair:join:3", &key);
-        network.release_peer("pair:join:3");
+        // Cast first, then pairing.
+        let fallback = network
+            .join_peer_with_handle("cast", &key, true)
+            .expect("a LAN-first join defers its public dial");
+        network.join_peer("pair:join:2", &key, false);
+        network.leave_peer("pair:join:2", &key);
+        assert!(network.names_peer(&key), "pairing's end left cast's join");
         assert!(
-            network.is_explicit_peer(&key),
-            "a peer named elsewhere stays named"
+            fallback_dialed(fallback).await,
+            "pairing's end cancelled cast's LAN-first fallback"
+        );
+
+        // An owner that did not join the peer leaves nothing.
+        network.leave_peer("pair:join:3", &key);
+        assert!(
+            network.names_peer(&key),
+            "a leave without a join left the peer"
+        );
+        network.leave_peer("cast", &key);
+        assert!(
+            !network.names_peer(&key),
+            "the last owner's leave left the peer"
         );
 
         close_within(&network).await;

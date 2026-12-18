@@ -205,7 +205,7 @@ impl CastPeer for NodePeer {
                     public_key: key.clone(),
                 });
             }
-            let cancel_lan_first = net.join_peer_with_handle(&key, had_lan);
+            let cancel_lan_first = net.join_peer_with_handle("cast", &key, had_lan);
             let result = tokio::time::timeout(timeout, rx).await;
             if let Some(handle) = cancel_lan_first {
                 handle.abort();
@@ -214,14 +214,14 @@ impl CastPeer for NodePeer {
             match result {
                 Ok(Ok(handle)) => Ok(Arc::new(Conn::new(handle)) as PeerConn),
                 _ => {
-                    net.leave_peer(&key);
+                    net.leave_peer("cast", &key);
                     Err(CastError::new("The peer did not connect", 0))
                 }
             }
         })
     }
     fn leave_peer(&self, key: &str) {
-        self.node.net().leave_peer(key);
+        self.node.net().leave_peer("cast", key);
     }
     fn open_uri(
         &self,
