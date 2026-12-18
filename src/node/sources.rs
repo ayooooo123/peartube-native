@@ -924,9 +924,10 @@ impl Sources {
         }
     }
 
-    /// `addSource`'s access branch: `addAccessKey`, then `{ key: channel, kind: 'channel', alias }`
-    /// with `spec.alias ?? parsed.alias`. Any other spec passes through unchanged.
-    async fn redeem_access(&self, spec: SourceSpec) -> Result<SourceSpec, String> {
+    /// `addSource`'s access branch: `{ key: channel, kind: 'channel', alias }` with
+    /// `spec.alias ?? parsed.alias`, and the epoch key that [`Self::add`] saves (`addAccessKey`)
+    /// once it has the channel's turn. Any other spec passes through unchanged.
+    fn access_link(spec: SourceSpec) -> (SourceSpec, Option<(String, u64, String)>) {
         let (text, alias) = match &spec {
             SourceSpec::Uri(text) => (Some(text.as_str()), None),
             SourceSpec::Object(object) => (
@@ -945,20 +946,20 @@ impl Sources {
             alias: link_alias,
         })) = text.map(crate::protocol::parse_uri)
         else {
-            return Ok(spec);
+            return (spec, None);
         };
-        (self.deps.add_access_key)(channel.clone(), epoch, epoch_key).await?;
-        Ok(SourceSpec::Object(SourceObject {
+        let follow = SourceSpec::Object(SourceObject {
             uri: None,
-            key: Some(channel),
+            key: Some(channel.clone()),
             kind: Some("channel".to_owned()),
             alias: Some(alias.unwrap_or(link_alias)),
-        }))
+        });
+        (follow, Some((channel, epoch, epoch_key)))
     }
 
     /// `addSource(spec, wake)`. An access link saves its epoch key, then follows its channel.
     pub async fn add(&self, spec: SourceSpec, wake: bool) -> Result<Source, String> {
-        let spec = self.redeem_access(spec).await?;
+        let (spec, access) = Self::access_link(spec);
         let (key, alias) = match &spec {
             SourceSpec::Uri(text) => {
                 let lower = text.trim().to_lowercase();
@@ -982,8 +983,13 @@ impl Sources {
             return Err("Expected a channel source, not a watch URI".into());
         }
         // After the unfollows of this channel sent before it, topic leave and purge included,
-        // and before those sent after it (see `KeyOrder`).
+        // and before those sent after it (see `KeyOrder`). An access link takes its place before
+        // it saves the epoch key: that save waits for the identity lock, and an unfollow sent
+        // after the link must not end first and leave the link to follow the channel again.
         let _turn = self.order.turn(&key).await;
+        if let Some((channel, epoch, epoch_key)) = access {
+            (self.deps.add_access_key)(channel, epoch, epoch_key).await?;
+        }
         let existed = self.ensure(&spec);
         if !existed {
             if wake {
@@ -1648,6 +1654,10 @@ mod tests {
         hold: Arc<tokio::sync::Semaphore>,
         held: Arc<tokio::sync::Notify>,
         opens: Arc<OpenGate>,
+        /// An access link's epoch key save says it started here, then waits for a permit, as it
+        /// waits for the identity lock another call holds.
+        saving: Arc<tokio::sync::Notify>,
+        saved: Arc<tokio::sync::Semaphore>,
         _dir: tempfile::TempDir,
     }
 
@@ -1703,6 +1713,24 @@ mod tests {
             let hold = Arc::new(tokio::sync::Semaphore::new(0));
             let held = Arc::new(tokio::sync::Notify::new());
             let opens = Arc::new(OpenGate::default());
+            let saving = Arc::new(tokio::sync::Notify::new());
+            let saved = Arc::new(tokio::sync::Semaphore::new(0));
+            let add_access_key: AccessKeyHook = {
+                let (saving, saved) = (saving.clone(), saved.clone());
+                Arc::new(
+                    move |_: String,
+                          _: u64,
+                          _: String|
+                          -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>> {
+                        let (saving, saved) = (saving.clone(), saved.clone());
+                        Box::pin(async move {
+                            saving.notify_one();
+                            drop(saved.acquire().await);
+                            Ok(())
+                        })
+                    },
+                )
+            };
             let release_landing: ReleaseLandingHook = {
                 let (released, hold, held, awake) =
                     (released.clone(), hold.clone(), held.clone(), awake.clone());
@@ -1763,7 +1791,7 @@ mod tests {
                     },
                     flush: Arc::new(|| Box::pin(async {})),
                     release_landing,
-                    add_access_key: Arc::new(|_, _, _| Box::pin(async { Ok(()) })),
+                    add_access_key,
                     cache_file: dir.path().join("catalog-cache.json"),
                     local_db: None,
                     worklet: true,
@@ -1788,6 +1816,8 @@ mod tests {
                 hold,
                 held,
                 opens,
+                saving,
+                saved,
                 _dir: dir,
             }
         }
@@ -1976,6 +2006,39 @@ mod tests {
         assert!(ended(unfollowing).await, "the second unfollow");
         assert!(
             pool.sources.get(&key).is_none() && !lock(&pool.topics).contains(&topic),
+            "the channel unfollowed last is still followed"
+        );
+    }
+
+    /// An unfollow sent after an access link of the same channel runs after it, though the link
+    /// first waits for the identity lock to save its epoch key. With its place taken after that
+    /// wait, the unfollow ended first, finding nothing, and the link then followed the channel.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unfollow_sent_after_an_access_link_runs_after_it() {
+        let pool = Pool::open().await;
+        let key = "ab".repeat(32);
+        let link = format!("peartube://access/{key}:1:{}", "cd".repeat(32));
+        let following = {
+            let sources = pool.sources.clone();
+            tokio::spawn(async move { sources.add(SourceSpec::Uri(link), false).await })
+        };
+        tokio::time::timeout(LONG, pool.saving.notified())
+            .await
+            .expect("the link saves its epoch key");
+        let unfollowing = pool.unfollow(&key);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            !unfollowing.is_finished(),
+            "the unfollow answered before the access link sent ahead of it"
+        );
+        pool.saved.add_permits(1);
+        let followed = ended(following)
+            .await
+            .expect("the link follows its channel");
+        assert_eq!(followed.key, key);
+        assert!(ended(unfollowing).await, "the unfollow removes the channel");
+        assert!(
+            pool.sources.get(&key).is_none(),
             "the channel unfollowed last is still followed"
         );
     }

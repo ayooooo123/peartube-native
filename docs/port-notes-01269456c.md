@@ -85,7 +85,7 @@ the loop ran on another thread with no order against the next line.
 | `addSource` and `removeSource` of the same channel | The channel's record, topic, wakeup and landing | Each other | The app's fix branch runs them in request order per channel (`inKeyOrder`, `src/node/sources.js`). Before it, a follow made a new record during the unfollow's `hibernateSource` and `leaveOverlayTopic`, and the cleanup left the topic the follow joined. With only a wait for the cleanup, an unfollow sent after that follow found no record, answered `removed: false`, and the follow then followed the channel again | `Sources::order` (`KeyOrder`): each call takes its turn on the key at its first poll and holds it to its end, topic leave included (`a_refollow_waits_for_the_unfollow_in_flight`, `an_unfollow_sent_after_a_waiting_refollow_runs_after_it`) |
 | Two opens (`addSource`, `focusSource`, `search`, startup wakes) | The awake channels under the cap | The cap check | `withPoolLock`: one open at a time | `Sources::pool` (this round; both opens found room and the pool went over the cap: `channels_open_one_at_a_time_under_the_cap`) |
 | An open against the same channel going to sleep (a pool victim) | The channel's bee | The caller of the open | `wakeSource` awaits `src.closing` | The record's `closing` lock (this round; the open handed out the bee the sleep then closed: `a_wake_waits_for_the_sleep_in_flight`) |
-| `revokeWriter`, `renameWriter` | The writer roles | Each other | `inWriterOrder` (`src/index.js:491-492`) | `WriterOrder` |
+| `grantWriter`, `revokeWriter`, `renameWriter`, the grant of `pairApprove` | The writer roles | Each other | `inWriterOrder` (`createWriterChanges`, `src/node/devices.js`). Before the app's fix branch, `grantWriter` and the pairing grant ran outside it, so a rename could read the owner role before a downgrade landed and grant it back after | `WriterOrder`: the HTTP grant and `PairHost::grant_writer` take a turn too (`a_rename_sent_after_a_grant_keeps_the_role_it_granted`) |
 | `rotateEpoch`, `claimDevice` against writer calls | Roles, epoch, owner record | | Both side by side | Both side by side |
 | `pairStart`, `pairCancel`, `pairDeny`, then pairing calls | The pairing session | `pairStatus`, `pairApprove`, `pairJoin` | Synchronous after `current()` (`src/node/pairing.js:252,358,394`) | Synchronous in the first part |
 | `pairJoin`, `pairAccept`, `pairApprove` against `pairCancel` | The pairing session | | A cancel ends the inviter session; a `join` in flight runs on | The same |
@@ -97,6 +97,26 @@ the loop ran on another thread with no order against the next line.
 | `accountPut`, `accountDelete` | The account | Each other, `start` | The account's `serial` | `Account::lifecycle` |
 | Any call against a later `suspend`, `resume` or `close` | | | The first part lands first; the rest runs on, and the close ends it with the node | The first part lands first; the rest runs on, and a host shutdown answers `Node closed` 2 s after the close |
 | Any call against an earlier `init`, `start` or `receiverStart` | The node | Every call | `current()` waits for `serial.idle()` | The loop runs the step to its end before it reads the next line |
+
+## Follows and unfollows: a wait before the key order
+
+A call takes its place in a key's order (`KeyOrder::turn`, `inKeyOrder`) when it first runs into it. A call that
+waits on something else first, then queues, can be passed by a call sent after it. Every caller that ends in
+`Sources::add`/`remove` or a metadata `add_source`/`remove_source`:
+
+| Caller | Wait before the order | Status |
+| --- | --- | --- |
+| Access link (`addSource` of `peartube://access/`, `openUri` of one) | The epoch key save (`addAccessKey`, `add_access_key`), which waits for the identity lock a vault call or identity read can hold across waits | Fixed in both engines: the link takes the channel's place first and saves the key inside it (`an_unfollow_sent_after_an_access_link_runs_after_it` in both) |
+| `addSource`, `removeSource` from the worker (`node-methods.js:55-63`, `App::add_source`/`remove_source`) | None: `current()`/`node?` then the call | In order. The loop polls the call up to its first wait (`backend::answer_or_start`), and the turn is that wait |
+| `openUri` of a channel link (`catalog.js:442`, `Catalog::open_uri`) | None: the parse is synchronous | In order |
+| `openUri` of a metadata link (`catalog.js:438`, `CoreNode::open_uri`) | None | In order (`MetaStore::add_source` parses, then takes its turn) |
+| HTTP `POST /v1/sources`, `DELETE /v1/sources/:key` (`http.js:885,893`, `http.rs`) | The POST reads its body first | Ordered by when each request's body arrived; two connections have no other order. The same in both engines |
+| Account source sync (`http.js:284,297`, `relay.rs` account sync) | The account read and the local list | Not this gap: it reconciles from a snapshot. A follow it adds or a removal it makes runs in the key's order like any other. The same in both engines |
+| Ghost source cleanup after a migration (`migrate.js:385`, `migrate.rs`) | The account read and the followed list | Not this gap: it removes the migrated channels, the end state it wants, in the key's order. The same in both engines |
+| Startup sources (`sources.js:434`, `Sources::new`) | None: before any call | In order |
+| Metadata sources from settings (`peer-api.js:183-185`, `relay-helpers.js:279,378-380`, `adapters.rs`, `relay.rs`) | The settings read | Not this gap: each add or removal takes its turn first. The same in both engines |
+| Metadata HTTP (`meta-http.js:287,319`, `meta_http.rs`) | The body read | As the source routes |
+| Device pairing, QR follow | None: pairing follows no channel; a QR code opens a link through `openUri` | As `openUri` |
 
 ## Topic join and leave after a rejoin
 
@@ -271,3 +291,7 @@ start, the fallback folder when the drive is offline: it names no other folder.
   before the temp folder (`a4646fa9d`), follows, unfollows and metadata adds and removals in request order per key
   (`25fc5ca27`, `src/node/key-order.js`), and a state of its own for each `pairJoin` and `pairAccept` attempt
   (`b71083091`); the port has all three. `check.mjs` at that commit: 15 of 15 match.
+- 2026-12-18: an access link saved its epoch key before it took its place in the channel's order, so an unfollow
+  sent after the link could end first and the link then followed the channel again. A `grantWriter` (HTTP) or a
+  pairing grant ran outside the writer order, so a rename could grant back the role a grant took away. Both engines
+  fix both (app branch `fix/js-link-writer-order`); see the tables above.
