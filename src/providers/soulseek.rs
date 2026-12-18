@@ -86,6 +86,25 @@ const JOBS_FILENAME: &str = "soulseek-jobs.json";
 const PART_DIR_PREFIX: &str = ".slsk-part-";
 const PART_OWNER: &str = "owner";
 const PART_FILE: &str = "part";
+/// `PART_INTO`: the note of a move across file systems ([`MoveNote`]).
+const PART_INTO: &str = "into";
+
+/// What [`move_into_place`] writes in the temp folder before it renames its copy onto `to`: the
+/// source, `to` (both absolute) and the copy's size.
+#[derive(Serialize, Deserialize)]
+struct MoveNote {
+    from: String,
+    to: String,
+    size: u64,
+}
+
+/// Removes the file at `path`; a file that is not there is gone too (`rmSync` with `force`).
+fn remove_if_there(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
+}
 
 fn placing_error(failure: &str) -> String {
     format!(
@@ -127,11 +146,21 @@ pub fn move_into_place(
         return Ok(());
     }
     let part = part_dir.join(PART_FILE);
-    std::fs::copy(from, &part)?;
+    let into = part_dir.join(PART_INTO);
+    let size = std::fs::copy(from, &part)?;
     free()?;
+    let note = MoveNote {
+        from: resolve(from).to_string_lossy().into_owned(),
+        to: resolve(to).to_string_lossy().into_owned(),
+        size,
+    };
+    std::fs::write(
+        &into,
+        serde_json::to_vec(&note).map_err(std::io::Error::other)?,
+    )?;
     rename(&part, to)?;
     let _ = std::fs::remove_file(from);
-    Ok(())
+    remove_if_there(&into)
 }
 
 /// The move a provider uses unless its options name another.
@@ -275,20 +304,16 @@ impl Placer<'_> {
     fn remove_part_dir(&self, record: Option<&PartDir>) -> bool {
         let Some(record) = record else { return true };
         let dir = Path::new(&record.dir);
-        let name = dir.file_name().map(|name| name.to_string_lossy());
-        if resolve(dir).parent() != Some(resolve(self.root).as_path())
-            || !name.is_some_and(|name| is_part_dir_name(&name))
-        {
+        if !self.part_dir_in(record) {
             return true;
         }
         let removed = (|| {
             if std::fs::read_to_string(dir.join(PART_OWNER))? != record.token {
                 return Ok(());
             }
-            match std::fs::remove_file(dir.join(PART_FILE)) {
-                Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
-                _ => {}
-            }
+            // The note goes first: a note without its part copy says that the copy landed.
+            remove_if_there(&dir.join(PART_INTO))?;
+            remove_if_there(&dir.join(PART_FILE))?;
             std::fs::remove_file(dir.join(PART_OWNER))?;
             std::fs::remove_dir(dir)
         })();
@@ -329,19 +354,93 @@ impl Placer<'_> {
         Ok(Some(dst))
     }
 
+    /// `partDirIn`: whether `record` names a temp folder directly in the import folder, with a
+    /// temp folder's name.
+    fn part_dir_in(&self, record: &PartDir) -> bool {
+        let dir = Path::new(&record.dir);
+        let name = dir.file_name().map(|name| name.to_string_lossy());
+        resolve(dir).parent() == Some(resolve(self.root).as_path())
+            && name.is_some_and(|name| is_part_dir_name(&name))
+    }
+
     /// `removeStalePartDir`: removes the temp folder that a stopped placement of `placing` left,
     /// before the placement is tried again: its part copy can take the room that the new copy
-    /// needs. The folder is in the import folder of the plan. Answers whether the record can go.
-    fn remove_stale_part_dir(&self, record: Option<&PartDir>, placing: Option<&[Placing]>) -> bool {
+    /// needs. The folder is in the import folder of the plan. A move across file systems that
+    /// stopped after its copy landed is finished first ([`Self::land_stopped_move`]). Answers
+    /// whether the record can go.
+    fn remove_stale_part_dir(
+        &self,
+        record: Option<&PartDir>,
+        placing: Option<&mut [Placing]>,
+        work_dir: &Path,
+    ) -> bool {
         let root = placing
+            .as_deref()
             .and_then(plan_root)
             .map_or_else(|| resolve(self.root), |root| resolve(Path::new(root)));
-        Placer {
+        let placer = Placer {
             root: &root,
             move_file: self.move_file,
             storage: self.storage,
+        };
+        if let (Some(record), Some(placing)) = (record, placing) {
+            placer.land_stopped_move(record, placing, work_dir);
         }
-        .remove_part_dir(record)
+        placer.remove_part_dir(record)
+    }
+
+    /// `landStoppedMove`: a move across file systems ([`move_into_place`]) that stopped after the
+    /// rename of its copy and before its source went left both files. The copy landed when the
+    /// temp folder is the placement's, holds the note of the move and no part copy (only that
+    /// rename takes it), and a file of the copy's size is at the noted name in the import folder.
+    /// Then the source in the download folder `work_dir` goes, and its plan entry names where the
+    /// file is, so the placement does not copy it again.
+    fn land_stopped_move(&self, record: &PartDir, placing: &mut [Placing], work_dir: &Path) {
+        if !self.part_dir_in(record) {
+            return;
+        }
+        let dir = Path::new(&record.dir);
+        // No note, or one that a stop cut: the copy did not land.
+        let note = (|| {
+            if std::fs::read_to_string(dir.join(PART_OWNER)).ok()? != record.token
+                || dir.join(PART_FILE).exists()
+            {
+                return None;
+            }
+            serde_json::from_slice::<MoveNote>(&std::fs::read(dir.join(PART_INTO)).ok()?).ok()
+        })();
+        let Some(note) = note else { return };
+        let root = resolve(self.root);
+        let to = resolve(Path::new(&note.to));
+        let Some(p) = placing.iter_mut().find(|p| {
+            Path::new(&p.from)
+                .file_name()
+                .and_then(|name| name.to_str())
+                == Some(p.from.as_str())
+                && resolve(&work_dir.join(&p.from)) == Path::new(&note.from)
+        }) else {
+            return;
+        };
+        let Some(rel) = to
+            .strip_prefix(&root)
+            .ok()
+            .filter(|rel| !rel.as_os_str().is_empty())
+        else {
+            return;
+        };
+        let Ok(meta) = std::fs::symlink_metadata(&to) else {
+            return;
+        };
+        if !meta.is_file() || meta.len() != note.size {
+            return;
+        }
+        if let Err(error) = remove_if_there(Path::new(&note.from)) {
+            // A source that does not go keeps the plan as it is.
+            eprintln!("soulseek source removal failed: {error}");
+            return;
+        }
+        p.to = rel.to_string_lossy().into_owned();
+        p.identity = file_identity(&to);
     }
 
     /// `importFolderUp`: whether the import folder `root` is there. Only the storage's own
@@ -2888,14 +2987,16 @@ impl Provider {
                 let Some(placing) = placing else {
                     return Some(Value::Object(job.view(self.now())));
                 };
-                if let Some(placing) = placing {
+                if placing.is_some() {
                     // A temp folder that a restart could not remove goes first: its part copy can
                     // take the room that the moves need.
                     {
-                        let mut record = job.record.lock().expect("soulseek job");
+                        let mut guard = job.record.lock().expect("soulseek job");
+                        let record = &mut *guard;
                         if self.placer().remove_stale_part_dir(
                             record.part_dir.as_ref(),
-                            Some(placing.as_slice()),
+                            record.placing.as_deref_mut(),
+                            &job.work_dir,
                         ) {
                             record.part_dir = None;
                         }
@@ -3666,7 +3767,7 @@ fn load_persisted_jobs(storage: &str, placer: &Placer<'_>, now: u64) -> Vec<Arc<
     };
     let mut jobs = Vec::new();
     for entry in entries {
-        let Ok(entry) = serde_json::from_value::<PersistedJob>(entry) else {
+        let Ok(mut entry) = serde_json::from_value::<PersistedJob>(entry) else {
             continue;
         };
         if entry.id.is_empty() || entry.request.username.is_empty() || entry.items.is_empty() {
@@ -3698,9 +3799,9 @@ fn load_persisted_jobs(storage: &str, placer: &Placer<'_>, now: u64) -> Vec<Arc<
         // The temp folder that a stopped placement left goes before the placement is tried again.
         // Its record stays while the folder does not go (the drive is offline or read-only): it is
         // the only way to find the copy that a stopped move left there.
-        let part_dir = entry
-            .part_dir
-            .filter(|record| !placer.remove_stale_part_dir(Some(record), entry.placing.as_deref()));
+        let part_dir = entry.part_dir.filter(|record| {
+            !placer.remove_stale_part_dir(Some(record), entry.placing.as_deref_mut(), &work_dir)
+        });
         // A plan is finished once every job is loaded (`Provider::new`): its temp folder goes on
         // the saved job list first.
         let placing = entry.placing;
@@ -5138,15 +5239,31 @@ mod placing_retention_tests {
         assert_eq!(placed.get("placing"), None);
     }
 
-    /// The steps where a placement can stop, in order.
-    const STOPS: [&str; 7] = [
-        "before the record",
-        "after the record",
-        "before the copy",
-        "mid-copy",
-        "after the move",
-        "before the last save",
-        "after the last save",
+    /// The steps where a placement can stop, in order, for each move: a rename (one file system)
+    /// or a move across file systems ([`move_into_place`]: a copy into the temp folder, a rename
+    /// onto the album folder, then the source goes).
+    const STOPS: [(&str, &[&str]); 2] = [
+        (
+            "rename",
+            &[
+                "before the record",
+                "after the record",
+                "before the copy",
+                "mid-copy",
+                "after the move",
+                "before the last save",
+                "after the last save",
+            ],
+        ),
+        (
+            "copy",
+            &[
+                "mid-copy",
+                "after the copy",
+                "after the rename",
+                "after the source removal",
+            ],
+        ),
     ];
 
     /// Copies the files and folders of `from` into `to`.
@@ -5239,11 +5356,21 @@ mod placing_retention_tests {
     }
 
     impl Snapshot {
-        fn take(&self, stage: &mut Stage, at: &str) {
-            if at == self.stop_at && !stage.taken {
-                stage.taken = true;
-                copy_tree(&self.storage, &self.copy);
+        /// Takes the snapshot at `at`; answers whether it did.
+        fn take(&self, stage: &mut Stage, at: &str) -> bool {
+            if at != self.stop_at || stage.taken {
+                return false;
             }
+            stage.taken = true;
+            copy_tree(&self.storage, &self.copy);
+            true
+        }
+
+        /// Where `path` of the storage is in the snapshot: there a test makes the files of a
+        /// moment between two calls that it sees.
+        fn at(&self, path: &Path) -> PathBuf {
+            self.copy
+                .join(path.strip_prefix(&self.storage).expect("in the storage"))
         }
     }
 
@@ -5257,6 +5384,8 @@ mod placing_retention_tests {
         full: String,
         drive: &'static str,
         home_is_watch: bool,
+        /// The move of the later starts.
+        move_file: MoveFile,
     }
 
     macro_rules! rule {
@@ -5276,7 +5405,7 @@ mod placing_retention_tests {
             } else {
                 &self.staging
             };
-            let first = start_at(storage, first_root, rename_move());
+            let first = start_at(storage, first_root, self.move_file.clone());
             if kind == "dismissal" {
                 first.cancel_job("cell");
             }
@@ -5293,7 +5422,7 @@ mod placing_retention_tests {
             if kind == "restart" {
                 self.back()?;
             }
-            start_at(storage, &self.watch, rename_move()).stop();
+            start_at(storage, &self.watch, self.move_file.clone()).stop();
             self.check("the start once the drive is back", true)
         }
 
@@ -5481,6 +5610,7 @@ mod placing_retention_tests {
     /// `drive`; later the drive is back. Answers the first rule it breaks.
     fn placement_cell(
         kind: &str,
+        mode: &str,
         stop_at: &'static str,
         drive: &'static str,
     ) -> Result<(), String> {
@@ -5516,7 +5646,7 @@ mod placing_retention_tests {
             stop_at,
         });
         let stage: Arc<Mutex<Stage>> = Arc::default();
-        let stopping: MoveFile = Arc::new({
+        let renaming: MoveFile = Arc::new({
             let (snapshot, stage, half) = (snapshot.clone(), stage.clone(), full[..10].to_vec());
             move |from, to, part_dir| {
                 let mut stage = stage.lock().expect("stage");
@@ -5530,6 +5660,37 @@ mod placing_retention_tests {
                 Ok(())
             }
         });
+        let copying: MoveFile = Arc::new({
+            let (snapshot, stage, half) = (snapshot.clone(), stage.clone(), full[..10].to_vec());
+            move |from, to, part_dir| {
+                move_into_place(from, to, part_dir, &|a, b| {
+                    let mut stage = stage.lock().expect("stage");
+                    if a == from {
+                        if snapshot.take(&mut stage, "mid-copy") {
+                            std::fs::write(snapshot.at(&part_dir.join(PART_FILE)), &half)?;
+                        }
+                        return Err(std::io::Error::other("cross-device link not permitted"));
+                    }
+                    snapshot.take(&mut stage, "after the copy");
+                    std::fs::rename(a, b)?;
+                    snapshot.take(&mut stage, "after the rename");
+                    if snapshot.take(&mut stage, "after the source removal") {
+                        std::fs::remove_file(snapshot.at(from))?;
+                    }
+                    Ok(())
+                })?;
+                stage.lock().expect("stage").moved = true;
+                Ok(())
+            }
+        });
+        let (stopping, later) = if mode == "copy" {
+            let later: MoveFile = Arc::new(|from, to, part_dir| {
+                move_into_place(from, to, part_dir, &cross_device_rename)
+            });
+            (copying, later)
+        } else {
+            (renaming, rename_move())
+        };
         if kind == "dismissal" {
             std::fs::rename(&watch, &offline).expect("offline");
         }
@@ -5598,6 +5759,7 @@ mod placing_retention_tests {
             full: sha(&full),
             drive,
             home_is_watch: !(legacy && stop_at == "before the record"),
+            move_file: later,
         };
         let kept = cell.follow(kind, storage);
         for dir in [&watch, &offline] {
@@ -5628,19 +5790,23 @@ mod placing_retention_tests {
         }
         drives.push("legacy");
         let mut failed = Vec::new();
-        let mut table = format!("{:<10}{:<22}", "placement", "stop");
+        let mut table = format!("{:<10}{:<8}{:<26}", "placement", "move", "stop");
         for drive in &drives {
             table += &format!("{drive:<12}");
         }
         for kind in ["restart", "dismissal"] {
-            for stop_at in STOPS {
-                table += &format!("\n{kind:<10}{stop_at:<22}");
-                for drive in &drives {
-                    match placement_cell(kind, stop_at, drive) {
-                        Ok(()) => table += &format!("{:<12}", "pass"),
-                        Err(broken) => {
-                            table += &format!("{:<12}", "FAIL");
-                            failed.push(format!("{kind} / {stop_at} / {drive}: {broken}"));
+            for (mode, stops) in STOPS {
+                for &stop_at in stops {
+                    table += &format!("\n{kind:<10}{mode:<8}{stop_at:<26}");
+                    for drive in &drives {
+                        match placement_cell(kind, mode, stop_at, drive) {
+                            Ok(()) => table += &format!("{:<12}", "pass"),
+                            Err(broken) => {
+                                table += &format!("{:<12}", "FAIL");
+                                failed.push(format!(
+                                    "{kind} / {mode} / {stop_at} / {drive}: {broken}"
+                                ));
+                            }
                         }
                     }
                 }
