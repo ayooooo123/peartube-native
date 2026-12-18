@@ -514,17 +514,23 @@ impl AccountSync {
             return;
         }
         let conn_id = conn.id();
-        let (store, bee, inserted) = {
+        let (store, bee, wakeup, inserted) = {
             let mut st = lock(&self.state);
-            let (Some(store), Some(bee)) = (st.store.clone(), st.bee.clone()) else {
+            let (Some(store), Some(bee), Some(wakeup)) =
+                (st.store.clone(), st.bee.clone(), st.wakeup.clone())
+            else {
                 return;
             };
             let inserted = st.auth_peers.insert(conn_id);
-            (store, bee, inserted)
+            (store, bee, wakeup, inserted)
         };
         if inserted {
-            store.replicate(conn.mux());
-            bee.wakeup.add_stream(conn.mux());
+            self.host.network().replication().attach_secondary_store(
+                conn.mux(),
+                &store,
+                &wakeup,
+                |mux| bee.wakeup.add_stream(mux),
+            );
             let weak = self.weak.clone();
             let mux = conn.mux().clone();
             tokio::spawn(async move {
@@ -892,6 +898,12 @@ impl AccountSync {
             c.close();
         }
         if let Some(wk) = wakeup {
+            if !self.host.closing() {
+                self.host
+                    .network()
+                    .replication()
+                    .detach_secondary_store(&wk);
+            }
             wk.destroy();
         }
         if let Some(bee) = bee {
