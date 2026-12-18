@@ -2087,6 +2087,34 @@ impl Network {
         lock(&self.lan_topics).values().any(|held| held == &topic)
     }
 
+    /// How many sessions hold `topic` on the swarm.
+    #[cfg(test)]
+    pub(crate) fn session_topic_holds(&self, topic: [u8; 32]) -> usize {
+        lock(&self.session_topics).get(&topic).copied().unwrap_or(0)
+    }
+
+    /// How many connection listeners are attached.
+    #[cfg(test)]
+    pub(crate) fn connection_listener_count(&self) -> usize {
+        lock(&self.listeners).len()
+    }
+
+    /// Wires an in-memory connection to `peer` in as the swarm wires one in: it joins the list
+    /// and the connection listeners see it.
+    #[cfg(test)]
+    pub(crate) fn attach_test_conn(&self, peer: [u8; 32], mux: Mux) -> ConnectionHandle {
+        self.wire(
+            mux,
+            peer,
+            false,
+            false,
+            Box::new(|| {}),
+            Vec::new(),
+            None,
+            Vec::new(),
+        )
+    }
+
     /// `leaveLanTopic(id)`: drops one hold on a LAN-only topic; the LAN leaves it once its last
     /// hold goes.
     pub fn release_lan_topic(&self, id: &str) {
