@@ -760,7 +760,7 @@ async fn a_paused_connection_receives_no_new_blocks_until_resumed() {
     gate_ctl.attach(conn.clone());
     gate_ctl.mark_bulk(conn.clone());
 
-    let download = tokio::spawn({
+    let mut download = tokio::spawn({
         let reader = reader.core().clone();
         async move { reader.download(0, Some(blocks_len), true).await }
     });
@@ -826,14 +826,29 @@ async fn a_paused_connection_receives_no_new_blocks_until_resumed() {
     let growth = written.load(Ordering::Relaxed).saturating_sub(before);
     assert_eq!(growth, 0, "a held bulk connection serves nothing");
 
-    // Resuming lets the transfer finish.
+    // Resuming lets the transfer go on to the end. What shows it is that blocks keep arriving: a
+    // debug build on a busy machine moves the rest of the 64 MiB slowly, so a deadline for the
+    // whole transfer measures the machine, while a transfer that stalls stops adding blocks.
     gate.resume();
     gate_ctl.stop();
-    tokio::time::timeout(Duration::from_secs(20), download)
-        .await
-        .expect("the transfer resumes")
-        .expect("download task")
-        .expect("download result");
+    const STALL: Duration = Duration::from_secs(5);
+    let mut held = last.0;
+    loop {
+        match tokio::time::timeout(STALL, &mut download).await {
+            Ok(result) => {
+                result.expect("download task").expect("download result");
+                break;
+            }
+            Err(_) => {
+                let now = reader.core().count_local(0, blocks_len);
+                assert!(
+                    now > held,
+                    "the transfer resumes ({now} of {blocks_len} blocks, none new in {STALL:?})"
+                );
+                held = now;
+            }
+        }
+    }
     assert_eq!(reader.core().count_local(0, blocks_len), blocks_len);
     writer_mux.destroy();
     reader_mux.destroy();
