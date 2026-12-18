@@ -2482,19 +2482,26 @@ impl PairHost for PairHostImpl {
         alias: String,
         indexer: bool,
     ) -> futures_util::future::BoxFuture<'static, Result<(), String>> {
+        // A pairing's grant is a writer change too: in the node's order of them, so a rename
+        // of the same writer reads its role after this grant, or writes before it.
+        let turn = self.0.upgrade().map(|shared| shared.writer_order.turn());
         let weak = self.0.clone();
         Box::pin(async move {
+            let Some(mut turn) = turn else {
+                return Err("Channel unavailable".to_owned());
+            };
+            turn.ready().await;
             let Some(channel) = weak
                 .upgrade()
                 .and_then(|shared| shared.channel.get().cloned())
             else {
                 return Err("Channel unavailable".to_owned());
             };
-            channel
+            let granted = channel
                 .grant_writer_with_options(&writer, &role, &alias, indexer)
-                .await
-                .map(|_| ())
-                .map_err(|e| e.to_string())
+                .await;
+            drop(turn);
+            granted.map(|_| ()).map_err(|e| e.to_string())
         })
     }
 

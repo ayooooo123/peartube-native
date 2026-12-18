@@ -22,8 +22,9 @@ pub trait PutSource: Send {
 /// The order of a node's writer changes, fixed when each is requested.
 ///
 /// `renameWriter` reads a writer's role and grants it again: run beside a `revokeWriter` of the
-/// same writer, its grant could land after the revoke and admit the writer back. So each change
-/// starts once the one requested before it ended.
+/// same writer, its grant could land after the revoke and admit the writer back, and beside a
+/// `grantWriter` that changes the role, it could grant the old role back. So each change starts
+/// once the one requested before it ended.
 #[derive(Default)]
 pub struct WriterOrder(std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>);
 
@@ -407,7 +408,8 @@ pub trait Node: Send + Sync + 'static {
         alias: &str,
     ) -> impl Future<Output = Result<Grant, Self::Error>> + Send;
     /// The next place in the order of this node's writer changes (see [`WriterOrder`]): take it
-    /// when `revokeWriter` or `renameWriter` is requested, and hold it until the change ends.
+    /// when `grantWriter`, `revokeWriter` or `renameWriter` is requested, and hold it until the
+    /// change ends.
     fn writer_turn(&self) -> WriterTurn {
         WriterTurn::default()
     }
