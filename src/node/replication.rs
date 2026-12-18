@@ -566,6 +566,19 @@ impl ScopedReplication {
         }
     }
 
+    /// A `WakeupSwarm` for a connection this manager serves. Its `add_stream` pairs `wakeup` for
+    /// every id until the router pairs again, so an open in between for a topic the swarm lacks
+    /// goes through the router's logic instead of being rejected. Every swarm whose stream this
+    /// manager's connections carry is made here.
+    pub fn routed_wakeup_swarm(&self) -> Arc<WakeupSwarm> {
+        let weak = self.weak.clone();
+        Arc::new(WakeupSwarm::new(move |raw, mux| {
+            if let (Some(manager), Ok(id)) = (weak.upgrade(), <[u8; 32]>::try_from(raw)) {
+                manager.route_wakeup_open(mux_id(mux), mux, id);
+            }
+        }))
+    }
+
     /// Returns or creates the per-scope `WakeupSwarm` and attaches it to connections sharing `scope_id`.
     pub fn wakeup_for(&self, scope_id: &str) -> Arc<WakeupSwarm> {
         let (wakeup, targets) = {
@@ -574,14 +587,7 @@ impl ScopedReplication {
             if let Some(existing) = st.scope_wakeups.get(&resolved) {
                 return existing.clone();
             }
-            // `add_stream` pairs `wakeup` for every id until the router pairs again. An open in
-            // between for a topic this swarm lacks goes through the router's logic, not dropped.
-            let weak = self.weak.clone();
-            let wakeup = Arc::new(WakeupSwarm::new(move |raw, mux| {
-                if let (Some(manager), Ok(id)) = (weak.upgrade(), <[u8; 32]>::try_from(raw)) {
-                    manager.route_wakeup_open(mux_id(mux), mux, id);
-                }
-            }));
+            let wakeup = self.routed_wakeup_swarm();
             st.scope_wakeups.insert(resolved.clone(), wakeup.clone());
             let mut targets = Vec::new();
             for (&conn_id, conn) in &mut st.conns {
@@ -1715,5 +1721,72 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         replication.close();
+    }
+
+    /// Every wakeup swarm a connection carries holds the connection's `wakeup` pairer between its
+    /// `add_stream` and the router pairing again. A remote open landing then for a channel topic
+    /// that swarm lacks still opens the channel's wakeup. Before, the swarm dropped the open,
+    /// which rejected it, and the remote's claim and lookups never reached this device.
+    #[tokio::test]
+    async fn a_wakeup_open_while_any_swarm_holds_the_pairer_still_reaches_the_channel() {
+        type Make = fn(&Arc<ScopedReplication>) -> Arc<WakeupSwarm>;
+        let users: [(&str, Make); 2] = [
+            ("another scope's swarm (wakeup_for)", |replication| {
+                replication.wakeup_for("channel:cd")
+            }),
+            ("Account Sync's swarm (account.rs)", |replication| {
+                replication.routed_wakeup_swarm()
+            }),
+        ];
+        let mut missed = Vec::new();
+        for (user, make) in users {
+            let storage = tempfile::tempdir().expect("tempdir");
+            let replication = ScopedReplication::new(
+                Corestore::open(storage.path()).expect("corestore"),
+                Arc::new(AtomicBool::new(false)),
+            );
+            let topic = [9u8; 32];
+            replication.register_topic(topic, "channel:ab");
+            let channel_session = replication.wakeup_for("channel:ab").session(
+                [6; 32],
+                protomux_wakeup::SessionHandlers {
+                    discovery_key: Some(topic),
+                    ..Default::default()
+                },
+            );
+            let holder = make(&replication);
+            let _holder_session = holder.session([5; 32], Default::default());
+
+            let (local, remote) = handshaken_mux_pair();
+            replication.replicate_conn(&local, &[]);
+            // The swarm's `add_stream` without the router pairing again: the window, held open.
+            holder.add_stream(&local);
+            local.ready();
+
+            let remote_wakeup = WakeupSwarm::new(|_, _| {});
+            let remote_session = remote_wakeup.session(
+                [6; 32],
+                protomux_wakeup::SessionHandlers {
+                    discovery_key: Some(topic),
+                    ..Default::default()
+                },
+            );
+            remote_session.add_stream(&remote);
+            remote.ready();
+
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+            while channel_session.peers().is_empty() || remote_session.peers().is_empty() {
+                if tokio::time::Instant::now() >= deadline {
+                    missed.push(user);
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            replication.close();
+        }
+        assert!(
+            missed.is_empty(),
+            "the channel's wakeup open was dropped while these swarms held the pairer: {missed:?}"
+        );
     }
 }
