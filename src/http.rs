@@ -822,29 +822,91 @@ impl<N: Node> Api<N> {
     }
 }
 
-/// One request, answered by a task of its own. A suspend aborts the connection and a client can
-/// go away, and either drops only the wait for the answer: a node call the handler started runs
-/// to its end, as a running call does in JS, so an unfollow that removed its record still
-/// closes and purges the channel. Only the server's close ([`ApiServer::close`], which drops
-/// `open`'s sender) ends the handler.
+/// Whether a request's handler has started the change it was asked for. Before that point a
+/// client that goes away, or a suspend that cuts its connection, ends the handler: a request still
+/// reading its body or waiting for its turn holds nothing up. From that point the handler runs to
+/// its end, as a running JS handler does, so an unfollow that removed its record still closes and
+/// purges the channel.
+#[derive(Default)]
+struct Start(std::sync::atomic::AtomicU8);
+
+impl Start {
+    const WAITING: u8 = 0;
+    const STARTED: u8 = 1;
+    const LEFT: u8 = 2;
+
+    /// Marks the start, right before the handler's first change. `Err` when the client already
+    /// left: the handler is being ended and must not begin.
+    fn begin(&self) -> Result<(), HttpError> {
+        match self.0.compare_exchange(
+            Self::WAITING,
+            Self::STARTED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) | Err(Self::STARTED) => Ok(()),
+            Err(_) => Err(HttpError::new(503, "The client went away")),
+        }
+    }
+
+    /// The client went away: true when the handler had not started and may be ended.
+    fn leave(&self) -> bool {
+        self.0
+            .compare_exchange(
+                Self::WAITING,
+                Self::LEFT,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+}
+
+/// Dropped with the wait for an answer: ends the handler if it has not started.
+struct EndUnstarted {
+    start: Arc<Start>,
+    handler: tokio::task::AbortHandle,
+}
+
+impl Drop for EndUnstarted {
+    fn drop(&mut self) {
+        if self.start.leave() {
+            self.handler.abort();
+        }
+    }
+}
+
+/// One request, answered by a task of its own, so that a handler past its [`Start`] outlives its
+/// connection. Only the server's close ([`ApiServer::close`], which drops `open`'s sender) ends
+/// a started handler.
 fn answer<N: Node>(
     api: Arc<Api<N>>,
     req: Request<Incoming>,
     remote: SocketAddr,
     mut open: watch::Receiver<()>,
 ) -> impl Future<Output = Result<Response<Body>, Infallible>> + Send + 'static {
-    let handler = tokio::spawn(async move {
-        tokio::select! {
-            biased;
-            // Nothing is ever sent: this ends when the sender drops.
-            _ = open.changed() => error_response(StatusCode::SERVICE_UNAVAILABLE),
-            response = api.handle(req, remote) => response,
+    let start = Arc::new(Start::default());
+    let handler = tokio::spawn({
+        let start = Arc::clone(&start);
+        async move {
+            tokio::select! {
+                biased;
+                // Nothing is ever sent: this ends when the sender drops.
+                _ = open.changed() => error_response(StatusCode::SERVICE_UNAVAILABLE),
+                response = api.handle(req, remote, &start) => response,
+            }
         }
     });
+    let ending = EndUnstarted {
+        start,
+        handler: handler.abort_handle(),
+    };
     async move {
-        Ok(handler
+        let response = handler
             .await
-            .unwrap_or_else(|_| error_response(StatusCode::INTERNAL_SERVER_ERROR)))
+            .unwrap_or_else(|_| error_response(StatusCode::INTERNAL_SERVER_ERROR));
+        drop(ending);
+        Ok(response)
     }
 }
 
@@ -856,7 +918,12 @@ impl<N: Node> Api<N> {
             .filter(|token| !token.is_empty())
     }
 
-    async fn handle(self: Arc<Self>, req: Request<Incoming>, remote: SocketAddr) -> Response<Body> {
+    async fn handle(
+        self: Arc<Self>,
+        req: Request<Incoming>,
+        remote: SocketAddr,
+        start: &Start,
+    ) -> Response<Body> {
         let (parts, body) = req.into_parts();
         let mut body = Some(body);
         let method = parts.method;
@@ -1043,6 +1110,7 @@ impl<N: Node> Api<N> {
             headers: &parts.headers,
             remote,
             body: &mut body,
+            start,
         };
         if method == Method::GET
             && let Some(token) = discover_thumb_path(&path)
@@ -1373,6 +1441,7 @@ impl<N: Node> Api<N> {
                 return Ok(Some(value(node.generate_recovery_phrase(word_count))?));
             }
             if *method == Method::POST && path == "/v1/identity/ensure-vault" {
+                req.start.begin()?;
                 let res = value(node.ensure_vault().await.map_err(coded_error)?)?;
                 broadcast(&self.sse, "update");
                 return Ok(Some(res));
@@ -1386,6 +1455,7 @@ impl<N: Node> Api<N> {
                 // changes and writes it back, so a grant beside it could be undone.
                 let mut turn = node.writer_turn();
                 turn.ready().await;
+                req.start.begin()?;
                 let granted = node.grant_writer(&writer, &role, &alias).await;
                 drop(turn);
                 let granted = value(granted.map_err(node_error)?)?;
@@ -1400,6 +1470,7 @@ impl<N: Node> Api<N> {
                 // In the order of the node's writer changes, as the app loop runs them.
                 let mut turn = node.writer_turn();
                 turn.ready().await;
+                req.start.begin()?;
                 let revoked = node.revoke_writer(&writer, purge).await;
                 drop(turn);
                 let revoked = value(revoked.map_err(node_error)?)?;
@@ -1418,6 +1489,7 @@ impl<N: Node> Api<N> {
                 };
                 let mut turn = node.writer_turn();
                 turn.ready().await;
+                req.start.begin()?;
                 let renamed = node.rename_writer(&writer, &name).await;
                 drop(turn);
                 let renamed = value(renamed.map_err(node_error)?)?;
@@ -1426,6 +1498,7 @@ impl<N: Node> Api<N> {
                 return Ok(Some(merge(renamed, identity)));
             }
             if *method == Method::POST && path == "/v1/identity/epoch" {
+                req.start.begin()?;
                 let epoch = value(node.rotate_epoch().await.map_err(node_error)?)?;
                 broadcast(&self.sse, "update");
                 let identity = value(node.identity(false).await.map_err(node_error)?)?;
@@ -1480,23 +1553,27 @@ impl<N: Node> Api<N> {
             }
             if *method == Method::POST && path == "/v1/vault/setup" {
                 let body = self.read_body(req.body).await?;
+                req.start.begin()?;
                 let res = value(node.setup_vault(body).await.map_err(node_error)?)?;
                 broadcast(&self.sse, "update");
                 return Ok(Some(res));
             }
             if *method == Method::POST && path == "/v1/vault/unlock" {
                 let body = self.read_body(req.body).await?;
+                req.start.begin()?;
                 let res = value(node.unlock_vault(body).await.map_err(node_error)?)?;
                 broadcast(&self.sse, "update");
                 return Ok(Some(res));
             }
             if *method == Method::POST && path == "/v1/vault/lock" {
+                req.start.begin()?;
                 let st = value(node.lock_vault().await)?;
                 broadcast(&self.sse, "update");
                 return Ok(Some(st));
             }
             if *method == Method::POST && path == "/v1/vault/slots" {
                 let body = self.read_body(req.body).await?;
+                req.start.begin()?;
                 let slot = value(node.add_vault_slot(body).await.map_err(node_error)?)?;
                 broadcast(&self.sse, "update");
                 let vault = value(node.vault_status().await)?;
@@ -1506,6 +1583,7 @@ impl<N: Node> Api<N> {
                 && let Some(id) = rest(path, "/v1/vault/slots/")
             {
                 let force = query(url, "force").as_deref() == Some("1");
+                req.start.begin()?;
                 let res = value(
                     node.remove_vault_slot(&percent_decode(&id), force)
                         .await
@@ -1533,6 +1611,7 @@ impl<N: Node> Api<N> {
                 let body = self.read_body(req.body).await?;
                 let key = text(&body, "key");
                 let val = body.get("value").cloned().unwrap_or(Value::Null);
+                req.start.begin()?;
                 let res = value(node.account_put(&key, val).await.map_err(node_error)?)?;
                 broadcast(&self.sse, "update");
                 return Ok(Some(res));
@@ -1545,6 +1624,7 @@ impl<N: Node> Api<N> {
                         text(&body, "key")
                     }
                 };
+                req.start.begin()?;
                 let res = value(node.account_delete(&key).await.map_err(node_error)?)?;
                 broadcast(&self.sse, "update");
                 return Ok(Some(res));
@@ -1578,6 +1658,7 @@ impl<N: Node> Api<N> {
             if *method == Method::POST && path == "/v1/pair/start" {
                 let body = self.read_body(req.body).await?;
                 let opts = crate::node::api::PairStartOptions::from_value(&body);
+                req.start.begin()?;
                 let st = node.pair_start(opts).await.map_err(coded_error)?;
                 broadcast(&self.sse, "pair");
                 broadcast(&self.sse, "update");
@@ -1585,6 +1666,7 @@ impl<N: Node> Api<N> {
             }
             if *method == Method::POST && path == "/v1/pair/cancel" {
                 let body = self.read_body(req.body).await?;
+                req.start.begin()?;
                 let st = node
                     .pair_cancel(&text_or(&body, "reason", "cancelled"))
                     .await;
@@ -1603,6 +1685,7 @@ impl<N: Node> Api<N> {
             if *method == Method::POST && path == "/v1/pair/approve" {
                 let body = self.read_body(req.body).await?;
                 let request_id = text(&body, "requestId");
+                req.start.begin()?;
                 let res = value(node.pair_approve(&request_id).await.map_err(coded_error)?)?;
                 broadcast(&self.sse, "pair");
                 broadcast(&self.sse, "update");
@@ -1613,6 +1696,7 @@ impl<N: Node> Api<N> {
                 let body = self.read_body(req.body).await?;
                 let request_id = text(&body, "requestId");
                 let reason = text_or(&body, "reason", "denied");
+                req.start.begin()?;
                 let res = value(
                     node.pair_deny(&request_id, &reason)
                         .await
@@ -1903,6 +1987,7 @@ impl<N: Node> Api<N> {
                 .clone()
                 .ok_or_else(|| HttpError::new(503, "Node still starting"))?;
             let body = self.read_body(req.body).await?;
+            req.start.begin()?;
             return self.remove_entries(&node, &body).await.map(Some);
         }
         if path.starts_with("/v1/meta/") {
@@ -1945,6 +2030,7 @@ impl<N: Node> Api<N> {
             let payload = self.read_body(req.body).await?;
             let spec: SourceSpec = serde_json::from_value(payload)
                 .map_err(|error| HttpError::new(400, error.to_string()))?;
+            req.start.begin()?;
             let added = node.add_source(spec, false).await.map_err(node_error)?;
             self.sync_source_add_to_account(&node, &added).await;
             let source = value(added)?;
@@ -1958,6 +2044,7 @@ impl<N: Node> Api<N> {
             let node = node
                 .clone()
                 .ok_or_else(|| HttpError::new(503, "Node still starting"))?;
+            req.start.begin()?;
             let removed_res = node.remove_source(&key).await.map_err(node_error)?;
             if removed_res.removed {
                 self.sync_source_remove_from_account(&node, &key).await;
@@ -2064,6 +2151,7 @@ impl<N: Node> Api<N> {
                 return Err(HttpError::new(400, "Body must be a JSON object"));
             }
             let object = payload.as_object().expect("payload is an object");
+            req.start.begin()?;
             if object.contains_key("key") && !object.get("key").is_some_and(Value::is_null) {
                 let key = object.get("key").and_then(Value::as_str);
                 let Some(key) = key.filter(|key| !js_trim(key).is_empty()) else {
@@ -2665,6 +2753,10 @@ impl<N: Node> Api<N> {
         } else {
             None
         };
+        // A metadata source's follow or removal runs in its key order, as the channel routes do.
+        if is_write(req.method) {
+            req.start.begin()?;
+        }
         let notify = || broadcast(&self.sse, "update");
         let ctx = crate::meta_http::MetaRouteCtx {
             method: req.method,
@@ -3470,6 +3562,7 @@ struct RequestContext<'a> {
     headers: &'a HeaderMap,
     remote: SocketAddr,
     body: &'a mut Option<Incoming>,
+    start: &'a Start,
 }
 
 fn search_frame(event: &str, data: &impl serde::Serialize) -> Bytes {
