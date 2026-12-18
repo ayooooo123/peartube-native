@@ -179,7 +179,8 @@ was saved before any byte lands.
 | Temp folder of a restart recovery | `loadPersistedJobs` → `finishPlacing` → `recordPartDir` | The same | Yes, since app PR #919 r10 (before, its record was never saved). A plan without `root` (made before plans named their import folder) gets the folder it places into in the same save, so a later start that falls back to another folder still finds the temp folder (r11) |
 | Temp folder of a dismissal that finishes a plan | `cancelJob` / `cancel_job` → `finishPlacing` → `recordPartDir` | The same | Yes, since app PR #919 r10 |
 | `part` file, the copy of a move across file systems | `moveFile` / `move_file` inside the recorded temp folder, renamed to its name once whole | The temp folder's record | Yes: it is only written inside a recorded folder |
-| `into` note of a move across file systems (`{from, to, size}`) | `moveIntoPlace` / `move_into_place`, written in the temp folder after the copy and before its rename, removed after the source | The temp folder's record | Yes, since app `51fb2cae9` (PR #919 r12): a stop after the rename and before the source goes left both files, and the next placement copied the source again to a numbered name. Now a restart or dismissal that finds the note, no `part` file and a file of the noted size at `to` removes the source and points the plan entry at `to` (`landStoppedMove` / `land_stopped_move`) |
+| `into` note of a move across file systems (`{from, to, size}`) | `moveIntoPlace` / `move_into_place`, written in the temp folder after the copy and before its rename, removed after the source | The temp folder's record | Yes, since app `51fb2cae9` (PR #919 r12): a stop after the rename and before the source goes left both files, and the next placement copied the source again to a numbered name. Now a restart or dismissal that finds the note, no `part` file and a file of the noted size at `to` removes the source and points the plan entry at `to` (`landStoppedMove` / `land_stopped_move`). Since app PR #919 r13 the note and the temp folder record also stay while a landed copy's source is still there (the source removal failed: `EACCES`, `EBUSY`), where the placement's cleanup removed both and the next placement copied again; the landing waits until the source goes, then writes the sidecar and the list of mirrored files itself, and a temp folder that holds a note takes no other move of the plan |
+| `identity` of a plan entry that has none (a plan from an earlier version) | `finishPlacing` / `finish_job_placing`, from the download in the download folder | Saved with the temp folder's record | Yes, since app PR #919 r13: a stop after a rename and before the next save left no proof of which file at `to` was the download, so it never reached the list of mirrored files |
 | Album folder, album pin, mirrored list, `.json` sidecar | First placement, before and with the moves | Not temp: album data, removed with the album by the mirrored list | Not applicable |
 | Download folder `.slsk-job-<id>` and its `.part` files | The download | The job itself | Under `<storage>`, not an import folder |
 
@@ -191,12 +192,19 @@ The placement matrix test (`a placement that stops at any step keeps the placeme
 in `test/soulseek-placing-retention.test.js`, `a_placement_that_stops_at_any_step_keeps_the_placement_rules_in_every_state_of_the_drive`
 in `src/providers/soulseek.rs`) stops a restart's recovery and a dismissal at each step (before and after the record
 save, before the copy, in the middle of the copy, after the move, before and after the last save), and a move across
-file systems in the middle of its copy, after the copy, after the rename onto the album folder and after the source
-removal (before the record clear). The next start meets
+file systems in the middle of its copy, after the copy, after the rename onto the album folder, after the source
+removal (before the record clear), and with a source removal that fails once (`EACCES`) or until the drive is back
+(`EBUSY`). JS makes `rmSync` of the source fail. Rust makes the download folder read-only (Unix, not as root), so
+the job's cleanup of that folder fails too, as it does for a real source that cannot be removed. Rust before r13
+ignored a failed removal, finished the job and dropped the note; with only the removal failing, the job's cleanup
+then removed the source and hid that. The next start meets
 the drive up, offline with the fallback folder, as an empty mount, unreadable (Unix, not as root), or the plan without
 `root`; later the drive is back. Every cell checks the same rules: a temp folder has its record, nothing lands outside
-the plan's folder, the job, plan and download stay until the track is placed, and the track ends placed once with no
-part copy left. A plan without `root` whose stop came before that folder was saved places into the folder of the next
+the plan's folder, the job, plan and download stay until the track is placed, and the track ends placed once, on the
+list of mirrored files, with no part copy left (Rust also checks that the download folder is gone). The snapshot that
+the test restores copies every file, so a rename's
+identity cannot hold across it: for a stop right after a rename, the list rule is in its own test (`a restart that
+stops after a rename lists the file that it moved`). A plan without `root` whose stop came before that folder was saved places into the folder of the next
 start, the fallback folder when the drive is offline: it names no other folder.
 
 ## Not ported

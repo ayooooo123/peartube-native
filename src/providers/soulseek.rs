@@ -112,6 +112,23 @@ fn placing_error(failure: &str) -> String {
     )
 }
 
+/// `landedNote`: the note of the move whose copy landed in the placement's temp folder `record`.
+/// The copy landed when the folder holds the note of the move and no part copy (only the rename
+/// onto `to` takes it), and a file of the copy's size is at the noted name. No note, or one that a
+/// stop cut: the copy did not land.
+fn landed_note(record: &PartDir) -> Option<MoveNote> {
+    let dir = Path::new(&record.dir);
+    if std::fs::read_to_string(dir.join(PART_OWNER)).ok()? != record.token
+        || dir.join(PART_FILE).exists()
+    {
+        return None;
+    }
+    let note =
+        serde_json::from_slice::<MoveNote>(&std::fs::read(dir.join(PART_INTO)).ok()?).ok()?;
+    let meta = std::fs::symlink_metadata(&note.to).ok()?;
+    (meta.is_file() && meta.len() == note.size).then_some(note)
+}
+
 /// `PART_DIR_NAME`: `.slsk-part-` and six letters or digits.
 fn is_part_dir_name(name: &str) -> bool {
     name.strip_prefix(PART_DIR_PREFIX)
@@ -124,7 +141,11 @@ pub type MoveFile = Arc<dyn Fn(&Path, &Path, &Path) -> std::io::Result<()> + Sen
 /// `moveIntoPlace`: moves `from` to `to`, and never replaces a file at `to`. When `rename` cannot
 /// move it (another file system), it copies into `part_dir`, the placement's own temp folder on the
 /// side of `to`, and renames the copy onto `to`: a part copy never sits at a name that another file
-/// can have.
+/// can have. Before that rename, a note in the temp folder (`PART_INTO`) names the source, `to` and
+/// the copy's size: a stop after the rename, or a source that does not go, leaves both files, and
+/// the next placement finds by the note that the copy landed ([`Placer::land_stopped_move`]). The
+/// note goes only once the source is gone, and a temp folder that still holds a note takes no
+/// other move.
 pub fn move_into_place(
     from: &Path,
     to: &Path,
@@ -147,6 +168,12 @@ pub fn move_into_place(
     }
     let part = part_dir.join(PART_FILE);
     let into = part_dir.join(PART_INTO);
+    if into.exists() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "an earlier move in the temp folder has not finished",
+        ));
+    }
     let size = std::fs::copy(from, &part)?;
     free()?;
     let note = MoveNote {
@@ -159,7 +186,7 @@ pub fn move_into_place(
         serde_json::to_vec(&note).map_err(std::io::Error::other)?,
     )?;
     rename(&part, to)?;
-    let _ = std::fs::remove_file(from);
+    remove_if_there(from)?;
     remove_if_there(&into)
 }
 
@@ -311,6 +338,15 @@ impl Placer<'_> {
             if std::fs::read_to_string(dir.join(PART_OWNER))? != record.token {
                 return Ok(());
             }
+            // The note of a copy that landed while its source is still there is the only proof
+            // that the file at its name is that download: the folder and its record stay until
+            // the source goes ([`Self::land_stopped_move`]).
+            if landed_note(record).is_some_and(|note| Path::new(&note.from).exists()) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::ResourceBusy,
+                    "the source of a copy that landed is still in the download folder",
+                ));
+            }
             // The note goes first: a note without its part copy says that the copy landed.
             remove_if_there(&dir.join(PART_INTO))?;
             remove_if_there(&dir.join(PART_FILE))?;
@@ -390,26 +426,18 @@ impl Placer<'_> {
     }
 
     /// `landStoppedMove`: a move across file systems ([`move_into_place`]) that stopped after the
-    /// rename of its copy and before its source went left both files. The copy landed when the
-    /// temp folder is the placement's, holds the note of the move and no part copy (only that
-    /// rename takes it), and a file of the copy's size is at the noted name in the import folder.
-    /// Then the source in the download folder `work_dir` goes, and its plan entry names where the
-    /// file is, so the placement does not copy it again.
+    /// rename of its copy, or whose source did not go, left both files. When the temp folder
+    /// holds the note of a copy that landed ([`landed_note`]) in the import folder, the source in
+    /// the download folder `work_dir` goes, then the steps that follow a move: the sidecar and the
+    /// list of mirrored files. The plan entry names where the file is, so the placement does not
+    /// copy it again. A source that does not go keeps the note, and the placement waits.
     fn land_stopped_move(&self, record: &PartDir, placing: &mut [Placing], work_dir: &Path) {
         if !self.part_dir_in(record) {
             return;
         }
-        let dir = Path::new(&record.dir);
-        // No note, or one that a stop cut: the copy did not land.
-        let note = (|| {
-            if std::fs::read_to_string(dir.join(PART_OWNER)).ok()? != record.token
-                || dir.join(PART_FILE).exists()
-            {
-                return None;
-            }
-            serde_json::from_slice::<MoveNote>(&std::fs::read(dir.join(PART_INTO)).ok()?).ok()
-        })();
-        let Some(note) = note else { return };
+        let Some(note) = landed_note(record) else {
+            return;
+        };
         let root = resolve(self.root);
         let to = resolve(Path::new(&note.to));
         let Some(p) = placing.iter_mut().find(|p| {
@@ -428,19 +456,28 @@ impl Placer<'_> {
         else {
             return;
         };
-        let Ok(meta) = std::fs::symlink_metadata(&to) else {
-            return;
-        };
-        if !meta.is_file() || meta.len() != note.size {
-            return;
-        }
         if let Err(error) = remove_if_there(Path::new(&note.from)) {
-            // A source that does not go keeps the plan as it is.
             eprintln!("soulseek source removal failed: {error}");
             return;
         }
         p.to = rel.to_string_lossy().into_owned();
         p.identity = file_identity(&to);
+        // The note goes with the temp folder before the plan is saved again: the sidecar and the
+        // list are written now. One that fails here is written by the placement, which finds the
+        // file by its identity.
+        let mut sidecar = to.clone().into_os_string();
+        sidecar.push(".json");
+        let followed = match &p.sidecar {
+            Some(text) if !Path::new(&sidecar).exists() => std::fs::write(&sidecar, text),
+            _ => Ok(()),
+        }
+        .and_then(|()| {
+            let name = to.file_name().unwrap_or_default().to_string_lossy();
+            note_mirrored(to.parent().unwrap_or(&root), &[name.into_owned()])
+        });
+        if let Err(error) = followed {
+            eprintln!("soulseek finishing a stopped move failed: {error}");
+        }
     }
 
     /// `importFolderUp`: whether the import folder `root` is there. Only the storage's own
@@ -1067,7 +1104,7 @@ impl Provider {
     }
 
     /// `recordPartDir`: saves the record of a new temp folder of a placement of `job` on the job
-    /// list, with `plan` (the plan of a first placement, which marks the job saved), then makes
+    /// list, with `plan` (the plan to save with it, which marks the job saved), then makes
     /// the folder, in the import folder `root`. A stop at any point leaves no temp folder without
     /// its record, and a stop in the middle of a copy leaves a part copy that a restart can find
     /// and remove. An error when the list cannot be saved or the folder cannot be made; then
@@ -1147,14 +1184,24 @@ impl Provider {
         // A plan from before plans named their import folder takes the one it places into, in the
         // same save as the record of the temp folder: a later start that falls back to another
         // folder (the drive is offline) still looks for the temp folder, and places, there.
+        // A plan entry without an identity (an earlier version wrote none) takes its download's in
+        // the same save: a rename keeps it, so a stop after the move and before the next save
+        // still finds which file at `to` is this download, and lists it as mirrored.
         let named = plan_root(&placing).is_some();
-        if !named {
-            let saved_root = root.to_string_lossy().into_owned();
-            for p in &mut placing {
+        let saved_root = root.to_string_lossy().into_owned();
+        for p in &mut placing {
+            if !named {
                 p.root = Some(saved_root.clone());
             }
+            let plain = Path::new(&p.from)
+                .file_name()
+                .and_then(|name| name.to_str())
+                == Some(p.from.as_str());
+            if p.identity.is_none() && plain {
+                p.identity = file_identity(&job.work_dir.join(&p.from));
+            }
         }
-        let part_dir = match self.record_part_dir(job, &root, (!named).then(|| placing.clone())) {
+        let part_dir = match self.record_part_dir(job, &root, Some(placing.clone())) {
             Ok(part_dir) => part_dir,
             Err(error) => return Some(error),
         };
@@ -5241,7 +5288,9 @@ mod placing_retention_tests {
 
     /// The steps where a placement can stop, in order, for each move: a rename (one file system)
     /// or a move across file systems ([`move_into_place`]: a copy into the temp folder, a rename
-    /// onto the album folder, then the source goes).
+    /// onto the album folder, then the source goes). A source that does not go (`EACCES`) fails
+    /// that placement, which then ends; one that keeps failing (`EBUSY`) fails the next start's
+    /// placement too, until the drive is back.
     const STOPS: [(&str, &[&str]); 2] = [
         (
             "rename",
@@ -5262,6 +5311,8 @@ mod placing_retention_tests {
                 "after the copy",
                 "after the rename",
                 "after the source removal",
+                "source removal fails",
+                "source removal keeps failing",
             ],
         ),
     ];
@@ -5321,6 +5372,13 @@ mod placing_retention_tests {
         let locked = std::fs::read_dir(probe.path()).is_err();
         set_mode(probe.path(), 0o755);
         locked
+    }
+
+    /// Makes the download folder of `download` writable again, if it is still there.
+    fn allow_removals(download: &Path) {
+        if let Some(dir) = download.parent().filter(|dir| dir.exists()) {
+            set_mode(dir, 0o755);
+        }
     }
 
     /// A durable provider whose import folder is `root`, with the move `move_file`.
@@ -5386,6 +5444,9 @@ mod placing_retention_tests {
         home_is_watch: bool,
         /// The move of the later starts.
         move_file: MoveFile,
+        /// The move and the stop of the stopping placement.
+        mode: &'static str,
+        stop_at: &'static str,
     }
 
     macro_rules! rule {
@@ -5411,7 +5472,7 @@ mod placing_retention_tests {
             }
             self.check(
                 &format!("the start with the drive {}", self.drive),
-                self.drive == "up" || !self.home_is_watch,
+                (self.drive == "up" || !self.home_is_watch) && !self.refusing(),
             )?;
             if kind == "dismissal" {
                 self.back()?;
@@ -5439,7 +5500,15 @@ mod placing_retention_tests {
             }
         }
 
+        /// The download folder is read-only: no file in it can be removed.
+        fn refusing(&self) -> bool {
+            self.download.parent().is_some_and(|dir| {
+                std::fs::metadata(dir).is_ok_and(|meta| meta.permissions().readonly())
+            })
+        }
+
         fn back(&self) -> Result<(), String> {
+            allow_removals(&self.download);
             match self.drive {
                 "up" => {}
                 "unreadable" => set_mode(&self.watch, 0o755),
@@ -5596,6 +5665,25 @@ mod placing_retention_tests {
                     parts.is_empty(),
                     "{phase}: I4 no part copy is left: {parts:?}"
                 );
+                // The snapshot copies every file, so no file keeps its inode: after a rename, only
+                // the plan's identity (`dev:ino`) proves which file at the planned name is the
+                // download, and that proof cannot hold across the snapshot.
+                // `a_restart_that_stops_after_a_rename_lists_the_file_that_it_moved` covers that
+                // stop.
+                if self.mode == "copy" || self.stop_at != "after the move" {
+                    let listed = std::fs::read(home.join("Artist/Album").join(MIRRORED_LIST))
+                        .ok()
+                        .and_then(|bytes| serde_json::from_slice::<Vec<String>>(&bytes).ok())
+                        .unwrap_or_default();
+                    rule!(
+                        listed == ["01 - One.flac"],
+                        "{phase}: I4 the track is on the list of mirrored files: {listed:?}"
+                    );
+                }
+                rule!(
+                    self.download.parent().is_some_and(|dir| !dir.exists()),
+                    "{phase}: I4 the download folder is gone"
+                );
                 rule!(field("placing").is_none(), "{phase}: I4 the plan is done");
                 rule!(
                     field("partDir").is_none(),
@@ -5694,6 +5782,12 @@ mod placing_retention_tests {
         if kind == "dismissal" {
             std::fs::rename(&watch, &offline).expect("offline");
         }
+        // A source that cannot be removed, as a real one: its download folder is read-only, so
+        // neither the move nor the job's cleanup can remove it.
+        let download = work_dir.join("01 - One.flac");
+        if stop_at.starts_with("source removal") {
+            set_mode(&work_dir, 0o555);
+        }
         WATCH_SAVES.set(Some(Box::new({
             let (snapshot, stage) = (snapshot.clone(), stage.clone());
             move |bytes: &[u8], written: bool| {
@@ -5743,25 +5837,38 @@ mod placing_retention_tests {
             run.stop();
         }
         WATCH_SAVES.set(None);
+        {
+            // A failed removal stops nothing: the files are as the placement left them.
+            let mut stage = stage.lock().expect("stage");
+            snapshot.take(&mut stage, "source removal fails");
+            snapshot.take(&mut stage, "source removal keeps failing");
+        }
         rule!(
             stage.lock().expect("stage").taken,
             "the placement reached \"{stop_at}\""
         );
+        allow_removals(&download);
         std::fs::remove_dir_all(storage).expect("clear");
         copy_tree(&snapshot.copy, storage);
+        if stop_at == "source removal keeps failing" {
+            set_mode(&work_dir, 0o555);
+        }
 
         let cell = MatrixCell {
             jobs_file: storage.join(JOBS_FILENAME),
             watch: watch.clone(),
             offline: offline.clone(),
             staging: staging.clone(),
-            download: work_dir.join("01 - One.flac"),
+            download,
             full: sha(&full),
             drive,
             home_is_watch: !(legacy && stop_at == "before the record"),
             move_file: later,
+            mode: if mode == "copy" { "copy" } else { "rename" },
+            stop_at,
         };
         let kept = cell.follow(kind, storage);
+        allow_removals(&cell.download);
         for dir in [&watch, &offline] {
             if dir.exists() {
                 set_mode(dir, 0o755);
@@ -5777,15 +5884,17 @@ mod placing_retention_tests {
     /// (I2) nothing lands outside the plan's import folder: nothing in the fallback folder, nothing
     /// in an empty mount, and no folder made where an offline drive was;
     /// (I3) until the track is placed, the job, its plan and its download stay;
-    /// (I4) once the drive is back, the track is placed once and no part copy is left.
+    /// (I4) once the drive is back, the track is placed once, its download folder is gone and no
+    /// part copy is left.
     /// A plan saved before plans named their import folder (`legacy`) places into the folder of
     /// the start that recovers it. If the stop came before that folder was saved, the next start,
     /// with the drive offline, falls back and places there.
     #[tokio::test]
     async fn a_placement_that_stops_at_any_step_keeps_the_placement_rules_in_every_state_of_the_drive()
      {
+        let locks = can_lock();
         let mut drives = vec!["up", "offline", "empty mount"];
-        if can_lock() {
+        if locks {
             drives.push("unreadable");
         }
         drives.push("legacy");
@@ -5796,7 +5905,12 @@ mod placing_retention_tests {
         }
         for kind in ["restart", "dismissal"] {
             for (mode, stops) in STOPS {
-                for &stop_at in stops {
+                // A source that cannot be removed is a read-only download folder: Unix, not as
+                // root.
+                for &stop_at in stops
+                    .iter()
+                    .filter(|stop| locks || !stop.starts_with("source removal"))
+                {
                     table += &format!("\n{kind:<10}{mode:<8}{stop_at:<26}");
                     for drive in &drives {
                         match placement_cell(kind, mode, stop_at, drive) {
@@ -5939,6 +6053,59 @@ mod placing_retention_tests {
         assert_eq!(listed(&album), ["01 - One.flac"]);
         assert_eq!(saved_jobs(storage)[0].get("placing"), None);
         assert!(!work_dir.exists());
+    }
+
+    /// A plan without identities (an earlier version wrote none) whose recovery stops after a
+    /// rename and before the next save: the download is gone from the download folder, and only
+    /// the identity that the recovery saved with its temp folder shows which file at the planned
+    /// name is the download, so the next start puts it on the list of mirrored files.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_restart_that_stops_after_a_rename_lists_the_file_that_it_moved() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let storage = root.path();
+        let watch = storage.join("watch");
+        std::fs::create_dir_all(&watch).expect("watch");
+        std::fs::write(watch.join("library.txt"), "the library").expect("library");
+        let full = track(89);
+        let (mut entry, _work_dir) = job_fixture(
+            storage,
+            "renamed",
+            "failed",
+            0,
+            &[("01 - One.flac", &full)],
+            &[("01 - One.flac", "Artist/Album/01 - One.flac")],
+            None,
+        );
+        entry["placing"][0]["root"] = json!(resolve(&watch).to_string_lossy());
+        write_jobs(storage, &[&entry]);
+        // The process stops right after the rename: nothing after it runs.
+        let stopping: MoveFile = Arc::new(|from, to, _part_dir| {
+            std::fs::rename(from, to)?;
+            Err(std::io::Error::other("the process stopped"))
+        });
+        start_at(storage, &watch, stopping).stop();
+        start_at(storage, &watch, rename_move()).stop();
+        let album = watch.join("Artist/Album");
+        let tracks: Vec<String> = names(&album)
+            .into_iter()
+            .filter(|name| name.ends_with(".flac"))
+            .collect();
+        assert_eq!(tracks, ["01 - One.flac"]);
+        let listed: Vec<String> = serde_json::from_slice(
+            &std::fs::read(album.join(MIRRORED_LIST)).expect("the list of mirrored files"),
+        )
+        .expect("a list");
+        assert_eq!(
+            listed,
+            ["01 - One.flac"],
+            "the moved file is on the list of mirrored files"
+        );
+        assert_eq!(
+            saved_jobs(storage)[0].get("placing"),
+            None,
+            "the plan is done"
+        );
     }
 
     /// A placement whose temp folder cannot be made has set no plan: a restart does not move the
