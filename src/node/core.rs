@@ -3319,11 +3319,11 @@ impl Node for CoreNode {
     }
 
     async fn join_peer(&self, key: &str, lan_first: bool) {
-        self.net().join_peer(key, lan_first);
+        self.net().join_peer("node", key, lan_first);
     }
 
     async fn leave_peer(&self, key: &str) {
-        self.net().leave_peer(key);
+        self.net().leave_peer("node", key);
     }
 
     async fn evict_behind(

@@ -357,3 +357,11 @@ start, the fallback folder when the drive is offline: it names no other folder.
 - 2026-12-18: `JS_REF` is app `30a8c5bff` (app PR #919 head). Its contract changes after `62c8dffbf` are a move
   across file systems that a stop after its rename no longer duplicates (`51fb2cae9`) and a superseded TV accept and
   an ended dial that let go (`30a8c5bff`); the port has both. `check.mjs` at `30a8c5bff`: 15 of 15 match.
+- 2026-12-18: two more pairing holes, in both engines. A cancel, a vault lock (a suspend locks the vault before it
+  drops peers) or the node's close ended only a session that had shown its code; an accept still in its handshake
+  kept its number, so it showed its code afterwards. App `a9d57a528` ends the live accept's number on each, and the
+  handshake tells its TV the reason and fails with it. And a pairing dial that named its peer first left the peer
+  when it ended even when cast had joined the same TV since, which cancelled cast's LAN-first fallback; under private
+  routing pairing could not see cast's join at all, since the overlay keeps its peers apart from `swarm.peers`.
+  Every direct peer join now has an owner and the swarm leaves the peer with its last owner, in both routing modes.
+  The matrix gains `CancelWhileConnecting`, `VaultLockWhileConnecting` and `CloseWhileConnecting`.

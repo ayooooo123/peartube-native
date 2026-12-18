@@ -107,7 +107,7 @@ async fn find_pair_conn(
                 public_key: peer_key.clone(),
             });
         }
-        net.hold_peer(&dial.lan_topic_id, &peer_key);
+        net.join_peer(&dial.lan_topic_id, &peer_key, false);
     }
     net.join_lan_topic(&dial.lan_topic_id, dial.pair_topic);
     let refresh = dial.refresh.clone().map(|topic| {

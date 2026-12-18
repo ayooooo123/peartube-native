@@ -40,7 +40,7 @@ use crate::wire::peartube::PairCandidateResult;
 /// The longest wait for one step; the devices are in one process.
 const STEP: Duration = Duration::from_secs(15);
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Cell {
     /// A reaches its inviter only after B shows its code.
     ConnectsLate,
@@ -60,9 +60,15 @@ enum Cell {
     ASucceedsLateAfterBShows,
     /// Two accepts of TV QRs: A's TV answers only after B's session ended.
     ASucceedsLateAfterBFinishes,
+    /// The phone cancels while its accept still connects to the TV.
+    CancelWhileConnecting,
+    /// The vault locks (a suspend) while the accept still connects to the TV.
+    VaultLockWhileConnecting,
+    /// The node closes its pairing while the accept still connects to the TV.
+    CloseWhileConnecting,
 }
 
-const CELLS: [Cell; 9] = [
+const CELLS: [Cell; 12] = [
     Cell::ConnectsLate,
     Cell::Rejected,
     Cell::ClosedBeforeRequest,
@@ -72,6 +78,9 @@ const CELLS: [Cell; 9] = [
     Cell::RemoteCancelWhileBAccepts,
     Cell::ASucceedsLateAfterBShows,
     Cell::ASucceedsLateAfterBFinishes,
+    Cell::CancelWhileConnecting,
+    Cell::VaultLockWhileConnecting,
+    Cell::CloseWhileConnecting,
 ];
 
 struct Peer {
@@ -231,12 +240,7 @@ async fn released(
     let net = device.node.net();
     let lan = eventually(|| topics.iter().all(|topic| !net.lan_holds(*topic))).await;
     found.check("P3", lan, "a LAN hold of an ended attempt stayed");
-    let named = eventually(|| {
-        peers
-            .iter()
-            .all(|peer| !net.is_explicit_peer(&hex_encode(peer)))
-    })
-    .await;
+    let named = eventually(|| peers.iter().all(|peer| !net.names_peer(&hex_encode(peer)))).await;
     found.check("P3", named, "a direct peer join of an ended attempt stayed");
     let swarm = eventually(|| {
         topics
@@ -444,7 +448,10 @@ async fn run_join_cell(cell: Cell) -> Findings {
         }
         Cell::RemoteCancelWhileBAccepts
         | Cell::ASucceedsLateAfterBShows
-        | Cell::ASucceedsLateAfterBFinishes => unreachable!("an accept cell"),
+        | Cell::ASucceedsLateAfterBFinishes
+        | Cell::CancelWhileConnecting
+        | Cell::VaultLockWhileConnecting
+        | Cell::CloseWhileConnecting => unreachable!("an accept cell"),
     }
 
     deny(&inviter_a);
@@ -684,6 +691,76 @@ async fn run_late_accept_cell(cell: Cell) -> Findings {
     found
 }
 
+/// An accept that the phone cancels, the vault lock ends or the node's close ends while it still
+/// connects to its TV: the TV is reached only after that end, and its handshake then shows no
+/// code and fails with the end's reason.
+async fn run_ended_accept_cell(cell: Cell) -> Findings {
+    let mut found = Findings::default();
+    let phone = Peer::open(false).await;
+    let tv = Peer::open(true).await;
+    let mut listeners = phone.node.net().connection_listener_count();
+    if cell == Cell::CloseWhileConnecting {
+        // A closed pairing holds no listeners of its own: what a closed idle device keeps is the
+        // mark.
+        let idle = Peer::open(false).await;
+        idle.pairing().close();
+        listeners = idle.node.net().connection_listener_count();
+        idle.close().await;
+    }
+    let qr = tv_qr(&tv);
+
+    let accept = {
+        let pairing = phone.pairing();
+        let opts = accept_opts(&qr, 30_000);
+        tokio::spawn(async move { pairing.accept(opts).await })
+    };
+    let net = phone.node.net();
+    found.check(
+        "P3",
+        eventually(|| net.lan_holds(qr_topic(&qr))).await,
+        "the accept holds no LAN topic while it looks",
+    );
+    let reason = match cell {
+        Cell::CancelWhileConnecting => {
+            phone.pairing().cancel("cancelled");
+            "cancelled"
+        }
+        Cell::VaultLockWhileConnecting => {
+            phone.pairing().on_vault_lock();
+            "vault_locked"
+        }
+        _ => {
+            phone.pairing().close();
+            "node_closed"
+        }
+    };
+
+    let _link = link(&phone, &tv);
+    let end = match tokio::time::timeout(STEP, accept).await {
+        Ok(done) => done
+            .expect("accept task")
+            .map(|_| ())
+            .map_err(|error| error.code.unwrap_or(error.message)),
+        Err(_) => Err("still running".to_owned()),
+    };
+    found.check(
+        "P1",
+        end.as_ref().is_err_and(|code| code == reason),
+        format!("the handshake after the end did not fail with {reason}: {end:?}"),
+    );
+    found.check(
+        "P1",
+        phone.pairing().status().accepting.is_none(),
+        "the handshake after the end shows its code",
+    );
+
+    released(&phone, &[qr_topic(&qr)], &[tv.key()], listeners, &mut found).await;
+
+    phone.close().await;
+    tv.close().await;
+    found
+}
+
 /// The matrix: every cell runs on fresh devices, and the table of what broke is the failure.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn overlapping_pairing_attempts_keep_the_pairing_invariants() {
@@ -695,6 +772,9 @@ async fn overlapping_pairing_attempts_keep_the_pairing_invariants() {
             Cell::ASucceedsLateAfterBShows | Cell::ASucceedsLateAfterBFinishes => {
                 run_late_accept_cell(cell).await
             }
+            Cell::CancelWhileConnecting
+            | Cell::VaultLockWhileConnecting
+            | Cell::CloseWhileConnecting => run_ended_accept_cell(cell).await,
             _ => run_join_cell(cell).await,
         };
         let mark = |invariant| if found.broke(invariant) { "X " } else { "ok" };
