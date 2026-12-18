@@ -1949,8 +1949,15 @@ async fn finishes_after_a_suspend(method: &'static str, path: String) -> bool {
     let addr = server.addr();
     let steps = node.steps.as_ref().unwrap();
     // The suspend cuts this request's connection: its answer is lost, not its work.
-    let asking =
-        tokio::spawn(async move { request(addr, method, &path, &[("host", HOST)], "").await });
+    let asking = tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        let head = format!("{method} {path} HTTP/1.1\r\nHost: {HOST}\r\nContent-Length: 0\r\n\r\n");
+        stream.write_all(head.as_bytes()).await.expect("send");
+        let mut reply = Vec::new();
+        let cut = stream.read_to_end(&mut reply).await.is_err();
+        (cut, reply)
+    });
     tokio::time::timeout(Duration::from_secs(20), steps.entered.notified())
         .await
         .expect("the call starts");
