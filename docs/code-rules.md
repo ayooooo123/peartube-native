@@ -77,10 +77,10 @@ If a match is correct code, put a comment on the line before it: `// ast-grep-ig
 
 ### HTTP routes that change state
 
-- **The one way:** an HTTP route calls `req.start.begin()?` right before its first change (after its body read and the turn it waits for), and never between two changes. From that point its handler runs to its end on its own task (`http::answer`); before it, a client that goes away or a suspend ends the handler. A route that closes or reopens the node uses `finish_node_change` instead (`node-change-outside-finish`).
+- **The one way:** `Api::handle` reads a write's whole body before its route runs and then marks its start (`http::Start`). From that point the handler runs to its end on its own task (`http::answer`); before it, a client that goes away or a suspend ends the handler. A new write route needs nothing more. A write joins `http::starts_itself` only with a reason in the port notes table: its own first wait must stay abortable (it then calls `req.start.begin()?` after that wait, as the writer routes do after their turn), or it closes or reopens the node through `finish_node_change` (`node-change-outside-finish`).
 - **Why:** a suspend cuts every connection, and hyper drops a request when its client goes away. A change cut at a wait stops half way: an unfollow that removed its record never closed and purged the channel.
 - **Fault:** [pull request 135](https://github.com/ayooooo123/peartube-native/pull/135) (review r14 #3).
-- **Check:** a reviewer judges this; `docs/port-notes-01269456c.md` lists every route and its start point.
+- **Check:** `tests/http.rs::a_write_cut_off_by_a_suspend_still_finishes` and `a_pair_join_cut_off_by_a_suspend_still_saves_the_seed`. A reviewer checks each new entry in `http::starts_itself` against the table in `docs/port-notes-01269456c.md`.
 
 ### Locks
 

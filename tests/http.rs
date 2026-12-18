@@ -34,6 +34,8 @@ const HOST: &str = "relay.local:8174";
 const STREAM: &str = "http://127.0.0.1:9/?key=aaa&blob=bbb&type=video%2Fmp4";
 const KEY: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const PUBLIC: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+/// The master seed a `pairJoin` brings back from the inviter.
+const JOINED_SEED: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
 
 // ---------------------------------------------------------------- fixtures
 
@@ -115,8 +117,8 @@ struct Fake {
     /// One writer's role, which grants set and renames read and write back, when a scenario
     /// races them.
     roles: Option<Roles>,
-    /// Holds an unfollow or a revoke between its first and its last step, when a scenario
-    /// interrupts it there.
+    /// Holds a node call between its first and its last step, when a scenario interrupts it
+    /// there.
     steps: Option<Steps>,
 }
 
@@ -186,6 +188,13 @@ impl peartube_native::node::api::StoreSuspension for NoStore {
 }
 
 impl Fake {
+    /// Holds a node call between its steps, when a scenario interrupts it there.
+    async fn step(&self) {
+        if let Some(steps) = &self.steps {
+            steps.run().await;
+        }
+    }
+
     fn new(stream: &str) -> Self {
         Self {
             stream: stream.to_owned(),
@@ -538,6 +547,7 @@ impl Node for Fake {
         Ok(published(&value))
     }
     async fn remove(&self, key: &str) -> Result<(), FakeError> {
+        self.step().await;
         if let Some(rows) = &self.library {
             if matches!(key, "stuck" | "unseen-stuck") {
                 return Err(FakeError(format!("Cannot remove {key}")));
@@ -547,6 +557,7 @@ impl Node for Fake {
         Ok(())
     }
     async fn publish_source(&self, source_key: &str, title: &str) -> Result<Value, FakeError> {
+        self.step().await;
         Ok(json!({
             "type": "source",
             "sourceKey": source_key.to_lowercase(),
@@ -570,6 +581,7 @@ impl Node for Fake {
         })
     }
     async fn unpublish_source(&self, key: &str) -> Result<Value, FakeError> {
+        self.step().await;
         Ok(json!({ "unpublished": true, "key": key }))
     }
     async fn published_sources(&self) -> Result<Vec<PublishedSource>, FakeError> {
@@ -580,6 +592,7 @@ impl Node for Fake {
         }])
     }
     async fn add_source(&self, spec: SourceSpec, _wake: bool) -> Result<Source, FakeError> {
+        self.step().await;
         let alias = match &spec {
             SourceSpec::Object(object) => object.alias.clone().unwrap_or_default(),
             SourceSpec::Uri(_) => String::new(),
@@ -587,9 +600,7 @@ impl Node for Fake {
         Ok(source(PUBLIC, &alias))
     }
     async fn remove_source(&self, key: &str) -> Result<Removed, FakeError> {
-        if let Some(steps) = &self.steps {
-            steps.run().await;
-        }
+        self.step().await;
         Ok(Removed {
             removed: key == PUBLIC,
         })
@@ -634,6 +645,7 @@ impl Node for Fake {
         role: &str,
         alias: &str,
     ) -> Result<Grant, FakeError> {
+        self.step().await;
         if let Some(roles) = &self.roles {
             roles.grant_entered.notify_one();
             drop(roles.grant_go.acquire().await);
@@ -648,9 +660,7 @@ impl Node for Fake {
         })
     }
     async fn revoke_writer(&self, writer: &str, purge_entries: bool) -> Result<Revoke, FakeError> {
-        if let Some(steps) = &self.steps {
-            steps.run().await;
-        }
+        self.step().await;
         Ok(Revoke {
             revoked: true,
             writer: writer.to_owned(),
@@ -673,6 +683,7 @@ impl Node for Fake {
         self.writer_order.turn()
     }
     async fn rename_writer(&self, writer: &str, name: &str) -> Result<Rename, FakeError> {
+        self.step().await;
         if let Some(roles) = &self.roles {
             let role = roles.role.lock().unwrap().clone();
             drop(roles.rename_go.acquire().await);
@@ -694,6 +705,7 @@ impl Node for Fake {
         })
     }
     async fn rotate_epoch(&self) -> Result<Epoch, FakeError> {
+        self.step().await;
         Ok(Epoch {
             epoch: 2,
             epoch_key: "ek".to_owned(),
@@ -708,6 +720,7 @@ impl Node for Fake {
         key: Option<&str>,
         keep: Option<&str>,
     ) -> Result<CacheCleared, FakeError> {
+        self.step().await;
         self.clear_calls
             .lock()
             .unwrap()
@@ -754,6 +767,18 @@ impl Node for Fake {
     }
     async fn lan_stats(&self) -> Option<Value> {
         None
+    }
+    async fn pair_join(&self, _opts: PairJoinOptions) -> Result<PairJoinResult, String> {
+        self.step().await;
+        Ok(PairJoinResult {
+            paired: true,
+            sas_code: "123456".to_owned(),
+            master_seed: JOINED_SEED.to_owned(),
+            channel_key: PUBLIC.to_owned(),
+            account_key: String::new(),
+            inviter_name: "Laptop".to_owned(),
+            reopen_needed: false,
+        })
     }
     async fn close(&self) -> Result<(), FakeError> {
         Ok(())
@@ -1934,26 +1959,59 @@ async fn a_rename_sent_after_a_grant_keeps_the_role_it_granted() {
     server.close().await;
 }
 
-/// Sends `method path` to a node whose call holds between its steps, suspends the server once
-/// the first step ran, then lets the call go on. Returns whether the call reached its last step.
-async fn finishes_after_a_suspend(method: &'static str, path: String) -> bool {
-    let node = Arc::new(Fake {
+/// A node whose calls hold between their first and last step.
+fn stepped() -> Arc<Fake> {
+    Arc::new(Fake {
         steps: Some(Steps::new()),
         ..Fake::new(STREAM)
-    });
-    let api = Api::with_node(Options::default(), node.clone());
+    })
+}
+
+/// Sends `method path` with `body` to `node`, whose call holds between its steps, suspends the
+/// server once the first step ran, then lets the call go on. Returns whether the call reached its
+/// last step.
+async fn finishes_after_a_suspend(
+    node: Arc<Fake>,
+    options: Options,
+    method: &str,
+    path: &str,
+    body: &str,
+) -> bool {
+    let held = node.clone();
+    let finished = async move {
+        let steps = held.steps.as_ref().expect("a stepped node");
+        tokio::time::timeout(Duration::from_secs(5), steps.finished.notified())
+            .await
+            .is_ok()
+    };
+    ends_after_a_suspend(node, options, method, path, body, finished).await
+}
+
+/// As [`finishes_after_a_suspend`], with the end to wait for, before the server closes.
+async fn ends_after_a_suspend(
+    node: Arc<Fake>,
+    options: Options,
+    method: &str,
+    path: &str,
+    body: &str,
+    ended: impl std::future::Future<Output = bool>,
+) -> bool {
+    let api = Api::with_node(options, node.clone());
     let server = api
         .bind("127.0.0.1:0".parse().unwrap())
         .await
         .expect("bind");
     let addr = server.addr();
-    let steps = node.steps.as_ref().unwrap();
+    let steps = node.steps.as_ref().expect("a stepped node");
     // The suspend cuts this request's connection: its answer is lost, not its work.
+    let request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {HOST}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
     let asking = tokio::spawn(async move {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
-        let head = format!("{method} {path} HTTP/1.1\r\nHost: {HOST}\r\nContent-Length: 0\r\n\r\n");
-        stream.write_all(head.as_bytes()).await.expect("send");
+        stream.write_all(request.as_bytes()).await.expect("send");
         let mut reply = Vec::new();
         let cut = stream.read_to_end(&mut reply).await.is_err();
         (cut, reply)
@@ -1963,12 +2021,10 @@ async fn finishes_after_a_suspend(method: &'static str, path: String) -> bool {
         .expect("the call starts");
     server.suspend().await;
     steps.go.add_permits(1);
-    let finished = tokio::time::timeout(Duration::from_secs(5), steps.finished.notified())
-        .await
-        .is_ok();
+    let ended = ended.await;
     asking.abort();
     server.close().await;
-    finished
+    ended
 }
 
 /// An unfollow that removed its record when the app suspended still closes and purges the
@@ -1977,7 +2033,14 @@ async fn finishes_after_a_suspend(method: &'static str, path: String) -> bool {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unfollow_cut_off_by_a_suspend_still_closes_and_purges() {
     assert!(
-        finishes_after_a_suspend("DELETE", format!("/v1/sources/{PUBLIC}")).await,
+        finishes_after_a_suspend(
+            stepped(),
+            Options::default(),
+            "DELETE",
+            &format!("/v1/sources/{PUBLIC}"),
+            ""
+        )
+        .await,
         "the suspend stopped the unfollow after it removed the record"
     );
 }
@@ -1987,11 +2050,126 @@ async fn an_unfollow_cut_off_by_a_suspend_still_closes_and_purges() {
 async fn a_revoke_cut_off_by_a_suspend_still_finishes() {
     assert!(
         finishes_after_a_suspend(
+            stepped(),
+            Options::default(),
             "DELETE",
-            format!("/v1/identity/writers/{}", "12".repeat(32))
+            &format!("/v1/identity/writers/{}", "12".repeat(32)),
+            ""
         )
         .await,
         "the suspend stopped the revoke halfway"
+    );
+}
+
+/// Every write runs to its end once its body is read, as a JS handler does, with no mark of its
+/// own in its route. Each row's node call holds between its steps when the suspend cuts the
+/// connection.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_cut_off_by_a_suspend_still_finishes() {
+    let writer = "12".repeat(32);
+    let writes = [
+        (
+            "POST",
+            "/v1/sources".to_owned(),
+            format!(r#"{{"key":"{PUBLIC}"}}"#),
+        ),
+        ("DELETE", format!("/v1/sources/{PUBLIC}"), String::new()),
+        (
+            "POST",
+            "/v1/entries/remove".to_owned(),
+            r#"{"key":"unlisted"}"#.to_owned(),
+        ),
+        (
+            "POST",
+            "/v1/cache/clear".to_owned(),
+            r#"{"all":true}"#.to_owned(),
+        ),
+        (
+            "POST",
+            "/v1/channel/publish".to_owned(),
+            format!(r#"{{"type":"source","sourceKey":"{PUBLIC}"}}"#),
+        ),
+        (
+            "DELETE",
+            format!("/v1/channel/sources/{PUBLIC}"),
+            String::new(),
+        ),
+        ("POST", "/v1/identity/epoch".to_owned(), String::new()),
+        (
+            "POST",
+            "/v1/identity/writers".to_owned(),
+            format!(r#"{{"writer":"{writer}"}}"#),
+        ),
+        (
+            "DELETE",
+            format!("/v1/identity/writers/{writer}"),
+            String::new(),
+        ),
+        (
+            "PATCH",
+            format!("/v1/identity/writers/{writer}"),
+            r#"{"name":"Laptop"}"#.to_owned(),
+        ),
+        (
+            "POST",
+            "/v1/pair/join".to_owned(),
+            r#"{"uri":"pear://pair"}"#.to_owned(),
+        ),
+    ];
+    let mut stopped = Vec::new();
+    for (method, path, body) in &writes {
+        if !finishes_after_a_suspend(stepped(), Options::default(), method, path, body).await {
+            stopped.push(format!("{method} {path}"));
+        }
+    }
+    assert!(
+        stopped.is_empty(),
+        "the suspend stopped these writes halfway: {stopped:?}"
+    );
+}
+
+/// A `pairJoin` cut off by a suspend still hands its seed to the relay's recovery. A suspend
+/// that dropped it between the join and the recovery lost the seed, which only the request held.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pair_join_cut_off_by_a_suspend_still_saves_the_seed() {
+    let (saved, mut seeds) = tokio::sync::mpsc::unbounded_channel();
+    let options =
+        Options {
+            recover_mnemonic:
+                Some(
+                    Arc::new(
+                        move |seed: String,
+                              _alias: String|
+                              -> futures_util::future::BoxFuture<
+                            'static,
+                            Result<Value, HttpError>,
+                        > {
+                            saved.send(seed).expect("the test waits for the seed");
+                            Box::pin(async { Ok(json!({})) })
+                        },
+                    ),
+                ),
+            ..Options::default()
+        };
+    let saved_seed = async {
+        tokio::time::timeout(Duration::from_secs(5), seeds.recv())
+            .await
+            .ok()
+            .flatten()
+            .as_deref()
+            == Some(JOINED_SEED)
+    };
+    assert!(
+        ends_after_a_suspend(
+            stepped(),
+            options,
+            "POST",
+            "/v1/pair/join",
+            r#"{"uri":"pear://pair"}"#,
+            saved_seed,
+        )
+        .await,
+        "the suspend lost the joined seed"
     );
 }
 
