@@ -170,7 +170,7 @@ was saved before any byte lands.
 | Temp folder of a restart recovery | `loadPersistedJobs` → `finishPlacing` → `recordPartDir` | The same | Yes, since app PR #919 r10 (before, its record was never saved). A plan without `root` (made before plans named their import folder) gets the folder it places into in the same save, so a later start that falls back to another folder still finds the temp folder (r11) |
 | Temp folder of a dismissal that finishes a plan | `cancelJob` / `cancel_job` → `finishPlacing` → `recordPartDir` | The same | Yes, since app PR #919 r10 |
 | `part` file, the copy of a move across file systems | `moveFile` / `move_file` inside the recorded temp folder, renamed to its name once whole | The temp folder's record | Yes: it is only written inside a recorded folder |
-| `into` note of a move across file systems (`{from, to, size}`) | `moveIntoPlace` / `move_into_place`, written in the temp folder after the copy and before its rename, removed after the source | The temp folder's record | Yes, since app PR #919 r12: a stop after the rename and before the source goes left both files, and the next placement copied the source again to a numbered name. Now a restart or dismissal that finds the note, no `part` file and a file of the noted size at `to` removes the source and points the plan entry at `to` (`landStoppedMove` / `land_stopped_move`) |
+| `into` note of a move across file systems (`{from, to, size}`) | `moveIntoPlace` / `move_into_place`, written in the temp folder after the copy and before its rename, removed after the source | The temp folder's record | Yes, since app `51fb2cae9` (PR #919 r12): a stop after the rename and before the source goes left both files, and the next placement copied the source again to a numbered name. Now a restart or dismissal that finds the note, no `part` file and a file of the noted size at `to` removes the source and points the plan entry at `to` (`landStoppedMove` / `land_stopped_move`) |
 | Album folder, album pin, mirrored list, `.json` sidecar | First placement, before and with the moves | Not temp: album data, removed with the album by the mirrored list | Not applicable |
 | Download folder `.slsk-job-<id>` and its `.part` files | The download | The job itself | Under `<storage>`, not an import folder |
 
@@ -306,7 +306,7 @@ start, the fallback folder when the drive is offline: it names no other folder.
 - 2026-12-17: an unfollow sent after a refollow that waited for a slow cleanup found no record, answered
   `removed: false`, and the refollow then followed the channel again; a metadata removal sent after a waiting add did
   the same. Both engines now run the calls on a key in request order (`KeyOrder`; the app's `createKeyOrder`,
-  `src/node/key-order.js`, on its fix branch). Two `pairJoin`s side by side shared one LAN hold id and one
+  `src/node/key-order.js`, app `25fc5ca27`). Two `pairJoin`s side by side shared one LAN hold id and one
   verification code, so the first to end released the other's LAN topic and cleared its code; each attempt now owns
   its hold and its code in both engines. The port's `pairJoin` also failed when the swarm dropped the connection
   its request went on (a duplicate connection); it now sends the request again on another connection, and without a
@@ -344,3 +344,6 @@ start, the fallback folder when the drive is offline: it names no other folder.
   changes are the access link in the channel's order (`7eda75493`), `grantWriter` and the pairing grant in the writer
   order (`6de3668a1`) and overlapping pairing attempts kept apart (`f24351394`); the port has all three. `check.mjs`
   at `62c8dffbf`: 15 of 15 match.
+- 2026-12-18: `JS_REF` is app `30a8c5bff` (app PR #919 head). Its contract changes after `62c8dffbf` are a move
+  across file systems that a stop after its rename no longer duplicates (`51fb2cae9`) and a superseded TV accept and
+  an ended dial that let go (`30a8c5bff`); the port has both. `check.mjs` at `30a8c5bff`: 15 of 15 match.
