@@ -548,6 +548,8 @@ pub mod migrate;
 pub mod network;
 pub mod pair_candidate_dialer;
 pub mod pair_candidate_host;
+#[cfg(test)]
+mod pair_matrix;
 pub mod pair_transport;
 pub mod pairing;
 pub mod replication;
