@@ -574,7 +574,14 @@ impl ScopedReplication {
             if let Some(existing) = st.scope_wakeups.get(&resolved) {
                 return existing.clone();
             }
-            let wakeup = Arc::new(WakeupSwarm::new(|_, _| {}));
+            // `add_stream` pairs `wakeup` for every id until the router pairs again. An open in
+            // between for a topic this swarm lacks goes through the router's logic, not dropped.
+            let weak = self.weak.clone();
+            let wakeup = Arc::new(WakeupSwarm::new(move |raw, mux| {
+                if let (Some(manager), Ok(id)) = (weak.upgrade(), <[u8; 32]>::try_from(raw)) {
+                    manager.route_wakeup_open(mux_id(mux), mux, id);
+                }
+            }));
             st.scope_wakeups.insert(resolved.clone(), wakeup.clone());
             let mut targets = Vec::new();
             for (&conn_id, conn) in &mut st.conns {
@@ -1024,14 +1031,21 @@ impl ScopedReplication {
         });
     }
 
+    /// Keeps `req` alive until the topic's channel opened, so the open pairs with
+    /// `info.incoming`; dropping it first rejects the remote's open.
     fn on_wakeup_pair(&self, conn_id: u64, mux: &Mux, req: PairRequest) {
-        let Some(id) = req
+        if let Some(id) = req
             .id
             .as_deref()
             .and_then(|raw| <[u8; 32]>::try_from(raw).ok())
-        else {
-            return;
-        };
+        {
+            self.route_wakeup_open(conn_id, mux, id);
+        }
+        drop(req);
+    }
+
+    /// Answers a remote open of wakeup topic `id` on `mux`, while the caller holds its request.
+    fn route_wakeup_open(&self, conn_id: u64, mux: &Mux, id: [u8; 32]) {
         let secondary = {
             let st = lock(&self.state);
             (!st.topic_scopes.contains_key(&id)).then(|| {
@@ -1055,7 +1069,6 @@ impl ScopedReplication {
                     session.add_stream(mux);
                 }
             }
-            drop(req);
             return;
         }
         let (effects, repairs) = {
@@ -1099,7 +1112,10 @@ impl ScopedReplication {
             }
             (effects_list, repairs)
         };
-        // Keep `req` alive while wakeups open and pair with `info.incoming`.
+        let mut swarms: Vec<Arc<WakeupSwarm>> = effects
+            .iter()
+            .flat_map(|effects| effects.wakeups.iter().cloned())
+            .collect();
         for effects in effects {
             self.apply_grant_effects(conn_id, effects);
         }
@@ -1109,11 +1125,22 @@ impl ScopedReplication {
                 wakeup.add_stream(mux);
                 repaired = true;
             }
+            swarms.push(wakeup);
         }
         if repaired {
             self.install_wakeup_router(conn_id, mux);
         }
-        drop(req);
+        // The router took the swarm's own pairer, which opens a topic it holds when the remote
+        // asks (JS `_onpair`). `add_stream` opens only active topics, and nothing on a stream it
+        // already holds, so the router opens the asked topic itself.
+        for wakeup in swarms {
+            for session in wakeup.get_sessions_by_id(&id) {
+                if mux.is_destroyed() {
+                    return;
+                }
+                session.add_stream(mux);
+            }
+        }
     }
 
     fn admit_direct_topic_scopes(
@@ -1636,6 +1663,57 @@ mod tests {
             "the channel core opened during the attach replicates"
         );
         assert_eq!(first_block(&remote_channel).await, b"catalog");
+        replication.close();
+    }
+
+    /// A remote open of a wakeup topic this manager holds gets its channel while the router, not
+    /// the topic's swarm, holds the `wakeup` pairer, even with the topic inactive here (as the
+    /// swarm's own pairer answers it). Before, the router only added the stream again, which
+    /// opens active topics and nothing on a stream the swarm already holds, so it rejected the
+    /// open and the remote's lookups and claims never reached this device.
+    #[tokio::test]
+    async fn a_remote_wakeup_open_reaches_a_topic_the_router_holds() {
+        let storage = tempfile::tempdir().expect("tempdir");
+        let replication = ScopedReplication::new(
+            Corestore::open(storage.path()).expect("corestore"),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let topic = [9u8; 32];
+        replication.register_topic(topic, "channel:ab");
+        let wakeup = replication.wakeup_for("channel:ab");
+        let session = wakeup.session(
+            [6; 32],
+            protomux_wakeup::SessionHandlers {
+                discovery_key: Some(topic),
+                active: false,
+                ..Default::default()
+            },
+        );
+        let (local, remote) = handshaken_mux_pair();
+        replication.replicate_conn(&local, &[topic]);
+        local.ready();
+
+        let remote_wakeup = WakeupSwarm::new(|_, _| {});
+        let remote_session = remote_wakeup.session(
+            [6; 32],
+            protomux_wakeup::SessionHandlers {
+                discovery_key: Some(topic),
+                ..Default::default()
+            },
+        );
+        remote_session.add_stream(&remote);
+        remote.ready();
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while session.peers().is_empty() || remote_session.peers().is_empty() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the remote's wakeup open got a channel: local peers {}, remote peers {}",
+                session.peers().len(),
+                remote_session.peers().len()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
         replication.close();
     }
 }
