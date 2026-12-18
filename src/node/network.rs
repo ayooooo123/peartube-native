@@ -3966,6 +3966,37 @@ mod tests {
         close_within(&network).await;
     }
 
+    /// A pairing dial's end leaves the peer only with its last dial, and a peer that another
+    /// part of the node joined stays named.
+    #[tokio::test]
+    async fn a_pairing_dial_leaves_only_the_peer_it_named() {
+        let (network, _storage, _blackhole) = open_blackholed().await;
+        let key = hex(&[56u8; 32]);
+
+        network.join_peer("pair:join:1", &key, false);
+        network.join_peer("pair:join:2", &key, false);
+        network.leave_peer("pair:join:1", &key);
+        assert!(
+            network.is_explicit_peer(&key),
+            "the dial beside it still holds the peer"
+        );
+        network.leave_peer("pair:join:2", &key);
+        assert!(
+            !network.is_explicit_peer(&key),
+            "the last dial's end leaves the peer"
+        );
+
+        network.join_peer("node", &key, false);
+        network.join_peer("pair:join:3", &key, false);
+        network.leave_peer("pair:join:3", &key);
+        assert!(
+            network.is_explicit_peer(&key),
+            "a peer named elsewhere stays named"
+        );
+
+        close_within(&network).await;
+    }
+
     /// Each part of the node that joins a peer leaves only its own join: pairing's end keeps
     /// cast's join and its pending LAN-first fallback, whichever joined first, and the swarm
     /// leaves the peer with its last owner.
