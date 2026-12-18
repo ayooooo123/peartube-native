@@ -86,7 +86,7 @@ the loop ran on another thread with no order against the next line.
 | `addSource` and `removeSource` of the same channel | The channel's record, topic, wakeup and landing | Each other | App `25fc5ca27` runs them in request order per channel (`inKeyOrder`, `src/node/sources.js`). Before it, a follow made a new record during the unfollow's `hibernateSource` and `leaveOverlayTopic`, and the cleanup left the topic the follow joined. With only a wait for the cleanup, an unfollow sent after that follow found no record, answered `removed: false`, and the follow then followed the channel again | `Sources::order` (`KeyOrder`): each call takes its turn on the key at its first poll and holds it to its end, topic leave included (`a_refollow_waits_for_the_unfollow_in_flight`, `an_unfollow_sent_after_a_waiting_refollow_runs_after_it`) |
 | Two opens (`addSource`, `focusSource`, `search`, startup wakes) | The awake channels under the cap | The cap check | `withPoolLock`: one open at a time | `Sources::pool` (this round; both opens found room and the pool went over the cap: `channels_open_one_at_a_time_under_the_cap`) |
 | An open against the same channel going to sleep (a pool victim) | The channel's bee | The caller of the open | `wakeSource` awaits `src.closing` | The record's `closing` lock (this round; the open handed out the bee the sleep then closed: `a_wake_waits_for_the_sleep_in_flight`) |
-| `grantWriter`, `revokeWriter`, `renameWriter`, the grant of `pairApprove` | The writer roles | Each other | `inWriterOrder` (`createWriterChanges`, `src/node/devices.js`). Before app `6de3668a1`, `grantWriter` and the pairing grant ran outside it, so a rename could read the owner role before a downgrade landed and grant it back after | `WriterOrder`: the HTTP grant and `PairHost::grant_writer` take a turn too (`a_rename_sent_after_a_grant_keeps_the_role_it_granted`) |
+| `grantWriter`, `revokeWriter`, `renameWriter`, the grant of `pairApprove` | The writer roles | Each other | `inWriterOrder` (`createWriterChanges`, `src/node/devices.js`). Before app `6de3668a1`, `grantWriter` and the pairing grant ran outside it, so a rename could read the owner role before a downgrade landed and grant it back after | `WriterOrder`: the HTTP grant and `PairHost::grant_writer` take a turn too (`a_rename_sent_after_a_grant_keeps_the_role_it_granted`). A change dropped before its turn came hands its wait on, so the next one still waits for every change before it (`a_change_dropped_before_its_turn_keeps_the_next_one_waiting`) |
 | `rotateEpoch`, `claimDevice` against writer calls | Roles, epoch, owner record | | Both side by side | Both side by side |
 | `pairStart`, `pairCancel`, `pairDeny`, then pairing calls | The pairing session | `pairStatus`, `pairApprove`, `pairJoin` | Synchronous after `current()` (`src/node/pairing.js:252,358,394`) | Synchronous in the first part |
 | `pairJoin`, `pairAccept`, `pairApprove` against `pairCancel` | The pairing session | | A cancel ends the inviter session; a `join` in flight runs on | The same |
@@ -337,6 +337,13 @@ start, the fallback folder when the drive is offline: it names no other folder.
   the app's check order (`servePairOnConn`). A `pairJoin` cut off by the HTTP suspend dropped its LAN hold, topic
   session and listener; it now runs on a task of its own once it holds them and releases them when it ends, as the
   app's promise does. Both engines run the same matrix (`test/pair-attempts.test.js`, `src/node/pair_matrix.rs`).
+- 2026-12-18: a writer change waited only for the change requested just before it. When that one was dropped
+  before its turn came (its client left while it was queued), the next change started while an earlier one still ran:
+  a rename could read the role a running revoke was taking away and grant it back (r15 #1). A dropped turn now hands
+  its own wait on to the next turn. JS chains each change on the one before (`createWriterOrder`,
+  `src/node/devices.js`) and drops none, so it has no such gap. `KeyOrder` waits on a fair `tokio::sync::Mutex`,
+  which takes a dropped waiter out of its queue, and the cast and acquire chains wait on the earlier call's shared
+  future; neither had the gap. Rust only.
 - 2026-12-18: a suspend dropped an HTTP handler in flight. An unfollow that had removed its record stopped before
   closing and purging the channel, and its retry answered `removed: false` (r14 #3; r13 #4 was the same class for
   `pairJoin`). JS never aborts a running handler. Each request now runs on a task of its own, and every write runs

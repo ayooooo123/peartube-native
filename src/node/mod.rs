@@ -24,9 +24,10 @@ pub trait PutSource: Send {
 /// `renameWriter` reads a writer's role and grants it again: run beside a `revokeWriter` of the
 /// same writer, its grant could land after the revoke and admit the writer back, and beside a
 /// `grantWriter` that changes the role, it could grant the old role back. So each change starts
-/// once the one requested before it ended.
+/// once every change requested before it ended, also when one between them was dropped before its
+/// turn came (the app chains each change on the one before and drops none).
 #[derive(Default)]
-pub struct WriterOrder(std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>);
+pub struct WriterOrder(std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<Handoff>>>);
 
 impl WriterOrder {
     /// The next place in the order; it ends when the [`WriterTurn`] drops.
@@ -39,25 +40,39 @@ impl WriterOrder {
             .replace(next);
         WriterTurn {
             before,
-            _done: Some(done),
+            done: Some(done),
         }
     }
 }
 
+/// What a turn dropped before its turn came sends the next one: the wait it had left, for the
+/// change before it. A turn whose change ended sends nothing; its sender drops.
+struct Handoff(tokio::sync::oneshot::Receiver<Handoff>);
+
 /// A writer change's place in its node's [`WriterOrder`]. The default waits for nothing.
 #[derive(Default)]
 pub struct WriterTurn {
-    before: Option<tokio::sync::oneshot::Receiver<()>>,
-    /// Dropped with the turn, which lets the next change start.
-    _done: Option<tokio::sync::oneshot::Sender<()>>,
+    /// The wait for the change before; `None` once that change ended.
+    before: Option<tokio::sync::oneshot::Receiver<Handoff>>,
+    /// Lets the next change go on when the turn drops.
+    done: Option<tokio::sync::oneshot::Sender<Handoff>>,
 }
 
 impl WriterTurn {
-    /// Waits until the change requested before this one ended.
+    /// Waits until every change requested before this one ended. A caller may drop the wait: the
+    /// turn keeps its place.
     pub async fn ready(&mut self) {
-        if let Some(before) = self.before.take() {
-            // The sender never sends: its drop is the end of the change before.
-            drop(before.await);
+        while let Some(before) = self.before.as_mut() {
+            self.before = before.await.ok().map(|Handoff(earlier)| earlier);
+        }
+    }
+}
+
+impl Drop for WriterTurn {
+    fn drop(&mut self) {
+        // Dropped before its turn came: the next change waits for the change before this one.
+        if let (Some(before), Some(done)) = (self.before.take(), self.done.take()) {
+            drop(done.send(Handoff(before)));
         }
     }
 }
@@ -557,5 +572,7 @@ pub mod safe_dir_scan;
 pub mod sources;
 pub mod storage;
 pub mod storage_breakdown;
+#[cfg(test)]
+mod writer_order_tests;
 
 pub mod apply;
