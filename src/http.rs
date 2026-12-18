@@ -30,7 +30,7 @@ use serde_json::{Map, Number, Value, json};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use url::Url;
 
@@ -742,7 +742,11 @@ impl<N: Node> Api<N> {
         let suspended_flag = Arc::new(AtomicBool::new(false));
         let suspended_loop = Arc::clone(&suspended_flag);
         let (control, mut control_rx) = mpsc::unbounded_channel::<ServerControl>();
+        // Dropped with the accept loop, which ends only at the server's close: the one end of
+        // the requests in flight (see `answer`).
+        let (open, open_rx) = watch::channel(());
         let accept = tokio::spawn(async move {
+            let _open = open;
             let mut listener = Some(listener);
             let mut suspended = false;
             let mut connections = JoinSet::new();
@@ -792,13 +796,11 @@ impl<N: Node> Api<N> {
                         let _ = stream.set_nodelay(true);
                         let api = Arc::clone(&api);
                         let handshake = Arc::clone(&handshake);
+                        let open = open_rx.clone();
                         connections.spawn(async move {
                             let Some(stream) = handshake(stream).await else { return };
                             let service = service_fn(move |req| {
-                                let api = Arc::clone(&api);
-                                async move {
-                                    Ok::<_, Infallible>(api.handle(req, remote).await)
-                                }
+                                answer(Arc::clone(&api), req, remote, open.clone())
                             });
                             let http = hyper::server::conn::http1::Builder::new();
                             let _ = http.serve_connection(TokioIo::new(stream), service).await;
@@ -818,7 +820,35 @@ impl<N: Node> Api<N> {
             accept,
         })
     }
+}
 
+/// One request, answered by a task of its own. A suspend aborts the connection and a client can
+/// go away, and either drops only the wait for the answer: a node call the handler started runs
+/// to its end, as a running call does in JS, so an unfollow that removed its record still
+/// closes and purges the channel. Only the server's close ([`ApiServer::close`], which drops
+/// `open`'s sender) ends the handler.
+fn answer<N: Node>(
+    api: Arc<Api<N>>,
+    req: Request<Incoming>,
+    remote: SocketAddr,
+    mut open: watch::Receiver<()>,
+) -> impl Future<Output = Result<Response<Body>, Infallible>> + Send + 'static {
+    let handler = tokio::spawn(async move {
+        tokio::select! {
+            biased;
+            // Nothing is ever sent: this ends when the sender drops.
+            _ = open.changed() => error_response(StatusCode::SERVICE_UNAVAILABLE),
+            response = api.handle(req, remote) => response,
+        }
+    });
+    async move {
+        Ok(handler
+            .await
+            .unwrap_or_else(|_| error_response(StatusCode::INTERNAL_SERVER_ERROR)))
+    }
+}
+
+impl<N: Node> Api<N> {
     fn token(&self) -> Option<&str> {
         self.options
             .api_token
