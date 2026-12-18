@@ -1374,7 +1374,11 @@ async fn clear_cache_deletes_rotated_info_logs_of_both_stores() {
 
     node.clear_cache(None, None).await.expect("clear_cache");
     for path in &old_logs {
-        assert!(!path.exists(), "rotated info log {} deleted", path.display());
+        assert!(
+            !path.exists(),
+            "rotated info log {} deleted",
+            path.display()
+        );
     }
     assert!(keep.exists(), "a file that only looks like a log stays");
 

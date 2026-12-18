@@ -3638,7 +3638,10 @@ where
         self.write_lru();
         // Always compact on full Clear Cache even when `cleared == 0`, so dead `.blob` files from
         // earlier evictions or tombstoned cores leave the disk immediately.
-        let reclaimed = self.gc_storage(true, keep_blobs_hex.is_some()).await.reclaimed_bytes;
+        let reclaimed = self
+            .gc_storage(true, keep_blobs_hex.is_some())
+            .await
+            .reclaimed_bytes;
         self.inner.host.update();
         Ok(CacheCleared {
             cleared_bytes: cleared,

@@ -181,8 +181,12 @@ impl Storage {
                 if let Ok(entries) = std::fs::read_dir(dir) {
                     for entry in entries.flatten() {
                         let name = entry.file_name();
-                        if name.to_str().and_then(|s| s.strip_prefix("LOG.old."))
-                            .is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))
+                        if name
+                            .to_str()
+                            .and_then(|s| s.strip_prefix("LOG.old."))
+                            .is_some_and(|suffix| {
+                                !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())
+                            })
                             && entry.file_type().is_ok_and(|kind| kind.is_file())
                             && let Err(err) = std::fs::remove_file(entry.path())
                         {
