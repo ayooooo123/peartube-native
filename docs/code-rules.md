@@ -75,6 +75,13 @@ If a match is correct code, put a comment on the line before it: `// ast-grep-ig
 - **Fault:** [pull request 22](https://github.com/ayooooo123/peartube-native/pull/22) (the reopen ran in a future that a disconnect dropped).
 - **Check:** a reviewer judges this, because ast-grep cannot see if a handle is stored and aborted later.
 
+### HTTP routes that change state
+
+- **The one way:** an HTTP route calls `req.start.begin()?` right before its first change (after its body read and the turn it waits for), and never between two changes. From that point its handler runs to its end on its own task (`http::answer`); before it, a client that goes away or a suspend ends the handler. A route that closes or reopens the node uses `finish_node_change` instead (`node-change-outside-finish`).
+- **Why:** a suspend cuts every connection, and hyper drops a request when its client goes away. A change cut at a wait stops half way: an unfollow that removed its record never closed and purged the channel.
+- **Fault:** [pull request 135](https://github.com/ayooooo123/peartube-native/pull/135) (review r14 #3).
+- **Check:** a reviewer judges this; `docs/port-notes-01269456c.md` lists every route and its start point.
+
 ### Locks
 
 - **The one way:** use `std::sync::Mutex` for short sections with no `.await` while the guard lives. Use `tokio::sync::Mutex` only where a guard must live across an `.await` (the open lock and the settings), and never hold it across a wait on a peer or the network.

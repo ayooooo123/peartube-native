@@ -31,7 +31,7 @@ note holds the rest. `PARITY.md` names the app PRs each Rust module absorbs.
 | The worker reads the host's grace. | The grace is fixed at 15 s, and the close budget is 14 s. | Every host passes the same 15 s. |
 | A call still running when the worker closes ends with the node, or never answers once the worklet ends. | The backend answers `Node closed` to a call still running 2 s after the app's close. | A host's shutdown answers every call beside the loop, and a call that waits on no node (a `pairJoin` looking for its inviter) would hold it. |
 | A worker `remove` with no peer API still runs `removeEntries`. | With no API, `App::remove_entry` runs the same `removeEntries` without a mirror. | The mirror lives in the API; without it there is no staged copy to delete. |
-| `suspend()` closes idle connections only (`closeIdleConnections`, `src/peer-api.js:409-412`); a request in flight runs on and is answered. | The suspend cuts every connection, busy ones too; a handler runs on its own task to its end, but its answer is lost. | Kept from the app #827 port: no socket stays open across the suspend. The work is the app's; only the answer differs, and the client retries as after any cut connection. |
+| `suspend()` closes idle connections only (`closeIdleConnections`, `src/peer-api.js:409-412`); a request in flight runs on and is answered. A handler never stops once called. | The suspend cuts every connection, busy ones too. A handler past its start point (`http::Start`) runs to its end, but its answer is lost; one before it, or one that changes nothing, is dropped. | Kept from the app #827 port: no socket stays open across the suspend. A dropped handler had changed nothing, and the client retries as after any cut connection. |
 
 ## Soulseek import folder rule
 
@@ -121,23 +121,29 @@ waits on something else first, then queues, can be passed by a call sent after i
 
 ## HTTP handlers across a suspend or a dropped client
 
-JS cannot abort a call it started: a suspend or a client that goes away leaves the handler running to its end. The
-port dropped the handler's future at a suspend (the API server aborts its connections) and could drop it when a
-client went away, so a node call stopped at whatever wait it had reached. An unfollow had removed the record and
-not yet closed the bee or purged the landing, and the retry answered `removed: false` with the cleanup lost. Each
-request now runs on a task of its own (`http::answer`): a cut connection drops the wait for the answer, not the
-handler. Only the server's close (`ApiServer::close`) ends a handler still running.
+The app and the relay serve the same JS handler (`src/http.js`; `bin/relay.js` and `src/peer-api.js` only wrap it),
+and JS cannot abort a call it started: a suspend or a client that goes away leaves the handler running to its end.
+The port dropped the handler's future at a suspend (the API server aborts its connections) and when a client went
+away, so a node call stopped at whatever wait it had reached. An unfollow had removed the record and not yet closed
+the bee or purged the landing, and the retry answered `removed: false` with the cleanup lost.
 
-A request cut off before the handler read its body never starts its node call: the body read fails with the
-connection. Audit of the handlers that may wait a long time before they answer, none of which has to stop early:
+Both servers now run each request on a task of its own (`http::answer`) with a start point (`http::Start`). A
+handler marks it (`req.start.begin()`) right before its first change. A client that goes away, or a suspend that
+cuts its connection, before that point ends the handler, as before: a request still reading its body or waiting
+for its turn in an order holds nothing up and changes nothing. From that point the handler runs to its end; only
+the server's close (`ApiServer::close`) ends it. Routes that close or reopen the node keep their own way to finish
+(`finish_node_change`) and mark no start, so the request around the change is still dropped when its client goes
+away (`relay::reopen_tests`). A JS handler that waits is never dropped; the port drops only one that has changed
+nothing yet.
 
-| Handler | Its wait | After a suspend or a dropped client |
+| Handler | Start point | After a suspend or a dropped client |
 | --- | --- | --- |
-| `DELETE /v1/sources/:key`, `POST /v1/sources`, `DELETE /v1/identity/writers/:key`, writer grant and rename, vault slot and lock calls, `account` put and delete, `remove`, `clearCache` | Store and channel writes, the key and writer orders | Runs to its end, as in JS (`an_unfollow_cut_off_by_a_suspend_still_closes_and_purges`, `a_revoke_cut_off_by_a_suspend_still_finishes`) |
-| `pairJoin`, `pairAccept` | Their own timeout, looking for the other device | Runs to its timeout or its answer, as in JS; it already released its holds on its own task |
-| `recover` (`claimWithSeed`, `claimWithMnemonic`) | The owner record, without limit | Runs on until the record arrives, as in JS; the server's close ends it |
-| `search`, `openUri`, provider calls, art and metadata lookups | Their own timeouts | Runs to its timeout; the answer is dropped |
-| `/v1/events`, streams, blob proxy, search streams | None before the answer: the body streams | The connection polls the body, so the suspend's cut ends it (see "Deliberate differences") and a client that goes away ends it, as in JS |
+| `POST`/`DELETE /v1/sources`, `/v1/entries/remove`, `/v1/cache/clear`, `/v1/identity/ensure-vault`, `/v1/identity/epoch`, the vault calls, `PUT`/`DELETE /v1/account/item`, `/v1/pair/start`, `cancel`, `approve`, `deny`, the metadata writes | After the body read, before the node call (the key order is the node call's own first wait) | Runs to its end, as in JS (`an_unfollow_cut_off_by_a_suspend_still_closes_and_purges`) |
+| Writer grant, revoke, rename | After the writer turn is ready | The same (`a_revoke_cut_off_by_a_suspend_still_finishes`); before the turn, the request leaves the queue |
+| Settings apply, restart, identity recovery | None: the node close and reopen run in `finish_node_change` | The change finishes; the request is dropped (`restart_finishes_after_client_disconnect` and the three beside it) |
+| `recover`'s claim (`claimWithSeed`, `claimWithMnemonic`) | None | Dropped: the claim can wait for the owner record without limit, and dropping it releases the identity lock (`relay.rs`, recovery). JS keeps waiting |
+| `pairJoin`, `pairAccept` | None | Dropped; the attempt releases its holds on its own task (`src/node/pairing.rs`) |
+| Reads: `status`, `search`, `openUri`, provider calls, art, metadata lookups, streams, `/v1/events` | None | Dropped, as before; nothing to finish |
 
 ## Topic join and leave after a rejoin
 
@@ -327,8 +333,9 @@ start, the fallback folder when the drive is offline: it names no other folder.
   app's promise does. Both engines run the same matrix (`test/pair-attempts.test.js`, `src/node/pair_matrix.rs`).
 - 2026-12-18: a suspend dropped an HTTP handler in flight. An unfollow that had removed its record stopped before
   closing and purging the channel, and its retry answered `removed: false` (r14 #3; r13 #4 was the same class for
-  `pairJoin`). JS never aborts a running handler. Each request now runs on a task of its own that only the server's
-  close ends; see "HTTP handlers across a suspend or a dropped client". Rust only: the app had no such gap.
+  `pairJoin`). JS never aborts a running handler. Each request now runs on a task of its own, and a handler past its
+  start point runs to its end; one before it is still dropped, so a relay reopen is not held up by a request whose
+  client left. See "HTTP handlers across a suspend or a dropped client". Rust only: the app had no such gap.
 - 2026-12-18: `JS_REF` is app `62c8dffbf` (app PR #919 head; after `08e8166b8` only app tests change). Its contract
   changes are the access link in the channel's order (`7eda75493`), `grantWriter` and the pairing grant in the writer
   order (`6de3668a1`) and overlapping pairing attempts kept apart (`f24351394`); the port has all three. `check.mjs`
