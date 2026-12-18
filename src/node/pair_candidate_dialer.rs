@@ -163,6 +163,7 @@ impl CandidateDialer {
     fn leave(&self, join: Option<TopicJoin>, lan_topic_id: &str) {
         if let Some(net) = self.ctx.network() {
             net.release_lan_topic(lan_topic_id);
+            net.release_peer(lan_topic_id);
         }
         if let Some(join) = join
             && !self.ctx.closing()
@@ -335,7 +336,13 @@ impl CandidateDialer {
             keys.zeroize();
             return Err(CodedError::new("Node closed"));
         };
-        let replaced = lock(&self.state).accepting.take();
+        // The generation is this accept's before it dials: one that started later supersedes it,
+        // whichever finishes first.
+        let (generation, replaced) = {
+            let mut st = lock(&self.state);
+            st.next_generation += 1;
+            (st.next_generation, st.accepting.take())
+        };
         if let Some(prev) = replaced {
             self.teardown(prev, "replaced");
         }
@@ -394,7 +401,7 @@ impl CandidateDialer {
             state: "sas".to_owned(),
         };
         let acc = Accepting {
-            generation: 0,
+            generation,
             request_id,
             session_id: invite.session_id,
             session_id_hex,
@@ -414,16 +421,20 @@ impl CandidateDialer {
             state: "sas",
         };
         invite.zeroize();
-        // Another accept that finished meanwhile is replaced, as one that ran before is.
-        let replaced = {
+        // A later accept supersedes this one: its TV hears `replaced`, and the newer session stays.
+        let superseded = {
             let mut st = lock(&self.state);
-            st.next_generation += 1;
-            let mut acc = acc;
-            acc.generation = st.next_generation;
-            st.accepting.replace(acc)
+            if st.next_generation == generation {
+                // The newest accept took any earlier session when it started.
+                st.accepting = Some(acc);
+                None
+            } else {
+                Some(acc)
+            }
         };
-        if let Some(prev) = replaced {
-            self.teardown(prev, "replaced");
+        if let Some(acc) = superseded {
+            self.teardown(acc, "replaced");
+            return Err(CodedError::coded("replaced"));
         }
         self.hooks.emit(json!({
             "type": "sas",

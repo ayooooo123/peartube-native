@@ -1422,6 +1422,7 @@ impl DevicePairing {
             ctrl.close();
         }
         net.release_lan_topic(&lan_topic_id);
+        net.release_peer(&lan_topic_id);
         if let Some(join) = topic_join
             && !self.host.closing()
         {
