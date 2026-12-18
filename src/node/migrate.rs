@@ -56,6 +56,10 @@ pub struct LegacyDirMigration {
     pub dir: String,
     pub complete: bool,
     pub locked: u64,
+    /// The folder held a valid `.migrated-to-` marker in this run, or this run wrote it. Not
+    /// part of the result JS sees.
+    #[serde(skip)]
+    pub marked: bool,
 }
 
 /// What `migrateLocalLibrary` moved into the running channel.
@@ -186,6 +190,7 @@ async fn run_migration(shared: &Shared, opts: MigrateOptions) -> Result<MigrateR
                         dir: dir.clone(),
                         complete: report.complete,
                         locked: report.locked,
+                        marked: report.marked,
                     });
                 }
                 Err(error) => {
@@ -195,6 +200,7 @@ async fn run_migration(shared: &Shared, opts: MigrateOptions) -> Result<MigrateR
                         dir: dir.clone(),
                         complete: false,
                         locked: 0,
+                        marked: false,
                     });
                 }
             }
@@ -409,6 +415,11 @@ fn next_announce(op: &Value) -> Map<String, Value> {
         next.insert("music".to_owned(), music.clone());
     }
     next
+}
+
+/// Whether `a` and `b` name the same folder once resolved as `path.resolve` does.
+pub fn same_dir(a: &Path, b: &Path) -> bool {
+    resolve(a) == resolve(b)
 }
 
 /// Node's `path.resolve(dir)`: absolute and lexically normal, symlinks kept.
@@ -1016,6 +1027,7 @@ struct LegacyDirReport {
     skipped: u64,
     locked: u64,
     complete: bool,
+    marked: bool,
     failures: Vec<String>,
     failed_channels: HashSet<[u8; 32]>,
     store_unreadable: bool,
@@ -1165,6 +1177,7 @@ async fn migrate_legacy_dir(
         return Ok(LegacyDirReport {
             locked,
             complete: !holds_active,
+            marked: true,
             ..LegacyDirReport::default()
         });
     }
@@ -1273,6 +1286,7 @@ async fn migrate_legacy_dir(
     old_store.close().await;
 
     let mut complete = false;
+    let mut marked = false;
     // Certify a dir only when every entry was copied or a benign skip: locked (private) entries,
     // incomplete local blobs and errors all leave the dir unmarked so the next run rescans it.
     if !closing(shared) && failures.is_empty() && incomplete == 0 && locked == 0 {
@@ -1292,7 +1306,10 @@ async fn migrate_legacy_dir(
         let mut bytes = payload.to_string();
         bytes.push('\n');
         match write_json_state(&marker, bytes.as_bytes()) {
-            Ok(()) => complete = !holds_active,
+            Ok(()) => {
+                marked = true;
+                complete = !holds_active;
+            }
             Err(error) => failures.push(format!(
                 "writing migration marker {} failed: {}",
                 marker.display(),
@@ -1305,6 +1322,7 @@ async fn migrate_legacy_dir(
         skipped,
         locked,
         complete,
+        marked,
         failures,
         failed_channels,
         store_unreadable,

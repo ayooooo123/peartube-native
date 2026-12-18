@@ -135,6 +135,24 @@ fn legacy_path_may_exist(path: &std::path::Path) -> bool {
     }
 }
 
+/// Whether automatic post-start migration still owes one of `auto_dirs` a run: its legacy store
+/// may exist and it holds no `.migrated-to-` marker for `primary`. A folder the last run found or
+/// left marked (`marked`) is done even when its marker is gone by now: a migrated folder that is
+/// being deleted can lose its marker before its store, and a rerun would reopen that store in the
+/// middle of the delete and leave files behind.
+fn auto_migrate_pending(primary: &str, auto_dirs: &[String], marked: &[String]) -> bool {
+    let marker = format!(".migrated-to-{}", primary.get(..16).unwrap_or(primary));
+    !primary.is_empty()
+        && auto_dirs.iter().any(|dir| {
+            let path = std::path::Path::new(dir);
+            !marked
+                .iter()
+                .any(|done| crate::node::migrate::same_dir(std::path::Path::new(done), path))
+                && legacy_path_may_exist(&path.join("corestore"))
+                && std::fs::metadata(path.join(&marker)).is_err()
+        })
+}
+
 /// Leave room for memtables, metadata and simultaneous old/new blobs during GC.
 fn receiver_memory_bytes(meminfo: &str) -> u64 {
     let kib = |key: &str| {
@@ -1890,7 +1908,7 @@ where
                 if !still_current || running_node.closing() {
                     return;
                 }
-                match running_node
+                let marked = match running_node
                     .migrate_local_library(MigrateOptions {
                         legacy_dirs: auto_dirs.clone(),
                         cleanup_ghosts: true,
@@ -1902,24 +1920,22 @@ where
                         if res.migrated > 0 || !res.cleaned_sources.is_empty() {
                             let _ = changes.send(());
                         }
+                        res.dirs
+                            .into_iter()
+                            .filter(|dir| dir.marked)
+                            .map(|dir| dir.dir)
+                            .collect()
                     }
                     Err(error) => {
                         crate::relay::log(
                             "library-migration failed",
                             json!({ "error": error, "legacyDirs": auto_dirs }),
                         );
+                        Vec::new()
                     }
-                }
+                };
                 let primary = running_node.status().await.channel;
-                let marker = format!(".migrated-to-{}", primary.get(..16).unwrap_or(&primary));
-                let pending = !primary.is_empty()
-                    && auto_dirs.iter().any(|dir| {
-                        let path = std::path::Path::new(dir);
-                        let store_may_exist = legacy_path_may_exist(&path.join("corestore"));
-                        let marked = std::fs::metadata(path.join(&marker)).is_ok();
-                        store_may_exist && !marked
-                    });
-                if !pending {
+                if !auto_migrate_pending(&primary, &auto_dirs, &marked) {
                     return;
                 }
                 let Some(rem) = deadline.checked_duration_since(tokio::time::Instant::now()) else {
@@ -4815,6 +4831,36 @@ mod suspend_tests {
             "explicit storageDir must be ignored when keepCurrentStorage is true"
         );
         host.shutdown();
+    }
+
+    /// A folder the last automatic run marked is not migrated again once its marker is gone,
+    /// as when the folder is being deleted: the rerun reopened the half-deleted store, the
+    /// delete failed with `ENOTEMPTY`, and files stayed behind. A folder no run marked still is.
+    #[test]
+    fn a_folder_the_last_run_marked_is_not_migrated_again_after_its_marker_goes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let legacy = dir.path().join("guest-receiver");
+        std::fs::create_dir_all(legacy.join("corestore")).expect("create legacy corestore");
+        let primary = "ab".repeat(32);
+        let auto_dirs = vec![legacy.display().to_string()];
+
+        assert!(
+            auto_migrate_pending(&primary, &auto_dirs, &[]),
+            "an unmarked legacy store still needs a run"
+        );
+        assert!(
+            !auto_migrate_pending(&primary, &auto_dirs, &auto_dirs),
+            "the folder the last run marked is done although its marker is gone"
+        );
+        std::fs::write(
+            legacy.join(format!(".migrated-to-{}", &primary[..16])),
+            b"{}",
+        )
+        .expect("write marker");
+        assert!(
+            !auto_migrate_pending(&primary, &auto_dirs, &[]),
+            "a marked folder is done"
+        );
     }
 
     /// `skipAutoMigrate: true` suppresses background migration scheduling after a guest QR
