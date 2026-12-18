@@ -493,8 +493,7 @@ impl BlobHost for Host {
 
     fn compact(&self, policy: Compact) -> super::blobs::SendFuture<'_, ()> {
         let shared = self.0.upgrade();
-        // JS: forced blob relocation only for a full wipe with no local blobs left.
-        let relocate = policy.full && !policy.streaming && !policy.has_local_blobs;
+        let relocate = policy.relocate_blobs();
         Box::pin(async move {
             if let Some(shared) = shared {
                 let _ = tokio::task::spawn_blocking(move || shared.storage.compact(relocate)).await;
@@ -510,7 +509,7 @@ impl BlobHost for Host {
         policy: Compact,
     ) -> super::blobs::SendFuture<'_, ()> {
         let shared = self.0.upgrade();
-        let relocate = policy.full && !policy.streaming && !policy.has_local_blobs;
+        let relocate = policy.relocate_blobs();
         Box::pin(async move {
             if let Some(shared) = shared
                 && let Err(err) = tokio::task::spawn_blocking(move || {

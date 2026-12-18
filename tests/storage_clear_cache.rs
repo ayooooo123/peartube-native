@@ -1343,3 +1343,40 @@ async fn clear_cache_reclaims_meta_torrent_and_idle_aux_caches_without_touching_
 
     node.close().await.expect("close node");
 }
+
+// RocksDB rotates its info log at each open and never deletes the old ones: a Pixel 5a held 68 of them (41 MB)
+// after Clear Cache. A full clear deletes them; the live `LOG` and other files stay.
+#[tokio::test]
+async fn clear_cache_deletes_rotated_info_logs_of_both_stores() {
+    let root = tempfile::tempdir().expect("root");
+    let storage = root.path().join("node");
+    let node = create_node(json!({
+        "storage": storage,
+        "bootstrap": ["127.0.0.1:9"],
+        "worklet": true,
+        "streamServer": false
+    }))
+    .await
+    .expect("create_node");
+
+    let mut old_logs = Vec::new();
+    for store in ["corestore", "account-store"] {
+        let db = storage.join(store).join("db");
+        std::fs::create_dir_all(&db).expect("mkdir db");
+        for stamp in ["1700000000000001", "1700000000000002"] {
+            let path = db.join(format!("LOG.old.{stamp}"));
+            std::fs::write(&path, payload_block(9, 16 * 1024)).expect("write old log");
+            old_logs.push(path);
+        }
+    }
+    let keep = storage.join("corestore").join("db").join("LOG.old.notes");
+    std::fs::write(&keep, b"not a log").expect("write keep");
+
+    node.clear_cache(None, None).await.expect("clear_cache");
+    for path in &old_logs {
+        assert!(!path.exists(), "rotated info log {} deleted", path.display());
+    }
+    assert!(keep.exists(), "a file that only looks like a log stays");
+
+    node.close().await.expect("close node");
+}

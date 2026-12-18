@@ -1,5 +1,9 @@
 # JS ↔ Rust parity
 
+Clear Cache requests full blob relocation even when a file contains saved blocks, and removes
+rotated database info logs. Cast startup and automatic eviction skip relocation. Unlike JS, the
+native backend does not expose live garbage counters for a copy budget.
+
 The PearTube app (`src/`, `worklet/`, `bin/`) is the reference for this repository. `JS_REF` holds the full hash
 of the one app commit the Rust port is matched against. Nothing in this repository is a copy of app code:
 

@@ -400,14 +400,18 @@ impl PinState {
     }
 }
 
-/// How the storage engine should compact. The engine maps this to RocksDB exactly as the JS
-/// describes: forced relocation (`exclusive`, blob GC policy 1, age cutoff 1.0) only for a full
-/// wipe with no local blobs left, non-exclusive SST compaction (policy 2, bottommost 0) otherwise.
+/// Only an explicit full clear may relocate live blocks out of partly dead files.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Compact {
     pub full: bool,
     pub streaming: bool,
     pub has_local_blobs: bool,
+}
+
+impl Compact {
+    pub fn relocate_blobs(self) -> bool {
+        self.full && !self.streaming
+    }
 }
 
 /// The channel the announce ops land in, as far as blobs are concerned.
@@ -3634,7 +3638,7 @@ where
         self.write_lru();
         // Always compact on full Clear Cache even when `cleared == 0`, so dead `.blob` files from
         // earlier evictions or tombstoned cores leave the disk immediately.
-        let reclaimed = self.gc_storage(true, false).await.reclaimed_bytes;
+        let reclaimed = self.gc_storage(true, keep_blobs_hex.is_some()).await.reclaimed_bytes;
         self.inner.host.update();
         Ok(CacheCleared {
             cleared_bytes: cleared,
