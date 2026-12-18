@@ -2,10 +2,11 @@
 //! against the invariants the device and its inviters keep (the app's twin is the matrix in
 //! `test/pair-attempts.test.js`):
 //!
-//! - P1: the code the device shows is the newest live attempt's.
+//! - P1: the code the device shows is the newest live attempt's. A TV accept that started
+//!   before another one never shows its code, however late its handshake ends.
 //! - P2: a retry after a closed connection is accepted by the inviter.
-//! - P3: every LAN hold, topic count and listener an attempt took is released when it ends,
-//!   by any path.
+//! - P3: every LAN hold, topic count, direct peer join and listener an attempt took is released
+//!   when it ends, by any path.
 //! - P4: the inviter holds at most one request, and it is the joining device's.
 //!
 //! The devices meet over in-memory connections, so each cell decides when a connection comes
@@ -55,9 +56,13 @@ enum Cell {
     CallerDropped,
     /// Two accepts of TV QRs: A's TV cancels while B waits for approval.
     RemoteCancelWhileBAccepts,
+    /// Two accepts of TV QRs: A's TV answers only after B shows its code.
+    ASucceedsLateAfterBShows,
+    /// Two accepts of TV QRs: A's TV answers only after B's session ended.
+    ASucceedsLateAfterBFinishes,
 }
 
-const CELLS: [Cell; 7] = [
+const CELLS: [Cell; 9] = [
     Cell::ConnectsLate,
     Cell::Rejected,
     Cell::ClosedBeforeRequest,
@@ -65,6 +70,8 @@ const CELLS: [Cell; 7] = [
     Cell::InviterCancelled,
     Cell::CallerDropped,
     Cell::RemoteCancelWhileBAccepts,
+    Cell::ASucceedsLateAfterBShows,
+    Cell::ASucceedsLateAfterBFinishes,
 ];
 
 struct Peer {
@@ -213,11 +220,24 @@ fn holds_only_device(inviter: &Peer, device: &Peer) -> bool {
         .is_none_or(|request| request.peer_key == hex_encode(&device.key()))
 }
 
-/// P3: nothing of the attempts on `topics` is held once they ended.
-async fn released(device: &Peer, topics: &[[u8; 32]], listeners: usize, found: &mut Findings) {
+/// P3: nothing of the attempts on `topics` to `peers` is held once they ended.
+async fn released(
+    device: &Peer,
+    topics: &[[u8; 32]],
+    peers: &[[u8; 32]],
+    listeners: usize,
+    found: &mut Findings,
+) {
     let net = device.node.net();
     let lan = eventually(|| topics.iter().all(|topic| !net.lan_holds(*topic))).await;
     found.check("P3", lan, "a LAN hold of an ended attempt stayed");
+    let named = eventually(|| {
+        peers
+            .iter()
+            .all(|peer| !net.is_explicit_peer(&hex_encode(peer)))
+    })
+    .await;
+    found.check("P3", named, "a direct peer join of an ended attempt stayed");
     let swarm = eventually(|| {
         topics
             .iter()
@@ -422,7 +442,9 @@ async fn run_join_cell(cell: Cell) -> Findings {
                 "the dropped attempt cleared B's code",
             );
         }
-        Cell::RemoteCancelWhileBAccepts => unreachable!("an accept cell"),
+        Cell::RemoteCancelWhileBAccepts
+        | Cell::ASucceedsLateAfterBShows
+        | Cell::ASucceedsLateAfterBFinishes => unreachable!("an accept cell"),
     }
 
     deny(&inviter_a);
@@ -446,12 +468,36 @@ async fn run_join_cell(cell: Cell) -> Findings {
         device.pairing().status().joining.is_none(),
         "a code stayed after both attempts ended",
     );
-    released(&device, &topics, listeners, &mut found).await;
+    let peers = [inviter_a.key(), inviter_b.key()];
+    released(&device, &topics, &peers, listeners, &mut found).await;
 
     device.close().await;
     inviter_a.close().await;
     inviter_b.close().await;
     found
+}
+
+/// A TV's candidate QR, from its pairing in candidate mode.
+fn tv_qr(tv: &Peer) -> String {
+    tv.pairing()
+        .start(PairStartOptions {
+            mode: Some("candidate".to_owned()),
+            ..PairStartOptions::default()
+        })
+        .expect("TV start")
+        .qr_payload
+        .expect("TV QR")
+}
+
+fn qr_topic(qr: &str) -> [u8; 32] {
+    let invite = parse_pair_candidate_invite(qr).expect("QR");
+    derive_pair_candidate_keys(&invite.candidate_secret).pair_topic
+}
+
+/// P1 for accepts: the phone shows the code `tv` shows.
+fn shows_code_of(phone: &Peer, tv: &Peer) -> bool {
+    let shown = phone.pairing().status().accepting.map(|acc| acc.sas_code);
+    shown.is_some() && shown == tv.pairing().status().sas_code
 }
 
 async fn run_accept_cell() -> Findings {
@@ -496,15 +542,7 @@ async fn run_accept_cell() -> Findings {
         "TV A got no offer",
     );
 
-    let qr_b = tv_b
-        .pairing()
-        .start(PairStartOptions {
-            mode: Some("candidate".to_owned()),
-            ..PairStartOptions::default()
-        })
-        .expect("TV B start")
-        .qr_payload
-        .expect("TV B QR");
+    let qr_b = tv_qr(&tv_b);
     let _link_b = link(&phone, &tv_b);
     let accepted_b = tokio::time::timeout(STEP, phone.pairing().accept(accept_opts(&qr_b, 30_000)))
         .await
@@ -516,10 +554,7 @@ async fn run_accept_cell() -> Findings {
         accepted_b.is_ok(),
         format!("B did not accept: {accepted_b:?}"),
     );
-    let shows_b = || {
-        let shown = phone.pairing().status().accepting.map(|acc| acc.sas_code);
-        shown.is_some() && shown == tv_b.pairing().status().sas_code
-    };
+    let shows_b = || shows_code_of(&phone, &tv_b);
     found.check("P1", shows_b(), "the phone does not show B's code");
 
     // TV A cancels on its own channel and, once the phone had time to read it, goes.
@@ -546,13 +581,105 @@ async fn run_accept_cell() -> Findings {
     found.check("P1", shows_b(), "TV A's cancel ended B's session");
 
     let _ = phone.pairing().cancel("cancelled");
-    let topic = |qr: &str| {
-        let invite = parse_pair_candidate_invite(qr).expect("QR");
-        derive_pair_candidate_keys(&invite.candidate_secret).pair_topic
-    };
-    released(&phone, &[topic(&qr_a), topic(&qr_b)], listeners, &mut found).await;
+    released(
+        &phone,
+        &[qr_topic(&qr_a), qr_topic(&qr_b)],
+        &[tv_a_key, tv_b.key()],
+        listeners,
+        &mut found,
+    )
+    .await;
 
     phone.close().await;
+    tv_b.close().await;
+    found
+}
+
+/// Two accepts of TV QRs, where A's TV is reached only once B showed its code (and, in
+/// `ASucceedsLateAfterBFinishes`, once B's session ended): A's handshake then succeeds late.
+async fn run_late_accept_cell(cell: Cell) -> Findings {
+    let mut found = Findings::default();
+    let phone = Peer::open(false).await;
+    let tv_a = Peer::open(true).await;
+    let tv_b = Peer::open(true).await;
+    let listeners = phone.node.net().connection_listener_count();
+    let (qr_a, qr_b) = (tv_qr(&tv_a), tv_qr(&tv_b));
+
+    let accept_a = {
+        let pairing = phone.pairing();
+        let opts = accept_opts(&qr_a, 30_000);
+        tokio::spawn(async move { pairing.accept(opts).await })
+    };
+    let net = phone.node.net();
+    found.check(
+        "P3",
+        eventually(|| net.lan_holds(qr_topic(&qr_a))).await,
+        "A holds no LAN topic while it looks",
+    );
+    let _link_b = link(&phone, &tv_b);
+    let accepted_b = tokio::time::timeout(STEP, phone.pairing().accept(accept_opts(&qr_b, 30_000)))
+        .await
+        .map_err(|_| "timed out".to_owned())
+        .and_then(|done| done.map(|_| ()).map_err(|error| error.message));
+    found.check(
+        "P1",
+        accepted_b.is_ok(),
+        format!("B did not accept: {accepted_b:?}"),
+    );
+    found.check(
+        "P1",
+        shows_code_of(&phone, &tv_b),
+        "the phone does not show B's code",
+    );
+    if matches!(cell, Cell::ASucceedsLateAfterBFinishes) {
+        let denied = phone.pairing().deny("", "denied").map(|_| ());
+        found.check(
+            "P1",
+            denied.is_ok(),
+            format!("B was not denied: {denied:?}"),
+        );
+    }
+
+    let _link_a = link(&phone, &tv_a);
+    let a_end = tokio::time::timeout(STEP, accept_a).await;
+    let a_end = match a_end {
+        Ok(done) => done
+            .expect("accept task")
+            .map(|_| ())
+            .map_err(|error| error.code.unwrap_or(error.message)),
+        Err(_) => Err("still running".to_owned()),
+    };
+    found.check(
+        "P1",
+        a_end.as_ref().is_err_and(|code| code == "replaced"),
+        format!("A's late handshake was not refused as replaced: {a_end:?}"),
+    );
+    if matches!(cell, Cell::ASucceedsLateAfterBFinishes) {
+        found.check(
+            "P1",
+            phone.pairing().status().accepting.is_none(),
+            "A's late handshake shows its code after B ended",
+        );
+    } else {
+        found.check(
+            "P1",
+            shows_code_of(&phone, &tv_b),
+            "A's late handshake replaced B's code",
+        );
+    }
+
+    let _ = phone.pairing().cancel("cancelled");
+    released(
+        &phone,
+        &[qr_topic(&qr_a), qr_topic(&qr_b)],
+        &[tv_a.key(), tv_b.key()],
+        listeners,
+        &mut found,
+    )
+    .await;
+
+    phone.close().await;
+    tv_a.close().await;
     tv_b.close().await;
     found
 }
@@ -560,16 +687,19 @@ async fn run_accept_cell() -> Findings {
 /// The matrix: every cell runs on fresh devices, and the table of what broke is the failure.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn overlapping_pairing_attempts_keep_the_pairing_invariants() {
-    let mut table = String::from("cell                       P1  P2  P3  P4\n");
+    let mut table = format!("{:<28} P1  P2  P3  P4\n", "cell");
     let mut failures = Vec::new();
     for cell in CELLS {
         let found = match cell {
             Cell::RemoteCancelWhileBAccepts => run_accept_cell().await,
+            Cell::ASucceedsLateAfterBShows | Cell::ASucceedsLateAfterBFinishes => {
+                run_late_accept_cell(cell).await
+            }
             _ => run_join_cell(cell).await,
         };
         let mark = |invariant| if found.broke(invariant) { "X " } else { "ok" };
         table.push_str(&format!(
-            "{:<26} {}  {}  {}  {}\n",
+            "{:<28} {}  {}  {}  {}\n",
             format!("{cell:?}"),
             mark("P1"),
             mark("P2"),

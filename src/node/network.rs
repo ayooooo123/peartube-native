@@ -1223,6 +1223,9 @@ pub struct Network {
     explicit_peers: Mutex<HashMap<[u8; 32], u64>>,
     /// The number of the next join that names a peer in `explicit_peers`.
     next_explicit_join: AtomicU64,
+    /// The peers that pairing dials named for themselves (`hold_peer`), by dial. A dial that
+    /// found its peer already named by something else holds nothing here.
+    peer_holds: Mutex<HashMap<String, String>>,
     /// LAN-only topics (`joinLanTopic`): never announced on the DHT, joined by mDNS peers.
     lan_topics: Mutex<HashMap<String, [u8; 32]>>,
     allowed: Mutex<Option<HashSet<String>>>,
@@ -1412,6 +1415,7 @@ impl Network {
             content_buckets: Mutex::new(Vec::new()),
             explicit_peers: Mutex::new(HashMap::new()),
             next_explicit_join: AtomicU64::new(0),
+            peer_holds: Mutex::new(HashMap::new()),
             lan_topics: Mutex::new(HashMap::new()),
             allowed: Mutex::new(allowed),
             lan: Mutex::new(None),
@@ -2913,6 +2917,34 @@ impl Network {
         parse_hex32(key_hex).is_some_and(|key| lock(&self.explicit_peers).contains_key(&key))
     }
 
+    /// `holdPeer`: a pairing dial `hold` joins its peer. The dial owns the peer's name when no
+    /// other part of the node had named the peer, or another dial owns it.
+    pub fn hold_peer(&self, hold: &str, key_hex: &str) {
+        {
+            let mut holds = lock(&self.peer_holds);
+            if !holds.contains_key(hold)
+                && (holds.values().any(|held| held == key_hex) || !self.is_explicit_peer(key_hex))
+            {
+                holds.insert(hold.to_owned(), key_hex.to_owned());
+            }
+        }
+        self.join_peer(key_hex, false);
+    }
+
+    /// `releasePeer`: the dial `hold` ended. The swarm leaves its peer when that dial named the
+    /// peer and no other dial still holds it, so a peer named elsewhere stays named.
+    pub fn release_peer(&self, hold: &str) {
+        let left = {
+            let mut holds = lock(&self.peer_holds);
+            holds
+                .remove(hold)
+                .filter(|key| !holds.values().any(|held| held == key))
+        };
+        if let Some(key_hex) = left {
+            self.leave_peer(&key_hex);
+        }
+    }
+
     pub fn has_lan_peer(&self, peer: &[u8; 32]) -> bool {
         self.connections()
             .iter()
@@ -3927,6 +3959,37 @@ mod tests {
             "the fallback of the new join dials when no LAN peer connected"
         );
         assert!(lock(&network.explicit_peers).contains_key(&peer));
+
+        close_within(&network).await;
+    }
+
+    /// A pairing dial's end leaves the peer only when pairing named it, and only with its last
+    /// dial: a peer that another part of the node joined stays named.
+    #[tokio::test]
+    async fn a_pairing_dial_leaves_only_the_peer_it_named() {
+        let (network, _storage, _blackhole) = open_blackholed().await;
+        let key = hex(&[56u8; 32]);
+
+        network.hold_peer("pair:join:1", &key);
+        network.hold_peer("pair:join:2", &key);
+        network.release_peer("pair:join:1");
+        assert!(
+            network.is_explicit_peer(&key),
+            "the dial beside it still holds the peer"
+        );
+        network.release_peer("pair:join:2");
+        assert!(
+            !network.is_explicit_peer(&key),
+            "the last dial's end leaves the peer"
+        );
+
+        network.join_peer(&key, false);
+        network.hold_peer("pair:join:3", &key);
+        network.release_peer("pair:join:3");
+        assert!(
+            network.is_explicit_peer(&key),
+            "a peer named elsewhere stays named"
+        );
 
         close_within(&network).await;
     }

@@ -304,6 +304,14 @@ start, the fallback folder when the drive is offline: it names no other folder.
   the app's check order (`servePairOnConn`). A `pairJoin` cut off by the HTTP suspend dropped its LAN hold, topic
   session and listener; it now runs on a task of its own once it holds them and releases them when it ends, as the
   app's promise does. Both engines run the same matrix (`test/pair-attempts.test.js`, `src/node/pair_matrix.rs`).
+- 2026-12-18: two more overlaps, in both engines. A TV accept whose handshake ended after a later accept had shown
+  its code replaced that session, closed its TV's channel and showed its own code; it did so also after the later
+  session had ended. App `30a8c5bff` numbers each accept when it starts, and a superseded handshake tells its TV
+  `replaced` and fails. A dial that joined its peer by key (a retry once the pairing connection closed, or a TV's
+  key) left the peer named when it ended, so the swarm kept dialing it after pairing. The dial now holds the join
+  under its own id and its end leaves the peer, unless another dial still holds it or another part of the node
+  named the peer first. The matrix gains `ASucceedsLateAfterBShows`, `ASucceedsLateAfterBFinishes` and a P3 check
+  on direct peer joins in every cell.
 - 2026-12-18: `JS_REF` is app `62c8dffbf` (app PR #919 head; after `08e8166b8` only app tests change). Its contract
   changes are the access link in the channel's order (`7eda75493`), `grantWriter` and the pairing grant in the writer
   order (`6de3668a1`) and overlapping pairing attempts kept apart (`f24351394`); the port has all three. `check.mjs`
