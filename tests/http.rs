@@ -115,6 +115,33 @@ struct Fake {
     /// One writer's role, which grants set and renames read and write back, when a scenario
     /// races them.
     roles: Option<Roles>,
+    /// Holds an unfollow or a revoke between its first and its last step, when a scenario
+    /// interrupts it there.
+    steps: Option<Steps>,
+}
+
+/// A node call that did its first step (an unfollow removed its record, a revoke took the
+/// writer out), waits for `go`, then does its last (close and purge, the device record).
+struct Steps {
+    entered: tokio::sync::Notify,
+    go: tokio::sync::Semaphore,
+    finished: tokio::sync::Notify,
+}
+
+impl Steps {
+    fn new() -> Self {
+        Self {
+            entered: tokio::sync::Notify::new(),
+            go: tokio::sync::Semaphore::new(0),
+            finished: tokio::sync::Notify::new(),
+        }
+    }
+
+    async fn run(&self) {
+        self.entered.notify_one();
+        drop(self.go.acquire().await);
+        self.finished.notify_one();
+    }
 }
 
 /// A writer's role that a grant sets once `grant_go` lets it, and a rename reads, then writes
@@ -166,6 +193,7 @@ impl Fake {
             clear_calls: std::sync::Mutex::new(Vec::new()),
             writer_order: WriterOrder::default(),
             roles: None,
+            steps: None,
         }
     }
 
@@ -216,6 +244,7 @@ impl Fake {
             clear_calls: std::sync::Mutex::new(Vec::new()),
             writer_order: WriterOrder::default(),
             roles: None,
+            steps: None,
         }
     }
 }
@@ -558,6 +587,9 @@ impl Node for Fake {
         Ok(source(PUBLIC, &alias))
     }
     async fn remove_source(&self, key: &str) -> Result<Removed, FakeError> {
+        if let Some(steps) = &self.steps {
+            steps.run().await;
+        }
         Ok(Removed {
             removed: key == PUBLIC,
         })
@@ -616,6 +648,9 @@ impl Node for Fake {
         })
     }
     async fn revoke_writer(&self, writer: &str, purge_entries: bool) -> Result<Revoke, FakeError> {
+        if let Some(steps) = &self.steps {
+            steps.run().await;
+        }
         Ok(Revoke {
             revoked: true,
             writer: writer.to_owned(),
@@ -1897,6 +1932,60 @@ async fn a_rename_sent_after_a_grant_keeps_the_role_it_granted() {
         "the rename granted back the role the grant took away"
     );
     server.close().await;
+}
+
+/// Sends `method path` to a node whose call holds between its steps, suspends the server once
+/// the first step ran, then lets the call go on. Returns whether the call reached its last step.
+async fn finishes_after_a_suspend(method: &'static str, path: String) -> bool {
+    let node = Arc::new(Fake {
+        steps: Some(Steps::new()),
+        ..Fake::new(STREAM)
+    });
+    let api = Api::with_node(Options::default(), node.clone());
+    let server = api
+        .bind("127.0.0.1:0".parse().unwrap())
+        .await
+        .expect("bind");
+    let addr = server.addr();
+    let steps = node.steps.as_ref().unwrap();
+    // The suspend cuts this request's connection: its answer is lost, not its work.
+    let asking =
+        tokio::spawn(async move { request(addr, method, &path, &[("host", HOST)], "").await });
+    tokio::time::timeout(Duration::from_secs(20), steps.entered.notified())
+        .await
+        .expect("the call starts");
+    server.suspend().await;
+    steps.go.add_permits(1);
+    let finished = tokio::time::timeout(Duration::from_secs(5), steps.finished.notified())
+        .await
+        .is_ok();
+    asking.abort();
+    server.close().await;
+    finished
+}
+
+/// An unfollow that removed its record when the app suspended still closes and purges the
+/// channel. A suspend that dropped it there lost the cleanup: the retry finds no record and
+/// answers `removed: false`.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unfollow_cut_off_by_a_suspend_still_closes_and_purges() {
+    assert!(
+        finishes_after_a_suspend("DELETE", format!("/v1/sources/{PUBLIC}")).await,
+        "the suspend stopped the unfollow after it removed the record"
+    );
+}
+
+/// A revoke cut off by a suspend still finishes, as the app's running call does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_revoke_cut_off_by_a_suspend_still_finishes() {
+    assert!(
+        finishes_after_a_suspend(
+            "DELETE",
+            format!("/v1/identity/writers/{}", "12".repeat(32))
+        )
+        .await,
+        "the suspend stopped the revoke halfway"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
