@@ -1352,11 +1352,13 @@ impl<N: Node> Api<N> {
                 let writer = text(&body, "writer");
                 let role = text_or(&body, "role", "writer");
                 let alias = text(&body, "alias");
-                let granted = value(
-                    node.grant_writer(&writer, &role, &alias)
-                        .await
-                        .map_err(node_error)?,
-                )?;
+                // In the order of the node's writer changes: a rename reads the role a grant
+                // changes and writes it back, so a grant beside it could be undone.
+                let mut turn = node.writer_turn();
+                turn.ready().await;
+                let granted = node.grant_writer(&writer, &role, &alias).await;
+                drop(turn);
+                let granted = value(granted.map_err(node_error)?)?;
                 broadcast(&self.sse, "update");
                 let identity = value(node.identity(false).await.map_err(node_error)?)?;
                 return Ok(Some(merge(granted, identity)));

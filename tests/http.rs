@@ -24,7 +24,7 @@ use peartube_native::mirror::sources::{
     OnSource, SearchReply, SearchSummary, SourceError, SourcePart,
 };
 use peartube_native::node::api::*;
-use peartube_native::node::{Node, PutSource};
+use peartube_native::node::{Node, PutSource, WriterOrder, WriterTurn};
 use peartube_native::protocol::Music;
 use serde::Deserialize;
 use serde_json::{Map, Number, Value, json};
@@ -110,6 +110,20 @@ struct Fake {
     library: Option<std::sync::Mutex<Vec<Entry>>>,
     /// Records every `clear_cache` selector, so dispatch can be asserted exactly.
     clear_calls: std::sync::Mutex<Vec<(Option<String>, Option<String>)>>,
+    /// The order of writer changes, as the node keeps it.
+    writer_order: WriterOrder,
+    /// One writer's role, which grants set and renames read and write back, when a scenario
+    /// races them.
+    roles: Option<Roles>,
+}
+
+/// A writer's role that a grant sets once `grant_go` lets it, and a rename reads, then writes
+/// back once `rename_go` lets it, as the channel's `renameWriter` grants the role it read.
+struct Roles {
+    role: std::sync::Mutex<String>,
+    grant_entered: tokio::sync::Notify,
+    grant_go: tokio::sync::Semaphore,
+    rename_go: tokio::sync::Semaphore,
 }
 
 /// The node's native swarm handle, which the API server never touches.
@@ -150,6 +164,8 @@ impl Fake {
             stream: stream.to_owned(),
             library: None,
             clear_calls: std::sync::Mutex::new(Vec::new()),
+            writer_order: WriterOrder::default(),
+            roles: None,
         }
     }
 
@@ -198,6 +214,8 @@ impl Fake {
             stream: stream.to_owned(),
             library: Some(std::sync::Mutex::new(rows)),
             clear_calls: std::sync::Mutex::new(Vec::new()),
+            writer_order: WriterOrder::default(),
+            roles: None,
         }
     }
 }
@@ -584,6 +602,11 @@ impl Node for Fake {
         role: &str,
         alias: &str,
     ) -> Result<Grant, FakeError> {
+        if let Some(roles) = &self.roles {
+            roles.grant_entered.notify_one();
+            drop(roles.grant_go.acquire().await);
+            *roles.role.lock().unwrap() = role.to_owned();
+        }
         Ok(Grant {
             granted: true,
             writer: writer.to_owned(),
@@ -611,7 +634,15 @@ impl Node for Fake {
             writer: None,
         })
     }
+    fn writer_turn(&self) -> WriterTurn {
+        self.writer_order.turn()
+    }
     async fn rename_writer(&self, writer: &str, name: &str) -> Result<Rename, FakeError> {
+        if let Some(roles) = &self.roles {
+            let role = roles.role.lock().unwrap().clone();
+            drop(roles.rename_go.acquire().await);
+            *roles.role.lock().unwrap() = role;
+        }
         Ok(Rename {
             renamed: true,
             writer: writer.to_owned(),
@@ -1807,6 +1838,64 @@ async fn identity_endpoints_never_reveal_mnemonic_and_support_generate_phrase_an
     assert_eq!(recovered["claimed"], true);
     assert!(recovered.get("mnemonic").is_none());
 
+    server.close().await;
+}
+
+/// A rename sent while a grant of the same writer is still landing reads the role after it.
+/// Outside the writer order, the rename read the owner role before a grant downgraded it and
+/// granted it back after, so the downgrade was lost.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rename_sent_after_a_grant_keeps_the_role_it_granted() {
+    let node = Arc::new(Fake {
+        roles: Some(Roles {
+            role: std::sync::Mutex::new("owner".to_owned()),
+            grant_entered: tokio::sync::Notify::new(),
+            grant_go: tokio::sync::Semaphore::new(0),
+            rename_go: tokio::sync::Semaphore::new(0),
+        }),
+        ..Fake::new(STREAM)
+    });
+    let api = Api::with_node(Options::default(), node.clone());
+    let server = api
+        .bind("127.0.0.1:0".parse().unwrap())
+        .await
+        .expect("bind");
+    let addr = server.addr();
+    let roles = node.roles.as_ref().unwrap();
+    let writer = "12".repeat(32);
+    let granting = {
+        let body = json!({ "writer": writer, "role": "writer", "alias": "Phone" }).to_string();
+        tokio::spawn(async move {
+            request(
+                addr,
+                "POST",
+                "/v1/identity/writers",
+                &[("host", HOST)],
+                &body,
+            )
+            .await
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(20), roles.grant_entered.notified())
+        .await
+        .expect("the grant lands");
+    let renaming = {
+        let path = format!("/v1/identity/writers/{writer}");
+        tokio::spawn(async move {
+            request(addr, "PATCH", &path, &[("host", HOST)], r#"{"name":"TV"}"#).await
+        })
+    };
+    // A rename that does not wait reads the role here.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    roles.grant_go.add_permits(1);
+    assert_eq!(granting.await.unwrap().0, 200, "the grant");
+    roles.rename_go.add_permits(1);
+    assert_eq!(renaming.await.unwrap().0, 200, "the rename");
+    assert_eq!(
+        *roles.role.lock().unwrap(),
+        "writer",
+        "the rename granted back the role the grant took away"
+    );
     server.close().await;
 }
 
