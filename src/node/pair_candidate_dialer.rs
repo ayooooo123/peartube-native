@@ -192,9 +192,14 @@ impl CandidateDialer {
         }));
     }
 
-    /// The TV ended the session with a `result` event.
-    fn on_remote_result(&self, res: PairCandidateResult) {
-        let Some(acc) = lock(&self.state).accepting.take() else {
+    /// The TV ended the session with a `result` event on `channel`. Only the session of that
+    /// channel ends: a dial still in its handshake, or one another accept replaced, ended the
+    /// session that waits for approval.
+    fn on_remote_result(&self, channel: u64, res: PairCandidateResult) {
+        let taken = lock(&self.state)
+            .accepting
+            .take_if(|acc| acc.ctrl.id() == channel);
+        let Some(acc) = taken else {
             return;
         };
         let reason = if res.reason.is_empty() {
@@ -215,10 +220,11 @@ impl CandidateDialer {
         self.hooks.notify();
     }
 
-    fn on_close(&self, conn_id: u64) {
+    /// `channel` closed: the session on it ends, and no other one on the same connection.
+    fn on_close(&self, channel: u64) {
         let taken = lock(&self.state)
             .accepting
-            .take_if(|acc| acc.conn.id() == conn_id);
+            .take_if(|acc| acc.ctrl.id() == channel);
         let Some(acc) = taken else {
             return;
         };
@@ -268,21 +274,20 @@ impl CandidateDialer {
         }
     }
 
-    fn handlers(&self, conn: &ConnectionHandle) -> ControlHandlers {
-        let conn_id = conn.id();
+    fn handlers(&self) -> ControlHandlers {
         let on_event: EventHandler = {
             let weak = self.weak.clone();
-            Arc::new(move |_op, body, _control| {
+            Arc::new(move |_op, body, control: Control| {
                 if let (Some(dialer), Body::PairCandidateResult(res)) = (weak.upgrade(), body) {
-                    dialer.on_remote_result(res);
+                    dialer.on_remote_result(control.id(), res);
                 }
             })
         };
         let on_close: OpenHandler = {
             let weak = self.weak.clone();
-            Arc::new(move |_control| {
+            Arc::new(move |control: Control| {
                 if let Some(dialer) = weak.upgrade() {
-                    dialer.on_close(conn_id);
+                    dialer.on_close(control.id());
                 }
             })
         };
@@ -456,7 +461,7 @@ impl CandidateDialer {
                 || self.ctx.closing(),
                 dial,
                 &mut skip,
-                |conn| self.handlers(conn),
+                |_| self.handlers(),
             )
             .await?;
             let Some(tv_pub) = crate::traffic::Connection::remote_public_key(&conn) else {
