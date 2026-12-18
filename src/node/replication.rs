@@ -650,11 +650,18 @@ impl ScopedReplication {
 
     /// `attachSecondaryStore`: replicates an isolated Corestore (Account Sync) over a connection
     /// this manager already serves, and `add_wakeup_stream` registers the connection with the
-    /// store's wakeup swarm `wakeup`. `Corestore::replicate` and the wakeup each pair their
-    /// protocol for every id, which would take every later `hypercore/alpha` and `wakeup` open
-    /// on the connection away from this manager, so both routers pair again afterwards and hand
-    /// on the opens only the secondary store answers. Returns `false` for a connection this
-    /// manager does not serve.
+    /// store's wakeup swarm `wakeup`. The wakeup pairs its protocol for every id, which would
+    /// take every later `wakeup` open on the connection away from this manager, so the router
+    /// pairs again afterwards and hands on the opens only the secondary store answers.
+    ///
+    /// The store is not given the connection with `Corestore::replicate`, which pairs
+    /// `hypercore/alpha` for every id too. JS pairs both and takes the protocol back in the same
+    /// tick, but here the mux reader runs on another thread: a remote open landing between the
+    /// two pairs reached the secondary store, which rejected a channel core it does not hold,
+    /// and the remote never opened that core again on the connection. So this manager's pairer
+    /// stays the only one: the store's open cores, and those it opens later, go out on the
+    /// connection, and remote opens of its stored cores reach `serve_secondary_open`. Returns
+    /// `false` for a connection this manager does not serve.
     pub fn attach_secondary_store(
         self: &Arc<Self>,
         mux: &Mux,
@@ -682,9 +689,27 @@ impl ScopedReplication {
                 });
             }
         }
-        store.replicate(mux);
+        let mut opened = store.watch();
+        for core in store.open_cores() {
+            core.replicate(mux);
+        }
+        let task_mux = mux.clone();
+        let handle = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    core = opened.recv() => match core {
+                        Some(core) => core.replicate(&task_mux),
+                        None => break,
+                    },
+                    () = task_mux.closed() => break,
+                }
+            }
+        });
+        match lock(&self.state).conns.get_mut(&conn_id) {
+            Some(conn) if !conn.closed => conn.tasks.push(handle),
+            _ => handle.abort(),
+        }
         add_wakeup_stream(mux);
-        self.install_alpha_pairer(conn_id, mux);
         self.install_wakeup_router(conn_id, mux);
         true
     }
@@ -973,8 +998,11 @@ impl ScopedReplication {
         });
         let mut st = lock(&self.state);
         if let Some(conn) = st.conns.get_mut(&conn_id) {
+            // The previous router stops by itself once it has answered the opens already handed
+            // to it: aborting it would drop them, and a dropped request rejects the remote's open.
             if let Some(prev) = conn.wakeup_router.replace(handle) {
-                prev.abort();
+                conn.tasks.retain(|task| !task.is_finished());
+                conn.tasks.push(prev);
             }
         } else {
             handle.abort();
@@ -1553,6 +1581,61 @@ mod tests {
             );
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
+        replication.close();
+    }
+
+    /// A remote open of a channel core that lands while Account Sync attaches its store still
+    /// reaches the channel. Before, the account store paired `hypercore/alpha` for every id
+    /// until this manager paired again, and rejected an open in between for a core it does not
+    /// hold, so the remote never got the channel over that connection.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_channel_open_while_an_account_store_attaches_still_reaches_the_channel() {
+        let main_dir = tempfile::tempdir().expect("tempdir");
+        let main = Corestore::open(main_dir.path()).expect("main corestore");
+        let replication = ScopedReplication::new(main.clone(), Arc::new(AtomicBool::new(false)));
+        let channel = main
+            .get(StoreGetOptions::name("channel"))
+            .await
+            .expect("channel core");
+        channel.append(&[b"catalog"]).await.expect("append catalog");
+        replication.register_core(channel.core(), "channel:ab");
+
+        let account_dir = tempfile::tempdir().expect("tempdir");
+        let account = Corestore::open(account_dir.path()).expect("account corestore");
+        let account_wakeup = Arc::new(WakeupSwarm::new(|_, _| {}));
+
+        let (local, remote) = handshaken_mux_pair();
+        replication.replicate_conn(&local, &[]);
+        local.ready();
+        remote.ready();
+        let remote_dir = tempfile::tempdir().expect("tempdir");
+        let remote_store = Corestore::open(remote_dir.path()).expect("remote corestore");
+        let remote_channel = remote_store
+            .get(StoreGetOptions::key(*channel.key()))
+            .await
+            .expect("remote channel core");
+
+        let runtime = tokio::runtime::Handle::current();
+        let mut answered = false;
+        assert!(
+            replication.attach_secondary_store(&local, &account, &account_wakeup, |mux| {
+                account_wakeup.add_stream(mux);
+                // The remote opens the channel core in the middle of the attach.
+                remote_channel.core().replicate(&remote);
+                let block = tokio::task::block_in_place(|| {
+                    runtime.block_on(tokio::time::timeout(
+                        std::time::Duration::from_secs(2),
+                        remote_channel.get(0, hypercore::GetOptions::default()),
+                    ))
+                });
+                answered = matches!(block, Ok(Ok(Some(_))));
+            })
+        );
+        assert!(
+            answered,
+            "the channel core opened during the attach replicates"
+        );
+        assert_eq!(first_block(&remote_channel).await, b"catalog");
         replication.close();
     }
 }
