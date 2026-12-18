@@ -246,7 +246,10 @@ async fn ended(join: Join) -> Result<PairJoinResult, String> {
 /// Denies the request `inviter` holds, if any.
 fn deny(inviter: &Peer) {
     if let Some(request) = inviter.pairing().status().pending_request {
-        let _ = inviter.pairing().deny(&request.request_id, "denied");
+        inviter
+            .pairing()
+            .deny(&request.request_id, "denied")
+            .expect("deny the request the inviter holds");
     }
 }
 
@@ -424,7 +427,12 @@ async fn run_join_cell(cell: Cell) -> Findings {
 
     deny(&inviter_a);
     if let Some(join) = join_a.take() {
-        let _ = ended(join).await;
+        let a_end = ended(join).await;
+        found.check(
+            "P1",
+            a_end.is_err(),
+            format!("A did not end on the deny: {a_end:?}"),
+        );
     }
     deny(&inviter_b);
     let b_end = ended(join_b).await;
