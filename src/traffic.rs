@@ -15,7 +15,7 @@ use serde::Serialize;
 
 pub const BUSY_PROTOCOL: &str = "peartube/bulk-busy";
 /// The app ticks every 250 ms; kept so pacing decisions match it. The timer
-/// only runs while connections are attached.
+/// also tracks local playback and expires the hold after the last peer leaves.
 pub const TICK_MS: u64 = 250;
 /// While viewers stream, paused bulk connections get turns; each still gets a turn within
 /// `TURN_MS`, inside Protomux's 10 s timeout, so a tick resumes the number due within it.
@@ -130,14 +130,12 @@ struct Shared {
     upload_mbps: f64,
     bulk_bytes_per_tick: f64,
     private_routing: bool,
-    auto_tick: bool,
     clock: Arc<dyn Clock>,
     http_viewing: Option<ViewingHook>,
     mark_bulk_peer: Option<BulkPeerHook>,
     is_source_peer: Option<SourcePeerHook>,
     state: Mutex<State>,
     closed: AtomicBool,
-    ticking: AtomicBool,
 }
 
 /// Upload sharing for one relay node. Cheap to clone.
@@ -153,12 +151,11 @@ impl TrafficGate {
         } else {
             0.0
         };
-        TrafficGate {
+        let gate = TrafficGate {
             shared: Arc::new(Shared {
                 upload_mbps: opts.upload_mbps,
                 bulk_bytes_per_tick,
                 private_routing: opts.private_routing,
-                auto_tick: opts.auto_tick,
                 clock: opts.clock,
                 http_viewing: opts.http_viewing,
                 mark_bulk_peer: opts.mark_bulk_peer,
@@ -168,9 +165,23 @@ impl TrafficGate {
                     ..State::default()
                 }),
                 closed: AtomicBool::new(false),
-                ticking: AtomicBool::new(false),
             }),
+        };
+        if opts.auto_tick {
+            let weak = Arc::downgrade(&gate.shared);
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(TICK_MS)).await;
+                    let Some(shared) = weak.upgrade() else { break };
+                    let gate = TrafficGate { shared };
+                    if gate.closed() {
+                        break;
+                    }
+                    gate.tick();
+                }
+            });
         }
+        gate
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -211,7 +222,6 @@ impl TrafficGate {
                 }
             });
         }
-        self.ensure_timer();
     }
 
     fn attach_busy(&self, conn: &Arc<dyn Connection>, mux: &Mux) {
@@ -274,33 +284,6 @@ impl TrafficGate {
 
     fn on_busy_close(&self, id: u64) {
         self.lock().busy.remove(&id);
-    }
-
-    fn ensure_timer(&self) {
-        if !self.shared.auto_tick {
-            return;
-        }
-        if self.shared.ticking.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        let gate = self.clone();
-        tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(Duration::from_millis(TICK_MS)).await;
-                if gate.closed() {
-                    break;
-                }
-                gate.tick();
-                if gate.live_connections() == 0 {
-                    break;
-                }
-            }
-            gate.shared.ticking.store(false, Ordering::Release);
-        });
-    }
-
-    fn live_connections(&self) -> usize {
-        self.lock().conns.len()
     }
 
     /// Keeps bulk peers (HiveRelays and replica relays) off viewers' upload.
@@ -402,6 +385,9 @@ impl TrafficGate {
         }
         let hooks = {
             let mut st = self.lock();
+            if self.closed() {
+                return;
+            }
             tick_state(&self.shared, &mut st)
         };
         for hook in hooks {

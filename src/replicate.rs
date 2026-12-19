@@ -148,33 +148,44 @@ impl Replicator {
         crate::cast::disk::free_disk_bytes_or_unbounded(&self.0.storage)
     }
 
-    /// One pacer for all of replication: greedy backfill leaves seeders and this disk room for viewers.
-    /// Books `bytes` and returns when they may start.
-    fn pace_slot(&self, bytes: u64) -> Instant {
+    /// Only an opening window charges the shared pacer. A plan waiting its turn owns no credit.
+    fn try_open(&self, core: &Arc<Session>, plan: &Planned) -> Option<Window> {
         let mbps = self
             .0
             .config
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .mbps;
-        let now = Instant::now();
-        if mbps <= 0.0 || bytes == 0 {
-            return now;
+        let mut charge = None;
+        if mbps > 0.0 && plan.missing > 0 {
+            let mut at = self.0.pace_at.lock().unwrap_or_else(|e| e.into_inner());
+            let now = Instant::now();
+            if *at > now {
+                return None;
+            }
+            let block_secs = plan.avg as f64 / (mbps * 125_000.0);
+            if let Some(until) = Duration::try_from_secs_f64(plan.missing as f64 * block_secs)
+                .ok()
+                .and_then(|span| now.checked_add(span))
+            {
+                *at = until;
+                charge = Some(Charge {
+                    owner: self.clone(),
+                    core: core.clone(),
+                    until,
+                    block_secs,
+                    missing: plan.missing,
+                });
+            }
         }
-        let mut at = self
-            .0
-            .pace_at
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let start = (*at).max(now);
-        // A cap so small that its wait overflows a Duration books nothing more.
-        if let Some(next) = Duration::try_from_secs_f64(bytes as f64 / (mbps * 125_000.0))
-            .ok()
-            .and_then(|span| start.checked_add(span))
-        {
-            *at = next;
-        }
-        start
+        let download = core.download(plan.start, Some(plan.stop), true);
+        Some(Window {
+            start: plan.start,
+            end: plan.stop,
+            opened: Instant::now(),
+            charge,
+            task: tokio::spawn(async move { download.await.unwrap_or(false) }),
+        })
     }
 
     /// Backfill stands down while this relay serves viewers (its disk and uplink are theirs) or a
@@ -491,8 +502,11 @@ impl Replicator {
                     planned = self.plan_window(core, window_now.end, end, window, avg);
                     continue;
                 }
-                if let Some(due) = planned.take_if(|p| p.at <= Instant::now()) {
-                    next = Some(start_window(core, due));
+                if let Some(plan) = &planned {
+                    next = self.try_open(core, plan);
+                    if next.is_some() {
+                        planned = None;
+                    }
                 }
                 let have = slice.held(core);
                 if have > last {
@@ -547,7 +561,7 @@ impl Replicator {
         }
     }
 
-    /// Books the window `[start, start + window)` of a slice with the pacer.
+    /// Plan the next range without debiting other workers.
     fn plan_window(
         &self,
         core: &Arc<Session>,
@@ -564,15 +578,21 @@ impl Replicator {
         Some(Planned {
             start,
             stop,
-            at: self.pace_slot(missing * avg),
+            missing,
+            avg,
         })
     }
 
-    /// Opens a booked window once its pacer slot comes, unless replication was switched off first.
     async fn open_planned(&self, core: &Arc<Session>, planned: Planned) -> Option<Window> {
-        tokio::time::sleep_until(planned.at.into()).await;
-        self.wait_while_viewers_busy().await;
-        self.running().then(|| start_window(core, planned))
+        while self.running() {
+            if !self.viewers_busy()
+                && let Some(window) = self.try_open(core, &planned)
+            {
+                return Some(window);
+            }
+            tokio::time::sleep(POLL).await;
+        }
+        None
     }
 
     async fn open_window(
@@ -679,30 +699,48 @@ struct Window {
     end: u64,
     /// The stall clock starts here at the earliest: a pacer wait is not the source's silence.
     opened: Instant,
+    charge: Option<Charge>,
     task: tokio::task::JoinHandle<bool>,
 }
 
-/// A window booked with the pacer that has not opened yet.
 struct Planned {
     start: u64,
     stop: u64,
-    at: Instant,
+    missing: u64,
+    avg: u64,
 }
 
-fn start_window(core: &Arc<Session>, planned: Planned) -> Window {
-    let download = core.download(planned.start, Some(planned.stop), true);
-    Window {
-        start: planned.start,
-        end: planned.stop,
-        opened: Instant::now(),
-        task: tokio::spawn(async move { download.await.unwrap_or(false) }),
-    }
+struct Charge {
+    owner: Replicator,
+    core: Arc<Session>,
+    until: Instant,
+    block_secs: f64,
+    missing: u64,
 }
 
 impl Drop for Window {
     /// `range.destroy()`: an abandoned window stops requesting its blocks.
     fn drop(&mut self) {
         self.task.abort();
+        let Some(charge) = &self.charge else { return };
+        if charge.until <= Instant::now() {
+            return;
+        }
+        let left = (self.end - self.start)
+            .saturating_sub(charge.core.count_local(self.start, self.end))
+            .min(charge.missing);
+        let mut at = charge
+            .owner
+            .0
+            .pace_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // A later worker may already have spent the next slot. Never refund its charge.
+        if *at == charge.until
+            && let Ok(refund) = Duration::try_from_secs_f64(left as f64 * charge.block_secs)
+        {
+            *at -= refund;
+        }
     }
 }
 
