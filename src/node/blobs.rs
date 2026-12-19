@@ -538,6 +538,9 @@ struct Slot {
 struct CoreEntry {
     session: Arc<Session>,
     seq: u64,
+    /// Which opening of this core the session is: set once at insert, never by an LRU touch. Only the open
+    /// session's generation may own the core's block counter.
+    generation: u64,
 }
 
 #[derive(Default)]
@@ -577,24 +580,41 @@ struct HttpOwned {
     generation: u64,
 }
 
-#[derive(Default)]
 struct BlockCounter {
     blocks: AtomicU64,
     slices: Mutex<HashMap<(u64, u64), u64>>,
-    /// The session whose events the count follows. JS keys its counters by core object, so a
-    /// blob core evicted and opened again starts a fresh count; here the count outlives the
-    /// session, and must move to the new one or every later download goes uncounted.
-    session: Mutex<Weak<Session>>,
+    /// The generation of the open session whose listener counts, 0 for none. JS keys its counters
+    /// by core object, so a blob core evicted and opened again starts a fresh count; here the
+    /// count outlives the session, so ownership moves to each new opening and only to it: a
+    /// stale or closed session never takes it back. Changed only under the `cores` lock.
+    owner: tokio::sync::watch::Sender<u64>,
+    /// Listener tasks running for this counter: one while the core is open, none once closed.
+    listeners: AtomicU64,
+}
+
+impl Default for BlockCounter {
+    fn default() -> Self {
+        Self {
+            blocks: AtomicU64::new(0),
+            slices: Mutex::new(HashMap::new()),
+            owner: tokio::sync::watch::Sender::new(0),
+            listeners: AtomicU64::new(0),
+        }
+    }
+}
+
+/// Counts a running listener task for as long as the task lives.
+struct ListenerGuard(Arc<BlockCounter>);
+
+impl Drop for ListenerGuard {
+    fn drop(&mut self) {
+        self.0.listeners.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl BlockCounter {
     fn blocks(&self) -> u64 {
         self.blocks.load(Ordering::Relaxed)
-    }
-    fn follows(&self, session: &Arc<Session>) -> bool {
-        lock(&self.session)
-            .upgrade()
-            .is_some_and(|s| Arc::ptr_eq(&s, session))
     }
     fn remember(&self, tag: (u64, u64), blocks: u64) {
         let mut slices = lock(&self.slices);
@@ -796,11 +816,20 @@ where
             .collect();
         for session in slot_sessions {
             let key = *session.key();
+            {
+                let mut cores = lock(&blobs.inner.cores);
+                cores.next_seq += 1;
+                let seq = cores.next_seq;
+                cores.map.insert(
+                    key,
+                    CoreEntry {
+                        session: session.clone(),
+                        seq,
+                        generation: seq,
+                    },
+                );
+            }
             blobs.ensure_block_counter(&session).await;
-            let mut cores = lock(&blobs.inner.cores);
-            cores.next_seq += 1;
-            let seq = cores.next_seq;
-            cores.map.insert(key, CoreEntry { session, seq });
         }
         blobs.load_lru();
         blobs.load_kept();
@@ -2272,45 +2301,65 @@ where
         Ok(self.inner.store.get(opts).await?)
     }
 
-    /// The per-core local block counter, with its download/append listener running on this
-    /// session. A core opened again after eviction is counted afresh from disk.
+    /// The per-core local block counter, with its download/append listener running on the
+    /// core's open session. A core opened again after eviction is counted afresh from disk.
+    ///
+    /// Any session may ask for the counter, but only the one in the open-core map takes it over,
+    /// checked by generation under the `cores` lock: a session from an older snapshot, a closed
+    /// one or one that lost an open race gets the counter as it is and changes nothing.
     async fn ensure_block_counter(&self, session: &Arc<Session>) -> Arc<BlockCounter> {
         let key = *session.key();
-        let counter = {
-            let mut map = lock(&self.inner.block_counts);
-            let counter = map.entry(key).or_default().clone();
-            let mut follows = lock(&counter.session);
-            if follows.upgrade().is_some_and(|s| Arc::ptr_eq(&s, session)) {
-                drop(follows);
+        let (counter, generation, mut events, mut owner) = {
+            let cores = lock(&self.inner.cores);
+            let counter = lock(&self.inner.block_counts)
+                .entry(key)
+                .or_default()
+                .clone();
+            let Some(generation) = cores
+                .map
+                .get(&key)
+                .filter(|e| Arc::ptr_eq(&e.session, session) && !session.is_closed())
+                .map(|e| e.generation)
+            else {
+                return counter;
+            };
+            if *counter.owner.borrow() == generation {
                 return counter;
             }
-            *follows = Arc::downgrade(session);
-            drop(follows);
-            counter
+            // Subscribe before the task runs: a close that lands first still reaches it as `Close`.
+            let events = session.events();
+            counter.owner.send_replace(generation);
+            let owner = counter.owner.subscribe();
+            counter.listeners.fetch_add(1, Ordering::AcqRel);
+            (counter, generation, events, owner)
         };
-        counter
-            .blocks
-            .store(session.count_local(0, session.length()), Ordering::Relaxed);
-        lock(&counter.slices).clear();
-        // Subscribe here, not in the task: an eviction that closes this session before the task first runs
-        // must still reach it as `Close`, or the task would wait forever holding the session.
-        let mut events = session.events();
-        if session.is_closed() {
-            return counter;
+        let guard = ListenerGuard(counter.clone());
+        let blocks = session.count_local(0, session.length());
+        if *counter.owner.borrow() == generation {
+            counter.blocks.store(blocks, Ordering::Relaxed);
+            lock(&counter.slices).clear();
         }
         let inner = self.inner.clone();
         let listener = session.clone();
-        let shared = counter.clone();
         tokio::spawn(async move {
-            let counter = shared;
+            let counter = guard.0.clone();
+            let _guard = guard;
             loop {
-                let event = match events.recv().await {
-                    Ok(event) => event,
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                let event = tokio::select! {
+                    event = events.recv() => match event {
+                        Ok(event) => event,
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    },
+                    // A newer opening of this core took the count over, or the core was closed.
+                    changed = owner.changed() => {
+                        if changed.is_err() || *owner.borrow() != generation {
+                            break;
+                        }
+                        continue;
+                    }
                 };
-                // A newer session of this core took the count over; its listener counts now.
-                if !counter.follows(&listener) {
+                if *counter.owner.borrow() != generation {
                     break;
                 }
                 match event {
@@ -2421,6 +2470,15 @@ where
             lock(&counter.slices).clear();
             counter.blocks.store(blocks, Ordering::Relaxed);
         }
+    }
+
+    /// Asks for a core's block count with a session the caller already holds, as `status()` does
+    /// with the sessions of its snapshot of the open cores. Tests hand it a session that has since
+    /// been evicted, to replay a snapshot that went stale.
+    #[doc(hidden)]
+    pub async fn local_blocks_with(&self, session: &Arc<Session>) -> u64 {
+        self.ensure_block_counter(session).await;
+        self.local_blocks(session.key())
     }
 
     /// The local block count for a core, as last observed.
@@ -2556,17 +2614,11 @@ where
     pub async fn blob_core(&self, key: &[u8; 32]) -> Result<Arc<Session>, BlobsError> {
         let existing = {
             let mut cores = lock(&self.inner.cores);
-            cores.map.remove(key).map(|entry| {
-                cores.next_seq += 1;
-                let seq = cores.next_seq;
-                cores.map.insert(
-                    *key,
-                    CoreEntry {
-                        session: entry.session.clone(),
-                        seq,
-                    },
-                );
-                entry.session
+            cores.next_seq += 1;
+            let seq = cores.next_seq;
+            cores.map.get_mut(key).map(|entry| {
+                entry.seq = seq;
+                entry.session.clone()
             })
         };
         let session = match existing {
@@ -2605,6 +2657,7 @@ where
                         CoreEntry {
                             session: session.clone(),
                             seq,
+                            generation: seq,
                         },
                     );
                     session
@@ -2663,10 +2716,27 @@ where
             }
         }
         for key in victims {
-            let closed = lock(&self.inner.cores).map.remove(&key);
-            if let Some(entry) = closed {
-                entry.session.close();
+            self.close_open_core(&key);
+        }
+    }
+
+    /// Takes a core out of the open-core map and closes its session. Its counter's listener stops
+    /// now, unless a newer opening already owns the counter.
+    fn close_open_core(&self, key: &[u8; 32]) {
+        let closed = {
+            let mut cores = lock(&self.inner.cores);
+            let closed = cores.map.remove(key);
+            if let Some(entry) = &closed
+                && let Some(counter) = lock(&self.inner.block_counts).get(key)
+            {
+                counter
+                    .owner
+                    .send_if_modified(|g| std::mem::replace(g, 0) == entry.generation);
             }
+            closed
+        };
+        if let Some(entry) = closed {
+            entry.session.close();
         }
     }
 
@@ -2900,10 +2970,7 @@ where
             self.forget_warm(&key);
             self.inner.swarm.leave(key);
             self.drop_owned(&key);
-            let open = lock(&self.inner.cores).map.remove(&key);
-            if let Some(entry) = open {
-                entry.session.close();
-            }
+            self.close_open_core(&key);
             let victim = self.open_key(key, true).await?;
             let dp = victim.core().storage().data_pointer();
             let len = victim.length();
@@ -3156,10 +3223,7 @@ where
         }
         let is_slot = self.inner.slot_set.contains(key);
         if !is_slot {
-            let open = lock(&self.inner.cores).map.remove(key);
-            if let Some(entry) = open {
-                entry.session.close();
-            }
+            self.close_open_core(key);
             // Pre-check storage metadata so stale keys never create ghost cores on disk.
             let disc = self.blob_disc(key);
             let info_opts = InfoOptions {
@@ -3665,10 +3729,7 @@ where
         }
         let is_slot = self.inner.slot_set.contains(&blobs);
         if !is_slot {
-            let open = lock(&self.inner.cores).map.remove(&blobs);
-            if let Some(open) = open {
-                open.session.close();
-            }
+            self.close_open_core(&blobs);
             let disc = self.blob_disc(&blobs);
             let info_opts = InfoOptions {
                 auth: false,

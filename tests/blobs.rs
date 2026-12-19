@@ -2102,57 +2102,64 @@ async fn a_busy_claim_counts_only_from_a_peer_that_served_blocks() {
 /// A blob core evicted and opened again keeps counting what it downloads. The relay's Kept total
 /// and every entry's `cachedBytes` read this count, and a replica relay cycles far more blob cores
 /// than stay open: a count stuck on the first session left terabytes on disk reported as absent.
-#[tokio::test]
-async fn a_reopened_blob_core_counts_its_downloads() {
-    let h = harness([0x81; 32], [0x82; 32], 1).await;
-    let writer_dir = tempfile::tempdir().unwrap();
-    let writer_store = Corestore::open(writer_dir.path()).unwrap();
-    let writer = writer_store
+/// A film of 4 KiB blocks in a store of its own, for a relay to download from.
+async fn film_writer(blocks: usize) -> (tempfile::TempDir, Corestore, hypercore::Session) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Corestore::open(dir.path()).unwrap();
+    let writer = store
         .get(StoreGetOptions::name("film"))
         .await
         .expect("writer core");
     writer
-        .append(&[data(4096), data(4096), data(4096), data(4096)])
+        .append(&vec![data(4096); blocks][..])
         .await
         .expect("append");
+    (dir, store, writer)
+}
+
+async fn fetch(writer: &hypercore::Session, viewer: &hypercore::Session, blocks: &[u64]) {
+    let ((ar, aw), (br, bw)) = protomux::memory::duplex(64);
+    let info = |is_initiator| protomux::StreamInfo {
+        is_initiator,
+        handshake_hash: Some([7u8; 64]),
+        remote_public_key: None,
+    };
+    let ma = protomux::Mux::new(ar, aw, info(true));
+    let mb = protomux::Mux::new(br, bw, info(false));
+    writer.core().replicate(&ma);
+    viewer.core().replicate(&mb);
+    for &index in blocks {
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            viewer.get(index, GetOptions::default()),
+        )
+        .await
+        .expect("download")
+        .expect("download ok")
+        .expect("block");
+    }
+    ma.destroy();
+    mb.destroy();
+}
+
+async fn counted(h: &Harness, key: &[u8; 32], blocks: u64) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while h.blobs.local_blocks(key) != blocks {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "counted {} of {blocks} local blocks",
+            h.blobs.local_blocks(key)
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_reopened_blob_core_counts_its_downloads() {
+    let h = harness([0x81; 32], [0x82; 32], 1).await;
+    let (_dir, _store, writer) = film_writer(4).await;
     let key = *writer.key();
     let byte_length = writer.byte_length();
-
-    async fn fetch(writer: &hypercore::Session, viewer: &hypercore::Session, blocks: &[u64]) {
-        let ((ar, aw), (br, bw)) = protomux::memory::duplex(64);
-        let info = |is_initiator| protomux::StreamInfo {
-            is_initiator,
-            handshake_hash: Some([7u8; 64]),
-            remote_public_key: None,
-        };
-        let ma = protomux::Mux::new(ar, aw, info(true));
-        let mb = protomux::Mux::new(br, bw, info(false));
-        writer.core().replicate(&ma);
-        viewer.core().replicate(&mb);
-        for &index in blocks {
-            tokio::time::timeout(
-                Duration::from_secs(10),
-                viewer.get(index, GetOptions::default()),
-            )
-            .await
-            .expect("download")
-            .expect("download ok")
-            .expect("block");
-        }
-        ma.destroy();
-        mb.destroy();
-    }
-    async fn counted(h: &Harness, key: &[u8; 32], blocks: u64) {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while h.blobs.local_blocks(key) != blocks {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "counted {} of {blocks} local blocks",
-                h.blobs.local_blocks(key)
-            );
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    }
 
     let first = h.blobs.blob_core(&key).await.expect("viewer core");
     fetch(&writer, &first, &[0]).await;
@@ -2199,6 +2206,170 @@ async fn concurrent_reopens_share_one_session_that_eviction_closes() {
             "a listener still holds the evicted session"
         );
         tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_stale_status_snapshot_does_not_stop_the_count() {
+    let h = harness([0x89; 32], [0x8a; 32], 1).await;
+    let (_dir, _store, writer) = film_writer(4).await;
+    let key = *writer.key();
+    let first = h.blobs.blob_core(&key).await.expect("core");
+    fetch(&writer, &first, &[0]).await;
+    counted(&h, &key, 1).await;
+    for n in 0..24u8 {
+        h.blobs.blob_core(&[n; 32]).await.expect("other core");
+    }
+    assert!(first.is_closed(), "the core was evicted");
+    let again = h.blobs.blob_core(&key).await.expect("reopened core");
+
+    // A status snapshot taken before the eviction reaches the counter only now, with the evicted session.
+    h.blobs.local_blocks_with(&first).await;
+    fetch(&writer, &again, &[1, 2, 3]).await;
+    counted(&h, &key, 4).await;
+}
+
+/// What is wrong now, if anything. Every session the test was handed is gone, or open and held
+/// by the open-core map and exactly one counter listener; and every open core's count is what
+/// its disk holds. Status snapshots the test keeps are not counted as holders.
+fn counter_fault(
+    h: &Harness,
+    seen: &[std::sync::Weak<hypercore::Session>],
+    snapshots: &[Arc<hypercore::Session>],
+) -> Option<String> {
+    for weak in seen {
+        let Some(session) = weak.upgrade() else {
+            continue;
+        };
+        let in_snapshots = snapshots
+            .iter()
+            .filter(|s| Arc::ptr_eq(s, &session))
+            .count();
+        // This upgrade is one of the references.
+        let held = Arc::strong_count(&session) - 1 - in_snapshots;
+        if session.is_closed() {
+            if held > 0 {
+                return Some(format!(
+                    "a closed session is still held by {held} listener(s)"
+                ));
+            }
+            continue;
+        }
+        if held != 2 {
+            return Some(format!(
+                "an open session is held {held} times, want the map and one listener"
+            ));
+        }
+        let on_disk = session.count_local(0, session.length());
+        let counted = h.blobs.local_blocks(session.key());
+        if counted != on_disk {
+            return Some(format!(
+                "an open core counts {counted} blocks, {on_disk} on disk"
+            ));
+        }
+    }
+    None
+}
+
+#[tokio::test]
+async fn counter_listeners_follow_the_open_session_through_any_interleaving() {
+    let h = harness([0x8b; 32], [0x8c; 32], 1).await;
+    let mut films = Vec::new();
+    for _ in 0..6 {
+        films.push(film_writer(16).await);
+    }
+    // Films to download into, and more empty cores than stay open, so opening any evicts others.
+    let film_keys: Vec<[u8; 32]> = films.iter().map(|(_, _, w)| *w.key()).collect();
+    let keys: Vec<[u8; 32]> = film_keys
+        .iter()
+        .copied()
+        .chain((0x40..0x60u8).map(|n| [n; 32]))
+        .collect();
+    let mut seen = Vec::new();
+    let mut snapshots: Vec<Arc<hypercore::Session>> = Vec::new();
+    // xorshift64 from a fixed seed: the same interleaving every run.
+    let mut state = 0x5eed_5eed_5eed_5eedu64;
+    let mut next = move |n: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state % n as u64) as usize
+    };
+    for step in 0..1500 {
+        // Opens most often, so cores cycle through the open set while snapshots age.
+        let op = match next(100) {
+            0..40 => "open",
+            40..45 => "snapshot",
+            45..60 => "replay",
+            60..65 => "status",
+            65..90 => "download",
+            _ => "clear",
+        };
+        match op {
+            "open" => {
+                let key = keys[next(keys.len())];
+                let session = h.blobs.blob_core(&key).await.expect("open");
+                seen.push(Arc::downgrade(&session));
+            }
+            "snapshot" => {
+                // A status call snapshots an open core and reaches its counter later.
+                let open: Vec<_> = seen
+                    .iter()
+                    .filter_map(|w| w.upgrade())
+                    .filter(|s| !s.is_closed())
+                    .collect();
+                if !open.is_empty() {
+                    let session = open[next(open.len())].clone();
+                    if snapshots.len() < 8 {
+                        snapshots.push(session);
+                    } else {
+                        let slot = next(snapshots.len());
+                        snapshots[slot] = session;
+                    }
+                }
+            }
+            "replay" => {
+                // That later step, by which time the core may have been evicted and reopened.
+                if !snapshots.is_empty() {
+                    let session = snapshots[next(snapshots.len())].clone();
+                    h.blobs.local_blocks_with(&session).await;
+                }
+            }
+            "status" => {
+                h.blobs.cached_total_bytes().await;
+            }
+            "download" => {
+                // Peers keep sending into a session the relay already has open, without asking the
+                // relay for it again.
+                let (_, _, writer) = &films[next(films.len())];
+                let open = seen
+                    .iter()
+                    .filter_map(|w| w.upgrade())
+                    .find(|s| s.key() == writer.key() && !s.is_closed());
+                let session = match open {
+                    Some(session) => session,
+                    None => {
+                        let session = h.blobs.blob_core(writer.key()).await.expect("open film");
+                        seen.push(Arc::downgrade(&session));
+                        session
+                    }
+                };
+                if let Some(index) = (0..writer.length()).find(|&i| !session.has(i)) {
+                    fetch(writer, &session, &[index]).await;
+                }
+            }
+            _ => {
+                h.blobs.clear_blob_hex(&keys[next(keys.len())]).await;
+            }
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while let Some(fault) = counter_fault(&h, &seen, &snapshots) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "step {step} (op {op}): {fault}"
+            );
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
     }
 }
 
