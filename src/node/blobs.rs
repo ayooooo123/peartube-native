@@ -706,6 +706,9 @@ struct Inner<C: ChannelView, S: ContentSwarm, H: BlobHost> {
     released: Mutex<HashSet<[u8; 32]>>,
     pins: Mutex<PinState>,
     hex_gates: Mutex<HashMap<[u8; 32], Weak<tokio::sync::Mutex<()>>>>,
+    /// Announces waiting for their file's gate, by file. Whoever holds that gate cannot see them
+    /// in the channel yet, and Remove all saved media keeps a file one of them plays from.
+    queued_announces: Mutex<HashMap<[u8; 32], usize>>,
     clearing_hex: Mutex<HashSet<[u8; 32]>>,
     pending_keep: Mutex<HashSet<[u8; 32]>>,
     meters: Mutex<Vec<([u8; 32], Meter)>>,
@@ -802,6 +805,7 @@ where
             released: Mutex::new(HashSet::new()),
             pins: Mutex::new(PinState::default()),
             hex_gates: Mutex::new(HashMap::new()),
+            queued_announces: Mutex::new(HashMap::new()),
             clearing_hex: Mutex::new(HashSet::new()),
             pending_keep: Mutex::new(HashSet::new()),
             meters: Mutex::new(Vec::new()),
@@ -962,6 +966,22 @@ where
     /// watch link) and every decision that frees it runs under it.
     pub async fn blob_gate(&self, key: [u8; 32]) -> tokio::sync::OwnedMutexGuard<()> {
         self.hex_gate(key).lock_owned().await
+    }
+
+    /// The gate an announce of `key` takes: counted as queued for the file while it waits, so
+    /// the holder of the gate knows a reference it cannot see yet is coming.
+    pub async fn announce_gate(&self, key: [u8; 32]) -> tokio::sync::OwnedMutexGuard<()> {
+        *lock(&self.inner.queued_announces).entry(key).or_insert(0) += 1;
+        let _queued = QueuedAnnounce {
+            queued: &self.inner.queued_announces,
+            key,
+        };
+        self.blob_gate(key).await
+    }
+
+    /// Whether an announce of `key` waits for its gate.
+    pub fn announce_queued(&self, key: &[u8; 32]) -> bool {
+        lock(&self.inner.queued_announces).contains_key(key)
     }
 
     /// The one place blocks of a blob core are freed. Freed blocks mean this device no longer
@@ -5206,6 +5226,24 @@ fn watch_entry(entry: &Announce) -> crate::protocol::WatchEntry {
             byte_length: entry.blob.byte_length,
         }),
         synthetic: entry.extra.get("synthetic") == Some(&serde_json::Value::Bool(true)),
+    }
+}
+
+/// One announce counted as waiting for its file's gate, until it holds the gate or stops waiting.
+struct QueuedAnnounce<'a> {
+    queued: &'a Mutex<HashMap<[u8; 32], usize>>,
+    key: [u8; 32],
+}
+
+impl Drop for QueuedAnnounce<'_> {
+    fn drop(&mut self) {
+        let mut queued = lock(self.queued);
+        let left = queued.get(&self.key).map_or(0, |n| n.saturating_sub(1));
+        if left == 0 {
+            queued.remove(&self.key);
+        } else {
+            queued.insert(self.key, left);
+        }
     }
 }
 

@@ -146,6 +146,18 @@ struct Raw {
 const MAX_WATCHES: usize = 32;
 const LOCAL_ANNOUNCES_FILE: &str = "local-announces.json";
 
+/// How a scan of the primary view went (`Catalog::primary_scan`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrimaryScan {
+    /// Every entry the view holds as far as this device has it, and nothing landed since.
+    Complete,
+    /// The walk failed, at its read timeout for blocks nobody serves; the last complete scan
+    /// stands and may miss newer entries.
+    TimedOut,
+    /// The walk read a view that was not caught up, or that moved while it ran.
+    Partial,
+}
+
 /// `createCatalog(ctx)`.
 pub struct Catalog {
     channel: Arc<Channel>,
@@ -303,6 +315,27 @@ impl Catalog {
         };
         if let Some(path) = &self.local_announces_path {
             save_local_announces(path, &primary_key, &snapshot);
+        }
+    }
+
+    /// How a scan of the primary view went, for a decision that must see every entry: complete
+    /// only when the update before it finished, the walk ran to its end, and an update after it
+    /// finished with the view where the walk read it.
+    pub async fn primary_scan(&self) -> PrimaryScan {
+        if !self.channel.applied_in_time().await {
+            return PrimaryScan::Partial;
+        }
+        if self.refresh_primary(false).await.is_err() {
+            return PrimaryScan::TimedOut;
+        }
+        let head = lock(&self.primary).head;
+        if head.is_some()
+            && self.channel.applied_in_time().await
+            && self.channel.view().head() == head
+        {
+            PrimaryScan::Complete
+        } else {
+            PrimaryScan::Partial
         }
     }
 

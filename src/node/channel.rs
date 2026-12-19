@@ -790,6 +790,14 @@ impl Channel {
         bounded_update(APPLIED_TIMEOUT, self.auto.update()).await
     }
 
+    /// Whether the view applied everything this device has within a read's wait.
+    pub async fn applied_in_time(&self) -> bool {
+        matches!(
+            tokio::time::timeout(APPLIED_TIMEOUT, self.auto.update()).await,
+            Ok(Ok(()))
+        )
+    }
+
     /// `syncWriterCores`: hold an inactive core per linked device, straight from the
     /// authoritative `writer/*` view prefix so the apply handler stays pure.
     pub async fn sync_writer_cores(&self) {

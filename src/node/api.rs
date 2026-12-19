@@ -409,6 +409,9 @@ pub struct SharedCopy {
 pub struct SavedMediaRemoved {
     pub only_copy: Vec<SavedCopy>,
     pub shared: Vec<SharedCopy>,
+    /// Ticked entries whose file was kept because no complete scan of the channel confirmed
+    /// what plays from it (kept: could not confirm).
+    pub unconfirmed: Vec<SavedCopy>,
     pub cleared_bytes: u64,
     pub reclaimed_bytes: u64,
 }
