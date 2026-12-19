@@ -179,7 +179,7 @@ was saved before any byte lands.
 | Temp folder of a restart recovery | `loadPersistedJobs` → `finishPlacing` → `recordPartDir` | The same | Yes, since app PR #919 r10 (before, its record was never saved). A plan without `root` (made before plans named their import folder) gets the folder it places into in the same save, so a later start that falls back to another folder still finds the temp folder (r11) |
 | Temp folder of a dismissal that finishes a plan | `cancelJob` / `cancel_job` → `finishPlacing` → `recordPartDir` | The same | Yes, since app PR #919 r10 |
 | `part` file, the copy of a move across file systems | `moveFile` / `move_file` inside the recorded temp folder, renamed to its name once whole | The temp folder's record | Yes: it is only written inside a recorded folder |
-| `into` note of a move across file systems (`{from, to, size}`) | `moveIntoPlace` / `move_into_place`, written in the temp folder after the copy and before its rename, removed after the source | The temp folder's record | Yes, since app `51fb2cae9` (PR #919 r12): a stop after the rename and before the source goes left both files, and the next placement copied the source again to a numbered name. Now a restart or dismissal that finds the note, no `part` file and a file of the noted size at `to` removes the source and points the plan entry at `to` (`landStoppedMove` / `land_stopped_move`). Since app `6a9b84b81` (PR #919 r13) the note and the temp folder record also stay while a landed copy's source is still there (the source removal failed: `EACCES`, `EBUSY`), where the placement's cleanup removed both and the next placement copied again; the landing waits until the source goes, then writes the sidecar and the list of mirrored files itself, and a temp folder that holds a note takes no other move of the plan |
+| `into` note of a move across file systems (`{from, to, size}`) | `moveIntoPlace` / `move_into_place`, written in the temp folder after the copy is on the disk and before its rename, removed only after the list of mirrored files holds the copy (`listPlaced` / `list_placed`) | The temp folder's record | Yes, since app `51fb2cae9` (PR #919 r12): a stop after the rename and before the source goes left both files, and the next placement copied the source again to a numbered name. Now a restart or dismissal that finds the note, no `part` file and a file of the noted size at `to` removes the source and points the plan entry at `to` (`landStoppedMove` / `land_stopped_move`). Since app `6a9b84b81` (PR #919 r13) the note and the temp folder record also stay while a landed copy's source is still there (the source removal failed: `EACCES`, `EBUSY`), where the placement's cleanup removed both and the next placement copied again; the landing waits until the source goes, then writes the sidecar and the list of mirrored files itself, and a temp folder that holds a note takes no other move of the plan. Since app `9f6cc4fad` (PR #919, peartube-native #135 r16) the note also stays after the source goes until the copy is listed: a stop between the source removal and the list write left a copy that neither the plan's identity nor a note named, so removal kept it; the first placement, a recovery and a landing now list the copy before the note goes, and a recovery stops at a failed listing instead of letting a later file clear the note |
 | `identity` of a plan entry that has none (a plan from an earlier version) | `finishPlacing` / `finish_job_placing`, from the download in the download folder | Saved with the temp folder's record | Yes, since app PR #919 r13: a stop after a rename and before the next save left no proof of which file at `to` was the download, so it never reached the list of mirrored files |
 | Album folder, album pin, mirrored list, `.json` sidecar | First placement, before and with the moves | Not temp: album data, removed with the album by the mirrored list | Not applicable |
 | Download folder `.slsk-job-<id>` and its `.part` files | The download | The job itself | Under `<storage>`, not an import folder |
@@ -191,9 +191,11 @@ partial file in the import folder. Not changed here.
 The placement matrix test (`a placement that stops at any step keeps the placement rules in every state of the drive`
 in `test/soulseek-placing-retention.test.js`, `a_placement_that_stops_at_any_step_keeps_the_placement_rules_in_every_state_of_the_drive`
 in `src/providers/soulseek.rs`) stops a restart's recovery and a dismissal at each step (before and after the record
-save, before the copy, in the middle of the copy, after the move, before and after the last save), and a move across
-file systems in the middle of its copy, after the copy, after the rename onto the album folder, after the source
-removal (before the record clear), and with a source removal that fails once (`EACCES`) or until the drive is back
+save, before the copy, in the middle of the copy, after the move, after the list, after the note removal, before and
+after the last save), and a move across
+file systems after the fsync, in the middle of its copy, after the copy, after the rename onto the album folder, after
+the source removal (before the record clear), after the move, after the list, after the note removal, before and after
+the last save, and with a source removal that fails once (`EACCES`) or until the drive is back
 (`EBUSY`). JS makes `rmSync` of the source fail. Rust makes the download folder read-only (Unix, not as root), so
 the job's cleanup of that folder fails too, as it does for a real source that cannot be removed. Rust before r13
 ignored a failed removal, finished the job and dropped the note; with only the removal failing, the job's cleanup
@@ -384,3 +386,14 @@ start, the fallback folder when the drive is offline: it names no other folder.
   note kept until the source is gone (`6a9b84b81`) and pairing accepts that end on cancel, vault lock or close, with
   an owner for each direct peer join (`a9d57a528`, `src/node/peer-refs.js`); the port has both. `check.mjs` at
   `a9d57a528`: 15 of 15 match.
+- 2026-12-18: a cancel sent right behind a `pairAccept` could still lose to it. The worker runs each call up to its
+  first wait before the next one, but the port started `pairAccept`, `pairApprove` and `pairJoin` on a task of their
+  own that had not run yet, so the cancel ran first and the accept then took a fresh generation and showed its code.
+  The app runs an async function up to its first `await` at call time (`pair-candidate-dialer.js` takes `gen` before
+  its first `await`, and every worker method waits for the same `current()`). The port now does the same: a
+  detached pairing step runs to its first wait before it moves to its own task. The matrix gains `AcceptThen…`,
+  `ApproveThen…` and `JoinThen…` cells for a cancel, a vault lock and a close sent right behind each call; the app's
+  matrix has the same cells, sent through the worker's dispatch (app `326a2e9c3`, test only).
+- 2026-12-19: `JS_REF` is app `f0ea5bb63` (app PR #919 head). Its contract change after `a9d57a528` is the move
+  note kept until the copy is listed (`9f6cc4fad`, `src/providers/soulseek.js`); `326a2e9c3` and `f0ea5bb63` change
+  tests only. `check.mjs` at `f0ea5bb63`: 15 of 15 match.

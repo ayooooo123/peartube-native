@@ -11,21 +11,30 @@
 //!
 //! The devices meet over in-memory connections, so each cell decides when a connection comes
 //! and goes. Attempt A starts first, attempt B second; B waits at its inviter while A's cell runs.
+//!
+//! The `…Then…` cells send a pairing call and, right behind it, a cancel, a vault lock or a
+//! close, as the worker reads two requests of one write: the call runs up to its first wait,
+//! then the end runs, with no wait for discovery or the LAN hold between them. They run on one
+//! thread, as the worker's loop does, so a step the call left for later runs only after the end.
 
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::Duration;
 
 use protomux::{Mux, StreamInfo};
 use serde_json::json;
 use tempfile::TempDir;
 
+use super::api::CodedError;
 use super::core::{CoreNode, create_node};
 use super::network::ConnectionHandle;
 use super::pair_candidate_host::OP_RESULT;
 use super::pair_transport::PAIR_CANDIDATE_SPEC;
 use super::pairing::{
-    DevicePairing, PairAcceptOptions, PairJoinOptions, PairJoinResult, PairStartOptions,
+    DevicePairing, PairAcceptOptions, PairAcceptResult, PairApproveResult, PairJoinOptions,
+    PairJoinResult, PairStartOptions,
 };
 use crate::control_channel::{Control, ControlHandlers, RequestHandler, serve_channel};
 use crate::control_protocol::Body;
@@ -66,9 +75,39 @@ enum Cell {
     VaultLockWhileConnecting,
     /// The node closes its pairing while the accept still connects to the TV.
     CloseWhileConnecting,
+    /// The phone accepts a TV QR and cancels right behind it.
+    AcceptThenCancel,
+    /// The phone accepts a TV QR and its vault locks right behind it.
+    AcceptThenVaultLock,
+    /// The phone accepts a TV QR and its node closes its pairing right behind it.
+    AcceptThenClose,
+    /// The phone approves the TV whose code it shows and cancels right behind it.
+    ApproveThenCancel,
+    /// The phone approves the TV whose code it shows and its vault locks right behind it.
+    ApproveThenVaultLock,
+    /// The phone approves the TV whose code it shows and closes its pairing right behind it.
+    ApproveThenClose,
+    /// The device sends a pairing request and cancels right behind it.
+    JoinThenCancel,
+    /// The device sends a pairing request and its vault locks right behind it.
+    JoinThenVaultLock,
+    /// The device sends a pairing request and closes its pairing right behind it.
+    JoinThenClose,
 }
 
-const CELLS: [Cell; 12] = [
+impl Cell {
+    fn ends_by_close(self) -> bool {
+        matches!(
+            self,
+            Self::CloseWhileConnecting
+                | Self::AcceptThenClose
+                | Self::ApproveThenClose
+                | Self::JoinThenClose
+        )
+    }
+}
+
+const CELLS: [Cell; 21] = [
     Cell::ConnectsLate,
     Cell::Rejected,
     Cell::ClosedBeforeRequest,
@@ -81,7 +120,96 @@ const CELLS: [Cell; 12] = [
     Cell::CancelWhileConnecting,
     Cell::VaultLockWhileConnecting,
     Cell::CloseWhileConnecting,
+    Cell::AcceptThenCancel,
+    Cell::AcceptThenVaultLock,
+    Cell::AcceptThenClose,
+    Cell::ApproveThenCancel,
+    Cell::ApproveThenVaultLock,
+    Cell::ApproveThenClose,
+    Cell::JoinThenCancel,
+    Cell::JoinThenVaultLock,
+    Cell::JoinThenClose,
 ];
+
+/// A pairing call the cell sends as the worker does.
+type Call<T> = Pin<Box<dyn Future<Output = T> + Send>>;
+
+/// Sends `call` as the worker sends a request: polled once, up to its first pending await,
+/// before the next request is read. Its reply when it needed no wait.
+async fn send<T>(call: &mut Call<T>) -> Option<T> {
+    match futures_util::poll!(call.as_mut()) {
+        Poll::Ready(done) => Some(done),
+        Poll::Pending => None,
+    }
+}
+
+/// The rest of a sent call, for at most [`STEP`].
+async fn reply<T>(sent: Option<T>, call: Call<T>) -> Option<T> {
+    match sent {
+        Some(done) => Some(done),
+        None => tokio::time::timeout(STEP, call).await.ok(),
+    }
+}
+
+/// Ends what the cell ends on `pairing`: the reason an accept it ended fails with.
+fn end_attempt(cell: Cell, pairing: &DevicePairing) -> &'static str {
+    match cell {
+        Cell::CancelWhileConnecting
+        | Cell::AcceptThenCancel
+        | Cell::ApproveThenCancel
+        | Cell::JoinThenCancel => {
+            pairing.cancel("cancelled");
+            "cancelled"
+        }
+        Cell::VaultLockWhileConnecting
+        | Cell::AcceptThenVaultLock
+        | Cell::ApproveThenVaultLock
+        | Cell::JoinThenVaultLock => {
+            pairing.on_vault_lock();
+            "vault_locked"
+        }
+        _ => {
+            pairing.close();
+            "node_closed"
+        }
+    }
+}
+
+/// The connection listeners `device` keeps once the cell's end ran. A closed pairing holds no
+/// listeners of its own: what a closed idle device keeps is the mark.
+async fn listeners_after(cell: Cell, device: &Peer) -> usize {
+    if !cell.ends_by_close() {
+        return device.node.net().connection_listener_count();
+    }
+    let idle = Peer::open(false).await;
+    idle.pairing().close();
+    let listeners = idle.node.net().connection_listener_count();
+    idle.close().await;
+    listeners
+}
+
+/// Runs a `…Then…` cell on a runtime of one thread, as the worker's loop runs its calls.
+async fn on_one_thread(cell: Cell) -> Findings {
+    tokio::task::spawn_blocking(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("cell runtime")
+            .block_on(async move {
+                match cell {
+                    Cell::AcceptThenCancel | Cell::AcceptThenVaultLock | Cell::AcceptThenClose => {
+                        run_ended_accept_cell(cell).await
+                    }
+                    Cell::ApproveThenCancel
+                    | Cell::ApproveThenVaultLock
+                    | Cell::ApproveThenClose => run_approve_then_end_cell(cell).await,
+                    _ => run_join_then_end_cell(cell).await,
+                }
+            })
+    })
+    .await
+    .expect("cell thread")
+}
 
 struct Peer {
     node: Arc<CoreNode>,
@@ -451,7 +579,16 @@ async fn run_join_cell(cell: Cell) -> Findings {
         | Cell::ASucceedsLateAfterBFinishes
         | Cell::CancelWhileConnecting
         | Cell::VaultLockWhileConnecting
-        | Cell::CloseWhileConnecting => unreachable!("an accept cell"),
+        | Cell::CloseWhileConnecting
+        | Cell::AcceptThenCancel
+        | Cell::AcceptThenVaultLock
+        | Cell::AcceptThenClose
+        | Cell::ApproveThenCancel
+        | Cell::ApproveThenVaultLock
+        | Cell::ApproveThenClose
+        | Cell::JoinThenCancel
+        | Cell::JoinThenVaultLock
+        | Cell::JoinThenClose => unreachable!("a cell of its own runner"),
     }
 
     deny(&inviter_a);
@@ -692,56 +829,45 @@ async fn run_late_accept_cell(cell: Cell) -> Findings {
 }
 
 /// An accept that the phone cancels, the vault lock ends or the node's close ends while it still
-/// connects to its TV: the TV is reached only after that end, and its handshake then shows no
-/// code and fails with the end's reason.
+/// connects to its TV (`…WhileConnecting`), or right behind its call (`AcceptThen…`): the TV is
+/// reached only after that end, and its handshake then shows no code and fails with the end's
+/// reason.
 async fn run_ended_accept_cell(cell: Cell) -> Findings {
     let mut found = Findings::default();
     let phone = Peer::open(false).await;
     let tv = Peer::open(true).await;
-    let mut listeners = phone.node.net().connection_listener_count();
-    if cell == Cell::CloseWhileConnecting {
-        // A closed pairing holds no listeners of its own: what a closed idle device keeps is the
-        // mark.
-        let idle = Peer::open(false).await;
-        idle.pairing().close();
-        listeners = idle.node.net().connection_listener_count();
-        idle.close().await;
-    }
+    let listeners = listeners_after(cell, &phone).await;
     let qr = tv_qr(&tv);
 
-    let accept = {
+    let mut accept: Call<Result<PairAcceptResult, CodedError>> = {
         let pairing = phone.pairing();
         let opts = accept_opts(&qr, 30_000);
-        tokio::spawn(async move { pairing.accept(opts).await })
+        Box::pin(async move { pairing.accept(opts).await })
     };
-    let net = phone.node.net();
-    found.check(
-        "P3",
-        eventually(|| net.lan_holds(qr_topic(&qr))).await,
-        "the accept holds no LAN topic while it looks",
-    );
-    let reason = match cell {
-        Cell::CancelWhileConnecting => {
-            phone.pairing().cancel("cancelled");
-            "cancelled"
-        }
-        Cell::VaultLockWhileConnecting => {
-            phone.pairing().on_vault_lock();
-            "vault_locked"
-        }
-        _ => {
-            phone.pairing().close();
-            "node_closed"
-        }
+    let sent = if matches!(
+        cell,
+        Cell::AcceptThenCancel | Cell::AcceptThenVaultLock | Cell::AcceptThenClose
+    ) {
+        send(&mut accept).await
+    } else {
+        let task = tokio::spawn(accept);
+        accept = Box::pin(async move { task.await.expect("accept task") });
+        let net = phone.node.net();
+        found.check(
+            "P3",
+            eventually(|| net.lan_holds(qr_topic(&qr))).await,
+            "the accept holds no LAN topic while it looks",
+        );
+        None
     };
+    let reason = end_attempt(cell, &phone.pairing());
 
     let _link = link(&phone, &tv);
-    let end = match tokio::time::timeout(STEP, accept).await {
-        Ok(done) => done
-            .expect("accept task")
+    let end = match reply(sent, accept).await {
+        Some(done) => done
             .map(|_| ())
             .map_err(|error| error.code.unwrap_or(error.message)),
-        Err(_) => Err("still running".to_owned()),
+        None => Err("still running".to_owned()),
     };
     found.check(
         "P1",
@@ -761,6 +887,135 @@ async fn run_ended_accept_cell(cell: Cell) -> Findings {
     found
 }
 
+/// An approve of the TV whose code the phone shows, with a cancel, a vault lock or the node's
+/// close right behind it: the approve was sent first, so its delivery reaches the TV, and the
+/// end then leaves the phone showing no code and holding nothing.
+async fn run_approve_then_end_cell(cell: Cell) -> Findings {
+    let mut found = Findings::default();
+    let phone = Peer::open(false).await;
+    let tv = Peer::open(true).await;
+    let listeners = listeners_after(cell, &phone).await;
+    let qr = tv_qr(&tv);
+    let _link = link(&phone, &tv);
+    let accepted = tokio::time::timeout(STEP, phone.pairing().accept(accept_opts(&qr, 30_000)))
+        .await
+        .map_err(|_| "timed out".to_owned())
+        .and_then(|done| done.map(|_| ()).map_err(|error| error.message));
+    found.check(
+        "P1",
+        accepted.is_ok() && shows_code_of(&phone, &tv),
+        format!("the phone does not show the TV's code: {accepted:?}"),
+    );
+
+    let mut tv_events = tv.pairing().on_event();
+    let mut approve: Call<Result<PairApproveResult, CodedError>> = {
+        let pairing = phone.pairing();
+        Box::pin(async move { pairing.approve("").await })
+    };
+    let sent = send(&mut approve).await;
+    end_attempt(cell, &phone.pairing());
+    let approved = reply(sent, approve).await;
+    found.check(
+        "P1",
+        approved.is_some(),
+        "the approve still runs after the end",
+    );
+    let delivered = tokio::time::timeout(STEP, async {
+        loop {
+            match tv_events.recv().await {
+                Ok(event)
+                    if matches!(
+                        event["type"].as_str(),
+                        Some("reopening" | "verifying" | "refreshing" | "linked")
+                    ) =>
+                {
+                    return true;
+                }
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return false,
+            }
+        }
+    })
+    .await
+    .unwrap_or(false);
+    found.check(
+        "P1",
+        delivered,
+        format!(
+            "the approve sent before the end did not reach the TV: {:?}",
+            approved.map(|done| done.map(|_| ()).map_err(|error| error.message))
+        ),
+    );
+    found.check(
+        "P1",
+        phone.pairing().status().accepting.is_none(),
+        "the phone shows a code after the end",
+    );
+
+    released(&phone, &[qr_topic(&qr)], &[tv.key()], listeners, &mut found).await;
+
+    phone.close().await;
+    tv.close().await;
+    found
+}
+
+/// A pairing request with a cancel, a vault lock or the pairing's close right behind it. Those
+/// end the sessions this device hosts and its TV accepts, not its requests (the app's
+/// `pairing.js` `cancel`, `onVaultLock` and `close`): the request goes on, shows the code its
+/// inviter holds, and releases what it held once its inviter denies it.
+async fn run_join_then_end_cell(cell: Cell) -> Findings {
+    let mut found = Findings::default();
+    let device = Peer::open(false).await;
+    let inviter = Peer::open(false).await;
+    let listeners = listeners_after(cell, &device).await;
+    let uri = inviter
+        .pairing()
+        .start(PairStartOptions::default())
+        .expect("start")
+        .uri
+        .expect("uri");
+    let topic =
+        derive_pair_keys(&parse_pair_invite(&uri).expect("invite").invite_secret).pair_topic;
+
+    let mut join: Call<Result<PairJoinResult, String>> = {
+        let pairing = device.pairing();
+        let opts = join_opts(&uri, 60_000);
+        Box::pin(async move { pairing.join(opts).await })
+    };
+    let sent = send(&mut join).await;
+    end_attempt(cell, &device.pairing());
+    let join: Join = tokio::spawn(async move {
+        match sent {
+            Some(done) => done,
+            None => join.await,
+        }
+    });
+
+    let _link = link(&device, &inviter);
+    found.check(
+        "P1",
+        shows_request_of(&device, &inviter).await,
+        "the request sent before the end does not show its code",
+    );
+    found.check(
+        "P4",
+        holds_only_device(&inviter, &device),
+        "the inviter holds another device's request",
+    );
+    deny(&inviter);
+    let end = ended(join).await;
+    found.check(
+        "P1",
+        end.as_ref().is_err_and(|error| error != "still running"),
+        format!("the denied request did not end: {end:?}"),
+    );
+    released(&device, &[topic], &[inviter.key()], listeners, &mut found).await;
+
+    device.close().await;
+    inviter.close().await;
+    found
+}
+
 /// The matrix: every cell runs on fresh devices, and the table of what broke is the failure.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn overlapping_pairing_attempts_keep_the_pairing_invariants() {
@@ -775,6 +1030,15 @@ async fn overlapping_pairing_attempts_keep_the_pairing_invariants() {
             Cell::CancelWhileConnecting
             | Cell::VaultLockWhileConnecting
             | Cell::CloseWhileConnecting => run_ended_accept_cell(cell).await,
+            Cell::AcceptThenCancel
+            | Cell::AcceptThenVaultLock
+            | Cell::AcceptThenClose
+            | Cell::ApproveThenCancel
+            | Cell::ApproveThenVaultLock
+            | Cell::ApproveThenClose
+            | Cell::JoinThenCancel
+            | Cell::JoinThenVaultLock
+            | Cell::JoinThenClose => on_one_thread(cell).await,
             _ => run_join_cell(cell).await,
         };
         let mark = |invariant| if found.broke(invariant) { "X " } else { "ok" };

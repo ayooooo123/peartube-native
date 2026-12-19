@@ -140,12 +140,14 @@ pub type MoveFile = Arc<dyn Fn(&Path, &Path, &Path) -> std::io::Result<()> + Sen
 
 /// `moveIntoPlace`: moves `from` to `to`, and never replaces a file at `to`. When `rename` cannot
 /// move it (another file system), it copies into `part_dir`, the placement's own temp folder on the
-/// side of `to`, and renames the copy onto `to`: a part copy never sits at a name that another file
-/// can have. Before that rename, a note in the temp folder (`PART_INTO`) names the source, `to` and
-/// the copy's size: a stop after the rename, or a source that does not go, leaves both files, and
-/// the next placement finds by the note that the copy landed ([`Placer::land_stopped_move`]). The
-/// note goes only once the source is gone, and a temp folder that still holds a note takes no
-/// other move.
+/// side of `to`, writes the copy to the disk, and renames the copy onto `to`: a part copy never
+/// sits at a name that another file can have. Before that rename, a note in the temp folder
+/// (`PART_INTO`) names the source, `to` and the copy's size: the copy is a new file, and until `to`
+/// is on the list of mirrored files the note is the only proof that it is the download. A stop
+/// after the rename, or a source that does not go, leaves the note, and the next placement finds
+/// by it that the copy landed ([`Placer::land_stopped_move`]). The note stays after the move: the
+/// caller lets it go once `to` is on the list ([`list_placed`]), and a temp folder that still holds
+/// a note takes no other move.
 pub fn move_into_place(
     from: &Path,
     to: &Path,
@@ -175,6 +177,13 @@ pub fn move_into_place(
         ));
     }
     let size = std::fs::copy(from, &part)?;
+    // The copy is on the disk before the source can go.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&part)?
+        .sync_all()?;
+    #[cfg(test)]
+    placement_step("after the fsync");
     free()?;
     let note = MoveNote {
         from: resolve(from).to_string_lossy().into_owned(),
@@ -186,8 +195,20 @@ pub fn move_into_place(
         serde_json::to_vec(&note).map_err(std::io::Error::other)?,
     )?;
     rename(&part, to)?;
-    remove_if_there(from)?;
-    remove_if_there(&into)
+    remove_if_there(from)
+}
+
+/// `listPlaced`: puts `name`, a file that a placement moved into `dir`, on the list of mirrored
+/// files, which removal reads, then lets the note of its move in `part_dir` go
+/// ([`move_into_place`]): a stop before the list holds the file finds the note.
+fn list_placed(dir: &Path, name: String, part_dir: &Path) -> std::io::Result<()> {
+    note_mirrored(dir, &[name])?;
+    #[cfg(test)]
+    placement_step("after the list");
+    remove_if_there(&part_dir.join(PART_INTO))?;
+    #[cfg(test)]
+    placement_step("after the note removal");
+    Ok(())
 }
 
 /// The move a provider uses unless its options name another.
@@ -338,13 +359,14 @@ impl Placer<'_> {
             if std::fs::read_to_string(dir.join(PART_OWNER))? != record.token {
                 return Ok(());
             }
-            // The note of a copy that landed while its source is still there is the only proof
-            // that the file at its name is that download: the folder and its record stay until
-            // the source goes ([`Self::land_stopped_move`]).
-            if landed_note(record).is_some_and(|note| Path::new(&note.from).exists()) {
+            // The note of a copy that landed is the only proof that the file at its name is that
+            // download until the file is on the list of mirrored files: the folder and its record
+            // stay until the source goes and the list holds the file
+            // ([`Self::land_stopped_move`]), which lets the note go.
+            if landed_note(record).is_some() {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::ResourceBusy,
-                    "the source of a copy that landed is still in the download folder",
+                    "a copy that landed is not on the list of mirrored files yet",
                 ));
             }
             // The note goes first: a note without its part copy says that the copy landed.
@@ -426,11 +448,12 @@ impl Placer<'_> {
     }
 
     /// `landStoppedMove`: a move across file systems ([`move_into_place`]) that stopped after the
-    /// rename of its copy, or whose source did not go, left both files. When the temp folder
-    /// holds the note of a copy that landed ([`landed_note`]) in the import folder, the source in
-    /// the download folder `work_dir` goes, then the steps that follow a move: the sidecar and the
-    /// list of mirrored files. The plan entry names where the file is, so the placement does not
-    /// copy it again. A source that does not go keeps the note, and the placement waits.
+    /// rename of its copy, whose source did not go, or whose copy is not on the list of mirrored
+    /// files yet, left its note. When the temp folder holds the note of a copy that landed
+    /// ([`landed_note`]) in the import folder, the source in the download folder `work_dir` goes,
+    /// then the steps that follow a move: the sidecar and the list, which lets the note go. The
+    /// plan entry names where the file is, so the placement does not copy it again. A source that
+    /// does not go, or a list that is not written, keeps the note, and the placement waits.
     fn land_stopped_move(&self, record: &PartDir, placing: &mut [Placing], work_dir: &Path) {
         if !self.part_dir_in(record) {
             return;
@@ -462,9 +485,6 @@ impl Placer<'_> {
         }
         p.to = rel.to_string_lossy().into_owned();
         p.identity = file_identity(&to);
-        // The note goes with the temp folder before the plan is saved again: the sidecar and the
-        // list are written now. One that fails here is written by the placement, which finds the
-        // file by its identity.
         let mut sidecar = to.clone().into_os_string();
         sidecar.push(".json");
         let followed = match &p.sidecar {
@@ -473,7 +493,11 @@ impl Placer<'_> {
         }
         .and_then(|()| {
             let name = to.file_name().unwrap_or_default().to_string_lossy();
-            note_mirrored(to.parent().unwrap_or(&root), &[name.into_owned()])
+            list_placed(
+                to.parent().unwrap_or(&root),
+                name.into_owned(),
+                Path::new(&record.dir),
+            )
         });
         if let Err(error) = followed {
             eprintln!("soulseek finishing a stopped move failed: {error}");
@@ -572,11 +596,19 @@ impl Placer<'_> {
                         std::fs::write(&sidecar, text)?;
                     }
                     let name = dst.file_name().unwrap_or_default().to_string_lossy();
-                    note_mirrored(dst.parent().unwrap_or(&root), &[name.into_owned()])
+                    list_placed(
+                        dst.parent().unwrap_or(&root),
+                        name.into_owned(),
+                        Path::new(&part_dir.dir),
+                    )
                 });
             if let Err(error) = placed {
                 let message = failure.get_or_insert_with(|| error.to_string());
                 eprintln!("soulseek placement finish failed: {message}");
+                // Listing a later entry must not clear this move's recovery note.
+                if Path::new(&part_dir.dir).join(PART_INTO).exists() {
+                    break;
+                }
             }
         }
         failure
@@ -2323,7 +2355,8 @@ impl Provider {
                         // Each file goes on the list once it is in the folder: when a later move
                         // fails, the recovery skips this file (its download is gone), so only the
                         // list, or the identity in the plan, shows that removal may delete it.
-                        note_mirrored(&album_dir, std::slice::from_ref(&dest_name))?;
+                        // The note of a copy goes only then.
+                        list_placed(&album_dir, dest_name.clone(), Path::new(&part_dir.dir))?;
                         if let Some(sidecar) = &sidecar {
                             let mut path = dest.clone().into_os_string();
                             path.push(".json");
@@ -4021,6 +4054,20 @@ type SavePause = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
 #[cfg(test)]
 type SaveWatch = Box<dyn FnMut(&[u8], bool)>;
 
+/// Tests: what sees each step of a placement that a test can stop at ([`placement_step`]).
+#[cfg(test)]
+type StepWatch = Box<dyn FnMut(&str)>;
+
+/// Tests: tells the watch of this thread, if any, that a placement is at `at`.
+#[cfg(test)]
+fn placement_step(at: &str) {
+    PLACE_STEPS.with_borrow_mut(|watch| {
+        if let Some(watch) = watch {
+            watch(at);
+        }
+    });
+}
+
 #[cfg(test)]
 thread_local! {
     /// Tests: each save of a job list that holds a placement plan fails on this thread, as on a full disk.
@@ -4033,6 +4080,8 @@ thread_local! {
     /// Tests: sees each job list that a save on this thread writes, before (`false`) and after
     /// (`true`) the write.
     static WATCH_SAVES: std::cell::RefCell<Option<SaveWatch>> = const { std::cell::RefCell::new(None) };
+    /// Tests: sees each step of a placement on this thread ([`placement_step`]).
+    static PLACE_STEPS: std::cell::RefCell<Option<StepWatch>> = const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
@@ -5300,6 +5349,8 @@ mod placing_retention_tests {
                 "before the copy",
                 "mid-copy",
                 "after the move",
+                "after the list",
+                "after the note removal",
                 "before the last save",
                 "after the last save",
             ],
@@ -5308,11 +5359,17 @@ mod placing_retention_tests {
             "copy",
             &[
                 "mid-copy",
+                "after the fsync",
                 "after the copy",
                 "after the rename",
                 "after the source removal",
                 "source removal fails",
                 "source removal keeps failing",
+                "after the move",
+                "after the list",
+                "after the note removal",
+                "before the last save",
+                "after the last save",
             ],
         ),
     ];
@@ -5767,7 +5824,9 @@ mod placing_retention_tests {
                     }
                     Ok(())
                 })?;
-                stage.lock().expect("stage").moved = true;
+                let mut stage = stage.lock().expect("stage");
+                stage.moved = true;
+                snapshot.take(&mut stage, "after the move");
                 Ok(())
             }
         });
@@ -5788,6 +5847,14 @@ mod placing_retention_tests {
         if stop_at.starts_with("source removal") {
             set_mode(&work_dir, 0o555);
         }
+        // The steps after the move that the placement itself takes: the copy on the disk, the
+        // list of mirrored files, the note that goes.
+        PLACE_STEPS.set(Some(Box::new({
+            let (snapshot, stage) = (snapshot.clone(), stage.clone());
+            move |at: &str| {
+                snapshot.take(&mut stage.lock().expect("stage"), at);
+            }
+        })));
         WATCH_SAVES.set(Some(Box::new({
             let (snapshot, stage) = (snapshot.clone(), stage.clone());
             move |bytes: &[u8], written: bool| {
@@ -5837,6 +5904,7 @@ mod placing_retention_tests {
             run.stop();
         }
         WATCH_SAVES.set(None);
+        PLACE_STEPS.set(None);
         {
             // A failed removal stops nothing: the files are as the placement left them.
             let mut stage = stage.lock().expect("stage");
@@ -6598,6 +6666,12 @@ mod placing_retention_tests {
             "a file of another program under the part-copy name keeps its bytes"
         );
         assert!(!from.exists(), "the download moved");
+        assert_eq!(
+            names(&part_dir),
+            [PART_INTO],
+            "its note stays until the file is on the list of mirrored files"
+        );
+        list_placed(&album_dir, "One.flac".to_owned(), &part_dir).expect("listed");
         assert!(names(&part_dir).is_empty(), "and left the temp folder");
 
         // A file already at the destination stays, and so does the download, with a rename and with a copy.
@@ -6691,6 +6765,57 @@ mod placing_retention_tests {
             "a file of another program under the part-copy name keeps its bytes after a restart"
         );
         second.stop();
+    }
+
+    /// A mirror whose move across file systems stops right after the move: the download is gone,
+    /// and the copy at the planned name is a new file that the saved plan does not know. Its note
+    /// stays until the file is on the list of mirrored files, so the restart lists it, and removal
+    /// can delete it.
+    #[tokio::test]
+    async fn a_mirror_whose_copy_across_file_systems_stops_after_the_move_lists_the_file_after_a_restart()
+     {
+        let root = tempfile::tempdir().expect("tempdir");
+        let storage = root.path();
+        let staging = storage.join("staging");
+        let one = track(66);
+        let served = served(&[("01 - One.flac", &[&one])]);
+        let stopping: MoveFile = Arc::new(|from, to, part_dir| {
+            move_into_place(from, to, part_dir, &cross_device_rename)?;
+            Err(std::io::Error::other("the process stopped"))
+        });
+        let first = plugin(storage, &Arc::default(), &served, stopping);
+        mirror_album(&first, &["01 - One.flac"])
+            .await
+            .expect_err("the process stopped");
+        first.stop();
+
+        plugin(storage, &Arc::default(), &served, rename_move()).stop();
+        let album_name = names(&staging)
+            .into_iter()
+            .find(|name| !name.starts_with('.'))
+            .expect("the album folder");
+        let album = staging.join(album_name);
+        assert_eq!(
+            sha_at(&album.join("01 - One.flac")),
+            sha(&one),
+            "placed whole"
+        );
+        let listed: Vec<String> = serde_json::from_slice(
+            &std::fs::read(album.join(MIRRORED_LIST)).expect("the list of mirrored files"),
+        )
+        .expect("a list");
+        assert_eq!(
+            listed,
+            ["01 - One.flac"],
+            "the copy is on the list of mirrored files"
+        );
+        assert!(part_dirs(&staging).is_empty(), "no temp folder is left");
+        let saved = &saved_jobs(storage)[0];
+        assert_eq!(
+            [saved.get("placing"), saved.get("partDir")],
+            [None, None],
+            "the plan and the temp folder record are done"
+        );
     }
 
     #[test]
