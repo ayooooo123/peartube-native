@@ -14,6 +14,11 @@ asking for the merge plan of its own store against the account's state and apply
 | `http.js` `POST /v1/account/merge-plan` | `http::Api` | owner route, body `{localSnapshot}` |
 | `node-methods.js` `accountMergePlan` | `lifecycle` `accountMergePlan` | `localSnapshot`, or `local` from older hosts |
 
+The logical key limit is 12,288 UTF-16 units for `like:` and `artist:` only, including the prefix.
+This fits a song signature even when Unicode normalization expands both artist and title. The limit
+applies to trimmed input and canonical library keys. Other keys retain the 512-unit limit. The
+opaque account slot remains 64 hex characters.
+
 A browser can bind a library request to the account that opened the page. On `POST /v1/account/merge-plan`
 and `PUT` or `DELETE /v1/account/item`, a supplied `libraryChannel` query value must be nonempty and match
 the request node's current channel exactly. Otherwise the server returns 409 `Library channel changed`

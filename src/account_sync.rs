@@ -15,7 +15,15 @@ use crate::protocol::{
 };
 use crate::settings::is_bootstrap_node;
 
-const MAX_KEY_LEN: usize = 512;
+/// The prefix counts toward the JavaScript string length. Only library ids need
+/// room for the expanded artist and title after Unicode normalization.
+pub(crate) fn valid_logical_key_length(key: &str) -> bool {
+    let library = key.split_once(':').is_some_and(|(prefix, _)| {
+        prefix.eq_ignore_ascii_case("like") || prefix.eq_ignore_ascii_case("artist")
+    });
+    !key.is_empty() && utf16_len(key) <= if library { 12_288 } else { 512 }
+}
+
 const MAX_QUEUE_KEYS: usize = 500;
 const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
 const UNKNOWN_ACCOUNT_KEY: &str = "Unknown account key: use source:, watch:, discover:, access:, shelf:, like:, artist:, device:, art:, meta:, music:state, soulseek:config, prefs:network or external:config";
@@ -23,7 +31,7 @@ const UNKNOWN_ACCOUNT_KEY: &str = "Unknown account key: use source:, watch:, dis
 /// `canonicalizeAccountKey`: the one spelling of a logical account key, or why it is refused.
 pub fn canonicalize_account_key(logical_key: &str) -> Result<String, String> {
     let trimmed = js_trim(logical_key);
-    if trimmed.is_empty() || utf16_len(trimmed) > MAX_KEY_LEN {
+    if !valid_logical_key_length(trimmed) {
         return Err("Invalid logical account key".to_owned());
     }
     let lower = trimmed.to_lowercase();
@@ -81,7 +89,11 @@ pub fn canonicalize_account_key(logical_key: &str) -> Result<String, String> {
         return Ok(format!("shelf:{peer}"));
     }
     if let Some(key) = library_key(&lower, after) {
-        return key;
+        let key = key?;
+        if !valid_logical_key_length(&key) {
+            return Err("Invalid logical account key".to_owned());
+        }
+        return Ok(key);
     }
     if let Some(rest) = lower.strip_prefix("device:") {
         let writer = js_trim(rest);

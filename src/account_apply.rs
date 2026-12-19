@@ -22,14 +22,12 @@ use xsalsa20poly1305::aead::{Aead, KeyInit};
 use xsalsa20poly1305::{Nonce, XSalsa20Poly1305};
 use zeroize::Zeroize;
 
+use crate::account_sync::valid_logical_key_length;
 use crate::app_settings::js_truthy;
 use crate::mnemonic::verify_claim;
-use crate::protocol::{
-    clean_text, hex_decode, hex_encode, is_hex64, is_hex128, js_trim, utf16_len,
-};
+use crate::protocol::{clean_text, hex_decode, hex_encode, is_hex64, is_hex128, js_trim};
 use crate::vault::hmac_sha256;
 
-const MAX_KEY_LEN: usize = 512;
 const MAX_CT_HEX: usize = 512 * 1024;
 const SECRETBOX_MAC_BYTES: usize = 16;
 const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
@@ -98,7 +96,7 @@ pub fn derive_account_slot_key(
     logical_key: &str,
 ) -> Result<String, AccountApplyError> {
     let key = js_trim(logical_key);
-    if key.is_empty() || utf16_len(key) > MAX_KEY_LEN {
+    if !valid_logical_key_length(key) {
         return Err(AccountApplyError::new("Invalid logical account key"));
     }
     let msg = format!("peartube:account-key:v1:{key}");
