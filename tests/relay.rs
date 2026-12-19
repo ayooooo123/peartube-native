@@ -148,6 +148,15 @@ async fn wait_meta(addr: SocketAddr, done: impl Fn(&Value) -> bool) -> Value {
 
 const TOKEN: &str = "owner-token";
 
+#[derive(Clone, Copy, PartialEq)]
+enum Step {
+    None,
+    /// Unfollow the saved channel, then follow it again by its link.
+    Refollow,
+    /// Lose the corestore, follow another source, then restart with the store restored.
+    LoseFollowRestore,
+}
+
 #[derive(Clone, Copy)]
 enum Saved {
     /// Nothing saved: first setup.
@@ -167,30 +176,71 @@ enum Saved {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_relays_own_metadata_channel_over_its_lifecycle() {
     let lost = "ab".repeat(32);
-    // (name, saved, auto-mirror, saved key also in metaSources, unfollow then re-follow, state)
+    let upper = lost.to_uppercase();
+    let link = format!("peartube://meta/{lost}?name=Local%20Relay");
+    // (name, saved, auto-mirror, how metaSources also names the saved key, step, state)
     let cases = [
-        ("first setup", Saved::Nothing, true, false, false, "ok"),
-        ("saved and ok", Saved::Founded, true, false, false, "ok"),
+        ("first setup", Saved::Nothing, true, None, Step::None, "ok"),
+        ("saved and ok", Saved::Founded, true, None, Step::None, "ok"),
         (
             "saved, opened at startup from metaSources",
             Saved::Lost,
             false,
+            Some(lost.as_str()),
+            Step::None,
+            "lost",
+        ),
+        (
+            "saved, named in metaSources by an uppercase key",
+            Saved::Lost,
             true,
-            false,
+            Some(upper.as_str()),
+            Step::None,
+            "lost",
+        ),
+        (
+            "saved, named in metaSources by its link",
+            Saved::Lost,
+            true,
+            Some(link.as_str()),
+            Step::None,
             "lost",
         ),
         (
             "saved and read-only",
             Saved::Lost,
             true,
-            false,
-            false,
+            None,
+            Step::None,
             "lost",
         ),
-        ("unfollowed", Saved::Paused, true, false, false, "paused"),
-        ("followed again", Saved::Founded, true, false, true, "ok"),
+        (
+            "unfollowed",
+            Saved::Paused,
+            true,
+            None,
+            Step::None,
+            "paused",
+        ),
+        (
+            "followed again",
+            Saved::Founded,
+            true,
+            None,
+            Step::Refollow,
+            "ok",
+        ),
+        (
+            "lost, another source followed, store restored",
+            Saved::Founded,
+            true,
+            None,
+            Step::LoseFollowRestore,
+            "ok",
+        ),
     ];
-    for (name, saved, mirror, in_sources, refollow, want) in cases {
+    for (name, saved, mirror, in_sources, step, want) in cases {
+        let refollow = step == Step::Refollow;
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("meta-channel.json");
         let mut env = env(dir.path());
@@ -199,8 +249,8 @@ async fn the_relays_own_metadata_channel_over_its_lifecycle() {
         if mirror {
             env.insert("PEARTUBE_AUTO_MIRROR_METADATA".into(), "1".into());
         }
-        if in_sources {
-            env.insert("PEARTUBE_META_SOURCES".into(), lost.clone());
+        if let Some(spelling) = in_sources {
+            env.insert("PEARTUBE_META_SOURCES".into(), spelling.to_owned());
         }
         match saved {
             Saved::Nothing => {}
@@ -219,6 +269,36 @@ async fn the_relays_own_metadata_channel_over_its_lifecycle() {
             }
         }
         let before = std::fs::read_to_string(&file).ok();
+        if step == Step::LoseFollowRestore {
+            // The corestore goes away: the saved channel opens read-only and is lost.
+            let store = dir.path().join("corestore");
+            let kept = dir.path().join("corestore.kept");
+            std::fs::rename(&store, &kept).unwrap();
+            let relay = Relay::listen(env.clone()).await.expect("relay listens");
+            relay
+                .start()
+                .await
+                .unwrap_or_else(|error| panic!("{name}: startup goes on: {error}"));
+            let addr = relay.addresses()[0];
+            let status = wait_meta(addr, |s| !s.is_null()).await;
+            assert_eq!(status["state"], "lost", "{name}: lost without its store");
+            let body = json!({ "key": "cd".repeat(32) }).to_string();
+            tokio::task::spawn_blocking(move || {
+                try_request_json_as(addr, "POST", "/v1/meta/sources", &body, TOKEN)
+            })
+            .await
+            .unwrap();
+            let status = tokio::task::spawn_blocking(move || meta_status(addr, Some(TOKEN)))
+                .await
+                .unwrap();
+            assert_eq!(
+                status["state"], "lost",
+                "{name}: another follow keeps it lost"
+            );
+            relay.shutdown().await;
+            std::fs::remove_dir_all(&store).unwrap();
+            std::fs::rename(&kept, &store).unwrap();
+        }
         let relay = Relay::listen(env).await.expect("relay listens");
         relay
             .start()
@@ -236,7 +316,7 @@ async fn the_relays_own_metadata_channel_over_its_lifecycle() {
             .unwrap();
             let paused = wait_meta(addr, |s| s["state"] == "paused").await;
             assert_eq!(paused["state"], "paused", "{name}: unfollowing pauses");
-            let body = json!({ "key": key }).to_string();
+            let body = json!({ "uri": format!("peartube://meta/{key}") }).to_string();
             tokio::task::spawn_blocking(move || {
                 try_request_json_as(addr, "POST", "/v1/meta/sources", &body, TOKEN)
             })

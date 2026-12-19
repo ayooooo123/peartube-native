@@ -605,7 +605,7 @@ impl ApiServerTrait<CoreNode> for LoopbackApi {
             }),
             on_meta_sources_changed: Some({
                 let settings = settings.clone();
-                Arc::new(move |list| {
+                Arc::new(move |list, _change| {
                     let settings = settings.clone();
                     Box::pin(async move {
                         let keys: Vec<String> = list.into_iter().map(|s| s.key).collect();

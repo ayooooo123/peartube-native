@@ -2134,9 +2134,9 @@ impl<N: Node> Api<N> {
                     self.sync_source_add_to_account(&node, source).await;
                     self.sources_changed(&node).await;
                 }
-                crate::node::api::OpenUri::Meta { .. } => {
+                crate::node::api::OpenUri::Meta { source } => {
                     if let Some(meta) = node.meta() {
-                        self.meta_sources_changed(&meta).await;
+                        self.meta_sources_changed(&meta, &source.key).await;
                     }
                     broadcast(&self.sse, "update");
                 }
@@ -2576,9 +2576,14 @@ impl<N: Node> Api<N> {
         let _ = node.account_delete(&format!("source:{key}")).await;
     }
 
-    async fn meta_sources_changed(&self, meta: &crate::node::meta::MetaStore) {
+    /// The followed metadata sources changed after `/v1/open` followed `added`.
+    async fn meta_sources_changed(&self, meta: &crate::node::meta::MetaStore, added: &str) {
         if let Some(changed) = &self.options.on_meta_sources_changed {
-            changed(meta.list_sources()).await;
+            let change = crate::meta_http::MetaSourceChange {
+                added: Some(added.to_owned()),
+                removed: None,
+            };
+            changed(meta.list_sources(), change).await;
         }
     }
 

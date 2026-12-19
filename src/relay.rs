@@ -389,19 +389,33 @@ impl Relay {
                     let settings = settings.clone();
                     let meta_channel = meta_channel.clone();
                     let weak = weak.clone();
-                    Arc::new(move |list| {
+                    Arc::new(move |list, change| {
                         let storage = storage.clone();
                         let settings = settings.clone();
                         let meta_channel = meta_channel.clone();
                         let weak = weak.clone();
                         Box::pin(async move {
-                            // Unfollowing the relay's own channel pauses it and following it again
-                            // resumes it at once; the saved key is never forgotten.
+                            // Only an explicit unfollow of the relay's own channel pauses it, and
+                            // only following it again resumes it, at once; any other change (a
+                            // lost channel missing from the list) leaves it as it is. The saved key
+                            // is never forgotten.
                             if let Some(mut saved) =
                                 crate::node::meta_helpers::load_meta_channel(&storage)
                             {
-                                let followed = list.iter().any(|s| s.key == saved.key);
-                                if followed == saved.paused {
+                                let names = |spec: &Option<String>| {
+                                    spec.as_deref().and_then(meta_key_of).as_ref()
+                                        == Some(&saved.key)
+                                };
+                                let followed = if names(&change.added) {
+                                    Some(true)
+                                } else if names(&change.removed) {
+                                    Some(false)
+                                } else {
+                                    None
+                                };
+                                if let Some(followed) = followed
+                                    && followed == saved.paused
+                                {
                                     saved.paused = !followed;
                                     if let Err(error) = crate::node::meta_helpers::save_meta_channel(
                                         &storage, &saved,
@@ -1727,10 +1741,21 @@ impl Relay {
 /// relay's own channel, which opens only through `run_auto_mirror_metadata`. A channel whose
 /// corestore is gone is then reported as lost instead of stopping the open.
 fn node_meta_sources(storage: &Path, keys: Vec<String>) -> Vec<String> {
-    let own = crate::node::meta_helpers::load_meta_channel(storage).map(|saved| saved.key);
+    let Some(own) = crate::node::meta_helpers::load_meta_channel(storage).map(|saved| saved.key)
+    else {
+        return keys;
+    };
     keys.into_iter()
-        .filter(|key| own.as_ref() != Some(key))
+        .filter(|key| meta_key_of(key).as_ref() != Some(&own))
         .collect()
+}
+
+/// `metaKeyOf`: the key a metadata source spec names, as the node opens it (any case, a 64-hex key
+/// or a `peartube://meta/` link), or `None` when the node would refuse it.
+fn meta_key_of(spec: &str) -> Option<String> {
+    crate::node::meta_helpers::parse_meta_spec(spec, None, None)
+        .ok()
+        .map(|parsed| parsed.key)
 }
 
 /// `autoMirror.status({ owner })`: the public sees the state and a fixed code; the key, the saved

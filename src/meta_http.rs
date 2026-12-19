@@ -41,9 +41,17 @@ const ART_CACHE_CONTROL: &str = "public, max-age=31536000, immutable";
 pub const MAX_META_CACHE_BODY: usize = 768 * 1024;
 const MAX_BASE64_ART_CHARS: usize = 400_000;
 
-/// `state.onMetaSourcesChanged(sources)`: persists subscribed metadata channels.
+/// `state.onMetaSourcesChanged(sources, change)`: persists subscribed metadata channels. `sources` is the followed
+/// list after the change; the change names the one source followed or unfollowed.
 pub type OnMetaSourcesChanged =
-    Arc<dyn Fn(Vec<MetaSourceInfo>) -> BoxFuture<'static, ()> + Send + Sync>;
+    Arc<dyn Fn(Vec<MetaSourceInfo>, MetaSourceChange) -> BoxFuture<'static, ()> + Send + Sync>;
+
+/// `{ added }` or `{ removed }`: the source key a follow or unfollow names, as the request gave it.
+#[derive(Clone, Debug, Default)]
+pub struct MetaSourceChange {
+    pub added: Option<String>,
+    pub removed: Option<String>,
+}
 
 /// Optional callback invoked after `DELETE /v1/meta/sources/<key>` with the removed key.
 pub type OnMetaSourceRemoved = Arc<dyn Fn(String) -> BoxFuture<'static, ()> + Send + Sync>;
@@ -545,10 +553,14 @@ async fn post_meta_sources(ctx: &MetaRouteCtx<'_>, payload: Value) -> Result<Val
     if let Some(seed) = seed_opt {
         meta.set_seed_full(seed);
     }
-    if added.is_some()
+    if let Some(src) = &added
         && let Some(cb) = ctx.on_meta_sources_changed
     {
-        cb(meta.list_sources()).await;
+        let change = MetaSourceChange {
+            added: Some(src.key.clone()),
+            removed: None,
+        };
+        cb(meta.list_sources(), change).await;
     }
     if (p2p_opt.is_some() || seed_opt.is_some())
         && let Some(settings) = ctx.settings
@@ -586,7 +598,11 @@ async fn delete_meta_source(ctx: &MetaRouteCtx<'_>, raw_key: &str) -> Result<Val
         .map_err(|e| HttpError::new(400, e))?;
     let sources = meta.list_sources();
     if let Some(cb) = ctx.on_meta_sources_changed {
-        cb(sources).await;
+        let change = MetaSourceChange {
+            added: None,
+            removed: Some(key.clone()),
+        };
+        cb(sources, change).await;
     }
     if let Some(cb) = ctx.on_meta_source_removed {
         cb(key).await;

@@ -493,7 +493,7 @@ async fn meta_sources_owner_guard_crud_and_peer_mesh_stats() {
         api_token: Some("meta-secret".to_owned()),
         on_meta_sources_changed: Some({
             let calls = changed_calls.clone();
-            Arc::new(move |_list| {
+            Arc::new(move |_list, _change| {
                 let calls = calls.clone();
                 Box::pin(async move {
                     calls.fetch_add(1, Ordering::SeqCst);
