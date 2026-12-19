@@ -2940,6 +2940,11 @@ impl BlobIndex {
 }
 
 impl super::network::ContentIndex for BlobIndex {
+    fn incomplete_slot(&self, key: &[u8; 32]) -> bool {
+        self.0
+            .upgrade()
+            .is_some_and(|shared| shared.blobs.get().is_some_and(|b| b.incomplete_slot(key)))
+    }
     fn owned(&self) -> Vec<[u8; 32]> {
         let Some(blobs) = self
             .0
@@ -3462,7 +3467,7 @@ impl Node for CoreNode {
 
     async fn append(&self, op: Value) -> Result<(), Self::Error> {
         let _pending = match announced_blob(&op) {
-            Some(key) => Some(self.blobs().announce_gate(key).await?),
+            Some(key) => Some(self.blobs().admit_announce(key, &op).await?),
             None => None,
         };
         append_op(self.channel(), self.catalog(), op).await
@@ -3477,7 +3482,7 @@ impl Node for CoreNode {
         let pending = match announced_blob(&op) {
             Some(key) => Some(
                 self.blobs()
-                    .announce_gate(key)
+                    .admit_announce(key, &op)
                     .await
                     .map_err(|error| super::admission::AppendError::Failed(error.to_string()))?,
             ),

@@ -327,7 +327,7 @@ async fn migrate_same_store(
     failed_channels: &mut HashSet<[u8; 32]>,
     unread: &mut Vec<String>,
 ) -> Result<(u64, u64), String> {
-    let (Some(blobs), Some(net)) = (shared.blobs.get(), shared.net.get()) else {
+    let Some(blobs) = shared.blobs.get() else {
         return Err("Node is not open".to_owned());
     };
     let founded: Vec<String> = shared
@@ -371,16 +371,10 @@ async fn migrate_same_store(
                     .map_err(|error| error.to_string())?,
                 None => false,
             };
-            let Some(blob_key) = op
-                .get("blobs")
-                .and_then(Value::as_str)
-                .and_then(parse_hex32)
-                .filter(|_| adopted)
-            else {
+            if !adopted {
                 skipped += 1;
                 continue;
-            };
-            net.announce_content(blob_key);
+            }
             let before = channel.local_length();
             channel
                 .append(Value::Object(next_announce(&op)))

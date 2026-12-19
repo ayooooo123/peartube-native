@@ -286,6 +286,10 @@ pub trait WakeupSink: Send + Sync {
 /// What the announcement rotation enumerates from the blob store: `network.js` reads
 /// `ctx.blobs.ownedBlobs` and (for a relay) `cachedBlobs`/`blobCores` directly.
 pub trait ContentIndex: Send + Sync {
+    /// Recheck at admission: a queued rotation may predate a slot's removal.
+    fn incomplete_slot(&self, _key: &[u8; 32]) -> bool {
+        false
+    }
     /// `primeContent`'s boot joins: the videos this node published, complete legacy slots first,
     /// then the per-video cores, in the app's announcement order.
     fn owned(&self) -> Vec<[u8; 32]>;
@@ -2494,6 +2498,12 @@ impl Network {
             return;
         }
         let mut state = lock(&self.content);
+        if lock(&self.content_index)
+            .as_ref()
+            .is_some_and(|index| index.incomplete_slot(&key))
+        {
+            return;
+        }
         if Self::touch(&mut state.announced, &key) {
             return;
         }

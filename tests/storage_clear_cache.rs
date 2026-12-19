@@ -1944,6 +1944,8 @@ async fn remove_saved_media_legacy_slot_repin_and_replay_from_peer() {
         lookup.is_ok() && !node.net().content_topics().contains(&key),
         "pin looks up the missing span instead of offering the slot"
     );
+    node.remove_saved_media(vec![]).await.unwrap();
+    node.pin(&a.key, true).await.unwrap();
     let pipe = link(node.store(), &peer);
     tokio::time::timeout(Duration::from_secs(10), async {
         while slot.count_local(0, 3) != 3 {
@@ -1953,6 +1955,12 @@ async fn remove_saved_media_legacy_slot_repin_and_replay_from_peer() {
     .await
     .expect("pin downloads without playback");
     unlink(pipe);
+    node.remove_saved_media(vec![]).await.unwrap();
+    assert_eq!(
+        slot.count_local(0, 3),
+        3,
+        "a fully restored film needs fresh consent"
+    );
     assert_eq!(
         tokio::time::timeout(Duration::from_secs(5), play(a.stream_url.clone()))
             .await
@@ -1969,6 +1977,200 @@ async fn remove_saved_media_legacy_slot_repin_and_replay_from_peer() {
     assert_eq!(actual.as_ref(), bytes.as_slice());
     assert_eq!(slot.count_local(3, 5), 2, "retained span survives replay");
     unlink(pipe);
+    node.close().await.unwrap();
+    peer.close().await;
+}
+
+async fn legacy_film(
+    node: &peartube_native::node::core::CoreNode,
+    name: &str,
+    id: &str,
+    data: &[u8],
+) -> peartube_native::node::api::Published {
+    let core = node.store().get(StoreGetOptions::name(name)).await.unwrap();
+    let blob = hyperblobs::Blobs::new(core.core().clone(), 65536)
+        .put(data)
+        .await
+        .unwrap();
+    node.publish_channel(json!({"type":"announce","id":id,"title":id,"size":data.len(),
+        "sha256":hex_encode(&Sha256::digest(data)),"blobs":hex_encode(core.key()),
+        "blob":{"blockOffset":blob.block_offset,"blockLength":blob.block_length,"byteOffset":blob.byte_offset,"byteLength":blob.byte_length}}),None).await.unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn legacy_recovery_migration_only_announces_complete_slots() {
+    for removed in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let storage = root.path();
+        let guest =
+            create_node(json!({"storage":storage,"guest":true,"bootstrap":["127.0.0.1:9"]}))
+                .await
+                .unwrap();
+        let a = legacy_film(
+            &guest,
+            "blobs",
+            "imdb:tt0088763",
+            &payload_block(13, 3 * 65536),
+        )
+        .await;
+        let b = legacy_film(&guest, "blobs", "imdb:tt0133093", &payload_block(28, 65536)).await;
+        if removed {
+            guest.remove_saved_media(vec![a.key]).await.unwrap();
+        }
+        guest.ensure_vault().await.unwrap();
+        guest.close().await.unwrap();
+        drop(guest);
+        let node = create_node(
+            json!({"storage":storage,"guest":false,"join":false,"bootstrap":["127.0.0.1:9"]}),
+        )
+        .await
+        .unwrap();
+        let migrated = node
+            .migrate_local_library(Default::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            migrated.zero_copy, 2,
+            "both catalog entries survive migration"
+        );
+        let slot = node.blob_core(&b.announce.blobs).await.unwrap();
+        assert_eq!(slot.count_local(3, 4), 1);
+        assert_eq!(
+            node.net().content_topics().contains(slot.key()),
+            !removed,
+            "same-store migration must not offer a partial slot"
+        );
+        node.close().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn legacy_recovery_duplicate_checks_the_alternate_before_offering() {
+    let root = tempfile::tempdir().unwrap();
+    let node = removal_node(root.path()).await;
+    let data = payload_block(27, 3 * 65536);
+    let slot = legacy_film(&node, "blobs", "imdb:tt0088763", &data).await;
+    let other = legacy_film(&node, "listed-copy", "imdb:tt0133093", &data).await;
+    let listed = node
+        .store()
+        .get(StoreGetOptions::name("listed-copy"))
+        .await
+        .unwrap();
+    listed.clear(0, 2).await.unwrap();
+    node.search(None, SearchOptions::default()).await.unwrap();
+    let alt = node.blob_core(&slot.announce.blobs).await.unwrap();
+    let served = node.resolve_media_session(*listed.key()).await.unwrap();
+    assert_eq!(
+        served.key(),
+        alt.key(),
+        "the complete identical slot is usable"
+    );
+    served.close();
+    node.remove_saved_media(vec![slot.key]).await.unwrap();
+    assert_eq!(alt.count_local(0, 3), 0);
+    let served = node.resolve_media_session(*listed.key()).await.unwrap();
+    assert_eq!(served.key(), listed.key());
+    assert!(
+        !node.net().content_topics().contains(alt.key()),
+        "the missing duplicate is not a server"
+    );
+    assert!(
+        node.net().lookup_topics().contains(alt.key()),
+        "the missing duplicate gets a lookup"
+    );
+    assert_eq!(hex_encode(listed.key()), other.announce.blobs);
+    node.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn legacy_recovery_partial_replay_obeys_clear_restart_and_ceiling() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("node");
+    let node = removal_node(&dir).await;
+    let a = legacy_film(
+        &node,
+        "blobs",
+        "imdb:tt0088763",
+        &payload_block(11, 3 * 65536),
+    )
+    .await;
+    let b = legacy_film(&node, "blobs", "imdb:tt0133093", &payload_block(12, 65536)).await;
+    let slot = node.blob_core(&a.announce.blobs).await.unwrap();
+    let peer = Corestore::open(&root.path().join("peer")).unwrap();
+    let copy = peer.get(StoreGetOptions::key(*slot.key())).await.unwrap();
+    let pipe = link(node.store(), &peer);
+    copy.update(Some(Duration::from_secs(5))).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(8), copy.download(0, Some(3), true))
+        .await
+        .unwrap()
+        .unwrap();
+    node.remove_saved_media(vec![a.key.clone()]).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(8), slot.download(1, Some(2), true))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(slot.count_local(0, 3), 1);
+    unlink(pipe);
+    drop(slot);
+    node.close().await.unwrap();
+    drop(node);
+    let node = removal_node(&dir).await;
+    let slot = node.blob_core(&b.announce.blobs).await.unwrap();
+    assert_eq!(
+        node.clear_cache(Some(&b.key), None)
+            .await
+            .unwrap()
+            .cleared_bytes,
+        0
+    );
+    assert_eq!(slot.count_local(0, 3), 1);
+    node.clear_cache(None, None).await.unwrap();
+    assert_eq!(
+        slot.count_local(0, 3),
+        0,
+        "clear after restart frees only the partial replay"
+    );
+    for entry_only in [true, false] {
+        let pipe = link(node.store(), &peer);
+        tokio::time::timeout(Duration::from_secs(8), slot.download(0, Some(1), true))
+            .await
+            .unwrap()
+            .unwrap();
+        unlink(pipe);
+        assert_eq!(slot.count_local(0, 3), 1);
+        if entry_only {
+            node.clear_cache(Some(&a.key), None).await.unwrap();
+        } else {
+            node.set_cache_max_bytes(1.0).await;
+            node.enforce_cache_ceiling(Some(&"ff".repeat(32)))
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            slot.count_local(0, 3),
+            0,
+            "entry clear and automatic eviction reclaim a replay"
+        );
+        assert_eq!(
+            slot.core().get_local(3).unwrap().unwrap().as_ref(),
+            payload_block(12, 65536).as_slice()
+        );
+    }
+    let pipe = link(node.store(), &peer);
+    tokio::time::timeout(Duration::from_secs(8), slot.download(0, Some(1), true))
+        .await
+        .unwrap()
+        .unwrap();
+    unlink(pipe);
+    node.publish_channel(json!({"type":"announce","id":"imdb:tt7654444","title":"Retained excerpt","blobs":a.announce.blobs,
+    "blob":{"blockOffset":0,"blockLength":1,"byteOffset":0,"byteLength":65536},"size":65536,
+    "sha256":hex_encode(&Sha256::digest(slot.core().get_local(0).unwrap().unwrap()))}),None).await.unwrap();
+    node.clear_cache(None, None).await.unwrap();
+    assert_eq!(
+        slot.count_local(0, 1),
+        1,
+        "a later overlapping cut never inherited release consent"
+    );
     node.close().await.unwrap();
     peer.close().await;
 }

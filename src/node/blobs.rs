@@ -710,6 +710,7 @@ struct Inner<C: ChannelView, S: ContentSwarm, H: BlobHost> {
     /// released core stays writable and keeps its length; blocks a replay fetches again are cache,
     /// and the file is this device's own again only once it is whole.
     released: Mutex<HashSet<[u8; 32]>>,
+    released_slots: Mutex<HashMap<String, Vec<[u64; 2]>>>,
     pins: Mutex<PinState>,
     hex_gates: Mutex<HashMap<[u8; 32], Weak<tokio::sync::Mutex<()>>>>,
     /// Announces not in the channel yet, by file: waiting for the file's gate, or written but not
@@ -812,6 +813,7 @@ where
             source_peers: Mutex::new(HashSet::new()),
             kept: Mutex::new(Vec::new()),
             released: Mutex::new(HashSet::new()),
+            released_slots: Mutex::new(HashMap::new()),
             pins: Mutex::new(PinState::default()),
             hex_gates: Mutex::new(HashMap::new()),
             queued_announces: Arc::new(Mutex::new(HashMap::new())),
@@ -857,6 +859,19 @@ where
         blobs.load_lru();
         blobs.load_kept();
         blobs.load_released();
+        if let Ok(data) = std::fs::read(blobs.inner.storage.join("released-slots.json")) {
+            if let Ok(mut slots) = serde_json::from_slice::<HashMap<String, Vec<[u64; 2]>>>(&data) {
+                slots.retain(|key, spans| {
+                    blobs.inner.slots.iter().any(|slot| {
+                        hex(&slot.key) == *key
+                            && spans
+                                .iter()
+                                .all(|[a, b]| a < b && *b <= slot.session.length())
+                    })
+                });
+                *lock(&blobs.inner.released_slots) = slots;
+            }
+        }
         blobs.load_pins();
         blobs.hydrate_owned().await?;
         let _ = blobs.hydrate_cached_lru().await;
@@ -889,6 +904,25 @@ where
                 let len = core.length();
                 len > 0 && core.count_local(0, len) == len
             })
+    }
+
+    // A slot's writer key protects its retained films, but grants no right to advertise holes.
+    pub(super) fn incomplete_slot(&self, key: &[u8; 32]) -> bool {
+        self.inner.slot_set.contains(key) && !self.complete_slot(key)
+    }
+
+    fn can_announce(&self, key: &[u8; 32]) -> bool {
+        self.owned(key).is_some() || self.complete_slot(key)
+    }
+
+    fn want_blob(&self, key: [u8; 32]) {
+        let complete = self.can_announce(&key);
+        if !complete && self.inner.slot_set.contains(&key) {
+            self.inner.swarm.stop_announcing(key);
+            self.inner.swarm.want(key, false, false);
+        } else {
+            self.inner.swarm.want(key, complete, self.holds_all(&key));
+        }
     }
 
     pub fn is_owned_blob(&self, key: &[u8; 32]) -> bool {
@@ -987,6 +1021,90 @@ where
         Ok(byte_length)
     }
 
+    fn cache_candidate(&self, key: &[u8; 32]) -> bool {
+        !self.is_owned_blob(key)
+            || (self.inner.slot_set.contains(key)
+                && lock(&self.inner.released_slots).contains_key(&hex(key)))
+    }
+
+    // Only intervals explicitly released by the owner are replay cache. Never infer consent
+    // from holes in a writable slot. The JS engine reads the same half-open intervals.
+    fn update_released_slot(
+        &self,
+        key: &[u8; 32],
+        start: u64,
+        end: u64,
+        release: bool,
+    ) -> std::io::Result<()> {
+        let mut current = lock(&self.inner.released_slots);
+        let id = hex(key);
+        if !release
+            && !current
+                .get(&id)
+                .is_some_and(|ranges| ranges.iter().any(|[a, b]| *a < end && start < *b))
+        {
+            return Ok(());
+        }
+        let mut next = current.clone();
+        let ranges = next.entry(id.clone()).or_default();
+        ranges.retain(|[a, b]| *a >= end || start >= *b);
+        if release {
+            ranges.push([start, end]);
+        } else if ranges.is_empty() {
+            next.remove(&id);
+        }
+        let payload = serde_json::to_vec(&next).map_err(std::io::Error::other)?;
+        write_private_atomic(&self.inner.storage.join("released-slots.json"), &payload)?;
+        *current = next;
+        Ok(())
+    }
+
+    async fn slot_replay_bytes(&self, key: &[u8; 32], clear: bool, entry: Option<&Blob>) -> u64 {
+        let Some(core) = self.open_core(key) else {
+            return 0;
+        };
+        let Some(spans) = lock(&self.inner.released_slots).get(&hex(key)).cloned() else {
+            return 0;
+        };
+        let mut bytes = 0;
+        for [mut start, mut end] in spans {
+            if start >= end || end > core.length() {
+                continue;
+            }
+            let present = core.count_local(start, end);
+            // A completely restored film is owned again, even after unpinning.
+            if present == 0 || present == end - start {
+                continue;
+            }
+            if let Some(b) = entry {
+                start = start.max(b.block_offset);
+                end = end.min(b.block_offset.saturating_add(b.block_length));
+            }
+            if start >= end || end > core.length() {
+                continue;
+            }
+            let blocks = if entry.is_some() {
+                core.count_local(start, end)
+            } else {
+                present
+            };
+            if blocks == 0 {
+                continue;
+            }
+            if clear
+                && (self.is_held(key)
+                    || self.announce_queued(key)
+                    || self.inner.host.closing()
+                    || lock(&self.inner.pending_keep).contains(key)
+                    || self.free_blocks(&core, start, end).await.is_err())
+            {
+                break;
+            }
+            bytes += scaled(blocks, core.length(), core.byte_length());
+        }
+        bytes
+    }
+
     /// Only the selected span goes; the writable slot and unrelated films remain.
     pub(super) async fn release_slot_locked(
         &self,
@@ -994,6 +1112,7 @@ where
         start: u64,
         end: u64,
     ) -> Result<(), BlobsError> {
+        self.update_released_slot(core.key(), start, end, true)?;
         let cleared = self.free_blocks(core, start, end).await;
         *lock(&self.inner.owned_frees)
             .entry(*core.key())
@@ -1029,6 +1148,27 @@ where
 
     /// Cross the gate to check for a concurrent free. Only the pending count, never the mutex,
     /// follows the write through admission, which may wait indefinitely for an offline owner.
+    pub(super) async fn admit_announce(
+        &self,
+        key: [u8; 32],
+        op: &Value,
+    ) -> Result<PendingAnnounce, BlobsError> {
+        let pending = self.announce_gate(key).await?;
+        // Until this write lands the pending guard blocks eviction. An earlier release
+        // does not cover the new reference once it is in the channel.
+        if self.inner.slot_set.contains(&key)
+            && let Some(entry) = announce_from_op(op)
+        {
+            let start = entry.blob.block_offset;
+            self.update_released_slot(
+                &key,
+                start,
+                start.saturating_add(entry.blob.block_length),
+                false,
+            )?;
+        }
+        Ok(pending)
+    }
     pub async fn announce_gate(&self, key: [u8; 32]) -> Result<PendingAnnounce, BlobsError> {
         let frees = self.owned_frees(&key);
         let pending = self.announce_pending(key);
@@ -1357,15 +1497,13 @@ where
 
     fn pump_pins(&self) {
         while !self.inner.host.closing() {
-            let next = {
-                let mut pins = lock(&self.inner.pins);
-                if pins.jobs.len() >= PIN_CONCURRENCY || pins.queue.is_empty() {
-                    break;
-                }
-                let key = pins.queue.remove(0);
-                pins.by_key.get(&key).cloned().map(|rec| (key, rec))
-            };
-            let Some((key, record)) = next else {
+            // Reserve the job before a fast worker can finish, or another pin can replace it.
+            let mut pins = lock(&self.inner.pins);
+            if pins.jobs.len() >= PIN_CONCURRENCY || pins.queue.is_empty() {
+                break;
+            }
+            let key = pins.queue.remove(0);
+            let Some(record) = pins.by_key.get(&key).cloned() else {
                 continue;
             };
             let Some(blob_key) = parse_hex32(&record.blobs) else {
@@ -1378,13 +1516,23 @@ where
             let job_key = key.clone();
             let handle = tokio::spawn(async move {
                 let done = blobs.run_pin_download(&record, blob_key).await;
-                lock(&blobs.inner.pins).jobs.remove(&job_key);
+                {
+                    let mut pins = lock(&blobs.inner.pins);
+                    if !pins
+                        .jobs
+                        .get(&job_key)
+                        .is_some_and(|job| job.id() == tokio::task::id())
+                    {
+                        return;
+                    }
+                    pins.jobs.remove(&job_key);
+                }
                 if !done && !blobs.inner.host.closing() {
                     blobs.retry_pin_later(job_key);
                 }
                 blobs.pump_pins();
             });
-            lock(&self.inner.pins).jobs.insert(key, handle);
+            pins.jobs.insert(key, handle);
         }
     }
 
@@ -1406,7 +1554,7 @@ where
         if core.length() >= end && core.count_local(start, end) >= len {
             return true;
         }
-        self.inner.swarm.want(blob_key, false, false);
+        self.want_blob(blob_key);
         if core.core().peer_count() == 0 {
             let ch = (!record.channel.is_empty()).then_some(record.channel.as_str());
             self.inner.swarm.refresh_overlay(ch);
@@ -2203,9 +2351,7 @@ where
             {
                 continue;
             }
-            let alt_owned = self.is_owned_blob(&alt_key);
-            let alt_holds = self.holds_all(&alt_key);
-            self.inner.swarm.want(alt_key, alt_owned, alt_holds);
+            self.want_blob(alt_key);
             let Ok(alt_core) = self.blob_core(&alt_key).await else {
                 continue;
             };
@@ -2773,6 +2919,9 @@ where
         }
         let _gate = self.blob_gate(key).await;
         if self.is_owned_blob(&key) {
+            if self.can_announce(&key) {
+                self.inner.swarm.announce(key);
+            }
             return Ok(true);
         }
         let session = self.open_key(key, true).await?;
@@ -3324,6 +3473,10 @@ where
                 .collect()
         };
         for (key, session) in open {
+            if self.inner.slot_set.contains(&key) && !self.is_held(&key) {
+                total += self.slot_replay_bytes(&key, false, None).await;
+                continue;
+            }
             if self.is_owned_blob(&key)
                 || self.is_held(&key)
                 || session.length() == 0
@@ -3380,7 +3533,7 @@ where
         max_touch_seq: u64,
     ) -> (u64, Option<(u64, u64, u64)>) {
         if self.inner.host.closing()
-            || self.is_owned_blob(key)
+            || !self.cache_candidate(key)
             || self.is_held(key)
             || Some(*key) == keep_blobs_hex
             || lock(&self.inner.pending_keep).contains(key)
@@ -3392,7 +3545,7 @@ where
         };
         if self.inner.host.closing()
             || self.inner.store.store().is_closed()
-            || self.is_owned_blob(key)
+            || !self.cache_candidate(key)
             || self.is_held(key)
             || Some(*key) == keep_blobs_hex
             || lock(&self.inner.pending_keep).contains(key)
@@ -3412,8 +3565,10 @@ where
         if check_active && (self.combined_stream_state().1.contains(key) || self.is_warming(key)) {
             return (0, None);
         }
-        let is_slot = self.inner.slot_set.contains(key);
-        if !is_slot {
+        if self.inner.slot_set.contains(key) {
+            return (self.slot_replay_bytes(key, true, None).await, None);
+        }
+        {
             let open = lock(&self.inner.cores).map.remove(key);
             if let Some(entry) = open {
                 entry.session.close();
@@ -3439,23 +3594,17 @@ where
                 return (0, None);
             }
         }
-        let core = if is_slot {
-            self.open_core(key)
-        } else {
-            self.open_key(*key, true).await.ok().map(Arc::new)
-        };
+        let core = self.open_key(*key, true).await.ok().map(Arc::new);
         let Some(core) = core else { return (0, None) };
         let dp = core.core().storage().data_pointer();
         let len = core.length();
-        let result = self.clear_open_core(key, &core, is_slot).await;
-        if !is_slot {
-            core.close();
-        }
+        let result = self.clear_open_core(key, &core).await;
+        core.close();
         let range = (result > 0 && len > 0).then_some((dp, 0, len));
         (result, range)
     }
 
-    async fn clear_open_core(&self, key: &[u8; 32], core: &Arc<Session>, is_slot: bool) -> u64 {
+    async fn clear_open_core(&self, key: &[u8; 32], core: &Arc<Session>) -> u64 {
         if self.own_writable(core, key) || self.is_owned_blob(key) || self.is_held(key) {
             return 0;
         }
@@ -3463,13 +3612,7 @@ where
             self.prune_stale_cache_entry(key);
             return 0;
         }
-        let blocks = if is_slot {
-            self.ensure_block_counter(core).await;
-            self.sync_block_counter(core).await;
-            self.local_blocks(key)
-        } else {
-            core.count_local(0, core.length())
-        };
+        let blocks = core.count_local(0, core.length());
         let mut cleared = 0u64;
         if blocks > 0 {
             cleared = core
@@ -3669,7 +3812,7 @@ where
         }
         let mut victims: Vec<([u8; 32], u64, u64)> = keys
             .into_iter()
-            .filter(|key| !self.is_owned_blob(key) && !self.is_held(key))
+            .filter(|key| self.cache_candidate(key) && !self.is_held(key))
             .filter(|key| Some(*key) != playing && !streaming.contains(key))
             .filter(|key| !self.is_warming(key))
             .map(|key| {
@@ -3880,7 +4023,10 @@ where
             keys
         };
         for blobs in all {
-            if Some(blobs) == keep_blobs_hex || self.is_owned_blob(&blobs) || self.is_held(&blobs) {
+            if Some(blobs) == keep_blobs_hex
+                || !self.cache_candidate(&blobs)
+                || self.is_held(&blobs)
+            {
                 continue;
             }
             cleared += self.clear_blob_hex(&blobs).await;
@@ -3909,7 +4055,7 @@ where
                 reclaimed_bytes: 0,
             });
         };
-        if self.is_owned_blob(&blobs) || self.is_held(&blobs) {
+        if !self.cache_candidate(&blobs) || self.is_held(&blobs) {
             return Ok(CacheCleared {
                 cleared_bytes: 0,
                 reclaimed_bytes: 0,
@@ -3925,7 +4071,7 @@ where
         };
         if self.inner.host.closing()
             || self.inner.store.store().is_closed()
-            || self.is_owned_blob(&blobs)
+            || !self.cache_candidate(&blobs)
             || self.is_held(&blobs)
             || lock(&self.inner.pending_keep).contains(&blobs)
         {
@@ -3934,8 +4080,15 @@ where
                 reclaimed_bytes: 0,
             });
         }
-        let is_slot = self.inner.slot_set.contains(&blobs);
-        if !is_slot {
+        if self.inner.slot_set.contains(&blobs) {
+            return Ok(CacheCleared {
+                cleared_bytes: self
+                    .slot_replay_bytes(&blobs, true, Some(&entry.blob))
+                    .await,
+                reclaimed_bytes: 0,
+            });
+        }
+        {
             let open = lock(&self.inner.cores).map.remove(&blobs);
             if let Some(open) = open {
                 open.session.close();
@@ -3969,11 +4122,7 @@ where
                 });
             }
         }
-        let core = if is_slot {
-            self.open_core(&blobs)
-        } else {
-            self.open_key(blobs, true).await.ok().map(Arc::new)
-        };
+        let core = self.open_key(blobs, true).await.ok().map(Arc::new);
         let Some(core) = core else {
             return Ok(CacheCleared {
                 cleared_bytes: 0,
@@ -4008,9 +4157,7 @@ where
                 self.inner.host.update();
             }
         }
-        if !is_slot {
-            core.close();
-        }
+        core.close();
         Ok(CacheCleared {
             cleared_bytes: cleared,
             reclaimed_bytes: reclaimed,
@@ -4363,7 +4510,7 @@ where
         }
         self.append_op(&op).await?;
         let blobs = parse_hex32(&op.blobs).unwrap_or_default();
-        if self.owned(&blobs).is_some() || self.complete_slot(&blobs) {
+        if self.can_announce(&blobs) {
             self.inner.swarm.announce(blobs);
         }
         Ok(self.published(op))
@@ -4372,8 +4519,8 @@ where
     async fn append_op(&self, op: &Announce) -> Result<(), BlobsError> {
         // Both publish paths know the file key here, including when it came from a new source.
         let key = parse_hex32(&op.blobs).ok_or(BlobsError::InvalidAnnounce)?;
-        let _pending = self.announce_gate(key).await?;
         let value = serde_json::to_value(op)?;
+        let _pending = self.admit_announce(key, &value).await?;
         self.inner
             .channel
             .append(&value)
@@ -4467,7 +4614,7 @@ where
             }
             self.append_op(&announce).await?;
             let key = parse_hex32(&announce.blobs).unwrap_or_default();
-            if !self.inner.slot_set.contains(&key) || self.complete_slot(&key) {
+            if !self.inner.slot_set.contains(&key) || self.can_announce(&key) {
                 self.inner.swarm.announce(key);
             }
             existing.insert(slice);
@@ -4732,7 +4879,7 @@ where
         if self.inner.slot_set.contains(&key) && slot_has_blocks(&core, entry) {
             return Ok(());
         }
-        self.inner.swarm.want(key, owned, holds_all);
+        self.want_blob(key);
         if !owned && !holds_all && core.core().peer_count() == 0 {
             self.inner.swarm.refresh_overlay(None);
         }
@@ -5053,7 +5200,7 @@ where
         let owned = self.owned(&key).is_some();
         let holds_all = self.holds_all(&key);
         if !slot {
-            self.inner.swarm.want(key, owned, holds_all);
+            self.want_blob(key);
         }
         self.inner
             .last_http_view_at
@@ -5076,7 +5223,7 @@ where
             // A slot's key covers several films. A missing span requires a lookup even
             // when this device owns the writer key and stores the adjacent film.
             if slot && !blob_local {
-                self.inner.swarm.want(key, false, false);
+                self.want_blob(key);
             }
             if !blob_local && core.core().peer_count() == 0 {
                 self.inner.swarm.refresh_overlay(None);
