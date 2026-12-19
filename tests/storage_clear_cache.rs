@@ -2184,6 +2184,169 @@ async fn check_slot_ranges(cut: bool) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn late_slot_watch_survives_unpin_restart_and_explicit_remove() {
+    use peartube_native::protocol::{BlobPointer, WatchEntry, format_watch_uri};
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("node");
+    let node = removal_node(&dir).await;
+    let data = payload_block(13, 3 * 65536);
+    let film = legacy_film(&node, "blobs", "imdb:tt0088763", &data).await;
+    let slot = node.blob_core(&film.announce.blobs).await.unwrap();
+    let peer = Corestore::open(&root.path().join("peer")).unwrap();
+    let copy = peer.get(StoreGetOptions::key(*slot.key())).await.unwrap();
+    let pipe = link(node.store(), &peer);
+    copy.update(Some(Duration::from_secs(5))).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(8), copy.download(0, Some(3), true))
+        .await
+        .unwrap()
+        .unwrap();
+    unlink(pipe);
+    node.remove_saved_media(vec![film.key.clone()])
+        .await
+        .unwrap();
+    assert_eq!(slot.count_local(0, 3), 0);
+    let uri = format_watch_uri(
+        &WatchEntry {
+            id: "imdb:tt7654444".into(),
+            title: "Cut".into(),
+            sha256: Some(hex_encode(&Sha256::digest(&data[65536..]))),
+            blobs: film.announce.blobs.clone(),
+            blob: Some(BlobPointer {
+                block_offset: 1,
+                block_length: 2,
+                byte_offset: 65536,
+                byte_length: 131072,
+            }),
+            synthetic: false,
+        },
+        "",
+        "channel",
+    );
+    let peartube_native::node::api::OpenUri::Watch { entry } =
+        node.open_uri(&uri, false).await.unwrap()
+    else {
+        panic!("watch")
+    };
+    node.pin(&entry.key, true).await.unwrap();
+    let pipe = link(node.store(), &peer);
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while slot.count_local(1, 3) != 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    unlink(pipe);
+    assert_eq!(slot.count_local(0, 1), 0);
+    node.remove_saved_media(vec![]).await.unwrap();
+    assert_eq!(
+        slot.count_local(1, 3),
+        2,
+        "the late watch did not inherit Film consent"
+    );
+    drop(slot);
+    node.close().await.unwrap();
+    drop(node);
+    let node = removal_node(&dir).await;
+    let slot = node.blob_core(&film.announce.blobs).await.unwrap();
+    node.clear_cache(None, None).await.unwrap();
+    for i in 1..3 {
+        assert_eq!(
+            slot.core().get_local(i).unwrap().unwrap().as_ref(),
+            &data[i as usize * 65536..(i as usize + 1) * 65536]
+        );
+    }
+    let peartube_native::node::api::OpenUri::Watch { entry } =
+        node.open_uri(&uri, false).await.unwrap()
+    else {
+        panic!("watch")
+    };
+    node.remove_saved_media(vec![film.key, entry.key])
+        .await
+        .unwrap();
+    assert_eq!(
+        slot.count_local(0, 3),
+        0,
+        "fresh consent for all references removes the Cut"
+    );
+    node.close().await.unwrap();
+    peer.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn late_slot_clear_does_not_close_the_other_film() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = removal_node(dir.path()).await;
+    use http_body_util::{BodyExt, Empty};
+    use hyper_util::{client::legacy::Client, rt::TokioExecutor};
+    node.ensure_blob_server().await.unwrap();
+    let a = legacy_film(
+        &node,
+        "blobs",
+        "imdb:tt0088763",
+        &payload_block(41, 3 * 65536),
+    )
+    .await;
+    let data = payload_block(42, 65536);
+    let b = legacy_film(&node, "blobs", "imdb:tt0133093", &data).await;
+    let slot = node.blob_core(&a.announce.blobs).await.unwrap();
+    let peer_dir = tempfile::tempdir().unwrap();
+    let peer = Corestore::open(peer_dir.path()).unwrap();
+    let copy = peer.get(StoreGetOptions::key(*slot.key())).await.unwrap();
+    let pipe = link(node.store(), &peer);
+    copy.update(Some(Duration::from_secs(5))).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(8), copy.download(0, Some(1), true))
+        .await
+        .unwrap()
+        .unwrap();
+    node.remove_saved_media(vec![a.key.clone()]).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(8), slot.download(0, Some(1), true))
+        .await
+        .unwrap()
+        .unwrap();
+    unlink(pipe);
+    node.pin(&b.key, true).await.unwrap();
+    let media = std::sync::Arc::new(peartube_native::media_session::MediaSessionManager::new());
+    media.set_node(Some(node.clone()));
+    let opened = media
+        .open(peartube_native::ipc_schema::peartube_ipc::MediaOpenReq {
+            key: b.key.clone(),
+            kind: "p2p".into(),
+            purpose: "play".to_owned(),
+            blobs: String::new(),
+            blob_spec: bytes::Bytes::new(),
+        })
+        .await
+        .unwrap();
+    node.clear_cache(Some(&a.key), None).await.unwrap();
+    assert_eq!(slot.count_local(0, 3), 0);
+    assert_eq!(media.active_count(), 1, "unrelated reader must survive");
+    node.clear_cache(None, None).await.unwrap();
+    assert_eq!(
+        media.active_count(),
+        1,
+        "a global cache clear must keep the same pinned reader"
+    );
+    let client = Client::builder(TokioExecutor::new()).build_http::<Empty<bytes::Bytes>>();
+    let response = client.get(b.stream_url.parse().unwrap()).await.unwrap();
+    assert!(response.status().is_success());
+    assert_eq!(
+        response
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .as_ref(),
+        data.as_slice()
+    );
+    assert!(media.close(opened.handle));
+    media.set_node(None);
+    node.close().await.unwrap();
+    peer.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn legacy_recovery_partial_replay_obeys_clear_restart_and_ceiling() {
     let root = tempfile::tempdir().unwrap();
     let dir = root.path().join("node");
@@ -2225,12 +2388,27 @@ async fn legacy_recovery_partial_replay_obeys_clear_restart_and_ceiling() {
         0
     );
     assert_eq!(slot.count_local(0, 3), 1);
+    let status = node.status().await;
+    assert_eq!(status.cached_bytes, 65536);
+    assert_eq!(status.blob_bytes, 65536, "saved bytes exclude the replay");
+    let report = node
+        .storage_breakdown(StorageBreakdownOptions::default())
+        .await;
+    assert_eq!(report["summary"]["ownedBytes"], 65536);
+    assert_eq!(report["summary"]["cachedCatalogBytes"], 65536);
     node.clear_cache(None, None).await.unwrap();
     assert_eq!(
         slot.count_local(0, 3),
         0,
         "clear after restart frees only the partial replay"
     );
+    let status = node.status().await;
+    assert_eq!((status.blob_bytes, status.cached_bytes), (65536, 0));
+    let report = node
+        .storage_breakdown(StorageBreakdownOptions::default())
+        .await;
+    assert_eq!(report["summary"]["ownedBytes"], 65536);
+    assert_eq!(report["summary"]["cachedCatalogBytes"], 0);
     for entry_only in [true, false] {
         let pipe = link(node.store(), &peer);
         tokio::time::timeout(Duration::from_secs(8), slot.download(0, Some(1), true))
@@ -2271,6 +2449,22 @@ async fn legacy_recovery_partial_replay_obeys_clear_restart_and_ceiling() {
         slot.count_local(0, 1),
         1,
         "a later overlapping cut never inherited release consent"
+    );
+    let pipe = link(node.store(), &peer);
+    tokio::time::timeout(Duration::from_secs(8), slot.download(1, Some(2), true))
+        .await
+        .unwrap()
+        .unwrap();
+    unlink(pipe);
+    node.clear_cache(None, None).await.unwrap();
+    assert_eq!(
+        slot.count_local(1, 3),
+        0,
+        "the remaining released portion is still cache"
+    );
+    assert_eq!(
+        slot.core().get_local(0).unwrap().unwrap().as_ref(),
+        &payload_block(11, 3 * 65536)[..65536]
     );
     node.close().await.unwrap();
     peer.close().await;

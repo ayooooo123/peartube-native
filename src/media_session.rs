@@ -749,6 +749,19 @@ impl BlobStreams for MediaSessionManager {
     fn abort_streams(&self, only: Option<[u8; 32]>, except: Option<[u8; 32]>) {
         self.abort_all(only, except);
     }
+    fn abort_span(&self, key: [u8; 32], start: u64, end: u64) {
+        let handles: Vec<u64> = lock(&self.sessions)
+            .iter()
+            .filter_map(|(&handle, rec)| {
+                let a = rec.blob.block_offset;
+                (key == rec.key && a < end && a.saturating_add(rec.blob.block_length) > start)
+                    .then_some(handle)
+            })
+            .collect();
+        for handle in handles {
+            self.close(handle);
+        }
+    }
 
     fn link(&self, _key: &[u8; 32], _blob: &BlobId, _mime: &str) -> String {
         String::new()

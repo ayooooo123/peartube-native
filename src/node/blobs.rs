@@ -284,6 +284,17 @@ pub trait BlobHost: Send + Sync {
     fn find_announce(&self, key: &str) -> SendFuture<'_, Option<Announce>>;
     /// Entries a direct watch link added that the catalog does not persist.
     fn ephemeral_announces(&self) -> SendFuture<'_, Vec<Announce>>;
+    /// Raw catalog pointers, including references learned through replication.
+    fn slot_references(&self, key: [u8; 32]) -> SendFuture<'_, Vec<Blob>> {
+        Box::pin(async move {
+            self.ephemeral_announces()
+                .await
+                .into_iter()
+                .filter(|entry| parse_hex32(&entry.blobs) == Some(key))
+                .map(|entry| entry.blob)
+                .collect()
+        })
+    }
     /// Walk the whole catalog once, so a cache pass sees blocks that survived a restart.
     fn refresh_catalog(&self) -> SendFuture<'_, ()>;
     fn db_disk_bytes(&self) -> u64;
@@ -480,6 +491,11 @@ pub trait BlobStreams: Send + Sync {
     fn streaming_keys(&self) -> HashSet<[u8; 32]>;
     fn stream_progress(&self) -> HashMap<[u8; 32], u64>;
     fn abort_streams(&self, only: Option<[u8; 32]>, except: Option<[u8; 32]>);
+    /// Direct media readers can be closed individually. Never treat a legacy
+    /// slot as one film when the transport only supports core-wide cancellation.
+    fn abort_span(&self, key: [u8; 32], _start: u64, _end: u64) {
+        self.abort_streams(Some(key), None)
+    }
     fn link(&self, key: &[u8; 32], blob: &BlobId, mime: &str) -> String;
     /// The node suspends: every stream stops. Direct media reads fail with `MEDIA_SUSPENDED`
     /// until [`Self::resume_streams`].
@@ -688,6 +704,11 @@ enum BlobServerState {
     },
 }
 
+// [start,end] from earlier versions is a release; a third true flag protects
+// a later reference inside that interval, without discarding the remainder.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+struct SlotSpan(u64, u64, #[serde(default)] bool);
+
 struct Inner<C: ChannelView, S: ContentSwarm, H: BlobHost> {
     store: Corestore,
     storage: PathBuf,
@@ -710,7 +731,7 @@ struct Inner<C: ChannelView, S: ContentSwarm, H: BlobHost> {
     /// released core stays writable and keeps its length; blocks a replay fetches again are cache,
     /// and the file is this device's own again only once it is whole.
     released: Mutex<HashSet<[u8; 32]>>,
-    released_slots: Mutex<HashMap<String, Vec<[u64; 2]>>>,
+    released_slots: Mutex<HashMap<String, Vec<SlotSpan>>>,
     pins: Mutex<PinState>,
     hex_gates: Mutex<HashMap<[u8; 32], Weak<tokio::sync::Mutex<()>>>>,
     /// Announces not in the channel yet, by file: waiting for the file's gate, or written but not
@@ -860,13 +881,13 @@ where
         blobs.load_kept();
         blobs.load_released();
         if let Ok(data) = std::fs::read(blobs.inner.storage.join("released-slots.json")) {
-            if let Ok(mut slots) = serde_json::from_slice::<HashMap<String, Vec<[u64; 2]>>>(&data) {
+            if let Ok(mut slots) = serde_json::from_slice::<HashMap<String, Vec<SlotSpan>>>(&data) {
                 slots.retain(|key, spans| {
                     blobs.inner.slots.iter().any(|slot| {
                         hex(&slot.key) == *key
                             && spans
                                 .iter()
-                                .all(|[a, b]| a < b && *b <= slot.session.length())
+                                .all(|SlotSpan(a, b, _)| a < b && *b <= slot.session.length())
                     })
                 });
                 *lock(&blobs.inner.released_slots) = slots;
@@ -1040,20 +1061,28 @@ where
     ) -> std::io::Result<()> {
         let mut current = lock(&self.inner.released_slots);
         let id = hex(key);
-        if release.is_empty()
-            && !current
-                .get(&id)
-                .is_some_and(|ranges| ranges.iter().any(|[a, b]| *a < end && start < *b))
-        {
-            return Ok(());
+        if release.is_empty() {
+            let Some(ranges) = current.get(&id) else {
+                return Ok(());
+            };
+            if start >= end
+                || !ranges
+                    .iter()
+                    .any(|&SlotSpan(a, b, held)| !held && a < end && start < b)
+                || ranges
+                    .iter()
+                    .any(|&SlotSpan(a, b, held)| held && a <= start && end <= b)
+            {
+                return Ok(());
+            }
         }
         let mut next = current.clone();
-        let ranges = next.entry(id.clone()).or_default();
-        ranges.retain(|[a, b]| *a >= end || start >= *b);
-        // Keep individual boundaries even where the physical free covered one union.
-        ranges.extend_from_slice(release);
-        if ranges.is_empty() {
-            next.remove(&id);
+        let ranges = next.entry(id).or_default();
+        if release.is_empty() {
+            ranges.push(SlotSpan(start, end, true));
+        } else {
+            ranges.retain(|&SlotSpan(a, b, _)| a >= end || start >= b);
+            ranges.extend(release.iter().map(|&[a, b]| SlotSpan(a, b, false)));
         }
         let payload = serde_json::to_vec(&next).map_err(std::io::Error::other)?;
         write_private_atomic(&self.inner.storage.join("released-slots.json"), &payload)?;
@@ -1061,17 +1090,77 @@ where
         Ok(())
     }
 
+    pub(super) fn protect_slot_reference(
+        &self,
+        key: &[u8; 32],
+        start: u64,
+        len: u64,
+    ) -> std::io::Result<()> {
+        if self.inner.slot_set.contains(key)
+            && let Some(core) = self.open_core(key)
+        {
+            self.update_released_slot(
+                key,
+                start,
+                start.saturating_add(len).min(core.length()),
+                &[],
+            )?;
+        }
+        Ok(())
+    }
+
+    fn protect_discovered_span(&self, key: &[u8; 32], start: u64, len: u64) -> std::io::Result<()> {
+        if !self.inner.slot_set.contains(key) {
+            return Ok(());
+        }
+        let end = start.saturating_add(len);
+        if lock(&self.inner.released_slots)
+            .get(&hex(key))
+            .is_some_and(|ranges| {
+                ranges
+                    .iter()
+                    .any(|&SlotSpan(a, b, _)| a == start && b == end)
+            })
+        {
+            return Ok(());
+        }
+        self.protect_slot_reference(key, start, len)
+    }
+
+    pub(super) async fn slot_cache_bytes(&self) -> HashMap<[u8; 32], u64> {
+        let mut bytes = HashMap::new();
+        for key in &self.inner.slot_set {
+            if self.cache_candidate(key) {
+                let cached = self.slot_replay_bytes(key, false, None).await;
+                if cached > 0 {
+                    bytes.insert(*key, cached);
+                }
+            }
+        }
+        bytes
+    }
+
     async fn slot_replay_bytes(&self, key: &[u8; 32], clear: bool, entry: Option<&Blob>) -> u64 {
         let Some(core) = self.open_core(key) else {
             return 0;
         };
+        if clear {
+            for entry in self.inner.host.slot_references(*key).await {
+                if self
+                    .protect_discovered_span(key, entry.block_offset, entry.block_length)
+                    .is_err()
+                {
+                    return 0;
+                }
+            }
+        }
         let Some(spans) = lock(&self.inner.released_slots).get(&hex(key)).cloned() else {
             return 0;
         };
         // Sweep every boundary once. A block is cache only inside a partial replay
         // and outside every complete film, restored cut and current pin.
         let mut edges = Vec::with_capacity(spans.len() * 2);
-        for [a, b] in spans {
+        for SlotSpan(a, b, protected) in spans {
             if a >= b || b > core.length() {
                 continue;
             }
@@ -1079,7 +1168,7 @@ where
             if present == 0 {
                 continue;
             }
-            let held = i64::from(present == b - a);
+            let held = i64::from(protected || present == b - a);
             edges.push((a, 1 - held, held));
             edges.push((b, held - 1, -held));
         }
@@ -1130,6 +1219,9 @@ where
                         })
                     })
                 };
+                if !pinned && let Some(media) = lock(&self.inner.media_streams).clone() {
+                    media.abort_span(*key, start, end);
+                }
                 if pinned
                     || self.is_kept(key)
                     || self.announce_queued(key)
@@ -1200,13 +1292,7 @@ where
         if self.inner.slot_set.contains(&key)
             && let Some(entry) = announce_from_op(op)
         {
-            let start = entry.blob.block_offset;
-            self.update_released_slot(
-                &key,
-                start,
-                start.saturating_add(entry.blob.block_length),
-                &[],
-            )?;
+            self.protect_slot_reference(&key, entry.blob.block_offset, entry.blob.block_length)?;
         }
         Ok(pending)
     }
@@ -1344,7 +1430,7 @@ where
             }
             let len = slot.session.length();
             let byte_len = slot.session.byte_length();
-            let blocks = self.local_blocks(&slot.key);
+            let blocks = slot.session.count_local(0, len);
             let local = if blocks >= len {
                 byte_len
             } else if blocks > 0 {
@@ -1424,6 +1510,15 @@ where
     }
 
     fn commit_pin(&self, key: &str, next_record: Option<PinRecord>) -> Result<(), std::io::Error> {
+        if let Some(record) = &next_record
+            && let Some(blob) = parse_hex32(&record.blobs)
+        {
+            self.protect_discovered_span(
+                &blob,
+                record.blob.block_offset,
+                record.blob.block_length,
+            )?;
+        }
         let mut pins = lock(&self.inner.pins);
         let mut next_values: Vec<&PinRecord> = pins
             .by_key
@@ -2959,6 +3054,7 @@ where
             self.resolve_video_key(entry);
         }
         let _gate = self.blob_gate(key).await;
+        self.protect_discovered_span(&key, entry.blob.block_offset, entry.blob.block_length)?;
         if self.is_owned_blob(&key) {
             if self.can_announce(&key) {
                 self.inner.swarm.announce(key);
@@ -3503,7 +3599,12 @@ where
 
     /// The one estimate the ceiling and `status()` share.
     pub async fn cached_total_bytes(&self) -> u64 {
+        self.cache_and_saved_slots().await.0
+    }
+
+    pub(super) async fn cache_and_saved_slots(&self) -> (u64, u64) {
         let mut total = 0u64;
+        let mut saved = 0;
         let open: Vec<([u8; 32], Arc<Session>)> = {
             let cores = lock(&self.inner.cores);
             cores
@@ -3514,8 +3615,21 @@ where
                 .collect()
         };
         for (key, session) in open {
-            if self.inner.slot_set.contains(&key) && !self.is_kept(&key) {
-                total += self.slot_replay_bytes(&key, false, None).await;
+            if self.inner.slot_set.contains(&key) {
+                if session.length() > 0 {
+                    let local = scaled(
+                        session.count_local(0, session.length()),
+                        session.length(),
+                        session.byte_length(),
+                    );
+                    let replay = if self.is_kept(&key) {
+                        0
+                    } else {
+                        self.slot_replay_bytes(&key, false, None).await
+                    };
+                    total += replay;
+                    saved += local.saturating_sub(replay);
+                }
                 continue;
             }
             if self.is_owned_blob(&key)
@@ -3558,7 +3672,7 @@ where
                 .byte_length
                 .min(scaled(meta.blocks, meta.length, meta.byte_length));
         }
-        total
+        (total, saved)
     }
 
     /// `clearBlobHex`: closes the session, clears every block and fixes the ledger.
@@ -4029,7 +4143,13 @@ where
         keep_blobs_hex: Option<[u8; 32]>,
         streaming: bool,
     ) -> Result<CacheCleared, BlobsError> {
-        self.abort_all_streams(None, keep_blobs_hex);
+        // A shared slot is not a single movie. Abort its direct readers only
+        // once the clear knows the affected span.
+        for key in self.combined_stream_state().1 {
+            if Some(key) != keep_blobs_hex && !self.inner.slot_set.contains(&key) {
+                self.abort_all_streams(Some(key), None);
+            }
+        }
         {
             let mut warm = lock(&self.inner.warm);
             let prefix = keep_blobs_hex.map(|k| format!("{}:", hex(&k)));
@@ -4097,8 +4217,10 @@ where
                 reclaimed_bytes: 0,
             });
         }
-        self.abort_all_streams(Some(blobs), None);
-        self.forget_warm(&blobs);
+        if !self.inner.slot_set.contains(&blobs) {
+            self.abort_all_streams(Some(blobs), None);
+            self.forget_warm(&blobs);
+        }
         let Some(_gate) = self.eviction_gate(blobs).await else {
             return Ok(CacheCleared {
                 cleared_bytes: 0,

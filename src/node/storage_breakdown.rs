@@ -127,6 +127,7 @@ pub struct BreakdownContext<'a> {
     pub closing: bool,
     pub owned_blobs: HashMap<[u8; 32], OwnedMeta>,
     pub slot_bytes: HashMap<[u8; 32], (u64, u64)>,
+    pub slot_cache_bytes: HashMap<[u8; 32], u64>,
     pub pinned_blobs: HashSet<[u8; 32]>,
     pub kept_blobs: HashSet<[u8; 32]>,
     pub open_blob_bytes: HashMap<[u8; 32], (u64, u64)>,
@@ -511,6 +512,13 @@ fn inspect_core_buckets(
             if length == 0 && !unavailable {
                 local_bytes = 0;
                 signed_bytes = 0;
+            }
+            if kind == BucketKind::Owned
+                && let Some(replay) = key.and_then(|k| ctx.slot_cache_bytes.get(&k))
+            {
+                let cached = (*replay).min(local_bytes);
+                local_bytes -= cached;
+                buckets.cached_catalog.local_bytes += cached;
             }
             let bucket = buckets.get_mut(kind);
             bucket.count += 1;

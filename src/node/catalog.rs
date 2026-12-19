@@ -116,6 +116,12 @@ pub trait CatalogBlobs: Send + Sync {
         self.join_source_swarm(source);
     }
     fn register_blob_scope(&self, _blob: [u8; 32], _scope: &str) {}
+    fn protect_slot_reference(&self, key: &[u8; 32], _start: u64, _len: u64) -> Result<(), String> {
+        if self.slot_contains(key) {
+            return Err("Cannot protect a legacy slot before the store opens".into());
+        }
+        Ok(())
+    }
     /// `withBlobGate(hex)`: the file's gate (`Blobs::blob_gate`); `None` before blobs open.
     fn blob_gate(
         &self,
@@ -995,6 +1001,13 @@ impl Catalog {
                 )
                 .await
                 .map_err(|_| "File busy; retry opening the watch link".to_owned())?;
+                if let Some(key) = parse_hex32(&parsed_entry.blobs) {
+                    self.blobs.protect_slot_reference(
+                        &key,
+                        parsed_entry.blob.block_offset,
+                        parsed_entry.blob.block_length,
+                    )?;
+                }
                 // A watch link's channel is where the video's peers are. Both public and private
                 // routing join an ephemeral `source-swarm:` topic (LRU-capped at 4 inside
                 // network.rs) without following the channel.

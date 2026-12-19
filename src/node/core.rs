@@ -443,6 +443,24 @@ impl BlobHost for Host {
         })
     }
 
+    fn slot_references(
+        &self,
+        key: [u8; 32],
+    ) -> super::blobs::SendFuture<'_, Vec<super::api::Blob>> {
+        let shared = self.0.upgrade();
+        Box::pin(async move {
+            let Some(catalog) = shared.as_ref().and_then(|shared| shared.catalog.get()) else {
+                return Vec::new();
+            };
+            catalog
+                .entries_of_blob(&key)
+                .await
+                .into_iter()
+                .map(|(_, blob)| blob)
+                .collect()
+        })
+    }
+
     fn ephemeral_announces(&self) -> super::blobs::SendFuture<'_, Vec<Announce>> {
         let shared = self.0.upgrade();
         Box::pin(async move {
@@ -1152,17 +1170,12 @@ impl CoreNode {
         let blobs = self.blobs();
         let channel = self.channel();
         let sample = net.sample();
-        let cached_bytes = blobs.cached_total_bytes().await;
+        let (cached_bytes, saved_slots) = blobs.cache_and_saved_slots().await;
         let mut owned_video_bytes = 0;
         for meta in blobs.owned_blobs().values() {
             owned_video_bytes += meta.byte_length;
         }
-        let mut blob_bytes = owned_video_bytes;
-        for key in blobs.slot_keys() {
-            if let Some(meta) = blobs.owned(&key) {
-                blob_bytes += meta.byte_length;
-            }
-        }
+        let blob_bytes = owned_video_bytes + saved_slots;
         let (tier, ratio, inflight_max) = self.apply_reciprocity(
             blob_bytes + cached_bytes,
             sample.tx_bytes,
@@ -3016,6 +3029,12 @@ impl BlobOps {
 }
 
 impl CatalogBlobs for BlobOps {
+    fn protect_slot_reference(&self, key: &[u8; 32], start: u64, len: u64) -> Result<(), String> {
+        self.blobs()
+            .ok_or("Blob store closed")?
+            .protect_slot_reference(key, start, len)
+            .map_err(|e| e.to_string())
+    }
     fn blob_gate(
         &self,
         blob: [u8; 32],
@@ -4501,6 +4520,7 @@ impl Node for CoreNode {
             closing: self.inner.closing.load(Ordering::Acquire),
             owned_blobs: blobs.owned_blobs(),
             slot_bytes: blobs.slot_bytes(),
+            slot_cache_bytes: blobs.slot_cache_bytes().await,
             pinned_blobs: blobs.pinned_blob_keys(),
             kept_blobs: blobs.kept_keys(),
             open_blob_bytes: blobs.open_blob_bytes(),
