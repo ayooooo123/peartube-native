@@ -12,6 +12,8 @@ use std::pin::Pin;
 
 use peartube_native::app::{AppHost, NativeApp, ReceiverStartRequest, StartRequest};
 use peartube_native::identity::{Channel, Identity, IdentityContext};
+use peartube_native::node::Node;
+use peartube_native::node::core::create_node;
 use peartube_native::relay::Relay;
 use peartube_native::vault::decrypt_vault_payload;
 use serde_json::{Value, json};
@@ -373,5 +375,56 @@ fn every_way_into_a_folder_refuses_a_newer_one_before_it_writes() {
     let rows = table["preOpen"].as_array().expect("preOpen");
     assert!(!rows.is_empty());
     let wrong: Vec<String> = rows.iter().flat_map(open_before).collect();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// One `legacy` row: a node of `account` on node/ reclaims trackers/old. Returns what went wrong.
+fn reclaim(legacy: &Value, row: &Value) -> Option<String> {
+    let name = row["name"].as_str().expect("name");
+    let root = tempfile::tempdir().expect("tempdir");
+    let dir = root.path().join("trackers").join("old");
+    fs::create_dir_all(dir.join("corestore")).expect("corestore");
+    write_files(&dir, &row["files"]);
+    let before = runtime().block_on(async {
+        let node = create_node(json!({
+            "storage": root.path().join("node"),
+            "masterSeed": legacy["account"],
+            "bootstrap": [],
+            "worklet": true,
+            "streamServer": false
+        }))
+        .await
+        .expect("create_node");
+        let to = node.status().await.channel;
+        if row["migrated"] == true {
+            let mut marker = legacy["migrationMarker"].clone();
+            marker["to"] = json!(to);
+            let file = format!(".migrated-to-{}", to.get(..16).unwrap_or(&to));
+            fs::write(dir.join(file), marker.to_string()).expect("migration marker");
+        }
+        let before = snapshot(&dir);
+        let reclaimed = node
+            .reclaim_legacy_storage(vec![dir.display().to_string()], vec![], None)
+            .await;
+        node.close().await.expect("close");
+        reclaimed.expect("reclaim_legacy_storage");
+        before
+    });
+    match row["expect"].as_str() {
+        Some("removed") if dir.exists() => Some(format!("{name}: the reclaim kept it")),
+        Some("kept") if snapshot(&dir) != before => Some(format!(
+            "{name}: a folder this engine cannot read keeps every byte and gains no file"
+        )),
+        _ => None,
+    }
+}
+
+#[test]
+fn a_legacy_folder_is_reclaimed_only_when_this_engine_reads_its_own_format() {
+    let table: Value = serde_json::from_str(FIXTURES).expect("storage-format-reference.json");
+    let legacy = &table["legacy"];
+    let rows = legacy["rows"].as_array().expect("legacy rows");
+    assert!(!rows.is_empty());
+    let wrong: Vec<String> = rows.iter().filter_map(|row| reclaim(legacy, row)).collect();
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

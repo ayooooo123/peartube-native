@@ -1178,6 +1178,8 @@ async fn copy_channel_ops(
 
 /// `migrateLegacyDir`: copies locally held public videos from a distinct legacy storage folder
 /// into the running store and channel, then writes `.migrated-to-<primary[0..16]>` on clean run.
+/// A folder whose own format this engine cannot read (a newer engine's, or an unreadable marker)
+/// is kept as found, like another account's folder: never scanned, marked or deleted.
 async fn migrate_legacy_dir(
     shared: &Shared,
     channel: &Channel,
@@ -1186,6 +1188,13 @@ async fn migrate_legacy_dir(
     migrated: &mut Vec<[u8; 32]>,
     force: bool,
 ) -> Result<LegacyDirReport, String> {
+    if let Err(err) = crate::storage_format::assert_storage_format(legacy_dir) {
+        eprintln!(
+            "legacy folder {} kept as found: {err}",
+            legacy_dir.display()
+        );
+        return Ok(LegacyDirReport::default());
+    }
     let primary = channel.primary_key();
     let marker = legacy_dir.join(format!(
         ".migrated-to-{}",
@@ -1432,7 +1441,9 @@ pub async fn reclaim_legacy_storage(
             .dirs
             .iter()
             .find(|entry| resolve(Path::new(&entry.dir)) == dir);
+        // A shared scan may not cover this folder, so its own format is checked here as well.
         if closing(&shared)
+            || crate::storage_format::assert_storage_format(&dir).is_err()
             || scan.is_some_and(|entry| !entry.complete || entry.locked > 0)
             || read_migration_marker(&dir.join(&marker_name), &primary) != Some((0, false))
             || !is_active_account_dir(&shared, &dir).await
