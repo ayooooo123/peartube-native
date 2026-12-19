@@ -4,6 +4,11 @@ Clear Cache requests full blob relocation even when a file contains saved blocks
 rotated database info logs. Cast startup and automatic eviction skip relocation. Unlike JS, the
 native backend does not expose live garbage counters for a copy budget.
 
+Remove all saved media (`removeSavedMedia`) matches the app: a published file is freed only when
+every entry that plays from it is ticked (the rest come back as `onlyCopy` and `shared`), a freed
+file leaves its content topic, and `released-owned.json` keeps it from counting as this device's
+own after a restart until every block is back.
+
 The PearTube app (`src/`, `worklet/`, `bin/`) is the reference for this repository. `JS_REF` holds the full hash
 of the one app commit the Rust port is matched against. Nothing in this repository is a copy of app code:
 

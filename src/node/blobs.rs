@@ -698,6 +698,10 @@ struct Inner<C: ChannelView, S: ContentSwarm, H: BlobHost> {
     /// last connection. Only their `peartube/bulk-busy` claims count.
     source_peers: Mutex<HashSet<[u8; 32]>>,
     kept: Mutex<Vec<[u8; 32]>>,
+    /// `releasedOwned`: files this channel published that Remove all saved media freed here. A
+    /// released core stays writable and keeps its length; blocks a replay fetches again are cache,
+    /// and the file is this device's own again only once it is whole.
+    released: Mutex<HashSet<[u8; 32]>>,
     pins: Mutex<PinState>,
     hex_gates: Mutex<HashMap<[u8; 32], Weak<tokio::sync::Mutex<()>>>>,
     clearing_hex: Mutex<HashSet<[u8; 32]>>,
@@ -793,6 +797,7 @@ where
             block_counts: Mutex::new(HashMap::new()),
             source_peers: Mutex::new(HashSet::new()),
             kept: Mutex::new(Vec::new()),
+            released: Mutex::new(HashSet::new()),
             pins: Mutex::new(PinState::default()),
             hex_gates: Mutex::new(HashMap::new()),
             clearing_hex: Mutex::new(HashSet::new()),
@@ -835,6 +840,7 @@ where
         }
         blobs.load_lru();
         blobs.load_kept();
+        blobs.load_released();
         blobs.load_pins();
         blobs.hydrate_owned().await?;
         let _ = blobs.hydrate_cached_lru().await;
@@ -867,6 +873,95 @@ where
 
     pub fn is_kept(&self, key: &[u8; 32]) -> bool {
         lock(&self.inner.kept).contains(key)
+    }
+
+    /// A file this channel published that this device can free: owned, and not a shared slot.
+    pub fn is_releasable(&self, key: &[u8; 32]) -> bool {
+        !self.inner.slot_set.contains(key) && lock(&self.inner.ledger).owned.contains_key(key)
+    }
+
+    fn is_released(&self, key: &[u8; 32]) -> bool {
+        lock(&self.inner.released).contains(key)
+    }
+
+    /// A writable core this device holds as its own: one it wrote and never released.
+    fn own_writable(&self, session: &Session, key: &[u8; 32]) -> bool {
+        session.writable() && !self.is_released(key)
+    }
+
+    /// A released core is owned again only when every block is back on this device.
+    fn owns_writable(&self, session: &Session, key: &[u8; 32]) -> bool {
+        let length = session.length();
+        if !session.writable() || length == 0 {
+            return false;
+        }
+        if !self.is_released(key) {
+            return true;
+        }
+        session.count_local(0, length) >= length && self.set_released(key, false).is_ok()
+    }
+
+    /// Persists the released set before memory changes: a failed write leaves both as they were.
+    fn set_released(&self, key: &[u8; 32], on: bool) -> std::io::Result<()> {
+        let mut released = lock(&self.inner.released);
+        if released.contains(key) == on {
+            return Ok(());
+        }
+        let mut next = released.clone();
+        if on {
+            next.insert(*key);
+        } else {
+            next.remove(key);
+        }
+        let mut list: Vec<String> = next.iter().map(|k| hex(k)).collect();
+        list.sort();
+        let payload = serde_json::to_vec(&list).map_err(std::io::Error::other)?;
+        write_private_atomic(&self.inner.storage.join("released-owned.json"), &payload)?;
+        *released = next;
+        Ok(())
+    }
+
+    fn load_released(&self) {
+        let path = self.inner.storage.join("released-owned.json");
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return;
+        };
+        let Ok(list) = serde_json::from_str::<Vec<String>>(&text) else {
+            return;
+        };
+        lock(&self.inner.released).extend(
+            list.iter()
+                .filter(|item| is_hex64(item))
+                .filter_map(|item| parse_hex32(item)),
+        );
+    }
+
+    /// `releaseOwned`: Remove all saved media frees this device's blocks of a file it published
+    /// and stops holding it here; it leaves the file's topic, so a play finds the peers that hold
+    /// it. The core keeps its length and key, so peers' copies still verify. Released is recorded
+    /// before the blocks go, so a crash between the two never makes an empty core owned.
+    pub async fn release_owned(&self, key: &[u8; 32]) -> Result<u64, BlobsError> {
+        let byte_length = lock(&self.inner.ledger)
+            .owned
+            .get(key)
+            .map_or(0, |meta| meta.byte_length);
+        self.set_released(key, true)?;
+        {
+            let _gate = self.hex_gate(*key).lock_owned().await;
+            let session = self.open_key(*key, true).await?;
+            let length = session.length();
+            let cleared = if length > 0 {
+                session.clear(0, length).await
+            } else {
+                Ok(())
+            };
+            session.close();
+            cleared?;
+        }
+        self.drop_owned(key);
+        self.inner.swarm.leave(*key);
+        self.inner.host.update();
+        Ok(byte_length)
     }
 
     pub fn is_pinned_key(&self, key: &str) -> bool {
@@ -1619,7 +1714,7 @@ where
             };
             let length = core.length();
             let byte_length = core.byte_length();
-            if !core.writable()
+            if !self.own_writable(&core, &key)
                 && length > 0
                 && byte_length > 0
                 && byte_length / length >= ORPHAN_MIN_AVG_BLOCK
@@ -1689,7 +1784,7 @@ where
                 stats.scoped += 1;
                 continue;
             }
-            if info.writable {
+            if info.writable && !self.is_released(&key) {
                 stats.authored += 1;
                 continue;
             }
@@ -2509,7 +2604,7 @@ where
                 Ok(session) => session,
                 Err(_) => continue,
             };
-            if session.writable() && session.length() > 0 {
+            if self.owns_writable(&session, &key) {
                 self.register_owned(
                     key,
                     OwnedMeta {
@@ -2540,7 +2635,7 @@ where
             return Ok(true);
         }
         let session = self.open_key(key, true).await?;
-        let owned = session.writable() && session.length() > 0;
+        let owned = self.owns_writable(&session, &key);
         if owned {
             self.register_owned(
                 key,
@@ -2970,7 +3065,7 @@ where
         let Some(session) = self.open_core(key).filter(|s| !s.is_closed()) else {
             return 0;
         };
-        if self.is_owned_blob(key) || self.is_held(key) || session.writable() {
+        if self.is_owned_blob(key) || self.is_held(key) || self.own_writable(&session, key) {
             return 0;
         }
         let bs = 4096.max(
@@ -3214,7 +3309,7 @@ where
     }
 
     async fn clear_open_core(&self, key: &[u8; 32], core: &Arc<Session>, is_slot: bool) -> u64 {
-        if core.writable() || self.is_owned_blob(key) || self.is_held(key) {
+        if self.own_writable(core, key) || self.is_owned_blob(key) || self.is_held(key) {
             return 0;
         }
         if core.length() == 0 {
@@ -3615,6 +3710,7 @@ where
         let all: Vec<[u8; 32]> = {
             let cores = lock(&self.inner.cores);
             let ledger = lock(&self.inner.ledger);
+            let released = lock(&self.inner.released);
             let mut seen = HashSet::new();
             let mut keys: Vec<[u8; 32]> = Vec::new();
             for &key in cores
@@ -3622,6 +3718,7 @@ where
                 .keys()
                 .chain(ledger.cached.keys())
                 .chain(ledger.last_used.keys())
+                .chain(released.iter())
             {
                 if seen.insert(key) {
                     keys.push(key);
@@ -3730,7 +3827,7 @@ where
         };
         let mut cleared = 0u64;
         let mut reclaimed = 0u64;
-        if !core.is_closed() && !core.writable() {
+        if !core.is_closed() && !self.own_writable(&core, &blobs) {
             cleared = self.entry_cached_bytes(Some(&core), &entry).await;
             if cleared > 0 && entry.blob.block_length > 0 && core.length() > entry.blob.block_offset
             {

@@ -462,6 +462,14 @@ pub trait Node: Send + Sync + 'static {
     fn pins(&self) -> impl Future<Output = Vec<PinEntry>> + Send {
         async { Vec::new() }
     }
+    /// Remove all saved media, on this device only; `include` names the entries whose files this
+    /// channel published that the user ticked.
+    fn remove_saved_media(
+        &self,
+        _include: Vec<String>,
+    ) -> impl Future<Output = Result<SavedMediaRemoved, CodedError>> + Send {
+        async { Err(CodedError::new("Remove saved media is not available")) }
+    }
     fn storage_breakdown(
         &self,
         _opts: StorageBreakdownOptions,

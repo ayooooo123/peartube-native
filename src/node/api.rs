@@ -386,6 +386,32 @@ pub struct CacheCleared {
     pub cleared_bytes: u64,
     pub reclaimed_bytes: u64,
 }
+/// An entry Remove all saved media kept, as this device may hold the only copy of its file.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedCopy {
+    pub key: String,
+    pub title: String,
+    pub bytes: u64,
+}
+/// A ticked entry Remove all saved media kept because unticked entries play from the same file.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SharedCopy {
+    pub key: String,
+    pub title: String,
+    pub bytes: u64,
+    pub shared_with: Vec<String>,
+}
+/// `removeSavedMedia`'s result.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedMediaRemoved {
+    pub only_copy: Vec<SavedCopy>,
+    pub shared: Vec<SharedCopy>,
+    pub cleared_bytes: u64,
+    pub reclaimed_bytes: u64,
+}
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PinResult {

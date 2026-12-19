@@ -1506,3 +1506,337 @@ async fn clear_cache_frees_dead_blob_space_in_a_file_that_also_holds_kept_media(
     }
     store.close().await;
 }
+
+/// A peer store linked to `store` over an in-memory stream; `destroy` cuts the link.
+fn link(store: &Corestore, peer: &Corestore) -> (protomux::Mux, protomux::Mux) {
+    let ((ar, aw), (br, bw)) = protomux::memory::duplex(256);
+    let handshake = Some([9u8; 64]);
+    let ma = protomux::Mux::new(
+        ar,
+        aw,
+        protomux::StreamInfo {
+            is_initiator: true,
+            handshake_hash: handshake,
+            remote_public_key: None,
+        },
+    );
+    let mb = protomux::Mux::new(
+        br,
+        bw,
+        protomux::StreamInfo {
+            is_initiator: false,
+            handshake_hash: handshake,
+            remote_public_key: None,
+        },
+    );
+    store.replicate(&ma);
+    peer.replicate(&mb);
+    (ma, mb)
+}
+
+fn unlink((ma, mb): (protomux::Mux, protomux::Mux)) {
+    ma.destroy();
+    mb.destroy();
+}
+
+async fn removal_node(storage: &Path) -> Arc<peartube_native::node::core::CoreNode> {
+    create_node(json!({
+        "storage": storage,
+        "bootstrap": ["127.0.0.1:9"],
+        "worklet": true,
+        "streamServer": false
+    }))
+    .await
+    .expect("create_node")
+}
+
+struct RemovalRow {
+    name: &'static str,
+    alias: bool,
+    include: &'static [&'static str],
+    replay_blocks: u64,
+    restart: bool,
+    only_copy: &'static [&'static str],
+    shared: &'static [(&'static str, &'static [&'static str])],
+    local: &'static [(&'static str, bool)],
+    advertised: bool,
+}
+
+/// Remove all saved media frees this device only. A file it frees must not take an unticked
+/// entry's only copy with it, must stop being advertised so a play finds the peers that hold it,
+/// and must not come back as this device's own from a few replayed blocks after a restart.
+fn removal_rows() -> [RemovalRow; 5] {
+    [
+        RemovalRow {
+            name: "shared file, one entry ticked",
+            alias: true,
+            include: &["film"],
+            replay_blocks: 0,
+            restart: false,
+            only_copy: &["Alias"],
+            shared: &[("Film", &["Alias"])],
+            local: &[("film", true), ("alias", true)],
+            advertised: true,
+        },
+        RemovalRow {
+            name: "shared file, both entries ticked",
+            alias: true,
+            include: &["film", "alias"],
+            replay_blocks: 0,
+            restart: false,
+            only_copy: &[],
+            shared: &[],
+            local: &[("film", false), ("alias", false)],
+            advertised: false,
+        },
+        RemovalRow {
+            name: "removed, then a partial replay, then a restart",
+            alias: false,
+            include: &["film"],
+            replay_blocks: 2,
+            restart: true,
+            only_copy: &[],
+            shared: &[],
+            local: &[("film", false)],
+            advertised: false,
+        },
+        RemovalRow {
+            name: "removed, then played again from a peer",
+            alias: false,
+            include: &["film"],
+            replay_blocks: 0,
+            restart: false,
+            only_copy: &[],
+            shared: &[],
+            local: &[("film", false)],
+            advertised: false,
+        },
+        RemovalRow {
+            name: "owned only copy, not ticked",
+            alias: false,
+            include: &[],
+            replay_blocks: 0,
+            restart: false,
+            only_copy: &["Film"],
+            shared: &[],
+            local: &[("film", true)],
+            advertised: true,
+        },
+    ]
+}
+
+async fn removal_row(index: usize) {
+    let row = removal_rows().into_iter().nth(index).expect("row");
+    {
+        let name = row.name;
+        let root = tempfile::tempdir().expect("root");
+        let storage = root.path().join("node");
+        let peer = Corestore::open(&root.path().join("peer")).expect("peer store");
+        let mut node = removal_node(&storage).await;
+
+        let film_blocks: Vec<Vec<u8>> = (0..3u8).map(|i| payload_block(i + 11, BLOCK)).collect();
+        let bytes = film_blocks.concat();
+        let published = node
+            .publish(
+                PutMeta {
+                    id: "imdb:tt7700021".into(),
+                    title: "Film".into(),
+                    private_entry: None,
+                    epoch: None,
+                    store: None,
+                    expected_size: Some(Some(bytes.len() as u64)),
+                    extra: Map::new(),
+                },
+                peartube_native::node::core::NodeSource::bytes(bytes.clone()),
+            )
+            .await
+            .expect("publish");
+        let film = published.announce;
+        let mut keys = HashMap::from([("film", published.key.clone())]);
+        if row.alias {
+            let mut alias = serde_json::to_value(&film).expect("announce json");
+            alias["id"] = json!("imdb:tt7700022");
+            alias["title"] = json!("Alias");
+            let listed = node.publish_channel(alias, None).await.expect("alias");
+            keys.insert("alias", listed.key);
+        }
+        let blob_key: [u8; 32] = node
+            .blob_core(&film.blobs)
+            .await
+            .expect("core")
+            .key()
+            .to_owned();
+        let end = film.blob.block_offset + film.blob.block_length;
+        assert!(
+            node.net().content_topics().contains(&blob_key),
+            "{name}: the published file is advertised"
+        );
+
+        // The peer's whole copy.
+        let pipe = link(node.store(), &peer);
+        let copy = peer
+            .get(StoreGetOptions::key(blob_key))
+            .await
+            .expect("peer core");
+        tokio::time::timeout(Duration::from_secs(15), async {
+            copy.update(Some(Duration::from_secs(10)))
+                .await
+                .expect("peer update");
+            copy.download(0, Some(end), true)
+                .await
+                .expect("peer download");
+        })
+        .await
+        .expect("peer copy timed out");
+        assert_eq!(copy.count_local(0, end), end, "{name}: the peer holds it");
+        unlink(pipe);
+
+        let include: Vec<String> = row.include.iter().map(|k| keys[k].clone()).collect();
+        let res = node.remove_saved_media(include).await.expect("remove");
+        let mut only_copy: Vec<&str> = res.only_copy.iter().map(|r| r.title.as_str()).collect();
+        only_copy.sort_unstable();
+        assert_eq!(only_copy, row.only_copy, "{name}: kept as the only copy");
+
+        if row.replay_blocks > 0 {
+            let pipe = link(node.store(), &peer);
+            let core = node
+                .store()
+                .get(StoreGetOptions::key(blob_key))
+                .await
+                .expect("core");
+            tokio::time::timeout(Duration::from_secs(15), async {
+                core.download(0, Some(row.replay_blocks), true)
+                    .await
+                    .expect("replay download");
+            })
+            .await
+            .expect("replay timed out");
+            assert_eq!(
+                core.count_local(0, end),
+                row.replay_blocks,
+                "{name}: the replay fetched the first blocks"
+            );
+            core.close();
+            unlink(pipe);
+        }
+        if row.restart {
+            node.close().await.expect("close");
+            node = removal_node(&storage).await;
+        }
+
+        let listed = node
+            .search(None, SearchOptions::default())
+            .await
+            .expect("search");
+        for (entry, local) in row.local {
+            let shown = listed
+                .iter()
+                .find(|r| r.key == keys[entry])
+                .unwrap_or_else(|| panic!("{name}: {entry} is still listed"));
+            assert_eq!(shown.local, *local, "{name}: {entry} saved here");
+        }
+        assert_eq!(
+            node.net().content_topics().contains(&blob_key),
+            row.advertised,
+            "{name}: advertised as held here"
+        );
+
+        if row.restart {
+            // The replayed blocks are cache: Clear Cache frees them.
+            node.clear_cache(None, None).await.expect("clear cache");
+            let core = node.blob_core(&film.blobs).await.expect("core");
+            assert_eq!(
+                core.count_local(0, end),
+                0,
+                "{name}: Clear Cache freed the replayed blocks"
+            );
+        } else {
+            // It plays, from this device or from the peer.
+            let pipe = link(node.store(), &peer);
+            let core = node.blob_core(&film.blobs).await.expect("core");
+            let mut read = Vec::with_capacity(bytes.len());
+            tokio::time::timeout(Duration::from_secs(15), async {
+                for index in film.blob.block_offset..end {
+                    let block = core
+                        .get(index, GetOptions::default())
+                        .await
+                        .expect("read block")
+                        .expect("block");
+                    read.extend_from_slice(&block);
+                }
+            })
+            .await
+            .expect("play timed out");
+            assert_eq!(
+                Sha256::digest(&read).to_vec(),
+                Sha256::digest(&bytes).to_vec(),
+                "{name}: the film plays whole"
+            );
+            if !row
+                .local
+                .iter()
+                .any(|(entry, local)| *entry == "film" && *local)
+            {
+                assert!(
+                    !node.net().content_topics().contains(&blob_key),
+                    "{name}: a replay does not advertise it again"
+                );
+                let again = node
+                    .search(None, SearchOptions::default())
+                    .await
+                    .expect("search");
+                let film_row = again.iter().find(|r| r.key == keys["film"]).expect("film");
+                assert!(!film_row.local, "{name}: a replay does not save it again");
+            }
+            unlink(pipe);
+        }
+
+        // The UI asks again about a ticked entry whose file another entry still plays from.
+        let shared: Vec<(&str, Vec<&str>)> = res
+            .shared
+            .iter()
+            .map(|r| {
+                (
+                    r.title.as_str(),
+                    r.shared_with.iter().map(String::as_str).collect(),
+                )
+            })
+            .collect();
+        let expected: Vec<(&str, Vec<&str>)> = row
+            .shared
+            .iter()
+            .map(|(t, with)| (*t, with.to_vec()))
+            .collect();
+        assert_eq!(
+            shared, expected,
+            "{name}: kept because another entry plays from the file"
+        );
+        node.close().await.expect("close");
+        peer.close().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remove_saved_media_shared_file_one_entry_ticked() {
+    removal_row(0).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remove_saved_media_shared_file_both_entries_ticked() {
+    removal_row(1).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remove_saved_media_partial_replay_then_restart() {
+    removal_row(2).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remove_saved_media_played_again_from_a_peer() {
+    removal_row(3).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remove_saved_media_owned_only_copy() {
+    removal_row(4).await;
+}

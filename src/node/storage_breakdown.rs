@@ -52,6 +52,7 @@ const ALLOWED_STORAGE_ENTRIES: &[&str] = &[
     "cache-lru.json",
     "kept-copies.json",
     "pins.json",
+    "released-owned.json",
     "identity.json",
     "settings.json",
     "jobs.json",

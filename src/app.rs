@@ -30,9 +30,9 @@ use crate::node::api::{
     NodeFactory, OkResult, OpenUri, PairAcceptOptions, PairAcceptResult, PairApproveResult,
     PairDenyResult, PairJoinOptions, PairJoinResult, PairStartOptions, PairStatus, PinEntry,
     PinResult, PublicVaultSlot, ReceiverStart, Reciprocity, ReclaimLegacyStorageResult,
-    RecoveryPhrase, Rename, Revoke, Route, Routes, Source, SourceSpec, StagedCopiesResult, Status,
-    StorageBreakdownOptions, Swarm, VaultRemoveSlotResult, VaultSealPendingResult,
-    VaultSetupResult, VaultStatus, VaultUnlockResult,
+    RecoveryPhrase, Rename, Revoke, Route, Routes, SavedMediaRemoved, Source, SourceSpec,
+    StagedCopiesResult, Status, StorageBreakdownOptions, Swarm, VaultRemoveSlotResult,
+    VaultSealPendingResult, VaultSetupResult, VaultStatus, VaultUnlockResult,
 };
 use crate::protocol::{self, ParsedUri};
 use crate::suspend::{Lifecycle, Parker, Suspension};
@@ -389,6 +389,13 @@ pub struct RenameWriterRequest {
 #[serde(rename_all = "camelCase", default)]
 pub struct ClearCacheRequest {
     pub key: Option<String>,
+}
+
+/// `removeSavedMedia`: the entries whose files this channel published that the user ticked.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct RemoveSavedMediaRequest {
+    pub include: Option<Value>,
 }
 
 /// `pin`: pins or unpins one library entry in Tier 1 ("Saved on device").
@@ -2632,6 +2639,32 @@ where
             }
             outbox.update();
             Ok(cleared)
+        }
+    }
+
+    /// `removeSavedMedia`: local only, never unpublishes.
+    pub fn remove_saved_media(
+        &self,
+        request: RemoveSavedMediaRequest,
+    ) -> impl Future<Output = Result<SavedMediaRemoved, String>> + Send + 'static {
+        let node = self.current();
+        let include: Vec<String> = match request.include {
+            Some(Value::Array(items)) => items
+                .into_iter()
+                .filter_map(|item| match item {
+                    Value::String(key) => Some(key),
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        let outbox = self.outbox();
+        async move {
+            let res = Box::pin(node?.remove_saved_media(include))
+                .await
+                .map_err(|error| error.message)?;
+            outbox.update();
+            Ok(res)
         }
     }
 
@@ -5099,6 +5132,7 @@ mod suspend_tests {
                         "revokeWriter",
                         "rotateEpoch",
                         "clearCache",
+                        "removeSavedMedia",
                         "pin",
                         "pins",
                         "storageBreakdown",

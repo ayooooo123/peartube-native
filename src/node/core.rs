@@ -4240,6 +4240,79 @@ impl Node for CoreNode {
         self.blobs().list_pins().await
     }
 
+    /// Every pin and kept copy goes back to the cache, then Clear Cache frees it. The library is
+    /// not touched, so each entry stays listed and fetches again on play. A file this channel
+    /// published is freed only when every entry that plays from it is in `include`: the unticked
+    /// ones come back as `only_copy`, and a ticked one whose file an unticked entry shares comes
+    /// back in `shared` with those titles.
+    async fn remove_saved_media(
+        &self,
+        include: Vec<String>,
+    ) -> Result<SavedMediaRemoved, CodedError> {
+        let blobs = self.blobs();
+        for pin in blobs.list_pins().await {
+            blobs.pin(&pin.key, false).await?;
+        }
+        for key in blobs.kept_keys() {
+            blobs.keep_copy(&hex(&key), false);
+        }
+        let ticked: HashSet<String> = include.into_iter().collect();
+        let catalog = self.catalog();
+        let mut by_core: Vec<([u8; 32], Vec<Entry>)> = Vec::new();
+        for row in catalog.search(None, SearchOptions::default()).await {
+            let Some(key) = catalog.find_entry(&row.key).await.and_then(|entry| {
+                entry
+                    .get("blobs")
+                    .and_then(Value::as_str)
+                    .and_then(parse_hex32)
+            }) else {
+                continue;
+            };
+            if !blobs.is_releasable(&key) {
+                continue;
+            }
+            match by_core.iter_mut().find(|(k, _)| *k == key) {
+                Some((_, rows)) => rows.push(row),
+                None => by_core.push((key, vec![row])),
+            }
+        }
+        let mut only_copy = Vec::new();
+        let mut shared = Vec::new();
+        let mut released = 0u64;
+        for (key, rows) in by_core {
+            let (picked, unticked): (Vec<Entry>, Vec<Entry>) =
+                rows.into_iter().partition(|row| ticked.contains(&row.key));
+            if unticked.is_empty() {
+                released += blobs
+                    .release_owned(&key)
+                    .await
+                    .map_err(|error| CodedError::new(error.to_string()))?;
+                continue;
+            }
+            let titles: Vec<String> = unticked.iter().map(|row| row.title.clone()).collect();
+            shared.extend(picked.into_iter().map(|row| SharedCopy {
+                key: row.key,
+                title: row.title,
+                bytes: row.size,
+                shared_with: titles.clone(),
+            }));
+            only_copy.extend(unticked.into_iter().map(|row| SavedCopy {
+                key: row.key,
+                title: row.title,
+                bytes: row.size,
+            }));
+        }
+        let cleared = Node::clear_cache(self, None, None)
+            .await
+            .map_err(|error| CodedError::new(error.to_string()))?;
+        Ok(SavedMediaRemoved {
+            only_copy,
+            shared,
+            cleared_bytes: cleared.cleared_bytes + released,
+            reclaimed_bytes: cleared.reclaimed_bytes,
+        })
+    }
+
     async fn storage_breakdown(&self, opts: StorageBreakdownOptions) -> Value {
         let blobs = self.blobs();
         let known_system_discs = collect_known_system_discs(&self.inner).await;
