@@ -1981,3 +1981,112 @@ async fn remove_saved_media_stops_advertising_a_relay_copy_it_frees() {
     relay.close().await.expect("close relay");
     publisher.close().await.expect("close publisher");
 }
+
+/// Where a freed file could still show up as held here.
+#[derive(Clone, Copy)]
+enum FreedAsk {
+    CatalogOffer,
+    CatalogCachedBytes,
+    SeedList,
+}
+
+/// A file freed through a short-lived session while another session of it stays open: every place
+/// that tells peers the file is here reads what is left on disk, not the count the open session
+/// kept from before the free.
+async fn freed_while_open(ask: FreedAsk) {
+    let root = tempfile::tempdir().expect("root");
+    let publisher = removal_node(&root.path().join("publisher")).await;
+    let relay = create_node(json!({
+        "storage": root.path().join("relay"),
+        "bootstrap": ["127.0.0.1:9"],
+        "worklet": true,
+        "streamServer": false,
+        "announceCache": true
+    }))
+    .await
+    .expect("relay node");
+    let published = publish_film(&publisher, 0).await;
+    let pipe = link(publisher.store(), relay.store());
+
+    let opened = relay
+        .open_uri(&published.magnet_url, false)
+        .await
+        .expect("open the link");
+    let peartube_native::node::api::OpenUri::Watch { entry } = opened else {
+        panic!("a watch link opens an entry");
+    };
+    relay.pin(&entry.key, true).await.expect("pin");
+    let open = relay
+        .blob_core(&published.announce.blobs)
+        .await
+        .expect("core");
+    let key: [u8; 32] = *open.key();
+    let end = published.announce.blob.block_offset + published.announce.blob.block_length;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while open.count_local(0, end) < end {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the pin downloaded the copy");
+    unlink(pipe);
+    relay
+        .search(None, SearchOptions::default())
+        .await
+        .expect("search");
+    assert!(
+        relay.net().content_topics().contains(&key),
+        "the relay advertises the copy it holds"
+    );
+
+    let short = relay
+        .store()
+        .get(StoreGetOptions::key(key))
+        .await
+        .expect("short-lived session");
+    relay.free_blocks(&short, 0, end).await.expect("free");
+    short.close();
+    assert_eq!(open.count_local(0, end), 0, "the blocks are freed");
+
+    let here = match ask {
+        FreedAsk::CatalogOffer => {
+            relay
+                .search(None, SearchOptions::default())
+                .await
+                .expect("search");
+            relay.net().content_topics().contains(&key)
+        }
+        FreedAsk::CatalogCachedBytes => relay
+            .search(None, SearchOptions::default())
+            .await
+            .expect("search")
+            .iter()
+            .any(|row| row.key == entry.key && row.cached_bytes > 0),
+        FreedAsk::SeedList => {
+            let hex = hex_encode(&key);
+            relay
+                .seedable_cores_value(true)
+                .await
+                .iter()
+                .any(|core| core.key == hex)
+        }
+    };
+    assert!(!here, "told peers from what is left on disk");
+    relay.close().await.expect("close relay");
+    publisher.close().await.expect("close publisher");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn freed_while_open_a_catalog_refresh_does_not_offer_it() {
+    freed_while_open(FreedAsk::CatalogOffer).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn freed_while_open_the_catalog_does_not_list_it_as_here() {
+    freed_while_open(FreedAsk::CatalogCachedBytes).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn freed_while_open_the_seed_list_does_not_carry_it() {
+    freed_while_open(FreedAsk::SeedList).await;
+}

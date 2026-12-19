@@ -968,6 +968,11 @@ where
     /// holds the whole file, so it stops announcing it as a holder unless the file is its own (a
     /// published slot's span). Remove, Clear Cache, eviction, slot GC, migration and replica
     /// pruning all clear through here.
+    ///
+    /// The count every advertiser reads (catalog refresh, relay rotation, seed lists, the ledger)
+    /// is recounted here from what is left on disk. The session freed may be a short-lived one
+    /// while an open session of the same core still counts the freed blocks, and would offer the
+    /// file as whole here again.
     pub async fn free_blocks(
         &self,
         session: &Session,
@@ -981,6 +986,19 @@ where
         let key = *session.key();
         if !self.is_owned_blob(&key) {
             self.inner.swarm.stop_announcing(key);
+        }
+        let counted = lock(&self.inner.block_counts).contains_key(&key);
+        if counted {
+            self.sync_block_counter(session).await;
+            let cached = lock(&self.inner.ledger).cached.contains_key(&key);
+            if cached {
+                self.record_cached(
+                    key,
+                    session.length(),
+                    session.byte_length(),
+                    self.local_blocks(&key),
+                );
+            }
         }
         Ok(())
     }
@@ -3162,7 +3180,6 @@ where
         if cleared == 0 {
             return 0;
         }
-        self.sync_block_counter(&session).await;
         self.record_cached(
             *key,
             session.length(),
@@ -3353,9 +3370,6 @@ where
             lock(&self.inner.clearing_hex).insert(*key);
             let _ = self.free_blocks(core, 0, core.length()).await;
             lock(&self.inner.clearing_hex).remove(key);
-            if is_slot {
-                self.sync_block_counter(core).await;
-            }
         }
         if let Some(counter) = lock(&self.inner.block_counts).get(key).cloned() {
             counter.blocks.store(0, Ordering::Relaxed);
@@ -3862,9 +3876,6 @@ where
                 let clear_res = self.free_blocks(&core, clear_start, clear_end).await;
                 lock(&self.inner.clearing_hex).remove(&blobs);
                 clear_res?;
-                if is_slot {
-                    self.sync_block_counter(&core).await;
-                }
                 let remaining = if core.length() > 0 {
                     core.count_local(0, core.length())
                 } else {
@@ -4567,7 +4578,6 @@ where
             if clear_end > group.blob.block_offset {
                 self.free_blocks(&slot, group.blob.block_offset, clear_end)
                     .await?;
-                self.sync_block_counter(&slot).await;
             }
             migrated += 1;
             migrated_bytes += group.size;
