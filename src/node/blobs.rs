@@ -167,6 +167,9 @@ pub enum BlobsError {
         id: String,
     },
     InvalidAnnounce,
+    /// An announce queued for its file's gate while this device freed the file (rule 3 in
+    /// `core.rs`, above `REMOVE_GATE_WAIT`).
+    FreedBeforeAnnounce,
     Sha256Mismatch {
         id: String,
         expected: String,
@@ -208,6 +211,9 @@ impl std::fmt::Display for BlobsError {
                 write!(f, "Cannot resume private {id} without its key")
             }
             Self::InvalidAnnounce => write!(f, "Invalid channel announce payload"),
+            Self::FreedBeforeAnnounce => {
+                write!(f, "Blob core was freed on this device before announcement")
+            }
             Self::Sha256Mismatch { id, expected, got } => {
                 write!(
                     f,
@@ -710,6 +716,8 @@ struct Inner<C: ChannelView, S: ContentSwarm, H: BlobHost> {
     /// landed. Whoever holds that gate cannot see them, and Remove all saved media keeps a file
     /// one of them plays from.
     queued_announces: Arc<Mutex<HashMap<[u8; 32], usize>>>,
+    /// Times this device freed a file it published, by file, counted when the free ends.
+    owned_frees: Mutex<HashMap<[u8; 32], u64>>,
     clearing_hex: Mutex<HashSet<[u8; 32]>>,
     pending_keep: Mutex<HashSet<[u8; 32]>>,
     meters: Mutex<Vec<([u8; 32], Meter)>>,
@@ -807,6 +815,7 @@ where
             pins: Mutex::new(PinState::default()),
             hex_gates: Mutex::new(HashMap::new()),
             queued_announces: Arc::new(Mutex::new(HashMap::new())),
+            owned_frees: Mutex::new(HashMap::new()),
             clearing_hex: Mutex::new(HashSet::new()),
             pending_keep: Mutex::new(HashSet::new()),
             meters: Mutex::new(Vec::new()),
@@ -957,6 +966,7 @@ where
         self.drop_owned(key);
         let session = self.open_key(*key, true).await?;
         let cleared = self.free_blocks(&session, 0, session.length()).await;
+        *lock(&self.inner.owned_frees).entry(*key).or_insert(0) += 1;
         session.close();
         cleared?;
         self.inner.host.update();
@@ -970,10 +980,26 @@ where
     }
 
     /// The gate an announce of `key` takes: counted as queued for the file while it waits, so
-    /// the holder of the gate knows a reference it cannot see yet is coming.
-    pub async fn announce_gate(&self, key: [u8; 32]) -> tokio::sync::OwnedMutexGuard<()> {
+    /// the holder of the gate knows a reference it cannot see yet is coming. Refused when this
+    /// device freed the file while the announce waited.
+    pub async fn announce_gate(
+        &self,
+        key: [u8; 32],
+    ) -> Result<tokio::sync::OwnedMutexGuard<()>, BlobsError> {
+        let frees = self.owned_frees(&key);
         let _queued = self.announce_pending(key);
-        self.blob_gate(key).await
+        let gate = self.blob_gate(key).await;
+        if self.owned_frees(&key) != frees {
+            return Err(BlobsError::FreedBeforeAnnounce);
+        }
+        Ok(gate)
+    }
+
+    fn owned_frees(&self, key: &[u8; 32]) -> u64 {
+        lock(&self.inner.owned_frees)
+            .get(key)
+            .copied()
+            .unwrap_or_default()
     }
 
     /// Counts an announce of `key` as not in the channel yet until the guard drops: a write that

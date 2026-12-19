@@ -3452,7 +3452,7 @@ impl Node for CoreNode {
 
     async fn append(&self, op: Value) -> Result<(), Self::Error> {
         let _gate = match announced_blob(&op) {
-            Some(key) => Some(self.blobs().announce_gate(key).await),
+            Some(key) => Some(self.blobs().announce_gate(key).await?),
             None => None,
         };
         append_op(self.channel(), self.catalog(), op).await
@@ -3470,7 +3470,11 @@ impl Node for CoreNode {
         let (_gate, pending) = match announced_blob(&op) {
             Some(key) => {
                 let pending = self.blobs().announce_pending(key);
-                (Some(self.blobs().blob_gate(key).await), Some(pending))
+                let gate =
+                    self.blobs().announce_gate(key).await.map_err(|error| {
+                        super::admission::AppendError::Failed(error.to_string())
+                    })?;
+                (Some(gate), Some(pending))
             }
             None => (None, None),
         };
@@ -3512,7 +3516,7 @@ impl Node for CoreNode {
             .and_then(Value::as_str)
             .and_then(parse_hex32)
         {
-            Some(key) => Some(self.blobs().announce_gate(key).await),
+            Some(key) => Some(self.blobs().announce_gate(key).await?),
             None => None,
         };
         let published = self.blobs().publish_channel(meta_or_op, source).await?;
@@ -4596,8 +4600,19 @@ fn api_meta(meta: super::api::PutMeta) -> BlobPutMeta {
     meta
 }
 
-/// How long Remove all saved media waits for a file's gate. A write that holds it longer (one
-/// waiting for a grant with no limit) keeps the file, and Remove goes on to the next one.
+// Announces and Remove all saved media follow one rule, the same in the app's JS engine
+// (`src/node/blobs.js` there, above `withAnnounceGate`):
+// 1. Remove waits at most `REMOVE_GATE_WAIT` for a file's gate. A file whose gate stays busy is
+//    kept, and its ticked entries come back in `unconfirmed`.
+// 2. An announce holds its file's gate only while its caller waits: a caller that stops waiting
+//    releases it. Until the write lands or fails it counts as pending for the file
+//    (`Blobs::announce_pending`), and Remove keeps a file with a pending announce.
+// 3. An announce that queued for a file's gate and finds that this device freed the file
+//    meanwhile is refused with "Blob core was freed on this device before announcement".
+// 4. An announce made after the free is accepted: the entry plays from the peers that hold the
+//    file.
+
+/// How long Remove all saved media waits for a file's gate (rule 1).
 const REMOVE_GATE_WAIT: Duration = Duration::from_secs(5);
 
 /// What Remove all saved media read of the entries that play from one file, under its gate.
@@ -5445,12 +5460,19 @@ mod tests {
         node.close().await.expect("close");
     }
 
-    /// An announce this device is not admitted for gives up its file's gate when the caller stops
-    /// waiting: Remove all saved media then finishes, and keeps the file the write still waits to
-    /// list.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn an_unadmitted_announce_does_not_hold_its_file_from_remove() {
-        use std::time::Duration;
+    /// One row per way an announce meets Remove all saved media (the rule above
+    /// `REMOVE_GATE_WAIT`), as in the app's `test/remove-saved-media.test.js` table "Remove all
+    /// saved media and an announce".
+    enum AnnounceRow {
+        BlockedOnAnOfflinePeer,
+        AliasQueuedDuringTheFree,
+        AliasAfterTheFree,
+        SaveThatTimedOut,
+    }
+
+    /// A device that is not a writer of the channel it follows, whose owner is offline: its
+    /// announces wait for a grant no peer serves. It holds one file it has not announced yet.
+    async fn offline_owner_holder() -> (tempfile::TempDir, Arc<CoreNode>, Announce) {
         let owner_dir = tempfile::tempdir().expect("tempdir");
         let owner = create_node(offline(owner_dir.path(), json!({})))
             .await
@@ -5475,25 +5497,203 @@ mod tests {
             )
             .await
             .expect("put");
-        let announce = serde_json::to_value(&op).expect("announce json");
-        let waited = tokio::time::timeout(
-            Duration::from_secs(10),
-            node.append_within(announce, Duration::from_millis(200)),
-        )
-        .await
-        .expect("the bounded append returns");
-        assert!(waited.is_err(), "the write is not admitted");
+        (dir, node, op)
+    }
 
-        let removed =
-            tokio::time::timeout(Duration::from_secs(30), node.remove_saved_media(Vec::new()))
-                .await;
-        assert!(
-            removed.is_ok(),
-            "Remove all saved media finishes after the write's caller stopped waiting"
-        );
+    /// Whether `node` still holds every block of the file `op` announces.
+    async fn held_here(node: &CoreNode, op: &Announce) -> bool {
         let core = node.blob_core(&op.blobs).await.expect("core");
         let end = op.blob.block_offset + op.blob.block_length;
-        assert_eq!(core.count_local(0, end), end, "the file is kept");
-        node.close().await.expect("close");
+        core.count_local(0, end) == end
+    }
+
+    async fn announce_row(row: AnnounceRow) {
+        use std::time::Duration;
+        match row {
+            AnnounceRow::BlockedOnAnOfflinePeer => {
+                let (_dir, node, op) = offline_owner_holder().await;
+                let key = parse_hex32(&op.blobs).expect("blobs key");
+                let announce = serde_json::to_value(&op).expect("announce json");
+                let blocked = tokio::spawn({
+                    let node = node.clone();
+                    async move { node.append(announce).await }
+                });
+                let holds = tokio::time::timeout(Duration::from_secs(10), async {
+                    while tokio::time::timeout(
+                        Duration::from_millis(100),
+                        node.blobs().blob_gate(key),
+                    )
+                    .await
+                    .is_ok()
+                    {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                })
+                .await;
+                assert!(holds.is_ok(), "the announce waits for the owner");
+                let removed = tokio::time::timeout(
+                    Duration::from_secs(30),
+                    node.remove_saved_media(Vec::new()),
+                )
+                .await;
+                assert!(removed.is_ok(), "Remove all saved media finishes");
+                assert!(held_here(&node, &op).await, "the file is kept");
+                blocked.abort();
+                node.close().await.expect("close");
+            }
+            AnnounceRow::AliasQueuedDuringTheFree => {
+                let dir = tempfile::tempdir().expect("tempdir");
+                let node = create_node(offline(dir.path(), json!({ "streamServer": false })))
+                    .await
+                    .expect("node");
+                let film = node
+                    .publish(
+                        removal_meta("imdb:tt7700031", "Film", 3 * 65_536),
+                        NodeSource::bytes(vec![7u8; 3 * 65_536]),
+                    )
+                    .await
+                    .expect("publish");
+                let key = parse_hex32(&film.announce.blobs).expect("blobs key");
+                // The test holds the gate as Remove does while it decides and frees the file.
+                let gate = node.blobs().blob_gate(key).await;
+                // The guard and this clone hold the gate's mutex; a waiter for it adds one.
+                let mutex = tokio::sync::OwnedMutexGuard::mutex(&gate).clone();
+                let mut alias = serde_json::to_value(&film.announce).expect("announce json");
+                alias["id"] = json!("imdb:tt7700032");
+                alias["title"] = json!("Alias");
+                let alias = tokio::spawn({
+                    let node = node.clone();
+                    async move { node.publish_channel(alias, None).await }
+                });
+                let queued = tokio::time::timeout(Duration::from_secs(10), async {
+                    while Arc::strong_count(&mutex) < 3 {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await;
+                assert!(queued.is_ok(), "the alias queues for the file's gate");
+                node.blobs()
+                    .release_owned_locked(&key)
+                    .await
+                    .expect("free the file");
+                drop(gate);
+                let alias = tokio::time::timeout(Duration::from_secs(30), alias)
+                    .await
+                    .expect("the alias settles")
+                    .expect("join");
+                assert_eq!(
+                    alias.err().map(|error| error.to_string()),
+                    Some("Blob core was freed on this device before announcement".to_owned()),
+                    "an alias queued during the free is refused"
+                );
+                let listed = node
+                    .search(None, SearchOptions::default())
+                    .await
+                    .expect("search");
+                assert!(
+                    !listed.iter().any(|row| row.id == "imdb:tt7700032"),
+                    "a refused entry is not listed"
+                );
+                node.close().await.expect("close");
+            }
+            AnnounceRow::AliasAfterTheFree => {
+                let dir = tempfile::tempdir().expect("tempdir");
+                let node = create_node(offline(dir.path(), json!({ "streamServer": false })))
+                    .await
+                    .expect("node");
+                let film = node
+                    .publish(
+                        removal_meta("imdb:tt7700033", "Film", 3 * 65_536),
+                        NodeSource::bytes(vec![7u8; 3 * 65_536]),
+                    )
+                    .await
+                    .expect("publish");
+                tokio::time::timeout(
+                    Duration::from_secs(30),
+                    node.remove_saved_media(vec![film.key.clone()]),
+                )
+                .await
+                .expect("the remove finishes")
+                .expect("remove");
+                assert!(
+                    !held_here(&node, &film.announce).await,
+                    "the file was freed"
+                );
+                let mut alias = serde_json::to_value(&film.announce).expect("announce json");
+                alias["id"] = json!("imdb:tt7700034");
+                alias["title"] = json!("Late alias");
+                let alias = tokio::time::timeout(
+                    Duration::from_secs(30),
+                    node.publish_channel(alias, None),
+                )
+                .await
+                .expect("the alias settles");
+                assert_eq!(
+                    alias.as_ref().err().map(ToString::to_string),
+                    None,
+                    "an alias after the free is accepted"
+                );
+                let alias = alias.expect("alias");
+                let listed = node
+                    .search(None, SearchOptions::default())
+                    .await
+                    .expect("search");
+                assert!(
+                    listed.iter().any(|row| row.key == alias.key),
+                    "the alias is listed, to play from the peers that hold the file"
+                );
+                node.close().await.expect("close");
+            }
+            AnnounceRow::SaveThatTimedOut => {
+                let (_dir, node, op) = offline_owner_holder().await;
+                let key = parse_hex32(&op.blobs).expect("blobs key");
+                let announce = serde_json::to_value(&op).expect("announce json");
+                let waited = tokio::time::timeout(
+                    Duration::from_secs(10),
+                    node.append_within(announce, Duration::from_millis(200)),
+                )
+                .await
+                .expect("the bounded append returns");
+                assert!(waited.is_err(), "the save timed out");
+                let free =
+                    tokio::time::timeout(Duration::from_secs(2), node.blobs().blob_gate(key)).await;
+                assert!(free.is_ok(), "the gate is free once the save timed out");
+                drop(free);
+                let removed = tokio::time::timeout(
+                    Duration::from_secs(30),
+                    node.remove_saved_media(Vec::new()),
+                )
+                .await;
+                assert!(
+                    removed.is_ok(),
+                    "Remove all saved media finishes after the write's caller stopped waiting"
+                );
+                assert!(
+                    held_here(&node, &op).await,
+                    "the file the save still waits to list is kept"
+                );
+                node.close().await.expect("close");
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_announce_blocked_on_an_offline_peer_does_not_hold_its_file_from_remove() {
+        announce_row(AnnounceRow::BlockedOnAnOfflinePeer).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_alias_queued_during_the_free_is_refused() {
+        announce_row(AnnounceRow::AliasQueuedDuringTheFree).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_alias_after_the_free_is_accepted() {
+        announce_row(AnnounceRow::AliasAfterTheFree).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_unadmitted_announce_does_not_hold_its_file_from_remove() {
+        announce_row(AnnounceRow::SaveThatTimedOut).await;
     }
 }
