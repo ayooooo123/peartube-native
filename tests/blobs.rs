@@ -2250,6 +2250,48 @@ async fn concurrent_reopens_share_one_session_that_eviction_closes() {
     }
 }
 
+#[tokio::test]
+async fn failover_keeps_the_serving_counter_until_response_drop() {
+    use peartube_native::node::blobs::CopyMember;
+    let h = harness([0x95; 32], [0x96; 32], 1).await;
+    let (_da, _sa, a) = film_writer(4).await;
+    let (_db, _sb, b) = film_writer(4).await;
+    let listed = h.blobs.blob_core(a.key()).await.unwrap();
+    let serving = h.blobs.blob_core(b.key()).await.unwrap();
+    fetch(&a, &listed, &[3]).await;
+    fetch(&b, &serving, &[0, 1, 2, 3]).await;
+    counted(&h, b.key(), 4).await;
+    let member = |key: &[u8; 32]| CopyMember {
+        blobs: hex(key),
+        blob: serde_json::from_value(json!({
+            "blockOffset": 0, "blockLength": 4, "byteOffset": 0, "byteLength": 16384
+        }))
+        .unwrap(),
+    };
+    h.blobs
+        .set_alternates(vec![member(a.key()), member(b.key())]);
+    let response = h.blobs.resolve_media(*a.key()).await.unwrap();
+    assert_eq!(response.key(), b.key(), "failed over to B");
+    // ByteStream opens its own session before the resolver's session goes away.
+    let stream = response.core().session(true);
+    response.close();
+    stream.clear(0, 1).await.unwrap();
+    h.blobs.sync_block_counter(&serving).await;
+    assert_eq!(h.blobs.local_blocks(b.key()), 3);
+    for n in 0..24u8 {
+        h.blobs.blob_core(&[n; 32]).await.unwrap();
+    }
+    fetch(&b, &stream, &[0]).await;
+    counted(&h, b.key(), 4).await;
+    assert_eq!(h.blobs.cached_total_bytes().await, 5 * 4096);
+    drop(stream);
+    for n in 24..48u8 {
+        h.blobs.blob_core(&[n; 32]).await.unwrap();
+    }
+    assert!(serving.is_closed(), "response drop releases B for eviction");
+    assert_eq!(h.blobs.cached_total_bytes().await, 5 * 4096);
+}
+
 #[test]
 fn eviction_counts_committed_downloads_before_the_listener_runs() {
     let runtime = || {

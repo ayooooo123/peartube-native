@@ -2699,6 +2699,9 @@ where
                 if Some(*key) == keep
                     || self.inner.slot_set.contains(key)
                     || streaming.contains(key)
+                    // The HTTP server tracks the requested key. A failover's resolver
+                    // and ByteStream instead hold independent sessions on the serving core.
+                    || entry.session.core().session_count() > 1
                 {
                     continue;
                 }
@@ -2722,7 +2725,11 @@ where
     fn close_core(&self, key: &[u8; 32], eviction: Option<u64>) {
         let closed = {
             let mut cores = lock(&self.inner.cores);
-            if eviction.is_some() && cores.map.get(key).map(|e| e.generation) != eviction {
+            if let Some(generation) = eviction
+                && !cores.map.get(key).is_some_and(|entry| {
+                    entry.generation == generation && entry.session.core().session_count() == 1
+                })
+            {
                 return;
             }
             let closed = cores.map.remove(key);
@@ -4898,6 +4905,11 @@ where
                 key
             };
             let session = self.open_key(serve_key, false).await.ok()?;
+            // Selection can yield long enough for an LRU pass to have removed the
+            // counter. Reattach while the response session now pins the core.
+            if self.open_core(&serve_key).is_none() {
+                self.blob_core(&serve_key).await.ok()?;
+            }
             return Some(Resolved { session });
         }
         // The HTTP session lingers for 30 s so a seeking player does not reopen the core per range.
