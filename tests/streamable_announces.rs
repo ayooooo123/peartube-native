@@ -593,6 +593,13 @@ struct TrapCatalogBlobs {
 }
 
 impl CatalogBlobs for TrapCatalogBlobs {
+    fn blob_gate(
+        &self,
+        _blob: [u8; 32],
+    ) -> Pin<Box<dyn Future<Output = Option<tokio::sync::OwnedMutexGuard<()>>> + Send + '_>> {
+        Box::pin(async { None })
+    }
+
     fn owned(&self, _blob: &[u8; 32]) -> bool {
         false
     }
@@ -1595,6 +1602,8 @@ impl ContentSwarm for FakeSwarmHandle {
     fn want(&self, _key: [u8; 32], _owned: bool, _holds_all: bool) {}
 
     fn leave(&self, _key: [u8; 32]) {}
+
+    fn stop_announcing(&self, _key: [u8; 32]) {}
 
     fn down_bps(&self) -> f64 {
         0.0

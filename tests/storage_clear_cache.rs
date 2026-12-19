@@ -183,6 +183,7 @@ impl ContentSwarm for DummySwarm {
     fn announce(&self, _key: [u8; 32]) {}
     fn want(&self, _key: [u8; 32], _owned: bool, _holds_all: bool) {}
     fn leave(&self, _key: [u8; 32]) {}
+    fn stop_announcing(&self, _key: [u8; 32]) {}
     fn down_bps(&self) -> f64 {
         0.0
     }
@@ -1839,4 +1840,137 @@ async fn remove_saved_media_played_again_from_a_peer() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn remove_saved_media_owned_only_copy() {
     removal_row(4).await;
+}
+
+async fn publish_film(
+    node: &peartube_native::node::core::CoreNode,
+    index: u8,
+) -> peartube_native::node::api::Published {
+    let bytes: Vec<u8> = (0..2u8)
+        .flat_map(|i| payload_block(index * 2 + i + 1, BLOCK))
+        .collect();
+    node.publish(
+        PutMeta {
+            id: format!("imdb:tt77001{index:02}"),
+            title: format!("Film {index}"),
+            private_entry: None,
+            epoch: None,
+            store: None,
+            expected_size: Some(Some(bytes.len() as u64)),
+            extra: Map::new(),
+        },
+        peartube_native::node::core::NodeSource::bytes(bytes),
+    )
+    .await
+    .expect("publish")
+}
+
+/// An entry announced while Remove all saved media runs is never left without its file: once its
+/// announce has landed while the file is still here, the file stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remove_saved_media_keeps_a_file_announced_while_it_runs() {
+    let root = tempfile::tempdir().expect("root");
+    let node = removal_node(&root.path().join("node")).await;
+    let mut films = Vec::new();
+    for index in 0..8u8 {
+        let published = publish_film(&node, index).await;
+        let core = node
+            .blob_core(&published.announce.blobs)
+            .await
+            .expect("core");
+        films.push((published, core));
+    }
+    let include: Vec<String> = films.iter().map(|(p, _)| p.key.clone()).collect();
+    let removal = tokio::spawn({
+        let node = node.clone();
+        async move { node.remove_saved_media(include).await }
+    });
+
+    // Once the first file goes, every film gets a second entry that plays from it.
+    let whole = |core: &Arc<hypercore::Session>| core.count_local(0, core.length()) == core.length();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while films.iter().all(|(_, core)| whole(core)) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the remove freed a file");
+    let mut announced_while_here = Vec::new();
+    for (index, (published, core)) in films.iter().enumerate() {
+        let mut alias = serde_json::to_value(&published.announce).expect("announce json");
+        alias["id"] = json!(format!("imdb:tt77002{index:02}"));
+        alias["title"] = json!(format!("Alias {index}"));
+        node.publish_channel(alias, None).await.expect("alias");
+        if whole(core) {
+            announced_while_here.push(index);
+        }
+    }
+    removal.await.expect("join").expect("remove");
+
+    for index in announced_while_here {
+        assert!(
+            whole(&films[index].1),
+            "Film {index}: announced again while its file was here, so the file stays"
+        );
+    }
+    node.close().await.expect("close");
+}
+
+/// A relay that pinned a copy and advertised it stops advertising it once Remove all saved media
+/// unpins it and Clear Cache frees it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remove_saved_media_stops_advertising_a_relay_copy_it_frees() {
+    let root = tempfile::tempdir().expect("root");
+    let publisher = removal_node(&root.path().join("publisher")).await;
+    let relay = create_node(json!({
+        "storage": root.path().join("relay"),
+        "bootstrap": ["127.0.0.1:9"],
+        "worklet": true,
+        "streamServer": false,
+        "announceCache": true
+    }))
+    .await
+    .expect("relay node");
+    let published = publish_film(&publisher, 0).await;
+    let pipe = link(publisher.store(), relay.store());
+
+    let opened = relay
+        .open_uri(&published.magnet_url, false)
+        .await
+        .expect("open the link");
+    let peartube_native::node::api::OpenUri::Watch { entry } = opened else {
+        panic!("a watch link opens an entry");
+    };
+    relay.pin(&entry.key, true).await.expect("pin");
+    let core = relay
+        .blob_core(&published.announce.blobs)
+        .await
+        .expect("core");
+    let key: [u8; 32] = *core.key();
+    let end = published.announce.blob.block_offset + published.announce.blob.block_length;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while core.count_local(0, end) < end {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the pin downloaded the copy");
+    relay
+        .search(None, SearchOptions::default())
+        .await
+        .expect("search");
+    assert!(
+        relay.net().content_topics().contains(&key),
+        "the relay advertises the copy it holds"
+    );
+
+    relay.remove_saved_media(Vec::new()).await.expect("remove");
+    assert_eq!(core.count_local(0, end), 0, "Clear Cache freed the copy");
+    assert!(
+        !relay.net().content_topics().contains(&key),
+        "the freed copy is no longer advertised"
+    );
+    unlink(pipe);
+    relay.close().await.expect("close relay");
+    publisher.close().await.expect("close publisher");
 }

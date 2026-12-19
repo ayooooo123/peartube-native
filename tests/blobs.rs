@@ -86,6 +86,7 @@ impl ContentSwarm for TestSwarm {
     fn leave(&self, key: [u8; 32]) {
         lock(&self.0.left).push(key);
     }
+    fn stop_announcing(&self, _key: [u8; 32]) {}
     fn down_bps(&self) -> f64 {
         0.0
     }

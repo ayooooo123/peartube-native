@@ -116,6 +116,11 @@ pub trait CatalogBlobs: Send + Sync {
         self.join_source_swarm(source);
     }
     fn register_blob_scope(&self, _blob: [u8; 32], _scope: &str) {}
+    /// `withBlobGate(hex)`: the file's gate (`Blobs::blob_gate`); `None` before blobs open.
+    fn blob_gate(
+        &self,
+        blob: [u8; 32],
+    ) -> Pin<Box<dyn Future<Output = Option<tokio::sync::OwnedMutexGuard<()>>> + Send + '_>>;
     fn stream_url(&self, entry: &Announce) -> String;
     fn warm<'a>(&'a self, entry: &'a Announce) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
 }
@@ -957,6 +962,12 @@ impl Catalog {
                 };
                 let key = format!("watch/{}:{}", announce.blobs, announce.blob.block_offset);
                 let source = source_key.clone().unwrap_or_else(|| "direct".to_owned());
+                // The opened link references the file: it lands under the file's gate, so a
+                // removal deciding under it sees the link or frees the file before it.
+                let gate = self
+                    .blobs
+                    .blob_gate(parse_hex32(&announce.blobs).unwrap_or_default())
+                    .await;
                 // Newest last; an opened link that nothing plays any more leaves once 32 are held.
                 {
                     let mut ephemeral = lock(&self.ephemeral);
@@ -987,6 +998,7 @@ impl Catalog {
                         }
                     }
                 }
+                drop(gate);
                 self.blobs.warm(&announce).await;
                 self.channel.changed();
                 let blob = parse_hex32(&announce.blobs).unwrap_or_default();

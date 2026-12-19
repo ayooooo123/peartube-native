@@ -19,7 +19,7 @@ use serde_json::Value;
 
 use crate::ipc_schema::peartube_ipc::{MediaOpenReq, MediaOpenRes, MediaReadReq};
 use crate::node::Node;
-use crate::node::blobs::BlobStreams;
+use crate::node::blobs::{BlobStreams, has_whole_blob};
 use crate::node::core::CoreNode;
 use crate::protocol::{hex_decode, is_hex64, is_media_file, media_format};
 
@@ -267,7 +267,7 @@ async fn sniff_head_bytes(session: &Session, blob: BlobId, active: bool) -> Vec<
         start: 0,
         length: Some(want),
         window_bytes: 0,
-        active: active && !session.writable(),
+        active: active && !has_whole_blob(&core, &blob),
     };
     let read_fut = async {
         let mut stream = ByteStream::open(&core, blob, opts, bag.clone())
@@ -314,6 +314,24 @@ impl Drop for BagGuard {
 }
 
 impl OpenSession {
+    /// A read's stream options, and whether it waits on the network (and so gets a stall watch).
+    /// Whether every block of the blob is here decides both (`has_whole_blob`): a core this
+    /// device wrote and then freed is writable with none of its blocks.
+    fn read_options(&self, offset: u64, length: u64) -> (StreamOptions, bool) {
+        let local_blob = has_whole_blob(self.session.core(), &self.blob);
+        let opts = StreamOptions {
+            start: offset,
+            length: Some(length),
+            window_bytes: if self.probe || local_blob {
+                0
+            } else {
+                self.window_bytes
+            },
+            active: !local_blob,
+        };
+        (opts, !local_blob)
+    }
+
     fn register_bag(self: &Arc<Self>, bag: RequestBag) -> BagGuard {
         let id = self.next_bag_id.fetch_add(1, Ordering::Relaxed);
         lock(&self.active_bags).insert(id, bag);
@@ -527,33 +545,14 @@ impl MediaSessionManager {
         let bag = RequestBag::new();
         let _bag_guard = rec.register_bag(bag.clone());
         let core = rec.session.core().clone();
-        let local_blob = rec.session.writable()
-            || (rec.blob.block_length > 0
-                && rec
-                    .blob
-                    .block_offset
-                    .checked_add(rec.blob.block_length)
-                    .is_some_and(|end| {
-                        end <= core.length()
-                            && core.count_local(rec.blob.block_offset, end) >= rec.blob.block_length
-                    }));
-        let opts = StreamOptions {
-            start: req.offset,
-            length: Some(length),
-            window_bytes: if rec.probe || local_blob {
-                0
-            } else {
-                rec.window_bytes
-            },
-            active: !local_blob,
-        };
+        let (opts, waits_on_network) = rec.read_options(req.offset, length);
 
         // A read that waits on the network gets a stall watch from its first network wait, the
         // seeks of a non-uniform blob included; a fully local blob needs none.
         let position = Arc::new(AtomicU64::new(req.offset));
         let net = lock(&self.node).as_ref().map(|node| node.net());
         let stall = match net {
-            Some(net) if !local_blob => Some(StallTask::start(
+            Some(net) if waits_on_network => Some(StallTask::start(
                 &self.stall,
                 CorePeers {
                     core: core.clone(),
@@ -927,5 +926,53 @@ mod tests {
         );
         drop(server);
         node.close().await.expect("close node");
+    }
+
+    /// A replay of a file this device wrote and then freed (Remove all saved media) reads from
+    /// peers: it prefetches its window and gets a stall watch, though the core is still writable.
+    /// A blob whose blocks are all here does neither.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_replay_of_a_freed_own_file_prefetches_and_watches_for_stalls() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = corestore::Corestore::open(dir.path()).expect("store");
+        let film = store
+            .get(corestore::GetOptions::name("media-fixture"))
+            .await
+            .expect("film core");
+        let blocks: Vec<Vec<u8>> = (0..BLOCKS).map(|_| vec![7u8; BLOCK_BYTES]).collect();
+        film.append(&blocks).await.expect("append the film");
+        let rec = OpenSession {
+            key: *film.key(),
+            session: film.clone(),
+            blob: BlobId {
+                block_offset: 0,
+                block_length: BLOCKS,
+                byte_offset: 0,
+                byte_length: BLOCKS * BLOCK_BYTES as u64,
+            },
+            window_bytes: 1 << 20,
+            probe: false,
+            next_bag_id: AtomicU64::new(1),
+            active_bags: Mutex::new(HashMap::new()),
+        };
+        let length = BLOCKS * BLOCK_BYTES as u64;
+
+        let (whole, waits) = rec.read_options(0, length);
+        assert_eq!(
+            (whole.window_bytes, whole.active, waits),
+            (0, false, false),
+            "a blob whose blocks are all here reads locally"
+        );
+
+        film.clear(0, BLOCKS).await.expect("free the blocks");
+        assert!(film.writable(), "the freed core keeps its key pair");
+        let (replay, waits) = rec.read_options(0, length);
+        assert_eq!(
+            (replay.window_bytes, replay.active, waits),
+            (1 << 20, true, true),
+            "the replay prefetches its window and watches for stalls"
+        );
+        film.close();
+        store.close().await;
     }
 }

@@ -2639,6 +2639,23 @@ impl Network {
         }
     }
 
+    /// `stopAnnouncing`: blocks of the title were freed here (`Blobs::free_blocks`), so this node
+    /// stops announcing itself as a holder. A lookup a reader still runs stays, so a play in
+    /// progress keeps finding peers.
+    pub fn stop_announcing(&self, key: &[u8; 32]) {
+        let mut state = lock(&self.content);
+        let Some(position) = state.announced.iter().position(|held| &held.key == key) else {
+            return;
+        };
+        let held = state.announced.remove(position);
+        if !state.lookups.iter().any(|h| h.key == held.key) {
+            self.replication
+                .unregister_topic(held.topic, &format!("watch:{}", hex(key)));
+            self.queue_topic_leave(held.topic);
+            self.leave_lan_topic(held.topic);
+        }
+    }
+
     /// `releaseContent`: a reader that looked a title up itself has finished with it, so only the
     /// lookup ends. What this node announces stays announced, and a lookup already promoted to an
     /// announcement is not a lookup any more. Both leaves are issued under the content lock (the
@@ -3268,6 +3285,9 @@ impl super::blobs::ContentSwarm for Arc<Network> {
     }
     fn leave(&self, key: [u8; 32]) {
         Network::leave_content(self, &key);
+    }
+    fn stop_announcing(&self, key: [u8; 32]) {
+        Network::stop_announcing(self, &key);
     }
     fn down_bps(&self) -> f64 {
         Network::down_bps(self)

@@ -854,6 +854,15 @@ async fn ensure_owner_and_claim(shared: &Shared, channel: &Arc<Channel>) -> Resu
     Ok(())
 }
 
+/// The blob core an announce op references. The write lands under that file's gate
+/// (`Blobs::blob_gate`), so Remove all saved media decides with every reference in view.
+fn announced_blob(op: &Value) -> Option<[u8; 32]> {
+    if op.get("type").and_then(Value::as_str) != Some("announce") {
+        return None;
+    }
+    op.get("blobs").and_then(Value::as_str).and_then(parse_hex32)
+}
+
 /// `node.append(op)`: the channel write, then the local catalog and the app see it.
 async fn append_op(
     channel: Arc<Channel>,
@@ -1021,6 +1030,17 @@ impl CoreNode {
     /// `sourceOf(key)`: the channel a listing key comes from, or the source a watch link named.
     pub fn source_of(&self, key: &str) -> Option<String> {
         self.catalog().source_of(key)
+    }
+
+    /// `node.freeBlocks`: frees a span of a blob core and updates what this node advertises
+    /// (`Blobs::free_blocks`).
+    pub async fn free_blocks(
+        &self,
+        core: &Session,
+        start: u64,
+        end: u64,
+    ) -> Result<(), hypercore::CoreError> {
+        self.blobs().free_blocks(core, start, end).await
     }
 
     /// Triggers any storage compaction that was deferred while a media stream was active.
@@ -2980,6 +3000,20 @@ impl BlobOps {
 }
 
 impl CatalogBlobs for BlobOps {
+    fn blob_gate(
+        &self,
+        blob: [u8; 32],
+    ) -> std::pin::Pin<
+        Box<dyn Future<Output = Option<tokio::sync::OwnedMutexGuard<()>>> + Send + '_>,
+    > {
+        Box::pin(async move {
+            match self.blobs() {
+                Some(blobs) => Some(blobs.blob_gate(blob).await),
+                None => None,
+            }
+        })
+    }
+
     fn owned(&self, blob: &[u8; 32]) -> bool {
         self.blobs().is_some_and(|blobs| blobs.is_owned_blob(blob))
     }
@@ -3416,6 +3450,10 @@ impl Node for CoreNode {
     }
 
     async fn append(&self, op: Value) -> Result<(), Self::Error> {
+        let _gate = match announced_blob(&op) {
+            Some(key) => Some(self.blobs().blob_gate(key).await),
+            None => None,
+        };
         append_op(self.channel(), self.catalog(), op).await
     }
 
@@ -3425,8 +3463,19 @@ impl Node for CoreNode {
         unadmitted_wait: Duration,
     ) -> Result<(), super::admission::AppendError> {
         let channel = self.channel();
+        let gate = match announced_blob(&op) {
+            Some(key) => Some(self.blobs().blob_gate(key).await),
+            None => None,
+        };
         // The write runs on its own so it can still land after the caller stops waiting.
-        let write = tokio::spawn(append_op(channel.clone(), self.catalog(), op));
+        let write = tokio::spawn({
+            let write = append_op(channel.clone(), self.catalog(), op);
+            async move {
+                let result = write.await;
+                drop(gate);
+                result
+            }
+        });
         let landing: futures_util::future::BoxFuture<'static, Result<(), String>> =
             Box::pin(async move {
                 match write.await {
@@ -3451,6 +3500,14 @@ impl Node for CoreNode {
         meta_or_op: Value,
         source: Option<Self::PutSource>,
     ) -> Result<Published, Self::Error> {
+        let _gate = match meta_or_op
+            .get("blobs")
+            .and_then(Value::as_str)
+            .and_then(parse_hex32)
+        {
+            Some(key) => Some(self.blobs().blob_gate(key).await),
+            None => None,
+        };
         let published = self.blobs().publish_channel(meta_or_op, source).await?;
         if let Ok(value) = serde_json::to_value(&published.announce) {
             self.catalog().record_local_announce(&value);
@@ -4258,33 +4315,38 @@ impl Node for CoreNode {
         }
         let ticked: HashSet<String> = include.into_iter().collect();
         let catalog = self.catalog();
-        let mut by_core: Vec<([u8; 32], Vec<Entry>)> = Vec::new();
-        for row in catalog.search(None, SearchOptions::default()).await {
-            let Some(key) = catalog.find_entry(&row.key).await.and_then(|entry| {
-                entry
-                    .get("blobs")
-                    .and_then(Value::as_str)
-                    .and_then(parse_hex32)
-            }) else {
-                continue;
-            };
-            if !blobs.is_releasable(&key) {
-                continue;
-            }
-            match by_core.iter_mut().find(|(k, _)| *k == key) {
-                Some((_, rows)) => rows.push(row),
-                None => by_core.push((key, vec![row])),
-            }
-        }
         let mut only_copy = Vec::new();
         let mut shared = Vec::new();
         let mut released = 0u64;
-        for (key, rows) in by_core {
+        // Each file is decided under its gate: an announce or an opened link that references it
+        // lands under the same gate, so the entries read here are every entry that plays from it
+        // when its blocks go.
+        for key in blobs.owned_blobs().into_keys() {
+            let _gate = blobs.blob_gate(key).await;
+            if !blobs.is_releasable(&key) {
+                continue;
+            }
+            let mut rows = Vec::new();
+            for row in catalog.search(None, SearchOptions::default()).await {
+                let references = catalog.find_entry(&row.key).await.is_some_and(|entry| {
+                    entry
+                        .get("blobs")
+                        .and_then(Value::as_str)
+                        .and_then(parse_hex32)
+                        == Some(key)
+                });
+                if references {
+                    rows.push(row);
+                }
+            }
+            if rows.is_empty() {
+                continue;
+            }
             let (picked, unticked): (Vec<Entry>, Vec<Entry>) =
                 rows.into_iter().partition(|row| ticked.contains(&row.key));
             if unticked.is_empty() {
                 released += blobs
-                    .release_owned(&key)
+                    .release_owned_locked(&key)
                     .await
                     .map_err(|error| CodedError::new(error.to_string()))?;
                 continue;

@@ -7,7 +7,11 @@ native backend does not expose live garbage counters for a copy budget.
 Remove all saved media (`removeSavedMedia`) matches the app: a published file is freed only when
 every entry that plays from it is ticked (the rest come back as `onlyCopy` and `shared`), a freed
 file leaves its content topic, and `released-owned.json` keeps it from counting as this device's
-own after a restart until every block is back.
+own after a restart until every block is back. Each file is decided under its gate
+(`Blobs::blob_gate`), which every local announce and opened watch link also takes. Every block
+clear goes through `Blobs::free_blocks`, which stops advertising a file this device no longer
+holds whole. Whether every block of a blob is here (`has_whole_blob`), never a writable core,
+decides whether a read prefetches and watches for stalls.
 
 The PearTube app (`src/`, `worklet/`, `bin/`) is the reference for this repository. `JS_REF` holds the full hash
 of the one app commit the Rust port is matched against. Nothing in this repository is a copy of app code:

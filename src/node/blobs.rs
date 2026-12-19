@@ -441,6 +441,8 @@ pub trait ContentSwarm: Send + Sync {
     fn want(&self, key: [u8; 32], owned: bool, holds_all: bool);
     /// `leaveContent`: forget both the announcement and the lookup.
     fn leave(&self, key: [u8; 32]);
+    /// `stopAnnouncing`: blocks of the title were freed here; forget the announcement only.
+    fn stop_announcing(&self, key: [u8; 32]);
     fn down_bps(&self) -> f64;
     fn up_bps(&self) -> f64;
     fn inflight_range(&self) -> Option<(u32, u32)>;
@@ -940,28 +942,47 @@ where
     /// and stops holding it here; it leaves the file's topic, so a play finds the peers that hold
     /// it. The core keeps its length and key, so peers' copies still verify. Released is recorded
     /// before the blocks go, so a crash between the two never makes an empty core owned.
-    pub async fn release_owned(&self, key: &[u8; 32]) -> Result<u64, BlobsError> {
+    /// The caller holds the file's gate (`blob_gate`).
+    pub async fn release_owned_locked(&self, key: &[u8; 32]) -> Result<u64, BlobsError> {
         let byte_length = lock(&self.inner.ledger)
             .owned
             .get(key)
             .map_or(0, |meta| meta.byte_length);
         self.set_released(key, true)?;
-        {
-            let _gate = self.hex_gate(*key).lock_owned().await;
-            let session = self.open_key(*key, true).await?;
-            let length = session.length();
-            let cleared = if length > 0 {
-                session.clear(0, length).await
-            } else {
-                Ok(())
-            };
-            session.close();
-            cleared?;
-        }
         self.drop_owned(key);
-        self.inner.swarm.leave(*key);
+        let session = self.open_key(*key, true).await?;
+        let cleared = self.free_blocks(&session, 0, session.length()).await;
+        session.close();
+        cleared?;
         self.inner.host.update();
         Ok(byte_length)
+    }
+
+    /// The gate of one blob core: every local write of a reference to it (an announce, an opened
+    /// watch link) and every decision that frees it runs under it.
+    pub async fn blob_gate(&self, key: [u8; 32]) -> tokio::sync::OwnedMutexGuard<()> {
+        self.hex_gate(key).lock_owned().await
+    }
+
+    /// The one place blocks of a blob core are freed. Freed blocks mean this device no longer
+    /// holds the whole file, so it stops announcing it as a holder unless the file is its own (a
+    /// published slot's span). Remove, Clear Cache, eviction, slot GC, migration and replica
+    /// pruning all clear through here.
+    pub async fn free_blocks(
+        &self,
+        session: &Session,
+        start: u64,
+        end: u64,
+    ) -> Result<(), CoreError> {
+        if end <= start {
+            return Ok(());
+        }
+        session.clear(start, end).await?;
+        let key = *session.key();
+        if !self.is_owned_blob(&key) {
+            self.inner.swarm.stop_announcing(key);
+        }
+        Ok(())
     }
 
     pub fn is_pinned_key(&self, key: &str) -> bool {
@@ -3049,7 +3070,8 @@ where
             .min(entry.blob.block_offset + entry.blob.block_length);
         if end > entry.blob.block_offset {
             let dp = slot.core().storage().data_pointer();
-            slot.clear(entry.blob.block_offset, end).await?;
+            self.free_blocks(&slot, entry.blob.block_offset, end)
+                .await?;
             self.gc_storage_ranges(&[(dp, entry.blob.block_offset, end)], false, false)
                 .await;
         }
@@ -3094,7 +3116,7 @@ where
             let end = tail_guard.min(session.length());
             if start < end {
                 let blocks = session.count_local(start, end);
-                if blocks > 0 && session.clear(start, end).await.is_ok() {
+                if blocks > 0 && self.free_blocks(&session, start, end).await.is_ok() {
                     cleared += blocks;
                     cleared_ranges.push((data_pointer, start, end));
                 }
@@ -3122,7 +3144,7 @@ where
             let end = clear_to.min(start + max_blocks);
             let blocks = session.count_local(start, end);
             if blocks > 0 {
-                if session.clear(start, end).await.is_err() {
+                if self.free_blocks(&session, start, end).await.is_err() {
                     break;
                 }
                 behind_range = Some(match behind_range {
@@ -3329,7 +3351,7 @@ where
                 .byte_length()
                 .min(scaled(blocks, core.length(), core.byte_length()));
             lock(&self.inner.clearing_hex).insert(*key);
-            let _ = core.clear(0, core.length()).await;
+            let _ = self.free_blocks(core, 0, core.length()).await;
             lock(&self.inner.clearing_hex).remove(key);
             if is_slot {
                 self.sync_block_counter(core).await;
@@ -3837,7 +3859,9 @@ where
                     .length()
                     .min(entry.blob.block_offset + entry.blob.block_length);
                 lock(&self.inner.clearing_hex).insert(blobs);
-                let clear_res = core.clear(clear_start, clear_end).await;
+                let clear_res = self
+                    .free_blocks(&core, clear_start, clear_end)
+                    .await;
                 lock(&self.inner.clearing_hex).remove(&blobs);
                 clear_res?;
                 if is_slot {
@@ -4543,7 +4567,8 @@ where
                 .length()
                 .min(group.blob.block_offset + group.blob.block_length);
             if clear_end > group.blob.block_offset {
-                slot.clear(group.blob.block_offset, clear_end).await?;
+                self.free_blocks(&slot, group.blob.block_offset, clear_end)
+                    .await?;
                 self.sync_block_counter(&slot).await;
             }
             migrated += 1;
@@ -5129,6 +5154,16 @@ pub(super) fn announce_from_op(op: &Value) -> Option<Announce> {
         return None;
     }
     serde_json::from_value(op.clone()).ok()
+}
+
+/// `hasWholeBlob`: every block of the blob is on this device. The one test of local versus
+/// remote for a read; a writable core says who wrote the file, not where its blocks are.
+pub fn has_whole_blob(core: &hypercore::Core, blob: &BlobId) -> bool {
+    blob.block_length > 0
+        && blob
+            .block_offset
+            .checked_add(blob.block_length)
+            .is_some_and(|end| end <= core.length() && core.has_range(blob.block_offset, end))
 }
 
 fn blob_id(blob: &Blob) -> BlobId {
