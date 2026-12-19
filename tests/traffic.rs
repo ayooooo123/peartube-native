@@ -371,6 +371,39 @@ async fn marked_peers_follow_bulk_state() {
     assert!(!gate.info().peers_busy);
 }
 
+/// Private routing opens no busy channel, but a viewer on a private route still holds this
+/// relay's backfill: the gate counts the bytes it sends like any other viewer's.
+#[tokio::test]
+async fn a_private_route_viewer_still_counts_as_a_viewer() {
+    let clock = Arc::new(FakeClock::default());
+    let gate = TrafficGate::new(Options {
+        private_routing: true,
+        auto_tick: false,
+        clock: clock.clone(),
+        ..Options::default()
+    });
+    let viewer = Arc::new(FakeConn::new(
+        1,
+        Some(unhex(KEY_A)),
+        Arc::new(Mutex::new(Vec::new())),
+    ));
+    gate.attach(viewer.clone());
+    gate.tick();
+    // 2 Mbps over one 250 ms tick: twice the viewer threshold.
+    viewer.write(62_500);
+    clock.advance(250);
+    gate.tick();
+    assert!(
+        gate.serving_viewers(),
+        "a viewer on a private route holds backfill"
+    );
+    assert!(
+        !viewer.mux().is_opened("peartube/bulk-busy", None),
+        "private routing still opens no busy channel"
+    );
+    gate.stop();
+}
+
 /// Every relay is marked bulk, so a gate with no upload cap must still drop a closed bulk
 /// connection: before, each reconnect kept one more and `bulkPeers` grew until shutdown.
 #[tokio::test]

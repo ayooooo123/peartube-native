@@ -420,6 +420,206 @@ async fn a_viewer_closes_the_open_window_while_the_next_waits_on_the_pacer() {
     seeder.close().await.expect("seeder closes");
 }
 
+/// A low cap holds the next window on the pacer for longer than the stall limit. A source that
+/// answers 1 s after that window opens is healthy: the slice must not count as stalled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_long_pacer_wait_does_not_count_as_a_stalled_source() {
+    use peartube_native::traffic::{Connection, Options as TrafficOptions, TrafficGate};
+
+    let udx = libudx::UdxRuntime::new().expect("udx");
+    let bootstrap = testnet(&udx).await;
+    let (seed_dir, replica_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let seeder = node(seed_dir.path(), &bootstrap, None).await;
+    // 48 blocks of 512 KiB: a 32-block window, then a 16-block one.
+    let bytes: Vec<u8> = (0..(24 * 1024 * 1024u64))
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 7) as u8)
+        .collect();
+    let published = publish_bytes(&seeder, "imdb:tt0000013", &bytes).await;
+    let blob = &published.announce.blob;
+    let (first, last) = (blob.block_offset, blob.block_offset + blob.block_length);
+    let replica = node(replica_dir.path(), &bootstrap, Some(&published.channel)).await;
+    wait_listed(&replica, &["imdb:tt0000013".to_owned()]).await;
+
+    let gate = TrafficGate::new(TrafficOptions {
+        auto_tick: false,
+        ..TrafficOptions::default()
+    });
+    // 8 Mbps opens the second window about 17 s after the first, which takes a few seconds.
+    let replicator = Replicator::new(
+        replica.clone(),
+        replica_dir.path().to_owned(),
+        gate.clone(),
+        ReplicateConfig::new(true, &[], 0.0, 8.0),
+        None,
+    );
+    let pass = tokio::spawn({
+        let replicator = replicator.clone();
+        async move {
+            replicator
+                .replicate(json!({ "once": true, "stallMs": 4500 }))
+                .await
+        }
+    });
+    let core = replica.blob_core(&published.announce.blobs).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while core.count_local(first, first + 32) < 32 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("premise: the first window arrives");
+    let first_done = Instant::now();
+    assert_eq!(
+        core.count_local(first + 32, last),
+        0,
+        "premise: the second window waits on the pacer"
+    );
+    // The source stops answering until 1 s after the second window asks. Its reader already
+    // waits on a frame when paused, so a channel open from the replica uses that read up first.
+    let conns = seeder.net().connections();
+    for conn in &conns {
+        conn.pause();
+    }
+    let _flush: Vec<_> = replica
+        .net()
+        .connections()
+        .iter()
+        .filter_map(|conn| {
+            conn.mux()
+                .open_channel(protomux::ChannelOptions::new("peartube-test/flush"))
+        })
+        .collect();
+    let asked = tokio::time::timeout(Duration::from_secs(30), async {
+        while core.core().pending_requests().await == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    let paced = first_done.elapsed();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let answered = core.count_local(first + 32, last);
+    for conn in &conns {
+        conn.resume();
+    }
+    asked.expect("premise: the second window asks the paused source");
+    assert!(
+        paced > Duration::from_millis(4500),
+        "premise: the pacer holds the second window past the stall limit ({paced:?})"
+    );
+    assert_eq!(answered, 0, "premise: the paused source answered nothing");
+
+    let result = tokio::time::timeout(Duration::from_secs(60), pass)
+        .await
+        .expect("the pass ends")
+        .expect("pass");
+    assert_eq!(
+        result["skippedUnavailable"], 0,
+        "a source that answers 1 s after a paced window opens is not stalled: {result}"
+    );
+    assert_eq!(result["replicatedEntries"], 1, "{result}");
+    assert_eq!(core.count_local(first, last), last - first);
+
+    gate.stop();
+    replica.close().await.expect("replica closes");
+    seeder.close().await.expect("seeder closes");
+}
+
+/// One HTTP response that streams for longer than 6 s holds this relay's viewer: before, only
+/// the request's start counted, so backfill resumed while the film still played.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_long_http_response_keeps_the_relay_serving_a_viewer() {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    let udx = libudx::UdxRuntime::new().expect("udx");
+    let bootstrap = testnet(&udx).await;
+    let (seed_dir, replica_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let seeder = node(seed_dir.path(), &bootstrap, None).await;
+    let bytes: Vec<u8> = (0..(24 * 1024 * 1024u64))
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 11) as u8)
+        .collect();
+    let published = publish_bytes(&seeder, "imdb:tt0000014", &bytes).await;
+    // A connected peer keeps the gate ticking.
+    let replica = node(replica_dir.path(), &bootstrap, Some(&published.channel)).await;
+    wait_listed(&replica, &["imdb:tt0000014".to_owned()]).await;
+    let (traffic, detach) = seeder.traffic_gate(0.0);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while traffic.serving_viewers() {
+        assert!(
+            Instant::now() < deadline,
+            "premise: the relay goes quiet after the catalog sync"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    let (addr, query) = published
+        .stream_url
+        .strip_prefix("http://")
+        .and_then(|rest| rest.split_once('/'))
+        .expect("stream URL");
+    let mut socket = tokio::net::TcpStream::connect(addr).await.unwrap();
+    socket
+        .write_all(
+            format!("GET /{query} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut reader = BufReader::new(socket);
+    let mut head = String::new();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !head.ends_with("\r\n\r\n") {
+            assert!(
+                reader.read_line(&mut head).await.unwrap() > 0,
+                "HTTP headers"
+            );
+        }
+    })
+    .await
+    .expect("HTTP headers stalled");
+    assert!(
+        head.starts_with("HTTP/1.1 200") || head.starts_with("HTTP/1.1 206"),
+        "{head}"
+    );
+    // The gate samples asynchronously; do not race its first tick.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !traffic.serving_viewers() {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the gate detects the HTTP viewer");
+    // 64 KiB every 250 ms: the 24 MiB response is still streaming after 10 s.
+    let started = Instant::now();
+    let mut chunk = vec![0u8; 64 * 1024];
+    let mut read = 0;
+    let mut quiet_after = None;
+    while started.elapsed() < Duration::from_secs(10) {
+        let n = tokio::time::timeout(Duration::from_secs(5), reader.read(&mut chunk))
+            .await
+            .expect("HTTP body stalled")
+            .unwrap();
+        assert!(n > 0, "the response ended during playback");
+        read += n;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        if quiet_after.is_none() && !traffic.serving_viewers() {
+            quiet_after = Some(started.elapsed());
+        }
+    }
+    assert!(
+        read > 0 && read < bytes.len(),
+        "premise: the response is still open"
+    );
+    assert_eq!(
+        quiet_after, None,
+        "one HTTP response streaming for 10 s keeps the relay serving a viewer"
+    );
+
+    drop(reader);
+    detach();
+    traffic.stop();
+    replica.close().await.expect("replica closes");
+    seeder.close().await.expect("seeder closes");
+}
+
 async fn publish_bytes(
     node: &CoreNode,
     id: &str,

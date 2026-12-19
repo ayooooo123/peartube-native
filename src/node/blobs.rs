@@ -2036,6 +2036,12 @@ where
         count
     }
 
+    /// The HTTP blob server still has a response open: one long response holds its viewer.
+    pub fn http_streaming(&self) -> bool {
+        let streams = lock(&self.inner.streams).clone();
+        streams.is_some_and(|streams| !streams.streaming_keys().is_empty())
+    }
+
     pub fn last_http_view_at(&self) -> u64 {
         self.inner.last_http_view_at.load(Ordering::Relaxed)
     }

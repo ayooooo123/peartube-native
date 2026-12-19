@@ -181,19 +181,20 @@ impl TrafficGate {
         self.shared.closed.load(Ordering::Acquire)
     }
 
-    /// Starts tracking a connection and opens the busy channel on it.
+    /// Starts tracking a connection and opens the busy channel on it. Private routing opens no
+    /// busy channel, but its viewers still hold this relay's backfill.
     pub fn attach(&self, conn: Arc<dyn Connection>) {
-        if self.closed() || self.shared.private_routing || conn.destroyed() {
+        if self.closed() || conn.destroyed() {
             return;
         }
-        let mux = conn.mux();
         {
             let mut st = self.lock();
             if !st.conns.iter().any(|(id, _)| *id == conn.id()) {
                 st.conns.push((conn.id(), conn.clone()));
             }
         }
-        if !mux.is_opened(BUSY_PROTOCOL, None) {
+        let mux = conn.mux();
+        if !self.shared.private_routing && !mux.is_opened(BUSY_PROTOCOL, None) {
             let pairs = mux.pair(BUSY_PROTOCOL, None);
             self.attach_busy(&conn, &mux);
             let gate = self.clone();
