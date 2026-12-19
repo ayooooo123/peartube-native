@@ -180,7 +180,7 @@ pub struct Identity<C: Channel> {
     storage: PathBuf,
     file: PathBuf,
     vault_mgr: VaultManager,
-    access_keys: Map<String, Value>,
+    passes: SubscriberPasses,
     current_seed_hex: String,
     vault: Option<Vault>,
     founded_key: String,
@@ -209,6 +209,7 @@ pub struct SeedSwitch {
     identity_file: Option<Vec<u8>>,
     vault_file: Option<Vec<u8>>,
     seed_hex: String,
+    passes: SubscriberPasses,
     founded: String,
     former_founded: Vec<String>,
 }
@@ -374,21 +375,22 @@ fn validate_persisted_identity(value: &Value) -> bool {
             return false;
         }
     }
-    if let Some(keys) = map.get("accessKeys") {
-        let Value::Object(keys) = keys else {
-            return false;
-        };
-        for key in keys.values() {
-            let Value::String(key) = key else {
-                return false;
-            };
-            let clean = js_trim(key).to_lowercase();
-            if !is_hex64(&clean) {
-                return false;
-            }
-        }
+    fn valid_passes(value: &Value) -> bool {
+        value.as_object().is_some_and(|keys| {
+            keys.values().all(|key| {
+                key.as_str()
+                    .is_some_and(|hex| is_hex64(&js_trim(hex).to_lowercase()))
+            })
+        })
     }
-    true
+    map.get("accessKeys").is_none_or(valid_passes)
+        && map.get("accessByAccount").is_none_or(|accounts| {
+            accounts.as_object().is_some_and(|owners| {
+                owners
+                    .iter()
+                    .all(|(id, keys)| is_lower_hex64(id) && valid_passes(keys))
+            })
+        })
 }
 
 /// `HEX64.test(key)`: lowercase only, as a saved key is written.
@@ -406,6 +408,69 @@ fn load_access_map(target: &mut Map<String, Value>, entries: Option<&Value>) {
         let hex = hex.to_lowercase();
         if is_hex64(&hex) {
             target.insert(key.to_lowercase(), Value::String(hex));
+        }
+    }
+}
+
+/// Only the active map reaches blob readers. Inactive maps travel in the same
+/// private payload, never in the plaintext header of an encrypted identity.
+#[derive(Clone, Default)]
+struct SubscriberPasses {
+    active: Map<String, Value>,
+    parked: Map<String, Value>,
+}
+
+impl SubscriberPasses {
+    fn load(payload: &Value) -> Self {
+        let mut active = Map::new();
+        load_access_map(&mut active, payload.get("accessKeys"));
+        let parked = payload
+            .get("accessByAccount")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        Self { active, parked }
+    }
+
+    fn change_owner(&mut self, from: Option<&Vault>, to: Option<&Vault>) {
+        let from = from.map(|v| v.channel_key.as_str());
+        let to = to.map(|v| v.channel_key.as_str());
+        if from == to {
+            return;
+        }
+        if let Some(id) = from
+            && !self.active.is_empty()
+        {
+            self.parked.insert(
+                id.to_owned(),
+                Value::Object(std::mem::take(&mut self.active)),
+            );
+        }
+        let restored = to.and_then(|id| self.parked.shift_remove(id));
+        load_access_map(&mut self.active, restored.as_ref());
+    }
+
+    fn write_to(&self, payload: &mut Map<String, Value>) {
+        payload.insert("accessKeys".to_owned(), Value::Object(self.active.clone()));
+        if !self.parked.is_empty() {
+            payload.insert(
+                "accessByAccount".to_owned(),
+                Value::Object(self.parked.clone()),
+            );
+        }
+    }
+}
+
+impl Drop for SubscriberPasses {
+    fn drop(&mut self) {
+        for map in std::iter::once(&mut self.active)
+            .chain(self.parked.values_mut().filter_map(Value::as_object_mut))
+        {
+            for val in map.values_mut() {
+                if let Value::String(key) = val {
+                    key.zeroize();
+                }
+            }
         }
     }
 }
@@ -504,7 +569,7 @@ impl<C: Channel> Identity<C> {
             }
         };
 
-        let mut access_keys = Map::new();
+        let mut passes = SubscriberPasses::default();
         let vault_meta = vault_mgr.metadata();
         let founded_key = match saved.get("founded") {
             Some(Value::String(hex)) if is_hex64(hex) => hex.clone(),
@@ -541,7 +606,7 @@ impl<C: Channel> Identity<C> {
                         if !current_seed_hex.is_empty() {
                             vault = Some(derive_identity_from_seed_hex(&current_seed_hex)?);
                         }
-                        load_access_map(&mut access_keys, unlocked.get("accessKeys"));
+                        passes = SubscriberPasses::load(&unlocked);
                         if unlocked.get("mnemonic").is_some_and(js_truthy)
                             && !current_seed_hex.is_empty()
                         {
@@ -554,50 +619,29 @@ impl<C: Channel> Identity<C> {
                     Err(err) => return Err(err.into()),
                 }
             }
-            if has_opt {
-                let mut opt_seed =
-                    parse_optional_seed(option_seed.as_deref(), option_phrase.as_deref(), true)?;
-                if !vault_mgr.is_locked() {
-                    if let Some(mut old) = vault.take() {
-                        old.zeroize();
-                    }
-                    current_seed_hex.zeroize();
-                    current_seed_hex = opt_seed;
-                    vault = if current_seed_hex.is_empty() {
-                        None
-                    } else {
-                        Some(derive_identity_from_seed_hex(&current_seed_hex)?)
-                    };
-                    dirty = true;
-                } else {
-                    opt_seed.zeroize();
-                }
-            }
         } else {
-            load_access_map(&mut access_keys, saved.get("accessKeys"));
-            if has_opt {
-                current_seed_hex =
-                    parse_optional_seed(option_seed.as_deref(), option_phrase.as_deref(), true)?;
-            } else {
-                current_seed_hex = parse_optional_seed_from_json(&saved, false)?;
+            passes = SubscriberPasses::load(&saved);
+            current_seed_hex = parse_optional_seed_from_json(&saved, false)?;
+            if !current_seed_hex.is_empty() {
+                vault = Some(derive_identity_from_seed_hex(&current_seed_hex)?);
+                dirty = saved.get("mnemonic").is_some_and(js_truthy);
             }
-            vault = if current_seed_hex.is_empty() {
-                None
+        }
+        if has_opt {
+            let mut opt_seed =
+                parse_optional_seed(option_seed.as_deref(), option_phrase.as_deref(), true)?;
+            if !vault_mgr.is_locked() && opt_seed != current_seed_hex {
+                let next = derive_identity_from_seed_hex(&opt_seed)?;
+                passes.change_owner(vault.as_ref(), Some(&next));
+                if let Some(mut old) = vault.replace(next) {
+                    old.zeroize();
+                }
+                current_seed_hex.zeroize();
+                current_seed_hex = opt_seed;
+                dirty = true;
             } else {
-                Some(derive_identity_from_seed_hex(&current_seed_hex)?)
-            };
-            let saved_seed = parse_optional_seed(
-                saved
-                    .get("masterSeed")
-                    .filter(|v| js_truthy(v))
-                    .map(js_string)
-                    .as_deref(),
-                None,
-                false,
-            )?;
-            // Mark dirty when adopting a new seed OR migrating away from a legacy saved `mnemonic`.
-            dirty = (!current_seed_hex.is_empty() && current_seed_hex != saved_seed)
-                || (saved.get("mnemonic").is_some_and(js_truthy) && !current_seed_hex.is_empty());
+                opt_seed.zeroize();
+            }
         }
 
         Ok(Self {
@@ -605,7 +649,7 @@ impl<C: Channel> Identity<C> {
             storage: ctx.storage,
             file,
             vault_mgr,
-            access_keys,
+            passes,
             current_seed_hex,
             vault,
             founded_key,
@@ -689,14 +733,24 @@ impl<C: Channel> Identity<C> {
 
     /// The saved subscriber epoch keys, keyed `channel:epoch` in insertion order.
     pub fn access_keys(&self) -> &Map<String, Value> {
-        &self.access_keys
+        &self.passes.active
+    }
+
+    fn protected_payload(&self) -> Value {
+        let mut payload = Map::new();
+        payload.insert(
+            "masterSeed".to_owned(),
+            Value::String(self.current_seed_hex.clone()),
+        );
+        self.passes.write_to(&mut payload);
+        Value::Object(payload)
     }
 
     fn write_plaintext_identity(
         &self,
         master_seed: &str,
         founded: &str,
-        access_keys: &Map<String, Value>,
+        passes: &SubscriberPasses,
     ) -> Result<(), IdentityError> {
         let mut payload = Map::new();
         payload.insert(
@@ -713,7 +767,7 @@ impl<C: Channel> Identity<C> {
                     .collect(),
             ),
         );
-        payload.insert("accessKeys".to_owned(), Value::Object(access_keys.clone()));
+        passes.write_to(&mut payload);
         let mut text = serde_json::to_string_pretty(&Value::Object(payload))
             .map_err(|e| IdentityError::new(e.to_string()))?;
         // `writeJsonState` writes a trailing newline; keep the bytes byte-equal to the app's.
@@ -748,20 +802,13 @@ impl<C: Channel> Identity<C> {
                     .map(|v| v.seal_public_key_hex.clone())
                     .unwrap_or(existing.seal_public_key),
             };
-            let payload = json!({
-                "masterSeed": self.current_seed_hex,
-                "accessKeys": Value::Object(self.access_keys.clone()),
-            });
+            let payload = self.protected_payload();
             self.vault_mgr.save_unlocked(&payload, Some(meta))?;
-            self.write_plaintext_identity("", &self.founded_key, &Map::new())?;
+            self.write_plaintext_identity("", &self.founded_key, &SubscriberPasses::default())?;
             self.dirty = false;
             return Ok(());
         }
-        self.write_plaintext_identity(
-            &self.current_seed_hex,
-            &self.founded_key,
-            &self.access_keys,
-        )?;
+        self.write_plaintext_identity(&self.current_seed_hex, &self.founded_key, &self.passes)?;
         self.dirty = false;
         Ok(())
     }
@@ -778,10 +825,7 @@ impl<C: Channel> Identity<C> {
             self.ensure_vault();
         }
         let slot = resolve_setup_slot(opts);
-        let payload = json!({
-            "masterSeed": self.current_seed_hex,
-            "accessKeys": Value::Object(self.access_keys.clone()),
-        });
+        let payload = self.protected_payload();
         let meta = VaultMetadata {
             channel_key: self
                 .vault
@@ -804,7 +848,7 @@ impl<C: Channel> Identity<C> {
         let res = self
             .vault_mgr
             .setup(&payload, meta, &vmk_hex, Some(&slot))?;
-        self.write_plaintext_identity("", &self.founded_key, &Map::new())?;
+        self.write_plaintext_identity("", &self.founded_key, &SubscriberPasses::default())?;
         self.dirty = false;
         self.channel.update();
         Ok(res)
@@ -824,7 +868,7 @@ impl<C: Channel> Identity<C> {
         } else {
             None
         };
-        load_access_map(&mut self.access_keys, payload.get("accessKeys"));
+        self.passes = SubscriberPasses::load(&payload);
         // Silently migrate legacy vault.enc payloads that stored `mnemonic` to `masterSeed`-only on unlock.
         if payload.get("mnemonic").is_some_and(js_truthy) && !self.current_seed_hex.is_empty() {
             let _ = self.save_identity();
@@ -852,7 +896,7 @@ impl<C: Channel> Identity<C> {
         }
         self.current_seed_hex.zeroize();
         self.current_seed_hex.clear();
-        self.access_keys.clear();
+        self.passes = SubscriberPasses::default();
         let st = self.vault_mgr.lock();
         self.channel.update();
         st
@@ -903,7 +947,11 @@ impl<C: Channel> Identity<C> {
         let next = derive_identity_from_seed_hex(&clean_seed)?;
         let mut prev_seed = std::mem::replace(&mut self.current_seed_hex, clean_seed);
         let mut prev_vault = self.vault.replace(next);
+        self.passes
+            .change_owner(prev_vault.as_ref(), self.vault.as_ref());
         if let Err(err) = self.save_identity() {
+            self.passes
+                .change_owner(self.vault.as_ref(), prev_vault.as_ref());
             self.current_seed_hex.zeroize();
             self.current_seed_hex = prev_seed;
             if let Some(mut failed) = self.vault.take() {
@@ -1051,14 +1099,17 @@ impl<C: Channel> Identity<C> {
         }
         let epoch = epoch as i64;
         let key_id = format!("{channel}:{epoch}");
-        let prev = self.access_keys.insert(key_id.clone(), Value::String(key));
+        let prev = self
+            .passes
+            .active
+            .insert(key_id.clone(), Value::String(key));
         if let Err(err) = self.save_identity() {
             match prev {
                 Some(old) => {
-                    self.access_keys.insert(key_id, old);
+                    self.passes.active.insert(key_id, old);
                 }
                 None => {
-                    self.access_keys.shift_remove(&key_id);
+                    self.passes.active.shift_remove(&key_id);
                 }
             }
             return Err(err);
@@ -1097,6 +1148,7 @@ impl<C: Channel> Identity<C> {
             identity_file: None,
             vault_file: None,
             seed_hex: self.current_seed_hex.clone(),
+            passes: self.passes.clone(),
             founded: self.founded_key.clone(),
             former_founded: self.former_founded.clone(),
         };
@@ -1119,8 +1171,9 @@ impl<C: Channel> Identity<C> {
         if self.vault_mgr.is_locked() {
             restore_file(self.vault_mgr.vault_file(), snapshot.vault_file.as_deref())?;
             self.vault_mgr = VaultManager::new(&self.storage);
-            self.access_keys.clear();
+            self.passes = SubscriberPasses::default();
         } else {
+            self.passes = std::mem::take(&mut snapshot.passes);
             self.current_seed_hex = std::mem::take(&mut snapshot.seed_hex);
             if !self.current_seed_hex.is_empty() {
                 self.vault = Some(derive_identity_from_seed_hex(&self.current_seed_hex)?);

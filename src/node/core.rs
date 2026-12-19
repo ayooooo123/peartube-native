@@ -938,6 +938,28 @@ impl CoreNode {
         self.storage().path()
     }
 
+    pub(crate) fn discover_storage(&self) -> std::io::Result<std::path::PathBuf> {
+        let root = self.storage_dir();
+        if self.inner.opts.get("accountScopedDiscover") != Some(&Value::Bool(true)) {
+            return Ok(root.to_path_buf());
+        }
+        let channel = self.channel().primary_key().to_ascii_lowercase();
+        if super::meta_helpers::parse_hex32(&channel).is_none() {
+            return Err(std::io::Error::other("Missing Discover account identity"));
+        }
+        match std::fs::read(root.join("discover-owner.json")) {
+            Ok(bytes) => {
+                let marker: Value = serde_json::from_slice(&bytes)?;
+                if marker["owner"] == channel {
+                    return Ok(root.to_path_buf());
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+        Ok(root.join("discover").join(channel))
+    }
+
     /// `createTrafficGate({ node, uploadMbps })`: upload sharing over this node's connections,
     /// present and future. Call the returned closure and `TrafficGate::stop` to end it.
     pub fn traffic_gate(
@@ -1579,6 +1601,9 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
         .get("storageWal")
         .and_then(Value::as_bool)
         .unwrap_or(true);
+    if options.get("accountScopedDiscover") == Some(&Value::Bool(true)) {
+        super::migrate::preserve_discover_owner(Path::new(&storage_path)).map_err(NodeError)?;
+    }
     let storage = Storage::open(&storage_path, worklet, wal)?;
     let local_db = Arc::new(LocalDb::new(storage.store().store().clone()));
     let closing = Arc::new(AtomicBool::new(false));

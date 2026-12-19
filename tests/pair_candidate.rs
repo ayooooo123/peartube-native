@@ -173,6 +173,221 @@ async fn publish(node: &CoreNode, id: &str, title: &str, bytes: &[u8]) -> String
         .channel
 }
 
+async fn switch_node(dir: &Path, phrase: &str) -> Arc<CoreNode> {
+    let identity = derive_identity(phrase).expect("offline identity");
+    open(json!({
+        "storage": storage(dir), "mnemonic": phrase, "tracker": identity.channel_key,
+        "found": true, "accountScopedDiscover": true, "bootstrap": [OFFLINE],
+    }))
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn account_switch_discover_preserves_legacy_owner_and_scopes_new_follows() {
+    switch_private_state(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn account_switch_soulseek_scopes_login_and_share_without_any_follows() {
+    switch_private_state(true).await;
+}
+
+async fn switch_private_state(soulseek: bool) {
+    let dir = tempfile::tempdir().expect("store");
+    let api = Arc::new(LoopbackApi::new(0));
+    let adapters = peartube_native::backend::Adapters {
+        factory: Arc::new(peartube_native::node::factory::Factory),
+        clock: Arc::new(peartube_native::app::SystemClock),
+        lan: Arc::new(peartube_native::lan::Factory),
+        api: Some(Arc::clone(&api)),
+        cast: None::<Arc<peartube_native::cast::adapters::Factory>>,
+    };
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let backend = Backend::spawn_with(json!({}), adapters, move |line| {
+        if let Ok(value) = serde_json::from_str::<Value>(&line)
+            && value["id"] == 1
+        {
+            drop(tx.send(value));
+        }
+    })
+    .expect("backend");
+    for (phrase, scoped, expected, add) in [
+        (PHRASE_PHONE, false, None, Some("X")),
+        (PHRASE_TV_OLD, true, None, Some("Y")),
+        (PHRASE_PHONE, true, Some("X"), None),
+        (PHRASE_TV_OLD, true, Some("Y"), None),
+    ] {
+        let account = derive_identity(phrase).expect("account");
+        let start = json!({
+            "id": 1, "method": "start",
+            "params": {
+                "storageDir": storage(dir.path()), "masterSeed": account.master_seed_hex(),
+                "accountScopedDiscover": scoped, "skipAutoMigrate": true,
+                "settings": {
+                    "tracker":account.channel_key, "found":true,
+                    "lanDiscovery":false, "bootstrap":[OFFLINE]
+                }
+            }
+        });
+        backend.send(&start.to_string()).expect("start");
+        let started = within("start reply", rx.recv()).await.expect("reply");
+        assert!(started["error"].is_null(), "{}", started["error"]);
+        let commands = PeerCommands::new();
+        commands.set_api(api.current_api());
+        if soulseek {
+            let view = commands
+                .dispatch_control("settings.get", json!({}))
+                .await
+                .expect("private settings");
+            let settings = &view["settings"];
+            assert_eq!(settings["slskUser"]["value"], expected.unwrap_or(""));
+            assert_eq!(settings["slskPass"]["set"], expected == Some("X"));
+            assert_eq!(settings["slskShare"]["value"], expected == Some("X"));
+            if let Some(name) = add {
+                commands
+                    .dispatch_control(
+                        "settings.update",
+                        json!({
+                            "slskUser":name, "slskServer":"127.0.0.1:9",
+                            "slskPass":if name == "X" {"synthetic"} else {""},
+                            "slskShare":name == "X"
+                        }),
+                    )
+                    .await
+                    .expect("set private login");
+            }
+            commands.set_api(None);
+            continue;
+        }
+        let reply = within(
+            "list",
+            commands.dispatch_control("discover.creators.list", json!({})),
+        )
+        .await
+        .expect("list creators");
+        let names: Vec<_> = reply["creators"]
+            .as_array()
+            .expect("list")
+            .iter()
+            .map(|r| r["name"].as_str().expect("name"))
+            .collect();
+        if let Some(name) = add {
+            let channel_id = format!("UC{}", name.repeat(22));
+            let request = json!({
+                "source":"youtube", "name":name, "channelId":channel_id,
+                "url":format!("https://www.youtube.com/channel/{channel_id}")
+            });
+            within(
+                "follow",
+                commands.dispatch_control("discover.creators.add", request),
+            )
+            .await
+            .expect("follow");
+        }
+        commands.set_api(None);
+        assert_eq!(names, expected.into_iter().collect::<Vec<_>>());
+    }
+    assert!(backend.shutdown());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn account_switch_linked_writer_must_be_scanned_even_when_not_a_founder() {
+    let dir = tempfile::tempdir().expect("store");
+    let a = switch_node(dir.path(), PHRASE_PHONE).await;
+    let original = publish(&a, "imdb:tt0816692", "Linked upload", &[8; 1024]).await;
+    a.close().await.expect("close writer");
+    drop(a);
+    // Keep the real writer and blobs, but no founder record on this device.
+    let path = dir.path().join("identity.json");
+    let mut id: Value = serde_json::from_slice(&std::fs::read(&path).expect("file")).expect("json");
+    id["founded"] = json!("");
+    id["formerFounded"] = json!([]);
+    std::fs::write(&path, serde_json::to_vec(&id).expect("encode")).expect("linked identity");
+    for moved in [1, 0] {
+        let b = switch_node(dir.path(), PHRASE_TV_OLD).await;
+        let request = |channel: &str| {
+            serde_json::from_value(json!({"sourceChannel":channel})).expect("migration request")
+        };
+        let report = b
+            .migrate_local_library(request(&original))
+            .await
+            .expect("import");
+        assert_eq!(report.migrated, moved);
+        assert_eq!(report.skipped, 1 - moved);
+        let reply = serde_json::to_value(report).expect("reply");
+        assert_eq!(reply["importedChannel"], original);
+        let missing = b
+            .migrate_local_library(request(&"ff".repeat(32)))
+            .await
+            .expect("missing");
+        let reply = serde_json::to_value(missing).expect("reply");
+        assert_eq!(reply["failed"], 1);
+        assert!(reply["importedChannel"].is_null());
+        b.close().await.expect("close destination");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn account_switch_upload_retry_skips_duplicates_but_not_private_or_missing_blobs() {
+    let dir = tempfile::tempdir().expect("store");
+    let a = switch_node(dir.path(), PHRASE_PHONE).await;
+    let original = a.status().await.channel;
+    for (i, title) in ["public", "private", "missing"].into_iter().enumerate() {
+        let meta = PutMeta {
+            id: format!("imdb:tt081669{i}"),
+            title: title.into(),
+            private_entry: Some(title == "private"),
+            epoch: None,
+            store: None,
+            expected_size: Some(Some(1024)),
+            extra: serde_json::Map::new(),
+        };
+        let mut op = within("put", a.put(meta, NodeSource::bytes([7; 1024])))
+            .await
+            .expect("put");
+        if title == "missing" {
+            op.blobs = "77".repeat(32);
+        }
+        within(
+            "append",
+            a.append(serde_json::to_value(op).expect("announce")),
+        )
+        .await
+        .expect("append");
+    }
+    within("close A", a.close()).await.expect("close");
+    drop(a);
+    for moved in [1, 0] {
+        let b = switch_node(dir.path(), PHRASE_TV_OLD).await;
+        assert_ne!(b.status().await.channel, original);
+        // The worker supplies its configured follows again on each node open.
+        b.add_source(SourceSpec::Uri(original.clone()), false)
+            .await
+            .expect("follow original");
+        let report = within(
+            "migrate",
+            b.migrate_local_library(MigrateOptions::default()),
+        )
+        .await
+        .expect("per-item report");
+        let retained = b
+            .list_sources()
+            .await
+            .iter()
+            .any(|source| source.key == original);
+        within("close B", b.close()).await.expect("close");
+        let result = serde_json::to_value(report).expect("wire response");
+        assert_eq!(result["migrated"], moved);
+        assert_eq!(
+            result["skipped"],
+            1 - moved,
+            "only the existing public upload"
+        );
+        assert_eq!(result["failed"], 2, "private and unavailable uploads");
+        assert!(retained, "a partial import discarded the original source");
+    }
+}
+
 fn candidate(device_name: &str) -> PairStartOptions {
     PairStartOptions {
         mode: Some("candidate".to_owned()),
@@ -2830,8 +3045,7 @@ async fn failed_legacy_migration_reports_error_keeps_source_followed_and_leaves_
     let open_err = owner
         .migrate_local_library(MigrateOptions {
             legacy_dirs: vec![storage(locked_dir.path())],
-            cleanup_ghosts: true,
-            force: false,
+            ..MigrateOptions::default()
         })
         .await
         .expect_err("locked legacy store must return an error, not silent Ok");
@@ -2858,8 +3072,7 @@ async fn failed_legacy_migration_reports_error_keeps_source_followed_and_leaves_
     let retried = owner
         .migrate_local_library(MigrateOptions {
             legacy_dirs: vec![storage(locked_dir.path())],
-            cleanup_ghosts: true,
-            force: false,
+            ..MigrateOptions::default()
         })
         .await
         .expect("retry after lock release succeeds");
@@ -2912,8 +3125,7 @@ async fn failed_legacy_migration_reports_error_keeps_source_followed_and_leaves_
     let hash_err = owner
         .migrate_local_library(MigrateOptions {
             legacy_dirs: vec![storage(bad_dir.path())],
-            cleanup_ghosts: true,
-            force: false,
+            ..MigrateOptions::default()
         })
         .await
         .expect_err("SHA-256 mismatch must return Err, not clean skip");
@@ -3569,8 +3781,7 @@ async fn two_legacy_stores_same_channel_partial_failure_preserves_follow_and_acc
     let err = owner
         .migrate_local_library(MigrateOptions {
             legacy_dirs: vec![storage(store1_dir.path()), storage(store2_dir.path())],
-            cleanup_ghosts: true,
-            force: false,
+            ..MigrateOptions::default()
         })
         .await
         .expect_err("partial failure in store 2 must fail the migration run");
@@ -4207,8 +4418,7 @@ async fn two_legacy_stores_with_uninspectable_second_path_preserves_follow_and_a
     let err = owner
         .migrate_local_library(MigrateOptions {
             legacy_dirs: vec![storage(store1_dir.path()), storage(&unreadable_store2)],
-            cleanup_ghosts: true,
-            force: false,
+            ..MigrateOptions::default()
         })
         .await
         .expect_err("non-NotFound metadata error on store 2 must fail migration");

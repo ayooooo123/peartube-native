@@ -236,6 +236,7 @@ pub struct StartRequest {
     pub keep_current_storage: bool,
     #[serde(default, rename = "skipAutoMigrate")]
     pub skip_auto_migrate: bool,
+    pub account_scoped_discover: bool,
 }
 
 /// `normalizeSettings`: the settings form, and whether it must name a channel.
@@ -338,6 +339,7 @@ pub struct PairCancelRequest {
 #[serde(rename_all = "camelCase", default)]
 pub struct MigrateLocalLibraryRequest {
     pub legacy_dirs: Vec<String>,
+    pub source_channel: Option<String>,
     pub cleanup_ghosts: Value,
     pub force: Value,
 }
@@ -346,6 +348,7 @@ impl Default for MigrateLocalLibraryRequest {
     fn default() -> Self {
         Self {
             legacy_dirs: Vec::new(),
+            source_channel: None,
             cleanup_ghosts: Value::Bool(true),
             force: Value::Bool(false),
         }
@@ -1791,6 +1794,9 @@ where
             "worklet": true,
             "streamServer": self.stream_server,
         });
+        if request.account_scoped_discover {
+            node_cfg["accountScopedDiscover"] = Value::Bool(true);
+        }
         if let (Some(key_pair), Some(obj)) = (key_pair, node_cfg.as_object_mut()) {
             obj.insert("keyPair".to_owned(), key_pair);
         }
@@ -1911,8 +1917,7 @@ where
                 let marked = match running_node
                     .migrate_local_library(MigrateOptions {
                         legacy_dirs: auto_dirs.clone(),
-                        cleanup_ghosts: true,
-                        force: false,
+                        ..MigrateOptions::default()
                     })
                     .await
                 {
@@ -2498,6 +2503,7 @@ where
             // the loop's frame that starts the write.
             let res = Box::pin(node.migrate_local_library(MigrateOptions {
                 legacy_dirs,
+                source_channel: request.source_channel,
                 cleanup_ghosts,
                 force,
             }))
