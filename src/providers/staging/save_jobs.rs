@@ -906,7 +906,7 @@ impl HeldList<'_> {
     pub fn keep(&mut self, job_id: &str, request: &Value) -> Option<Value> {
         let mut request = request.clone();
         if let Value::Object(fields) = &mut request {
-            fields.remove("wait");
+            fields.shift_remove("wait");
         }
         self.kept.requests.insert(job_id.to_owned(), request)
     }
@@ -979,8 +979,9 @@ fn settle_unsaved(job: &Job, disk: Option<(&'static str, &'static str)>) {
 /// the request it was made with (`entryOf`).
 fn entry_of(job: &Job, requests: &HashMap<String, Value>, now: u64) -> Value {
     let mut entry = job.view(now);
-    entry.remove("speed");
-    entry.remove("idleMs");
+    // `shift_remove` keeps the order of the keys: the list is JSON text, as the app writes it.
+    entry.shift_remove("speed");
+    entry.shift_remove("idleMs");
     entry.insert(
         "request".into(),
         requests.get(&job.id).cloned().unwrap_or(Value::Null),

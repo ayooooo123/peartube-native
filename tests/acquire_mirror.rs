@@ -6369,10 +6369,16 @@ mod write_stall {
     // error, not a silent success, and the next start agrees with what this engine showed.
 
     /// From now on every write of the job list `list` fails (a folder holds its path). Answers the
-    /// list as it was (`saveEnv.block`).
+    /// list as it was, empty when there is none, so a row fails on what it checks
+    /// (`saveEnv.block`).
     fn block_list(list: &Path) -> Vec<u8> {
-        let held = std::fs::read(list).expect("the job list was written");
-        std::fs::remove_file(list).unwrap();
+        let held = match std::fs::read(list) {
+            Ok(held) => {
+                std::fs::remove_file(list).unwrap();
+                held
+            }
+            Err(_) => Vec::new(),
+        };
         std::fs::create_dir_all(list.join("blocked")).unwrap();
         held
     }
