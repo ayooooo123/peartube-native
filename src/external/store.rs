@@ -1025,6 +1025,13 @@ fn inspect_config_file(file: &Path) -> ConfigFileState {
         return ConfigFileState::Uninitialized;
     }
 
+    // Provider recovery can precede cast startup. Even loading a bad config can quarantine it.
+    if let Some(dir) = file.parent()
+        && let Err(err) = crate::storage_format::assert_storage_format(dir)
+    {
+        eprintln!("external config kept as found: {err}");
+        return ConfigFileState::Corrupt;
+    }
     let loaded = load_json_state(
         file,
         || ConfigFileState::Uninitialized,
