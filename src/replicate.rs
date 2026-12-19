@@ -151,14 +151,29 @@ impl Replicator {
     /// One pacer for all of replication: greedy backfill leaves seeders and this disk room for viewers.
     /// Books `bytes` and returns when they may start.
     fn pace_slot(&self, bytes: u64) -> Instant {
-        let mbps = self.0.config.lock().unwrap().mbps;
+        let mbps = self
+            .0
+            .config
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .mbps;
         let now = Instant::now();
         if mbps <= 0.0 || bytes == 0 {
             return now;
         }
-        let mut at = self.0.pace_at.lock().unwrap();
+        let mut at = self
+            .0
+            .pace_at
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let start = (*at).max(now);
-        *at = start + Duration::from_secs_f64(bytes as f64 / (mbps * 125_000.0));
+        // A cap so small that its wait overflows a Duration books nothing more.
+        if let Some(next) = Duration::try_from_secs_f64(bytes as f64 / (mbps * 125_000.0))
+            .ok()
+            .and_then(|span| start.checked_add(span))
+        {
+            *at = next;
+        }
         start
     }
 
