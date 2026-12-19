@@ -23,14 +23,6 @@ const FOLLOWED: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccc
 const SECOND_COPY: &str = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
 const TIMEOUT: Duration = Duration::from_secs(15);
 
-fn hex_key_bytes(hex: &str) -> [u8; 32] {
-    let mut out = [0u8; 32];
-    for (i, byte) in out.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).expect("hex64");
-    }
-    out
-}
-
 fn film(blobs: &str) -> Value {
     json!({
         "type": "announce",
@@ -170,8 +162,8 @@ async fn a_failed_over_film_owns_the_bytes_of_both_copies() {
 
     // The node played the first publisher's copy, then failed over to the second one.
     let blobs = Arc::new(HeldCopies(HashMap::from([
-        (hex_key_bytes(FIRST_COPY), 1_000_000),
-        (hex_key_bytes(SECOND_COPY), 3_000_000),
+        ([0xbb; 32], 1_000_000),
+        ([0xdd; 32], 3_000_000),
     ])));
     let cache = json!({
         "version": 1,
