@@ -2099,6 +2099,77 @@ async fn a_busy_claim_counts_only_from_a_peer_that_served_blocks() {
     far.destroy();
 }
 
+/// A blob core evicted and opened again keeps counting what it downloads. The relay's Kept total
+/// and every entry's `cachedBytes` read this count, and a replica relay cycles far more blob cores
+/// than stay open: a count stuck on the first session left terabytes on disk reported as absent.
+#[tokio::test]
+async fn a_reopened_blob_core_counts_its_downloads() {
+    let h = harness([0x81; 32], [0x82; 32], 1).await;
+    let writer_dir = tempfile::tempdir().unwrap();
+    let writer_store = Corestore::open(writer_dir.path()).unwrap();
+    let writer = writer_store
+        .get(StoreGetOptions::name("film"))
+        .await
+        .expect("writer core");
+    writer
+        .append(&[data(4096), data(4096), data(4096), data(4096)])
+        .await
+        .expect("append");
+    let key = *writer.key();
+    let byte_length = writer.byte_length();
+
+    async fn fetch(writer: &hypercore::Session, viewer: &hypercore::Session, blocks: &[u64]) {
+        let ((ar, aw), (br, bw)) = protomux::memory::duplex(64);
+        let info = |is_initiator| protomux::StreamInfo {
+            is_initiator,
+            handshake_hash: Some([7u8; 64]),
+            remote_public_key: None,
+        };
+        let ma = protomux::Mux::new(ar, aw, info(true));
+        let mb = protomux::Mux::new(br, bw, info(false));
+        writer.core().replicate(&ma);
+        viewer.core().replicate(&mb);
+        for &index in blocks {
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                viewer.get(index, GetOptions::default()),
+            )
+            .await
+            .expect("download")
+            .expect("download ok")
+            .expect("block");
+        }
+        ma.destroy();
+        mb.destroy();
+    }
+    async fn counted(h: &Harness, key: &[u8; 32], blocks: u64) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while h.blobs.local_blocks(key) != blocks {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "counted {} of {blocks} local blocks",
+                h.blobs.local_blocks(key)
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    let first = h.blobs.blob_core(&key).await.expect("viewer core");
+    fetch(&writer, &first, &[0]).await;
+    counted(&h, &key, 1).await;
+
+    // More blob cores than stay open: the film's, opened first, is evicted and closed.
+    for n in 0..24u8 {
+        h.blobs.blob_core(&[n; 32]).await.expect("other core");
+    }
+    assert!(first.is_closed(), "the film's core was evicted");
+
+    let again = h.blobs.blob_core(&key).await.expect("reopened core");
+    fetch(&writer, &again, &[1, 2, 3]).await;
+    counted(&h, &key, 4).await;
+    assert_eq!(h.blobs.cached_total_bytes().await, byte_length);
+}
+
 #[tokio::test]
 async fn disk_reserve_evicts_cached_cores_even_with_zero_cache_budget() {
     let primary = [0x41; 32];

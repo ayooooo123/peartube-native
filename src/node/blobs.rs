@@ -581,11 +581,20 @@ struct HttpOwned {
 struct BlockCounter {
     blocks: AtomicU64,
     slices: Mutex<HashMap<(u64, u64), u64>>,
+    /// The session whose events the count follows. JS keys its counters by core object, so a
+    /// blob core evicted and opened again starts a fresh count; here the count outlives the
+    /// session, and must move to the new one or every later download goes uncounted.
+    session: Mutex<Weak<Session>>,
 }
 
 impl BlockCounter {
     fn blocks(&self) -> u64 {
         self.blocks.load(Ordering::Relaxed)
+    }
+    fn follows(&self, session: &Arc<Session>) -> bool {
+        lock(&self.session)
+            .upgrade()
+            .is_some_and(|s| Arc::ptr_eq(&s, session))
     }
     fn remember(&self, tag: (u64, u64), blocks: u64) {
         let mut slices = lock(&self.slices);
@@ -2263,23 +2272,26 @@ where
         Ok(self.inner.store.get(opts).await?)
     }
 
-    /// The per-core local block counter, with its download/append listener running.
+    /// The per-core local block counter, with its download/append listener running on this
+    /// session. A core opened again after eviction is counted afresh from disk.
     async fn ensure_block_counter(&self, session: &Arc<Session>) -> Arc<BlockCounter> {
         let key = *session.key();
-        if let Some(counter) = lock(&self.inner.block_counts).get(&key) {
-            return counter.clone();
-        }
-        let counter = Arc::new(BlockCounter::default());
-        {
+        let counter = {
             let mut map = lock(&self.inner.block_counts);
-            if let Some(existing) = map.get(&key) {
-                return existing.clone();
+            let counter = map.entry(key).or_default().clone();
+            let mut follows = lock(&counter.session);
+            if follows.upgrade().is_some_and(|s| Arc::ptr_eq(&s, session)) {
+                drop(follows);
+                return counter;
             }
-            map.insert(key, counter.clone());
-        }
+            *follows = Arc::downgrade(session);
+            drop(follows);
+            counter
+        };
         counter
             .blocks
             .store(session.count_local(0, session.length()), Ordering::Relaxed);
+        lock(&counter.slices).clear();
         let inner = self.inner.clone();
         let listener = session.clone();
         let shared = counter.clone();
@@ -2292,6 +2304,10 @@ where
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 };
+                // A newer session of this core took the count over; its listener counts now.
+                if !counter.follows(&listener) {
+                    break;
+                }
                 match event {
                     CoreEvent::Download {
                         byte_length, from, ..
