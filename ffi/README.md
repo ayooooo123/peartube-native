@@ -93,7 +93,9 @@ Each run checks what it publishes before printing the asset: the ELF `LOAD`
 alignment, that `android-armv7` sets `DT_SONAME` to `libpeartube_native_ffi.so`
 and has no standard `DT_RELR` dynamic entry, that
 the eight `pt_*` functions are its only exports, the dylib install
-name, and that no build-machine home directory survived in the strings. The
+name, and that none of the build's own paths (`$HOME`, the workspace,
+`$CARGO_HOME`) survived in the strings (`ffi/no-build-paths.sh`; the engine's
+log redaction keeps the words `/Users/` and `/home/` on purpose). The
 library is built without the crate's `soulseek` feature: the relay's Soulseek
 client exports a C ABI of its own, which would be exported here beside `pt_*`.
 

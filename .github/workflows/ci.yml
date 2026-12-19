@@ -173,6 +173,7 @@ jobs:
         working-directory: peartube-native/tests/js
       # Fails when a committed reference is not what the app at JS_REF produces.
       - run: node fixtures/gen/check.mjs
+      - run: sh ffi/tests/no-build-paths.sh
       - run: cargo fmt --check -p peartube-native -p peartube-native-ffi
       - run: cargo fmt --manifest-path crates/peartube-bt/Cargo.toml --check
       - run: cargo fmt --manifest-path crates/peartube-torrent/Cargo.toml --check
