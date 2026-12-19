@@ -1397,7 +1397,8 @@ mod tests {
                 .await
                 .expect("controller"),
             );
-            let (intent, record_stop) = crate::backend::queued_cast_stop(control);
+            let (intent, record_stop) =
+                crate::backend::queued_cast_stop(control).expect("Play needs an ingress intent");
             let sender = cast.clone();
             let load = tokio::spawn(crate::backend::CAST_INTENT.scope(intent, async move {
                 sender

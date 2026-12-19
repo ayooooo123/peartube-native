@@ -164,16 +164,16 @@ fn app_call(latest: &Arc<CastIngress>, method: String, params: Value, reply: Ans
 }
 
 #[cfg(test)]
-pub(crate) fn queued_cast_stop(control: bool) -> (CastIntent, impl FnOnce()) {
+pub(crate) fn queued_cast_stop(control: bool) -> Option<(CastIntent, impl FnOnce())> {
     let ingress = Arc::new(CastIngress::default());
     let Command::AppCall {
         intent: Some(intent),
         ..
     } = app_call(&ingress, "castPlay".into(), Value::Null, Answer::Line(None))
     else {
-        panic!("Play needs an ingress intent")
+        return None;
     };
-    (intent, move || {
+    Some((intent, move || {
         let method = if control { "castControl" } else { "castStop" };
         drop(app_call(
             &ingress,
@@ -181,7 +181,7 @@ pub(crate) fn queued_cast_stop(control: bool) -> (CastIntent, impl FnOnce()) {
             serde_json::json!({"action":"stop"}),
             Answer::Line(None),
         ));
-    })
+    }))
 }
 
 fn after_lan(intent: Option<CastIntent>, reply: Reply) -> Reply {

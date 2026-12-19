@@ -4677,11 +4677,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_node_refuses_a_folder_a_newer_engine_wrote_before_it_opens_a_store() {
-        let dir = tempfile::tempdir().unwrap();
+    async fn a_node_refuses_a_folder_a_newer_engine_wrote_before_it_opens_a_store()
+    -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
         let marker = dir.path().join("storage-format.json");
         let newer = "{\"format\":2}\n";
-        std::fs::write(&marker, newer).unwrap();
+        std::fs::write(&marker, newer)?;
         let error = create_node(json!({
             "storage": dir.path(), "bootstrap": ["127.0.0.1:9"], "worklet": true
         }))
@@ -4692,12 +4693,12 @@ mod tests {
             error.to_string().starts_with("STORAGE_FORMAT_TOO_NEW: "),
             "{error}"
         );
-        let names: Vec<_> = std::fs::read_dir(dir.path())
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name())
-            .collect();
+        let names = std::fs::read_dir(dir.path())?
+            .map(|entry| entry.map(|file| file.file_name()))
+            .collect::<std::io::Result<Vec<_>>>()?;
         assert_eq!(names, ["storage-format.json"]);
-        assert_eq!(std::fs::read_to_string(&marker).unwrap(), newer);
+        assert_eq!(std::fs::read_to_string(&marker)?, newer);
+        Ok(())
     }
 
     #[tokio::test]

@@ -1461,7 +1461,7 @@ mod tests {
         for attempt in ["first", "repeat"] {
             let error = Identity::new(context(dir.path()))
                 .err()
-                .unwrap_or_else(|| panic!("{attempt} read must fail"));
+                .expect("a corrupt identity must fail on every read");
             assert_eq!(error.code(), Some("IDENTITY_UNREADABLE"), "{attempt} read");
         }
 

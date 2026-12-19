@@ -95,7 +95,8 @@ fn write_files(dir: &Path, files: &Value) {
 fn key32(hex: &str) -> [u8; 32] {
     let mut out = [0u8; 32];
     for (i, byte) in out.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).expect("hex key");
+        let pair = hex.get(i * 2..i * 2 + 2).expect("two hex digits");
+        *byte = u8::from_str_radix(pair, 16).expect("hex key");
     }
     out
 }
