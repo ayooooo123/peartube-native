@@ -236,6 +236,96 @@ async fn a_source_relay_does_not_count_a_replicas_backfill_as_a_viewer() {
     seeder.close().await.expect("seeder closes");
 }
 
+/// A relay's own viewers come first: its backfill shares the disk and uplink with every block it
+/// serves, so the copy stands down while the relay serves a viewer (here over HTTP) and resumes
+/// once the 3 s viewer hold ends. Before, only a source relay's busy claim held it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn backfill_stands_down_while_this_relay_serves_viewers() {
+    use peartube_native::mirror::MirrorPlugin;
+    use peartube_native::traffic::{Options as TrafficOptions, TrafficGate};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let udx = libudx::UdxRuntime::new().expect("udx");
+    let bootstrap = testnet(&udx).await;
+    let (seed_dir, replica_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let seeder = node(seed_dir.path(), &bootstrap, None).await;
+    let bytes: Vec<u8> = (0..(2 * 1024 * 1024u64))
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 5) as u8)
+        .collect();
+    let published = publish_bytes(&seeder, "imdb:tt0000011", &bytes).await;
+    let replica = node(replica_dir.path(), &bootstrap, Some(&published.channel)).await;
+    wait_listed(&replica, &["imdb:tt0000011".to_owned()]).await;
+
+    let viewing = Arc::new(AtomicBool::new(true));
+    let gate = TrafficGate::new(TrafficOptions {
+        auto_tick: false,
+        http_viewing: Some({
+            let viewing = viewing.clone();
+            Arc::new(move || viewing.load(Ordering::SeqCst))
+        }),
+        ..TrafficOptions::default()
+    });
+    gate.tick();
+    assert!(
+        gate.info().serving_viewers,
+        "premise: the relay serves a viewer"
+    );
+    let blob = &published.announce.blob;
+    let held = async || {
+        replica
+            .blob_core(&published.announce.blobs)
+            .await
+            .unwrap()
+            .count_local(blob.block_offset, blob.block_offset + blob.block_length)
+    };
+    let before = held().await;
+    assert!(
+        before < blob.block_length,
+        "premise: the title is not local yet"
+    );
+    let replicator = Replicator::new(
+        replica.clone(),
+        replica_dir.path().to_owned(),
+        gate.clone(),
+        ReplicateConfig::new(true, &[], 0.0, 0.0),
+        None,
+    );
+    let pass = tokio::spawn({
+        let replicator = replicator.clone();
+        async move { replicator.replicate(json!({ "once": true })).await }
+    });
+
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(
+        held().await,
+        before,
+        "no block is copied while this relay serves a viewer"
+    );
+    assert_eq!(replicator.info()["waitingForViewers"], true);
+
+    viewing.store(false, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(3100)).await;
+    gate.tick();
+    assert!(
+        !gate.info().serving_viewers,
+        "premise: the viewer hold ended"
+    );
+    let done = tokio::time::timeout(Duration::from_secs(60), pass)
+        .await
+        .expect("the pass resumes and ends")
+        .expect("pass");
+    assert_eq!(done["replicatedEntries"], 1, "{done}");
+    assert_eq!(
+        local_bytes(&replica, &published.announce).await.as_deref(),
+        Some(bytes.as_slice()),
+        "the replica holds the title's bytes"
+    );
+
+    gate.stop();
+    replica.close().await.expect("replica closes");
+    seeder.close().await.expect("seeder closes");
+}
+
 async fn publish_bytes(
     node: &CoreNode,
     id: &str,

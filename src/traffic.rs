@@ -379,6 +379,11 @@ impl TrafficGate {
         false
     }
 
+    /// This relay served a viewer (peer or HTTP) within the last 3 s.
+    pub fn serving_viewers(&self) -> bool {
+        self.lock().viewing
+    }
+
     pub fn info(&self) -> Info {
         let st = self.lock();
         Info {
