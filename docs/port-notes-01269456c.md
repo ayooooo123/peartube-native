@@ -410,3 +410,9 @@ start, the fallback folder when the drive is offline: it names no other folder.
   `grant_writer`, and ends the session only if it is still the one it approved. Both matrices gain P5 and the
   `GrantThen…` cells with a hand-played device that sends a writer key. `JS_REF` moves to an app commit at or after
   `9cf7d39a4`.
+- 2026-12-19: `JS_REF` is app `b516a03d2` (app PR #919 head). Its contract changes after `f0ea5bb63`: a clip's
+  sidecar before the move note and a numbered recovery name saved before its move (`37db242d3`,
+  `src/providers/soulseek.js`), an approve that takes its request before it grants the writer (`9cf7d39a4`,
+  `src/node/pairing.js`), and a cast that leaves the receiver's peer on every failed or cancelled open, with one
+  `cast:<n>` owner per channel (`e4266968c`, `src/cast.js`, `src/node/peer-refs.js`); `b516a03d2` changes a test only.
+  The port has all three. `check.mjs` at `b516a03d2`: 15 of 15 match.
