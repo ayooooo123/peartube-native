@@ -1846,9 +1846,7 @@ async fn publish_film(
     node: &peartube_native::node::core::CoreNode,
     index: u8,
 ) -> peartube_native::node::api::Published {
-    let bytes: Vec<u8> = (0..2u8)
-        .flat_map(|i| payload_block(index * 2 + i + 1, BLOCK))
-        .collect();
+    let bytes = payload_block(index + 1, BLOCK);
     node.publish(
         PutMeta {
             id: format!("imdb:tt77001{index:02}"),
@@ -1866,13 +1864,14 @@ async fn publish_film(
 }
 
 /// An entry announced while Remove all saved media runs is never left without its file: once its
-/// announce has landed while the file is still here, the file stays.
+/// announce has landed while the file is still here, the file stays. The aliases go out while the
+/// remove runs, for the files it reaches last first, so they land while it is freeing the others.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn remove_saved_media_keeps_a_file_announced_while_it_runs() {
     let root = tempfile::tempdir().expect("root");
     let node = removal_node(&root.path().join("node")).await;
     let mut films = Vec::new();
-    for index in 0..8u8 {
+    for index in 0..24u8 {
         let published = publish_film(&node, index).await;
         let core = node
             .blob_core(&published.announce.blobs)
@@ -1880,24 +1879,26 @@ async fn remove_saved_media_keeps_a_file_announced_while_it_runs() {
             .expect("core");
         films.push((published, core));
     }
+    // The catalog's order, last first.
+    let mut order: Vec<usize> = node
+        .search(None, SearchOptions::default())
+        .await
+        .expect("search")
+        .iter()
+        .filter_map(|row| films.iter().position(|(p, _)| p.key == row.key))
+        .collect();
+    order.reverse();
     let include: Vec<String> = films.iter().map(|(p, _)| p.key.clone()).collect();
     let removal = tokio::spawn({
         let node = node.clone();
         async move { node.remove_saved_media(include).await }
     });
 
-    // Once the first file goes, every film gets a second entry that plays from it.
     let whole =
         |core: &Arc<hypercore::Session>| core.count_local(0, core.length()) == core.length();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while films.iter().all(|(_, core)| whole(core)) {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-    })
-    .await
-    .expect("the remove freed a file");
     let mut announced_while_here = Vec::new();
-    for (index, (published, core)) in films.iter().enumerate() {
+    for index in order {
+        let (published, core) = &films[index];
         let mut alias = serde_json::to_value(&published.announce).expect("announce json");
         alias["id"] = json!(format!("imdb:tt77002{index:02}"));
         alias["title"] = json!(format!("Alias {index}"));
