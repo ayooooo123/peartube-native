@@ -483,10 +483,10 @@ impl Replicator {
                     if !self.running() {
                         return Outcome::Closed;
                     }
-                    progress_at = Instant::now();
                     let Some(again) = self.open_window(core, resume, end, window, avg).await else {
                         return Outcome::Closed;
                     };
+                    progress_at = progress_at.max(again.opened);
                     window_now = again;
                     planned = self.plan_window(core, window_now.end, end, window, avg);
                     continue;
@@ -531,6 +531,9 @@ impl Replicator {
                 },
                 (None, None) => None,
             };
+            if let Some(w) = &cur {
+                progress_at = progress_at.max(w.opened);
+            }
             planned = cur
                 .as_ref()
                 .and_then(|w| self.plan_window(core, w.end, end, window, avg));
@@ -674,6 +677,8 @@ impl Replicator {
 struct Window {
     start: u64,
     end: u64,
+    /// The stall clock starts here at the earliest: a pacer wait is not the source's silence.
+    opened: Instant,
     task: tokio::task::JoinHandle<bool>,
 }
 
@@ -689,6 +694,7 @@ fn start_window(core: &Arc<Session>, planned: Planned) -> Window {
     Window {
         start: planned.start,
         end: planned.stop,
+        opened: Instant::now(),
         task: tokio::spawn(async move { download.await.unwrap_or(false) }),
     }
 }
