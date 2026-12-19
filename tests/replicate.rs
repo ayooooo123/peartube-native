@@ -466,6 +466,81 @@ async fn a_viewer_closes_the_open_window_while_the_next_waits_on_the_pacer() {
     seeder.close().await.expect("seeder closes");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn playback_fills_a_queued_window_without_backfill_debt() {
+    queued_playback(0).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn playback_partially_fills_a_queued_window_and_only_missing_bytes_are_paced() {
+    queued_playback(3).await;
+}
+
+async fn queued_playback(missing: u64) {
+    use peartube_native::traffic::{Options as TrafficOptions, TrafficGate};
+
+    let udx = libudx::UdxRuntime::new().expect("udx");
+    let bootstrap = testnet(&udx).await;
+    let (seed_dir, replica_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let seeder = node(seed_dir.path(), &bootstrap, None).await;
+    // Two 16 MiB windows followed by one block, so the final block exposes the second charge.
+    let bytes = vec![37; 65 * 512 * 1024];
+    let published = publish_bytes(&seeder, "imdb:tt0000015", &bytes).await;
+    let replica = node(replica_dir.path(), &bootstrap, Some(&published.channel)).await;
+    wait_listed(&replica, &["imdb:tt0000015".to_owned()]).await;
+    let core = replica.blob_core(&published.announce.blobs).await.unwrap();
+    let first = published.announce.blob.block_offset;
+    let fetch = async |start, end| {
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            core.download(start, Some(end), true),
+        )
+        .await
+        .expect("playback completes")
+        .expect("playback range");
+        assert_eq!(core.count_local(start, end), end - start);
+    };
+    fetch(first, first + 26).await;
+    let gate = TrafficGate::new(TrafficOptions {
+        auto_tick: false,
+        ..TrafficOptions::default()
+    });
+    let replicator = Replicator::new(
+        replica.clone(),
+        replica_dir.path().to_owned(),
+        gate.clone(),
+        ReplicateConfig::new(true, &[], 0.0, 2.0),
+        None,
+    );
+    let started = Instant::now();
+    let pass = tokio::spawn(async move { replicator.replicate(json!({"once": true})).await });
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while core.count_local(first, first + 32) < 32 {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("first range arrived");
+    // Six missing blocks reserve 12.58 s. Playback fills the next range during that wait.
+    fetch(first + 32, first + 64 - missing).await;
+    assert!(!core.is_closed() && started.elapsed() < Duration::from_secs(12));
+    let finished = tokio::time::timeout(Duration::from_secs(24), pass).await;
+    assert!(
+        finished.is_ok(),
+        "playback blocks must not add a 67 s backfill charge"
+    );
+    let result = finished.unwrap().unwrap();
+    assert_eq!(result["replicatedEntries"], 1, "{result}");
+    assert_eq!(core.count_local(first, first + 65), 65);
+    assert!(
+        started.elapsed() >= Duration::from_millis((6 + missing) * 2097),
+        "actual missing bytes remain paced"
+    );
+    gate.stop();
+    replica.close().await.expect("replica closes");
+    seeder.close().await.expect("seeder closes");
+}
+
 /// A low cap holds the next window on the pacer for longer than the stall limit. A source that
 /// answers 1 s after that window opens is healthy: the slice must not count as stalled.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
