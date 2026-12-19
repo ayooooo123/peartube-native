@@ -32,12 +32,10 @@ const FINISHED_JOB_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 const CLOSED_WHILE_IMPORTING: &str = "The app closed while this album was being added to the library. The next import adds the files it placed.";
 /// A save whose job list could not be written before its first file moved.
 const LIST_NOT_SAVED: &str = "The job list could not be saved, so no file was moved.";
-/// A request whose change the job list could not record: it does not hold.
-pub(crate) const NOT_STARTED: &str =
-    "The job list could not be saved, so the save was not started. Try again.";
-const NOT_CANCELLED: &str =
-    "The job list could not be saved, so the job was not cancelled. Try again.";
-const NOT_REMOVED: &str = "The job list could not be saved, so the job was not removed. Try again.";
+/// What did not happen when a request's change does not hold ([`HeldList::commit`]).
+pub(crate) const NOT_STARTED: &str = "the save was not started";
+const NOT_CANCELLED: &str = "the job was not cancelled";
+const NOT_REMOVED: &str = "the job was not removed";
 /// A save that placed its files while the list on disk still has it importing.
 const PLACED_UNSAVED: &str = "The files were placed, but the job list could not be saved. The next import adds any file this save did not.";
 /// The end of a failed save's error when the list on disk still has it runnable.
@@ -741,9 +739,6 @@ impl JobStore {
     pub fn freeze(&self, jobs: impl FnOnce() -> Vec<Arc<Job>>, now: u64) {
         let mut kept = self.kept();
         kept.restored.clear();
-        if self.file.is_none() {
-            return;
-        }
         let jobs = jobs();
         self.write(&mut kept, &jobs, now);
         let frozen = jobs
@@ -770,15 +765,16 @@ impl JobStore {
     /// `cancelJob`: cancels a save that has placed nothing yet, removes one that is over from the
     /// list, and leaves alone one whose own import has started. `jobs` answers the provider's jobs
     /// and `remove` takes the job out of them. A Cancel or a removal holds only once the list is
-    /// written: when the write fails, the job stays as the file has it (and runs on), and this
-    /// answers the error the request fails with (503). `None` for a job the provider does not have.
+    /// written, and never while the engine closes: then the job stays as the file has it (and runs
+    /// on), and this answers the error the request fails with (503). `None` for a job the provider
+    /// does not have.
     pub fn cancel(
         &self,
         job_id: &str,
         jobs: impl FnOnce() -> Vec<Arc<Job>>,
         remove: impl FnOnce(),
         now: u64,
-    ) -> Result<Option<(Arc<Job>, Cancel)>, &'static str> {
+    ) -> Result<Option<(Arc<Job>, Cancel)>, String> {
         let mut kept = self.kept();
         let mut jobs = jobs();
         let Some(at) = jobs.iter().position(|job| job.id == job_id) else {
@@ -790,6 +786,7 @@ impl JobStore {
             (record.status, record.phase)
         };
         if cancellable(status, phase) {
+            closing(&kept, NOT_CANCELLED)?;
             {
                 let mut record = job.record();
                 (record.status, record.phase) = ("cancelled", "cancelled");
@@ -799,7 +796,7 @@ impl JobStore {
                 if record.status == "cancelled" {
                     (record.status, record.phase) = (status, phase);
                 }
-                return Err(NOT_CANCELLED);
+                return Err(unsaved(NOT_CANCELLED));
             }
             drop(kept);
             job.controller.abort();
@@ -808,9 +805,10 @@ impl JobStore {
         if status == "announcing" {
             return Ok(Some((job, Cancel::Left)));
         }
+        closing(&kept, NOT_REMOVED)?;
         jobs.remove(at);
         if !self.write(&mut kept, &jobs, now) {
-            return Err(NOT_REMOVED);
+            return Err(unsaved(NOT_REMOVED));
         }
         remove();
         Ok(Some((job, Cancel::Removed)))
@@ -921,10 +919,31 @@ impl HeldList<'_> {
         };
     }
 
-    /// Writes the changed `jobs`: whether the change holds.
-    pub fn write(&mut self, jobs: &[Arc<Job>], now: u64) -> bool {
-        self.store.write(&mut self.kept, jobs, now)
+    /// Writes the changed `jobs`; the change holds once this answers `Ok`. While the engine closes
+    /// nothing is written, and the error says `what` did not happen.
+    pub fn commit(&mut self, jobs: &[Arc<Job>], now: u64, what: &str) -> Result<(), String> {
+        closing(&self.kept, what)?;
+        match self.store.write(&mut self.kept, jobs, now) {
+            true => Ok(()),
+            false => Err(unsaved(what)),
+        }
     }
+}
+
+/// A change that a request makes is refused while the engine closes (`commit`): the file keeps
+/// each job as it was at the close.
+fn closing(kept: &Kept, what: &str) -> Result<(), String> {
+    match kept.frozen {
+        Some(_) => Err(format!(
+            "The app is closing, so {what}. Try again once it has started."
+        )),
+        None => Ok(()),
+    }
+}
+
+/// The error of a change that a request makes whose write failed.
+fn unsaved(what: &str) -> String {
+    format!("The job list could not be saved, so {what}. Try again.")
 }
 
 /// A job that ended (done or failed) while the list could not be written, against its entry in the

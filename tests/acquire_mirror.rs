@@ -6499,6 +6499,65 @@ mod write_stall {
         }
     }
 
+    /// The engine closes while a save waits behind another: the file keeps it queued, to run at
+    /// the next start. A Cancel during the close fails and changes nothing, so it never reports a
+    /// cancel that the file does not hold.
+    #[tokio::test]
+    async fn a_cancel_during_the_close_fails_and_the_file_still_has_the_save_queued() {
+        for kind in SAVERS {
+            let bench = Bench::new();
+            let list = bench.storage.join(format!("{kind}-jobs.json"));
+            let downloads = Arc::new(AtomicUsize::new(0));
+            let host = bench.host(stalling(kind, &downloads, false)).await;
+            let first = host
+                .mirror_provider(kind, restart_payload(kind))
+                .await
+                .expect("the first save starts");
+            let first = first["job"]["jobId"].as_str().unwrap().to_owned();
+            let second = host
+                .mirror_provider(kind, late_save(kind, "Second", 1, 's'))
+                .await
+                .expect("the second save starts");
+            let id = second["job"]["jobId"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{kind}: no job id in {second}"))
+                .to_owned();
+            until!(
+                format!("{kind}: the first save downloads"),
+                downloads.load(Ordering::SeqCst) >= 1
+            );
+            assert_eq!(
+                job(&host, &id)["status"],
+                "queued",
+                "{kind}: the second save waits"
+            );
+            let closing = tokio::spawn({
+                let host = host.clone();
+                async move { host.close().await }
+            });
+            // The close keeps the list before it ends the running save.
+            until!(
+                format!("{kind}: the close ends the first save"),
+                ended(&job(&host, &first))
+            );
+            let answer = cancel(&host, &id);
+            assert!(
+                refused(&answer, "closing"),
+                "{kind}: Cancel fails while the engine closes: {answer:?}"
+            );
+            closing.await.unwrap();
+            let saved: Value = serde_json::from_slice(&std::fs::read(&list).unwrap()).unwrap();
+            let entry = saved["jobs"]
+                .as_array()
+                .and_then(|jobs| jobs.iter().find(|entry| entry["jobId"] == id.as_str()));
+            assert_eq!(
+                entry.map(|entry| entry["status"].clone()),
+                Some(json!("queued")),
+                "{kind}: the file still has it queued: {saved}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn a_removal_of_a_finished_save_fails_when_the_job_list_cannot_be_saved() {
         let bench = Bench::new();

@@ -751,9 +751,9 @@ impl Provider {
                 None => jobs.push(job.clone()),
             }
             let asked = held.keep(&job.id, payload);
-            if !held.write(&jobs, now) {
+            if let Err(message) = held.commit(&jobs, now, NOT_STARTED) {
                 held.forget(&job.id, asked);
-                return Err(YoutubeError::status(503, NOT_STARTED));
+                return Err(YoutubeError::status(503, message));
             }
             let mut state = self.state();
             state.jobs = jobs;

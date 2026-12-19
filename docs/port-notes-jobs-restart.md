@@ -1,8 +1,7 @@
 # Jobs across an engine restart (app #936): port notes
 
-`JS_REF` `be51bb3bd` is app #919's `b516a03d2` (the app commit of this branch's base) merged with
-app #936's `b4bd18858`. The nine app files that #936 changes are the same there and at #936's head
-`053cc59b4`, which changes only its test after `b4bd18858`.
+`JS_REF` `e9f2a382e` is app #919's `b516a03d2` (the app commit of this branch's base) merged with
+app #936's head `1a7e66779`. The nine app files that #936 changes are the same at both.
 
 ## What the port does
 
@@ -21,6 +20,9 @@ app #936's `b4bd18858`. The nine app files that #936 changes are the same there 
   the file has them: the job is not added, or runs on, or stays listed. `JobStore::hold` and
   `JobStore::cancel` keep the list locked from the change to its write, so no other write lands
   between them.
+- While the engine closes (the list is frozen), every such request fails with 503 ("The app is
+  closing, so … Try again once it has started.") and changes nothing: the file keeps the job as it
+  was at the close, so the next start runs it again.
 - A save that ends while the list cannot be written shows what the next start makes of the file
   (`settleUnsaved`): a done save that the file still has importing fails ("The files were placed,
   but the job list could not be saved. …") and its request answers 503; a failed save that the file
@@ -49,6 +51,6 @@ app #936's `b4bd18858`. The nine app files that #936 changes are the same there 
 - `tests/acquire_mirror.rs` (`write_stall`), app #936 r2: a Cancel whose write fails (one row per
   save provider; the restart runs the job again, a written Cancel ends it for good), a removal and a
   new save whose write fails, a failed save and a done save whose end cannot be written, each
-  checked against the next start.
+  checked against the next start; a Cancel during the close (one row per save provider).
 - `relay::tests::the_job_list_is_complete_while_the_plugin_host_starts`.
 - `fixtures/http-reference.json`: `GET /v1/jobs` answers with `complete`.
