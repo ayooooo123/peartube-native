@@ -1662,6 +1662,47 @@ async fn store_wakeup_does_not_pin_an_owned_blob_session() {
 // Clearing
 
 #[tokio::test]
+async fn cold_clear_removes_only_the_selected_title() {
+    let primary = [0x93; 32];
+    let dir = tempfile::tempdir().unwrap();
+    let writer_dir = tempfile::tempdir().unwrap();
+    let writer = Corestore::open(writer_dir.path()).unwrap();
+    let store = Corestore::open_with_primary_key(dir.path(), primary).unwrap();
+    let selected = replicate_core(&writer, &store, "selected", &[data(4096)]).await;
+    let other = replicate_core(&writer, &store, "other", &[data(8192)]).await;
+    writer.close().await;
+    store.close().await;
+    drop(store);
+
+    let store = Corestore::open_with_primary_key(dir.path(), primary).unwrap();
+    let host = TestHost::new(1);
+    let entry = serde_json::from_value(json!({
+        "type": "announce", "id": "clip:selected", "title": "Selected",
+        "size": 4096, "sha256": hex(&[0; 32]), "blobs": hex(&selected),
+        "blob": { "blockOffset": 0, "blockLength": 1, "byteOffset": 0, "byteLength": 4096 }
+    }))
+    .unwrap();
+    lock(&host.0.announcements).insert("selected".into(), entry);
+    let blobs = Blobs::open(
+        dir.path().to_path_buf(),
+        store.clone(),
+        TestChannel::new(primary, [0x94; 32]),
+        TestSwarm::default(),
+        host,
+        false,
+    )
+    .await
+    .unwrap();
+    let result = blobs.clear_cache(Some("selected"), None).await.unwrap();
+    let first = store.get(StoreGetOptions::key(selected)).await.unwrap();
+    let second = store.get(StoreGetOptions::key(other)).await.unwrap();
+    assert_eq!(
+        (result.cleared_bytes, first.has(0), second.has(0)),
+        (4096, false, true)
+    );
+}
+
+#[tokio::test]
 async fn clear_cache_wipes_cached_cores_but_keeps_owned_ones() {
     let primary = [0x11; 32];
     let h = harness(primary, [0x22; 32], 1_000_000).await;

@@ -125,7 +125,7 @@ fn parse_hex32(s: &str) -> Option<[u8; 32]> {
 }
 
 /// JS `Math.round(numerator / denominator * scale)` for the cache estimate.
-fn scaled(numerator: u64, denominator: u64, scale: u64) -> u64 {
+pub(super) fn scaled(numerator: u64, denominator: u64, scale: u64) -> u64 {
     if denominator == 0 {
         return 0;
     }
@@ -2304,27 +2304,23 @@ where
     /// The per-core local block counter, with its download/append listener running on the
     /// core's open session. A core opened again after eviction is counted afresh from disk.
     ///
-    /// Any session may ask for the counter, but only the one in the open-core map takes it over,
-    /// checked by generation under the `cores` lock: a session from an older snapshot, a closed
-    /// one or one that lost an open race gets the counter as it is and changes nothing.
-    async fn ensure_block_counter(&self, session: &Arc<Session>) -> Arc<BlockCounter> {
+    /// Only a live mapped session can use the shared counter. Temporary readers count
+    /// their range directly without creating a listener or taking over another session.
+    async fn ensure_block_counter(&self, session: &Arc<Session>) -> Option<Arc<BlockCounter>> {
         let key = *session.key();
         let (counter, generation, mut events, mut owner) = {
             let cores = lock(&self.inner.cores);
+            let generation = cores
+                .map
+                .get(&key)
+                .filter(|e| Arc::ptr_eq(&e.session, session) && !session.is_closed())
+                .map(|e| e.generation)?;
             let counter = lock(&self.inner.block_counts)
                 .entry(key)
                 .or_default()
                 .clone();
-            let Some(generation) = cores
-                .map
-                .get(&key)
-                .filter(|e| Arc::ptr_eq(&e.session, session) && !session.is_closed())
-                .map(|e| e.generation)
-            else {
-                return counter;
-            };
             if *counter.owner.borrow() == generation {
-                return counter;
+                return Some(counter);
             }
             // Subscribe before the task runs: a close that lands first still reaches it as `Close`.
             let events = session.events();
@@ -2440,7 +2436,7 @@ where
                 }
             }
         });
-        counter
+        Some(counter)
     }
 
     fn grew(&self, byte_length: u64) {
@@ -2764,6 +2760,25 @@ where
 
     /// `entryCachedBytes`: how much of one entry is on disk, from the counter or the ledger.
     pub async fn entry_cached_bytes(&self, core: Option<&Arc<Session>>, entry: &Announce) -> u64 {
+        self.entry_usage(core, entry).await.bytes
+    }
+
+    pub(super) async fn entry_usage(
+        &self,
+        core: Option<&Arc<Session>>,
+        entry: &Announce,
+    ) -> super::catalog::EntryUsage {
+        let mut usage = super::catalog::EntryUsage::default();
+        usage.bytes = self.count_entry(core, entry, &mut usage).await;
+        usage
+    }
+
+    async fn count_entry(
+        &self,
+        core: Option<&Arc<Session>>,
+        entry: &Announce,
+        usage: &mut super::catalog::EntryUsage,
+    ) -> u64 {
         let block_offset = entry.blob.block_offset;
         let block_length = entry.blob.block_length;
         if block_length == 0 {
@@ -2773,11 +2788,17 @@ where
             if session.length() <= block_offset {
                 return 0;
             }
-            let counter = self.ensure_block_counter(session).await;
+            let len = block_length.min(session.length() - block_offset);
+            let Some(counter) = self.ensure_block_counter(session).await else {
+                let blocks = session.count_local(block_offset, block_offset + len);
+                usage.blocks = blocks;
+                usage.length = session.length();
+                usage.byte_length = session.byte_length();
+                return entry.size.min(scaled(blocks, block_length, entry.size));
+            };
             if counter.blocks() == 0 {
                 return 0;
             }
-            let len = block_length.min(session.length() - block_offset);
             let whole = block_offset == 0 && len >= session.length();
             let mut blocks = if whole {
                 Some(counter.blocks())
@@ -2793,6 +2814,9 @@ where
             if blocks == 0 {
                 return 0;
             }
+            usage.blocks = blocks;
+            usage.length = session.length();
+            usage.byte_length = session.byte_length();
             return if blocks >= block_length {
                 entry.size
             } else {
@@ -2839,6 +2863,9 @@ where
         if blocks == 0 {
             return 0;
         }
+        usage.blocks = blocks;
+        usage.length = meta.length;
+        usage.byte_length = meta.byte_length;
         if blocks >= block_length {
             entry.size
         } else {
