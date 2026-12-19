@@ -647,26 +647,34 @@ impl LocalJobFiles {
 
 impl JobFiles for LocalJobFiles {
     fn read_jobs(&self) -> Option<String> {
-        std::fs::read_to_string(&self.file).ok()
+        // A corrupt or unreadable jobs.json is quarantined (or kept) and later saves refuse.
+        crate::external::store::load_json_state(
+            &self.file,
+            || None,
+            |bytes| {
+                let value: Value = serde_json::from_slice(bytes).map_err(|err| err.to_string())?;
+                // `validateJobList`: an array whose members are all objects. Anything else is a
+                // corrupt jobs.json and must be quarantined, never silently read as `[]` and
+                // overwritten by the next save.
+                let list = value
+                    .as_array()
+                    .ok_or_else(|| "jobs.json must be an array".to_owned())?;
+                if list.iter().any(|job| !job.is_object()) {
+                    return Err("every job must be an object".to_owned());
+                }
+                let text = String::from_utf8(bytes.to_vec()).map_err(|err| err.to_string())?;
+                Ok(Some(text))
+            },
+        )
+        .unwrap_or_else(|error| {
+            eprintln!("jobs load failed: {}", error.message());
+            None
+        })
     }
 
     fn write_jobs(&self, json: &str) -> Result<(), String> {
-        use std::io::Write;
-        let mut tmp = self.file.clone().into_os_string();
-        tmp.push(".tmp");
-        let tmp = std::path::PathBuf::from(tmp);
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut handle = options.open(&tmp).map_err(|error| error.to_string())?;
-        handle
-            .write_all(json.as_bytes())
-            .map_err(|error| error.to_string())?;
-        std::fs::rename(&tmp, &self.file).map_err(|error| error.to_string())
+        crate::external::store::write_json_state(&self.file, json.as_bytes())
+            .map_err(|err| err.message())
     }
 
     fn clean_temp(&self) {
@@ -1749,7 +1757,9 @@ where
             body.push('\n');
             body
         };
-        let _ = self.files.write_jobs(&body);
+        if let Err(error) = self.files.write_jobs(&body) {
+            eprintln!("jobs save failed: {error}");
+        }
     }
 
     fn with_job<R>(&self, id: &str, f: impl FnOnce(&mut Job) -> R) -> Option<R> {
@@ -2699,5 +2709,75 @@ where
             }
             idle.await;
         }
+    }
+}
+
+#[cfg(test)]
+mod job_files_tests {
+    use super::{JobFiles, LocalJobFiles};
+
+    /// A corrupt jobs.json is quarantined and later saves refuse instead of silently resetting the
+    /// job list, which would strand in-flight work.
+    #[test]
+    fn a_corrupt_jobs_file_is_quarantined_and_save_refuses() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let files = LocalJobFiles::new(dir.path().join("jobs.json"));
+        std::fs::write(&files.file, b"{ not json ").expect("write corrupt");
+
+        assert_eq!(files.read_jobs(), None, "corrupt file reads as none");
+        assert!(!files.file.exists(), "corrupt file must be moved aside");
+        assert!(
+            files.write_jobs("[{\"url\":\"https://x\"}]\n").is_err(),
+            "save must refuse"
+        );
+        assert!(!files.file.exists(), "save must not recreate the live file");
+    }
+
+    /// A non-list jobs.json is quarantined: `validateJobList` rejects it, never `[]`.
+    #[test]
+    fn a_jobs_file_that_is_not_a_list_is_quarantined() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let files = LocalJobFiles::new(dir.path().join("jobs.json"));
+        std::fs::write(&files.file, b"{\"url\":\"https://x\"}").expect("write");
+
+        assert_eq!(files.read_jobs(), None);
+        assert!(
+            !files.file.exists(),
+            "non-list jobs.json must be moved aside"
+        );
+    }
+
+    #[test]
+    fn invalid_job_rows_block_the_whole_list_until_a_valid_reload() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("jobs.json");
+        let original = br#"[{"jobId":"keep"},null]"#;
+        std::fs::write(&path, original).expect("corrupt row");
+        for _ in 0..2 {
+            let files = LocalJobFiles::new(&path);
+            assert_eq!(files.read_jobs(), None);
+            assert!(files.write_jobs("[]\n").is_err());
+            assert!(!path.exists());
+        }
+        let backup = crate::external::store::find_quarantine_backup(&path)
+            .expect("scan")
+            .expect("backup");
+        std::fs::write(&path, "[]\n").expect("restore");
+        let files = LocalJobFiles::new(&path);
+        assert_eq!(files.read_jobs().as_deref(), Some("[]\n"));
+        files.write_jobs("[{}]\n").expect("save after repair");
+        assert_eq!(std::fs::read(backup).expect("backup"), original);
+        assert_eq!(std::fs::read(&path).expect("saved"), b"[{}]\n");
+    }
+
+    /// A missing jobs.json reads as none and writes exactly the bytes given.
+    #[test]
+    fn a_missing_jobs_file_writes_exactly_the_bytes_given() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let files = LocalJobFiles::new(dir.path().join("jobs.json"));
+
+        assert_eq!(files.read_jobs(), None);
+        files.write_jobs("[]\n").expect("first write");
+        assert_eq!(std::fs::read(&files.file).expect("read"), b"[]\n");
     }
 }

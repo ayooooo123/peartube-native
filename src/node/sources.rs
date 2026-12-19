@@ -290,9 +290,7 @@ impl Sources {
                 }
             }
         } else {
-            std::fs::read_to_string(&deps.cache_file)
-                .ok()
-                .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            load_catalog_cache(&deps.cache_file)
                 .and_then(|mut value| {
                     value
                         .get_mut("channels")
@@ -1147,27 +1145,13 @@ impl Sources {
         }
         let mut payload = json!({ "version": 1 });
         payload["channels"] = Value::Object(channels);
-        let tmp = self.deps.cache_file.with_extension("json.tmp");
-        let write = || -> std::io::Result<()> {
-            use std::io::{BufWriter, Write};
-            #[cfg(unix)]
-            let mut options = {
-                use std::os::unix::fs::OpenOptionsExt;
-                let mut options = std::fs::OpenOptions::new();
-                options.mode(0o600);
-                options
-            };
-            #[cfg(not(unix))]
-            let mut options = std::fs::OpenOptions::new();
-            let file = options.write(true).create(true).truncate(true).open(&tmp)?;
-            let mut writer = BufWriter::new(file);
-            serde_json::to_writer(&mut writer, &payload).map_err(std::io::Error::other)?;
-            writer.flush()?;
-            drop(writer);
-            std::fs::rename(&tmp, &self.deps.cache_file)
+        let Ok(mut bytes) = serde_json::to_vec(&payload) else {
+            return;
         };
-        if let Err(err) = write() {
-            eprintln!("sources: fallback catalog-cache write failed: {err}");
+        bytes.push(b'\n');
+        if let Err(error) = crate::external::store::write_json_state(&self.deps.cache_file, &bytes)
+        {
+            eprintln!("catalog cache flush failed: {}", error.message());
         }
     }
 
@@ -1194,6 +1178,32 @@ impl Sources {
         }
         self.wake(&key, true).await.is_some()
     }
+}
+
+/// The saved catalog cache (`catalog-cache.json`), or `None` on a first run. The cache is derived:
+/// a corrupt file is moved aside, its write block is cleared, and the next flush rebuilds it.
+fn load_catalog_cache(path: &std::path::Path) -> Option<Value> {
+    use crate::external::store::{clear_state_file_block, load_json_state};
+    let load = load_json_state(
+        path,
+        || None,
+        |bytes| match serde_json::from_slice::<Value>(bytes) {
+            Ok(value) if value.is_object() => Ok(Some(value)),
+            Ok(_) => Err("State file failed schema validation".to_owned()),
+            Err(err) => Err(err.to_string()),
+        },
+    );
+    load.unwrap_or_else(|error| {
+        eprintln!(
+            "catalog cache load failed ({}): {}",
+            path.display(),
+            error.message()
+        );
+        if error.quarantine_path(path).is_some() {
+            clear_state_file_block(path);
+        }
+        None
+    })
 }
 
 fn view_head_info(view: &Bee) -> Option<(String, i64, i64)> {
@@ -1501,6 +1511,23 @@ pub fn key_hex(key: &[u8; 32]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_corrupt_catalog_cache_is_moved_aside_and_rebuilt() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("catalog-cache.json");
+        std::fs::write(&path, b"{\"channels\":").expect("corrupt");
+        assert!(load_catalog_cache(&path).is_none());
+        let backup = crate::external::store::find_quarantine_backup(&path)
+            .expect("scan")
+            .expect("the corrupt bytes are kept aside");
+        assert_eq!(std::fs::read(backup).expect("backup"), b"{\"channels\":");
+        // A derived cache: the next start reads no cache, and the next flush writes a new one.
+        assert!(load_catalog_cache(&path).is_none());
+        crate::external::store::write_json_state(&path, b"{\"version\":1,\"channels\":{}}\n")
+            .expect("the cache rebuilds");
+        assert!(load_catalog_cache(&path).is_some());
+    }
 
     #[test]
     fn source_index_keeps_partial_snapshots_and_replaces_matching_rows() {

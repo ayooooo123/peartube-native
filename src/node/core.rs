@@ -103,6 +103,11 @@ impl From<String> for NodeError {
     }
 }
 
+/// Only the test's freshly derived channel can consume this one-shot append failure.
+#[cfg(test)]
+pub(crate) static FAIL_CLAIM_APPEND: std::sync::LazyLock<Mutex<HashSet<String>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashSet::new()));
+
 impl From<corestore::Error> for NodeError {
     fn from(error: corestore::Error) -> Self {
         Self(error.to_string())
@@ -307,6 +312,10 @@ impl IdentityChannel for ChannelHandle {
     }
 
     async fn append(&mut self, op: Value) -> Result<(), String> {
+        #[cfg(test)]
+        if op["type"] == "claim" && lock(&FAIL_CLAIM_APPEND).remove(&self.require().primary_key()) {
+            return Err("injected claim failure".to_owned());
+        }
         self.require()
             .append(op)
             .await

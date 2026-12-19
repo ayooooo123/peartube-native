@@ -550,7 +550,9 @@ impl WatchState {
             text.push('\n');
             text
         };
-        let _ = self.files.write_atomic(&self.state_file, &text);
+        if let Err(error) = self.files.write_state(&self.state_file, &text) {
+            eprintln!("mirror watch save failed: {error}");
+        }
     }
 
     pub(super) fn watch_dir(&self) -> Option<String> {
@@ -1360,7 +1362,7 @@ where
 pub(super) fn load_ledger(files: &dyn MirrorFiles, storage: &str) -> Map<String, Value> {
     let path = format!("{storage}/mirror-watch.json");
     files
-        .read(&path)
+        .read_state(&path)
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
         .and_then(|value| value.as_object().cloned())
         .unwrap_or_default()
