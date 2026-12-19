@@ -114,6 +114,11 @@ prevents an older Play from sending Load. Once the TV has received Load, a pendi
 cannot take its controls or relay away (app #919 `863c72577`). `tests/cast_peer_release.rs`
 covers both completion orders for lookup and recovery or Load reply, including a failed
 lookup, replacement and Stop.
+App #919 `f1b0e799d`: when a successful reply and close arrive together, the controller
+asks for status once on a fresh channel instead of installing dead controls or replaying
+Load. Both forms of playback Stop reach the TV on the channel that sent Load even when
+its reply is outstanding. Detach and controller close leave the TV playing. The tests
+batch the reply and close over Protomux and inspect the real receiver's playback state.
 During either Stop, losing the link releases the old stream without reconnecting. A TV that
 refuses a control Stop on a live link stays connected and can recover again (app #919
 `728cd90af`). Native warm returns no error; the test cancels the request during warm instead.

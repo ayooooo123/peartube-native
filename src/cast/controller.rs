@@ -208,9 +208,26 @@ struct Active {
     pending_stops: usize,
     receiver_id: String,
     receiver_name: String,
-    pair_token: String,
     state: CastState,
+    remote: Arc<Remote>,
+}
+
+struct Remote {
+    pair_token: String,
     link: ReceiverLink,
+}
+
+impl Remote {
+    async fn stop(&self) -> Result<(), CastError> {
+        let command = command_to_wire(&json!({"action":"stop"}), self.pair_token.clone());
+        let reply = self
+            .link
+            .control
+            .call(2, command.into(), DEFAULT_TIMEOUT)
+            .await;
+        self.link.control.close();
+        reply.map(drop).map_err(Into::into)
+    }
 }
 
 /// A pending lookup supersedes an unsent Load, but not a recovery or a Load
@@ -233,7 +250,7 @@ impl Drop for PendingStop<'_> {
         let mut active = lock(&self.inner.active);
         if let Some(session) = active.as_mut()
             && session.serial == self.serial
-            && !session.link.control.is_closed()
+            && !session.remote.link.control.is_closed()
         {
             session.pending_stops -= 1;
         }
@@ -245,7 +262,7 @@ impl Active {
         json!({
             "receiverId": self.receiver_id,
             "receiverName": self.receiver_name,
-            "transport": self.link.transport,
+            "transport": self.remote.link.transport,
             "state": state::to_json(&self.state)
         })
     }
@@ -263,6 +280,9 @@ struct Inner {
     browse_host: Mutex<Option<Option<String>>>,
     local_receiver: Mutex<Option<Arc<Receiver>>>,
     active: Mutex<Option<Active>>,
+    /// Published under the active lock only while Load can already be playing.
+    /// A weak reference cannot keep an abandoned channel or peer join alive.
+    pending_load: Mutex<std::sync::Weak<Remote>>,
     stream_relay: super::stream_relay::CastStreamRelay,
     play_intent: AtomicU64,
     attempt: AtomicU64,
@@ -459,12 +479,16 @@ impl Inner {
         self.play_intent.fetch_add(1, Ordering::AcqRel) + 1
     }
 
-    fn retire(&self) -> Option<Active> {
+    fn retire(&self) -> Option<Arc<Remote>> {
         let mut active = lock(&self.active);
         self.play_intent.fetch_add(1, Ordering::AcqRel);
         self.attempt.fetch_add(1, Ordering::AcqRel);
         self.stream_relay.clear();
-        active.take()
+        let pending = std::mem::take(&mut *lock(&self.pending_load));
+        active
+            .take()
+            .map(|session| session.remote)
+            .or_else(|| pending.upgrade())
     }
 
     /// `stillCurrent`: whether no newer cast, attach or stop came after `mine`.
@@ -519,7 +543,6 @@ impl Inner {
             }
         });
         let receiver_name = target.name.clone();
-        let receiver_for_attach = receiver_id.to_owned();
         let on_close: OpenHandler = Arc::new(move |_: Control| {
             let taken = {
                 let mut active = lock(&close_inner.active);
@@ -533,24 +556,8 @@ impl Inner {
                     _ => None,
                 }
             };
-            let Some(session) = taken else {
-                return;
-            };
-            // Its join goes before the re-attach joins the peer under an owner of its own.
-            let recovery = (session.pending_stops == 0).then_some(session.recovery);
-            drop(session);
-            close_inner.emit_change();
-            if let Some(attempt) = recovery {
-                // The channel closes with its connection, and a LAN link can replace a DHT link
-                // under a session. Take the remote back on the link that is left; if the TV is
-                // gone, the session ends.
-                // start_session drives the open to completion even without a waiter.
-                drop(close_inner.start_session(
-                    &receiver_for_attach,
-                    json!({ "action": "status" }),
-                    Duration::from_secs(10),
-                    SessionStart::Recover(attempt),
-                ));
+            if let Some(session) = taken {
+                close_inner.disconnected(session);
             }
         });
         let handlers = ControlHandlers {
@@ -580,15 +587,28 @@ impl Inner {
                 DEFAULT_TIMEOUT,
             )
             .await?;
-        self.still_current(mine)?;
-        let reply = link
-            .control
-            .call(
-                2,
-                command_to_wire(&command, target.token.clone()).into(),
-                timeout,
-            )
-            .await?;
+        let remote = Arc::new(Remote {
+            pair_token: target.token.clone(),
+            link,
+        });
+        let wire = command_to_wire(&command, target.token.clone());
+        let reply = {
+            let mut call = std::pin::pin!(remote.link.control.call(2, wire.into(), timeout));
+            // The first poll writes the frame. Stop must either prevent that write or
+            // see the exact channel that delivered Load, even before its reply.
+            let first = {
+                let _active = lock(&self.active);
+                self.still_current(mine)?;
+                if command["action"] == "load" {
+                    *lock(&self.pending_load) = Arc::downgrade(&remote);
+                }
+                call.as_mut().now_or_never()
+            };
+            match first {
+                Some(result) => result,
+                None => call.await,
+            }?
+        };
         let Body::CastState(reply) = reply else {
             unreachable!("response type checked by the control channel")
         };
@@ -601,15 +621,31 @@ impl Inner {
             pending_stops: 0,
             receiver_id: receiver_id.to_owned(),
             receiver_name,
-            pair_token: target.token.clone(),
             state,
-            link,
+            remote,
         })
+    }
+
+    /// A successful command is never replayed. Release the old join before asking for
+    /// status on the remaining link. The open runs independently of the original waiter.
+    fn disconnected(self: &Arc<Self>, session: Active) {
+        let recovery = (session.pending_stops == 0).then_some(session.recovery);
+        let receiver_id = session.receiver_id;
+        drop(session.remote);
+        self.emit_change();
+        if let Some(generation) = recovery {
+            drop(self.start_session(
+                &receiver_id,
+                json!({ "action": "status" }),
+                Duration::from_secs(10),
+                SessionStart::Recover(generation),
+            ));
+        }
     }
 
     /// Makes `session` the active one unless a newer cast, attach or stop came after `mine`;
     /// a refused session ends its channel and join.
-    fn claim(&self, mine: OpenAttempt, session: Active) -> Result<(), CastError> {
+    fn claim(&self, mine: OpenAttempt, session: Active) -> Result<bool, CastError> {
         // Stop and replacement use the same lock as this check and installation.
         let mut active = lock(&self.active);
         if crate::backend::cast_stopped()
@@ -620,11 +656,19 @@ impl Inner {
             drop(session);
             return Err(cast_error("A newer cast or stop replaced this one"));
         }
+        // finish marks the channel closed before on_close locks active. Either we see
+        // that mark here or the callback will take the session we install below.
+        *lock(&self.pending_load) = std::sync::Weak::new();
+        if session.remote.link.control.is_closed() {
+            drop(active);
+            drop(session);
+            return Ok(false);
+        }
         let replaced = active.replace(session);
         drop(active);
         drop(replaced);
         self.emit_change();
-        Ok(())
+        Ok(true)
     }
 
     /// Play owns its attempt from entry. Attach starts a new attempt but keeps the relay.
@@ -671,6 +715,7 @@ impl Inner {
                 }
             }
         };
+        *lock(&self.pending_load) = std::sync::Weak::new();
         let previous = active.take();
         let mut opening = lock(&self.opening);
         let older = opening.get(receiver_id).map(|opening| opening.done.clone());
@@ -749,26 +794,33 @@ impl Inner {
         let first = self
             .attempt_session(receiver_id, &target, command.clone(), timeout, mine)
             .await;
-        match first {
+        let (command, mine, timeout) = match first {
             Ok(session) => {
-                self.claim(mine, session)?;
-                Ok(self.status())
+                if self.claim(mine, session)? {
+                    return Ok(self.status());
+                }
+                // The reply and close arrived together. The TV already accepted the
+                // command, so recover controls once without replaying Load.
+                (
+                    json!({"action":"status"}),
+                    OpenAttempt {
+                        intent: None,
+                        ..mine
+                    },
+                    Duration::from_secs(10),
+                )
             }
-            Err(error)
-                if error.message == "Receiver connection closed"
-                    && !self.closing.load(Ordering::Acquire) =>
-            {
-                // A LAN link can replace a DHT link under setup: retry once on the new connection.
-                // The retry keeps the outer `mine`: `attempt` only moves for a newer cast or a
-                // stop, and one of those must win over this session (`claim` refuses it).
-                let session = self
-                    .attempt_session(receiver_id, &target, command, timeout, mine)
-                    .await?;
-                self.claim(mine, session)?;
-                Ok(self.status())
-            }
-            Err(error) => Err(error),
+            Err(error) if error.message == "Receiver connection closed" => (command, mine, timeout),
+            Err(error) => return Err(error),
+        };
+        self.still_current(mine)?;
+        let session = self
+            .attempt_session(receiver_id, &target, command, timeout, mine)
+            .await?;
+        if !self.claim(mine, session)? {
+            return Err(cast_error("Receiver connection closed"));
         }
+        Ok(self.status())
     }
 
     /// `resolveEntryToCast`.
@@ -951,7 +1003,7 @@ impl Inner {
 
     async fn cast_control(self: &Arc<Self>, cmd: &Value) -> Result<Value, CastError> {
         let stop = cmd.get("action").and_then(Value::as_str) == Some("stop");
-        let (control, pair_token, serial) = {
+        let target = {
             let mut active = lock(&self.active);
             if stop {
                 self.play_intent.fetch_add(1, Ordering::AcqRel);
@@ -964,15 +1016,25 @@ impl Inner {
                     session.pending_stops += 1;
                 }
             }
-            let Some(session) = active.as_ref() else {
+            if let Some(session) = active.as_ref() {
+                (session.remote.clone(), Some(session.serial))
+            } else if stop
+                && let Some(remote) = std::mem::take(&mut *lock(&self.pending_load)).upgrade()
+            {
+                (remote, None)
+            } else {
                 return Err(cast_error("No active cast session"));
-            };
-            (
-                session.link.control.clone(),
-                session.pair_token.clone(),
-                session.serial,
-            )
+            }
         };
+        let (remote, serial) = target;
+        let Some(serial) = serial else {
+            remote.stop().await?;
+            self.emit_change();
+            return Ok(self.status());
+        };
+        let control = remote.link.control.clone();
+        let pair_token = remote.pair_token.clone();
+        drop(remote);
         let _pending_stop = if stop {
             Some(PendingStop {
                 inner: self,
@@ -1014,15 +1076,12 @@ impl Inner {
 
     async fn cast_stop(self: &Arc<Self>, stop_playback: bool) -> Result<Value, CastError> {
         // Stop only the session we retired, even if a new Play starts during the reply.
-        if let Some(session) = self.retire().filter(|_| stop_playback) {
-            let command = command_to_wire(&json!({"action":"stop"}), session.pair_token);
-            drop(
-                session
-                    .link
-                    .control
-                    .call(2, command.into(), DEFAULT_TIMEOUT)
-                    .await,
-            );
+        if let Some(remote) = self.retire() {
+            if stop_playback {
+                drop(remote.stop().await);
+            } else {
+                remote.link.control.close();
+            }
         }
         self.emit_change();
         Ok(self.status())
@@ -1200,6 +1259,7 @@ impl CastController {
                 browse_host: Mutex::new(None),
                 local_receiver: Mutex::new(None),
                 active: Mutex::new(None),
+                pending_load: Mutex::default(),
                 stream_relay: super::stream_relay::CastStreamRelay::new(),
                 play_intent: AtomicU64::new(0),
                 attempt: AtomicU64::new(0),
@@ -1299,7 +1359,9 @@ impl CastController {
         if self.inner.closing.swap(true, Ordering::AcqRel) {
             return;
         }
-        drop(self.inner.retire());
+        if let Some(remote) = self.inner.retire() {
+            remote.link.control.close();
+        }
         self.inner.stream_relay.close().await;
         if let Some(previous) = lock(&self.inner.browse).take() {
             previous.stop();
