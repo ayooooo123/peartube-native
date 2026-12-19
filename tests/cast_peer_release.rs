@@ -162,6 +162,9 @@ struct Tv {
     commands: Mutex<Vec<u64>>,
     loads: Mutex<Vec<String>>,
     warm_gate: Option<tokio::sync::Notify>,
+    stop_requested: tokio::sync::Notify,
+    stop_gate: tokio::sync::Notify,
+    refuse_stop: bool,
     served: Mutex<Vec<(Mux, ServeHandle)>>,
     cast: OnceLock<Weak<CastController>>,
 }
@@ -212,7 +215,15 @@ impl Tv {
                 if op == 2 {
                     tv.commands.lock().expect("commands").push(n);
                     if let Body::CastCommand(command) = body {
-                        tv.loads.lock().expect("loads").push(command.magnet_url);
+                        if command.action == "stop" {
+                            tv.stop_requested.notify_one();
+                            tv.stop_gate.notified().await;
+                            if tv.refuse_stop {
+                                return Err("TV refused Stop".into());
+                            }
+                        } else {
+                            tv.loads.lock().expect("loads").push(command.magnet_url);
+                        }
                     }
                 }
                 let faulty = if n == tv.faulted { tv.fault } else { None };
@@ -397,6 +408,12 @@ async fn setup(dir: &tempfile::TempDir, tv: Tv) -> (Arc<FakeNode>, Arc<CastContr
         public_key: TV.to_owned(),
         token: "t".to_owned(),
     });
+    saved.set(SavedReceiver {
+        id: "second".to_owned(),
+        name: "Second TV".to_owned(),
+        public_key: "bb".repeat(32),
+        token: "second-token".to_owned(),
+    });
     saved.save(dir.path()).expect("saved receivers");
     let node = Arc::new(FakeNode {
         tv: Arc::new(tv),
@@ -433,6 +450,9 @@ fn tv(site: Site, fault: Option<Fault>, stop_at: Option<Point>) -> Tv {
         commands: Mutex::new(Vec::new()),
         loads: Mutex::new(Vec::new()),
         warm_gate: None,
+        stop_requested: tokio::sync::Notify::new(),
+        stop_gate: tokio::sync::Notify::new(),
+        refuse_stop: false,
         served: Mutex::new(Vec::new()),
         cast: OnceLock::new(),
     }
@@ -513,10 +533,114 @@ async fn a_cast_channel_that_never_becomes_a_session_leaves_its_peer() {
 }
 
 #[tokio::test]
-async fn stale_warm_cannot_revoke_a_newer_relay() {
-    use peartube_native::external::http_client::{HttpFetchOptions, RequestBody, http_fetch_bytes};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+async fn late_stop_reply_cannot_retire_a_newer_play() {
+    for control in [false, true] {
+        for refuse in [false, true] {
+            for warming in [false, true] {
+                late_stop(control, refuse, warming).await;
+            }
+        }
+    }
+}
 
+async fn late_stop(control: bool, refuse: bool, warming: bool) {
+    let dir = tempfile::tempdir().expect("storage");
+    let mut receiver = tv(Site::Cast, None, None);
+    receiver.warm_gate = Some(tokio::sync::Notify::new());
+    receiver.refuse_stop = refuse;
+    let (node, cast) = setup(&dir, receiver).await;
+    run(Site::Attach, &node, &cast).await.expect("attach A");
+    let mut stop = Box::pin(async {
+        if control {
+            cast.cast_control(&json!({"action":"stop"})).await
+        } else {
+            cast.cast_stop(true).await
+        }
+    });
+    assert!(futures_util::poll!(&mut stop).is_pending());
+    tokio::time::timeout(Duration::from_secs(5), node.tv.stop_requested.notified())
+        .await
+        .expect("TV received Stop");
+    if warming {
+        let film = json!({"receiverId":"second","key":"film-key"});
+        let mut play = Box::pin(cast.cast_play(&film));
+        assert!(futures_util::poll!(&mut play).is_pending());
+        node.tv.stop_gate.notify_one();
+        assert_eq!(stop.await.is_err(), control && refuse);
+        node.tv.warm_gate.as_ref().expect("warm gate").notify_one();
+        play.await.expect("B plays after A's late Stop reply");
+        assert!(node.tv.loads.lock().expect("loads")[1].starts_with("peartube://watch"));
+    } else {
+        let source = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("source");
+        let url = format!("http://{}/film", source.local_addr().expect("address"));
+        cast.cast_play(&json!({"receiverId":"second","streamUrl":url}))
+            .await
+            .expect("play B");
+        node.tv.stop_gate.notify_one();
+        // Replacing A can close its channel before its Stop reply arrives.
+        let result = stop.await;
+        if !control {
+            result.expect("best effort Stop");
+        }
+        let relay =
+            node.tv.loads.lock().expect("loads")[1].replacen("192.168.1.25", "127.0.0.1", 1);
+        assert_playable(source, relay).await;
+    }
+    assert_eq!(cast.status()["session"]["receiverId"], "second");
+    assert_eq!(
+        node.tv.commands.lock().expect("commands").as_slice(),
+        &[1, 1, 2]
+    );
+    cast.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn dropped_tv_cannot_replace_a_warming_play() {
+    let dir = tempfile::tempdir().expect("storage");
+    let mut receiver = tv(Site::Cast, None, None);
+    receiver.warm_gate = Some(tokio::sync::Notify::new());
+    let (node, cast) = setup(&dir, receiver).await;
+    run(Site::Attach, &node, &cast).await.expect("attach A");
+    let film = json!({"receiverId":"second","key":"film-key"});
+    let mut play = Box::pin(cast.cast_play(&film));
+    assert!(futures_util::poll!(&mut play).is_pending());
+    let first = node.conns.lock().expect("conns")[0].clone();
+    first.close();
+    // The paused clock advances only after the close and queued recovery have run.
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    assert!(first.destroyed());
+    node.tv.warm_gate.as_ref().expect("gate").notify_one();
+    play.await.expect("A's recovery must not cancel B's Play");
+    assert_eq!(cast.status()["session"]["receiverId"], "second");
+    assert_eq!(
+        node.tv.commands.lock().expect("commands").as_slice(),
+        &[1, 2]
+    );
+    assert!(!node.tv.loads.lock().expect("loads")[1].is_empty());
+    cast.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn dropped_tv_recovers_unless_stopped() {
+    for stop in [false, true] {
+        let dir = tempfile::tempdir().expect("storage");
+        let (node, cast) = setup(&dir, tv(Site::Reattach, None, None)).await;
+        run(Site::Reattach, &node, &cast).await.expect("attach A");
+        if stop {
+            cast.cast_stop(false).await.expect("stop");
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert_eq!(cast.status()["session"].is_null(), stop);
+        assert_eq!(node.dials(), if stop { 1 } else { 2 });
+        assert_eq!(node.joined(), usize::from(!stop));
+        cast.close().await;
+    }
+}
+
+#[tokio::test]
+async fn stale_warm_cannot_revoke_a_newer_relay() {
     for stop in [true, false] {
         let dir = tempfile::tempdir().expect("storage");
         let mut receiver = tv(Site::Cast, None, None);
@@ -540,40 +664,43 @@ async fn stale_warm_cannot_revoke_a_newer_relay() {
             node.tv.loads.lock().expect("loads")[0].replacen("192.168.1.25", "127.0.0.1", 1);
         node.tv.warm_gate.as_ref().expect("gate").notify_one();
         let stale = older.await;
-        let server = tokio::spawn(async move {
-            let (mut client, _) = source.accept().await.expect("accept");
-            let mut request = [0; 4096];
-            assert!(client.read(&mut request).await.expect("request") > 0);
-            client
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfilm")
-                .await
-                .expect("response");
-        });
-        let reply = http_fetch_bytes(
-            &relay,
-            HttpFetchOptions {
-                method: hyper::Method::GET,
-                headers: Vec::new(),
-                body: RequestBody::None,
-                timeout_ms: 5000,
-                max_bytes: 1024,
-                allow_private: true,
-                allow_lan: false,
-            },
-        )
-        .await
-        .expect("fetch through relay");
-        server.abort();
-        assert_eq!(
-            reply.status, 200,
-            "stale warm revoked the newer relay (stop={stop})"
-        );
-        assert_eq!(reply.body, b"film");
+        assert_playable(source, relay).await;
         assert!(stale.is_err());
         assert_eq!(node.tv.commands.lock().expect("commands").as_slice(), &[1]);
         assert!(!cast.status()["session"].is_null());
         cast.close().await;
     }
+}
+
+async fn assert_playable(source: tokio::net::TcpListener, relay: String) {
+    use peartube_native::external::http_client::{HttpFetchOptions, RequestBody, http_fetch_bytes};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let server = tokio::spawn(async move {
+        let (mut client, _) = source.accept().await.expect("accept");
+        let mut request = [0; 4096];
+        assert!(client.read(&mut request).await.expect("request") > 0);
+        client
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfilm")
+            .await
+            .expect("response");
+    });
+    let reply = http_fetch_bytes(
+        &relay,
+        HttpFetchOptions {
+            method: hyper::Method::GET,
+            headers: Vec::new(),
+            body: RequestBody::None,
+            timeout_ms: 5000,
+            max_bytes: 1024,
+            allow_private: true,
+            allow_lan: false,
+        },
+    )
+    .await
+    .expect("fetch through relay");
+    server.abort();
+    assert_eq!(reply.status, 200, "newer relay revoked");
+    assert_eq!(reply.body, b"film");
 }
 
 /// Runs one stop row; returns what is wrong with it, if anything.

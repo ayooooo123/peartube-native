@@ -108,6 +108,12 @@ A `stop` resets the receiver's state as
 `updateState(idleCastState())` does, spreading the idle fields over the old state (the player's
 `videoDecoder` and `droppedFrames` survive it). When the channel closes under the active session,
 the controller leaves that session's join and re-attaches to the TV on the link that is left.
+Recovery keeps the dropped session's attempt. If Play or Stop has already replaced it, the
+controller skips the old TV's status request. The app can still request that status during
+warm-up, but the newer Play wins on both sides.
+App #919 `155523e95` (2026-12-19): `tests/cast_peer_release.rs` delays both kinds of Stop
+reply until the next film is warming or playing. A refusal or a successful reply leaves the
+new film alone. For a live relay the test reads the film bytes through the replacement URL.
 
 Pairing: by a `peartube://receiver/<64-hex key>?token=…` link (the token is trusted as given), or
 by the 64-hex key plus the code. A discovered receiver contributes its LAN address, display name
