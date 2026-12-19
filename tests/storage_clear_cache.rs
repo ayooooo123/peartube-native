@@ -1862,6 +1862,117 @@ async fn remove_saved_media_owned_only_copy() {
     removal_row(4).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remove_saved_media_legacy_slot_repin_and_replay_from_peer() {
+    use http_body_util::{BodyExt, Empty};
+    use hyper_util::{client::legacy::Client, rt::TokioExecutor};
+    let root = tempfile::tempdir().unwrap();
+    let node = removal_node(&root.path().join("node")).await;
+    node.ensure_blob_server().await.unwrap();
+    let slot = node
+        .store()
+        .get(StoreGetOptions::name("blobs"))
+        .await
+        .unwrap();
+    let key = *slot.key();
+    let bytes = payload_block(13, 3 * 65536);
+    let retained = payload_block(28, 2 * BLOCK);
+    let mut films = Vec::new();
+    for (id, data, bs) in [
+        ("imdb:tt0088763", &bytes, 65536),
+        ("imdb:tt0133093", &retained, BLOCK),
+    ] {
+        let span = hyperblobs::Blobs::new(slot.core().clone(), bs)
+            .put(data)
+            .await
+            .unwrap();
+        films.push(
+            node.publish_channel(
+                json!({
+                    "type":"announce","id":id,"title":id,"size":data.len(),
+                    "sha256":hex_encode(&Sha256::digest(data)),"blobs":hex_encode(&key),
+                    "blob":{"blockOffset":span.block_offset,"blockLength":span.block_length,
+                    "byteOffset":span.byte_offset,"byteLength":span.byte_length}
+                }),
+                None,
+            )
+            .await
+            .unwrap(),
+        );
+    }
+    let [a, b]: [_; 2] = films.try_into().unwrap();
+    let peer = Corestore::open(&root.path().join("peer")).unwrap();
+    let pipe = link(node.store(), &peer);
+    let copy = peer.get(StoreGetOptions::key(key)).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        copy.update(Some(Duration::from_secs(5))).await.unwrap();
+        copy.download(0, Some(3), true).await.unwrap();
+    })
+    .await
+    .unwrap();
+    assert_eq!(copy.count_local(0, 3), 3);
+    unlink(pipe);
+    let play = |url: String| async move {
+        let client = Client::builder(TokioExecutor::new()).build_http::<Empty<bytes::Bytes>>();
+        let response = client.get(url.parse().unwrap()).await.unwrap();
+        assert!(response.status().is_success());
+        response.into_body().collect().await.unwrap().to_bytes()
+    };
+    node.remove_saved_media(vec![a.key.clone()]).await.unwrap();
+    assert_eq!(slot.count_local(0, 3), 0);
+    assert_eq!(node.held_bytes(&a.announce).await, 0);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), play(b.stream_url.clone()))
+            .await
+            .unwrap()
+            .as_ref(),
+        retained.as_slice()
+    );
+    node.pin(&a.key, true).await.unwrap();
+    assert_eq!(
+        node.held_bytes(&a.announce).await,
+        0,
+        "pin intent is not local media"
+    );
+    let lookup = tokio::time::timeout(Duration::from_secs(2), async {
+        while !node.net().lookup_topics().contains(&key) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(
+        lookup.is_ok() && !node.net().content_topics().contains(&key),
+        "pin looks up the missing span instead of offering the slot"
+    );
+    let pipe = link(node.store(), &peer);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while slot.count_local(0, 3) != 3 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("pin downloads without playback");
+    unlink(pipe);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), play(a.stream_url.clone()))
+            .await
+            .unwrap()
+            .as_ref(),
+        bytes.as_slice()
+    );
+    node.remove_saved_media(vec![a.key.clone()]).await.unwrap();
+    assert_eq!(slot.count_local(0, 3), 0);
+    let pipe = link(node.store(), &peer);
+    let actual = tokio::time::timeout(Duration::from_secs(10), play(a.stream_url))
+        .await
+        .expect("replay without a pin");
+    assert_eq!(actual.as_ref(), bytes.as_slice());
+    assert_eq!(slot.count_local(3, 5), 2, "retained span survives replay");
+    unlink(pipe);
+    node.close().await.unwrap();
+    peer.close().await;
+}
+
 async fn publish_film(
     node: &peartube_native::node::core::CoreNode,
     index: u8,

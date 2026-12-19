@@ -2950,7 +2950,7 @@ impl super::network::ContentIndex for BlobIndex {
         };
         let mut out = Vec::new();
         for key in blobs.slot_keys() {
-            if blobs.local_blocks(&key) > 0 {
+            if blobs.complete_slot(&key) {
                 out.push(key);
             }
         }

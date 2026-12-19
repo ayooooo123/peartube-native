@@ -883,6 +883,14 @@ where
         self.inner.slots.iter().map(|s| s.key).collect()
     }
 
+    pub(super) fn complete_slot(&self, key: &[u8; 32]) -> bool {
+        self.inner.slot_set.contains(key)
+            && self.open_core(key).is_some_and(|core| {
+                let len = core.length();
+                len > 0 && core.count_local(0, len) == len
+            })
+    }
+
     pub fn is_owned_blob(&self, key: &[u8; 32]) -> bool {
         self.inner.slot_set.contains(key) || lock(&self.inner.ledger).owned.contains_key(key)
     }
@@ -991,9 +999,6 @@ where
             .entry(*core.key())
             .or_insert(0) += 1;
         cleared?;
-        if core.count_local(0, core.length()) == 0 {
-            self.inner.swarm.stop_announcing(*core.key());
-        }
         self.inner.host.update();
         Ok(())
     }
@@ -1077,7 +1082,7 @@ where
         }
         session.clear(start, end).await?;
         let key = *session.key();
-        if !self.is_owned_blob(&key) {
+        if self.owned(&key).is_none() {
             self.inner.swarm.stop_announcing(key);
         }
         let counted = lock(&self.inner.block_counts).contains_key(&key);
@@ -1366,7 +1371,7 @@ where
             let Some(blob_key) = parse_hex32(&record.blobs) else {
                 continue;
             };
-            if self.is_owned_blob(&blob_key) {
+            if self.owned(&blob_key).is_some() {
                 continue;
             }
             let blobs = self.clone();
@@ -1392,9 +1397,6 @@ where
         let Some(end) = start.checked_add(len) else {
             return true;
         };
-        let owned = self.is_owned_blob(&blob_key);
-        let holds = self.holds_all(&blob_key);
-        self.inner.swarm.want(blob_key, owned, holds);
         let Ok(core) = self.blob_core(&blob_key).await else {
             return false;
         };
@@ -1404,6 +1406,7 @@ where
         if core.length() >= end && core.count_local(start, end) >= len {
             return true;
         }
+        self.inner.swarm.want(blob_key, false, false);
         if core.core().peer_count() == 0 {
             let ch = (!record.channel.is_empty()).then_some(record.channel.as_str());
             self.inner.swarm.refresh_overlay(ch);
@@ -1499,7 +1502,7 @@ where
                 status: 404,
             });
         };
-        if !self.is_owned_blob(&blob_key) && !self.is_pinned_key(key) {
+        if self.owned(&blob_key).is_none() && !self.is_pinned_key(key) {
             let open = self.open_core(&blob_key);
             let have = self.entry_cached_bytes(open.as_ref(), &entry).await;
             let need = entry.size.saturating_sub(have);
@@ -4360,7 +4363,7 @@ where
         }
         self.append_op(&op).await?;
         let blobs = parse_hex32(&op.blobs).unwrap_or_default();
-        if self.is_owned_blob(&blobs) {
+        if self.owned(&blobs).is_some() || self.complete_slot(&blobs) {
             self.inner.swarm.announce(blobs);
         }
         Ok(self.published(op))
@@ -4463,9 +4466,10 @@ where
                 continue;
             }
             self.append_op(&announce).await?;
-            self.inner
-                .swarm
-                .announce(parse_hex32(&announce.blobs).unwrap_or_default());
+            let key = parse_hex32(&announce.blobs).unwrap_or_default();
+            if !self.inner.slot_set.contains(&key) || self.complete_slot(&key) {
+                self.inner.swarm.announce(key);
+            }
             existing.insert(slice);
             backfilled += 1;
         }
@@ -4540,7 +4544,7 @@ where
                 }
                 continue;
             };
-            if !slot_has_blocks(&slot, &announce).await {
+            if !slot_has_blocks(&slot, &announce) {
                 continue;
             }
             let old_tag = format!("{}:{}", announce.blobs, announce.blob.block_offset);
@@ -4620,7 +4624,7 @@ where
             else {
                 continue;
             };
-            if !slot_has_blocks(&slot, &sample).await {
+            if !slot_has_blocks(&slot, &sample) {
                 continue;
             }
             let hash_key = format!("{}:{}", group.sha256, group.size);
@@ -4722,10 +4726,13 @@ where
         if entry.blob.block_length == 0 && entry.blob.byte_length == 0 {
             return Ok(());
         }
-        let owned = self.is_owned_blob(&key);
+        let owned = self.owned(&key).is_some();
         let holds_all = self.holds_all(&key);
-        self.inner.swarm.want(key, owned, holds_all);
         let core = self.blob_core(&key).await?;
+        if self.inner.slot_set.contains(&key) && slot_has_blocks(&core, entry) {
+            return Ok(());
+        }
+        self.inner.swarm.want(key, owned, holds_all);
         if !owned && !holds_all && core.core().peer_count() == 0 {
             self.inner.swarm.refresh_overlay(None);
         }
@@ -5042,13 +5049,15 @@ where
         if encrypted && encryption_key.is_none() {
             return None;
         }
-        let owned = self.is_owned_blob(&key);
+        let slot = self.inner.slot_set.contains(&key);
+        let owned = self.owned(&key).is_some();
         let holds_all = self.holds_all(&key);
-        self.inner.swarm.want(key, owned, holds_all);
+        if !slot {
+            self.inner.swarm.want(key, owned, holds_all);
+        }
         self.inner
             .last_http_view_at
             .store(self.inner.host.now_ms(), Ordering::Relaxed);
-        let owned = self.is_owned_blob(&key);
         if !owned {
             // `blob_core` keeps the counter, ledger and ceiling side effects; the response gets
             // its own session so the request can close it independently.
@@ -5064,15 +5073,20 @@ where
                                     && core.count_local(b.block_offset, end) >= b.block_length
                             })
                 });
+            // A slot's key covers several films. A missing span requires a lookup even
+            // when this device owns the writer key and stores the adjacent film.
+            if slot && !blob_local {
+                self.inner.swarm.want(key, false, false);
+            }
             if !blob_local && core.core().peer_count() == 0 {
                 self.inner.swarm.refresh_overlay(None);
             }
-            let serve_key = if !blob_local && encryption_key.is_none() {
+            let serve_key = if !slot && !blob_local && encryption_key.is_none() {
                 self.pick_copy(key).await.unwrap_or(key)
             } else {
                 key
             };
-            let session = self.open_key(serve_key, false).await.ok()?;
+            let session = self.open_key(serve_key, slot && blob_local).await.ok()?;
             return Some(Resolved { session });
         }
         // The HTTP session lingers for 30 s so a seeking player does not reopen the core per range.
@@ -5254,15 +5268,15 @@ fn write_private_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result
     std::fs::rename(&tmp, path)
 }
 
-async fn slot_has_blocks(slot: &Session, entry: &Announce) -> bool {
+fn slot_has_blocks(slot: &Session, entry: &Announce) -> bool {
     if entry.blob.block_length == 0 {
         return entry.blob.byte_length == 0;
     }
-    let end = entry.blob.block_offset + entry.blob.block_length;
-    if slot.length() < end {
+    let start = entry.blob.block_offset;
+    let Some(end) = start.checked_add(entry.blob.block_length) else {
         return false;
-    }
-    (entry.blob.block_offset..end).all(|index| slot.has(index))
+    };
+    end <= slot.length() && slot.count_local(start, end) == entry.blob.block_length
 }
 
 /// The running SHA-256 state a job carries (`hashState` base64, `hashBytes`), or nothing when the job has none.
