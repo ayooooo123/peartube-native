@@ -94,7 +94,8 @@ impl ReceiverIdentity {
     /// Reads `receiver.json`, creating it when absent or invalid, and syncing a changed name —
     /// exactly what `createReceiver` does before it serves anything.
     pub fn load_or_create(dir: &Path, name: &str) -> Result<Self, PairingError> {
-        fs::create_dir_all(dir)?;
+        crate::storage_format::open_storage_folder(dir, || Ok(()))
+            .map_err(PairingError::Identity)?;
         fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
         let file = Self::file(dir);
         let existing = match crate::external::store::load_json_state(

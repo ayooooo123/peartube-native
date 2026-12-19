@@ -1361,10 +1361,16 @@ impl<N: crate::node::Node> crate::node::api::CastFactory<N> for Unconfigured {
     ) -> Result<Arc<dyn crate::node::api::Cast>, String> {
         Err("Cast adapters are not configured".into())
     }
-    async fn peer_storage(&self, candidate: Option<&str>, fallback: &str) -> String {
-        candidate.unwrap_or(fallback).to_owned()
+    async fn peer_storage(
+        &self,
+        candidate: Option<&str>,
+        fallback: &str,
+    ) -> Result<String, String> {
+        Ok(candidate.unwrap_or(fallback).to_owned())
     }
-    fn reclaim(&self, _storage: &str) {}
+    fn open_storage(&self, _storage: &str) -> Result<(), String> {
+        Ok(())
+    }
     fn receiver_key_pair(&self, _storage: &str) -> Option<Value> {
         None
     }

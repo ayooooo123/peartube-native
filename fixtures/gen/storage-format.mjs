@@ -1,11 +1,13 @@
 // Generates storage-format-reference.json: the app's own storage-folder table (test/fixtures/storage-format.json),
-// written out only after the app's src/node/identity.js opens every case as the table says.
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+// written out only after the app's src/node/identity.js opens every case as the table says. The `preOpen` rows need the
+// app's production worklet: the app's test/storage-format.test.js passes them, and they are carried here as written.
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { APP, load, outFile } from './app.mjs'
 
 const { createIdentity } = await load('src/node/identity.js')
+const { decryptVaultPayload } = await load('src/vault.js')
 const table = JSON.parse(readFileSync(join(APP, 'test/fixtures/storage-format.json'), 'utf8'))
 const HEX64 = /^[0-9a-f]{64}$/
 
@@ -23,10 +25,13 @@ const readJson = (dir, name) =>
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b)
 
 // What the app did with one case, or why it does not match the table.
-function mismatch (c) {
+async function mismatch (c) {
   const dir = mkdtempSync(join(tmpdir(), 'peartube-storage-format-'))
   try {
-    for (const [name, text] of Object.entries(c.files)) writeFileSync(join(dir, name), text, { mode: 0o600 })
+    for (const [name, text] of Object.entries(c.files)) {
+      mkdirSync(dirname(join(dir, name)), { recursive: true })
+      writeFileSync(join(dir, name), text, { mode: 0o600 })
+    }
     const before = snapshot(dir)
     const { expect } = c
     let id
@@ -45,6 +50,7 @@ function mismatch (c) {
       if (Object.keys(c.files).some((name) => after[name] !== before[name])) return 'a given file changed'
     } else {
       const vault = id.ensureVaultPersisted()
+      if (c.accessKey) await id.addAccessKey(c.accessKey)
       id.saveIdentity()
       const saved = readJson(dir, 'identity.json')
       const minted = expect.channelKey === 'minted'
@@ -52,6 +58,11 @@ function mismatch (c) {
       if (minted && !HEX64.test(saved.masterSeed)) return 'no minted seed'
       const identity = minted ? { ...expect.identity, masterSeed: saved.masterSeed } : expect.identity
       if (!same(saved, identity)) return `identity.json is ${JSON.stringify(saved)}`
+      if (expect.vaultPayload) {
+        const { nonce, ct } = readJson(dir, 'vault.enc')
+        const payload = decryptVaultPayload(nonce, ct, Buffer.from(c.vaultKey, 'hex'))
+        if (!same(payload, expect.vaultPayload)) return `the vault payload is ${JSON.stringify(payload)}`
+      }
     }
     if (!same(readJson(dir, table.markerFile), { format: expect.format })) return 'another marker'
     return null
@@ -60,7 +71,11 @@ function mismatch (c) {
   }
 }
 
-const failed = table.cases.map((c) => [c.name, mismatch(c)]).filter(([, why]) => why)
+const failed = []
+for (const c of table.cases) {
+  const why = await mismatch(c)
+  if (why) failed.push([c.name, why])
+}
 for (const [name, why] of failed) console.error(`app does not match "${name}": ${why}`)
 if (failed.length) process.exit(1)
 

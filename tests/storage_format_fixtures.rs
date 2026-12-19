@@ -1,13 +1,17 @@
 //! Every storage-folder case in `fixtures/storage-format-reference.json` (the app's own
 //! `test/fixtures/storage-format.json`, which the app's JS engine passes) must open, stay locked or
-//! be refused here exactly as the table says, with the same error code.
+//! be refused here exactly as the table says, with the same error code. Each `preOpen` row runs one
+//! way the app opens its folders through the app loop, refused before any pre-open step writes.
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::future::Future;
 use std::path::Path;
+use std::pin::Pin;
 
+use peartube_native::app::{AppHost, NativeApp, ReceiverStartRequest, StartRequest};
 use peartube_native::identity::{Channel, Identity, IdentityContext};
+use peartube_native::vault::decrypt_vault_payload;
 use serde_json::{Value, json};
 
 const FIXTURES: &str = include_str!("../fixtures/storage-format-reference.json");
@@ -40,26 +44,62 @@ impl Channel for NoChannel {
     fn update(&mut self) {}
 }
 
-/// Every file in the folder, by relative path, with its bytes.
+/// Every file and folder in the folder, by relative path: each file's bytes and each folder's
+/// mtime, which moves when an entry is created and removed again (a probe), so a refused folder
+/// shows that nothing wrote there at all.
 fn snapshot(dir: &Path) -> BTreeMap<String, Vec<u8>> {
     fn walk(dir: &Path, base: &Path, out: &mut BTreeMap<String, Vec<u8>>) {
+        let name = |path: &Path| {
+            path.strip_prefix(base)
+                .expect("relative")
+                .display()
+                .to_string()
+        };
+        let modified = fs::metadata(dir)
+            .and_then(|stat| stat.modified())
+            .expect("folder mtime");
+        out.insert(
+            format!("{}/", name(dir)),
+            format!("{modified:?}").into_bytes(),
+        );
         for entry in fs::read_dir(dir).expect("read dir") {
             let path = entry.expect("entry").path();
             if path.is_dir() {
                 walk(&path, base, out);
             } else {
-                let name = path
-                    .strip_prefix(base)
-                    .expect("relative")
-                    .display()
-                    .to_string();
-                out.insert(name, fs::read(&path).expect("read file"));
+                out.insert(name(&path), fs::read(&path).expect("read file"));
             }
         }
     }
     let mut out = BTreeMap::new();
-    walk(dir, dir, &mut out);
+    if dir.exists() {
+        walk(dir, dir, &mut out);
+    }
     out
+}
+
+/// Writes each `files` entry under `dir`, creating its parent folders.
+fn write_files(dir: &Path, files: &Value) {
+    for (file, text) in files.as_object().expect("files") {
+        let path = dir.join(file);
+        fs::create_dir_all(path.parent().expect("parent")).expect("create parent");
+        fs::write(path, text.as_str().expect("file text")).expect("write file");
+    }
+}
+
+fn key32(hex: &str) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    for (i, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).expect("hex key");
+    }
+    out
+}
+
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime")
 }
 
 fn read_json(dir: &Path, name: &str) -> Option<Value> {
@@ -76,9 +116,7 @@ fn open_case(table: &Value, case: &Value) {
     let name = case["name"].as_str().expect("name");
     let expect = &case["expect"];
     let dir = tempfile::tempdir().expect("tempdir");
-    for (file, text) in case["files"].as_object().expect("files") {
-        fs::write(dir.path().join(file), text.as_str().expect("file text")).expect("write file");
-    }
+    write_files(dir.path(), &case["files"]);
     let before = snapshot(dir.path());
     let opened = Identity::new(IdentityContext {
         storage: dir.path().to_path_buf(),
@@ -129,6 +167,11 @@ fn open_case(table: &Value, case: &Value) {
             .expect("persisted")
             .channel_key
             .clone();
+        if !case["accessKey"].is_null() {
+            runtime()
+                .block_on(identity.add_access_key(&case["accessKey"]))
+                .expect("access key");
+        }
         identity.save_identity().expect("save");
         let saved = read_json(dir.path(), "identity.json").expect("identity.json");
         let mut want = expect["identity"].clone();
@@ -145,6 +188,19 @@ fn open_case(table: &Value, case: &Value) {
             );
         }
         assert_eq!(saved, want, "{name}: identity.json");
+        if !expect["vaultPayload"].is_null() {
+            let envelope = read_json(dir.path(), "vault.enc").expect("vault.enc");
+            let key = key32(case["vaultKey"].as_str().expect("vaultKey"));
+            assert_eq!(
+                decrypt_vault_payload(
+                    envelope["nonce"].as_str().expect("nonce"),
+                    envelope["ct"].as_str().expect("ct"),
+                    &key
+                ),
+                Some(expect["vaultPayload"].clone()),
+                "{name}: the re-sealed payload keeps the fields this engine does not read"
+            );
+        }
     }
     let marker = table["markerFile"].as_str().expect("markerFile");
     assert_eq!(
@@ -162,5 +218,87 @@ fn every_storage_folder_case_matches_the_app() {
     assert!(!cases.is_empty());
     for case in cases {
         open_case(&table, case);
+    }
+}
+
+type Task = Box<
+    dyn for<'a> FnOnce(
+            &'a mut NativeApp,
+        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>
+        + Send,
+>;
+
+/// One `preOpen` row, as the app's `test/storage-format.test.js` runs it through its worklet.
+fn open_before(row: &Value) {
+    let name = row["name"].as_str().expect("name");
+    let expect = &row["expect"];
+    let root = tempfile::tempdir().expect("tempdir");
+    write_files(root.path(), &row["files"]);
+    let unchanged: Vec<&str> = expect["unchanged"]
+        .as_array()
+        .expect("unchanged")
+        .iter()
+        .map(|rel| rel.as_str().expect("folder"))
+        .collect();
+    let snapshots = || -> Vec<_> {
+        unchanged
+            .iter()
+            .map(|rel| snapshot(&root.path().join(rel)))
+            .collect()
+    };
+    let before = snapshots();
+    let path = |rel: &str| root.path().join(rel).display().to_string();
+    let settings = json!({ "join": false, "lan": false, "bootstrap": [] });
+    let (cast_storage, task): (Option<String>, Task) = match row["entry"].as_str() {
+        Some("start") => {
+            let request: StartRequest = serde_json::from_value(json!({
+                "trackersDir": path("trackers"),
+                "defaultFolder": "channels-v2",
+                "storageDir": path("node"),
+                "settings": settings,
+            }))
+            .expect("start request");
+            (
+                None,
+                Box::new(move |app| Box::pin(async move { app.start(request).await.map(drop) })),
+            )
+        }
+        Some("receiver") => {
+            let request: ReceiverStartRequest = serde_json::from_value(json!({
+                "name": "Storage format TV",
+                "settings": settings,
+                "peerStorage": row["peerStorage"].as_str().map(path),
+            }))
+            .expect("receiverStart request");
+            (
+                Some(path("cast")),
+                Box::new(move |app| {
+                    Box::pin(async move { app.receiver_start(request).await.map(drop) })
+                }),
+            )
+        }
+        entry => panic!("{name}: no entry {entry:?}"),
+    };
+    let host = AppHost::spawn(cast_storage).expect("spawn");
+    let refused = runtime().block_on(host.call(task));
+    host.shutdown();
+    let code = expect["error"].as_str().expect("error");
+    let error = refused.expect_err(&format!(
+        "{name}: opened a folder it must refuse with {code}"
+    ));
+    assert!(error.starts_with(&format!("{code}: ")), "{name}: {error}");
+    assert!(
+        snapshots() == before,
+        "{name}: every refused folder keeps every byte and gains no file or folder"
+    );
+}
+
+#[test]
+fn every_way_into_a_folder_refuses_a_newer_one_before_it_writes() {
+    let table: Value = serde_json::from_str(FIXTURES).expect("storage-format-reference.json");
+    let rows = table["preOpen"].as_array().expect("preOpen");
+    assert!(!rows.is_empty());
+    for row in rows {
+        open_before(row);
     }
 }

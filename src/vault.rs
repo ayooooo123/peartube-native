@@ -8,7 +8,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use xsalsa20poly1305::aead::{Aead, KeyInit};
 use xsalsa20poly1305::{Nonce, XSalsa20Poly1305};
@@ -17,6 +17,7 @@ use zeroize::Zeroize;
 use crate::app_settings::{js_number, js_string_or_empty};
 use crate::mnemonic::{seal_for_public_key, unseal_with_keypair};
 use crate::protocol::{clean_text, hex_decode, hex_encode, is_hex64, is_hex144};
+use crate::storage_format::{VAULT_PAYLOAD_FIELDS, unknown_fields};
 
 pub const VAULT_VERSION: u32 = 1;
 pub const DEFAULT_PBKDF2_ITERATIONS: u32 = 600_000;
@@ -223,6 +224,18 @@ pub fn encrypt_vault_payload(
         .map_err(|_| VaultError::new("Failed to encrypt vault payload"))?;
     msg.zeroize();
     Ok((hex_encode(&nonce_bytes), hex_encode(&boxed)))
+}
+
+/// `{ ...payload, ...payloadExtras }`: the payload with the fields a newer engine sealed in it.
+fn with_extras<'a>(payload: &'a Value, extras: &Map<String, Value>) -> std::borrow::Cow<'a, Value> {
+    match payload {
+        Value::Object(map) if !extras.is_empty() => {
+            let mut sealed = map.clone();
+            sealed.extend(extras.clone());
+            std::borrow::Cow::Owned(Value::Object(sealed))
+        }
+        _ => std::borrow::Cow::Borrowed(payload),
+    }
 }
 
 /// `decryptVaultPayload`.
@@ -618,6 +631,9 @@ pub struct VaultManager {
     pending_file: PathBuf,
     envelope: Option<VaultEnvelope>,
     vmk: Option<[u8; 32]>,
+    /// The unlocked payload's fields this engine does not read (a newer engine's), sealed again
+    /// with every save.
+    payload_extras: Map<String, Value>,
 }
 
 impl Drop for VaultManager {
@@ -636,6 +652,7 @@ impl VaultManager {
             pending_file: storage.join("sealed-pending.ndjson"),
             envelope: None,
             vmk: None,
+            payload_extras: Map::new(),
         };
         mgr.load_envelope();
         mgr
@@ -748,7 +765,8 @@ impl VaultManager {
                 .ok_or_else(|| VaultError::new("Vault master key must be 64 hex characters"))?
         };
         let result = (|| {
-            let (nonce, ct) = encrypt_vault_payload(payload, &key_buf, None)?;
+            let (nonce, ct) =
+                encrypt_vault_payload(&with_extras(payload, &self.payload_extras), &key_buf, None)?;
             let slots = match slot {
                 Some(s) => vec![build_slot_record(&key_buf, s)?],
                 None => Vec::new(),
@@ -787,6 +805,7 @@ impl VaultManager {
             if let Some(payload) = decrypt_vault_payload(&env.nonce, &env.ct, &direct_buf) {
                 self.set_vmk(direct_buf);
                 direct_buf.zeroize();
+                self.payload_extras = unknown_fields(&payload, &VAULT_PAYLOAD_FIELDS);
                 return Ok(payload);
             }
             direct_buf.zeroize();
@@ -806,6 +825,7 @@ impl VaultManager {
             if let Some(payload) = decrypt_vault_payload(&env.nonce, &env.ct, &candidate) {
                 self.set_vmk(candidate);
                 candidate.zeroize();
+                self.payload_extras = unknown_fields(&payload, &VAULT_PAYLOAD_FIELDS);
                 return Ok(payload);
             }
             candidate.zeroize();
@@ -823,7 +843,8 @@ impl VaultManager {
         let (Some(mut next), Some(vmk)) = (self.envelope.clone(), self.vmk) else {
             return Err(VaultError::new("Vault is locked"));
         };
-        let (nonce, ct) = encrypt_vault_payload(payload, &vmk, None)?;
+        let (nonce, ct) =
+            encrypt_vault_payload(&with_extras(payload, &self.payload_extras), &vmk, None)?;
         if let Some(patch) = meta_patch {
             next.channel_key = patch.channel_key;
             next.owner_public_key = patch.owner_public_key;
@@ -877,6 +898,7 @@ impl VaultManager {
         if let Some(mut vmk) = self.vmk.take() {
             vmk.zeroize();
         }
+        self.payload_extras.clear();
         self.status()
     }
 

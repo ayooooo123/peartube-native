@@ -131,9 +131,8 @@ impl Relay {
             env.get("PEARTUBE_STORAGE")
                 .map_or("./peartube-data", String::as_str),
         );
-        create_private_dir(&storage).map_err(|e| format!("storage {}: {e}", storage.display()))?;
         // A folder a newer engine wrote stops the relay before it writes settings or keys there.
-        crate::storage_format::assert_storage_format(&storage).map_err(|e| e.to_string())?;
+        crate::storage_format::open_storage_folder(&storage, || Ok(()))?;
         let settings = Settings::new(&storage, env.clone());
         let cinemeta = text(&settings.get("cinemetaUrl"));
         let channel = text(&settings.get("channel"));
@@ -2517,15 +2516,6 @@ fn strings(value: &Value) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
-}
-
-/// `mkdirSync(storage, { recursive: true, mode: 0o700 })`: the mode applies to what it creates.
-fn create_private_dir(dir: &Path) -> std::io::Result<()> {
-    let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder.create(dir)
 }
 
 /// `readRelayJson`: a relay state file through the durable quarantine. A corrupt file is moved

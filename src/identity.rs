@@ -555,13 +555,7 @@ impl<C: Channel> Identity<C> {
                 vault_mgr.vault_file().display()
             )));
         }
-        let extra_fields: Map<String, Value> = saved
-            .as_object()
-            .into_iter()
-            .flatten()
-            .filter(|(key, _)| !IDENTITY_FIELDS.contains(&key.as_str()))
-            .map(|(key, value)| (key.clone(), value.clone()))
-            .collect();
+        let extra_fields = crate::storage_format::unknown_fields(&saved, &IDENTITY_FIELDS);
 
         let mut access_keys = Map::new();
         let vault_meta = vault_mgr.metadata();

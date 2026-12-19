@@ -1024,7 +1024,9 @@ impl Receiver {
         let identity = ReceiverIdentity::load_or_create(&options.storage, &options.name)
             .map_err(|error| CastError::bad_request(error.to_string()))?;
         let peer_root =
-            disk::resolve_peer_storage(options.peer_storage.as_deref(), &options.storage).await;
+            disk::resolve_peer_storage(options.peer_storage.as_deref(), &options.storage)
+                .await
+                .map_err(CastError::bad_request)?;
         let public_key = peer.peer_key();
         peer.join_lan_topic("cast", cast_lan_topic());
         let inner = Arc::new(Inner {

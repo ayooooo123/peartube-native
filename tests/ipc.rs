@@ -654,12 +654,18 @@ mod fake {
                 on_change: options.on_change,
             }))
         }
-        async fn peer_storage(&self, candidate: Option<&str>, fallback: &str) -> String {
-            candidate
+        async fn peer_storage(
+            &self,
+            candidate: Option<&str>,
+            fallback: &str,
+        ) -> Result<String, String> {
+            Ok(candidate
                 .map(str::to_owned)
-                .unwrap_or_else(|| format!("{fallback}/peer"))
+                .unwrap_or_else(|| format!("{fallback}/peer")))
         }
-        fn reclaim(&self, _storage: &str) {}
+        fn open_storage(&self, _storage: &str) -> Result<(), String> {
+            Ok(())
+        }
         fn receiver_key_pair(&self, _storage: &str) -> Option<Value> {
             None
         }

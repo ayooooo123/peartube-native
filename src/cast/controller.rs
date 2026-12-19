@@ -1004,8 +1004,9 @@ pub struct CastController {
 
 impl CastController {
     pub async fn start(options: ControllerOptions) -> Result<Self, CastError> {
-        if let Err(error) = std::fs::create_dir_all(&options.storage) {
-            return Err(CastError::new(error.to_string(), 500));
+        if let Err(error) = crate::storage_format::open_storage_folder(&options.storage, || Ok(()))
+        {
+            return Err(CastError::new(error, 500));
         }
         #[cfg(unix)]
         {
