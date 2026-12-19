@@ -416,3 +416,7 @@ start, the fallback folder when the drive is offline: it names no other folder.
   `src/node/pairing.js`), and a cast that leaves the receiver's peer on every failed or cancelled open, with one
   `cast:<n>` owner per channel (`e4266968c`, `src/cast.js`, `src/node/peer-refs.js`); `b516a03d2` changes a test only.
   The port has all three. `check.mjs` at `b516a03d2`: 15 of 15 match.
+- 2026-12-19: `JS_REF` is app `1bec41660` (app PR #919 head). Its contract changes after `b516a03d2`: a recovery
+  that counts only a path that is not found as missing, so an IO error keeps the note (`4764b3918`,
+  `src/providers/soulseek.js`), and a stop during any wait of a cast open that keeps the TV from getting a command
+  (`1bec41660`, `src/cast.js`). The port has both. `check.mjs` at `1bec41660`: 15 of 15 match.
