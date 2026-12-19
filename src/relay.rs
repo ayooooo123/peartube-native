@@ -75,7 +75,7 @@ struct Open {
 struct AutoMirrorSlot {
     handle: Option<tokio::task::JoinHandle<()>>,
     running: bool,
-    again: bool,
+    queued_resume: Option<bool>,
 }
 
 type AutoMirror = Arc<Mutex<AutoMirrorSlot>>;
@@ -424,7 +424,9 @@ impl Relay {
                                     spec.as_deref().and_then(meta_key_of).as_ref()
                                         == Some(&saved.key)
                                 };
-                                let followed = if names(&change.added) {
+                                let followed = if names(&change.added)
+                                    && list.iter().any(|source| source.key == saved.key)
+                                {
                                     Some(true)
                                 } else if names(&change.removed) {
                                     Some(false)
@@ -1068,7 +1070,8 @@ impl Relay {
             }
         });
         let auto_mirror = AutoMirror::default();
-        self.trigger_auto_mirror_metadata(&node, &auto_mirror).await;
+        self.trigger_auto_mirror_metadata(&node, &auto_mirror, false)
+            .await;
         *open = Some(Open {
             node,
             acquirer,
@@ -1722,36 +1725,45 @@ impl Relay {
         if has(&["autoMirrorMetadata", "p2pOnlyMetadata"])
             && js_truthy(&self.cfg("autoMirrorMetadata").await)
         {
-            self.trigger_auto_mirror_metadata(node, auto_mirror).await;
+            self.trigger_auto_mirror_metadata(node, auto_mirror, false)
+                .await;
         }
         Ok(())
     }
 
     /// Opens the relay's own metadata channel and, when the auto-mirror is on, mirrors into it.
     /// A trigger during a run runs once more after it.
-    async fn trigger_auto_mirror_metadata(&self, node: &Arc<CoreNode>, slot: &AutoMirror) {
+    async fn trigger_auto_mirror_metadata(
+        &self,
+        node: &Arc<CoreNode>,
+        slot: &AutoMirror,
+        mut resume: bool,
+    ) {
         if self.running().is_err() {
             return;
         }
         let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
         if guard.running {
-            guard.again = true;
+            guard.queued_resume = Some(resume);
             return;
         }
         guard.running = true;
         let (relay, node, task_slot) = (self.clone(), node.clone(), slot.clone());
         guard.handle = Some(tokio::spawn(async move {
             loop {
-                if let Err(error) = run_auto_mirror_metadata(&relay, &node).await {
+                if let Err(error) = run_auto_mirror_metadata(&relay, &node, resume).await {
                     log("auto-mirror metadata failed", json!({ "error": error }));
                 }
                 let mut slot = task_slot.lock().unwrap_or_else(|e| e.into_inner());
-                if !slot.again || relay.running().is_err() {
+                let Some(next) = slot
+                    .queued_resume
+                    .take()
+                    .filter(|_| relay.running().is_ok())
+                else {
                     slot.running = false;
-                    slot.again = false;
                     break;
-                }
-                slot.again = false;
+                };
+                resume = next;
             }
         }));
     }
@@ -1766,7 +1778,7 @@ impl Relay {
             .as_ref()
             .map(|open| (open.node.clone(), open.auto_mirror.clone()));
         if let Some((node, slot)) = current {
-            self.trigger_auto_mirror_metadata(&node, &slot).await;
+            self.trigger_auto_mirror_metadata(&node, &slot, true).await;
         }
     }
 }
@@ -1803,7 +1815,11 @@ fn meta_channel_view(status: &Value, owner: bool) -> Value {
     }
 }
 
-async fn run_auto_mirror_metadata(relay: &Relay, node: &Arc<CoreNode>) -> Result<(), String> {
+async fn run_auto_mirror_metadata(
+    relay: &Relay,
+    node: &Arc<CoreNode>,
+    resume: bool,
+) -> Result<(), String> {
     let mirroring = js_truthy(&relay.cfg("autoMirrorMetadata").await)
         && !js_truthy(&relay.cfg("privateRouting").await)
         && !js_truthy(&relay.cfg("p2pOnlyMetadata").await);
@@ -1854,7 +1870,17 @@ async fn run_auto_mirror_metadata(relay: &Relay, node: &Arc<CoreNode>) -> Result
             return Ok(());
         }
         Some(saved) => {
-            let reason = match meta.add_source(&saved.key, None).await {
+            // A follow already opened its source. Don't enqueue another open after a later DELETE.
+            let opened = if resume {
+                let Some(source) = meta.list_sources().into_iter().find(|s| s.key == saved.key)
+                else {
+                    return Ok(());
+                };
+                Ok(source)
+            } else {
+                meta.add_source(&saved.key, None).await
+            };
+            let reason = match opened {
                 Ok(src) if src.writable => None,
                 Ok(_) => Some("it opened read-only".to_owned()),
                 Err(error) => Some(error.to_string()),
@@ -1870,7 +1896,7 @@ async fn run_auto_mirror_metadata(relay: &Relay, node: &Arc<CoreNode>) -> Result
             }
             saved.key
         }
-        None if !mirroring => return Ok(()),
+        None if resume || !mirroring => return Ok(()),
         None => {
             let ch = meta.create_channel(Some("Local Relay")).await?;
             let persisted = crate::node::meta_helpers::PersistedMetaChannel {
