@@ -1417,6 +1417,83 @@ mod tests {
         })
     }
 
+    #[tokio::test]
+    async fn an_offline_publisher_does_not_disable_cast_eviction() {
+        use crate::cast::adapters::NodePeer;
+        use crate::node::Node;
+        use crate::node::core::create_node;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let node = create_node(json!({
+            "storage": dir.path().join("peer"), "bootstrap": ["127.0.0.1:9"],
+            "worklet": true, "streamServer": false, "tracker": "cc".repeat(32)
+        }))
+        .await
+        .expect("follower");
+        assert!(!node.status().await.writable, "no owner to grant the write");
+        let key = "ab".repeat(32);
+        let size = 18 * crate::protocol::BLOB_BLOCK_SIZE;
+        let op = json!({
+            "type": "announce", "id": "imdb:tt0111161", "title": "Harbour Light",
+            "blobs": key, "sha256": "dd".repeat(32), "size": size,
+            "blob": {"blockOffset":0, "blockLength":18, "byteOffset":0, "byteLength":size}
+        });
+        let mut blocked = Box::pin(node.append(op.clone()));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), &mut blocked)
+                .await
+                .is_err(),
+            "the writer is waiting for admission"
+        );
+        let peer = Arc::new(NodePeer::new(node.clone()));
+        let core = peer.blob_core(&key).await.expect("open core");
+        let tv = Receiver::start(ReceiverOptions {
+            storage: dir.path().join("receiver"),
+            port: 0,
+            peer: Some(peer.clone()),
+            ..ReceiverOptions::default()
+        })
+        .await
+        .expect("receiver");
+        let media = Arc::new(Media::new(
+            "test".into(),
+            op,
+            "video/mp4".into(),
+            core,
+            key,
+            Some(BlobId {
+                block_offset: 0,
+                block_length: 18,
+                byte_offset: 0,
+                byte_length: size,
+            }),
+            Some(peer),
+        ));
+        tv.inner.remember_stream(media.clone());
+        for _ in 0..2 {
+            *lock(&tv.inner.free_cache) = (Instant::now(), 0);
+            *lock(&tv.inner.last_evict_at) = Instant::now() - Duration::from_secs(30);
+            tv.inner.steer_read_ahead(media.clone()).await;
+            assert!(
+                tv.inner.evicting.load(Ordering::Acquire),
+                "cast started eviction"
+            );
+            let reset = tokio::time::timeout(Duration::from_secs(7), async {
+                while tv.inner.evicting.load(Ordering::Acquire) {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await;
+            assert!(
+                reset.is_ok(),
+                "cast can evict again while admission is pending"
+            );
+        }
+        drop(blocked);
+        tv.close().await;
+        node.close().await.expect("close");
+    }
+
     /// A load whose film's core does not open leaves the relays it joined: it never plays, so no
     /// stop and no idle check would end it.
     #[tokio::test]

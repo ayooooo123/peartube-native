@@ -3460,7 +3460,7 @@ impl Node for CoreNode {
     }
 
     async fn append(&self, op: Value) -> Result<(), Self::Error> {
-        let _gate = match announced_blob(&op) {
+        let _pending = match announced_blob(&op) {
             Some(key) => Some(self.blobs().announce_gate(key).await?),
             None => None,
         };
@@ -3473,19 +3473,14 @@ impl Node for CoreNode {
         unadmitted_wait: Duration,
     ) -> Result<(), super::admission::AppendError> {
         let channel = self.channel();
-        // The gate belongs to this wait: it goes when the caller stops waiting (a time limit or a
-        // drop), so a write this device is never admitted for cannot hold the file. The write
-        // still counts as pending for the file until it lands or fails.
-        let (_gate, pending) = match announced_blob(&op) {
-            Some(key) => {
-                let pending = self.blobs().announce_pending(key);
-                let gate =
-                    self.blobs().announce_gate(key).await.map_err(|error| {
-                        super::admission::AppendError::Failed(error.to_string())
-                    })?;
-                (Some(gate), Some(pending))
-            }
-            None => (None, None),
+        let pending = match announced_blob(&op) {
+            Some(key) => Some(
+                self.blobs()
+                    .announce_gate(key)
+                    .await
+                    .map_err(|error| super::admission::AppendError::Failed(error.to_string()))?,
+            ),
+            None => None,
         };
         // The write runs on its own so it can still land after the caller stops waiting.
         let write = tokio::spawn({
@@ -3520,14 +3515,6 @@ impl Node for CoreNode {
         meta_or_op: Value,
         source: Option<Self::PutSource>,
     ) -> Result<Published, Self::Error> {
-        let _gate = match meta_or_op
-            .get("blobs")
-            .and_then(Value::as_str)
-            .and_then(parse_hex32)
-        {
-            Some(key) => Some(self.blobs().announce_gate(key).await?),
-            None => None,
-        };
         let published = self.blobs().publish_channel(meta_or_op, source).await?;
         if let Ok(value) = serde_json::to_value(&published.announce) {
             self.catalog().record_local_announce(&value);
@@ -4353,19 +4340,7 @@ impl Node for CoreNode {
                 Some(_) => catalog.primary_scan().await,
                 None => PrimaryScan::Partial,
             };
-            let mut rows = Vec::new();
-            for row in catalog.search(None, SearchOptions::default()).await {
-                let references = catalog.find_entry(&row.key).await.is_some_and(|entry| {
-                    entry
-                        .get("blobs")
-                        .and_then(Value::as_str)
-                        .and_then(parse_hex32)
-                        == Some(key)
-                });
-                if references {
-                    rows.push(row);
-                }
-            }
+            let rows = catalog.entries_of_blob(&key).await;
             let refs = match scan {
                 PrimaryScan::Complete if !blobs.announce_queued(&key) => RefScan::Complete(rows),
                 PrimaryScan::TimedOut => RefScan::TimedOut(rows),
@@ -4382,15 +4357,11 @@ impl Node for CoreNode {
                 RefScan::Complete(rows) => (true, rows),
                 RefScan::TimedOut(rows) | RefScan::Partial(rows) => (false, rows),
             };
-            let (picked, unticked): (Vec<Entry>, Vec<Entry>) =
+            let (picked, unticked): (Vec<SavedCopy>, Vec<SavedCopy>) =
                 rows.into_iter().partition(|row| ticked.contains(&row.key));
             if unticked.is_empty() {
                 if !complete {
-                    unconfirmed.extend(picked.into_iter().map(|row| SavedCopy {
-                        key: row.key,
-                        title: row.title,
-                        bytes: row.size,
-                    }));
+                    unconfirmed.extend(picked);
                 }
                 continue;
             }
@@ -4398,14 +4369,10 @@ impl Node for CoreNode {
             shared.extend(picked.into_iter().map(|row| SharedCopy {
                 key: row.key,
                 title: row.title,
-                bytes: row.size,
+                bytes: row.bytes,
                 shared_with: titles.clone(),
             }));
-            only_copy.extend(unticked.into_iter().map(|row| SavedCopy {
-                key: row.key,
-                title: row.title,
-                bytes: row.size,
-            }));
+            only_copy.extend(unticked);
         }
         let cleared = Node::clear_cache(self, None, None)
             .await
@@ -4611,9 +4578,8 @@ fn api_meta(meta: super::api::PutMeta) -> BlobPutMeta {
 // (`src/node/blobs.js` there, above `withAnnounceGate`):
 // 1. Remove waits at most `REMOVE_GATE_WAIT` for a file's gate. A file whose gate stays busy is
 //    kept, and its ticked entries come back in `unconfirmed`.
-// 2. An announce holds its file's gate only while its caller waits: a caller that stops waiting
-//    releases it. Until the write lands or fails it counts as pending for the file
-//    (`Blobs::announce_pending`), and Remove keeps a file with a pending announce.
+// 2. Admission never holds the gate. The pending count protects the file until the write lands
+//    or fails.
 // 3. An announce that queued for a file's gate and finds that this device freed the file
 //    meanwhile is refused with "Blob core was freed on this device before announcement".
 // 4. An announce made after the free is accepted: the entry plays from the peers that hold the
@@ -4628,12 +4594,12 @@ pub(super) const REMOVE_GATE_WAIT: Duration = Duration::from_secs(5);
 enum RefScan {
     /// A complete scan, current when the file is decided, with no announce of the file waiting
     /// for its gate: the entries are every entry that plays from it.
-    Complete(Vec<Entry>),
+    Complete(Vec<SavedCopy>),
     /// The scan timed out: the entries are from the last complete scan and may miss newer ones.
-    TimedOut(Vec<Entry>),
+    TimedOut(Vec<SavedCopy>),
     /// The scan read a view that was not caught up or moved, an announce of the file is not in
     /// the channel yet, or the file's gate stayed busy.
-    Partial(Vec<Entry>),
+    Partial(Vec<SavedCopy>),
 }
 
 /// Whether Remove all saved media frees a file this channel published: only on a complete scan
@@ -5285,14 +5251,12 @@ mod tests {
         assert!(parse_relay_through_list(None).is_empty());
     }
 
-    fn removal_entry(key: &str) -> Entry {
-        serde_json::from_value(json!({
-            "key": key, "id": key, "title": key, "size": 1, "sha256": "33".repeat(32),
-            "local": true, "cachedBytes": 0, "private": false, "epoch": 0, "locked": false,
-            "source": "s", "sourceKind": "channel", "season": null, "episode": null,
-            "seriesKey": "", "baseTitle": "", "year": null, "streamUrl": "", "magnetUrl": "",
-        }))
-        .expect("entry")
+    fn removal_entry(key: &str) -> SavedCopy {
+        SavedCopy {
+            key: key.to_owned(),
+            title: key.to_owned(),
+            bytes: 1,
+        }
     }
 
     /// App `test/remove-saved-media.test.js` ("Remove all saved media, scan not confirmed"):
@@ -5445,11 +5409,20 @@ mod tests {
         let key = parse_hex32(&film.announce.blobs).expect("blobs key");
         let busy = node.blobs().blob_gate(key).await;
 
-        let removed = tokio::time::timeout(
-            Duration::from_secs(30),
-            node.remove_saved_media(vec![film.key.clone()]),
-        )
-        .await;
+        let (removed, watch) = tokio::join!(
+            tokio::time::timeout(
+                Duration::from_secs(30),
+                node.remove_saved_media(vec![film.key.clone()]),
+            ),
+            tokio::time::timeout(
+                Duration::from_secs(8),
+                node.open_uri(&film.magnet_url, false)
+            )
+        );
+        assert!(
+            matches!(watch, Ok(Err(error)) if error.to_string().contains("retry opening")),
+            "a busy file returns a retryable watch error"
+        );
         assert!(
             removed.is_ok(),
             "Remove all saved media finishes while a file's gate stays busy"
@@ -5526,15 +5499,10 @@ mod tests {
                     async move { node.append(announce).await }
                 });
                 let holds = tokio::time::timeout(Duration::from_secs(10), async {
-                    while tokio::time::timeout(
-                        Duration::from_millis(100),
-                        node.blobs().blob_gate(key),
-                    )
-                    .await
-                    .is_ok()
-                    {
-                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    while !node.blobs().announce_queued(&key) {
+                        tokio::task::yield_now().await;
                     }
+                    drop(node.blobs().blob_gate(key).await);
                 })
                 .await;
                 assert!(holds.is_ok(), "the announce waits for the owner");

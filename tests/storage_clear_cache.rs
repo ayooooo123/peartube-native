@@ -1866,7 +1866,15 @@ async fn publish_film(
     node: &peartube_native::node::core::CoreNode,
     index: u8,
 ) -> peartube_native::node::api::Published {
-    let bytes = payload_block(index + 1, BLOCK);
+    publish_sized_film(node, index, BLOCK).await
+}
+
+async fn publish_sized_film(
+    node: &peartube_native::node::core::CoreNode,
+    index: u8,
+    size: usize,
+) -> peartube_native::node::api::Published {
+    let bytes = payload_block(index + 1, size);
     node.publish(
         PutMeta {
             id: format!("imdb:tt77001{index:02}"),
@@ -1938,6 +1946,81 @@ async fn remove_saved_media_keeps_a_file_announced_while_it_runs() {
     node.close().await.expect("close");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remove_saved_media_requires_consent_for_each_channel_repost() {
+    use peartube_native::node::api::SourceSpec;
+    let root = tempfile::tempdir().expect("root");
+    let node = removal_node(&root.path().join("owner")).await;
+    let mirror = removal_node(&root.path().join("mirror")).await;
+    let film = publish_film(&node, 0).await;
+    let mut op = serde_json::to_value(&film.announce).expect("announce");
+    op["title"] = json!("Repost");
+    let repost = mirror.publish_channel(op, None).await.expect("repost");
+    let channel = mirror.status().await.channel;
+    let pipe = link(node.store(), mirror.store());
+    node.add_source(SourceSpec::Uri(channel.clone()), true)
+        .await
+        .expect("follow mirror");
+    let other = format!("channel:{channel}/{}", repost.key);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let entries = node
+                .search(
+                    None,
+                    SearchOptions {
+                        source: Some(Some(channel.clone())),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("mirror listing");
+            if entries.iter().any(|entry| entry.key == other) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("repost is individually selectable");
+    unlink(pipe);
+    let list = node
+        .search(None, SearchOptions::default())
+        .await
+        .expect("search");
+    assert_eq!(list.len(), 1, "one global result");
+    let winner = list[0].key.clone();
+    let hidden = if winner == other {
+        film.key.clone()
+    } else {
+        other
+    };
+    let kept = node
+        .remove_saved_media(vec![winner.clone()])
+        .await
+        .expect("remove winner");
+    assert!(
+        kept.only_copy.iter().any(|row| row.key == hidden),
+        "the unticked repost keeps the file"
+    );
+    let core = node.blob_core(&film.announce.blobs).await.expect("core");
+    let bytes = core
+        .get(0, GetOptions::default())
+        .await
+        .expect("read")
+        .expect("local");
+    assert_eq!(
+        Sha256::digest(bytes).to_vec(),
+        Sha256::digest(payload_block(1, BLOCK)).to_vec()
+    );
+    node.remove_saved_media(vec![winner, hidden])
+        .await
+        .expect("remove both");
+    let core = node.blob_core(&film.announce.blobs).await.expect("reopen");
+    assert_eq!(core.count_local(0, 1), 0, "both keys consented");
+    node.close().await.expect("close");
+    mirror.close().await.expect("close");
+}
+
 /// A relay that pinned a copy and advertised it stops advertising it once Remove all saved media
 /// unpins it and Clear Cache frees it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1957,7 +2040,7 @@ async fn remove_saved_media_stops_advertising_a_relay_copy_it_frees() {
     }))
     .await
     .expect("relay node");
-    let published = publish_film(&publisher, 0).await;
+    let published = publish_sized_film(&publisher, 0, 18 * BLOCK).await;
     let pipe = link(publisher.store(), relay.store());
 
     let opened = relay
@@ -1992,7 +2075,7 @@ async fn remove_saved_media_stops_advertising_a_relay_copy_it_frees() {
 
     assert!(!relay.status().await.writable, "the owner is offline");
     let op = serde_json::to_value(&published.announce).expect("announce");
-    let mut blocked = Box::pin(relay.append(op));
+    let mut blocked = Box::pin(relay.publish_channel(op, None));
     assert!(
         tokio::time::timeout(Duration::from_millis(300), &mut blocked)
             .await
@@ -2010,6 +2093,29 @@ async fn remove_saved_media_stops_advertising_a_relay_copy_it_frees() {
     );
     removed.expect("bounded").expect("remove");
     assert!(relay.pins().await.is_empty(), "the pin is released");
+    relay.set_cache_max_bytes(BLOCK as f64).await;
+    let enforce = async {
+        for _ in 0..2 {
+            relay
+                .enforce_cache_ceiling(Some(&published.announce.blobs))
+                .await
+                .expect("enforce");
+        }
+    };
+    let (watch, passes) = tokio::join!(
+        tokio::time::timeout(
+            Duration::from_secs(8),
+            relay.open_uri(&published.magnet_url, false)
+        ),
+        tokio::time::timeout(Duration::from_secs(8), enforce)
+    );
+    assert!(
+        matches!(watch, Ok(Ok(_))) && passes.is_ok(),
+        "blocked publisher: watch opened={}, both ceiling passes finished={}",
+        matches!(watch, Ok(Ok(_))),
+        passes.is_ok()
+    );
+    relay.set_cache_max_bytes(0.0).await;
     drop(blocked);
     assert_eq!(core.count_local(0, end), end, "the busy copy stays intact");
 

@@ -989,20 +989,24 @@ where
             .ok()
     }
 
-    /// The gate an announce of `key` takes: counted as queued for the file while it waits, so
-    /// the holder of the gate knows a reference it cannot see yet is coming. Refused when this
-    /// device freed the file while the announce waited.
-    pub async fn announce_gate(
-        &self,
-        key: [u8; 32],
-    ) -> Result<tokio::sync::OwnedMutexGuard<()>, BlobsError> {
+    async fn eviction_gate(&self, key: [u8; 32]) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        if self.announce_queued(&key) {
+            return None;
+        }
+        let guard = self.cleanup_gate(key).await?;
+        (!self.announce_queued(&key)).then_some(guard)
+    }
+
+    /// Cross the gate to check for a concurrent free. Only the pending count, never the mutex,
+    /// follows the write through admission, which may wait indefinitely for an offline owner.
+    pub async fn announce_gate(&self, key: [u8; 32]) -> Result<PendingAnnounce, BlobsError> {
         let frees = self.owned_frees(&key);
-        let _queued = self.announce_pending(key);
-        let gate = self.blob_gate(key).await;
+        let pending = self.announce_pending(key);
+        let _gate = self.blob_gate(key).await;
         if self.owned_frees(&key) != frees {
             return Err(BlobsError::FreedBeforeAnnounce);
         }
-        Ok(gate)
+        Ok(pending)
     }
 
     fn owned_frees(&self, key: &[u8; 32]) -> u64 {
@@ -3104,7 +3108,9 @@ where
         if entry.blob.block_length == 0 && entry.blob.byte_length != 0 {
             return Ok(());
         }
-        let _gate = self.hex_gate(key).lock_owned().await;
+        let Some(_gate) = self.eviction_gate(key).await else {
+            return Ok(());
+        };
         if self.is_owned_blob(&key) && !self.inner.slot_set.contains(&key) {
             // A follower that streamed this video asks for its core again while it goes; under
             // the hold no peer's request opens the half-deleted storage.
@@ -3167,7 +3173,9 @@ where
         if blob.block_length <= 16 || self.is_owned_blob(key) || self.is_held(key) {
             return 0;
         }
-        let _gate = self.hex_gate(*key).lock_owned().await;
+        let Some(_gate) = self.eviction_gate(*key).await else {
+            return 0;
+        };
         let Some(session) = self.open_core(key).filter(|s| !s.is_closed()) else {
             return 0;
         };
@@ -3347,7 +3355,7 @@ where
         {
             return (0, None);
         }
-        let Some(_gate) = self.cleanup_gate(*key).await else {
+        let Some(_gate) = self.eviction_gate(*key).await else {
             return (0, None);
         };
         if self.inner.host.closing()
@@ -3877,7 +3885,7 @@ where
         }
         self.abort_all_streams(Some(blobs), None);
         self.forget_warm(&blobs);
-        let Some(_gate) = self.cleanup_gate(blobs).await else {
+        let Some(_gate) = self.eviction_gate(blobs).await else {
             return Ok(CacheCleared {
                 cleared_bytes: 0,
                 reclaimed_bytes: 0,
@@ -4330,6 +4338,9 @@ where
     }
 
     async fn append_op(&self, op: &Announce) -> Result<(), BlobsError> {
+        // Both publish paths know the file key here, including when it came from a new source.
+        let key = parse_hex32(&op.blobs).ok_or(BlobsError::InvalidAnnounce)?;
+        let _pending = self.announce_gate(key).await?;
         let value = serde_json::to_value(op)?;
         self.inner
             .channel

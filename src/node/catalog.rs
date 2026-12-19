@@ -14,7 +14,7 @@ use futures_util::future::join_all;
 use serde_json::{Value, json};
 
 use super::api::{
-    Announce, Availability, Blob, Entry, EntryHealth, OpenUri, SearchOptions, SwarmState,
+    Announce, Availability, Blob, Entry, EntryHealth, OpenUri, SavedCopy, SearchOptions, SwarmState,
 };
 use super::channel::Channel;
 use super::local_db::{LocalDb, LocalDbError};
@@ -496,8 +496,7 @@ impl Catalog {
         }
     }
 
-    /// Every catalog record the node knows, one per file (id + hash), with its raw announce.
-    async fn collect(&self, id: Option<&str>, filter: Option<String>) -> Vec<(Entry, Announce)> {
+    async fn collect_raw(&self, id: Option<&str>, filter: Option<String>) -> Vec<Raw> {
         if let Some(filter) = &filter {
             let _ = self.sources.focus(filter).await;
         }
@@ -623,6 +622,32 @@ impl Catalog {
         if let Some(id) = id {
             raw.retain(|item| item.entry.get("id").and_then(Value::as_str) == Some(id));
         }
+        raw
+    }
+
+    /// Consent belongs to the channel key, not the global search winner for an id and hash.
+    pub(super) async fn entries_of_blob(&self, key: &[u8; 32]) -> Vec<SavedCopy> {
+        self.collect_raw(None, None)
+            .await
+            .into_iter()
+            .filter_map(|row| {
+                let blobs = row.entry.get("blobs")?.as_str()?;
+                if !is_hex64(blobs) || parse_hex32(blobs)? != *key {
+                    return None;
+                }
+                let announce = announce_from(&row.entry)?;
+                Some(SavedCopy {
+                    key: row.key,
+                    title: clean_text(Some(&announce.title), &announce.id),
+                    bytes: announce.size,
+                })
+            })
+            .collect()
+    }
+
+    /// Every catalog record the node knows, one per file (id + hash), with its raw announce.
+    async fn collect(&self, id: Option<&str>, filter: Option<String>) -> Vec<(Entry, Announce)> {
+        let mut raw = self.collect_raw(id, filter).await;
         // An explicit flag, never the title, keeps fixture media out of every listing on a normal node.
         if !self.include_synthetic {
             raw.retain(|item| item.entry.get("synthetic") != Some(&Value::Bool(true)));
@@ -997,10 +1022,13 @@ impl Catalog {
                 let source = source_key.clone().unwrap_or_else(|| "direct".to_owned());
                 // The opened link references the file: it lands under the file's gate, so a
                 // removal deciding under it sees the link or frees the file before it.
-                let gate = self
-                    .blobs
-                    .blob_gate(parse_hex32(&announce.blobs).unwrap_or_default())
-                    .await;
+                let gate = tokio::time::timeout(
+                    super::core::REMOVE_GATE_WAIT,
+                    self.blobs
+                        .blob_gate(parse_hex32(&announce.blobs).unwrap_or_default()),
+                )
+                .await
+                .map_err(|_| "File busy; retry opening the watch link".to_owned())?;
                 // Newest last; an opened link that nothing plays any more leaves once 32 are held.
                 {
                     let mut ephemeral = lock(&self.ephemeral);
