@@ -682,6 +682,17 @@ pub trait ApiServer<N: crate::node::Node>: Send + Sync {
     fn clear_aux_cache(&self) -> impl Future<Output = u64> + Send {
         async { 0 }
     }
+    /// `diagnosticsReport(peerApi.state, extra)` while the API runs: its node, acquirer and
+    /// provider jobs. `None` when no API is running, so the worker reports its node alone.
+    fn diagnostics(&self, _extra: Value) -> impl Future<Output = Option<Value>> + Send {
+        async { None }
+    }
+    /// `peerApi.state.discover.importLegacyFollows(dir)`: merges a legacy store's Discover follows
+    /// into the running store before reclaim deletes that store. `false` (keep the folder) when
+    /// no API runs or the import did not land.
+    fn import_legacy_follows(&self, _dir: &std::path::Path) -> bool {
+        false
+    }
     fn close(&self) -> impl Future<Output = ()> + Send;
 }
 

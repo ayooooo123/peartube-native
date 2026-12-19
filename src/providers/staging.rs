@@ -151,22 +151,30 @@ pub fn format_album_dir(
 /// deletion reads.
 pub(crate) fn note_mirrored(dir: &Path, names: &[String]) -> std::io::Result<()> {
     let file = dir.join(MIRRORED_LIST);
-    let listed = std::fs::read_to_string(&file)
-        .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&crate::ipc::well_formed(&text)).ok());
+    // A corrupt list is moved aside and never overwritten: deletion reads it to tell the files
+    // this relay mirrored from the owner's.
+    let listed = crate::external::store::load_json_state(&file, Vec::new, |bytes| {
+        let text = std::str::from_utf8(bytes).map_err(|err| err.to_string())?;
+        match serde_json::from_str::<Value>(&crate::ipc::well_formed(text)) {
+            Ok(Value::Array(list)) => Ok(list),
+            Ok(_) => Err("State file failed schema validation".to_owned()),
+            Err(err) => Err(err.to_string()),
+        }
+    })
+    .map_err(|err| std::io::Error::other(err.message()))?;
     let mut next: Vec<Value> = Vec::new();
-    let listed = listed
-        .as_ref()
-        .and_then(Value::as_array)
+    for name in listed
         .into_iter()
-        .flatten();
-    for name in listed.cloned().chain(names.iter().map(|name| json!(name))) {
+        .chain(names.iter().map(|name| json!(name)))
+    {
         // A list or an object is never the same as another one, as in the app's `Set`.
         if name.is_array() || name.is_object() || !next.contains(&name) {
             next.push(name);
         }
     }
-    std::fs::write(file, format!("{}\n", Value::Array(next)))
+    let text = format!("{}\n", Value::Array(next));
+    crate::external::store::write_json_state_mode(&file, text.as_bytes(), None)
+        .map_err(|err| std::io::Error::other(err.message()))
 }
 
 /// A provider's finished files moving into the import folder (the app's `place`). The host runs

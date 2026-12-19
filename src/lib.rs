@@ -22,6 +22,7 @@ pub mod app;
 pub mod app_settings;
 pub mod art;
 pub mod backend;
+pub mod diagnostics;
 pub mod discover;
 pub mod discover_audio;
 pub mod discover_channels;
@@ -50,6 +51,8 @@ pub mod resolution;
 pub mod search;
 pub mod settings;
 pub mod ssrf;
+#[cfg(test)]
+mod state_quarantine_tests;
 mod suspend;
 pub mod tags;
 pub mod traffic;

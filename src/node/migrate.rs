@@ -27,7 +27,7 @@ use super::channel::{Channel, read_channel_announces};
 use super::core::Shared;
 use super::meta_helpers::parse_hex32;
 use crate::app_settings::js_truthy;
-use crate::external::store::find_quarantine_backup;
+use crate::external::store::{find_quarantine_backup, write_json_state};
 use crate::protocol::{hex_encode, is_hex64, js_trim};
 
 /// `migrateLocalLibrary(opts)`: `legacyDirs` are storage folders of older installs.
@@ -200,15 +200,18 @@ async fn run_migration(shared: &Shared, opts: MigrateOptions) -> Result<MigrateR
             }
         }
     }
-    let clean_migrated: Vec<[u8; 32]> = if any_store_unreadable {
-        Vec::new()
-    } else {
-        let mut seen = HashSet::new();
-        migrated
-            .into_iter()
-            .filter(|key| !failed_channels.contains(key) && seen.insert(*key))
-            .collect()
-    };
+    // Ghost sources must survive any run that did not finish clean: an unreadable store, an
+    // unread channel, a copy failure, or a closing node all leave their sources in place.
+    let clean_migrated: Vec<[u8; 32]> =
+        if any_store_unreadable || closing(shared) || !unread.is_empty() || !failures.is_empty() {
+            Vec::new()
+        } else {
+            let mut seen = HashSet::new();
+            migrated
+                .into_iter()
+                .filter(|key| !failed_channels.contains(key) && seen.insert(*key))
+                .collect()
+        };
     let cleaned_sources = if opts.cleanup_ghosts && !clean_migrated.is_empty() {
         cleanup_ghost_sources(shared, &primary, &clean_migrated).await
     } else {
@@ -365,9 +368,9 @@ async fn migrate_same_store(
                 .append(Value::Object(next_announce(&op)))
                 .await
                 .map_err(|error| error.to_string())?;
-            // `append` stops waiting on a writer that is not writable yet; the app's waits until
-            // the write lands. A copy that did not land must not cost the old channel its ghost
-            // source, so the call fails here, before the cleanup runs.
+            // `append` returns without writing when its dry-run takes the op as a no-op. A copy
+            // that did not land must not cost the old channel its ghost source, so the call fails
+            // here, before the cleanup runs.
             if channel.local_length() <= before {
                 return Err("Library migration stopped: a copied entry did not land".to_owned());
             }
@@ -466,64 +469,445 @@ fn legacy_dirs_needing_copy(
     out
 }
 
-/// Reads the founded key for a legacy folder's candidate channels. A missing identity/vault is a
-/// valid empty sentinel; a present-but-unreadable, corrupt, or malformed one is an error, and so is
-/// a missing file with a `.corrupt-*` backup or a backup check that fails. The caller never mistakes
-/// a read failure for "zero candidates" and never reclaims the dir.
-fn read_founded_from_dir(dir: &Path) -> Result<String, String> {
-    fn read_key(path: &Path, vault: bool) -> Result<String, String> {
+/// The account a legacy store folder belonged to (`readLegacyIdentity`).
+#[derive(Default)]
+pub(crate) struct LegacyIdentity {
+    /// The channel it founded, else `''`.
+    pub founded: String,
+    /// Channels it founded before `founded` replaced them.
+    pub former_founded: Vec<String>,
+    /// The channel of its vault header: a vaulted folder keeps its seed encrypted.
+    pub channel_key: String,
+    /// Its plaintext master seed (or the seed of the recovery phrase older builds saved), else `''`.
+    pub seed: String,
+    /// Why a file could not be read. Any entry means the folder's account is unknown.
+    pub errors: Vec<String>,
+}
+
+impl Drop for LegacyIdentity {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.seed);
+    }
+}
+
+impl LegacyIdentity {
+    /// The read errors as one, for a caller that stops on the first unreadable folder.
+    fn check(&self) -> Result<(), String> {
+        if self.errors.is_empty() {
+            Ok(())
+        } else {
+            Err(self.errors.join("; "))
+        }
+    }
+}
+
+/// Reads a legacy folder's `identity.json` and `vault.enc`. A missing file is a valid empty
+/// sentinel; a present-but-unreadable, corrupt, or malformed one is an error, and so is a missing
+/// file with a `.corrupt-*` backup or a backup check that fails. A caller never mistakes a read
+/// failure for "zero candidates" or "another account" and never reclaims the dir.
+pub(crate) fn read_legacy_identity(dir: &Path) -> LegacyIdentity {
+    fn read_object(path: &Path, vault: bool) -> Result<Option<Map<String, Value>>, String> {
         let bytes = match std::fs::read(path) {
             Ok(bytes) => bytes,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 return match find_quarantine_backup(path) {
-                    Ok(None) => Ok(String::new()),
+                    Ok(None) => Ok(None),
                     Ok(Some(backup)) => Err(format!(
                         "missing, but quarantined earlier as {}",
                         backup.display()
                     )),
-                    Err(err) => Err(format!("missing, and its backups cannot be checked: {err}")),
+                    Err(err) => Err(format!(
+                        "missing, and its backups cannot be checked: {}",
+                        err.message()
+                    )),
                 };
             }
             Err(err) => return Err(err.to_string()),
         };
         let value: Value = serde_json::from_slice(&bytes).map_err(|err| err.to_string())?;
-        if !value.is_object() {
+        let Value::Object(map) = value else {
             return Err("expected an object".to_owned());
-        }
+        };
         if vault
-            && (value["v"] != crate::vault::VAULT_VERSION
-                || !value["nonce"].as_str().map(js_trim).is_some_and(|nonce| {
-                    nonce.len() == 48 && nonce.bytes().all(|b| b.is_ascii_hexdigit())
-                })
-                || value["ct"].as_str().is_none_or(str::is_empty))
+            && (map.get("v") != Some(&Value::from(crate::vault::VAULT_VERSION))
+                || !map
+                    .get("nonce")
+                    .and_then(Value::as_str)
+                    .map(js_trim)
+                    .is_some_and(|nonce| {
+                        nonce.len() == 48 && nonce.bytes().all(|b| b.is_ascii_hexdigit())
+                    })
+                || map
+                    .get("ct")
+                    .and_then(Value::as_str)
+                    .is_none_or(str::is_empty))
         {
             return Err("invalid vault envelope".to_owned());
         }
-        match value.get("founded") {
-            None => Ok(String::new()),
-            Some(Value::String(key)) if key.is_empty() => Ok(String::new()),
-            Some(Value::String(key)) => {
-                let key = js_trim(key).to_ascii_lowercase();
-                if is_hex64(&key) {
-                    Ok(key)
-                } else {
-                    Err("invalid founded key".to_owned())
-                }
-            }
-            Some(_) => Err("invalid founded key".to_owned()),
+        match map.get("founded") {
+            None => {}
+            Some(Value::String(key)) if js_trim(key).is_empty() => {}
+            Some(Value::String(key)) if is_hex64(&js_trim(key).to_ascii_lowercase()) => {}
+            Some(_) => return Err("invalid founded key".to_owned()),
         }
+        // A malformed list keeps the folder, as a malformed `founded` does.
+        if !vault
+            && let Some(former) = map.get("formerFounded")
+            && !former.as_array().is_some_and(|keys| {
+                keys.iter().all(|key| {
+                    key.as_str()
+                        .is_some_and(|key| is_hex64(key) && key == key.to_ascii_lowercase())
+                })
+            })
+        {
+            return Err("invalid formerFounded keys".to_owned());
+        }
+        Ok(Some(map))
+    }
+    fn founded_of(map: &Map<String, Value>) -> String {
+        map.get("founded")
+            .and_then(Value::as_str)
+            .map(|key| js_trim(key).to_ascii_lowercase())
+            .unwrap_or_default()
     }
 
-    // Even when identity supplies the preferred key, an unreadable vault blocks reclaim.
-    let identity = read_key(&dir.join("identity.json"), false).map_err(|err| {
-        format!(
+    let mut out = LegacyIdentity::default();
+    match read_object(&dir.join("identity.json"), false) {
+        Ok(Some(raw)) => {
+            out.founded = founded_of(&raw);
+            out.former_founded = raw
+                .get("formerFounded")
+                .and_then(Value::as_array)
+                .map(|keys| {
+                    keys.iter()
+                        .filter_map(|key| key.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let raw_seed = raw
+                .get("masterSeed")
+                .and_then(Value::as_str)
+                .map(|seed| js_trim(seed).to_lowercase())
+                .unwrap_or_default();
+            let phrase = raw
+                .get("mnemonic")
+                .and_then(Value::as_str)
+                .map(crate::mnemonic::normalize_mnemonic)
+                .unwrap_or_default();
+            if is_hex64(&raw_seed) {
+                out.seed = raw_seed;
+            } else if !phrase.is_empty() && crate::mnemonic::validate_mnemonic(&phrase) {
+                match crate::mnemonic::mnemonic_to_master_seed(&phrase) {
+                    Ok(mut seed) => {
+                        out.seed = hex_encode(&seed);
+                        zeroize::Zeroize::zeroize(&mut seed);
+                    }
+                    Err(err) => out.errors.push(format!(
+                        "legacy identity.json in {} read failed: {err}",
+                        dir.display()
+                    )),
+                }
+            } else if !phrase.is_empty() {
+                out.errors.push(format!(
+                    "legacy identity.json in {} holds a recovery phrase that is not valid",
+                    dir.display()
+                ));
+            }
+        }
+        Ok(None) => {}
+        Err(err) => out.errors.push(format!(
             "legacy identity.json in {} read failed: {err}",
             dir.display()
-        )
-    })?;
-    let vault = read_key(&dir.join("vault.enc"), true)
-        .map_err(|err| format!("legacy vault.enc in {} read failed: {err}", dir.display()))?;
-    Ok(if identity.is_empty() { vault } else { identity })
+        )),
+    }
+    // Even when identity supplies the preferred key, an unreadable vault blocks reclaim.
+    match read_object(&dir.join("vault.enc"), true) {
+        Ok(Some(raw)) => {
+            if out.founded.is_empty() {
+                out.founded = founded_of(&raw);
+            }
+            let key = raw
+                .get("channelKey")
+                .and_then(Value::as_str)
+                .map(|key| js_trim(key).to_lowercase())
+                .unwrap_or_default();
+            if is_hex64(&key) {
+                out.channel_key = key;
+            }
+        }
+        Ok(None) => {}
+        Err(err) => out.errors.push(format!(
+            "legacy vault.enc in {} read failed: {err}",
+            dir.display()
+        )),
+    }
+    out
+}
+
+/// The channel a master seed owns.
+fn channel_key_of(seed: &str) -> Option<String> {
+    let mut id = crate::mnemonic::derive_identity_from_seed_hex(seed).ok()?;
+    let key = id.channel_key.clone();
+    id.zeroize();
+    Some(key)
+}
+
+/// `adoptLegacyNodeStore(storageDir, opts)`: builds before #769 kept the node in
+/// `<root>/trackers/<folder>`; every host now starts it in `<root>/node`. On the first start after
+/// that upgrade this moves the old folder into `node/` whole: a fresh seed cannot write to the
+/// channel the settings name, a granted writer's access lives in its writer core, and a founder
+/// appending from an empty genesis core forks the core its peers hold. Returns the folder it moved,
+/// or `None` when `storage_dir` is in use or no old folder clearly belongs to this account.
+pub fn adopt_legacy_node_store(
+    storage_dir: &Path,
+    tracker: &str,
+    master_seed: &str,
+    mnemonic: &str,
+) -> Option<PathBuf> {
+    if storage_dir.file_name()? != "node" || !is_unused_dir(storage_dir) {
+        return None;
+    }
+    let trackers = storage_dir.parent()?.join("trackers");
+    let dir = pick_legacy_store(&trackers, tracker, master_seed, mnemonic)?;
+    let moved = match std::fs::remove_dir(storage_dir) {
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(err),
+        _ => std::fs::rename(&dir, storage_dir),
+    };
+    match moved {
+        Ok(()) => {
+            eprintln!(
+                "moved the old node store {} to {}",
+                dir.display(),
+                storage_dir.display()
+            );
+            Some(dir)
+        }
+        Err(err) => {
+            eprintln!("moving the old node store {} failed: {err}", dir.display());
+            None
+        }
+    }
+}
+
+/// A missing folder, or an empty directory that is not a link.
+fn is_unused_dir(dir: &Path) -> bool {
+    match std::fs::symlink_metadata(dir) {
+        Err(err) => err.kind() == std::io::ErrorKind::NotFound,
+        Ok(stat) if !stat.is_dir() => false,
+        Ok(_) => match std::fs::read_dir(dir) {
+            Ok(mut entries) => entries.next().is_none(),
+            Err(err) => {
+                eprintln!("reading {} failed: {err}", dir.display());
+                false
+            }
+        },
+    }
+}
+
+/// The account the start names, as `(channel, seed)`: its channel (the tracker, else the channel of
+/// its seed) and the seed the node will load (the master seed, else the recovery phrase's). Both
+/// empty when it names none; `None` when a name is not valid, so no old folder moves for it.
+fn named_account(tracker: &str, master_seed: &str, mnemonic: &str) -> Option<(String, String)> {
+    let key = js_trim(tracker).to_lowercase();
+    if !key.is_empty() && !is_hex64(&key) {
+        return None;
+    }
+    let mut seed = js_trim(master_seed).to_lowercase();
+    if !seed.is_empty() && !is_hex64(&seed) {
+        return None;
+    }
+    if seed.is_empty() {
+        let phrase = crate::mnemonic::normalize_mnemonic(mnemonic);
+        if !phrase.is_empty() {
+            if !crate::mnemonic::validate_mnemonic(&phrase) {
+                return None;
+            }
+            let mut raw = crate::mnemonic::mnemonic_to_master_seed(&phrase).ok()?;
+            seed = hex_encode(&raw);
+            zeroize::Zeroize::zeroize(&mut raw);
+        }
+    }
+    let channel = if !key.is_empty() {
+        key
+    } else if !seed.is_empty() {
+        channel_key_of(&seed)?
+    } else {
+        String::new()
+    };
+    Some((channel, seed))
+}
+
+/// The old folder of the account the start names: the folder named after its channel, as builds
+/// before #769 named it, or else the only one whose identity owns that channel. When the start
+/// names no account, the only old folder that holds an identity. Never a folder whose saved seed
+/// the start's seed would replace.
+fn pick_legacy_store(
+    trackers: &Path,
+    tracker: &str,
+    master_seed: &str,
+    mnemonic: &str,
+) -> Option<PathBuf> {
+    let (channel, mut seed) = named_account(tracker, master_seed, mnemonic)?;
+    let dir = find_legacy_store(trackers, &channel);
+    let refused = dir
+        .as_deref()
+        .is_some_and(|dir| !seed.is_empty() && !keeps_seed(dir, &seed));
+    zeroize::Zeroize::zeroize(&mut seed);
+    if refused {
+        if let Some(dir) = &dir {
+            eprintln!(
+                "not moving the old node store {}: it holds another account's seed",
+                dir.display()
+            );
+        }
+        return None;
+    }
+    dir
+}
+
+fn find_legacy_store(trackers: &Path, owner: &str) -> Option<PathBuf> {
+    let entries = match std::fs::read_dir(trackers) {
+        Ok(entries) => entries,
+        Err(err) => {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                eprintln!("reading {} failed: {err}", trackers.display());
+            }
+            return None;
+        }
+    };
+    let stores: Vec<PathBuf> = entries
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|dir| is_node_store(dir))
+        .collect();
+    let only = |mut found: Vec<PathBuf>| (found.len() == 1).then(|| found.remove(0));
+    if !owner.is_empty() {
+        if let Some(named) = stores
+            .iter()
+            .find(|dir| dir.file_name().is_some_and(|name| name == owner))
+        {
+            return Some(named.clone());
+        }
+        return only(
+            stores
+                .into_iter()
+                .filter(|dir| owns_channel(dir, owner))
+                .collect(),
+        );
+    }
+    only(
+        stores
+            .into_iter()
+            .filter(|dir| dir.join("identity.json").exists() || dir.join("vault.enc").exists())
+            .collect(),
+    )
+}
+
+fn is_node_store(dir: &Path) -> bool {
+    if dir
+        .file_name()
+        .is_some_and(|name| name == "node" || name == "cast")
+    {
+        return false;
+    }
+    let is_dir = |path: &Path| std::fs::symlink_metadata(path).is_ok_and(|stat| stat.is_dir());
+    is_dir(dir) && is_dir(&dir.join("corestore"))
+}
+
+/// The node loads the start's seed over the folder's own, so a folder keeps its account only when
+/// it holds that same seed, a vault for the same channel, or no seed at all.
+fn keeps_seed(dir: &Path, seed: &str) -> bool {
+    let legacy = read_legacy_identity(dir);
+    if !legacy.errors.is_empty() {
+        return false;
+    }
+    if dir.join("vault.enc").exists() {
+        return !legacy.channel_key.is_empty()
+            && channel_key_of(seed).as_deref() == Some(legacy.channel_key.as_str());
+    }
+    legacy.seed.is_empty() || legacy.seed == seed
+}
+
+fn owns_channel(dir: &Path, key: &str) -> bool {
+    let legacy = read_legacy_identity(dir);
+    if !legacy.errors.is_empty() {
+        return false;
+    }
+    legacy.founded == key
+        || legacy.channel_key == key
+        || (!legacy.seed.is_empty() && channel_key_of(&legacy.seed).as_deref() == Some(key))
+}
+
+/// Imports the Discover follows a legacy folder holds into the active store; `true` only once every
+/// follow is durably saved there (`importDiscoverFollows(dir)`).
+pub type FollowsImporter = Arc<dyn Fn(&Path) -> bool + Send + Sync>;
+
+/// True only when the folder's saved identity proves it belongs to the active account: an equal
+/// master seed or, when either seed is unknown (vaulted folder, locked node), an equal founded
+/// channel. A missing, unreadable, or different identity is another account's.
+async fn is_active_account_dir(shared: &Shared, dir: &Path) -> bool {
+    let legacy = read_legacy_identity(dir);
+    if !legacy.errors.is_empty() {
+        return false;
+    }
+    let mut active_seed = lock(&shared.vault)
+        .as_ref()
+        .map(|vault| vault.master_seed_hex())
+        .unwrap_or_default();
+    let verdict = if !legacy.seed.is_empty() && !active_seed.is_empty() {
+        Some(legacy.seed == active_seed)
+    } else {
+        None
+    };
+    zeroize::Zeroize::zeroize(&mut active_seed);
+    if let Some(verdict) = verdict {
+        return verdict;
+    }
+    let active_founded = shared
+        .identity
+        .lock()
+        .await
+        .as_ref()
+        .map(|identity| identity.founded_key().to_ascii_lowercase())
+        .unwrap_or_default();
+    !legacy.founded.is_empty() && legacy.founded == active_founded
+}
+
+/// True when `dir` holds no Discover follows, or all of them were durably imported.
+fn discover_follows_moved(dir: &Path, import: Option<&FollowsImporter>) -> bool {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) => {
+            eprintln!("legacy discover follows check failed: {err}");
+            return false;
+        }
+    };
+    let mut found = false;
+    for entry in entries {
+        let name = match entry {
+            Ok(entry) => entry.file_name(),
+            Err(err) => {
+                eprintln!("legacy discover follows check failed: {err}");
+                return false;
+            }
+        };
+        let name = name.to_string_lossy();
+        let Some(rest) = name.strip_prefix("discover.") else {
+            continue;
+        };
+        let Some(tail) = rest
+            .strip_prefix("json")
+            .or_else(|| rest.strip_prefix("enc"))
+        else {
+            continue;
+        };
+        if tail.is_empty() {
+            found = true;
+        } else if tail.starts_with('.') {
+            // A quarantined copy or an interrupted write cannot be imported, so the folder stays.
+            return false;
+        }
+    }
+    !found || import.is_some_and(|import| import(dir))
 }
 
 fn has_whole_blob(core: &Session, blob: &Blob) -> bool {
@@ -608,7 +992,9 @@ impl PutSource for LegacyCoreSource {
 
 enum CopyOutcome {
     Copied,
-    Skipped,
+    /// The announce's blob core does not hold every block locally, so nothing was copied; the
+    /// dir must not be certified complete (or reclaimed) on the strength of this entry.
+    Incomplete,
 }
 
 #[derive(Default)]
@@ -632,10 +1018,10 @@ async fn copy_entry_from_legacy_store(
         return Err("Node is not open".to_owned());
     };
     let Some(entry) = announce_from_op(op) else {
-        return Ok(CopyOutcome::Skipped);
+        return Ok(CopyOutcome::Incomplete);
     };
     let Some(blob_key) = parse_hex32(&entry.blobs) else {
-        return Ok(CopyOutcome::Skipped);
+        return Ok(CopyOutcome::Incomplete);
     };
     let mut opts = StoreGetOptions::key(blob_key);
     opts.inactive = true;
@@ -647,7 +1033,7 @@ async fn copy_entry_from_legacy_store(
     );
     if !has_whole_blob(&core, &entry.blob) {
         core.close();
-        return Ok(CopyOutcome::Skipped);
+        return Ok(CopyOutcome::Incomplete);
     }
     let mut extra = Map::new();
     if let Some(music) = op.get("music").filter(|music| js_truthy(music)) {
@@ -708,10 +1094,11 @@ async fn copy_channel_ops(
     old_store: &Corestore,
     ops: &[Value],
     existing: &mut HashSet<String>,
-) -> (u64, u64, u64, Vec<String>) {
+) -> (u64, u64, u64, u64, Vec<String>) {
     let mut copied = 0u64;
     let mut skipped = 0u64;
     let mut locked = 0u64;
+    let mut incomplete = 0u64;
     let mut failures = Vec::new();
     for op in ops {
         if closing(shared) {
@@ -732,11 +1119,14 @@ async fn copy_channel_ops(
                 existing.insert(fingerprint);
                 copied += 1;
             }
-            Ok(CopyOutcome::Skipped) => skipped += 1,
+            Ok(CopyOutcome::Incomplete) => {
+                skipped += 1;
+                incomplete += 1;
+            }
             Err(reason) => failures.push(reason),
         }
     }
-    (copied, skipped, locked, failures)
+    (copied, skipped, locked, incomplete, failures)
 }
 
 /// `migrateLegacyDir`: copies locally held public videos from a distinct legacy storage folder
@@ -772,7 +1162,9 @@ async fn migrate_legacy_dir(
     {
         return Ok(LegacyDirReport::default());
     }
-    let founded = read_founded_from_dir(legacy_dir)?;
+    let legacy = read_legacy_identity(legacy_dir);
+    legacy.check()?;
+    let founded = legacy.founded.clone();
     let old_store = Corestore::open_with_options(
         &cs_dir,
         hypercore::storage::StoreOptions {
@@ -782,28 +1174,45 @@ async fn migrate_legacy_dir(
     )
     .map_err(|error| error.to_string())?;
 
-    let holds_active = parse_hex32(&primary).is_some_and(|key| {
-        let disc = hypercore::crypto::discovery_key(&key);
-        old_store
-            .store()
-            .get_infos(
+    let mut probe_error: Option<String> = None;
+    let holds_active = match parse_hex32(&primary) {
+        Some(key) => {
+            let disc = hypercore::crypto::discovery_key(&key);
+            match old_store.store().get_infos(
                 &[disc],
                 hypercore::storage::InfoOptions {
                     auth: false,
                     head: true,
                     hints: false,
                 },
-            )
-            .ok()
-            .and_then(|v| v.into_iter().next().flatten())
-            .and_then(|info| info.head)
-            .is_some_and(|head| head.length > 0)
-    });
+            ) {
+                Ok(infos) => infos
+                    .into_iter()
+                    .next()
+                    .flatten()
+                    .and_then(|info| info.head)
+                    .is_some_and(|head| head.length > 0),
+                // Fail closed: a probe we could not read must not certify the dir reclaimable.
+                Err(error) => {
+                    probe_error = Some(format!(
+                        "inspecting active-channel metadata in {} failed: {error}",
+                        legacy_dir.display()
+                    ));
+                    true
+                }
+            }
+        }
+        None => false,
+    };
 
     let mut copied = 0u64;
     let mut skipped = 0u64;
     let mut locked = 0u64;
+    let mut incomplete = 0u64;
     let mut failures = Vec::new();
+    if let Some(error) = probe_error {
+        failures.push(error);
+    }
     let mut failed_channels = HashSet::new();
     let mut store_unreadable = false;
     match discover_candidate_channels(&old_store, &founded, &primary).await {
@@ -821,12 +1230,13 @@ async fn migrate_legacy_dir(
                     ));
                     continue;
                 };
-                let (c, s, l, channel_failures) =
+                let (c, s, l, inc, channel_failures) =
                     copy_channel_ops(shared, channel, &old_store, &ops, existing).await;
                 copied += c;
                 skipped += s;
                 locked += l;
-                if channel_failures.is_empty() {
+                incomplete += inc;
+                if channel_failures.is_empty() && inc == 0 && l == 0 {
                     if !closing(shared) {
                         migrated.push(key);
                     }
@@ -847,7 +1257,9 @@ async fn migrate_legacy_dir(
     old_store.close().await;
 
     let mut complete = false;
-    if !closing(shared) && failures.is_empty() {
+    // Certify a dir only when every entry was copied or a benign skip: locked (private) entries,
+    // incomplete local blobs and errors all leave the dir unmarked so the next run rescans it.
+    if !closing(shared) && failures.is_empty() && incomplete == 0 && locked == 0 {
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
@@ -860,33 +1272,16 @@ async fn migrate_legacy_dir(
             "locked": locked,
             "holdsActive": holds_active,
         });
-        match serde_json::to_vec(&payload) {
-            Ok(bytes) => {
-                if let Err(error) = std::fs::write(&marker, &bytes) {
-                    failures.push(format!(
-                        "writing migration marker {} failed: {error}",
-                        marker.display()
-                    ));
-                }
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    if let Err(error) =
-                        std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(0o600))
-                    {
-                        failures.push(format!(
-                            "setting permissions on {} failed: {error}",
-                            marker.display()
-                        ));
-                    }
-                }
-            }
+        let mut bytes = payload.to_string();
+        bytes.push('\n');
+        match write_json_state(&marker, bytes.as_bytes()) {
+            Ok(()) => complete = !holds_active,
             Err(error) => failures.push(format!(
-                "serializing migration marker {} failed: {error}",
-                marker.display()
+                "writing migration marker {} failed: {}",
+                marker.display(),
+                error.message()
             )),
         }
-        complete = !holds_active && failures.is_empty();
     }
     Ok(LegacyDirReport {
         copied,
@@ -919,11 +1314,14 @@ fn read_migration_marker(marker: &Path, primary: &str) -> Option<(u64, bool)> {
 
 /// Copies owned media out of pre-unification legacy store folders, then deletes each folder whose
 /// copy completed with zero private/locked entries left behind and no overlap with the active or
-/// protected folders (`reclaimLegacyStorage`).
+/// protected folders (`reclaimLegacyStorage`). A folder of another or unproven account is never
+/// deleted and its follows are never imported; a folder holding Discover follows goes only after
+/// `import_follows` saved every one of them in the active store.
 pub async fn reclaim_legacy_storage(
     shared: Arc<Shared>,
     legacy_dirs: Vec<String>,
     protect_dirs: Vec<String>,
+    import_follows: Option<FollowsImporter>,
 ) -> Result<ReclaimLegacyStorageResult, String> {
     let res = migrate_local_library(
         Arc::clone(&shared),
@@ -974,6 +1372,8 @@ pub async fn reclaim_legacy_storage(
         if closing(&shared)
             || scan.is_some_and(|entry| !entry.complete || entry.locked > 0)
             || read_migration_marker(&dir.join(&marker_name), &primary) != Some((0, false))
+            || !is_active_account_dir(&shared, &dir).await
+            || !discover_follows_moved(&dir, import_follows.as_ref())
         {
             kept += 1;
             continue;
@@ -1201,6 +1601,11 @@ mod tests {
         // A corrupt marker is never trusted.
         std::fs::write(&marker, " { not json ").expect("write corrupt marker");
         assert!(read_migration_marker(&marker, &primary).is_none());
+    }
+
+    fn read_founded_from_dir(dir: &Path) -> Result<String, String> {
+        let legacy = read_legacy_identity(dir);
+        legacy.check().map(|()| legacy.founded.clone())
     }
 
     #[test]

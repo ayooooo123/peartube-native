@@ -283,7 +283,7 @@ pub trait CastBridge: Send + Sync {
 pub trait DiscoverBridge: Send + Sync {
     fn list_creators(&self) -> Value;
     fn follow_creator<'a>(&'a self, payload: Value) -> BoxFuture<'a, Result<Value, HttpError>>;
-    fn unfollow_creator(&self, id: &str) -> Value;
+    fn unfollow_creator(&self, id: &str) -> Result<Value, HttpError>;
     fn feed<'a>(
         &'a self,
         source: String,
@@ -675,6 +675,34 @@ impl<N: Node> Api<N> {
             node.as_ref().and_then(|n| n.meta()).as_deref(),
             self.fallback_p2p_only(),
         )
+    }
+
+    /// `acquirer.list()` (or the fallback list) plus the providers' jobs: `GET /v1/jobs`.
+    fn jobs(&self) -> Value {
+        let mut jobs = match &self.options.acquirer {
+            Some(acquirer) => acquirer.list(),
+            None => self
+                .options
+                .fallback_jobs
+                .as_ref()
+                .map(|jobs| jobs())
+                .unwrap_or_else(|| Value::Array(Vec::new())),
+        };
+        if let (Some(mirror), Value::Array(jobs)) = (&self.options.mirror, &mut jobs) {
+            jobs.extend(mirror.provider_jobs());
+        }
+        jobs
+    }
+
+    /// `diagnosticsReport(state, extra)` over this API's node, acquirer and providers: the
+    /// `GET /v1/diagnostics` reply, and the worker's `diagnostics` reply while the API runs.
+    pub async fn diagnostics_report(&self, extra: Value) -> Value {
+        let channel = match self.node() {
+            Some(node) => Some(crate::diagnostics::channel(&node.status().await)),
+            None => None,
+        };
+        let jobs = self.jobs();
+        crate::diagnostics::report(channel, jobs.as_array().map_or(&[], Vec::as_slice), extra)
     }
 
     pub(crate) fn segments_coordinator(&self) -> &Arc<crate::meta_segments::SegmentsCoordinator> {
@@ -1238,6 +1266,9 @@ impl<N: Node> Api<N> {
             status.insert("settingsOpen".to_owned(), Value::Bool(settings_open));
             return Ok(Some(Value::Object(status)));
         }
+        if *method == Method::GET && path == "/v1/diagnostics" {
+            return Ok(Some(self.diagnostics_report(json!({})).await));
+        }
         if (path == "/v1/settings" || path == "/v1/restart")
             && let Some(settings) = self.settings.as_ref()
         {
@@ -1598,7 +1629,7 @@ impl<N: Node> Api<N> {
                 && let Some(id) = path.strip_prefix("/v1/discover/creators/")
                 && !id.is_empty()
             {
-                let res = discover.unfollow_creator(id);
+                let res = discover.unfollow_creator(id)?;
                 broadcast(&self.sse, "update");
                 return Ok(Some(res));
             }
@@ -1625,7 +1656,12 @@ impl<N: Node> Api<N> {
                 {
                     return Ok(Some(json!({ "storyboard": null })));
                 }
-                return discover.watch(body).await.map(Some);
+                let reply = discover.watch(body).await?;
+                return Ok(Some(if self.clearnet_meta_blocked() {
+                    crate::discover_video::without_subtitles(reply)
+                } else {
+                    reply
+                }));
             }
             if *method == Method::POST && path == "/v1/discover/audio" {
                 if self.clearnet_meta_blocked() {
@@ -2010,19 +2046,7 @@ impl<N: Node> Api<N> {
             return acquirer.add(request).await.map(Some);
         }
         if *method == Method::GET && path == "/v1/jobs" {
-            let mut jobs = match &self.options.acquirer {
-                Some(acquirer) => acquirer.list(),
-                None => self
-                    .options
-                    .fallback_jobs
-                    .as_ref()
-                    .map(|jobs| jobs())
-                    .unwrap_or_else(|| Value::Array(Vec::new())),
-            };
-            if let (Some(mirror), Value::Array(jobs)) = (&self.options.mirror, &mut jobs) {
-                jobs.extend(mirror.provider_jobs());
-            }
-            return Ok(Some(json!({ "jobs": jobs })));
+            return Ok(Some(json!({ "jobs": self.jobs() })));
         }
         if let Some(id) = job_id(path)
             && matches!(*method, Method::GET | Method::DELETE)
@@ -3131,6 +3155,13 @@ impl<N: Node> Api<N> {
             cors(response.headers_mut());
             return response;
         };
+        // Checked per request, so a privacy mode turned on after the watch reply still holds.
+        if self.clearnet_meta_blocked() {
+            let mut response = Response::new(empty_body());
+            *response.status_mut() = StatusCode::NO_CONTENT;
+            cors(response.headers_mut());
+            return response;
+        }
         let proxied = discover.subtitle(method, token).await;
         let mut response = Response::new(proxied.body.into_http_body());
         *response.status_mut() = status(proxied.status);
@@ -3444,6 +3475,7 @@ fn cors(headers: &mut HeaderMap) {
 
 fn is_owner_path(path: &str) -> bool {
     path == "/v1/settings"
+        || path == "/v1/diagnostics"
         || path == "/v1/restart"
         || path.starts_with("/v1/identity")
         || path.starts_with("/v1/vault")
@@ -4172,6 +4204,49 @@ mod discover_route_tests {
         assert!(is_owner_path("/v1/discover/feed"));
         assert!(is_owner_path("/v1/discover/browse"));
         assert!(is_owner_path("/v1/discover/thumb/0123456789abcdef0123"));
+    }
+
+    /// app #900: `GET /v1/diagnostics` is an owner path, so a token-guarded relay refuses it
+    /// without the token and gives the owner the report.
+    #[tokio::test]
+    async fn diagnostics_route_answers_the_owner_only() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn get(addr: SocketAddr, auth: Option<&str>) -> String {
+            let mut stream = TcpStream::connect(addr).await.expect("connect");
+            let auth = auth.map_or_else(String::new, |auth| format!("Authorization: {auth}\r\n"));
+            let request = format!(
+                "GET /v1/diagnostics HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n{auth}\r\n"
+            );
+            stream.write_all(request.as_bytes()).await.expect("write");
+            let mut reply = String::new();
+            stream.read_to_string(&mut reply).await.expect("read");
+            reply
+        }
+
+        let token = "t".repeat(32);
+        let api = Arc::new(Api::<crate::node::core::CoreNode>::new(Options {
+            api_token: Some(token.clone()),
+            ..Options::default()
+        }));
+        let server = api
+            .serve(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .expect("bind api server");
+
+        let denied = get(server.addr(), None).await;
+        assert!(denied.starts_with("HTTP/1.1 401"), "{denied}");
+
+        let reply = get(server.addr(), Some(&format!("Bearer {token}"))).await;
+        assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+        let body =
+            &reply[reply.find('{').expect("json body")..=reply.rfind('}').expect("json end")];
+        let report: Value = serde_json::from_str(body).expect("report json");
+        assert_eq!(report["format"], 1);
+        assert_eq!(report["engine"]["runtime"]["name"], "rust");
+        assert_eq!(report["channel"], Value::Null);
+        assert_eq!(report["jobs"], json!([]));
+        assert!(!reply.contains(&token));
     }
 
     #[tokio::test]

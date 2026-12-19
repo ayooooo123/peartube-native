@@ -11,7 +11,7 @@ use bytes::Bytes;
 use serde_json::Value;
 use tokio::sync::{mpsc as tokio_mpsc, oneshot};
 
-use crate::app::{App, SystemClock};
+use crate::app::{App, DiagnosticsReporter, SystemClock};
 use crate::hrpc_server::{
     WorkerHrpcHandler, attach_hrpc, emit_worker_event_value, is_binary_rpc_header,
 };
@@ -75,9 +75,16 @@ fn raise_fd_limit() {
     }
 }
 
-enum Command {
-    Input(String),
+/// What the host hands the backend, in its order: line bytes, and the steps that must follow them.
+enum Ingress {
     Bytes(Vec<u8>),
+    Barrier(mpsc::SyncSender<()>),
+    Shutdown,
+}
+
+enum Command {
+    /// One framed request or event line from the host.
+    Line(String),
     AppCall {
         method: String,
         params: Value,
@@ -105,7 +112,7 @@ pub struct Adapters<F, C, L, A, K> {
 }
 
 pub struct Backend {
-    commands: tokio_mpsc::UnboundedSender<Command>,
+    ingress: tokio_mpsc::UnboundedSender<Ingress>,
     bytes_ingress: Option<Arc<Mutex<BytesIngress>>>,
     suspension: Suspension,
     thread: Mutex<Option<JoinHandle<()>>>,
@@ -222,6 +229,7 @@ impl Backend {
             .and_then(Value::as_bool)
             .unwrap_or(false);
         let (commands, mut incoming) = tokio_mpsc::unbounded_channel();
+        let (ingress, ingress_rx) = tokio_mpsc::unbounded_channel();
         let suspension = Suspension::spawn({
             let commands = commands.clone();
             move |step| {
@@ -233,7 +241,8 @@ impl Backend {
         })
         .map_err(|e| BackendError(e.to_string()))?;
         let parker = suspension.parker();
-        let loop_commands = commands.clone();
+        let loop_commands = commands;
+        let ndjson_ingress = ingress.clone();
         let (ready_tx, ready_rx) =
             mpsc::sync_channel::<Result<Arc<Mutex<BytesIngress>>, String>>(1);
         let (done_tx, done_rx) = mpsc::sync_channel(1);
@@ -270,10 +279,26 @@ impl Backend {
                             write_bytes_sink(&writer_sink, bytes.to_vec());
                         }
                     });
+                    let mut app =
+                        App::new(factory, clock.clone(), lan, api, cast, events, changes, parker);
+                    app.set_stream_server(stream_server);
+                    let answer_sink = Arc::clone(&sink);
+                    tokio::spawn(frontdoor(
+                        ingress_rx,
+                        loop_commands.clone(),
+                        app.diagnostics_reporter(),
+                        move |line: String| write_bytes_sink(&answer_sink, line.into_bytes()),
+                    ));
                     let call_tx = loop_commands.clone();
+                    let reporter = app.diagnostics_reporter();
                     let app_call = Arc::new(move |method: String, params: Value| {
                         let tx = call_tx.clone();
+                        let reporter = reporter.clone();
                         Box::pin(async move {
+                            // Never queued behind the loop: it answers while a call hangs there.
+                            if method == "diagnostics" {
+                                return Ok(reporter.report().await);
+                            }
                             let (reply_tx, reply_rx) = oneshot::channel();
                             tx.send(Command::AppCall {
                                 method,
@@ -303,15 +328,9 @@ impl Backend {
                         hrpc_client,
                         emit: Arc::clone(&emit),
                         sink: Arc::clone(&sink),
-                        commands: loop_commands.clone(),
+                        ingress: ndjson_ingress,
                     }));
                     let _ = ready_tx.send(Ok(Arc::clone(&ingress)));
-
-                    let mut app =
-                        App::new(factory, clock.clone(), lan, api, cast, events, changes, parker);
-                    app.set_stream_server(stream_server);
-                    let mut framing = Framer::new();
-                    let mut lines: Vec<String> = Vec::new();
 
                     loop {
                         while let Some(timer) = app.take_due() {
@@ -322,27 +341,12 @@ impl Backend {
                         tokio::select! {
                             command = incoming.recv() => match command {
                                 None => break,
-                                Some(Command::Input(text)) => {
-                                    handle_ndjson_bytes(
-                                        text.as_bytes(),
-                                        &mut framing,
-                                        &mut app,
-                                        &mut event_rx,
-                                        &mut lines,
-                                        &emit,
-                                        &sink,
-                                    ).await;
-                                }
-                                Some(Command::Bytes(bytes)) => {
-                                    handle_ndjson_bytes(
-                                        &bytes,
-                                        &mut framing,
-                                        &mut app,
-                                        &mut event_rx,
-                                        &mut lines,
-                                        &emit,
-                                        &sink,
-                                    ).await;
+                                Some(Command::Line(line)) => {
+                                    let response = lifecycle::input(&mut app, &line).await;
+                                    drain_bytes_events(&mut event_rx, &emit, &sink);
+                                    if let Some(response) = response {
+                                        write_bytes_sink(&sink, response.into_bytes());
+                                    }
                                 }
                                 Some(Command::AppCall { method, params, reply }) => {
                                     let res = lifecycle::call(&mut app, &method, params).await;
@@ -388,13 +392,13 @@ impl Backend {
                 });
             })
             .map_err(|e| BackendError(e.to_string()))?;
-        let ingress = ready_rx
+        let bytes_ingress = ready_rx
             .recv()
             .map_err(|e| BackendError(e.to_string()))?
             .map_err(BackendError)?;
         Ok(Self {
-            commands,
-            bytes_ingress: Some(ingress),
+            ingress,
+            bytes_ingress: Some(bytes_ingress),
             suspension,
             thread: Mutex::new(Some(thread)),
             done: Mutex::new(Some(done_rx)),
@@ -419,6 +423,7 @@ impl Backend {
             .and_then(Value::as_bool)
             .unwrap_or(true);
         let (commands, mut incoming) = tokio_mpsc::unbounded_channel();
+        let (ingress, ingress_rx) = tokio_mpsc::unbounded_channel();
         let suspension = Suspension::spawn({
             let commands = commands.clone();
             move |step| {
@@ -450,16 +455,18 @@ impl Backend {
                 runtime.block_on(async move {
                     let (changes, mut change_rx) = tokio_mpsc::unbounded_channel();
                     let (events, mut event_rx) = tokio_mpsc::unbounded_channel();
-                    let sink = Mutex::new(on_line);
-                    let write = |line: String| {
-                        let sink = sink.lock().unwrap_or_else(|error| error.into_inner());
-                        sink(line);
-                    };
+                    let sink = Arc::new(Mutex::new(on_line));
                     let mut app =
                         App::new(factory, clock.clone(), lan, api, cast, events, changes, parker);
                     app.set_stream_server(stream_server);
-                    let mut framing = Framer::new();
-                    let mut lines: Vec<String> = Vec::new();
+                    let answer_sink = Arc::clone(&sink);
+                    tokio::spawn(frontdoor(
+                        ingress_rx,
+                        commands,
+                        app.diagnostics_reporter(),
+                        move |line: String| write(&answer_sink, line),
+                    ));
+                    let write = |line: String| write(&sink, line);
                     loop {
                         while let Some(timer) = app.take_due() {
                             app.timer(timer).await;
@@ -469,26 +476,11 @@ impl Backend {
                         tokio::select! {
                             command = incoming.recv() => match command {
                                 None => break,
-                                Some(Command::Input(text)) => {
-                                    lines.clear();
-                                    framing.push(text.as_bytes(), |line| lines.push(line.to_owned()));
-                                    for line in lines.drain(..) {
-                                        let response = lifecycle::input(&mut app, &line).await;
-                                        write_events(&mut event_rx, &write);
-                                        if let Some(response) = response {
-                                            write(response);
-                                        }
-                                    }
-                                }
-                                Some(Command::Bytes(bytes)) => {
-                                    lines.clear();
-                                    framing.push(&bytes, |line| lines.push(line.to_owned()));
-                                    for line in lines.drain(..) {
-                                        let response = lifecycle::input(&mut app, &line).await;
-                                        write_events(&mut event_rx, &write);
-                                        if let Some(response) = response {
-                                            write(response);
-                                        }
+                                Some(Command::Line(line)) => {
+                                    let response = lifecycle::input(&mut app, &line).await;
+                                    write_events(&mut event_rx, &write);
+                                    if let Some(response) = response {
+                                        write(response);
                                     }
                                 }
                                 Some(Command::AppCall { method, params, reply }) => {
@@ -528,7 +520,7 @@ impl Backend {
             .map_err(|e| BackendError(e.to_string()))?
             .map_err(BackendError)?;
         Ok(Self {
-            commands,
+            ingress,
             bytes_ingress: None,
             suspension,
             thread: Mutex::new(Some(thread)),
@@ -541,19 +533,14 @@ impl Backend {
         if !line.ends_with('\n') {
             line.push('\n');
         }
-        if let Some(ingress) = &self.bytes_ingress {
-            return push_bytes_ingress(ingress, line.into_bytes());
-        }
-        self.commands
-            .send(Command::Input(line))
-            .map_err(|_| BackendError("backend is shut down".into()))
+        self.send_bytes(line.into_bytes())
     }
     pub fn send_bytes(&self, bytes: Vec<u8>) -> Result<(), BackendError> {
         if let Some(ingress) = &self.bytes_ingress {
             return push_bytes_ingress(ingress, bytes);
         }
-        self.commands
-            .send(Command::Bytes(bytes))
+        self.ingress
+            .send(Ingress::Bytes(bytes))
             .map_err(|_| BackendError("backend is shut down".into()))
     }
     pub fn suspend(&self, linger_ms: u64) {
@@ -572,7 +559,7 @@ impl Backend {
     pub fn caught_up(&self) {
         self.suspension.settle();
         let (reached, applied) = mpsc::sync_channel(1);
-        if self.commands.send(Command::Barrier(reached)).is_ok() {
+        if self.ingress.send(Ingress::Barrier(reached)).is_ok() {
             let _ = applied.recv();
         }
     }
@@ -582,7 +569,7 @@ impl Backend {
         let deadline = std::time::Instant::now() + crate::app::SHUTDOWN_TIMEOUT;
         self.suspension
             .release_with_timeout(crate::app::SHUTDOWN_TIMEOUT);
-        let _ = self.commands.send(Command::Shutdown);
+        let _ = self.ingress.send(Ingress::Shutdown);
         if let Some(handle) = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             let done = self.done.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -631,6 +618,50 @@ fn adapters<L>(
     }
 }
 
+/// Frames the host's lines ahead of the app loop. `worker.js` answers `diagnostics` outside
+/// `serial`, so that request is answered here at once, even while the loop is inside a call;
+/// every other line, and the steps sent after them, reach the loop in order.
+async fn frontdoor<N, A>(
+    mut ingress: tokio_mpsc::UnboundedReceiver<Ingress>,
+    to_loop: tokio_mpsc::UnboundedSender<Command>,
+    reporter: DiagnosticsReporter<N, A>,
+    answer: impl Fn(String) + Clone + Send + Sync + 'static,
+) where
+    N: crate::node::Node + 'static,
+    A: crate::node::api::ApiServer<N> + 'static,
+{
+    let mut framing = Framer::new();
+    let mut lines = Vec::new();
+    while let Some(step) = ingress.recv().await {
+        let forward = match step {
+            Ingress::Bytes(bytes) => {
+                framing.push(&bytes, |line| lines.push(line.to_owned()));
+                None
+            }
+            Ingress::Barrier(reached) => Some(Command::Barrier(reached)),
+            Ingress::Shutdown => Some(Command::Shutdown),
+        };
+        // A closed loop ends the front door: the dropped barrier sender wakes its waiter, and
+        // nothing is left to shut down.
+        if let Some(step) = forward
+            && to_loop.send(step).is_err()
+        {
+            return;
+        }
+        for line in lines.drain(..) {
+            if let Some(id) = lifecycle::diagnostics_request(&line) {
+                let reporter = reporter.clone();
+                let answer = answer.clone();
+                tokio::spawn(async move {
+                    answer(crate::ipc::response(id, Ok(reporter.report().await)));
+                });
+            } else if to_loop.send(Command::Line(line)).is_err() {
+                return;
+            }
+        }
+    }
+}
+
 /// Writes every event the app has queued, in the order it emitted them.
 fn write_events(
     events: &mut tokio_mpsc::UnboundedReceiver<crate::app::AppEvent>,
@@ -657,13 +688,13 @@ enum BytesIngress {
         hrpc_client: HrpcClient,
         emit: Arc<Mutex<BytesEmitMode>>,
         sink: BytesSink,
-        commands: tokio_mpsc::UnboundedSender<Command>,
+        ingress: tokio_mpsc::UnboundedSender<Ingress>,
     },
     Hrpc {
         in_tx: tokio_mpsc::UnboundedSender<Bytes>,
     },
     Ndjson {
-        commands: tokio_mpsc::UnboundedSender<Command>,
+        ingress: tokio_mpsc::UnboundedSender<Ingress>,
     },
     Closed,
 }
@@ -681,8 +712,8 @@ fn push_bytes_ingress(ingress: &Mutex<BytesIngress>, chunk: Vec<u8>) -> Result<(
         BytesIngress::Hrpc { in_tx } => in_tx
             .send(Bytes::from(chunk))
             .map_err(|_| BackendError("backend is shut down".into())),
-        BytesIngress::Ndjson { commands } => commands
-            .send(Command::Bytes(chunk))
+        BytesIngress::Ndjson { ingress } => ingress
+            .send(Ingress::Bytes(chunk))
             .map_err(|_| BackendError("backend is shut down".into())),
         BytesIngress::Closed => Err(BackendError("backend is shut down".into())),
         BytesIngress::Undecided { pending, .. } => {
@@ -697,7 +728,7 @@ fn push_bytes_ingress(ingress: &Mutex<BytesIngress>, chunk: Vec<u8>) -> Result<(
                 hrpc_client,
                 emit,
                 sink,
-                commands,
+                ingress,
             } = prev
             else {
                 unreachable!();
@@ -745,10 +776,10 @@ fn push_bytes_ingress(ingress: &Mutex<BytesIngress>, chunk: Vec<u8>) -> Result<(
                 }
                 drop(hrpc_in_tx);
                 drop(hrpc_client);
-                let res = commands
-                    .send(Command::Bytes(initial))
+                let res = ingress
+                    .send(Ingress::Bytes(initial))
                     .map_err(|_| BackendError("backend is shut down".into()));
-                *guard = BytesIngress::Ndjson { commands };
+                *guard = BytesIngress::Ndjson { ingress };
                 res
             }
         }
@@ -787,33 +818,6 @@ fn drain_bytes_events(
     while let Ok(event) = events.try_recv() {
         if let Ok(val) = serde_json::to_value(&event) {
             emit_bytes_event(emit, sink, val);
-        }
-    }
-}
-
-async fn handle_ndjson_bytes<N, F, C, L, A, K>(
-    chunk: &[u8],
-    framing: &mut Framer,
-    app: &mut App<N, F, C, L, A, K>,
-    event_rx: &mut tokio_mpsc::UnboundedReceiver<crate::app::AppEvent>,
-    lines: &mut Vec<String>,
-    emit: &Mutex<BytesEmitMode>,
-    sink: &BytesSink,
-) where
-    N: crate::node::Node + 'static,
-    F: crate::node::api::NodeFactory<Node = N> + 'static,
-    C: crate::node::api::Clock + 'static,
-    L: crate::node::api::LanFactory<N> + 'static,
-    A: crate::node::api::ApiServer<N> + 'static,
-    K: crate::node::api::CastFactory<N> + 'static,
-{
-    lines.clear();
-    framing.push(chunk, |line| lines.push(line.to_owned()));
-    for line in lines.drain(..) {
-        let response = lifecycle::input(app, &line).await;
-        drain_bytes_events(event_rx, emit, sink);
-        if let Some(response) = response {
-            write_bytes_sink(sink, response.into_bytes());
         }
     }
 }
@@ -1341,9 +1345,92 @@ mod tests {
             t0.elapsed()
         );
 
+        // app #900: worker.js answers `diagnostics` outside `serial`, so Settings > Share
+        // diagnostics works while a start hangs.
+        let diagnostics = tokio::time::timeout(
+            Duration::from_millis(500),
+            client.control_call(&ControlReq {
+                method: "diagnostics".into(),
+                params_json: "{}".into(),
+            }),
+        )
+        .await;
+        assert!(
+            diagnostics.is_ok(),
+            "diagnostics waited behind the blocked start"
+        );
+        let reply = diagnostics
+            .expect("diagnostics answered")
+            .expect("diagnostics ok");
+        let report: Value = serde_json::from_str(&reply.result_json).expect("report json");
+        assert_eq!(report["format"], 1);
+        assert_eq!(report["channel"], Value::Null);
+
         release.notify_one();
         let _ = tokio::time::timeout(Duration::from_secs(2), blocked_start).await;
         forward.abort();
+        backend.shutdown();
+    }
+
+    /// app #900 over the line protocol: a `diagnostics` request is answered while `start` holds
+    /// the loop, with the report shape Android reads.
+    #[tokio::test]
+    async fn ndjson_diagnostics_answers_while_start_holds_the_loop() {
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let adapters = Adapters {
+            factory: Arc::new(BlockingFactory {
+                entered: Arc::clone(&entered),
+                release: Arc::clone(&release),
+            }),
+            clock: Arc::new(SystemClock),
+            lan: Arc::new(Unconfigured),
+            api: None::<Arc<Unconfigured>>,
+            cast: None::<Arc<Unconfigured>>,
+        };
+        let (lines_tx, mut lines_rx) = tokio_mpsc::unbounded_channel::<String>();
+        let backend = Backend::spawn_with(json!({}), adapters, move |line| {
+            // The test stops reading once it has its reply.
+            lines_tx.send(line).unwrap_or_default();
+        })
+        .expect("spawn line backend");
+
+        backend
+            .send(r#"{"id":1,"method":"start","params":{}}"#)
+            .expect("send start");
+        tokio::time::timeout(Duration::from_secs(2), entered.notified())
+            .await
+            .expect("App loop entered blocking start");
+        backend
+            .send(r#"{"id":2,"method":"diagnostics"}"#)
+            .expect("send diagnostics");
+        let reply = tokio::time::timeout(Duration::from_millis(500), async {
+            while let Some(line) = lines_rx.recv().await {
+                let message: Value = serde_json::from_str(&line).expect("line json");
+                if message["id"] == 2 {
+                    return Some(message);
+                }
+            }
+            None
+        })
+        .await;
+        assert!(
+            matches!(reply, Ok(Some(_))),
+            "diagnostics waited behind the blocked start"
+        );
+        let report = reply
+            .expect("diagnostics answered")
+            .expect("diagnostics reply")["result"]
+            .take();
+        assert_eq!(report["format"], 1);
+        assert_eq!(report["engine"]["runtime"]["name"], "rust");
+        assert_eq!(report["nodeOwner"], Value::Null);
+        assert_eq!(report["suspended"], false);
+        assert_eq!(report["channel"], Value::Null);
+        assert_eq!(report["jobs"], json!([]));
+        assert!(report["log"].is_array());
+
+        release.notify_one();
         backend.shutdown();
     }
 }

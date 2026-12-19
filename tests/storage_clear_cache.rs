@@ -849,12 +849,20 @@ async fn reclaim_legacy_storage_deletes_finished_legacy_dir_and_protects_cast_di
         vec![0x24; 8192],
     )
     .expect("write cast dummy");
+    // Reclaim deletes only folders of the active account: the old install held the same seed.
+    let account = "33".repeat(32);
+    std::fs::write(
+        legacy_dir.join("identity.json"),
+        json!({ "masterSeed": account }).to_string(),
+    )
+    .expect("write legacy identity");
 
     let node = create_node(json!({
         "storage": active_dir,
         "bootstrap": ["127.0.0.1:9"],
         "worklet": true,
-        "streamServer": false
+        "streamServer": false,
+        "masterSeed": account
     }))
     .await
     .expect("create_node");
@@ -876,6 +884,7 @@ async fn reclaim_legacy_storage_deletes_finished_legacy_dir_and_protects_cast_di
                 active_dir.display().to_string(),
             ],
             vec![cast_dir.display().to_string()],
+            None,
         )
         .await
         .expect("reclaim_legacy_storage");
@@ -903,15 +912,23 @@ async fn reclaim_legacy_storage_respects_the_marker_safety_fields() {
     let holds_active = root.path().join("holds-active");
     let locked_dir = root.path().join("locked");
     std::fs::create_dir_all(&active_dir).expect("mkdir active");
+    // Reclaim deletes only folders of the active account: each old install held the same seed.
+    let account = "33".repeat(32);
     for dir in [&valid_dir, &holds_active, &locked_dir] {
         std::fs::create_dir_all(dir.join("corestore")).expect("mkdir corestore");
+        std::fs::write(
+            dir.join("identity.json"),
+            json!({ "masterSeed": account }).to_string(),
+        )
+        .expect("write legacy identity");
     }
 
     let node = create_node(json!({
         "storage": active_dir,
         "bootstrap": ["127.0.0.1:9"],
         "worklet": true,
-        "streamServer": false
+        "streamServer": false,
+        "masterSeed": account
     }))
     .await
     .expect("create_node");
@@ -934,6 +951,7 @@ async fn reclaim_legacy_storage_respects_the_marker_safety_fields() {
                 locked_dir.display().to_string(),
             ],
             vec![],
+            None,
         )
         .await
         .expect("reclaim_legacy_storage");
@@ -993,6 +1011,7 @@ async fn reclaim_legacy_storage_fails_closed_when_a_rescan_cannot_prove_safety()
                 old_marker.display().to_string(),
             ],
             vec![],
+            None,
         )
         .await
         .expect_err("an unprovable rescan must fail reclaim");
@@ -1028,7 +1047,7 @@ async fn reclaim_legacy_storage_keeps_a_dir_whose_identity_was_quarantined() {
     .expect("create_node");
 
     let result = node
-        .reclaim_legacy_storage(vec![legacy.display().to_string()], vec![])
+        .reclaim_legacy_storage(vec![legacy.display().to_string()], vec![], None)
         .await;
 
     assert!(legacy.exists(), "the legacy dir must survive: {result:?}");

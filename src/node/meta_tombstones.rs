@@ -2,15 +2,14 @@
 //! (port of `src/node/meta-tombstones.js`).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::node::meta_helpers::{ArtDiskCache, CardDiskCache, DetailDiskCache, write_private_file};
+use crate::external::store::{load_json_state, write_json_state};
+use crate::node::meta_helpers::{ArtDiskCache, CardDiskCache, DetailDiskCache};
 use crate::protocol::is_hex64;
 
 pub const DEFAULT_TOMBSTONE_MAX: usize = 5000;
@@ -92,7 +91,6 @@ impl TombstoneState {
 pub struct TombstoneStore {
     path: PathBuf,
     max_entries: usize,
-    tmp_seq: AtomicU64,
     state: Mutex<TombstoneState>,
 }
 
@@ -104,45 +102,45 @@ impl TombstoneStore {
             .filter(|&n| n > 0)
             .unwrap_or(DEFAULT_TOMBSTONE_MAX);
         let mut state = TombstoneState::default();
-        if let Ok(raw) = fs::read(&path)
-            && let Ok(Value::Array(items)) = serde_json::from_slice::<Value>(&raw)
-        {
-            for item in &items {
-                let Some([source, key]) = item.as_array().map(Vec::as_slice) else {
-                    continue;
-                };
-                let (Some(source), Some(key)) = (source.as_str(), key.as_str()) else {
-                    continue;
-                };
-                if let Some(source) = clean_source(source)
-                    && is_meta_record_key(key)
-                {
-                    state.add(&source, key, max_entries);
-                }
+        let items = load_json_state(&path, Vec::new, |bytes| {
+            serde_json::from_slice::<Vec<Value>>(bytes).map_err(|err| err.to_string())
+        })
+        .unwrap_or_else(|err| {
+            eprintln!("meta-tombstones.json load failed: {}", err.message());
+            Vec::new()
+        });
+        for item in &items {
+            let Some([source, key]) = item.as_array().map(Vec::as_slice) else {
+                continue;
+            };
+            let (Some(source), Some(key)) = (source.as_str(), key.as_str()) else {
+                continue;
+            };
+            if let Some(source) = clean_source(source)
+                && is_meta_record_key(key)
+            {
+                state.add(&source, key, max_entries);
             }
         }
         Self {
             path,
             max_entries,
-            tmp_seq: AtomicU64::new(0),
             state: Mutex::new(state),
         }
     }
 
     fn persist(&self, state: &TombstoneState) {
         let pairs: Vec<&Tombstone> = state.order.values().collect();
-        let Ok(raw) = serde_json::to_vec(&pairs) else {
-            return;
+        let mut raw = match serde_json::to_vec(&pairs) {
+            Ok(raw) => raw,
+            Err(err) => {
+                eprintln!("meta-tombstones.json serialization failed: {err}");
+                return;
+            }
         };
-        if let Some(dir) = self.path.parent() {
-            let _ = fs::create_dir_all(dir);
-        }
-        let seq = self.tmp_seq.fetch_add(1, Ordering::Relaxed) + 1;
-        let mut tmp = self.path.clone().into_os_string();
-        tmp.push(format!(".tmp.{}.{seq}", std::process::id()));
-        let tmp = PathBuf::from(tmp);
-        if write_private_file(&tmp, &raw).is_err() || fs::rename(&tmp, &self.path).is_err() {
-            let _ = fs::remove_file(&tmp);
+        raw.push(b'\n');
+        if let Err(err) = write_json_state(&self.path, &raw) {
+            eprintln!("meta-tombstones.json save failed: {}", err.message());
         }
     }
 
@@ -346,6 +344,7 @@ impl MetaCaches {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     const SRC_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const SRC_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";

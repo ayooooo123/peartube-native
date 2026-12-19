@@ -44,6 +44,19 @@ pub use crate::node::api::WorkerEvent as AppEvent;
 const MAX_LINGER_MS: u64 = 5_000;
 /// Bounded wall-clock teardown budget for shutdown across worker, backend, and FFI.
 pub(crate) const SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+/// The app's own close budget (`teardownMs`): 1 s inside the hosts' [`SHUTDOWN_TIMEOUT`] grace,
+/// so a stalled close is reported and the diagnostics log flushed before the host stops waiting.
+pub(crate) const TEARDOWN_TIMEOUT: std::time::Duration = teardown_budget(SHUTDOWN_TIMEOUT);
+
+/// `teardownMs = max(1 s, grace - 1 s)`.
+const fn teardown_budget(grace: std::time::Duration) -> std::time::Duration {
+    let budget = grace.saturating_sub(std::time::Duration::from_secs(1));
+    if budget.as_millis() < 1_000 {
+        std::time::Duration::from_secs(1)
+    } else {
+        budget
+    }
+}
 
 /// RAII guard that notifies a `sync_channel(1)` waiter when a worker thread exits (even on panic).
 pub(crate) struct SignalOnDrop(Option<std_mpsc::SyncSender<()>>);
@@ -82,14 +95,21 @@ pub(crate) fn join_with_timeout(
     };
     if finished {
         if let Err(err) = handle.join() {
-            eprintln!("{label}: worker thread panicked on shutdown: {err:?}");
+            crate::diagnostics::log(
+                crate::diagnostics::Level::Error,
+                format_args!("{label}: worker thread panicked on shutdown: {err:?}"),
+            );
         }
     } else {
-        eprintln!(
-            "{label}: thread shutdown timed out after {}s; detaching",
-            timeout.as_secs()
+        crate::diagnostics::log(
+            crate::diagnostics::Level::Error,
+            format_args!(
+                "{label}: thread shutdown timed out after {}s; detaching",
+                timeout.as_secs()
+            ),
         );
     }
+    crate::diagnostics::flush();
 }
 /// Re-check the device's address on this cadence.
 const LAN_POLL_MS: u64 = 10_000;
@@ -142,6 +162,16 @@ fn lock<T>(cell: &Mutex<T>) -> MutexGuard<'_, T> {
 pub(crate) enum Owner {
     App,
     Receiver,
+}
+
+impl Owner {
+    /// `nodeOwner` as `worker.js` names it.
+    fn name(self) -> &'static str {
+        match self {
+            Self::App => "app",
+            Self::Receiver => "receiver",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -556,6 +586,44 @@ struct Shared<N: Node, A> {
     guest_receiver_storage: Mutex<Option<String>>,
     /// Guest receiver store bound to the channel key produced by a committed QR link.
     pending_guest_handoff: Mutex<Option<PendingGuestHandoff>>,
+    /// Who opened the current node (`nodeOwner`).
+    node_owner: Mutex<Option<Owner>>,
+}
+
+/// Answers `diagnostics` beside the app loop: `worker.js` never queues it behind `serial`, so a
+/// report comes back while a start or a call hangs there.
+pub(crate) struct DiagnosticsReporter<N: Node, A> {
+    shared: Arc<Shared<N, A>>,
+}
+
+impl<N: Node, A> Clone for DiagnosticsReporter<N, A> {
+    fn clone(&self) -> Self {
+        Self {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+}
+
+impl<N: Node, A: ApiServer<N>> DiagnosticsReporter<N, A> {
+    /// `diagnosticsReport(peerApi?.state || { node }, { nodeOwner, suspended })`.
+    pub(crate) async fn report(&self) -> Value {
+        let extra = json!({
+            "nodeOwner": lock(&self.shared.node_owner).map(Owner::name),
+            "suspended": self.shared.suspended.load(Ordering::Relaxed),
+        });
+        let api = lock(&self.shared.api).clone();
+        if let Some(api) = api
+            && let Some(report) = api.diagnostics(extra.clone()).await
+        {
+            return report;
+        }
+        let node = lock(&self.shared.node).clone();
+        let channel = match node {
+            Some(node) => Some(crate::diagnostics::channel(&node.status().await)),
+            None => None,
+        };
+        crate::diagnostics::report(channel, &[], extra)
+    }
 }
 
 pub struct App<N, F, C, L, A, K>
@@ -586,7 +654,6 @@ where
     /// The forwarder tasks `attach_node` spawned for the current node, aborted on restart/retire
     /// so the closed node and its caches are actually dropped.
     node_tasks: Vec<tokio::task::JoinHandle<()>>,
-    node_owner: Option<Owner>,
     current_storage_dir: Option<String>,
     api_url: Option<String>,
     lan_wanted: bool,
@@ -636,6 +703,7 @@ where
             live_ip: Mutex::new(None),
             guest_receiver_storage: Mutex::new(None),
             pending_guest_handoff: Mutex::new(None),
+            node_owner: Mutex::new(None),
         });
         let mut app = Self {
             factory,
@@ -655,7 +723,6 @@ where
             last_external_migration_error: None,
             migrate_task: None,
             node_tasks: Vec::new(),
-            node_owner: None,
             current_storage_dir: None,
             api_url: None,
             lan_wanted: false,
@@ -826,6 +893,19 @@ where
     pub(crate) async fn shutdown(&mut self) {
         self.timers.clear();
         self.close_worker().await;
+        crate::diagnostics::flush();
+    }
+
+    /// The handle a host answers `diagnostics` with outside this app's loop.
+    pub(crate) fn diagnostics_reporter(&self) -> DiagnosticsReporter<N, A> {
+        DiagnosticsReporter {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+
+    /// `diagnostics`: the redacted log and state (Settings > Share diagnostics).
+    pub async fn diagnostics(&self) -> Value {
+        self.diagnostics_reporter().report().await
     }
 
     /// The host could not read its input; the app reports it and carries on.
@@ -854,6 +934,14 @@ where
 
     fn set_suspended(&self, suspended: bool) {
         self.shared.suspended.store(suspended, Ordering::Relaxed);
+    }
+
+    fn node_owner(&self) -> Option<Owner> {
+        *lock(&self.shared.node_owner)
+    }
+
+    fn set_node_owner(&self, owner: Option<Owner>) {
+        *lock(&self.shared.node_owner) = owner;
     }
 
     fn node(&self) -> Option<Arc<N>> {
@@ -1029,7 +1117,7 @@ where
 
     async fn attach_node(&mut self, node: Arc<N>, owner: Owner) {
         self.set_node(Some(node.clone()));
-        self.node_owner = Some(owner);
+        self.set_node_owner(Some(owner));
         let changes = self.changes.clone();
         let listener = node.swarm().on_update(Arc::new(move || {
             let _ = changes.send(());
@@ -1372,11 +1460,21 @@ where
 
     /// The old swarm's listener goes first: closing it fires an update per connection.
     async fn close_worker(&mut self) {
-        if let Some(task) = self.migrate_task.take() {
+        let migrate = self.migrate_task.take();
+        for task in self.node_tasks.iter().chain(&migrate) {
             task.abort();
         }
-        for task in self.node_tasks.drain(..) {
-            task.abort();
+        // Wait for every forwarder and the migration run to observe the abort before the node
+        // state is cleared, so an in-flight pair-event forwarder cannot revive a dead node.
+        for task in self.node_tasks.drain(..).chain(migrate) {
+            if let Err(error) = task.await
+                && !error.is_cancelled()
+            {
+                crate::diagnostics::log(
+                    crate::diagnostics::Level::Error,
+                    format_args!("node task failed: {error}"),
+                );
+            }
         }
         let update_timer = self.update_timer.take();
         self.cancel(update_timer);
@@ -1388,19 +1486,22 @@ where
         self.set_cast(None);
         self.api_url = None;
         self.current_storage_dir = None;
-        self.node_owner = None;
+        self.set_node_owner(None);
         self.lan_host = None;
         self.lan_error = None;
         self.lan_note = None;
-        let deadline = tokio::time::Instant::now() + SHUTDOWN_TIMEOUT;
+        let deadline = tokio::time::Instant::now() + TEARDOWN_TIMEOUT;
         if let Some(cast) = cast {
             let budget = deadline
                 .saturating_duration_since(tokio::time::Instant::now())
                 .min(std::time::Duration::from_secs(3));
             if tokio::time::timeout(budget, cast.close()).await.is_err() {
-                eprintln!(
-                    "app: cast.close() timed out after {}s during shutdown",
-                    budget.as_secs()
+                crate::diagnostics::log(
+                    crate::diagnostics::Level::Warn,
+                    format_args!(
+                        "app: cast.close() timed out after {}s during shutdown",
+                        budget.as_secs()
+                    ),
                 );
             }
         }
@@ -1409,9 +1510,12 @@ where
                 .saturating_duration_since(tokio::time::Instant::now())
                 .min(std::time::Duration::from_secs(4));
             if tokio::time::timeout(budget, api.close()).await.is_err() {
-                eprintln!(
-                    "app: api.close() timed out after {}s during shutdown",
-                    budget.as_secs()
+                crate::diagnostics::log(
+                    crate::diagnostics::Level::Warn,
+                    format_args!(
+                        "app: api.close() timed out after {}s during shutdown",
+                        budget.as_secs()
+                    ),
                 );
             }
         }
@@ -1422,10 +1526,16 @@ where
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         match tokio::time::timeout(remaining, node.close()).await {
             Ok(Ok(())) => {}
-            Ok(Err(error)) => eprintln!("node close failed: {error}"),
-            Err(_) => eprintln!(
-                "app: node.close() timed out after {}s total shutdown budget",
-                SHUTDOWN_TIMEOUT.as_secs()
+            Ok(Err(error)) => crate::diagnostics::log(
+                crate::diagnostics::Level::Error,
+                format_args!("node close failed: {error}"),
+            ),
+            Err(_) => crate::diagnostics::log(
+                crate::diagnostics::Level::Error,
+                format_args!(
+                    "app: node.close() timed out after {}s total shutdown budget",
+                    TEARDOWN_TIMEOUT.as_secs()
+                ),
             ),
         }
     }
@@ -1544,6 +1654,19 @@ where
         options.join = !found
             && (master_seed.is_some() || options.mnemonic.is_some())
             && options.tracker.is_none();
+        if !request.keep_current_storage && !guest {
+            crate::node::migrate::adopt_legacy_node_store(
+                std::path::Path::new(&options.storage),
+                options.tracker.as_deref().unwrap_or_default(),
+                request
+                    .master_seed
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| request.settings.get("masterSeed").and_then(Value::as_str))
+                    .unwrap_or_default(),
+                options.mnemonic.as_deref().unwrap_or_default(),
+            );
+        }
         let use_receiver_key = request
             .use_receiver_key
             .as_ref()
@@ -1585,6 +1708,19 @@ where
             .create(node_cfg)
             .await
             .map_err(|error| error.to_string())?;
+        // `openNode` attaches the log file once the storage dir is open; the native factory opens
+        // storage, network and meta in one call, so the three events follow it.
+        if !options.storage.is_empty() {
+            crate::diagnostics::attach_log_file(std::path::Path::new(&options.storage));
+        }
+        crate::diagnostics::event(
+            crate::diagnostics::Level::Info,
+            "node",
+            "storage open",
+            Some(json!({ "worklet": true, "guest": guest })),
+        );
+        crate::diagnostics::event(crate::diagnostics::Level::Info, "node", "network up", None);
+        crate::diagnostics::event(crate::diagnostics::Level::Info, "node", "open", None);
         self.attach_node(node.clone(), Owner::App).await;
         self.current_storage_dir = (!options.storage.is_empty()).then(|| options.storage.clone());
         let vault = node.vault_status().await;
@@ -2261,8 +2397,16 @@ where
         if let Some(cast_dir) = self.cast_storage.clone() {
             protect_dirs.push(cast_dir);
         }
+        let api = lock(&self.shared.api).clone();
         let res = node
-            .reclaim_legacy_storage(request.legacy_dirs, protect_dirs)
+            .reclaim_legacy_storage(
+                request.legacy_dirs,
+                protect_dirs,
+                Some(Arc::new(move |dir| {
+                    api.as_ref()
+                        .is_some_and(|api| api.import_legacy_follows(dir))
+                })),
+            )
             .await?;
         if res.migrated > 0 || res.removed > 0 {
             self.update();
@@ -2371,7 +2515,7 @@ where
         let retire = match self.cast() {
             Some(cast) => {
                 moved_peer
-                    && self.node_owner == Some(Owner::Receiver)
+                    && self.node_owner() == Some(Owner::Receiver)
                     && cast
                         .status()
                         .get("receiverMode")
@@ -2866,6 +3010,32 @@ mod memory_budget_tests {
     }
 }
 
+/// app #827: `teardownMs = Math.max(1_000, grace - 1_000)` leaves the app a second inside the
+/// host's grace to report a stalled close and flush the diagnostics log.
+#[cfg(test)]
+mod teardown_tests {
+    use std::time::Duration;
+
+    use super::{SHUTDOWN_TIMEOUT, TEARDOWN_TIMEOUT, teardown_budget};
+
+    #[test]
+    fn teardown_ends_a_second_inside_the_host_grace() {
+        assert_eq!(
+            teardown_budget(Duration::from_secs(5)),
+            Duration::from_secs(4)
+        );
+        assert_eq!(
+            teardown_budget(Duration::from_secs(15)),
+            Duration::from_secs(14)
+        );
+        assert_eq!(
+            teardown_budget(Duration::from_millis(1_500)),
+            Duration::from_secs(1)
+        );
+        assert_eq!(TEARDOWN_TIMEOUT, SHUTDOWN_TIMEOUT - Duration::from_secs(1));
+    }
+}
+
 /// `suspend()`/`resume()` in `src/index.js` through the host's handle, with a real node.
 #[cfg(test)]
 mod suspend_tests {
@@ -3335,6 +3505,79 @@ mod suspend_tests {
             );
             thread::sleep(Duration::from_millis(10));
         }
+        host.shutdown();
+    }
+
+    /// `close_worker` aborts and awaits every forwarder before it returns, so the old generation is
+    /// quiescent at the restart boundary: its `CoreNode` is already released, not just eventually.
+    #[test]
+    fn close_worker_joins_the_forwarders_before_it_returns() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let host = Arc::new(AppHost::spawn(None).expect("spawn host"));
+        let node = open(&host, dir.path());
+        let weak = Arc::downgrade(&node);
+        drop(node);
+
+        done(&call(
+            &host,
+            Box::new(move |app| {
+                Box::pin(async move {
+                    app.close_worker().await;
+                    Ok(())
+                })
+            }),
+        ))
+        .expect("close_worker call");
+
+        assert!(
+            weak.upgrade().is_none(),
+            "the old node must be fully released when close_worker returns"
+        );
+        host.shutdown();
+    }
+
+    #[test]
+    fn close_waits_for_an_event_already_in_a_forwarder_poll() {
+        let host = Arc::new(AppHost::spawn(None).expect("host"));
+        let (entered, running) = std_mpsc::channel();
+        let (release, resume) = std_mpsc::channel();
+        let (sent, event) = std_mpsc::channel();
+        done(&call(
+            &host,
+            Box::new(move |app| {
+                Box::pin(async move {
+                    let events = app.events.clone();
+                    app.node_tasks.push(tokio::spawn(async move {
+                        // Model the synchronous section between receiving and forwarding a pair event.
+                        entered.send(()).expect("enter poll");
+                        resume.recv_timeout(LONG).expect("release poll");
+                        events.send(AppEvent::Account).expect("forward event");
+                        sent.send(()).expect("sent");
+                    }));
+                    Ok(())
+                })
+            }),
+        ))
+        .expect("attach");
+        done(&running);
+        let (starting, started) = std_mpsc::channel();
+        let closed = call(
+            &host,
+            Box::new(move |app| {
+                Box::pin(async move {
+                    starting.send(()).expect("start close");
+                    app.close_worker().await;
+                    Ok(())
+                })
+            }),
+        );
+        done(&started);
+        assert!(blocked(&closed), "close retired a running forwarder");
+        release.send(()).expect("release");
+        done(&closed).expect("close");
+        event
+            .try_recv()
+            .expect("old event must finish before close returns");
         host.shutdown();
     }
 
