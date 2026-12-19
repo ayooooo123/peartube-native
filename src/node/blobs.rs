@@ -979,6 +979,16 @@ where
         self.hex_gate(key).lock_owned().await
     }
 
+    // Time out only acquisition, never an in-progress clear. Dropping the waiter cancels it.
+    pub(super) async fn cleanup_gate(
+        &self,
+        key: [u8; 32],
+    ) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        tokio::time::timeout(super::core::REMOVE_GATE_WAIT, self.blob_gate(key))
+            .await
+            .ok()
+    }
+
     /// The gate an announce of `key` takes: counted as queued for the file while it waits, so
     /// the holder of the gate knows a reference it cannot see yet is coming. Refused when this
     /// device freed the file while the announce waited.
@@ -1793,7 +1803,9 @@ where
             {
                 continue;
             }
-            let _gate = self.hex_gate(key).lock_owned().await;
+            let Ok(_gate) = self.hex_gate(key).try_lock_owned() else {
+                continue;
+            };
             if self.inner.host.closing()
                 || self.inner.store.store().is_closed()
                 || self.is_owned_blob(&key)
@@ -3335,7 +3347,9 @@ where
         {
             return (0, None);
         }
-        let _gate = self.hex_gate(*key).lock_owned().await;
+        let Some(_gate) = self.cleanup_gate(*key).await else {
+            return (0, None);
+        };
         if self.inner.host.closing()
             || self.inner.store.store().is_closed()
             || self.is_owned_blob(key)
@@ -3784,6 +3798,15 @@ where
         if let Some(key) = key {
             return self.clear_cache_entry(key).await;
         }
+        self.clear_all_cached(keep_blobs_hex, keep_blobs_hex.is_some())
+            .await
+    }
+
+    pub(super) async fn clear_all_cached(
+        &self,
+        keep_blobs_hex: Option<[u8; 32]>,
+        streaming: bool,
+    ) -> Result<CacheCleared, BlobsError> {
         self.abort_all_streams(None, keep_blobs_hex);
         {
             let mut warm = lock(&self.inner.warm);
@@ -3825,10 +3848,7 @@ where
         self.write_lru();
         // Always compact on full Clear Cache even when `cleared == 0`, so dead `.blob` files from
         // earlier evictions or tombstoned cores leave the disk immediately.
-        let reclaimed = self
-            .gc_storage(true, keep_blobs_hex.is_some())
-            .await
-            .reclaimed_bytes;
+        let reclaimed = self.gc_storage(true, streaming).await.reclaimed_bytes;
         self.inner.host.update();
         Ok(CacheCleared {
             cleared_bytes: cleared,
@@ -3857,7 +3877,12 @@ where
         }
         self.abort_all_streams(Some(blobs), None);
         self.forget_warm(&blobs);
-        let _gate = self.hex_gate(blobs).lock_owned().await;
+        let Some(_gate) = self.cleanup_gate(blobs).await else {
+            return Ok(CacheCleared {
+                cleared_bytes: 0,
+                reclaimed_bytes: 0,
+            });
+        };
         if self.inner.host.closing()
             || self.inner.store.store().is_closed()
             || self.is_owned_blob(&blobs)

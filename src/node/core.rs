@@ -1050,6 +1050,15 @@ impl CoreNode {
         self.blobs().on_stream_idle();
     }
 
+    // A cast below the disk reserve keeps no file but still cannot relocate live blobs.
+    pub(crate) async fn clear_streaming_cache(&self, keep: Option<&str>) -> Result<(), NodeError> {
+        self.blobs()
+            .clear_all_cached(keep.and_then(parse_hex32), true)
+            .await?;
+        self.meta().clear_caches();
+        Ok(())
+    }
+
     fn blobs(&self) -> &Blobs<Arc<Channel>, Arc<Network>, Host> {
         self.inner.blobs.get().expect("blobs open")
     }
@@ -4336,9 +4345,7 @@ impl Node for CoreNode {
         // lands under the same gate, so the entries read here are every entry that plays from it
         // when its blocks go. A gate still busy after `REMOVE_GATE_WAIT` keeps its file.
         for key in blobs.owned_blobs().into_keys() {
-            let gate = tokio::time::timeout(REMOVE_GATE_WAIT, blobs.blob_gate(key))
-                .await
-                .ok();
+            let gate = blobs.cleanup_gate(key).await;
             if !blobs.is_releasable(&key) {
                 continue;
             }
@@ -4613,7 +4620,7 @@ fn api_meta(meta: super::api::PutMeta) -> BlobPutMeta {
 //    file.
 
 /// How long Remove all saved media waits for a file's gate (rule 1).
-const REMOVE_GATE_WAIT: Duration = Duration::from_secs(5);
+pub(super) const REMOVE_GATE_WAIT: Duration = Duration::from_secs(5);
 
 /// What Remove all saved media read of the entries that play from one file, under its gate.
 /// Each holds the entries the catalog lists for the file.

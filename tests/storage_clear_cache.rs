@@ -1472,6 +1472,26 @@ async fn clear_cache_frees_dead_blob_space_in_a_file_that_also_holds_kept_media(
     }))
     .await
     .expect("create_node");
+    // A cast below the streaming reserve keeps no file, but cannot afford to copy live blobs.
+    use peartube_native::cast::adapters::NodePeer;
+    use peartube_native::cast::traits::{CastPeer, ClearCacheOptions};
+    let receiver = NodePeer::new(node.clone());
+    receiver.clear_cache(ClearCacheOptions::default()).await;
+    let cached_core = node
+        .blob_core(&hex_encode(&cached_key))
+        .await
+        .expect("cache");
+    assert_eq!(
+        cached_core.count_local(0, cached.len() as u64),
+        0,
+        "the cast evicted the cached blocks"
+    );
+    assert!(
+        blob_file_bytes(&storage) >= kept_bytes + dead_bytes,
+        "low-disk cast must not relocate live blobs"
+    );
+    drop(cached_core);
+    drop(receiver);
     node.clear_cache(None, None).await.expect("clear_cache");
     node.close().await.expect("close node");
 
@@ -1924,8 +1944,12 @@ async fn remove_saved_media_keeps_a_file_announced_while_it_runs() {
 async fn remove_saved_media_stops_advertising_a_relay_copy_it_frees() {
     let root = tempfile::tempdir().expect("root");
     let publisher = removal_node(&root.path().join("publisher")).await;
+    let owner = removal_node(&root.path().join("owner")).await;
+    let channel = owner.status().await.channel;
+    owner.close().await.expect("close owner");
     let relay = create_node(json!({
         "storage": root.path().join("relay"),
+        "tracker": channel,
         "bootstrap": ["127.0.0.1:9"],
         "worklet": true,
         "streamServer": false,
@@ -1965,6 +1989,29 @@ async fn remove_saved_media_stops_advertising_a_relay_copy_it_frees() {
         relay.net().content_topics().contains(&key),
         "the relay advertises the copy it holds"
     );
+
+    assert!(!relay.status().await.writable, "the owner is offline");
+    let op = serde_json::to_value(&published.announce).expect("announce");
+    let mut blocked = Box::pin(relay.append(op));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), &mut blocked)
+            .await
+            .is_err(),
+        "the announce is waiting for admission"
+    );
+    let removed = tokio::time::timeout(
+        Duration::from_secs(10),
+        relay.remove_saved_media(Vec::new()),
+    )
+    .await;
+    assert!(
+        removed.is_ok(),
+        "remove finishes behind the offline publisher"
+    );
+    removed.expect("bounded").expect("remove");
+    assert!(relay.pins().await.is_empty(), "the pin is released");
+    drop(blocked);
+    assert_eq!(core.count_local(0, end), end, "the busy copy stays intact");
 
     relay.remove_saved_media(Vec::new()).await.expect("remove");
     // Clear Cache closed the open session; a fresh one reads what is left.

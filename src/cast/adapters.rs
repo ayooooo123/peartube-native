@@ -287,7 +287,9 @@ impl CastPeer for NodePeer {
     fn clear_cache(&self, opts: ClearCacheOptions) -> BoxFuture<'_, ()> {
         let node = Arc::clone(&self.node);
         Box::pin(async move {
-            let _ = node.clear_cache(None, opts.keep_blobs_hex.as_deref()).await;
+            let _ = node
+                .clear_streaming_cache(opts.keep_blobs_hex.as_deref())
+                .await;
         })
     }
     fn evict_behind(
