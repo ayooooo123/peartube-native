@@ -349,9 +349,9 @@ async fn a_viewer_closes_the_open_window_while_the_next_waits_on_the_pacer() {
         .blob_core(&published.announce.blobs)
         .await
         .unwrap()
-        .clear(blob.block_offset + 4, blob.block_offset + 8)
+        .clear(blob.block_offset + 4, blob.block_offset + 32)
         .await
-        .expect("seeder drops 4 blocks");
+        .expect("only four blocks of the first window remain available");
     let replica = node(replica_dir.path(), &bootstrap, Some(&published.channel)).await;
     wait_listed(&replica, &["imdb:tt0000012".to_owned()]).await;
 
@@ -403,6 +403,21 @@ async fn a_viewer_closes_the_open_window_while_the_next_waits_on_the_pacer() {
     );
     assert_eq!(replicator.info()["waitingForViewers"], true);
 
+    viewing.store(false, Ordering::SeqCst);
+    let resumed = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            gate.tick();
+            if core.core().pending_requests().await > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+    assert!(resumed.is_ok(), "cancelled windows leave no pacing debt");
+    viewing.store(true, Ordering::SeqCst);
+    gate.tick();
+    tokio::time::sleep(Duration::from_secs(1)).await;
     replicator.configure(ReplicateConfig::new(false, &[], 0.0, 0.0));
     tokio::time::timeout(Duration::from_secs(5), pass)
         .await

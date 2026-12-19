@@ -371,6 +371,47 @@ async fn marked_peers_follow_bulk_state() {
     assert!(!gate.info().peers_busy);
 }
 
+#[tokio::test(start_paused = true)]
+async fn backfill_can_seek_after_the_last_viewer_disconnects() {
+    use peartube_native::traffic::{TICK_MS, VIEWER_HOLD_MS};
+
+    let clock = Arc::new(FakeClock::default());
+    let local = Arc::new(AtomicBool::new(false));
+    let http = local.clone();
+    let gate = TrafficGate::new(Options {
+        clock: clock.clone(),
+        http_viewing: Some(Arc::new(move || http.load(Ordering::Relaxed))),
+        ..Options::default()
+    });
+    let viewer = Arc::new(FakeConn::new(1, None, Arc::default()));
+    gate.attach(viewer.clone());
+    let tick = async |ms| {
+        tokio::task::yield_now().await;
+        clock.advance(ms);
+        tokio::time::advance(Duration::from_millis(TICK_MS)).await;
+        tokio::task::yield_now().await;
+    };
+    tick(TICK_MS).await;
+    viewer.write(62_500);
+    tick(TICK_MS).await;
+    viewer.destroyed.store(true, Ordering::Relaxed);
+    tick(TICK_MS).await;
+    assert!(gate.serving_viewers(), "disconnect preserves the hold");
+    tick(VIEWER_HOLD_MS).await;
+    assert!(
+        !gate.serving_viewers() && !gate.peers_busy(),
+        "backfill can seek another peer after the hold expires"
+    );
+
+    local.store(true, Ordering::Relaxed);
+    tick(TICK_MS).await;
+    tick(VIEWER_HOLD_MS).await;
+    assert!(gate.serving_viewers(), "local playback needs no peer");
+    gate.stop();
+    tick(TICK_MS).await;
+    assert!(!gate.serving_viewers(), "shutdown ends viewer tracking");
+}
+
 /// Private routing opens no busy channel, but a viewer on a private route still holds this
 /// relay's backfill: the gate counts the bytes it sends like any other viewer's.
 #[tokio::test]
