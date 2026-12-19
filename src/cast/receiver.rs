@@ -1319,6 +1319,7 @@ mod tests {
         fn connect_peer(
             &self,
             _key: &str,
+            _owner: &str,
             _lan: Option<LanAddress>,
             _timeout: Duration,
         ) -> BoxFuture<'_, Result<PeerConn, CastError>> {
