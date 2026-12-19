@@ -590,6 +590,8 @@ impl Catalog {
         let mut files: Vec<(Entry, Announce)> = Vec::new();
         let mut positions: HashMap<String, usize> = HashMap::new();
         let mut copies: Vec<(String, Vec<super::blobs::CopyMember>)> = Vec::new();
+        // Per title (id/sha256), the bytes held here of each copy: core and offset, bytes.
+        let mut held_copies: HashMap<String, Vec<(String, u64)>> = HashMap::new();
         for item in raw {
             let Some(announce) = announce_from(&item.entry) else {
                 continue;
@@ -629,6 +631,7 @@ impl Catalog {
                 local,
                 pinned: Some(pinned),
                 cached_bytes: cached,
+                copy_bytes: 0,
                 private_entry,
                 epoch: announce.epoch.unwrap_or(0),
                 locked,
@@ -646,6 +649,15 @@ impl Catalog {
                 magnet_url: format_watch_uri(&watch_entry(&announce), &item.source, "channel"),
             };
             let dedupe = format!("{}/{}", entry.id, entry.sha256);
+            // Every copy of a title held here is the title's: after a failover the node holds
+            // bytes of both copies, and the listing keeps one of them.
+            let copy = format!("{}/{}", announce.blobs, announce.blob.block_offset);
+            let held = cached.min(announce.size);
+            let group = held_copies.entry(dedupe.clone()).or_default();
+            match group.iter_mut().find(|(c, _)| *c == copy) {
+                Some((_, bytes)) => *bytes = (*bytes).max(held),
+                None => group.push((copy, held)),
+            }
             if !private_entry && announce.epoch.unwrap_or(0) == 0 && is_hex64(&announce.sha256) {
                 let ck = format!("{}:{}", announce.sha256, announce.size);
                 let member = super::blobs::CopyMember {
@@ -680,6 +692,16 @@ impl Catalog {
         for (_, group) in copies {
             if group.len() > 1 {
                 self.blobs.set_alternates(group);
+            }
+        }
+        for (entry, announce) in &mut files {
+            let own = format!("{}/{}", announce.blobs, announce.blob.block_offset);
+            if let Some(group) = held_copies.get(&format!("{}/{}", entry.id, entry.sha256)) {
+                entry.copy_bytes = group
+                    .iter()
+                    .filter(|(c, _)| *c != own)
+                    .map(|(_, bytes)| bytes)
+                    .sum();
             }
         }
         files
@@ -943,6 +965,7 @@ impl Catalog {
                         local: self.blobs.owned(&blob),
                         pinned: Some(pinned),
                         cached_bytes: cached,
+                        copy_bytes: 0,
                         private_entry: false,
                         epoch: 0,
                         locked: false,
