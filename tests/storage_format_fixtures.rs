@@ -11,6 +11,7 @@ use std::path::Path;
 use std::pin::Pin;
 
 use peartube_native::app::{AppHost, NativeApp, ReceiverStartRequest, StartRequest};
+use peartube_native::external::store::ExternalStore;
 use peartube_native::identity::{Channel, Identity, IdentityContext};
 use peartube_native::node::Node;
 use peartube_native::node::core::create_node;
@@ -376,6 +377,39 @@ fn every_way_into_a_folder_refuses_a_newer_one_before_it_writes() {
     assert!(!rows.is_empty());
     let wrong: Vec<String> = rows.iter().flat_map(open_before).collect();
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn provider_recovery_checks_the_cast_folder_before_loading_or_writing() {
+    let table: Value = serde_json::from_str(FIXTURES).expect("storage-format-reference.json");
+    let rows = table["providers"].as_array().expect("providers");
+    assert!(!rows.is_empty());
+    let mut changed = Vec::new();
+    for row in rows {
+        let root = tempfile::tempdir().expect("tempdir");
+        let cast = root.path().join("cast");
+        let node = root.path().join("node");
+        fs::create_dir(&cast).expect("cast");
+        fs::create_dir(&node).expect("node");
+        write_files(&cast, &row["files"]);
+        fs::write(
+            node.join("external-providers.json"),
+            r#"{"debrid":[{"id":"one","type":"torbox","apiKey":"fixture"}]}"#,
+        )
+        .expect("legacy providers");
+        let before = snapshot(&cast);
+        ExternalStore::open_with_migration(&cast, &[node]).expect("recover providers");
+        if row["allowed"].as_bool().expect("allowed") {
+            let saved = read_json(&cast, "external-providers.json").expect("saved providers");
+            assert_eq!(saved["debrid"][0]["id"], "one");
+        } else if snapshot(&cast) != before {
+            changed.push(&row["name"]);
+        }
+    }
+    assert!(
+        changed.is_empty(),
+        "changed refused cast folders: {changed:?}"
+    );
 }
 
 /// One `legacy` row: a node of `account` on node/ reclaims trackers/old. Returns what went wrong.
