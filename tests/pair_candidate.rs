@@ -183,6 +183,109 @@ async fn switch_node(dir: &Path, phrase: &str) -> Arc<CoreNode> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn account_switch_only_imports_selected_source_not_every_founder() {
+    let dir = tempfile::tempdir().expect("store");
+    let a = switch_node(dir.path(), PHRASE_PHONE).await;
+    publish(&a, "imdb:tt0816691", "Upload A", &[7; 1024]).await;
+    a.close().await.expect("close A");
+    drop(a);
+    let b = switch_node(dir.path(), PHRASE_TV_OLD).await;
+    let source = publish(&b, "imdb:tt0816692", "Upload B", &[7; 1024]).await;
+    b.close().await.expect("close B");
+    drop(b);
+    let c = switch_node(
+        dir.path(),
+        "legal winner thank year wave sausage worth useful legal winner thank yellow",
+    )
+    .await;
+    let report = c
+        .migrate_local_library(MigrateOptions {
+            source_channel: Some(source.clone()),
+            ..MigrateOptions::default()
+        })
+        .await
+        .expect("import B into C");
+    assert_eq!(report.migrated, 1);
+    assert_eq!(report.imported_channel, Some(source));
+    let entries = c
+        .search(None, SearchOptions::default())
+        .await
+        .expect("C's uploads");
+    assert!(entries.iter().any(|entry| entry.title == "Upload B"));
+    assert!(!entries.iter().any(|entry| entry.title == "Upload A"));
+    c.close().await.expect("close C");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn account_switch_keeps_legacy_transfers_and_mirror_settings_with_their_owner() {
+    let dir = tempfile::tempdir().expect("store");
+    let a = seeded(dir.path(), PHRASE_PHONE, &json!([OFFLINE])).await;
+    a.close().await.expect("close A");
+    drop(a);
+    for (file, data) in [
+        (
+            "jobs.json",
+            json!([{"jobId":"acquire-A","status":"failed"}]),
+        ),
+        (
+            "soulseek-jobs.json",
+            json!({"version":1,"jobs":[{
+                "id":"album-A","status":"queued","request":{"username":"synthetic"},
+                "items":[{"filename":"folder/song.flac","base":"song.flac"}]
+            }]}),
+        ),
+        ("settings.json", json!({"acquireConcurrency":7})),
+    ] {
+        std::fs::write(
+            dir.path().join(file),
+            serde_json::to_vec(&data).expect("json"),
+        )
+        .expect("fixture");
+    }
+    let cast = tempfile::tempdir().expect("cast");
+    ExternalStore::open(cast.path())
+        .update(&json!({
+            "debrid": [{"id":"provider-A","type":"torbox","apiKey":"synthetic"}]
+        }))
+        .expect("legacy cast credentials");
+    for phrase in [PHRASE_TV_OLD, PHRASE_PHONE, PHRASE_TV_OLD] {
+        let mine = phrase == PHRASE_PHONE;
+        let node = switch_node(dir.path(), phrase).await;
+        let api = LoopbackApi::new(0);
+        api.sync_external_storage(Some(cast.path().to_path_buf()), vec![])
+            .await
+            .expect("init");
+        api.start(Arc::clone(&node), Arc::new(|_| {}))
+            .await
+            .expect("API");
+        api.sync_external_storage(None, vec![cast.path().to_path_buf()])
+            .await
+            .expect("late init");
+        let commands = PeerCommands::new();
+        commands.set_api(api.current_api());
+        let jobs = commands
+            .dispatch_control("jobs.list", json!({}))
+            .await
+            .expect("jobs");
+        let view = commands
+            .dispatch_control("settings.get", json!({}))
+            .await
+            .expect("settings");
+        let providers = commands
+            .dispatch_control("external.config.get", json!({}))
+            .await
+            .expect("providers");
+        commands.set_api(None);
+        api.close().await;
+        node.close().await.expect("close");
+        assert_eq!(jobs["jobs"][0]["jobId"] == "acquire-A", mine);
+        assert_eq!(jobs["providerJobs"][0]["jobId"] == "album-A", mine);
+        assert_eq!(view["settings"]["acquireConcurrency"]["value"] == 7, mine);
+        assert_eq!(providers["debrid"][0]["hasApiKey"] == true, mine);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn account_switch_discover_preserves_legacy_owner_and_scopes_new_follows() {
     switch_private_state(false).await;
 }

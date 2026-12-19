@@ -165,6 +165,7 @@ async fn run_migration(shared: &Shared, opts: MigrateOptions) -> Result<MigrateR
     .await?;
 
     // Prove the requested channel before adding any legacy-directory results.
+    let explicit = opts.source_channel.is_some();
     let imported_channel = opts.source_channel.filter(|source| {
         let complete = parse_hex32(source)
             .is_some_and(|key| migrated.contains(&key) && !failed_channels.contains(&key));
@@ -178,7 +179,7 @@ async fn run_migration(shared: &Shared, opts: MigrateOptions) -> Result<MigrateR
     let mut failures: Vec<String> = Vec::new();
     let mut any_store_unreadable = false;
     let mut dirs: Vec<LegacyDirMigration> = Vec::new();
-    if !closing(shared) {
+    if !explicit && !closing(shared) {
         let legacy = legacy_dirs_needing_copy(
             shared.storage.path(),
             &primary,
@@ -292,6 +293,7 @@ async fn discover_candidate_channels(
     store: &Corestore,
     founded_keys: &[String],
     primary: &str,
+    explicit: bool,
 ) -> Result<Vec<(String, [u8; 32])>, String> {
     fn add(found: &mut Vec<(String, [u8; 32])>, primary: &str, ns: &str, key: [u8; 32]) {
         if hex_encode(&key) != primary && !found.iter().any(|(_, seen)| *seen == key) {
@@ -324,6 +326,11 @@ async fn discover_candidate_channels(
                 break;
             }
         }
+    }
+
+    // A selected source never grants consent for the old tracker or guest.
+    if explicit {
+        return Ok(found);
     }
 
     let (local_hex, has_local, ref_hex) = probe_local(&store.namespace("tracker")).await?;
@@ -360,26 +367,30 @@ async fn migrate_same_store(
     let (Some(blobs), Some(net)) = (shared.blobs.get(), shared.net.get()) else {
         return Err("Node is not open".to_owned());
     };
-    let founded: Vec<String> = shared
-        .identity
-        .lock()
-        .await
-        .as_ref()
-        .map(|identity| {
-            source_channel
-                .into_iter()
-                .chain(std::iter::once(identity.founded_key()))
-                .chain(identity.former_founded_keys().iter().map(String::as_str))
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default();
+    let founded: Vec<String> = if let Some(source) = source_channel {
+        vec![source.to_owned()]
+    } else {
+        shared
+            .identity
+            .lock()
+            .await
+            .as_ref()
+            .map(|identity| {
+                std::iter::once(identity.founded_key())
+                    .chain(identity.former_founded_keys().iter().map(String::as_str))
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
     let store = shared.storage.store();
     let primary = channel.primary_key();
     let mut zero_copy = 0;
     let mut skipped = 0;
     let mut errors = Vec::new();
-    for (ns, key) in discover_candidate_channels(store, &founded, &primary).await? {
+    for (ns, key) in
+        discover_candidate_channels(store, &founded, &primary, source_channel.is_some()).await?
+    {
         if closing(shared) {
             break;
         }
@@ -715,37 +726,21 @@ pub(crate) fn read_legacy_identity(dir: &Path) -> LegacyIdentity {
     out
 }
 
-/// Before opening a new seed, reserve the pre-upgrade device list for its
-/// original account. An empty owner never grants access to the next account.
-pub(super) fn preserve_discover_owner(root: &Path) -> Result<(), String> {
+/// Reserve the whole pre-upgrade peer tree before a new seed replaces the
+/// old identity. An empty owner never grants access to the next account.
+pub(super) fn preserve_peer_owner(root: &Path) -> Result<(), String> {
     let file = root.join("discover-owner.json");
-    let exists = |path: &Path| path.try_exists().map_err(|error| error.to_string());
-    if exists(&file)? {
+    if file.try_exists().map_err(|error| error.to_string())? {
         return Ok(());
-    }
-    if !exists(&root.join("discover.json"))? && !exists(&root.join("discover.enc"))? {
-        let path = root.join("settings.json");
-        if !exists(&path)? {
-            return Ok(());
-        }
-        let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
-        let settings: Map<String, Value> =
-            serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
-        if !settings
-            .keys()
-            .any(|key| key.starts_with("slsk") && !key.contains(':'))
-        {
-            return Ok(());
-        }
     }
     let previous = read_legacy_identity(root);
     previous
         .check()
-        .map_err(|_| "Cannot identify the previous Discover account".to_owned())?;
+        .map_err(|_| "Cannot identify the previous peer account".to_owned())?;
     let owner = if !previous.channel_key.is_empty() {
         previous.channel_key.clone()
     } else if !previous.seed.is_empty() {
-        channel_key_of(&previous.seed).ok_or("Cannot identify the previous Discover account")?
+        channel_key_of(&previous.seed).ok_or("Cannot identify the previous peer account")?
     } else {
         previous.founded.clone()
     };
@@ -1329,7 +1324,7 @@ async fn migrate_legacy_dir(
     }
     let mut failed_channels = HashSet::new();
     let mut store_unreadable = false;
-    match discover_candidate_channels(&old_store, &founded, &primary).await {
+    match discover_candidate_channels(&old_store, &founded, &primary, false).await {
         Ok(candidates) => {
             for (ns, key) in candidates {
                 if closing(shared) {

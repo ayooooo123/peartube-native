@@ -215,6 +215,7 @@ impl http::Mirror for PeerMirror {
 pub const VIRTUAL_IPC_API_URL: &str = "http://peartube.ipc";
 
 struct RunningApi {
+    peer_storage: PathBuf,
     api: Arc<Api<CoreNode>>,
     node: Arc<CoreNode>,
     api_url: Arc<Mutex<Option<String>>>,
@@ -395,18 +396,12 @@ impl ApiServerTrait<CoreNode> for LoopbackApi {
         node: Arc<CoreNode>,
         on_sources: Arc<dyn Fn(Vec<Source>) + Send + Sync>,
     ) -> Result<Option<String>, Self::Error> {
-        let storage = node.storage_dir().to_path_buf();
-        let creator_storage = node.discover_storage()?;
+        // Select one account root before providers load, resume or sweep jobs.
+        let storage = node.peer_storage()?;
         let ubit_config = storage.join("ubit").display().to_string();
-        let soulseek_owner = if creator_storage == storage {
-            None
-        } else {
-            Some(node.status().await.channel.to_ascii_lowercase())
-        };
-        let settings = Arc::new(tokio::sync::Mutex::new(Settings::open(
+        let settings = Arc::new(tokio::sync::Mutex::new(Settings::new(
             &storage,
             HashMap::new(),
-            soulseek_owner,
         )));
         let (
             slsk_user,
@@ -462,7 +457,9 @@ impl ApiServerTrait<CoreNode> for LoopbackApi {
         let p2p_only_flag = Arc::new(std::sync::atomic::AtomicBool::new(
             p2p_only_meta || node.meta().p2p_only(),
         ));
-        let (external_config_dir, legacy_external_dirs) = {
+        let (external_config_dir, legacy_external_dirs) = if storage != node.storage_dir() {
+            (storage.clone(), Vec::new())
+        } else {
             let guard = self
                 .external_storage
                 .lock()
@@ -587,9 +584,8 @@ impl ApiServerTrait<CoreNode> for LoopbackApi {
             ubit: String::new(),
             allow_private: false,
         };
-        let discover = crate::discover::DiscoverHost::open_with_creator_storage(
+        let discover = crate::discover::DiscoverHost::open(
             &storage,
-            &creator_storage,
             false,
             {
                 let node = node.clone();
@@ -803,6 +799,7 @@ impl ApiServerTrait<CoreNode> for LoopbackApi {
             .running
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = Some(RunningApi {
+            peer_storage: storage,
             api,
             node: api_node,
             api_url,
@@ -845,7 +842,10 @@ impl ApiServerTrait<CoreNode> for LoopbackApi {
                 .running
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
-            guard.as_ref().map(|running| Arc::clone(&running.external))
+            guard
+                .as_ref()
+                .filter(|running| running.peer_storage == running.node.storage_dir())
+                .map(|running| Arc::clone(&running.external))
         };
         if let Some(external) = external {
             return external
@@ -991,7 +991,7 @@ impl ApiServerTrait<CoreNode> for LoopbackApi {
                 (
                     Arc::clone(&running.external),
                     running.mirror.list_provider_jobs_of(&WORK_PROVIDERS),
-                    running.node.storage_dir().to_path_buf(),
+                    running.peer_storage.clone(),
                 )
             })
         };

@@ -278,23 +278,8 @@ impl DiscoverHost {
         get_node: GetNode,
         get_mirror: GetMirror,
     ) -> Arc<Self> {
-        Self::open_with_creator_storage(
-            storage.as_ref(),
-            storage.as_ref(),
-            allow_private_urls,
-            get_node,
-            get_mirror,
-        )
-    }
-
-    pub(crate) fn open_with_creator_storage(
-        storage_path: &Path,
-        creator_storage: &Path,
-        allow_private_urls: bool,
-        get_node: GetNode,
-        get_mirror: GetMirror,
-    ) -> Arc<Self> {
-        let file = creator_storage.join("discover.json");
+        let storage_path = storage.as_ref();
+        let file = storage_path.join("discover.json");
         let creators = load_saved(&file);
         let mut state = State::default();
         for c in &creators {

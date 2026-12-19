@@ -480,7 +480,6 @@ fn parse_env(spec: &Spec, raw: &str) -> Value {
 /// The relay settings a running node was opened with, and the update API the apps drive.
 pub struct Settings {
     file: PathBuf,
-    soulseek_owner: Option<String>,
     saved: Map<String, Value>,
     env: HashMap<String, String>,
     applied: Map<String, Value>,
@@ -490,14 +489,6 @@ impl Settings {
     /// `createSettings`: reads `settings.json` from `storage`; a missing file reads as defaults,
     /// while a corrupt or unreadable file is quarantined (or kept in place) and later writes refuse.
     pub fn new(storage: impl AsRef<Path>, env: HashMap<String, String>) -> Self {
-        Self::open(storage, env, None)
-    }
-
-    pub(crate) fn open(
-        storage: impl AsRef<Path>,
-        env: HashMap<String, String>,
-        soulseek_owner: Option<String>,
-    ) -> Self {
         let file = storage.as_ref().join("settings.json");
         let mut saved = match crate::external::store::load_json_state(&file, Map::new, |bytes| {
             let value: Value = serde_json::from_slice(bytes).map_err(|err| err.to_string())?;
@@ -527,7 +518,6 @@ impl Settings {
         }
         let mut settings = Self {
             file,
-            soulseek_owner,
             saved,
             env,
             applied: Map::new(),
@@ -560,7 +550,7 @@ impl Settings {
                 Value::String(spec.kind.name().to_owned()),
             );
             out.insert("live".to_owned(), Value::Bool(spec.live));
-            let source = if self.saved.contains_key(self.stored_key(spec.key).as_ref()) {
+            let source = if self.saved.contains_key(spec.key) {
                 "file"
             } else if self.env_value(spec).is_some() {
                 "env"
@@ -608,7 +598,7 @@ impl Settings {
             };
             let before = json_string(&self.read(key, &next));
             if raw.is_null() {
-                next.remove(self.stored_key(key).as_ref());
+                next.remove(key);
             } else {
                 // `#n` keeps a stored URL whose view was redacted.
                 let value = if spec.kind == Kind::Urls {
@@ -616,10 +606,7 @@ impl Settings {
                 } else {
                     raw.clone()
                 };
-                next.insert(
-                    self.stored_key(key).into_owned(),
-                    validate(key, spec, &value)?,
-                );
+                next.insert(key.clone(), validate(key, spec, &value)?);
             }
             if json_string(&self.read(key, &next)) != before {
                 changed.push(key.clone());
@@ -667,7 +654,7 @@ impl Settings {
 
     /// Saves a value the running relay already uses (the tracker it founded) without flagging a restart.
     pub fn remember(&mut self, key: &str, value: &Value) -> Result<(), SettingsError> {
-        if self.saved.contains_key(self.stored_key(key).as_ref()) {
+        if self.saved.contains_key(key) {
             return Ok(());
         }
         let mut patch = Map::new();
@@ -697,20 +684,11 @@ impl Settings {
             .is_some_and(|spec| spec.live)
     }
 
-    fn stored_key<'a>(&self, key: &'a str) -> std::borrow::Cow<'a, str> {
-        if let Some(owner) = &self.soulseek_owner
-            && key.starts_with("slsk")
-        {
-            return format!("{key}:{owner}").into();
-        }
-        key.into()
-    }
-
     fn read(&self, key: &str, from: &Map<String, Value>) -> Value {
         let Some(spec) = SPEC.iter().find(|spec| spec.key == key) else {
             return Value::Null;
         };
-        if let Some(value) = from.get(self.stored_key(key).as_ref()) {
+        if let Some(value) = from.get(key) {
             return value.clone();
         }
         match self.env_value(spec) {

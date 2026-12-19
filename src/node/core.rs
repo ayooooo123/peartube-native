@@ -938,14 +938,14 @@ impl CoreNode {
         self.storage().path()
     }
 
-    pub(crate) fn discover_storage(&self) -> std::io::Result<std::path::PathBuf> {
+    pub(crate) fn peer_storage(&self) -> std::io::Result<std::path::PathBuf> {
         let root = self.storage_dir();
         if self.inner.opts.get("accountScopedDiscover") != Some(&Value::Bool(true)) {
             return Ok(root.to_path_buf());
         }
         let channel = self.channel().primary_key().to_ascii_lowercase();
         if super::meta_helpers::parse_hex32(&channel).is_none() {
-            return Err(std::io::Error::other("Missing Discover account identity"));
+            return Err(std::io::Error::other("Missing peer account identity"));
         }
         match std::fs::read(root.join("discover-owner.json")) {
             Ok(bytes) => {
@@ -1602,7 +1602,7 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
         .and_then(Value::as_bool)
         .unwrap_or(true);
     if options.get("accountScopedDiscover") == Some(&Value::Bool(true)) {
-        super::migrate::preserve_discover_owner(Path::new(&storage_path)).map_err(NodeError)?;
+        super::migrate::preserve_peer_owner(Path::new(&storage_path)).map_err(NodeError)?;
     }
     let storage = Storage::open(&storage_path, worklet, wal)?;
     let local_db = Arc::new(LocalDb::new(storage.store().store().clone()));
