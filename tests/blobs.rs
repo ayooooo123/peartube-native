@@ -2171,6 +2171,32 @@ async fn a_reopened_blob_core_counts_its_downloads() {
 }
 
 #[tokio::test]
+async fn a_core_closed_before_its_counter_listens_is_released() {
+    let h = harness([0x83; 32], [0x84; 32], 1).await;
+    let key = [0x85; 32];
+    let first = h.blobs.blob_core(&key).await.expect("core");
+    for n in 0..24u8 {
+        h.blobs.blob_core(&[n; 32]).await.expect("other core");
+    }
+    assert!(first.is_closed(), "the core was evicted");
+    let again = h.blobs.blob_core(&key).await.expect("reopened core");
+    assert!(!Arc::ptr_eq(&first, &again), "the reopen is a new session");
+    // Nothing has yielded since the reopen, so its counter's listener task has not run yet. Close the core now, as
+    // an eviction would, and the listener must still see it close and let the session go.
+    let held = Arc::strong_count(&again);
+    again.close();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while Arc::strong_count(&again) >= held {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the counter's listener still holds the closed session ({} refs)",
+            Arc::strong_count(&again)
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+#[tokio::test]
 async fn disk_reserve_evicts_cached_cores_even_with_zero_cache_budget() {
     let primary = [0x41; 32];
     let h = harness(primary, [0x42; 32], 1_000_000).await;

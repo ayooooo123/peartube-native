@@ -2292,12 +2292,17 @@ where
             .blocks
             .store(session.count_local(0, session.length()), Ordering::Relaxed);
         lock(&counter.slices).clear();
+        // Subscribe here, not in the task: an eviction that closes this session before the task first runs
+        // must still reach it as `Close`, or the task would wait forever holding the session.
+        let mut events = session.events();
+        if session.is_closed() {
+            return counter;
+        }
         let inner = self.inner.clone();
         let listener = session.clone();
         let shared = counter.clone();
         tokio::spawn(async move {
             let counter = shared;
-            let mut events = listener.events();
             loop {
                 let event = match events.recv().await {
                     Ok(event) => event,
