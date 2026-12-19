@@ -1188,6 +1188,11 @@ async fn migrate_legacy_dir(
     migrated: &mut Vec<[u8; 32]>,
     force: bool,
 ) -> Result<LegacyDirReport, String> {
+    // A bad path (e.g. ENOTDIR) must fail the scan, not look like a readable folder
+    // whose format we intentionally leave alone. Probe metadata before reading any state.
+    let cs_dir = legacy_dir.join("corestore");
+    let has_store = path_exists(&cs_dir)
+        .map_err(|error| format!("inspecting legacy store {}: {error}", cs_dir.display()))?;
     if let Err(err) = crate::storage_format::assert_storage_format(legacy_dir) {
         eprintln!(
             "legacy folder {} kept as found: {err}",
@@ -1213,10 +1218,7 @@ async fn migrate_legacy_dir(
         });
     }
     // Unversioned, ill-typed or unproven marker: fall through and rescan before any reclaim.
-    let cs_dir = legacy_dir.join("corestore");
-    if !path_exists(&cs_dir)
-        .map_err(|error| format!("inspecting legacy store {}: {error}", cs_dir.display()))?
-    {
+    if !has_store {
         return Ok(LegacyDirReport::default());
     }
     let legacy = read_legacy_identity(legacy_dir);
