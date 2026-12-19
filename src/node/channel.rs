@@ -544,11 +544,27 @@ pub(crate) async fn collect_autobee_discs(bee: &Arc<Autobee>, out: &mut HashSet<
     }
 }
 
-/// `readChannelAnnounces(store, nsName, keyHex)`: opens another channel of this store from disk,
-/// read-only, and returns the announces in its view.
+/// Returns announcements available for a legacy folder copy.
 pub async fn read_channel_announces(
     ns: &Corestore,
     key: [u8; 32],
+) -> Result<Vec<Value>, ChannelError> {
+    read_announces(ns, key, false).await
+}
+
+/// Same-store adoption only transfers this device's own uploads. Other writers
+/// can have a replicated announcement without any local blob data.
+pub(super) async fn read_local_announces(
+    ns: &Corestore,
+    key: [u8; 32],
+) -> Result<Vec<Value>, ChannelError> {
+    read_announces(ns, key, true).await
+}
+
+async fn read_announces(
+    ns: &Corestore,
+    key: [u8; 32],
+    local_only: bool,
 ) -> Result<Vec<Value>, ChannelError> {
     let handlers = Arc::new(ChannelHandlers {
         apply: Apply::new(hex_encode(&key)),
@@ -556,19 +572,25 @@ pub async fn read_channel_announces(
     });
     let bee = Autobee::open(ns, Some(key), handlers).await?;
     let read = match bee.update().await {
-        Ok(()) => view_announces(bee.view.view()).await,
+        Ok(()) => {
+            let writer = local_only.then(|| hex_encode(bee.local.key()));
+            view_announces(bee.view.view(), writer.as_deref()).await
+        }
         Err(error) => Err(ChannelError(error.to_string())),
     };
     bee.close().await?;
     read
 }
 
-async fn view_announces(view: &Bee) -> Result<Vec<Value>, ChannelError> {
+async fn view_announces(view: &Bee, writer: Option<&str>) -> Result<Vec<Value>, ChannelError> {
     let mut stream = view.range(RangeOptions::default());
     let mut ops = Vec::new();
     while let Some(entry) = stream.next().await? {
         let key = String::from_utf8_lossy(&entry.key);
         if is_system_view_key(&key) || key.starts_with("source/") {
+            continue;
+        }
+        if writer.is_some_and(|local| key.split('/').nth(1) != Some(local)) {
             continue;
         }
         if let Some(op) = decode_op(entry.value)

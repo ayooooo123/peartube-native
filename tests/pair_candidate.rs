@@ -183,6 +183,65 @@ async fn switch_node(dir: &Path, phrase: &str) -> Arc<CoreNode> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn account_switch_linked_mac_imports_its_writer_but_not_the_phone() {
+    let udx = libudx::UdxRuntime::new().expect("udx");
+    let bootstrap = testnet(&udx).await;
+    let phone_dir = tempfile::tempdir().expect("phone");
+    let mac_dir = tempfile::tempdir().expect("Mac");
+    let phone = seeded(phone_dir.path(), PHRASE_PHONE, &bootstrap).await;
+    let source = publish(&phone, "imdb:tt0816691", "Phone clip", b"from phone").await;
+    let mac = open(json!({
+        "storage": storage(mac_dir.path()), "tracker": source, "mnemonic": PHRASE_PHONE,
+        "join": true, "bootstrap": bootstrap, "accountScopedDiscover": true,
+    }))
+    .await;
+    connection(&mac, &phone.peer_key()).await;
+    wait_until!(
+        "phone clip on Mac",
+        mac.search(Some("imdb:tt0816691"), SearchOptions::default())
+            .await
+            .is_ok_and(|rows| rows.len() == 1)
+    );
+    within(
+        "publish on Mac",
+        publish(&mac, "imdb:tt0816692", "Mac clip", b"from Mac"),
+    )
+    .await;
+    wait_until!(
+        "Mac clip on phone",
+        phone
+            .search(Some("imdb:tt0816692"), SearchOptions::default())
+            .await
+            .is_ok_and(|rows| rows.len() == 1)
+    );
+    mac.close().await.expect("close Mac");
+    drop(mac);
+    phone.close().await.expect("close phone");
+    drop(phone);
+    for moved in [1, 0] {
+        let next = switch_node(mac_dir.path(), PHRASE_TV_OLD).await;
+        let report = next
+            .migrate_local_library(MigrateOptions {
+                source_channel: Some(source.clone()),
+                ..MigrateOptions::default()
+            })
+            .await
+            .expect("import from Mac");
+        let entries = next
+            .search(None, SearchOptions::default())
+            .await
+            .expect("new catalog");
+        next.close().await.expect("close");
+        let result = serde_json::to_value(report).expect("report");
+        assert_eq!(result["failed"], 0);
+        assert_eq!(result["importedChannel"], source);
+        assert_eq!(result["migrated"], moved);
+        assert!(entries.iter().any(|entry| entry.title == "Mac clip"));
+        assert!(!entries.iter().any(|entry| entry.title == "Phone clip"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn account_switch_only_imports_selected_source_not_every_founder() {
     let dir = tempfile::tempdir().expect("store");
     let a = switch_node(dir.path(), PHRASE_PHONE).await;
@@ -469,7 +528,10 @@ async fn account_switch_upload_retry_skips_duplicates_but_not_private_or_missing
             .expect("follow original");
         let report = within(
             "migrate",
-            b.migrate_local_library(MigrateOptions::default()),
+            b.migrate_local_library(MigrateOptions {
+                source_channel: Some(original.clone()),
+                ..MigrateOptions::default()
+            }),
         )
         .await
         .expect("per-item report");

@@ -23,7 +23,7 @@ use super::PutSource;
 use super::account::probe_local;
 use super::api::{Blob, PutMeta};
 use super::blobs::{BlobsError, announce_from_op};
-use super::channel::{Channel, read_channel_announces};
+use super::channel::{Channel, read_channel_announces, read_local_announces};
 use super::core::Shared;
 use super::meta_helpers::parse_hex32;
 use crate::app_settings::js_truthy;
@@ -394,7 +394,7 @@ async fn migrate_same_store(
         if closing(shared) {
             break;
         }
-        let Ok(ops) = read_channel_announces(&store.namespace(&ns), key).await else {
+        let Ok(ops) = read_local_announces(&store.namespace(&ns), key).await else {
             failed_channels.insert(key);
             unread.push(hex_encode(&key));
             continue;
