@@ -106,6 +106,17 @@ fn remove_if_there(path: &Path) -> std::io::Result<()> {
     }
 }
 
+/// `found`: what `result` read, `None` only when the path is not found. Any other failure (a
+/// folder that denies access, a drive that fails) is an error: a recovery that cannot see a file
+/// keeps what proves it, says why, and tries again at the next start.
+fn found<T>(result: std::io::Result<T>) -> std::io::Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 fn placing_error(failure: &str) -> String {
     format!(
         "Moving the saved files into the import folder failed: {failure}. The app tries again when it restarts."
@@ -115,18 +126,25 @@ fn placing_error(failure: &str) -> String {
 /// `landedNote`: the note of the move whose copy landed in the placement's temp folder `record`.
 /// The copy landed when the folder holds the note of the move and no part copy (only the rename
 /// onto `to` takes it), and a file of the copy's size is at the noted name. No note, or one that a
-/// stop cut: the copy did not land.
-fn landed_note(record: &PartDir) -> Option<MoveNote> {
+/// stop cut: the copy did not land. A lookup that fails other than by a missing path ([`found`])
+/// is an error, never a copy that did not land: the note stays.
+fn landed_note(record: &PartDir) -> std::io::Result<Option<MoveNote>> {
     let dir = Path::new(&record.dir);
-    if std::fs::read_to_string(dir.join(PART_OWNER)).ok()? != record.token
-        || dir.join(PART_FILE).exists()
-    {
-        return None;
+    let Some(owner) = found(std::fs::read_to_string(dir.join(PART_OWNER)))? else {
+        return Ok(None);
+    };
+    if owner != record.token || dir.join(PART_FILE).try_exists()? {
+        return Ok(None);
     }
-    let note =
-        serde_json::from_slice::<MoveNote>(&std::fs::read(dir.join(PART_INTO)).ok()?).ok()?;
-    let meta = std::fs::symlink_metadata(&note.to).ok()?;
-    (meta.is_file() && meta.len() == note.size).then_some(note)
+    let Some(bytes) = found(std::fs::read(dir.join(PART_INTO)))? else {
+        return Ok(None);
+    };
+    let Ok(note) = serde_json::from_slice::<MoveNote>(&bytes) else {
+        return Ok(None);
+    };
+    let landed = found(std::fs::symlink_metadata(&note.to))?
+        .is_some_and(|meta| meta.is_file() && meta.len() == note.size);
+    Ok(landed.then_some(note))
 }
 
 /// `PART_DIR_NAME`: `.slsk-part-` and six letters or digits.
@@ -155,7 +173,7 @@ pub fn move_into_place(
     rename: &dyn Fn(&Path, &Path) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
     let free = || {
-        if to.exists() {
+        if to.try_exists()? {
             let name = to.file_name().unwrap_or_default().to_string_lossy();
             return Err(std::io::Error::new(
                 std::io::ErrorKind::AlreadyExists,
@@ -170,7 +188,7 @@ pub fn move_into_place(
     }
     let part = part_dir.join(PART_FILE);
     let into = part_dir.join(PART_INTO);
-    if into.exists() {
+    if into.try_exists()? {
         return Err(std::io::Error::new(
             std::io::ErrorKind::AlreadyExists,
             "an earlier move in the temp folder has not finished",
@@ -206,7 +224,7 @@ fn write_sidecar(file: &Path, text: &str) -> std::io::Result<()> {
     let mut path = file.as_os_str().to_owned();
     path.push(".json");
     let path = PathBuf::from(path);
-    if !path.exists() {
+    if !path.try_exists()? {
         crate::external::store::write_json_state_mode(&path, format!("{text}\n").as_bytes(), None)
             .map_err(|err| std::io::Error::other(err.message()))?;
     }
@@ -255,14 +273,18 @@ struct Placing {
 
 /// A file's identity on disk (`dev:ino`), `None` for anything but a plain file. A rename keeps it:
 /// a placement that finds it at the planned name knows that the file there is its download.
-#[cfg(unix)]
 fn file_identity(path: &Path) -> Option<String> {
+    identity_at(path).ok().flatten()
+}
+
+/// [`file_identity`] for a recovery: a lookup that fails other than by a missing path ([`found`])
+/// is an error, never another file.
+#[cfg(unix)]
+fn identity_at(path: &Path) -> std::io::Result<Option<String>> {
     use std::os::unix::fs::MetadataExt;
-    let meta = std::fs::symlink_metadata(path).ok()?;
-    if !meta.is_file() {
-        return None;
-    }
-    identity_of(meta.dev(), meta.ino())
+    Ok(found(std::fs::symlink_metadata(path))?
+        .filter(std::fs::Metadata::is_file)
+        .and_then(|meta| identity_of(meta.dev(), meta.ino())))
 }
 
 /// `dev:ino` in decimal, `None` past `Number.MAX_SAFE_INTEGER`: the app's stat cannot hold such a
@@ -275,8 +297,8 @@ fn identity_of(dev: u64, ino: u64) -> Option<String> {
 
 /// No identity off Unix: a recovery then lists only the files that it moves itself.
 #[cfg(not(unix))]
-fn file_identity(_path: &Path) -> Option<String> {
-    None
+fn identity_at(_path: &Path) -> std::io::Result<Option<String>> {
+    Ok(None)
 }
 
 /// A placement's temp folder and the token in its `owner` file.
@@ -324,7 +346,7 @@ impl Placer<'_> {
                 .take(6)
                 .collect();
             let dir = self.root.join(format!("{PART_DIR_PREFIX}{suffix}"));
-            if !dir.exists() {
+            if !dir.try_exists()? {
                 break dir;
             }
         };
@@ -380,7 +402,7 @@ impl Placer<'_> {
             // download until the file is on the list of mirrored files: the folder and its record
             // stay until the source goes and the list holds the file
             // ([`Self::land_stopped_move`]), which lets the note go.
-            if landed_note(record).is_some() {
+            if landed_note(record)?.is_some() {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::ResourceBusy,
                     "a copy that landed is not on the list of mirrored files yet",
@@ -420,7 +442,7 @@ impl Placer<'_> {
         part_dir: &Path,
         renamed: &mut dyn FnMut(&Path) -> std::io::Result<()>,
     ) -> std::io::Result<Option<PathBuf>> {
-        if !src.exists() {
+        if !src.try_exists()? {
             return Ok(None);
         }
         let dir = planned.parent().unwrap_or(self.root);
@@ -480,8 +502,13 @@ impl Placer<'_> {
         if !self.part_dir_in(record) {
             return;
         }
-        let Some(note) = landed_note(record) else {
-            return;
+        let note = match landed_note(record) {
+            Ok(Some(note)) => note,
+            Ok(None) => return,
+            Err(error) => {
+                eprintln!("soulseek finding a stopped move failed: {error}");
+                return;
+            }
         };
         let root = resolve(self.root);
         let to = resolve(Path::new(&note.to));
@@ -623,11 +650,14 @@ impl Placer<'_> {
                     }
                     // The download moved before the stop, and the list write after it may not
                     // have landed: the file at the planned name is this download only when it
-                    // has the identity in the plan.
-                    None if p.identity.is_some() && file_identity(&planned) == p.identity => {
+                    // has the identity in the plan. A lookup that fails (an album folder that
+                    // denies access) keeps the plan for the next start.
+                    None => {
+                        if p.identity.is_none() || identity_at(&planned)? != p.identity {
+                            return Ok(());
+                        }
                         planned
                     }
-                    None => return Ok(()),
                 };
                 if let Some(text) = &p.sidecar {
                     write_sidecar(&dst, text)?;
@@ -642,8 +672,12 @@ impl Placer<'_> {
             if let Err(error) = placed {
                 let message = failure.get_or_insert_with(|| error.to_string());
                 eprintln!("soulseek placement finish failed: {message}");
-                // Listing a later entry must not clear this move's recovery note.
-                if Path::new(&part_dir.dir).join(PART_INTO).exists() {
+                // Listing a later entry must not clear this move's recovery note, nor one that
+                // cannot be looked up.
+                if !matches!(
+                    Path::new(&part_dir.dir).join(PART_INTO).try_exists(),
+                    Ok(false)
+                ) {
                     break;
                 }
             }
@@ -6914,8 +6948,10 @@ mod placing_retention_tests {
     }
 
     /// The first placement of a clip (`mode`: a rename or a move across file systems) stops at
-    /// `stop_at`; a restart finishes it. Answers the first rule it breaks.
-    async fn clip_cell(mode: &str, stop_at: &'static str) -> Result<(), String> {
+    /// `stop_at`; a restart finishes it. `denied`: the album folder denies access at the first
+    /// restart, and a second one after access returns finishes it. Answers the first rule it
+    /// breaks.
+    async fn clip_cell(mode: &str, stop_at: &'static str, denied: bool) -> Result<(), String> {
         let root = tempfile::tempdir().expect("tempdir");
         let storage = root.path().join("storage");
         let stopped = root.path().join("stopped");
@@ -6999,6 +7035,22 @@ mod placing_retention_tests {
         std::fs::remove_dir_all(&storage).expect("clear");
         std::fs::rename(&stopped, &storage).expect("the stopped files");
 
+        if denied {
+            // The import folder is writable, the album folder denies access at the next start,
+            // and a start after access returns finishes the placement.
+            let albums: Vec<PathBuf> = names(&staging)
+                .into_iter()
+                .filter(|name| !name.starts_with('.'))
+                .map(|name| staging.join(name))
+                .collect();
+            for album in &albums {
+                set_mode(album, 0);
+            }
+            plugin(&storage, &Arc::default(), &served, moving.clone()).stop();
+            for album in &albums {
+                set_mode(album, 0o755);
+            }
+        }
         plugin(&storage, &Arc::default(), &served, moving).stop();
         let albums: Vec<String> = names(&staging)
             .into_iter()
@@ -7043,7 +7095,10 @@ mod placing_retention_tests {
     /// file systems: the restart places the clip once, on the list of mirrored files, with the id
     /// and title of its sidecar. A stop after the note of a copy went, before its sidecar was
     /// written, left a clip that the restart could not find (the download gone, a new inode), and
-    /// the import named it by its file name.
+    /// the import named it by its file name. Each stop runs again with an album folder that
+    /// denies access at the first restart: a recovery took the failed lookup for a missing copy,
+    /// let the note go and skipped the sidecar, and the start after access returned lost the id
+    /// and title.
     #[tokio::test]
     async fn a_clip_whose_first_placement_stops_at_any_step_keeps_its_id_and_title_after_a_restart()
     {
@@ -7073,10 +7128,21 @@ mod placing_retention_tests {
             ),
         ];
         let mut failed = Vec::new();
-        for (mode, stops) in CLIP_STOPS {
-            for &stop_at in stops {
-                if let Err(broken) = clip_cell(mode, stop_at).await {
-                    failed.push(format!("{mode} / {stop_at}: {broken}"));
+        let lockable = can_lock();
+        for denied in [false, true] {
+            if denied && !lockable {
+                continue;
+            }
+            let access = if denied {
+                "album folder denied, then a restart after access returns"
+            } else {
+                "a restart"
+            };
+            for (mode, stops) in CLIP_STOPS {
+                for &stop_at in stops {
+                    if let Err(broken) = clip_cell(mode, stop_at, denied).await {
+                        failed.push(format!("{access} / {mode} / {stop_at}: {broken}"));
+                    }
                 }
             }
         }
