@@ -62,15 +62,24 @@ pub(super) fn lock<T>(cell: &Mutex<T>) -> MutexGuard<'_, T> {
     cell.lock().unwrap_or_else(|error| error.into_inner())
 }
 
-/// Runs a phone-side pairing step on a task of its own. A caller that goes away (an HTTP client
-/// that hangs up) then does not stop the step halfway: the step ends and cleans up after
-/// itself, as the app's promise does.
+/// Runs a pairing step as the app runs its async function: up to its first pending await at
+/// call time, then on a task of its own. What the step takes before it waits (the accept's
+/// generation, the session an approve delivers to, a join's attempt) is then taken before any
+/// call sent after it, so a cancel, a vault lock or a close sent next ends it rather than
+/// running first. A caller that goes away (an HTTP client that hangs up) does not stop the
+/// rest halfway: the step ends and cleans up after itself, as the app's promise does.
 async fn run_detached<T: Send + 'static>(
-    step: impl Future<Output = Result<T, CodedError>> + Send + 'static,
-) -> Result<T, CodedError> {
-    tokio::spawn(step)
-        .await
-        .unwrap_or_else(|error| Err(CodedError::new(format!("Pairing stopped: {error}"))))
+    step: impl Future<Output = T> + Send + 'static,
+) -> Result<T, tokio::task::JoinError> {
+    let mut step = Box::pin(step);
+    if let std::task::Poll::Ready(done) = futures_util::poll!(step.as_mut()) {
+        return Ok(done);
+    }
+    tokio::spawn(step).await
+}
+
+fn stopped<T>(error: tokio::task::JoinError) -> Result<T, CodedError> {
+    Err(CodedError::new(format!("Pairing stopped: {error}")))
 }
 
 pub(super) fn now_ms() -> u64 {
@@ -962,7 +971,9 @@ impl DevicePairing {
     /// `pairAccept(opts)`: this phone read a TV's candidate QR.
     pub async fn accept(&self, opts: PairAcceptOptions) -> Result<PairAcceptResult, CodedError> {
         let dialer = Arc::clone(&self.cand_dialer);
-        run_detached(async move { dialer.accept(opts).await }).await
+        run_detached(async move { dialer.accept(opts).await })
+            .await
+            .unwrap_or_else(stopped)
     }
 
     /// The vault locked: a TV session that no phone reached, the phone's session and the v1
@@ -986,7 +997,9 @@ impl DevicePairing {
         if !self.v1_pending() && self.cand_dialer.has_accepting() {
             let dialer = Arc::clone(&self.cand_dialer);
             let request_id = request_id.to_owned();
-            return run_detached(async move { dialer.approve(&request_id).await }).await;
+            return run_detached(async move { dialer.approve(&request_id).await })
+                .await
+                .unwrap_or_else(stopped);
         }
         self.approve_v1(request_id).await.map_err(CodedError::new)
     }
@@ -1150,9 +1163,9 @@ impl DevicePairing {
     }
 
     /// Joins an active pairing session as the candidate device (`pairJoin`). Once the attempt
-    /// holds its pair topic it runs on a task of its own: a caller that goes away (an HTTP
-    /// request the app's suspend cut off) does not stop it halfway, and it releases its holds
-    /// when it ends, as the app's promise does.
+    /// holds its pair topic it runs as [`run_detached`] runs a step: a caller that goes away (an
+    /// HTTP request the app's suspend cut off) does not stop it halfway, and it releases its
+    /// holds when it ends, as the app's promise does.
     pub async fn join(&self, opts: PairJoinOptions) -> Result<PairJoinResult, String> {
         let Some(pairing) = self.weak.upgrade() else {
             return Err("Node closed".to_owned());
@@ -1216,7 +1229,7 @@ impl DevicePairing {
             lan_topic_id,
             dial,
         };
-        tokio::spawn(async move { pairing.run_join(run).await })
+        run_detached(async move { pairing.run_join(run).await })
             .await
             .unwrap_or_else(|error| Err(format!("Pairing stopped: {error}")))
     }
