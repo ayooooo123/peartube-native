@@ -818,6 +818,24 @@ impl Relay {
             .map_err(|error| error.message)?
         };
         let node = create_node(options).await.map_err(|e| e.to_string())?;
+        // Recover before publishing this node. Live settings and follows must
+        // never queue another open behind a DELETE that has not yet saved its pause.
+        if let Some(saved) = crate::node::meta_helpers::load_meta_channel(&self.0.storage)?
+            && !saved.paused
+            && let Err(error) = node.meta().add_source(&saved.key, None).await
+        {
+            let error = lost_meta_channel_error(&self.0.storage, &saved.key, &error);
+            *self
+                .0
+                .meta_channel
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) =
+                json!({ "key": saved.key, "state": "lost", "error": error });
+            log(
+                "meta-channel lost",
+                json!({ "key": saved.key, "error": error }),
+            );
+        }
         self.0.settings.lock().await.mark_applied(&snapshot);
         let blob = *node.blob_server();
         self.0
@@ -1870,23 +1888,12 @@ async fn run_auto_mirror_metadata(
             return Ok(());
         }
         Some(saved) => {
-            // A follow already opened its source. Don't enqueue another open after a later DELETE.
-            let opened = if resume {
-                let Some(source) = meta.list_sources().into_iter().find(|s| s.key == saved.key)
-                else {
-                    return Ok(());
-                };
-                Ok(source)
-            } else {
-                meta.add_source(&saved.key, None).await
+            let Some(source) = meta.list_sources().into_iter().find(|s| s.key == saved.key) else {
+                return Ok(());
             };
-            let reason = match opened {
-                Ok(src) if src.writable => None,
-                Ok(_) => Some("it opened read-only".to_owned()),
-                Err(error) => Some(error.to_string()),
-            };
-            if let Some(reason) = reason {
-                let error = lost_meta_channel_error(&relay.0.storage, &saved.key, &reason);
+            if !source.writable {
+                let error =
+                    lost_meta_channel_error(&relay.0.storage, &saved.key, "it opened read-only");
                 set_status(&saved.key, "lost", &error);
                 log(
                     "meta-channel lost",
