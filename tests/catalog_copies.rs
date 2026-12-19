@@ -191,7 +191,8 @@ async fn a_failed_over_film_owns_the_bytes_of_both_copies() {
             closing: closing.clone(),
             update: Arc::new(|| {}),
             join_topic: Arc::new(|_| {}),
-            leave_topic: Arc::new(|_| {}),
+            leave_topic: Arc::new(|_| Box::pin(async {})),
+            add_access_key: Arc::new(|_, _, _| Box::pin(async { Ok(()) })),
             make_apply: Arc::new(|key| Apply::new(key.to_owned())),
             flush: Arc::new(|| Box::pin(async {})),
             release_landing: Arc::new(|_, _| Box::pin(async {})),
@@ -208,7 +209,7 @@ async fn a_failed_over_film_owns_the_bytes_of_both_copies() {
             alias: Some("Publishers".to_owned()),
         })],
     );
-    let catalog = Catalog::new(channel.clone(), sources, blobs, None, None);
+    let catalog = Catalog::new(channel.clone(), sources, blobs, None, None, false);
 
     let results = tokio::time::timeout(TIMEOUT, catalog.search(None, SearchOptions::default()))
         .await
