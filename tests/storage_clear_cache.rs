@@ -2228,7 +2228,21 @@ async fn late_slot_watch_survives_unpin_restart_and_explicit_remove() {
         panic!("watch")
     };
     node.pin(&entry.key, true).await.unwrap();
+    node.remove_saved_media(vec![]).await.unwrap();
     let pipe = link(node.store(), &peer);
+    // An independent transfer proves the peer is serving this slot again.
+    tokio::time::timeout(Duration::from_secs(8), slot.download(0, Some(1), true))
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        slot.count_local(1, 3),
+        0,
+        "a canceled preview must not fetch Cut on reconnect"
+    );
+    node.clear_cache(Some(&film.key), None).await.unwrap();
+    node.pin(&entry.key, true).await.unwrap();
     tokio::time::timeout(Duration::from_secs(8), async {
         while slot.count_local(1, 3) != 2 {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -2271,6 +2285,80 @@ async fn late_slot_watch_survives_unpin_restart_and_explicit_remove() {
     );
     node.close().await.unwrap();
     peer.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn late_slot_skipped_post_is_not_consent() {
+    late_slot_post("skip").await
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn late_slot_failed_post_is_not_consent() {
+    late_slot_post("fail").await
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn late_slot_new_post_keeps_replay() {
+    late_slot_post("new").await
+}
+async fn late_slot_post(action: &str) {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("node");
+    let node = removal_node(&dir).await;
+    let data = payload_block(45, 3 * 65536);
+    let film = legacy_film(&node, "blobs", "imdb:tt0088763", &data).await;
+    let slot = node.blob_core(&film.announce.blobs).await.unwrap();
+    let peer = Corestore::open(&root.path().join("peer")).unwrap();
+    let copy = peer.get(StoreGetOptions::key(*slot.key())).await.unwrap();
+    let pipe = link(node.store(), &peer);
+    copy.update(Some(Duration::from_secs(5))).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(8), copy.download(0, Some(3), true))
+        .await
+        .unwrap()
+        .unwrap();
+    node.remove_saved_media(vec![film.key.clone()])
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(8), slot.download(1, Some(2), true))
+        .await
+        .unwrap()
+        .unwrap();
+    unlink(pipe);
+    let mut op = serde_json::to_value(&film.announce).unwrap();
+    match action {
+        "fail" => {
+            op["synthetic"] = json!("bad");
+            assert!(node.append(op).await.is_err());
+        }
+        "skip" => {
+            node.publish_channel(op, None).await.unwrap();
+        }
+        "new" => {
+            op["id"] = json!("imdb:tt7654444");
+            node.publish_channel(op, None).await.unwrap();
+        }
+        _ => unreachable!(),
+    }
+    assert_eq!(
+        slot.core().get_local(1).unwrap().unwrap().as_ref(),
+        &data[65536..131072]
+    );
+    drop(slot);
+    node.close().await.unwrap();
+    drop(node);
+    let node = removal_node(&dir).await;
+    let slot = node.blob_core(&film.announce.blobs).await.unwrap();
+    node.clear_cache(None, None).await.unwrap();
+    assert_eq!(
+        slot.count_local(0, 3),
+        u64::from(action == "new"),
+        "only a landed new reference protects a replay"
+    );
+    if action == "new" {
+        assert_eq!(
+            slot.core().get_local(1).unwrap().unwrap().as_ref(),
+            &data[65536..131072]
+        );
+    }
+    node.close().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -887,11 +887,17 @@ fn announced_blob(op: &Value) -> Option<[u8; 32]> {
 async fn append_op(
     channel: Arc<Channel>,
     catalog: Arc<Catalog>,
+    blobs: Blobs<Arc<Channel>, Arc<Network>, Host>,
     op: Value,
 ) -> Result<(), NodeError> {
-    channel.append(op.clone()).await?;
+    if !Channel::append_changed(&channel, op.clone()).await? {
+        return Ok(());
+    }
     match op.get("type").and_then(Value::as_str) {
-        Some("announce") => catalog.record_local_announce(&op),
+        Some("announce") => {
+            blobs.landed_announce(&op)?;
+            catalog.record_local_announce(&op);
+        }
         Some("remove") => {
             if let Some(key) = op.get("key").and_then(Value::as_str) {
                 catalog.remove_local_announce(key);
@@ -3486,10 +3492,10 @@ impl Node for CoreNode {
 
     async fn append(&self, op: Value) -> Result<(), Self::Error> {
         let _pending = match announced_blob(&op) {
-            Some(key) => Some(self.blobs().admit_announce(key, &op).await?),
+            Some(key) => Some(self.blobs().announce_gate(key).await?),
             None => None,
         };
-        append_op(self.channel(), self.catalog(), op).await
+        append_op(self.channel(), self.catalog(), self.blobs().clone(), op).await
     }
 
     async fn append_within(
@@ -3501,7 +3507,7 @@ impl Node for CoreNode {
         let pending = match announced_blob(&op) {
             Some(key) => Some(
                 self.blobs()
-                    .admit_announce(key, &op)
+                    .announce_gate(key)
                     .await
                     .map_err(|error| super::admission::AppendError::Failed(error.to_string()))?,
             ),
@@ -3509,7 +3515,7 @@ impl Node for CoreNode {
         };
         // The write runs on its own so it can still land after the caller stops waiting.
         let write = tokio::spawn({
-            let write = append_op(channel.clone(), self.catalog(), op);
+            let write = append_op(channel.clone(), self.catalog(), self.blobs().clone(), op);
             async move {
                 let result = write.await;
                 drop(pending);
@@ -4372,7 +4378,9 @@ impl Node for CoreNode {
                 .map(|(row, _)| row)
                 .collect();
             let refs = match scan {
-                PrimaryScan::Complete if !blobs.announce_queued(&key) => RefScan::Complete(rows),
+                PrimaryScan::Complete if !blobs.announce_queued(&key) && !blobs.is_held(&key) => {
+                    RefScan::Complete(rows)
+                }
                 PrimaryScan::TimedOut => RefScan::TimedOut(rows),
                 PrimaryScan::Complete | PrimaryScan::Partial => RefScan::Partial(rows),
             };
@@ -4468,6 +4476,7 @@ impl Node for CoreNode {
                 }
                 if !complete
                     || blobs.announce_queued(&key)
+                    || blobs.is_held(&key)
                     || self.inner.closing.load(Ordering::Acquire)
                 {
                     unconfirmed.extend(picked);
@@ -5725,6 +5734,61 @@ mod tests {
             "kept: could not confirm"
         );
         node.close().await.expect("close");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn remove_concurrent_pin_retains_an_owned_film() {
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let node = create_node(offline(dir.path(), json!({"streamServer":false})))
+            .await
+            .unwrap();
+        let data = vec![31; 65536];
+        let film = node
+            .publish(
+                removal_meta("imdb:tt7700031", "Film", 65536),
+                NodeSource::bytes(data.clone()),
+            )
+            .await
+            .unwrap();
+        let key = parse_hex32(&film.announce.blobs).unwrap();
+        let gate = node.blobs().blob_gate(key).await;
+        let mutex = tokio::sync::OwnedMutexGuard::mutex(&gate).clone();
+        let removing = tokio::spawn({
+            let node = node.clone();
+            let include = vec![film.key.clone()];
+            async move { node.remove_saved_media(include).await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while Arc::strong_count(&mutex) < 3 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let pin = tokio::spawn({
+            let node = node.clone();
+            let key = film.key.clone();
+            async move { node.pin(&key, true).await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !pin.is_finished() && Arc::strong_count(&mutex) < 4 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        drop(gate);
+        removing.await.unwrap().unwrap();
+        assert!(pin.await.unwrap().unwrap().pinned);
+        let core = node.blob_core(&film.announce.blobs).await.unwrap();
+        assert_eq!(
+            core.count_local(0, 1),
+            1,
+            "the successful pin must not lose its only source"
+        );
+        assert_eq!(core.core().get_local(0).unwrap().unwrap().as_ref(), &data);
+        node.close().await.unwrap();
     }
 
     fn removal_meta(id: &str, title: &str, size: u64) -> BlobPutMeta {

@@ -1031,6 +1031,10 @@ impl Channel {
     /// until a grant lands it, with no limit: a caller that must give up bounds it with
     /// [`crate::node::admission::bound_admission`].
     pub async fn append(&self, op: Value) -> Result<(), ChannelError> {
+        self.append_changed(op).await.map(|_| ())
+    }
+
+    pub(super) async fn append_changed(&self, op: Value) -> Result<bool, ChannelError> {
         // Checked when this node writes, not in `decode_op`: replicated apply must index the same
         // ops as older nodes do.
         if op.get("type").and_then(Value::as_str) == Some("announce")
@@ -1039,8 +1043,8 @@ impl Channel {
             return Err(ChannelError("synthetic must be true or false".into()));
         }
         match self.start_write(op).await? {
-            Some((before, writable)) => self.landed(before, writable).await,
-            None => Ok(()),
+            Some((before, writable)) => self.landed(before, writable).await.map(|_| true),
+            None => Ok(false),
         }
     }
 
@@ -1637,6 +1641,10 @@ impl ChannelView for Arc<Channel> {
         Box::pin(async move { Channel::append(self, op).await })
     }
 
+    fn append_changed(&self, op: &Value) -> SendFuture<'_, Result<bool, Self::Error>> {
+        Box::pin(Channel::append_changed(self, op.clone()))
+    }
+
     fn mark_has_entries(&self) {
         Channel::mark_has_entries(self);
     }
@@ -1687,6 +1695,10 @@ impl ChannelView for Channel {
     fn append(&self, op: &Value) -> SendFuture<'_, Result<(), Self::Error>> {
         let op = op.clone();
         Box::pin(async move { Channel::append(self, op).await })
+    }
+
+    fn append_changed(&self, op: &Value) -> SendFuture<'_, Result<bool, Self::Error>> {
+        Box::pin(Channel::append_changed(self, op.clone()))
     }
 
     fn mark_has_entries(&self) {

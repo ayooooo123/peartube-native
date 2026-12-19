@@ -446,6 +446,11 @@ pub trait ChannelView: Send + Sync {
     /// `channel.view.createReadStream()`: every view key and value, newest first.
     fn entries(&self) -> SendFuture<'_, Result<ViewEntries, Self::Error>>;
     fn append(&self, op: &Value) -> SendFuture<'_, Result<(), Self::Error>>;
+    /// Implementations with a dry-run distinguish a skipped write from a landed op.
+    fn append_changed(&self, op: &Value) -> SendFuture<'_, Result<bool, Self::Error>> {
+        let write = self.append(op);
+        Box::pin(async move { write.await.map(|_| true) })
+    }
     fn mark_has_entries(&self);
     fn sync_writer_cores(&self) -> SendFuture<'_, ()>;
 }
@@ -1279,23 +1284,20 @@ where
         (!self.announce_queued(&key)).then_some(guard)
     }
 
-    /// Cross the gate to check for a concurrent free. Only the pending count, never the mutex,
-    /// follows the write through admission, which may wait indefinitely for an offline owner.
-    pub(super) async fn admit_announce(
-        &self,
-        key: [u8; 32],
-        op: &Value,
-    ) -> Result<PendingAnnounce, BlobsError> {
-        let pending = self.announce_gate(key).await?;
-        // Until this write lands the pending guard blocks eviction. An earlier release
-        // does not cover the new reference once it is in the channel.
-        if self.inner.slot_set.contains(&key)
+    pub(super) fn landed_announce(&self, op: &Value) -> Result<(), BlobsError> {
+        if let Some(key) = op
+            .get("blobs")
+            .and_then(Value::as_str)
+            .and_then(parse_hex32)
+            && self.inner.slot_set.contains(&key)
             && let Some(entry) = announce_from_op(op)
         {
             self.protect_slot_reference(&key, entry.blob.block_offset, entry.blob.block_length)?;
         }
-        Ok(pending)
+        Ok(())
     }
+
+    /// Only the pending count, never the mutex, follows the write through admission.
     pub async fn announce_gate(&self, key: [u8; 32]) -> Result<PendingAnnounce, BlobsError> {
         let frees = self.owned_frees(&key);
         let pending = self.announce_pending(key);
@@ -1786,6 +1788,13 @@ where
                 status: 404,
             });
         };
+        // A pin arriving during the scan keeps the file. If release has
+        // already started, inspect and queue the download only after it finishes.
+        let _pending = self.announce_pending(blob_key);
+        let _gate = self
+            .cleanup_gate(blob_key)
+            .await
+            .ok_or_else(|| CodedError::new("Media is busy; try saving again"))?;
         if self.owned(&blob_key).is_none() && !self.is_pinned_key(key) {
             let open = self.open_core(&blob_key);
             let have = self.entry_cached_bytes(open.as_ref(), &entry).await;
@@ -4153,9 +4162,15 @@ where
         {
             let mut warm = lock(&self.inner.warm);
             let prefix = keep_blobs_hex.map(|k| format!("{}:", hex(&k)));
-            warm.ranges.retain(|(tag, _)| match &prefix {
-                Some(prefix) => tag.starts_with(prefix),
-                None => false,
+            warm.ranges.retain(|(tag, bags)| {
+                if prefix
+                    .as_ref()
+                    .is_some_and(|prefix| tag.starts_with(prefix))
+                {
+                    return true;
+                }
+                destroy_bags(bags);
+                false
             });
         }
         self.inner.host.refresh_catalog().await;
@@ -4677,12 +4692,17 @@ where
         // Both publish paths know the file key here, including when it came from a new source.
         let key = parse_hex32(&op.blobs).ok_or(BlobsError::InvalidAnnounce)?;
         let value = serde_json::to_value(op)?;
-        let _pending = self.admit_announce(key, &value).await?;
-        self.inner
+        let _pending = self.announce_gate(key).await?;
+        if self
+            .inner
             .channel
-            .append(&value)
+            .append_changed(&value)
             .await
-            .map_err(|e| BlobsError::Channel(e.to_string()))
+            .map_err(|e| BlobsError::Channel(e.to_string()))?
+        {
+            self.landed_announce(&value)?;
+        }
+        Ok(())
     }
 
     /// `streamUrl`: the Range link for an entry's blob.
@@ -5095,6 +5115,9 @@ where
         let mut warm = lock(&self.inner.warm);
         if let Some((_, entry)) = warm.ranges.iter_mut().find(|(t, _)| t == &tag) {
             *entry = bags;
+        } else {
+            // Cleanup won the race with registration.
+            destroy_bags(&bags);
         }
     }
 
