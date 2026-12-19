@@ -3025,7 +3025,8 @@ impl CatalogBlobs for BlobOps {
     }
 
     fn owned(&self, blob: &[u8; 32]) -> bool {
-        self.blobs().is_some_and(|blobs| blobs.is_owned_blob(blob))
+        self.blobs()
+            .is_some_and(|blobs| blobs.owned(blob).is_some())
     }
 
     fn slot_contains(&self, blob: &[u8; 32]) -> bool {
@@ -3653,7 +3654,7 @@ impl Node for CoreNode {
             return 0;
         };
         let blobs = self.blobs();
-        if blobs.is_owned_blob(&key) {
+        if blobs.owned(&key).is_some() {
             return entry.size;
         }
         let open = blobs.open_core(&key);
@@ -4340,7 +4341,12 @@ impl Node for CoreNode {
                 Some(_) => catalog.primary_scan().await,
                 None => PrimaryScan::Partial,
             };
-            let rows = catalog.entries_of_blob(&key).await;
+            let rows = catalog
+                .entries_of_blob(&key)
+                .await
+                .into_iter()
+                .map(|(row, _)| row)
+                .collect();
             let refs = match scan {
                 PrimaryScan::Complete if !blobs.announce_queued(&key) => RefScan::Complete(rows),
                 PrimaryScan::TimedOut => RefScan::TimedOut(rows),
@@ -4373,6 +4379,93 @@ impl Node for CoreNode {
                 shared_with: titles.clone(),
             }));
             only_copy.extend(unticked);
+        }
+        // Legacy slots contain independent videos. Never release the slot itself, or trust
+        // a channel pointer without matching its byte boundaries against the signed tree.
+        for key in blobs.slot_keys() {
+            let Some(core) = blobs.open_core(&key) else {
+                continue;
+            };
+            if core.length() == 0 {
+                continue;
+            }
+            let gate = blobs.cleanup_gate(key).await;
+            let complete =
+                gate.is_some() && matches!(catalog.primary_scan().await, PrimaryScan::Complete);
+            let mut rows = catalog.entries_of_blob(&key).await;
+            // A previously cleared span may no longer have its Merkle leaves.
+            rows.retain(|(_, b)| {
+                let end = b.block_offset.saturating_add(b.block_length);
+                end > core.length() || core.count_local(b.block_offset, end) > 0
+            });
+            if !rows.iter().all(|(row, b)| {
+                let Some(end) = b.block_offset.checked_add(b.block_length) else {
+                    return false;
+                };
+                if end > core.length() || row.bytes != b.byte_length {
+                    return false;
+                }
+                let Ok((offset, _)) = core.core().byte_range(b.block_offset) else {
+                    return false;
+                };
+                let Ok((last, len)) = core.core().byte_range(end - 1) else {
+                    return false;
+                };
+                offset == b.byte_offset && last + len - offset == b.byte_length
+            }) {
+                unconfirmed.extend(rows.into_iter().map(|(row, _)| row));
+                continue;
+            }
+            rows.sort_unstable_by_key(|(_, b)| b.block_offset);
+            let mut ranges = rows.into_iter().peekable();
+            while let Some((row, b)) = ranges.next() {
+                let start = b.block_offset;
+                let mut end = start + b.block_length;
+                let mut byte_end = b.byte_offset + b.byte_length;
+                let mut group = vec![row];
+                while let Some((row, next)) = ranges.next_if(|(_, next)| next.block_offset < end) {
+                    end = end.max(next.block_offset + next.block_length);
+                    byte_end = byte_end.max(next.byte_offset + next.byte_length);
+                    group.push(row);
+                }
+                let (picked, kept): (Vec<_>, Vec<_>) =
+                    group.into_iter().partition(|row| ticked.contains(&row.key));
+                if !kept.is_empty() {
+                    shared.extend(picked.into_iter().map(|row| SharedCopy {
+                        key: row.key,
+                        title: row.title,
+                        bytes: row.bytes,
+                        shared_with: kept.iter().map(|other| other.title.clone()).collect(),
+                    }));
+                    only_copy.extend(kept);
+                    continue;
+                }
+                if !complete
+                    || blobs.announce_queued(&key)
+                    || self.inner.closing.load(Ordering::Acquire)
+                {
+                    unconfirmed.extend(picked);
+                    continue;
+                }
+                let bytes = if core.count_local(start, end) == end - start {
+                    byte_end - b.byte_offset
+                } else {
+                    let mut bytes = 0;
+                    for block in (start..end).filter(|i| core.has(*i)) {
+                        bytes += core
+                            .core()
+                            .byte_range(block)
+                            .map_err(|error| CodedError::new(error.to_string()))?
+                            .1;
+                    }
+                    bytes
+                };
+                blobs
+                    .release_slot_locked(&core, start, end)
+                    .await
+                    .map_err(|error| CodedError::new(error.to_string()))?;
+                released += bytes;
+            }
         }
         let cleared = Node::clear_cache(self, None, None)
             .await
@@ -5249,6 +5342,192 @@ mod tests {
             vec![[0x22u8; 32]]
         );
         assert!(parse_relay_through_list(None).is_empty());
+    }
+
+    #[tokio::test]
+    async fn remove_serializes_startup_hydration_through_the_last_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let opts = || offline(dir.path(), json!({"streamServer":false}));
+        let node = create_node(opts()).await.unwrap();
+        let film = node
+            .publish(
+                removal_meta("imdb:tt7700041", "Film", 65_536),
+                NodeSource::bytes(vec![9; 65_536]),
+            )
+            .await
+            .unwrap();
+        let key = parse_hex32(&film.announce.blobs).unwrap();
+        let blobs = node.blobs();
+        let gate = blobs.blob_gate(key).await;
+        blobs.pause_after_ownership_drop(&key);
+        let core = blobs.blob_core(&key).await.unwrap();
+        assert_eq!(core.count_local(0, core.length()), core.length());
+        let hydrate = blobs.hydrate_owned();
+        tokio::pin!(hydrate);
+        let early = tokio::time::timeout(Duration::from_millis(500), &mut hydrate).await;
+        assert!(
+            !blobs.is_owned_blob(&key),
+            "startup must not reclaim a released file before its blocks are cleared"
+        );
+        blobs.free_blocks(&core, 0, core.length()).await.unwrap();
+        drop(gate);
+        if early.is_err() {
+            hydrate.await.unwrap();
+        }
+        assert!(!blobs.is_owned_blob(&key));
+        drop(core);
+        node.close().await.unwrap();
+        let reopened = create_node(opts()).await.unwrap();
+        reopened.blobs().hydrate_owned().await.unwrap();
+        assert!(!reopened.blobs().is_owned_blob(&key));
+        assert!(
+            !reopened
+                .seedable_cores_value(false)
+                .await
+                .iter()
+                .any(|row| row.key == film.announce.blobs)
+        );
+        reopened.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn remove_busy_watch_does_not_join_sources_or_grant_scopes() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = create_node(offline(dir.path(), json!({"streamServer":false})))
+            .await
+            .unwrap();
+        let film = node
+            .publish(
+                removal_meta("imdb:tt7700041", "Film", 65_536),
+                NodeSource::bytes(vec![7; 65_536]),
+            )
+            .await
+            .unwrap();
+        let key = parse_hex32(&film.announce.blobs).unwrap();
+        let disc = node.blobs().blob_disc(&key);
+        let existing = [0x99; 32];
+        let fresh = [0x88; 32];
+        let link =
+            |source: &[u8; 32]| format!("{}&source={}&kind=channel", film.magnet_url, hex(source));
+        let existing_link = link(&existing);
+        let new_link = link(&fresh);
+        node.open_uri(&existing_link, false).await.unwrap();
+        let scopes = || {
+            let mut list = node.inner.replication.scopes_for_discovery(&disc);
+            list.sort();
+            list
+        };
+        let before = scopes();
+        assert!(before.contains(&format!("channel:{}", hex(&existing))));
+        let gate = node.blobs().blob_gate(key).await;
+        let (a, b) = tokio::join!(
+            node.open_uri(&new_link, false),
+            node.open_uri(&existing_link, false)
+        );
+        assert!(a.is_err() && b.is_err());
+        assert_eq!(
+            scopes(),
+            before,
+            "timeout grants no new channel scope and preserves shared scopes"
+        );
+        assert!(
+            !node.net().leave_ephemeral_source(fresh).await,
+            "a timeout cannot join another swarm"
+        );
+        assert!(
+            node.net().leave_ephemeral_source(existing).await,
+            "the earlier watch retains its source"
+        );
+        drop(gate);
+        node.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn remove_legacy_slot_respects_ranges_and_shared_references() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = create_node(offline(dir.path(), json!({"streamServer":false})))
+            .await
+            .unwrap();
+        let blobs = node.blobs();
+        let slot = blobs.blobs_key();
+        let session = blobs.blob_core(&slot).await.unwrap();
+        let a = vec![0x31; 3 * 65536];
+        let b = vec![0x72; 2 * 524288];
+        let first = hyperblobs::Blobs::new(session.core().clone(), 65536)
+            .put(&a)
+            .await
+            .unwrap();
+        let second = hyperblobs::Blobs::new(session.core().clone(), 524288)
+            .put(&b)
+            .await
+            .unwrap();
+        blobs.sync_block_counter(&session).await;
+        let op = |id: &str, title: &str, start: u64, len: u64, offset: u64, size: u64| {
+            json!({
+                "type":"announce","id":id,"title":title,"size":size,"sha256":"33".repeat(32),"blobs":hex(&slot),
+                "blob":{"blockOffset":start,"blockLength":len,"byteOffset":offset,"byteLength":size}
+            })
+        };
+        let film = node
+            .publish_channel(
+                op(
+                    "imdb:tt0088763",
+                    "Film",
+                    first.block_offset,
+                    first.block_length,
+                    first.byte_offset,
+                    first.byte_length,
+                ),
+                None,
+            )
+            .await
+            .unwrap();
+        let alias = node
+            .publish_channel(op("imdb:tt0088764", "Cut", 1, 2, 65536, 2 * 65536), None)
+            .await
+            .unwrap();
+        let other = node
+            .publish_channel(
+                op(
+                    "imdb:tt0133093",
+                    "Other",
+                    second.block_offset,
+                    second.block_length,
+                    second.byte_offset,
+                    second.byte_length,
+                ),
+                None,
+            )
+            .await
+            .unwrap();
+        let kept = node
+            .remove_saved_media(vec![film.key.clone()])
+            .await
+            .unwrap();
+        assert!(
+            kept.shared
+                .iter()
+                .any(|row| row.key == film.key && row.shared_with == ["Cut"]),
+            "overlapping unticked cut is reported"
+        );
+        assert_eq!(session.count_local(0, session.length()), 5);
+        let selected = vec![film.key, alias.key];
+        let one = node.remove_saved_media(selected.clone()).await.unwrap();
+        assert_eq!(one.cleared_bytes, a.len() as u64);
+        assert_eq!(session.count_local(0, 3), 0);
+        let mut played = Vec::new();
+        for n in 3..5 {
+            played.extend_from_slice(&session.core().get_local(n).unwrap().unwrap());
+        }
+        assert_eq!(played, b, "unticked film plays offline");
+        let all = node
+            .remove_saved_media(selected.into_iter().chain([other.key]).collect())
+            .await
+            .unwrap();
+        assert_eq!(all.cleared_bytes, b.len() as u64);
+        assert_eq!(session.count_local(0, session.length()), 0);
+        assert!(!node.net().content_topics().contains(&slot));
+        node.close().await.unwrap();
     }
 
     fn removal_entry(key: &str) -> SavedCopy {

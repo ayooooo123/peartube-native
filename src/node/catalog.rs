@@ -626,7 +626,7 @@ impl Catalog {
     }
 
     /// Consent belongs to the channel key, not the global search winner for an id and hash.
-    pub(super) async fn entries_of_blob(&self, key: &[u8; 32]) -> Vec<SavedCopy> {
+    pub(super) async fn entries_of_blob(&self, key: &[u8; 32]) -> Vec<(SavedCopy, Blob)> {
         self.collect_raw(None, None)
             .await
             .into_iter()
@@ -636,11 +636,14 @@ impl Catalog {
                     return None;
                 }
                 let announce = announce_from(&row.entry)?;
-                Some(SavedCopy {
-                    key: row.key,
-                    title: clean_text(Some(&announce.title), &announce.id),
-                    bytes: announce.size,
-                })
+                Some((
+                    SavedCopy {
+                        key: row.key,
+                        title: clean_text(Some(&announce.title), &announce.id),
+                        bytes: announce.size,
+                    },
+                    announce.blob,
+                ))
             })
             .collect()
     }
@@ -983,6 +986,15 @@ impl Catalog {
                 entry: parsed_entry,
                 ..
             } => {
+                // Acquire admission before the capped ephemeral join or any replication grants:
+                // a failed attempt must not evict another source or alter an existing owner's scopes.
+                let gate = tokio::time::timeout(
+                    super::core::REMOVE_GATE_WAIT,
+                    self.blobs
+                        .blob_gate(parse_hex32(&parsed_entry.blobs).unwrap_or_default()),
+                )
+                .await
+                .map_err(|_| "File busy; retry opening the watch link".to_owned())?;
                 // A watch link's channel is where the video's peers are. Both public and private
                 // routing join an ephemeral `source-swarm:` topic (LRU-capped at 4 inside
                 // network.rs) without following the channel.
@@ -1020,15 +1032,6 @@ impl Catalog {
                 };
                 let key = format!("watch/{}:{}", announce.blobs, announce.blob.block_offset);
                 let source = source_key.clone().unwrap_or_else(|| "direct".to_owned());
-                // The opened link references the file: it lands under the file's gate, so a
-                // removal deciding under it sees the link or frees the file before it.
-                let gate = tokio::time::timeout(
-                    super::core::REMOVE_GATE_WAIT,
-                    self.blobs
-                        .blob_gate(parse_hex32(&announce.blobs).unwrap_or_default()),
-                )
-                .await
-                .map_err(|_| "File busy; retry opening the watch link".to_owned())?;
                 // Newest last; an opened link that nothing plays any more leaves once 32 are held.
                 {
                     let mut ephemeral = lock(&self.ephemeral);
@@ -1076,7 +1079,8 @@ impl Catalog {
                     title: clean_text(Some(&announce.title), &announce.id),
                     size: announce.size,
                     sha256: announce.sha256.clone(),
-                    local: self.blobs.owned(&blob),
+                    local: self.blobs.owned(&blob)
+                        || (self.blobs.slot_contains(&blob) && cached >= announce.size),
                     pinned: Some(pinned),
                     cached_bytes: cached,
                     private_entry: false,

@@ -896,6 +896,12 @@ where
         !self.inner.slot_set.contains(key) && lock(&self.inner.ledger).owned.contains_key(key)
     }
 
+    #[cfg(test)]
+    pub(super) fn pause_after_ownership_drop(&self, key: &[u8; 32]) {
+        self.set_released(key, true).unwrap();
+        self.drop_owned(key);
+    }
+
     fn is_released(&self, key: &[u8; 32]) -> bool {
         lock(&self.inner.released).contains(key)
     }
@@ -971,6 +977,25 @@ where
         cleared?;
         self.inner.host.update();
         Ok(byte_length)
+    }
+
+    /// Only the selected span goes; the writable slot and unrelated films remain.
+    pub(super) async fn release_slot_locked(
+        &self,
+        core: &Session,
+        start: u64,
+        end: u64,
+    ) -> Result<(), BlobsError> {
+        let cleared = self.free_blocks(core, start, end).await;
+        *lock(&self.inner.owned_frees)
+            .entry(*core.key())
+            .or_insert(0) += 1;
+        cleared?;
+        if core.count_local(0, core.length()) == 0 {
+            self.inner.swarm.stop_announcing(*core.key());
+        }
+        self.inner.host.update();
+        Ok(())
     }
 
     /// The gate of one blob core: every local write of a reference to it (an announce, an opened
@@ -1524,7 +1549,7 @@ where
         let mut out = Vec::with_capacity(records.len());
         for rec in records {
             let local_bytes = if let Some(blob_key) = parse_hex32(&rec.blobs) {
-                if self.is_owned_blob(&blob_key) {
+                if self.owned(&blob_key).is_some() {
                     rec.size
                 } else {
                     let open = self.open_core(&blob_key);
@@ -2706,6 +2731,9 @@ where
         }
         channel.sync_writer_cores().await;
         for key in candidates {
+            // A release drops ownership before clearing the data. Recheck under its gate so
+            // this still-complete interval cannot be mistaken for an offline replay.
+            let _gate = self.blob_gate(key).await;
             if self.is_owned_blob(&key) {
                 continue;
             }
@@ -2740,6 +2768,7 @@ where
         if entry.wrapped_key.is_some() {
             self.resolve_video_key(entry);
         }
+        let _gate = self.blob_gate(key).await;
         if self.is_owned_blob(&key) {
             return Ok(true);
         }
