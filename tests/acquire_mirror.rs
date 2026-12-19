@@ -36,7 +36,7 @@ use peartube_native::node::api::{Announce, Entry, PutMeta, SearchOptions, SyncRe
 use peartube_native::node::{Node, PutSource};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadBuf};
 
 /// The node's error type in these tests; `AcquireError` is already `Send + Sync + 'static`.
 type TestError = AcquireError;
@@ -1408,6 +1408,16 @@ impl Harness {
         jobs: Option<Value>,
         configure: impl FnOnce(&FakeNode, &mut AcquireOptions),
     ) -> Self {
+        Self::with_source(path, jobs, None, configure)
+    }
+
+    /// `with_options`, with `source` answering the acquirer's requests instead of the scripted [`Http`].
+    fn with_source(
+        path: AcquirePath,
+        jobs: Option<Value>,
+        source: Option<Arc<dyn HttpOpen>>,
+        configure: impl FnOnce(&FakeNode, &mut AcquireOptions),
+    ) -> Self {
         let node = FakeNode::new();
         let files = Files::new();
         if let Some(jobs) = jobs {
@@ -1436,7 +1446,7 @@ impl Harness {
             node.clone(),
             files.clone(),
             pages.clone(),
-            http.clone(),
+            source.unwrap_or_else(|| http.clone()),
             Arc::new(Factory),
             random.clone(),
             opts,
@@ -1723,6 +1733,436 @@ async fn acquirer_matches_the_app() {
     }
 
     compare(&Value::Object(traces), &oracle);
+}
+
+// ---------------------------------------------------------------- BitTorrent peer wait
+
+const PEER_STALL: Duration = Duration::from_millis(100);
+/// The acquirer's own peer leash; the clock is paused, so the wait costs no time.
+const PEER_WAIT: Duration = Duration::from_secs(10 * 60);
+const FIRST_PIECE_AT: Duration = Duration::from_millis(800);
+const TORRENT_SIZE: usize = 8;
+
+/// The torrent engine behind `http://peartube.internal/external/stream/<session>` as the bridge
+/// (`external::bridge::ExternalHttpOpen`) hands it over: it answers once peers sent the torrent's metadata, a nonzero
+/// `request.timeout` bounds that wait as the bridge does, and the answer names BitTorrent peers as its source.
+#[derive(Default)]
+struct TorrentEngine {
+    opens: Mutex<HashMap<String, u32>>,
+}
+
+impl HttpOpen for TorrentEngine {
+    fn open(
+        &self,
+        request: SourceRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<SourceResponse, SourceError>> + Send>> {
+        let session = request
+            .url
+            .rsplit('/')
+            .next()
+            .unwrap_or_default()
+            .to_owned();
+        let opened = {
+            let mut opens = self.opens.lock().unwrap();
+            let opened = opens.entry(session.clone()).or_default();
+            *opened += 1;
+            *opened
+        };
+        let answer = async move {
+            let body: BoxReader = match session.as_str() {
+                // No peer sent the metadata: no answer at all. The same for the Range reopen after the peer
+                // that sent the first half left.
+                "no-metadata" => std::future::pending().await,
+                "partial-then-no-peer" if opened > 1 => std::future::pending().await,
+                "partial-then-no-peer" => {
+                    let (mut writer, reader) = tokio::io::duplex(64);
+                    writer
+                        .write_all(&[1; TORRENT_SIZE / 2])
+                        .await
+                        .expect("the duplex holds half the torrent");
+                    // The writer drops here: the connection ends halfway.
+                    Box::new(reader)
+                }
+                "invalid-magnet" => {
+                    return Err(SourceError {
+                        message: "Invalid magnet link".to_owned(),
+                        status: Some(400),
+                        retry_after: None,
+                    });
+                }
+                "slow-first-piece" => {
+                    let (mut writer, reader) = tokio::io::duplex(64);
+                    tokio::spawn(async move {
+                        tokio::time::sleep(FIRST_PIECE_AT).await;
+                        writer
+                            .write_all(&[1; TORRENT_SIZE / 2])
+                            .await
+                            .expect("the save reads the first piece");
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                        writer
+                            .write_all(&[2; TORRENT_SIZE / 2])
+                            .await
+                            .expect("the save reads the last piece");
+                    });
+                    Box::new(reader)
+                }
+                // Metadata, then no piece: the writer stays open and silent.
+                _ => {
+                    let (writer, reader) = tokio::io::duplex(64);
+                    tokio::spawn(async move {
+                        let _writer = writer;
+                        std::future::pending::<()>().await;
+                    });
+                    Box::new(reader)
+                }
+            };
+            Ok(SourceResponse {
+                status: 200,
+                headers: vec![
+                    ("content-length".to_owned(), TORRENT_SIZE.to_string()),
+                    ("accept-ranges".to_owned(), "bytes".to_owned()),
+                    ("x-peartube-source".to_owned(), "bittorrent".to_owned()),
+                ],
+                url: request.url,
+                body,
+            })
+        };
+        if request.timeout.is_zero() {
+            return Box::pin(answer);
+        }
+        Box::pin(async move {
+            tokio::time::timeout(request.timeout, answer)
+                .await
+                .unwrap_or_else(|_| {
+                    Err(SourceError {
+                        message: "Torrent stream open timed out".to_owned(),
+                        status: Some(504),
+                        retry_after: None,
+                    })
+                })
+        })
+    }
+}
+
+/// What a job shows: an exact value, or a note that is `prefix`, a whole number, then `suffix`.
+enum Shows {
+    Is(Value),
+    Counts(&'static str, &'static str),
+}
+
+fn assert_shows(job: &Value, want: &[(&str, Shows)], label: &str) {
+    for (key, value) in want {
+        let got = job.get(*key).cloned().unwrap_or(Value::Null);
+        match value {
+            Shows::Is(value) => assert_eq!(&got, value, "{label}: {key} in {job}"),
+            Shows::Counts(prefix, suffix) => {
+                let text = got.as_str().unwrap_or_default();
+                let count = text
+                    .strip_prefix(prefix)
+                    .and_then(|rest| rest.strip_suffix(suffix));
+                assert!(
+                    count.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())),
+                    "{label}: {key} {text:?} in {job}"
+                );
+            }
+        }
+    }
+}
+
+/// The receiver closes only when the pending read or open is dropped.
+struct SilentReader(tokio::sync::oneshot::Sender<()>);
+
+impl AsyncRead for SilentReader {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        _: &mut ReadBuf<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        self.get_mut().0.poll_closed(cx).map(|()| Ok(()))
+    }
+}
+
+struct SilentTorrent {
+    blocked: tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Receiver<()>>,
+}
+
+impl HttpOpen for SilentTorrent {
+    fn open(
+        &self,
+        request: SourceRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<SourceResponse, SourceError>> + Send>> {
+        let blocked = self.blocked.clone();
+        Box::pin(async move {
+            let body: BoxReader = if request.url.ends_with("/next") {
+                Box::new(&b"abcdefgh"[..])
+            } else if request.url.ends_with("/range")
+                && !request
+                    .headers
+                    .iter()
+                    .any(|(name, _)| name.eq_ignore_ascii_case("range"))
+            {
+                Box::new(&b"abcd"[..])
+            } else {
+                let (mut held, released) = tokio::sync::oneshot::channel();
+                blocked.send(released).unwrap();
+                if !request.url.ends_with("/read") {
+                    held.closed().await;
+                    unreachable!("the test keeps the receiver until cancellation")
+                }
+                Box::new(SilentReader(held))
+            };
+            Ok(SourceResponse {
+                status: 200,
+                headers: vec![("content-length".into(), "8".into())],
+                url: request.url,
+                body,
+            })
+        })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelling_a_silent_torrent_releases_the_reader_and_slot() {
+    for stage in ["read", "range", "open"] {
+        let (blocked, mut waiting) = tokio::sync::mpsc::unbounded_channel();
+        let harness = Harness::with_source(
+            AcquirePath::Acquirer,
+            None,
+            Some(Arc::new(SilentTorrent { blocked })),
+            |_, opts| {
+                opts.concurrency = 1;
+                opts.retry_delay = Duration::from_millis(10);
+            },
+        );
+        let acquirer = harness.acquirer.as_ref().unwrap();
+        for session in [stage, "next"] {
+            add_film(
+                &harness,
+                session,
+                session,
+                &format!("http://peartube.internal/external/stream/{session}"),
+                &[],
+            );
+        }
+        let released = tokio::time::timeout(Duration::from_secs(2), waiting.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let jobs = acquirer.list();
+        assert_eq!(jobs[1]["status"], "queued");
+        if stage == "range" {
+            assert_eq!(jobs[0]["bytes"], 4);
+        }
+        acquirer.cancel(jobs[0]["jobId"].as_str().unwrap()).unwrap();
+        let promptly = tokio::time::timeout(Duration::from_secs(1), async {
+            assert!(released.await.is_err());
+            acquirer.wait_idle().await;
+        })
+        .await;
+        assert!(
+            promptly.is_ok(),
+            "{stage}: Cancel must release the reader and slot"
+        );
+        assert_eq!(
+            acquirer.get(jobs[1]["jobId"].as_str().unwrap()).unwrap()["status"],
+            "done"
+        );
+    }
+}
+
+struct PeerRow {
+    name: &'static str,
+    session: &'static str,
+    waiting: Vec<(&'static str, Shows)>,
+    flowing: Option<Vec<(&'static str, Shows)>>,
+    end: Vec<(&'static str, Shows)>,
+    /// Engine streams the save opens: the first, plus one Range reopen after a dropped partial transfer.
+    opens: u32,
+}
+
+fn finding(extra: Vec<(&'static str, Shows)>) -> Vec<(&'static str, Shows)> {
+    let mut shows = vec![
+        ("status", Shows::Is(json!("running"))),
+        ("phase", Shows::Is(json!("finding-peers"))),
+        ("error", Shows::Is(Value::Null)),
+        (
+            "note",
+            Shows::Counts("Finding BitTorrent peers · waited ", "s"),
+        ),
+    ];
+    shows.extend(extra);
+    shows
+}
+
+fn ended(status: &str, error: Value) -> Vec<(&'static str, Shows)> {
+    vec![
+        ("status", Shows::Is(json!(status))),
+        ("error", Shows::Is(error)),
+    ]
+}
+
+/// Saving a torrent on a phone sat at "Downloading 0%" and then failed, again and again: the save read the engine's
+/// stream with the 30 s stall leash meant for HTTP hosts, so a first piece that took longer than that to come from
+/// peers failed the attempt, and each retry reopened the stream after the engine had paused the torrent and dropped
+/// its peers (app #937, `test/acquire-peer-wait.test.js`). Each row is a torrent state; the job shows what it waits
+/// for, the engine stream is opened once (twice when a partial transfer drops: one Range reopen), and a wait that
+/// ran out ends the job without a retry.
+#[tokio::test(start_paused = true)]
+async fn a_bittorrent_save_shows_why_it_waits_and_never_reconnects_in_a_loop() {
+    let no_peers = json!("No BitTorrent peer sent data in 10 min");
+    let rows = [
+        PeerRow {
+            name: "no metadata yet",
+            session: "no-metadata",
+            waiting: finding(Vec::new()),
+            flowing: None,
+            end: ended("failed", no_peers.clone()),
+            opens: 1,
+        },
+        PeerRow {
+            name: "metadata but no pieces",
+            session: "no-pieces",
+            waiting: finding(vec![
+                ("total", Shows::Is(json!(TORRENT_SIZE))),
+                ("bytes", Shows::Is(json!(0))),
+            ]),
+            flowing: None,
+            end: ended("failed", no_peers.clone()),
+            opens: 1,
+        },
+        PeerRow {
+            name: "partial transfer, then no peer",
+            session: "partial-then-no-peer",
+            waiting: vec![
+                ("status", Shows::Is(json!("running"))),
+                ("error", Shows::Is(Value::Null)),
+                ("total", Shows::Is(json!(TORRENT_SIZE))),
+                ("bytes", Shows::Is(json!(TORRENT_SIZE / 2))),
+            ],
+            flowing: None,
+            end: ended("failed", no_peers.clone()),
+            opens: 2,
+        },
+        PeerRow {
+            name: "slow first piece",
+            session: "slow-first-piece",
+            waiting: finding(vec![
+                ("total", Shows::Is(json!(TORRENT_SIZE))),
+                ("bytes", Shows::Is(json!(0))),
+            ]),
+            flowing: Some(vec![
+                ("status", Shows::Is(json!("running"))),
+                ("phase", Shows::Is(Value::Null)),
+                ("error", Shows::Is(Value::Null)),
+                ("note", Shows::Counts("", " B/s from BitTorrent peers")),
+            ]),
+            end: ended("done", Value::Null),
+            opens: 1,
+        },
+        PeerRow {
+            name: "invalid magnet",
+            session: "invalid-magnet",
+            waiting: ended("failed", json!("Invalid magnet link")),
+            flowing: None,
+            opens: 1,
+            end: ended("failed", json!("Invalid magnet link")),
+        },
+    ];
+
+    let engine = Arc::new(TorrentEngine::default());
+    let start = tokio::time::Instant::now();
+    let harness = Harness::with_source(
+        AcquirePath::Acquirer,
+        None,
+        Some(engine.clone()),
+        |_, opts| {
+            opts.concurrency = rows.len();
+            opts.stall_timeout = PEER_STALL;
+            // A retry inside this test would be a reconnect; a failed attempt stays failed long enough to be seen.
+            opts.retry_delay = Duration::from_secs(60);
+            opts.now_ms = Arc::new(move || NOW + start.elapsed().as_millis() as u64);
+        },
+    );
+    let acquirer = harness.acquirer.as_ref().unwrap();
+    let ids: Vec<String> = rows
+        .iter()
+        .map(|row| {
+            add_film(
+                &harness,
+                &format!("torrent:{}", row.session),
+                row.name,
+                &format!("http://peartube.internal/external/stream/{}", row.session),
+                &[],
+            );
+            acquirer.list().last().unwrap()["jobId"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    let job_of = |index: usize| acquirer.get(&ids[index]).unwrap();
+
+    // Several stall leashes in, and before the first piece: each torrent says what it waits for.
+    tokio::time::sleep(PEER_STALL * 4).await;
+    for (index, row) in rows.iter().enumerate() {
+        assert_shows(
+            &job_of(index),
+            &row.waiting,
+            &format!("{} while waiting", row.name),
+        );
+    }
+
+    // The first piece lands on the reader opened at the start, and the job shows the rate instead.
+    let slow = rows.iter().position(|row| row.flowing.is_some()).unwrap();
+    let flowing = tokio::time::timeout(FIRST_PIECE_AT * 3, async {
+        loop {
+            let job = job_of(slow);
+            if job["bytes"].as_u64().unwrap_or(0) > 0 {
+                return job;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the slow first piece arrives on the open reader");
+    assert_shows(
+        &flowing,
+        rows[slow].flowing.as_ref().unwrap(),
+        &format!("{} once bytes flow", rows[slow].name),
+    );
+    assert!(
+        flowing["speed"].as_u64().unwrap_or(0) > 0,
+        "{}: speed in {flowing}",
+        rows[slow].name
+    );
+
+    let settled = tokio::time::timeout(PEER_WAIT * 3, async {
+        loop {
+            let done = rows.iter().enumerate().all(|(index, row)| {
+                matches!(&row.end[0], ("status", Shows::Is(status)) if job_of(index)["status"] == *status)
+            });
+            if done {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    })
+    .await;
+    // Past the longest retry timer (5 min): a job that ran out of peers stays failed and opens nothing again.
+    tokio::time::sleep(Duration::from_secs(6 * 60)).await;
+    for (index, row) in rows.iter().enumerate() {
+        assert_shows(
+            &job_of(index),
+            &row.end,
+            &format!("{} past the retry timer ({settled:?})", row.name),
+        );
+        assert_eq!(
+            engine.opens.lock().unwrap().get(row.session).copied(),
+            Some(row.opens),
+            "{}: engine streams opened",
+            row.name
+        );
+    }
 }
 
 // ---------------------------------------------------------------- restore, durability, cancellation

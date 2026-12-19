@@ -2432,6 +2432,10 @@ impl ExternalHost {
             ),
             ("accept-ranges".to_owned(), "bytes".to_owned()),
             ("content-length".to_owned(), len.to_string()),
+            (
+                crate::acquire::PEER_SOURCE_HEADER.to_owned(),
+                crate::acquire::PEER_SOURCE_BITTORRENT.to_owned(),
+            ),
         ];
         let status = if range_hdr.is_some() {
             resp_headers.push((
