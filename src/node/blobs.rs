@@ -706,9 +706,10 @@ struct Inner<C: ChannelView, S: ContentSwarm, H: BlobHost> {
     released: Mutex<HashSet<[u8; 32]>>,
     pins: Mutex<PinState>,
     hex_gates: Mutex<HashMap<[u8; 32], Weak<tokio::sync::Mutex<()>>>>,
-    /// Announces waiting for their file's gate, by file. Whoever holds that gate cannot see them
-    /// in the channel yet, and Remove all saved media keeps a file one of them plays from.
-    queued_announces: Mutex<HashMap<[u8; 32], usize>>,
+    /// Announces not in the channel yet, by file: waiting for the file's gate, or written but not
+    /// landed. Whoever holds that gate cannot see them, and Remove all saved media keeps a file
+    /// one of them plays from.
+    queued_announces: Arc<Mutex<HashMap<[u8; 32], usize>>>,
     clearing_hex: Mutex<HashSet<[u8; 32]>>,
     pending_keep: Mutex<HashSet<[u8; 32]>>,
     meters: Mutex<Vec<([u8; 32], Meter)>>,
@@ -805,7 +806,7 @@ where
             released: Mutex::new(HashSet::new()),
             pins: Mutex::new(PinState::default()),
             hex_gates: Mutex::new(HashMap::new()),
-            queued_announces: Mutex::new(HashMap::new()),
+            queued_announces: Arc::new(Mutex::new(HashMap::new())),
             clearing_hex: Mutex::new(HashSet::new()),
             pending_keep: Mutex::new(HashSet::new()),
             meters: Mutex::new(Vec::new()),
@@ -971,15 +972,22 @@ where
     /// The gate an announce of `key` takes: counted as queued for the file while it waits, so
     /// the holder of the gate knows a reference it cannot see yet is coming.
     pub async fn announce_gate(&self, key: [u8; 32]) -> tokio::sync::OwnedMutexGuard<()> {
-        *lock(&self.inner.queued_announces).entry(key).or_insert(0) += 1;
-        let _queued = QueuedAnnounce {
-            queued: &self.inner.queued_announces,
-            key,
-        };
+        let _queued = self.announce_pending(key);
         self.blob_gate(key).await
     }
 
-    /// Whether an announce of `key` waits for its gate.
+    /// Counts an announce of `key` as not in the channel yet until the guard drops: a write that
+    /// outlives its caller's wait (one this device is not admitted for yet) holds it until it
+    /// lands or fails.
+    pub fn announce_pending(&self, key: [u8; 32]) -> PendingAnnounce {
+        *lock(&self.inner.queued_announces).entry(key).or_insert(0) += 1;
+        PendingAnnounce {
+            queued: self.inner.queued_announces.clone(),
+            key,
+        }
+    }
+
+    /// Whether an announce of `key` is not in the channel yet (`announce_pending`).
     pub fn announce_queued(&self, key: &[u8; 32]) -> bool {
         lock(&self.inner.queued_announces).contains_key(key)
     }
@@ -5229,15 +5237,15 @@ fn watch_entry(entry: &Announce) -> crate::protocol::WatchEntry {
     }
 }
 
-/// One announce counted as waiting for its file's gate, until it holds the gate or stops waiting.
-struct QueuedAnnounce<'a> {
-    queued: &'a Mutex<HashMap<[u8; 32], usize>>,
+/// One announce of a file counted as not in the channel yet (`Blobs::announce_pending`).
+pub struct PendingAnnounce {
+    queued: Arc<Mutex<HashMap<[u8; 32], usize>>>,
     key: [u8; 32],
 }
 
-impl Drop for QueuedAnnounce<'_> {
+impl Drop for PendingAnnounce {
     fn drop(&mut self) {
-        let mut queued = lock(self.queued);
+        let mut queued = lock(&self.queued);
         let left = queued.get(&self.key).map_or(0, |n| n.saturating_sub(1));
         if left == 0 {
             queued.remove(&self.key);
