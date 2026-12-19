@@ -119,6 +119,13 @@ asks for status once on a fresh channel instead of installing dead controls or r
 Load. Both forms of playback Stop reach the TV on the channel that sent Load even when
 its reply is outstanding. Detach and controller close leave the TV playing. The tests
 batch the reply and close over Protomux and inspect the real receiver's playback state.
+App #919 `70af0c6a1`: a queued Stop still needs the channel when the worker dispatches
+it. A Load accepted before dispatch can claim the remote. A same-TV Play waiting to
+open does not erase the prior Load's Stop target. After a reply plus close, Stop uses
+the recovery channel before Subscribe or while it is outstanding, with one Stop-only
+dial if acquisition failed. The entire recovery Stop has ten seconds, and a newer
+session prevents late delivery. Unlike the app's synchronous holder join, a native
+reconnect can overlap cleanup: each holder has its own owner and leaves a late join.
 During either Stop, losing the link releases the old stream without reconnecting. A TV that
 refuses a control Stop on a live link stays connected and can recover again (app #919
 `728cd90af`). Native warm returns no error; the test cancels the request during warm instead.

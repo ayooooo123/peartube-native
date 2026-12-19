@@ -217,14 +217,54 @@ struct Remote {
     link: ReceiverLink,
 }
 
+enum StopTarget {
+    Live(Arc<Remote>),
+    Recovering(
+        ReceiverTarget,
+        Option<tokio::sync::oneshot::Receiver<Arc<Remote>>>,
+    ),
+}
+
+#[derive(Default)]
+struct PendingLoad {
+    live: std::sync::Weak<Remote>,
+    target: Option<ReceiverTarget>,
+    connecting: Option<tokio::sync::oneshot::Receiver<Arc<Remote>>>,
+}
+
+impl PendingLoad {
+    fn take(&mut self) -> Option<StopTarget> {
+        let pending = std::mem::take(self);
+        if let Some(remote) = pending
+            .live
+            .upgrade()
+            .filter(|r| !r.link.control.is_closed())
+        {
+            return Some(StopTarget::Live(remote));
+        }
+        pending
+            .target
+            .map(|target| StopTarget::Recovering(target, pending.connecting))
+    }
+}
+
 impl Remote {
-    async fn stop(&self) -> Result<(), CastError> {
+    async fn stop(&self, inner: &Inner, generation: u64) -> Result<(), CastError> {
         let command = command_to_wire(&json!({"action":"stop"}), self.pair_token.clone());
-        let reply = self
-            .link
-            .control
-            .call(2, command.into(), DEFAULT_TIMEOUT)
-            .await;
+        let mut call = std::pin::pin!(self.link.control.call(2, command.into(), DEFAULT_TIMEOUT));
+        let first = {
+            let _active = lock(&inner.active);
+            if inner.attempt.load(Ordering::Acquire) != generation
+                || inner.closing.load(Ordering::Acquire)
+            {
+                return Err(cast_error("A newer cast or stop replaced this one"));
+            }
+            call.as_mut().now_or_never()
+        };
+        let reply = match first {
+            Some(reply) => reply,
+            None => call.await,
+        };
         self.link.control.close();
         reply.map(drop).map_err(Into::into)
     }
@@ -282,7 +322,7 @@ struct Inner {
     active: Mutex<Option<Active>>,
     /// Published under the active lock only while Load can already be playing.
     /// A weak reference cannot keep an abandoned channel or peer join alive.
-    pending_load: Mutex<std::sync::Weak<Remote>>,
+    pending_load: Mutex<PendingLoad>,
     stream_relay: super::stream_relay::CastStreamRelay,
     play_intent: AtomicU64,
     attempt: AtomicU64,
@@ -479,16 +519,51 @@ impl Inner {
         self.play_intent.fetch_add(1, Ordering::AcqRel) + 1
     }
 
-    fn retire(&self) -> Option<Arc<Remote>> {
+    fn retire(&self) -> (u64, Option<StopTarget>) {
         let mut active = lock(&self.active);
         self.play_intent.fetch_add(1, Ordering::AcqRel);
-        self.attempt.fetch_add(1, Ordering::AcqRel);
+        let generation = self.attempt.fetch_add(1, Ordering::AcqRel) + 1;
         self.stream_relay.clear();
-        let pending = std::mem::take(&mut *lock(&self.pending_load));
-        active
+        let target = active
             .take()
-            .map(|session| session.remote)
-            .or_else(|| pending.upgrade())
+            .map(|session| StopTarget::Live(session.remote))
+            .or_else(|| lock(&self.pending_load).take());
+        (generation, target)
+    }
+
+    async fn stop_target(&self, target: StopTarget, generation: u64) -> Result<(), CastError> {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let remote = match target {
+                StopTarget::Live(remote) => remote,
+                StopTarget::Recovering(target, ready) => {
+                    if let Some(ready) = ready
+                        && let Ok(remote) = ready.await
+                    {
+                        remote
+                    } else {
+                        self.still_current(OpenAttempt {
+                            generation,
+                            intent: None,
+                        })?;
+                        let link = self
+                            .connect_receiver(
+                                &target.public_key,
+                                target.lan,
+                                target.current,
+                                ControlHandlers::default(),
+                            )
+                            .await?;
+                        Arc::new(Remote {
+                            pair_token: target.token,
+                            link,
+                        })
+                    }
+                }
+            };
+            remote.stop(self, generation).await
+        })
+        .await
+        .map_err(|_| cast_error("Timed out stopping the receiver"))?
     }
 
     /// `stillCurrent`: whether no newer cast, attach or stop came after `mine`.
@@ -524,6 +599,22 @@ impl Inner {
         timeout: Duration,
         mine: OpenAttempt,
     ) -> Result<Active, CastError> {
+        let recovery = {
+            let _active = lock(&self.active);
+            self.still_current(mine)?;
+            let mut pending = lock(&self.pending_load);
+            if pending
+                .target
+                .as_ref()
+                .is_some_and(|tv| tv.public_key == target.public_key)
+            {
+                let (send, ready) = tokio::sync::oneshot::channel();
+                pending.connecting = Some(ready);
+                Some(send)
+            } else {
+                None
+            }
+        };
         let serial = self.serial.fetch_add(1, Ordering::AcqRel) + 1;
         let event_inner = self.clone();
         let close_inner = self.clone();
@@ -575,9 +666,27 @@ impl Inner {
                 handlers,
             )
             .await?;
-        // Every `?` below drops `link`, which closes the channel and leaves the peer.
+        let remote = Arc::new(Remote {
+            pair_token: target.token.clone(),
+            link,
+        });
+        if let Some(ready) = recovery {
+            let _active = lock(&self.active);
+            // A Stop during the dial took the receiver and owns this channel.
+            // Otherwise publish it before Subscribe can block.
+            if mine.generation == self.attempt.load(Ordering::Acquire) {
+                let mut pending = lock(&self.pending_load);
+                pending.live = Arc::downgrade(&remote);
+                pending.connecting = None;
+            } else if lock(&self.pending_load).connecting.is_none() {
+                // Only a Stop that took the waiter can receive a stale dial.
+                drop(ready.send(remote.clone()));
+            }
+        }
         self.still_current(mine)?;
-        link.control
+        remote
+            .link
+            .control
             .call(
                 1,
                 CastSubscribe {
@@ -587,10 +696,6 @@ impl Inner {
                 DEFAULT_TIMEOUT,
             )
             .await?;
-        let remote = Arc::new(Remote {
-            pair_token: target.token.clone(),
-            link,
-        });
         let wire = command_to_wire(&command, target.token.clone());
         let reply = {
             let mut call = std::pin::pin!(remote.link.control.call(2, wire.into(), timeout));
@@ -600,7 +705,11 @@ impl Inner {
                 let _active = lock(&self.active);
                 self.still_current(mine)?;
                 if command["action"] == "load" {
-                    *lock(&self.pending_load) = Arc::downgrade(&remote);
+                    *lock(&self.pending_load) = PendingLoad {
+                        live: Arc::downgrade(&remote),
+                        target: Some(target.clone()),
+                        connecting: None,
+                    };
                 }
                 call.as_mut().now_or_never()
             };
@@ -648,8 +757,8 @@ impl Inner {
     fn claim(&self, mine: OpenAttempt, session: Active) -> Result<bool, CastError> {
         // Stop and replacement use the same lock as this check and installation.
         let mut active = lock(&self.active);
-        if crate::backend::cast_stopped()
-            || self.closing.load(Ordering::Acquire)
+        // A queued worker Stop still needs this channel when it dispatches.
+        if self.closing.load(Ordering::Acquire)
             || mine.generation != self.attempt.load(Ordering::Acquire)
         {
             drop(active);
@@ -658,12 +767,12 @@ impl Inner {
         }
         // finish marks the channel closed before on_close locks active. Either we see
         // that mark here or the callback will take the session we install below.
-        *lock(&self.pending_load) = std::sync::Weak::new();
         if session.remote.link.control.is_closed() {
             drop(active);
             drop(session);
             return Ok(false);
         }
+        *lock(&self.pending_load) = PendingLoad::default();
         let replaced = active.replace(session);
         drop(active);
         drop(replaced);
@@ -715,7 +824,8 @@ impl Inner {
                 }
             }
         };
-        *lock(&self.pending_load) = std::sync::Weak::new();
+        // A new open may wait for a delivered Load. Keep that Stop target
+        // until another Load is actually sent or a session takes over.
         let previous = active.take();
         let mut opening = lock(&self.opening);
         let older = opening.get(receiver_id).map(|opening| opening.done.clone());
@@ -1017,20 +1127,20 @@ impl Inner {
                 }
             }
             if let Some(session) = active.as_ref() {
-                (session.remote.clone(), Some(session.serial))
-            } else if stop
-                && let Some(remote) = std::mem::take(&mut *lock(&self.pending_load)).upgrade()
-            {
-                (remote, None)
+                Ok((session.remote.clone(), session.serial))
+            } else if stop && let Some(target) = lock(&self.pending_load).take() {
+                Err((target, self.attempt.load(Ordering::Acquire)))
             } else {
                 return Err(cast_error("No active cast session"));
             }
         };
-        let (remote, serial) = target;
-        let Some(serial) = serial else {
-            remote.stop().await?;
-            self.emit_change();
-            return Ok(self.status());
+        let (remote, serial) = match target {
+            Ok(active) => active,
+            Err((target, generation)) => {
+                self.stop_target(target, generation).await?;
+                self.emit_change();
+                return Ok(self.status());
+            }
         };
         let control = remote.link.control.clone();
         let pair_token = remote.pair_token.clone();
@@ -1076,10 +1186,10 @@ impl Inner {
 
     async fn cast_stop(self: &Arc<Self>, stop_playback: bool) -> Result<Value, CastError> {
         // Stop only the session we retired, even if a new Play starts during the reply.
-        if let Some(remote) = self.retire() {
+        if let (generation, Some(target)) = self.retire() {
             if stop_playback {
-                drop(remote.stop().await);
-            } else {
+                drop(self.stop_target(target, generation).await);
+            } else if let StopTarget::Live(remote) = target {
                 remote.link.control.close();
             }
         }
@@ -1360,7 +1470,7 @@ impl CastController {
         if self.inner.closing.swap(true, Ordering::AcqRel) {
             return;
         }
-        if let Some(remote) = self.inner.retire() {
+        if let (_, Some(StopTarget::Live(remote))) = self.inner.retire() {
             remote.link.control.close();
         }
         self.inner.stream_relay.close().await;

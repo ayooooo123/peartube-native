@@ -121,14 +121,12 @@ enum Command {
 #[derive(Default)]
 struct CastIngress {
     revision: AtomicU64,
-    stops: AtomicU64,
 }
 
 #[derive(Clone)]
 pub(crate) struct CastIntent {
     ingress: Arc<CastIngress>,
     mine: u64,
-    stops: u64,
 }
 
 tokio::task_local! {
@@ -141,17 +139,10 @@ pub(crate) fn cast_replaced() -> bool {
         .unwrap_or(false)
 }
 
-pub(crate) fn cast_stopped() -> bool {
-    CAST_INTENT
-        .try_with(|intent| intent.ingress.stops.load(Ordering::Acquire) != intent.stops)
-        .unwrap_or(false)
-}
-
 fn app_call(latest: &Arc<CastIngress>, method: String, params: Value, reply: Answer) -> Command {
     let intent = match method.as_str() {
         "castPlay" | "castAttach" => Some(CastIntent {
             ingress: latest.clone(),
-            stops: latest.stops.load(Ordering::Acquire),
             mine: if method == "castPlay" {
                 latest.revision.fetch_add(1, Ordering::AcqRel) + 1
             } else {
@@ -159,7 +150,6 @@ fn app_call(latest: &Arc<CastIngress>, method: String, params: Value, reply: Ans
             },
         }),
         "castStop" | "castControl" if method == "castStop" || params["action"] == "stop" => {
-            latest.stops.fetch_add(1, Ordering::AcqRel);
             latest.revision.fetch_add(1, Ordering::AcqRel);
             None
         }
@@ -171,6 +161,27 @@ fn app_call(latest: &Arc<CastIngress>, method: String, params: Value, reply: Ans
         reply,
         intent,
     }
+}
+
+#[cfg(test)]
+pub(crate) fn queued_cast_stop(control: bool) -> (CastIntent, impl FnOnce()) {
+    let ingress = Arc::new(CastIngress::default());
+    let Command::AppCall {
+        intent: Some(intent),
+        ..
+    } = app_call(&ingress, "castPlay".into(), Value::Null, Answer::Line(None))
+    else {
+        panic!("Play needs an ingress intent")
+    };
+    (intent, move || {
+        let method = if control { "castControl" } else { "castStop" };
+        drop(app_call(
+            &ingress,
+            method.into(),
+            serde_json::json!({"action":"stop"}),
+            Answer::Line(None),
+        ));
+    })
 }
 
 fn after_lan(intent: Option<CastIntent>, reply: Reply) -> Reply {
