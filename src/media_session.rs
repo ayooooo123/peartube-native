@@ -23,6 +23,115 @@ use crate::node::blobs::BlobStreams;
 use crate::node::core::CoreNode;
 use crate::protocol::{hex_decode, is_hex64, is_media_file, media_format};
 
+pub(crate) mod stall;
+
+use stall::{StallGuard, StallPeer, StallPeers, StallWatch};
+
+/// `suspendedError()`: a read the node's suspend stopped fails, never ends as a clean EOF.
+const MEDIA_SUSPENDED: &str = "MEDIA_SUSPENDED";
+const MEDIA_SUSPENDED_MESSAGE: &str = "Media read stopped: the node is suspending";
+
+fn suspended_error() -> bare_rpc::RemoteError {
+    bare_rpc::RemoteError::with_code(MEDIA_SUSPENDED_MESSAGE, MEDIA_SUSPENDED, 0)
+}
+
+/// Resolves once the manager suspends; the watch `Ref` it waits with is not `Send`, so it never
+/// lives past this future.
+async fn until_suspended(suspended: &mut tokio::sync::watch::Receiver<bool>) {
+    // The manager owns the sender, so an error means it is gone and no suspend can come.
+    if suspended.wait_for(|s| *s).await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
+/// Ends a read with `MEDIA_SUSPENDED`. A reader that closed first needs no answer.
+async fn abort_suspended(out: bare_rpc::OutgoingStream) {
+    if out.abort(suspended_error()).await.is_err() {
+        eprintln!("media: a suspended read closed before MEDIA_SUSPENDED reached it");
+    }
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+/// The stall guard's view of one read's core: its replicating peers on this node's connections.
+struct CorePeers {
+    core: hypercore::Core,
+    net: Arc<crate::node::network::Network>,
+}
+
+impl StallPeers for CorePeers {
+    fn peers(&self) -> Vec<StallPeer> {
+        self.net.stall_peers(&self.core.peer_stats())
+    }
+    fn reset(&self, peer: &StallPeer) {
+        self.net.reset_connection(peer.conn);
+    }
+}
+
+/// One read's stall watch on its timer and the core's downloads; stops on drop.
+struct StallTask {
+    watch: Arc<Mutex<StallWatch>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl StallTask {
+    fn start(
+        guard: &Arc<StallGuard>,
+        source: CorePeers,
+        hex: String,
+        position: Arc<AtomicU64>,
+    ) -> Self {
+        let mut events = source.core.events();
+        let watch = Arc::new(Mutex::new(guard.watch(&hex, now_ms(), &source.peers())));
+        let period = Duration::from_millis(guard.period_ms());
+        let watched = Arc::clone(&watch);
+        let task = tokio::spawn(async move {
+            let mut timer = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+            loop {
+                tokio::select! {
+                    _ = timer.tick() => {
+                        let line = lock(&watched).check(
+                            now_ms(),
+                            position.load(Ordering::Relaxed),
+                            &source,
+                        );
+                        if let Some(line) = line {
+                            eprintln!("{line}");
+                        }
+                    }
+                    event = events.recv() => match event {
+                        Ok(hypercore::CoreEvent::Download { from, .. }) => {
+                            let peers = source.peers();
+                            lock(&watched).on_download(now_ms(), from, &peers);
+                        }
+                        Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    },
+                }
+            }
+        });
+        Self { watch, task }
+    }
+
+    fn pause(&self) {
+        lock(&self.watch).pause();
+    }
+
+    fn resume(&self) {
+        lock(&self.watch).resume(now_ms());
+    }
+}
+
+impl Drop for StallTask {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
 /// Verified in PR-0 benchmark: 60 KiB fits inside one 64 KiB `bare-kit` `ipcRead`
 /// buffer, yielding 788 MiB/s throughput, 0.18 ms control p50, and 1.0x copy amplification.
 pub const MEDIA_CHUNK_BYTES: usize = 60 * 1024;
@@ -234,6 +343,10 @@ pub struct MediaSessionManager {
     next_handle: AtomicU64,
     sessions: Mutex<HashMap<u64, Arc<OpenSession>>>,
     progress: Mutex<HashMap<[u8; 32], u64>>,
+    /// `createStallGuard({ stallMs })`, shared by every read so a peer's reset budget holds.
+    stall: Arc<StallGuard>,
+    /// `suspended`: reads fail with `MEDIA_SUSPENDED` while it is true.
+    suspended: tokio::sync::watch::Sender<bool>,
 }
 
 impl Default for MediaSessionManager {
@@ -249,7 +362,25 @@ impl MediaSessionManager {
             next_handle: AtomicU64::new(1),
             sessions: Mutex::new(HashMap::new()),
             progress: Mutex::new(HashMap::new()),
+            stall: StallGuard::new(stall::STALL_MS),
+            suspended: tokio::sync::watch::Sender::new(false),
         }
+    }
+
+    /// `suspend()`: in-flight and new reads fail with `MEDIA_SUSPENDED` instead of ending as a
+    /// clean EOF of a truncated read. The flag is set before the sessions close, so a read sees
+    /// it first.
+    pub fn suspend(&self) {
+        self.suspended.send_replace(true);
+        self.abort_all(None, None);
+    }
+
+    pub fn resume(&self) {
+        self.suspended.send_replace(false);
+    }
+
+    pub fn is_suspended(&self) -> bool {
+        *self.suspended.borrow()
     }
 
     pub fn set_node(self: &Arc<Self>, node: Option<Arc<CoreNode>>) {
@@ -369,6 +500,11 @@ impl MediaSessionManager {
         mut out: bare_rpc::OutgoingStream,
         cancel: bare_rpc::CancelSignal,
     ) {
+        let mut suspended = self.suspended.subscribe();
+        if *suspended.borrow_and_update() {
+            abort_suspended(out).await;
+            return;
+        }
         let Some(rec) = lock(&self.sessions).get(&req.handle).cloned() else {
             let _ = out
                 .abort(bare_rpc::RemoteError::new("Unknown media handle"))
@@ -416,8 +552,30 @@ impl MediaSessionManager {
             active: !local_blob,
         };
 
+        // A read that waits on the network gets a stall watch from its first network wait, the
+        // seeks of a non-uniform blob included; a fully local blob needs none.
+        let position = Arc::new(AtomicU64::new(req.offset));
+        let net = lock(&self.node).as_ref().map(|node| node.net());
+        let stall = match net {
+            Some(net) if !local_blob => Some(StallTask::start(
+                &self.stall,
+                CorePeers {
+                    core: core.clone(),
+                    net,
+                },
+                hex_lower(&rec.key),
+                Arc::clone(&position),
+            )),
+            _ => None,
+        };
+
         let open_res = tokio::select! {
             biased;
+            () = until_suspended(&mut suspended) => {
+                bag.destroy("media suspended");
+                abort_suspended(out).await;
+                return;
+            }
             _ = cancel.cancelled() => {
                 bag.destroy("stream cancelled");
                 return;
@@ -442,6 +600,11 @@ impl MediaSessionManager {
         loop {
             let next = tokio::select! {
                 biased;
+                () = until_suspended(&mut suspended) => {
+                    bag.destroy("media suspended");
+                    abort_suspended(out).await;
+                    return;
+                }
                 _ = cancel.cancelled() => {
                     bag.destroy("stream cancelled");
                     return;
@@ -469,6 +632,7 @@ impl MediaSessionManager {
             };
 
             served = served.saturating_add(block.len() as u64);
+            position.store(req.offset.saturating_add(served), Ordering::Relaxed);
             // Ignore small metadata/Cues/moov EOF probes so playhead tracking reflects actual
             // sequential playback (and tracks backward seeks accurately instead of pinning at EOF).
             if !rec.probe && (served >= 256 * 1024 || total < 2 * 1024 * 1024) {
@@ -476,6 +640,10 @@ impl MediaSessionManager {
                 lock(&self.progress).insert(rec.key, end_pos);
             }
 
+            // A player that holds the read back is no network stall.
+            if let Some(stall) = &stall {
+                stall.pause();
+            }
             let mut off = 0usize;
             while off < block.len() {
                 let end = (off + MEDIA_CHUNK_BYTES).min(block.len());
@@ -485,6 +653,9 @@ impl MediaSessionManager {
                     bag.destroy("stream write closed");
                     return;
                 }
+            }
+            if let Some(stall) = &stall {
+                stall.resume();
             }
         }
     }
@@ -576,4 +747,16 @@ impl BlobStreams for MediaSessionManager {
     fn link(&self, _key: &[u8; 32], _blob: &BlobId, _mime: &str) -> String {
         String::new()
     }
+
+    fn suspend_streams(&self) {
+        self.suspend();
+    }
+
+    fn resume_streams(&self) {
+        self.resume();
+    }
+}
+
+fn hex_lower(key: &[u8; 32]) -> String {
+    key.iter().map(|b| format!("{b:02x}")).collect()
 }

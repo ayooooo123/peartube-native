@@ -20,6 +20,10 @@ use tokio::task::JoinHandle;
 
 use crate::protocol::hex_encode;
 
+mod holds;
+
+pub use holds::CoreHold;
+
 const WAKEUP_PROTOCOL: &str = "wakeup";
 
 fn lock<T>(cell: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -246,6 +250,7 @@ pub struct ScopedReplication {
     store: Corestore,
     closing: Arc<AtomicBool>,
     state: Mutex<State>,
+    holds: Arc<holds::CoreHolds>,
 }
 
 impl ScopedReplication {
@@ -256,6 +261,7 @@ impl ScopedReplication {
             store: store.clone(),
             closing,
             state: Mutex::new(State::default()),
+            holds: Arc::default(),
         });
         let mut opened = store.watch();
         let weak = manager.weak.clone();
@@ -632,18 +638,28 @@ impl ScopedReplication {
         conn_id
     }
 
-    /// Marks an unscoped connection as strict for `scope_id`.
-    pub fn mark_strict_if_unscoped(&self, mux: &Mux, scope_id: &str) {
+    /// Marks an unscoped connection as strict for `scope_id`. Returns whether the connection had
+    /// no scope, and so is now kept to `scope_id`.
+    pub fn mark_strict_if_unscoped(&self, mux: &Mux, scope_id: &str) -> bool {
         let conn_id = mux_id(mux);
         let mut st = lock(&self.state);
         let resolved = st.resolve_scope(scope_id);
-        if let Some(conn) = st.conns.get_mut(&conn_id)
-            && !conn.closed
-            && conn.scopes.is_empty()
-        {
-            conn.strict = true;
-            conn.scopes.insert(resolved);
+        let Some(conn) = st.conns.get_mut(&conn_id) else {
+            return false;
+        };
+        if conn.closed || !conn.scopes.is_empty() {
+            return false;
         }
+        conn.strict = true;
+        conn.scopes.insert(resolved);
+        true
+    }
+
+    /// `withCoreHeld(key)`: while the returned hold lives, no peer's request opens the core
+    /// named by `key`. The future resolves once the weak opens already in flight have finished;
+    /// a purge of a core peers can request runs under it.
+    pub fn hold_core(&self, key: &[u8; 32]) -> impl Future<Output = CoreHold> + Send + 'static {
+        self.holds.hold(hypercore::crypto::discovery_key(key))
     }
 
     /// Marks an unscoped connection as strictly `search`-only.
@@ -1100,6 +1116,11 @@ impl ScopedReplication {
             core.replicate_paired(mux, req);
             return;
         }
+        // `openWeakCore`: a core under a purge's hold gets no new session, not even one that
+        // shares a session still open.
+        if self.holds.is_held(&disc) {
+            return;
+        }
         if let Some(core) = self
             .store
             .open_cores()
@@ -1115,10 +1136,12 @@ impl ScopedReplication {
             inactive: true,
             ..StoreGetOptions::default()
         };
-        let Ok(session) = self.store.get(opts).await else {
+        let (opened, unheld) = self.holds.open_unheld(disc, self.store.get(opts)).await;
+        let Ok(session) = opened else {
             return;
         };
-        if self.closing.load(Ordering::Acquire) || mux.is_destroyed() || !req.is_wanted() {
+        if !unheld || self.closing.load(Ordering::Acquire) || mux.is_destroyed() || !req.is_wanted()
+        {
             session.close();
             return;
         }

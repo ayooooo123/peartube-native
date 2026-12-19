@@ -391,50 +391,36 @@ fn resolve_setup_slot(opts: &Value) -> Value {
 }
 
 impl<C: Channel> Identity<C> {
-    /// Reads `vault.enc` (if configured) and `identity.json`. Only a missing `identity.json` with no
-    /// `.corrupt-*` backup starts empty; a corrupt, unreadable or unverifiable one is an error, so
-    /// keys are never regenerated over it.
+    /// Reads `vault.enc` (if configured) and refuses an unreadable or corrupt `identity.json`.
     pub fn new(ctx: IdentityContext<C>) -> Result<Self, IdentityError> {
         let file = ctx.storage.join("identity.json");
         let mut vault_mgr = VaultManager::new(&ctx.storage);
-        let saved = match fs::read_to_string(&file) {
-            Ok(text) => match serde_json::from_str::<Value>(&text) {
-                Ok(v) => {
-                    if !validate_persisted_identity(&v) {
-                        crate::external::store::quarantine_corrupt_file(&file);
-                        return Err(IdentityError::new(
-                            "corrupt identity.json quarantined (see .corrupt-* backup); never silently regenerates keys",
-                        ));
-                    }
-                    v
+        let saved = match crate::external::store::load_json_state(
+            &file,
+            || Value::Object(Map::new()),
+            |bytes| {
+                let value: Value = serde_json::from_slice(bytes).map_err(|err| err.to_string())?;
+                if !validate_persisted_identity(&value) {
+                    return Err("state file failed schema validation".to_owned());
                 }
-                Err(_) => {
-                    crate::external::store::quarantine_corrupt_file(&file);
-                    return Err(IdentityError::new(
-                        "corrupt identity.json quarantined (see .corrupt-* backup); never silently regenerates keys",
-                    ));
-                }
+                Ok(value)
             },
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                match crate::external::store::find_quarantine_backup(&file) {
-                    Ok(None) => Value::Object(Map::new()),
-                    Ok(Some(_)) => {
-                        return Err(IdentityError::new(
-                            "identity.json was quarantined earlier; refusing to regenerate keys on repeat read or restart",
-                        ));
-                    }
-                    Err(err) => {
-                        return Err(IdentityError::new(format!(
-                            "cannot check identity.json backups ({err}); never silently regenerates keys"
-                        )));
-                    }
-                }
+        ) {
+            Ok(saved) => saved,
+            Err(crate::external::store::StateReadError::Unreadable { .. }) => {
+                return Err(IdentityError::new(
+                    "unreadable identity.json; never silently regenerates keys on repeat read or restart",
+                ));
             }
-            // The file stays in place: it may hold the only copy of the keys.
-            Err(err) => {
-                return Err(IdentityError::new(format!(
-                    "unreadable identity.json ({err}); never silently regenerates keys on repeat read or restart"
-                )));
+            Err(crate::external::store::StateReadError::Quarantined { .. }) => {
+                return Err(IdentityError::new(
+                    "identity.json was quarantined earlier; refusing to regenerate keys on repeat read or restart",
+                ));
+            }
+            Err(crate::external::store::StateReadError::Corrupt { .. }) => {
+                return Err(IdentityError::new(
+                    "corrupt identity.json quarantined (see .corrupt-* backup); never silently regenerates keys",
+                ));
             }
         };
 
@@ -620,7 +606,8 @@ impl<C: Channel> Identity<C> {
             .map_err(|e| IdentityError::new(e.to_string()))?;
         // `writeJsonState` writes a trailing newline; keep the bytes byte-equal to the app's.
         text.push('\n');
-        write_file_0600(&self.file, text.as_bytes()).map_err(|e| IdentityError::new(e.to_string()))
+        crate::external::store::write_json_state(&self.file, text.as_bytes())
+            .map_err(|error| IdentityError::new(error.message()))
     }
 
     /// `saveIdentity`: tmp then rename with mode `0600`; throws when `identity.json` or

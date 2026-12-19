@@ -133,10 +133,20 @@ fn scaled(numerator: u64, denominator: u64, scale: u64) -> u64 {
     v.round().min(u64::MAX as f64) as u64
 }
 
+/// `rangesKnown(core, found)`: every peer that the lookup found has opened the core and sent its
+/// ranges, so the whole-peer count is a verdict. hypercore-rs does not expose per-peer sync
+/// state or keys, so this holds only where the count already says it: no peer found and none
+/// connected, or a peer that holds the whole file. A partial peer keeps the entry discovering.
+fn ranges_known(peers: u64, whole_peers: u64, found: usize) -> bool {
+    peers >= found as u64 && (peers == 0 || whole_peers > 0)
+}
+
 /// Everything the blob store can fail with.
 #[derive(Debug)]
 pub enum BlobsError {
     InvalidId(String),
+    /// `put` was given a `synthetic` flag that is not a boolean.
+    InvalidSynthetic,
     VaultRequired,
     Truncated {
         id: String,
@@ -176,6 +186,7 @@ impl std::fmt::Display for BlobsError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::InvalidId(id) => write!(f, "Invalid id {id}"),
+            Self::InvalidSynthetic => write!(f, "synthetic must be true or false"),
             Self::VaultRequired => {
                 write!(
                     f,
@@ -431,6 +442,25 @@ pub trait ContentSwarm: Send + Sync {
     fn inflight_range(&self) -> Option<(u32, u32)>;
     /// Trigger an immediate channel-topic refresh when a non-owned blob has 0 peers at playback.
     fn refresh_overlay(&self, _channel: Option<&str>) {}
+    /// `net.isDiscoverySettled(hex)`: the latest lookup round for this blob settled and its peers
+    /// are still connected. A swarm without lookup rounds never settles.
+    fn is_discovery_settled(&self, _key: &[u8; 32]) -> bool {
+        false
+    }
+    /// `net.discoveredPeers(hex)`: the connected peers a lookup found on this blob's topic.
+    fn discovered_peers(&self, _key: &[u8; 32]) -> Vec<[u8; 32]> {
+        Vec::new()
+    }
+    /// `replication.withCoreHeld(key)`: while the hold lives, no peer's request opens this core.
+    /// A swarm without scoped replication (a test double) has nothing to hold.
+    fn hold_core(
+        &self,
+        _key: [u8; 32],
+    ) -> SendFuture<'static, Option<super::replication::CoreHold>> {
+        Box::pin(async { None })
+    }
+    /// `scheduleLanDrain` after `hydrateOwned`: files a LAN peer asked for before they were known.
+    fn wake_lan_demand(&self) {}
 }
 
 /// The live HTTP range server's view of streams, for the cache ceiling.
@@ -439,6 +469,12 @@ pub trait BlobStreams: Send + Sync {
     fn stream_progress(&self) -> HashMap<[u8; 32], u64>;
     fn abort_streams(&self, only: Option<[u8; 32]>, except: Option<[u8; 32]>);
     fn link(&self, key: &[u8; 32], blob: &BlobId, mime: &str) -> String;
+    /// The node suspends: every stream stops. Direct media reads fail with `MEDIA_SUSPENDED`
+    /// until [`Self::resume_streams`].
+    fn suspend_streams(&self) {
+        self.abort_streams(None, None);
+    }
+    fn resume_streams(&self) {}
 }
 
 struct ServerStreams(Arc<BlobServer>);
@@ -1778,15 +1814,10 @@ where
             });
         let Some(session) = session.filter(|s| !s.is_closed()) else {
             return EntryHealth {
-                open: false,
                 shared,
                 other_copies,
                 using_other_copy,
-                peers: 0,
-                whole_peers: 0,
-                lan_peers: 0,
-                rate_bps: 0,
-                sources: 0,
+                ..EntryHealth::default()
             };
         };
         let peers = session.core().peer_count() as u64;
@@ -1796,6 +1827,9 @@ where
                 && session.remote_contiguous_length() >= session.length(),
         );
         let (rate_bps, sources) = self.read_meter(&key);
+        // Both read the serving core's own topic: after a failover, the lookup and the peers are
+        // the other copy's.
+        let discovered = self.inner.swarm.discovered_peers(&key);
         EntryHealth {
             open: true,
             shared,
@@ -1803,6 +1837,8 @@ where
             using_other_copy,
             peers,
             whole_peers,
+            discovery_settled: Some(self.inner.swarm.is_discovery_settled(&key)),
+            ranges_known: Some(ranges_known(peers, whole_peers, discovered.len())),
             lan_peers: lan_peers_for(&key),
             rate_bps,
             sources,
@@ -2149,45 +2185,69 @@ where
             .is_some_and(|meta| meta.length > 0 && meta.blocks >= meta.length)
     }
 
-    /// `resolveVideoKey`: unwraps and remembers a video's key from its announce.
+    /// Resolve an announcement from this node's primary channel.
     pub fn resolve_video_key(&self, entry: &Announce) -> Option<[u8; 32]> {
+        self.resolve_video_key_from(self.inner.channel.primary_key(), entry)
+    }
+
+    /// The catalog supplies the channel that signed the announcement, never a payload field.
+    pub(super) fn resolve_video_key_from(
+        &self,
+        source: [u8; 32],
+        entry: &Announce,
+    ) -> Option<[u8; 32]> {
         let wrapped = entry.wrapped_key.as_ref()?;
         let epoch = entry.epoch.unwrap_or(1);
         let blobs = parse_hex32(&entry.blobs)?;
-        let source = self.inner.channel.primary_key();
         {
-            let mut ledger = lock(&self.inner.ledger);
-            ledger.encrypted.insert(
-                blobs,
-                EncryptedMeta {
-                    source,
-                    epoch,
-                    wrapped_key: wrapped.clone(),
-                },
-            );
+            let ledger = lock(&self.inner.ledger);
             if let Some(key) = ledger.unlocked.get(&blobs) {
-                return Some(*key);
+                let meta = ledger.encrypted.get(&blobs)?;
+                return (meta.source == source
+                    && meta.epoch == epoch
+                    && meta.wrapped_key == *wrapped)
+                    .then_some(*key);
             }
         }
-        let source_hex = hex(&source);
-        let mut candidates = Vec::new();
-        if let Some(ek) = self.inner.host.epoch_key(&source_hex, epoch) {
-            candidates.push(ek);
+        self.unlock_blob(
+            blobs,
+            EncryptedMeta {
+                source,
+                epoch,
+                wrapped_key: wrapped.clone(),
+            },
+        )
+    }
+
+    fn unlock_blob(&self, blobs: [u8; 32], meta: EncryptedMeta) -> Option<[u8; 32]> {
+        let source = hex(&meta.source);
+        let unwrap = |key| {
+            unwrap_video_key(&meta.wrapped_key, &key)?
+                .as_slice()
+                .try_into()
+                .ok()
+        };
+        let key = self
+            .inner
+            .host
+            .epoch_key(&source, meta.epoch)
+            .and_then(unwrap)
+            .or_else(|| {
+                self.inner
+                    .host
+                    .access_key(&source, meta.epoch)
+                    .and_then(unwrap)
+            });
+        let mut ledger = lock(&self.inner.ledger);
+        // A concurrent lookup for a copied announcement must not replace a proven binding.
+        if let Some(existing) = ledger.unlocked.get(&blobs) {
+            return (ledger.encrypted.get(&blobs) == Some(&meta)).then_some(*existing);
         }
-        if let Some(ak) = self.inner.host.access_key(&source_hex, epoch) {
-            candidates.push(ak);
+        ledger.encrypted.insert(blobs, meta);
+        if let Some(key) = key {
+            ledger.unlocked.insert(blobs, key);
         }
-        for ek in candidates {
-            let Some(vk) = unwrap_video_key(wrapped, &ek) else {
-                continue;
-            };
-            let Ok(key) = <[u8; 32]>::try_from(vk.as_slice()) else {
-                continue;
-            };
-            lock(&self.inner.ledger).unlocked.insert(blobs, key);
-            return Some(key);
-        }
-        None
+        key
     }
 
     /// The encryption key for a blob, if one was unwrapped already.
@@ -2202,27 +2262,7 @@ where
         if let Some(k) = unlocked {
             return Some(k);
         }
-        let meta = meta?;
-        let entry = Announce {
-            kind: "announce".into(),
-            id: String::new(),
-            title: String::new(),
-            size: 0,
-            sha256: String::new(),
-            blobs: hex(key),
-            blob: Blob {
-                block_offset: 0,
-                block_length: 0,
-                byte_offset: 0,
-                byte_length: 0,
-                extra: Map::new(),
-            },
-            music: None,
-            epoch: Some(meta.epoch),
-            wrapped_key: Some(meta.wrapped_key),
-            extra: Map::new(),
-        };
-        self.resolve_video_key(&entry)
+        self.unlock_blob(*key, meta?)
     }
 
     fn is_warming(&self, key: &[u8; 32]) -> bool {
@@ -2476,6 +2516,7 @@ where
             }
             session.close();
         }
+        self.inner.swarm.wake_lan_demand();
         Ok(())
     }
 
@@ -2861,6 +2902,9 @@ where
         }
         let _gate = self.hex_gate(key).lock_owned().await;
         if self.is_owned_blob(&key) && !self.inner.slot_set.contains(&key) {
+            // A follower that streamed this video asks for its core again while it goes; under
+            // the hold no peer's request opens the half-deleted storage.
+            let hold = self.inner.swarm.hold_core(key).await;
             if self.has_live_blob_reference(&key, None).await? {
                 return Ok(());
             }
@@ -2876,6 +2920,7 @@ where
             let len = victim.length();
             self.inner.store.purge(victim.discovery_key()).await?;
             victim.close();
+            drop(hold);
             self.purge_beacon(&key);
             if len > 0 {
                 self.gc_storage_ranges(&[(dp, 0, len)], false, false).await;
@@ -3725,6 +3770,13 @@ where
         if !crate::protocol::is_id(&meta.id) {
             return Err(BlobsError::InvalidId(meta.id.clone()));
         }
+        // Checked here, not when an op decodes: replicated apply must index the same ops as older
+        // nodes do.
+        let synthetic = match meta.extra.get("synthetic") {
+            None => false,
+            Some(Value::Bool(flag)) => *flag,
+            Some(_) => return Err(BlobsError::InvalidSynthetic),
+        };
         let private = meta.private_entry.unwrap_or(false) || meta.epoch.is_some_and(|e| e > 0);
         let mut video_key: Option<[u8; 32]> = None;
         let mut epoch = 0u64;
@@ -3819,6 +3871,12 @@ where
                 session.close();
                 self.inner.swarm.announce(key);
                 let mut announce = announce;
+                // Fixture media says so with an explicit flag, never through its title.
+                if synthetic {
+                    announce
+                        .extra
+                        .insert("synthetic".to_owned(), Value::Bool(true));
+                }
                 if video_key.is_some() {
                     announce.epoch = Some(epoch);
                     announce.wrapped_key = wrapped_key;
@@ -4333,6 +4391,7 @@ where
                     let blobs = parse_hex32(&new_op.blobs).unwrap_or_default();
                     self.drop_owned(&blobs);
                     self.inner.swarm.leave(blobs);
+                    let _hold = self.inner.swarm.hold_core(blobs).await;
                     let victim = self.open_key(blobs, true).await.ok();
                     if let Some(victim) = victim {
                         self.inner.store.purge(victim.discovery_key()).await?;
@@ -4612,7 +4671,7 @@ where
             destroy_bags(&bags);
         }
         if let Some(media) = lock(&self.inner.media_streams).clone() {
-            media.abort_streams(None, None);
+            media.suspend_streams();
         }
         let mut slot = self.inner.server_stop.lock().await;
         if !matches!(*slot, Some(BlobServerState::Running { .. })) {
@@ -4624,6 +4683,9 @@ where
             window_bytes,
         }) = slot.take()
         {
+            // JS `suspend()`: a request whose key is still resolving gets 503, also when another
+            // owner keeps the server alive past `try_unwrap`.
+            server.set_suspended(true);
             // Drop `ServerStreams` first so `Arc::try_unwrap` closes the listener and all sockets.
             lock(&self.inner.streams).take();
             match Arc::try_unwrap(server) {
@@ -4636,6 +4698,9 @@ where
 
     /// Resumes a previously suspended blob HTTP server, rebinding its prior loopback address.
     pub async fn resume_server(&self) {
+        if let Some(media) = lock(&self.inner.media_streams).clone() {
+            media.resume_streams();
+        }
         let mut slot = self.inner.server_stop.lock().await;
         if !matches!(*slot, Some(BlobServerState::Suspended { .. })) {
             return;
@@ -4988,6 +5053,31 @@ fn watch_entry(entry: &Announce) -> crate::protocol::WatchEntry {
             byte_offset: entry.blob.byte_offset,
             byte_length: entry.blob.byte_length,
         }),
+    }
+}
+
+#[cfg(test)]
+mod ranges_known_tests {
+    use super::ranges_known;
+
+    /// App `test/blob-ranges-known.test.js` ("a seeder whose ranges have not arrived is not
+    /// counted as known: 0 whole peers is no verdict yet").
+    #[test]
+    fn a_seeder_whose_ranges_have_not_arrived_is_not_known() {
+        assert!(
+            !ranges_known(0, 0, 1),
+            "a connected seeder whose ranges have not arrived is not known"
+        );
+        assert!(
+            !ranges_known(1, 0, 1),
+            "known ranges never report the seeder as 0 whole peers"
+        );
+        assert!(ranges_known(1, 1, 1), "the ranges arrived");
+        assert!(
+            !ranges_known(1, 1, 2),
+            "a found peer without the core channel is not known"
+        );
+        assert!(ranges_known(0, 0, 0), "no peer found and none connected");
     }
 }
 

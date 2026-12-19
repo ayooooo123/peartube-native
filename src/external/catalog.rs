@@ -1465,6 +1465,7 @@ mod tests {
 
     fn mk_entry(id: &str, local: bool) -> Entry {
         Entry {
+            availability: None,
             key: "k".to_owned(),
             id: id.to_owned(),
             title: "t".to_owned(),

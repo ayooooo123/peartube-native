@@ -2771,6 +2771,7 @@ mod tests {
 
     fn mk_entry(id: &str, stream_url: &str) -> Entry {
         Entry {
+            availability: None,
             key: "k1".to_owned(),
             id: id.to_owned(),
             title: "The Matrix".to_owned(),

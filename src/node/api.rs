@@ -189,6 +189,30 @@ pub struct Entry {
     pub year: Option<String>,
     pub stream_url: String,
     pub magnet_url: String,
+    /// Live swarm playability on a catalog listing; other entry producers have none.
+    #[serde(flatten)]
+    pub availability: Option<Availability>,
+}
+/// `entryView`'s swarm fields: read only from in-memory state, so a listing never triggers a
+/// DHT lookup or opens a closed core.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Availability {
+    /// The serving core is open here (`entryHealth.open`).
+    pub open: bool,
+    /// Peers holding the whole file; 0 when the core is not open.
+    pub seeders: u64,
+    pub swarm_state: SwarmState,
+    /// A complete local copy, or an open core with a seeder.
+    pub playable: bool,
+}
+/// Whether the seeder count is a verdict yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SwarmState {
+    /// The latest lookup of the serving core finished and every peer it found sent its ranges.
+    Settled,
+    Discovering,
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -199,6 +223,12 @@ pub struct EntryHealth {
     pub using_other_copy: bool,
     pub peers: u64,
     pub whole_peers: u64,
+    /// The serving core's latest lookup settled and its peers are still connected; open cores only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discovery_settled: Option<bool>,
+    /// The serving core's peers have told it their ranges; open cores only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ranges_known: Option<bool>,
     pub lan_peers: u64,
     pub rate_bps: u64,
     pub sources: u64,

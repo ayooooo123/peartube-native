@@ -71,6 +71,12 @@ impl std::error::Error for LanError {}
 type Listener = Arc<dyn Fn(LanConnection) + Send + Sync>;
 /// One `on_peer_topic` subscriber: `(mux, topic)` when a peer already connected shares a new topic.
 type TopicListener = Arc<dyn Fn(Mux, [u8; 32]) + Send + Sync>;
+/// One `remote-tokens` subscriber: the topic tokens of a peer record, dialable or not.
+pub(crate) type TokenListener = Arc<dyn Fn(&[String]) + Send + Sync>;
+
+/// The tokens kept for the first `remote-tokens` subscriber: browsing starts when the discovery
+/// opens, before the node attaches, and mDNS may not repeat a record for a minute.
+const EARLY_TOKENS_MAX: usize = 1024;
 
 /// One peer mDNS told us about.
 #[derive(Clone)]
@@ -113,6 +119,9 @@ struct Inner {
     retry_attempts: Mutex<HashMap<String, u32>>,
     listeners: Mutex<Vec<(u64, Listener)>>,
     topic_listeners: Mutex<Vec<(u64, TopicListener)>>,
+    token_listeners: Mutex<Vec<(u64, TokenListener)>>,
+    /// Tokens seen before any `remote-tokens` subscriber, oldest first.
+    early_tokens: Mutex<Vec<String>>,
     next_listener: AtomicU64,
     ads: Mutex<Vec<Advert>>,
     ad_sig: tokio::sync::Mutex<String>,
@@ -179,6 +188,8 @@ impl LanDiscovery {
             retry_attempts: Mutex::new(HashMap::new()),
             listeners: Mutex::new(Vec::new()),
             topic_listeners: Mutex::new(Vec::new()),
+            token_listeners: Mutex::new(Vec::new()),
+            early_tokens: Mutex::new(Vec::new()),
             next_listener: AtomicU64::new(1),
             ads: Mutex::new(Vec::new()),
             ad_sig: tokio::sync::Mutex::new(String::new()),
@@ -283,6 +294,33 @@ impl Inner {
         }
     }
 
+    /// `emit('remote-tokens', rec.tokens)`: what a peer looks up, even when its own address is
+    /// unseen, so a node that holds it can announce it and the peer dials. Listeners run inside
+    /// the backend's runtime, as mDNS callbacks arrive on mdns-sd's own thread.
+    fn emit_remote_tokens(&self, tokens: &[String]) {
+        if tokens.is_empty() {
+            return;
+        }
+        let listeners: Vec<TokenListener> = {
+            let listeners = lock(&self.token_listeners);
+            if listeners.is_empty() {
+                let mut early = lock(&self.early_tokens);
+                for token in tokens {
+                    early.retain(|kept| kept != token);
+                    early.push(token.clone());
+                }
+                let excess = early.len().saturating_sub(EARLY_TOKENS_MAX);
+                early.drain(..excess);
+                return;
+            }
+            listeners.iter().map(|(_, cb)| cb.clone()).collect()
+        };
+        let _runtime = self.runtime.enter();
+        for cb in listeners {
+            cb(tokens);
+        }
+    }
+
     fn cancel(&self, id: &str) {
         if let Some(timer) = lock(&self.timers).remove(id) {
             timer.abort();
@@ -304,6 +342,7 @@ impl Inner {
         let Some(record) = service.parse() else {
             return;
         };
+        self.emit_remote_tokens(&record.tokens);
         let Some(host) = service.ipv4() else {
             return;
         };
@@ -909,6 +948,25 @@ impl LanBinding for LanDiscovery {
             }
         })
     }
+
+    fn on_remote_tokens(&self, callback: TokenListener) -> Box<dyn Fn() + Send + Sync> {
+        let id = self.inner.next_listener.fetch_add(1, Ordering::AcqRel) + 1;
+        let early = {
+            let mut listeners = lock(&self.inner.token_listeners);
+            listeners.push((id, callback.clone()));
+            std::mem::take(&mut *lock(&self.inner.early_tokens))
+        };
+        // The records of the first browse, seen before this subscriber attached.
+        if !early.is_empty() {
+            callback(&early);
+        }
+        let inner = Arc::downgrade(&self.inner);
+        Box::new(move || {
+            if let Some(inner) = inner.upgrade() {
+                lock(&inner.token_listeners).retain(|(kept, _)| *kept != id);
+            }
+        })
+    }
 }
 
 #[cfg(test)]
@@ -920,6 +978,59 @@ mod tests {
         assert_eq!(hex(&[0, 1, 15, 16, 127, 255]), "00010f107fff");
         assert_eq!(hex(&[0xab; 32]), "ab".repeat(32));
         assert_eq!(hex(&[]), "");
+    }
+
+    /// App `test/lan-wanted.test.js` ("LAN discovery reports the topics a peer advertises, even
+    /// without an address to dial", "a relay announces a whole copy that a LAN peer looked up
+    /// before its LAN was ready").
+    #[tokio::test]
+    async fn remote_tokens_reach_the_node_even_without_an_address_to_dial() {
+        use crate::lan::host::HostAdapter;
+        use crate::lan::mdns::{Adapter, create_records};
+
+        let adapter = SelfAddressAdapter::with_adapter(
+            Adapter::Host(Arc::new(HostAdapter::new(|_| {}))),
+            Ipv4Addr::LOCALHOST,
+        );
+        let relay = LanDiscovery::open_with_adapter(adapter, KeyPair::generate())
+            .await
+            .expect("the relay discovery opens");
+        let tv = hex(&KeyPair::generate().public_key);
+        // A record with no address the relay can dial, as the TV's would be through a referer.
+        let record = |topic: [u8; 32]| {
+            let record = create_records(&tv, 4000, &[topic_token(&topic)]).remove(0);
+            DiscoveredService {
+                name: record.name,
+                port: record.port,
+                addresses: Vec::new(),
+                txt: record.txt,
+            }
+        };
+        let (early, later) = ([7; 32], [8; 32]);
+        // The TV looked the film up before the relay's node attached: its record arrives during
+        // the first browse.
+        Inner::on_service(&relay.inner, &record(early));
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = seen.clone();
+        let _unlisten = relay.on_remote_tokens(Arc::new(move |tokens: &[String]| {
+            lock(&sink).extend_from_slice(tokens);
+        }));
+        assert_eq!(
+            *lock(&seen),
+            [topic_token(&early)],
+            "a record seen before the node attached still reaches it"
+        );
+        Inner::on_service(&relay.inner, &record(later));
+        assert_eq!(
+            *lock(&seen),
+            [topic_token(&early), topic_token(&later)],
+            "the relay sees the token the TV looks up"
+        );
+        assert!(
+            lock(&relay.inner.peers).is_empty(),
+            "a record without an address is never dialed"
+        );
+        relay.destroy().await;
     }
 
     #[tokio::test]
