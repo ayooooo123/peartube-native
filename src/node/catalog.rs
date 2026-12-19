@@ -127,6 +127,8 @@ pub struct Catalog {
     ephemeral: Mutex<HashMap<String, (Value, String, String)>>,
     /// The `ephemeral` keys, oldest first (the JS `Map`'s insertion order).
     watch_order: Mutex<Vec<String>>,
+    /// `opts.includeSynthetic`: test harnesses list announces a fixture writer marked `synthetic`.
+    include_synthetic: bool,
 }
 
 impl Catalog {
@@ -136,6 +138,7 @@ impl Catalog {
         blobs: Arc<dyn CatalogBlobs>,
         storage_dir: Option<PathBuf>,
         local_db: Option<Arc<LocalDb>>,
+        include_synthetic: bool,
     ) -> Arc<Self> {
         let local_announces_path = storage_dir.map(|dir| dir.join(LOCAL_ANNOUNCES_FILE));
         let primary_key = channel.primary_key();
@@ -180,7 +183,26 @@ impl Catalog {
             local_announces_path,
             ephemeral: Mutex::new(HashMap::new()),
             watch_order: Mutex::new(Vec::new()),
+            include_synthetic,
         })
+    }
+
+    /// `sourceOf(key)`: the channel a listing key comes from: the one a followed channel's key
+    /// names, or the one an opened watch link named (`direct` when it named none). `None` for any
+    /// other key.
+    pub fn source_of(&self, key: &str) -> Option<String> {
+        if let Some((_, source, _)) = lock(&self.ephemeral).get(key) {
+            return Some(source.clone());
+        }
+        let rest = key
+            .strip_prefix("channel:")
+            .or_else(|| key.strip_prefix("tracker:"))?;
+        let hex = rest.get(..64)?;
+        (rest.as_bytes().get(64) == Some(&b'/')
+            && hex
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')))
+        .then(|| hex.to_owned())
     }
 
     /// Records a locally ingested announce op in the persistent local fallback overlay.
@@ -258,13 +280,20 @@ impl Catalog {
         }
         if force {
             self.channel.auto().wakeup.request_lookup();
-            let _ = tokio::time::timeout(
+            // A timeout is a benign budget expiry; a rejection means the update failed and must
+            // surface instead of silently trusting a stale primary set.
+            match tokio::time::timeout(
                 std::time::Duration::from_secs(2),
                 self.channel.auto().update(),
             )
-            .await;
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => return Err(error.to_string()),
+                Err(_elapsed) => {}
+            }
         } else {
-            self.channel.applied().await;
+            self.channel.try_applied().await?;
         }
         let head = self.channel.view().head();
         if head.is_some() && lock(&self.primary).head == head {
@@ -526,6 +555,10 @@ impl Catalog {
 
         if let Some(id) = id {
             raw.retain(|item| item.entry.get("id").and_then(Value::as_str) == Some(id));
+        }
+        // An explicit flag, never the title, keeps fixture media out of every listing on a normal node.
+        if !self.include_synthetic {
+            raw.retain(|item| item.entry.get("synthetic") != Some(&Value::Bool(true)));
         }
 
         // Batch-probe unindexed candidate discovery keys straight out of RocksDB in one `getInfos`
@@ -1018,6 +1051,7 @@ fn watch_entry(entry: &Announce) -> WatchEntry {
             byte_offset: entry.blob.byte_offset,
             byte_length: entry.blob.byte_length,
         }),
+        synthetic: entry.extra.get("synthetic") == Some(&serde_json::Value::Bool(true)),
     }
 }
 

@@ -1038,7 +1038,7 @@ mod tests {
                 let y = yenc.clone();
                 tokio::spawn(async move {
                     let mut reader = BufReader::new(stream);
-                    let _ = reader.get_mut().write_all(b"200 Ready\r\n").await;
+                    reader.get_mut().write_all(b"200 Ready\r\n").await.ok();
                     let mut line = String::new();
                     loop {
                         line.clear();

@@ -103,6 +103,11 @@ impl From<String> for NodeError {
     }
 }
 
+/// Only the test's freshly derived channel can consume this one-shot append failure.
+#[cfg(test)]
+pub(crate) static FAIL_CLAIM_APPEND: std::sync::LazyLock<Mutex<HashSet<String>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashSet::new()));
+
 impl From<corestore::Error> for NodeError {
     fn from(error: corestore::Error) -> Self {
         Self(error.to_string())
@@ -307,6 +312,10 @@ impl IdentityChannel for ChannelHandle {
     }
 
     async fn append(&mut self, op: Value) -> Result<(), String> {
+        #[cfg(test)]
+        if op["type"] == "claim" && lock(&FAIL_CLAIM_APPEND).remove(&self.require().primary_key()) {
+            return Err("injected claim failure".to_owned());
+        }
         self.require()
             .append(op)
             .await
@@ -905,6 +914,18 @@ impl CoreNode {
         streams: Option<Arc<dyn crate::node::blobs::BlobStreams>>,
     ) {
         self.blobs().register_media_streams(streams);
+    }
+
+    /// `streamProgress()`: the furthest byte a live HTTP or media-session stream read of core
+    /// `core_key_hex`, if one reads it.
+    pub fn stream_progress(&self, core_key_hex: &str) -> Option<u64> {
+        let key = parse_hex32(core_key_hex)?;
+        self.blobs().stream_progress().get(&key).copied()
+    }
+
+    /// `sourceOf(key)`: the channel a listing key comes from, or the source a watch link named.
+    pub fn source_of(&self, key: &str) -> Option<String> {
+        self.catalog().source_of(key)
     }
 
     /// Triggers any storage compaction that was deferred while a media stream was active.
@@ -2067,6 +2088,7 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
         Arc::new(BlobOps(weak.clone())),
         (!is_guest).then(|| PathBuf::from(&storage_path)),
         Some(shared.local_db.clone()),
+        options.get("includeSynthetic").and_then(Value::as_bool) == Some(true),
     );
     let _ = shared.catalog.set(catalog.clone());
     // Phase 2 boot readiness: refresh woken followed channels asynchronously under the bounded
@@ -2126,7 +2148,8 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
     let search = crate::search::GlobalSearch::new(Arc::new(SearchOps {
         shared: weak.clone(),
         swarm: net.swarm().clone(),
-    }));
+    }))
+    .include_synthetic(options.get("includeSynthetic") == Some(&Value::Bool(true)));
     let _ = net.search.set(search.clone());
     {
         let search = search.clone();

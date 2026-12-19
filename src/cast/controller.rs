@@ -12,10 +12,14 @@ use std::time::Duration;
 use super::control::{command_to_wire, state_from_wire};
 use crate::control_protocol::Body;
 use crate::wire::peartube::{CastPair, CastSubscribe};
-use futures_util::future::BoxFuture;
+use futures_util::FutureExt;
+use futures_util::future::{BoxFuture, Shared};
 use serde_json::{Value, json};
 
-use crate::protocol::{ParsedUri, WatchEntry, format_watch_uri, is_hex64, parse_uri};
+use crate::protocol::{
+    ParsedUri, WatchEntry, clean_text, encode_uri_component, format_watch_uri,
+    format_watch_uri_with_peers, is_hex64, parse_uri,
+};
 
 use super::CastError;
 use super::control::{
@@ -40,6 +44,99 @@ fn text(params: &Value, key: &str) -> String {
         .map(state::text_value)
         .filter(|text| text != "null" && text != "undefined")
         .unwrap_or_default()
+}
+
+/// The most of a load's link the wire carries (`command_to_wire`, `src/cast-control.js`).
+const MAX_LINK: usize = 2048;
+
+/// `castWatchLink`: a cast load's watch link, cut to what the wire carries. The title gives way
+/// first, a whole character at a time, so the channel and its kind stay; relay peer hints go only
+/// when the link is still too long without a title.
+pub fn cast_watch_link(entry: &WatchEntry, source: &str, peers: &[String]) -> String {
+    let link = format_watch_uri_with_peers(entry, source, "channel", peers);
+    if link.len() <= MAX_LINK {
+        return link;
+    }
+    let mut over = link.len() - MAX_LINK;
+    let mut title: Vec<char> = clean_text(Some(&entry.title), &entry.id).chars().collect();
+    while over > 0 {
+        let Some(ch) = title.pop() else {
+            break;
+        };
+        over = over.saturating_sub(encode_uri_component(ch.encode_utf8(&mut [0; 4])).len());
+    }
+    let cut = WatchEntry {
+        title: title.into_iter().collect(),
+        ..entry.clone()
+    };
+    let mut peers = peers;
+    let mut link = format_watch_uri_with_peers(&cut, source, "channel", peers);
+    while let Some((_, kept)) = peers.split_last()
+        && link.len() > MAX_LINK
+    {
+        peers = kept;
+        link = format_watch_uri_with_peers(&cut, source, "channel", peers);
+    }
+    link
+}
+
+/// `describeCastLink`: what a cast load link carries, for the sender's log: its kind, the first 8
+/// hex digits of its media key and the names of its query parameters, with the number of peer
+/// hints. Never a value: a key, a source or a peer is a capability, and a stream URL can name a
+/// host.
+pub fn describe_cast_link(link: &str) -> String {
+    let lower = link.get(..8).map(str::to_ascii_lowercase);
+    if lower.as_deref() == Some("https://")
+        || lower.as_deref().is_some_and(|l| l.starts_with("http://"))
+    {
+        return "http stream".to_owned();
+    }
+    let unknown = || "unknown link".to_owned();
+    let Some(rest) = link
+        .get(..11)
+        .filter(|scheme| scheme.eq_ignore_ascii_case("peartube://"))
+        .and_then(|_| link.get(11..))
+    else {
+        return unknown();
+    };
+    let kind_len = rest
+        .bytes()
+        .take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+        .count();
+    if kind_len == 0 || rest.as_bytes().get(kind_len) != Some(&b'/') {
+        return unknown();
+    }
+    let (kind, rest) = (&rest[..kind_len], &rest[kind_len + 1..]);
+    let key = rest
+        .get(..8)
+        .filter(|head| head.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    let query = rest.split_once('?').map_or("", |(_, query)| query);
+    // `(.*)$` stops at a line terminator.
+    if query.contains(['\n', '\r', '\u{2028}', '\u{2029}']) {
+        return unknown();
+    }
+    let params: Vec<String> = url::form_urlencoded::parse(query.as_bytes())
+        .map(|(name, value)| {
+            if name == "peers" {
+                let count = value.split(',').filter(|hint| !hint.is_empty()).count();
+                format!("peers({count})")
+            } else {
+                name.into_owned()
+            }
+        })
+        .collect();
+    format!(
+        "{kind} {} params={}",
+        key.map_or("?".to_owned(), |key| format!(
+            "{}…",
+            key.to_ascii_lowercase()
+        )),
+        if params.is_empty() {
+            "none".to_owned()
+        } else {
+            params.join(",")
+        }
+    )
 }
 
 fn cast_error(message: impl Into<String>) -> CastError {
@@ -108,12 +205,27 @@ struct Inner {
     active: Mutex<Option<Active>>,
     stream_relay: super::stream_relay::CastStreamRelay,
     attempt: AtomicU64,
+    /// Per TV, the newest cast or attach until it settles. A connection carries one cast channel,
+    /// so a newer one to the same TV waits for it before it opens its own, and an attach to that
+    /// TV shares it while no stop came after it. A TV slow to answer never holds up another one.
+    opening: Mutex<HashMap<String, Opening>>,
     serial: AtomicU64,
     closing: AtomicBool,
     get_node: Arc<dyn Fn() -> Option<Arc<dyn CastPeer>> + Send + Sync>,
     get_lan_host: Arc<dyn Fn() -> Option<String> + Send + Sync>,
     mdns: bool,
     on_change: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+type SessionResult = Result<Value, CastError>;
+
+/// One cast or attach to a TV under way, as `opening` keeps it.
+struct Opening {
+    /// Tells this one from a newer one that replaced it in the map.
+    serial: u64,
+    /// `attempt` once it began: an attach shares it only while no newer cast or stop came.
+    attempt: u64,
+    done: Shared<BoxFuture<'static, SessionResult>>,
 }
 
 impl Inner {
@@ -130,9 +242,9 @@ impl Inner {
         (self.get_node)()
     }
 
-    fn persist_saved(&self) {
+    fn persist_saved(&self) -> Result<(), super::pairing::PairingError> {
         let saved = lock(&self.saved).clone();
-        let _ = saved.save(&self.storage);
+        saved.save(&self.storage)
     }
 
     fn discovered(&self) -> Vec<DiscoveredReceiver> {
@@ -261,8 +373,9 @@ impl Inner {
         Ok((control, transport))
     }
 
-    fn close_active_transport(&self) {
-        self.attempt.fetch_add(1, Ordering::AcqRel);
+    /// Retires the session and any cast still negotiating; returns the new `attempt`.
+    fn close_active_transport(&self) -> u64 {
+        let attempt = self.attempt.fetch_add(1, Ordering::AcqRel) + 1;
         let session = lock(&self.active).take();
         if let Some(session) = session {
             session.control.close();
@@ -272,6 +385,7 @@ impl Inner {
                 node.leave_peer(&session.public_key);
             }
         }
+        attempt
     }
 
     /// One setup attempt: open the channel, subscribe, send the command.
@@ -395,21 +509,92 @@ impl Inner {
         Ok(())
     }
 
-    async fn start_session(
+    /// `startSession`: runs at once, like the app's promise, whether or not its caller waits.
+    fn start_session(
         self: &Arc<Self>,
         receiver_id: &str,
         command: Value,
         timeout: Duration,
-    ) -> Result<Value, CastError> {
+    ) -> Shared<BoxFuture<'static, SessionResult>> {
+        let older = lock(&self.opening)
+            .get(receiver_id)
+            .map(|opening| opening.done.clone());
+        // `openAndSend`'s part before its first wait: a newer cast retires the older one now.
         let target = receiver_target(receiver_id, &self.discovered(), &lock(&self.saved).clone());
-        if target.token.is_empty() && target.auth != "open" {
-            return Err(cast_error(format!(
+        let begun = if target.token.is_empty() && target.auth != "open" {
+            Err(cast_error(format!(
                 "Pair with {} using its 6-character TV code before casting",
                 target.name
-            )));
+            )))
+        } else {
+            Ok(self.close_active_transport())
+        };
+        let inner = self.clone();
+        let id = receiver_id.to_owned();
+        let done = async move {
+            let mine = begun?;
+            inner
+                .open_and_send(&id, target, command, timeout, mine, older)
+                .await
         }
-        self.close_active_transport();
-        let mine = self.attempt.load(Ordering::Acquire);
+        .boxed()
+        .shared();
+        let serial = self.serial.fetch_add(1, Ordering::AcqRel) + 1;
+        lock(&self.opening).insert(
+            receiver_id.to_owned(),
+            Opening {
+                serial,
+                attempt: self.attempt.load(Ordering::Acquire),
+                done: done.clone(),
+            },
+        );
+        let inner = self.clone();
+        let id = receiver_id.to_owned();
+        let settle = done.clone();
+        tokio::spawn(async move {
+            let _ = settle.await;
+            let mut opening = lock(&inner.opening);
+            if opening.get(&id).is_some_and(|kept| kept.serial == serial) {
+                opening.remove(&id);
+            }
+        });
+        done
+    }
+
+    /// `openAndSend`: opens a session with a receiver and sends it `command`: a load, or a status
+    /// read to take over a TV that plays.
+    async fn open_and_send(
+        self: &Arc<Self>,
+        receiver_id: &str,
+        target: ReceiverTarget,
+        command: Value,
+        timeout: Duration,
+        mine: u64,
+        older: Option<Shared<BoxFuture<'static, SessionResult>>>,
+    ) -> SessionResult {
+        // The older one has lost to this one: it closes its channel once its open or command
+        // settles.
+        if let Some(older) = older {
+            let _ = older.await;
+        }
+        if mine != self.attempt.load(Ordering::Acquire) {
+            return Err(cast_error("A newer cast or stop replaced this one"));
+        }
+        // The link as the wire carries it: a link longer than the wire's limit loses its tail,
+        // parameters included.
+        if command.get("action").and_then(Value::as_str) == Some("load") {
+            let wire = command_to_wire(&command, target.token.clone());
+            let sent = command
+                .get("magnetUrl")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let trimmed = wire.magnet_url.encode_utf16().count() < sent.encode_utf16().count();
+            eprintln!(
+                "cast load link: {}{}",
+                describe_cast_link(&wire.magnet_url),
+                if trimmed { " (trimmed)" } else { "" }
+            );
+        }
         let first = self
             .attempt_session(receiver_id, &target, command.clone(), timeout)
             .await;
@@ -475,6 +660,7 @@ impl Inner {
             .unwrap_or_else(|| {
                 json!({
                     "key": key,
+                    "source": node.source_of(key),
                     "id": id,
                     "title": raw.get("title").cloned().unwrap_or(Value::Null),
                     "size": raw.get("size").cloned().unwrap_or(json!(0)),
@@ -523,14 +709,16 @@ impl Inner {
                     "size": entry_size,
                     "sha256": ""
                 },
-                "magnetUrl": magnet_url,
+                "magnetUrl": magnet_url.clone(),
                 "startPositionMs": start_position_ms
             });
             let result = self
                 .start_session(&receiver_id, command, Duration::from_secs(20))
                 .await;
             if result.is_err() {
-                self.stream_relay.clear();
+                // Only this cast's stream: a newer cast that replaced this one may already have
+                // exposed its own.
+                self.stream_relay.release(&magnet_url);
             }
             return result;
         }
@@ -550,6 +738,16 @@ impl Inner {
             .map(state::text_value)
             .unwrap_or_default();
         self.stream_relay.clear();
+        // With its channel, so the TV joins that channel's swarm; without one (a global-search
+        // hit), with the relays that answered the search with it, as many as fit in the link the
+        // wire carries.
+        let watch = watch_entry_from(&raw);
+        let peers = if is_hex64(&source) {
+            Vec::new()
+        } else {
+            let offset = watch.blob.map_or(0, |blob| blob.block_offset);
+            node.search_holders(&format!("{}:{offset}", watch.blobs))
+        };
         let command = json!({
             "action": "load",
             "entry": {
@@ -559,8 +757,7 @@ impl Inner {
                 "size": item.get("size").cloned().unwrap_or(json!(0)),
                 "sha256": item.get("sha256").cloned().unwrap_or(Value::Null)
             },
-            // With its channel, so the TV joins that channel's swarm.
-            "magnetUrl": format_watch_uri(&watch_entry_from(&raw), &source, "channel"),
+            "magnetUrl": cast_watch_link(&watch, &source, &peers),
             "startPositionMs": start_position_ms
         });
         self.start_session(&receiver_id, command, Duration::from_secs(20))
@@ -578,8 +775,17 @@ impl Inner {
         })
     }
 
+    /// While a TV is slow to answer, the app may ask again from several places; those asks share
+    /// the one in flight, so none replaces it before it opens.
     async fn cast_attach(self: &Arc<Self>, params: &Value) -> Result<Value, CastError> {
         let receiver_id = text(params, "receiverId");
+        let in_flight = lock(&self.opening)
+            .get(&receiver_id)
+            .filter(|opening| opening.attempt == self.attempt.load(Ordering::Acquire))
+            .map(|opening| opening.done.clone());
+        if let Some(done) = in_flight {
+            return done.await;
+        }
         self.start_session(
             &receiver_id,
             json!({ "action": "status" }),
@@ -767,7 +973,8 @@ impl Inner {
             };
         }
         lock(&self.saved).set(record.clone());
-        self.persist_saved();
+        self.persist_saved()
+            .map_err(|error| CastError::new(error.to_string(), 500))?;
         self.emit_change();
         Ok(record_json(&record))
     }
@@ -784,6 +991,7 @@ pub fn watch_entry_from(raw: &Value) -> WatchEntry {
             .get("blob")
             .cloned()
             .and_then(|blob| serde_json::from_value(blob).ok()),
+        synthetic: raw.get("synthetic") == Some(&Value::Bool(true)),
     }
 }
 
@@ -816,6 +1024,7 @@ impl CastController {
                 active: Mutex::new(None),
                 stream_relay: super::stream_relay::CastStreamRelay::new(),
                 attempt: AtomicU64::new(0),
+                opening: Mutex::new(HashMap::new()),
                 serial: AtomicU64::new(0),
                 closing: AtomicBool::new(false),
                 get_node: options.get_node,
@@ -852,7 +1061,9 @@ impl CastController {
     pub fn remove_receiver(&self, id: &str) -> Value {
         let removed = lock(&self.inner.saved).remove(id);
         if removed {
-            self.inner.persist_saved();
+            if let Err(error) = self.inner.persist_saved() {
+                eprintln!("failed to persist cast-receivers.json: {error}");
+            }
             self.inner.emit_change();
         }
         json!({ "removed": removed })
@@ -977,6 +1188,87 @@ mod tests {
             }
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    /// `the logged link tells a channel source from relay peer hints, and a stream from both`
+    /// (`test/cast-media-key.test.js`).
+    #[test]
+    fn the_logged_link_tells_a_channel_source_from_relay_peer_hints() {
+        let key = "ab".repeat(32);
+        let peer = "cd".repeat(32);
+        assert_eq!(
+            describe_cast_link(&format!(
+                "peartube://watch/{key}:0:2:0:9?id=x&title=y&source={peer}&kind=channel"
+            )),
+            "watch abababab… params=id,title,source,kind"
+        );
+        assert_eq!(
+            describe_cast_link(&format!(
+                "peartube://watch/{key}:0:2:0:9?id=x&title=y&peers={peer},{key}"
+            )),
+            "watch abababab… params=id,title,peers(2)"
+        );
+        assert_eq!(
+            describe_cast_link("http://10.0.0.5:8174/v1/blob?key=secret"),
+            "http stream"
+        );
+    }
+
+    /// `a film whose title is too long for the wire logs a link that keeps its channel`
+    /// (`test/cast-media-key.test.js`, `test/cast-link-length.test.js`): 220 CJK characters
+    /// encode to 1980 bytes of the link; the title is cut, whole characters, so the channel
+    /// source and kind go out and the wire cuts nothing.
+    #[test]
+    fn a_title_too_long_for_the_wire_gives_way_to_the_channel() {
+        let title = "鉄".repeat(220);
+        let channel = "ef".repeat(32);
+        let raw = json!({
+            "id": "imdb:tt0371746",
+            "title": title,
+            "sha256": "ab".repeat(32),
+            "blobs": "cd".repeat(32),
+            "blob": { "blockOffset": 0, "blockLength": 16, "byteOffset": 0, "byteLength": 1048576 }
+        });
+        let link = cast_watch_link(&watch_entry_from(&raw), &channel, &[]);
+        assert!(
+            link.len() <= MAX_LINK,
+            "the link fits the wire: {}",
+            link.len()
+        );
+        assert_eq!(
+            describe_cast_link(&link),
+            format!(
+                "watch {}… params=id,title,sha256,source,kind",
+                "cd".repeat(4)
+            )
+        );
+        let parsed = serde_json::to_value(parse_uri(&link).expect("a watch link")).expect("json");
+        assert_eq!(parsed["sourceKey"], json!(channel));
+        let cut = parsed["entry"]["title"].as_str().unwrap_or_default();
+        assert!(!cut.is_empty() && title.starts_with(cut));
+
+        // A global-search hit: the title gives way before the relay hints do.
+        let hints = vec!["12".repeat(32), "34".repeat(32)];
+        let raw = json!({
+            "id": "imdb:tt0371746",
+            "title": title,
+            "blobs": "cd".repeat(32),
+            "blob": { "blockOffset": 0, "blockLength": 16, "byteOffset": 0, "byteLength": 1048576 }
+        });
+        let link = cast_watch_link(&watch_entry_from(&raw), "", &hints);
+        assert!(
+            link.len() <= MAX_LINK,
+            "the link fits the wire: {}",
+            link.len()
+        );
+        assert_eq!(
+            describe_cast_link(&link),
+            format!("watch {}… params=id,title,peers(2)", "cd".repeat(4))
+        );
+        let parsed = serde_json::to_value(parse_uri(&link).expect("a watch link")).expect("json");
+        assert_eq!(parsed["peers"], json!(hints));
+        let cut = parsed["entry"]["title"].as_str().unwrap_or_default();
+        assert!(!cut.is_empty() && title.starts_with(cut));
     }
 
     #[test]

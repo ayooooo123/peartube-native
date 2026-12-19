@@ -632,18 +632,21 @@ impl ScopedReplication {
         conn_id
     }
 
-    /// Marks an unscoped connection as strict for `scope_id`.
-    pub fn mark_strict_if_unscoped(&self, mux: &Mux, scope_id: &str) {
+    /// Marks an unscoped connection as strict for `scope_id`. Returns whether the connection had
+    /// no scope, and so is now kept to `scope_id`.
+    pub fn mark_strict_if_unscoped(&self, mux: &Mux, scope_id: &str) -> bool {
         let conn_id = mux_id(mux);
         let mut st = lock(&self.state);
         let resolved = st.resolve_scope(scope_id);
-        if let Some(conn) = st.conns.get_mut(&conn_id)
-            && !conn.closed
-            && conn.scopes.is_empty()
-        {
-            conn.strict = true;
-            conn.scopes.insert(resolved);
+        let Some(conn) = st.conns.get_mut(&conn_id) else {
+            return false;
+        };
+        if conn.closed || !conn.scopes.is_empty() {
+            return false;
         }
+        conn.strict = true;
+        conn.scopes.insert(resolved);
+        true
     }
 
     /// Marks an unscoped connection as strictly `search`-only.

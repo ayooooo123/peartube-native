@@ -4532,6 +4532,11 @@ where
         self.resolve_http_blob(key, blob).await.map(|r| r.session)
     }
 
+    /// `streamProgress()`: per core, the furthest byte a live HTTP or media-session stream read.
+    pub fn stream_progress(&self) -> HashMap<[u8; 32], u64> {
+        self.combined_stream_state().0
+    }
+
     fn combined_stream_state(&self) -> (HashMap<[u8; 32], u64>, HashSet<[u8; 32]>) {
         let mut progress = HashMap::new();
         let mut streaming = HashSet::new();
@@ -4988,6 +4993,7 @@ fn watch_entry(entry: &Announce) -> crate::protocol::WatchEntry {
             byte_offset: entry.blob.byte_offset,
             byte_length: entry.blob.byte_length,
         }),
+        synthetic: entry.extra.get("synthetic") == Some(&serde_json::Value::Bool(true)),
     }
 }
 

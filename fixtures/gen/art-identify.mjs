@@ -410,6 +410,8 @@ const infoCases = [
   },
   { name: 'no metadata at all', url: 'https://vid.example/bad', plan: { stdout: ['not json'], exit: 0 } },
   { name: 'an empty answer', url: 'https://vid.example/empty', plan: { stdout: [], exit: 0 } },
+  { name: 'JSON that is not an object', url: 'https://vid.example/list', plan: { stdout: ['[]'], exit: 0 } },
+  { name: 'a JSON null', url: 'https://vid.example/null', plan: { stdout: ['null'], exit: 0 } },
   {
     name: 'stderr carries the status',
     url: 'https://vid.example/gone',
