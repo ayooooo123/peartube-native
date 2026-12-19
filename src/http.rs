@@ -1619,6 +1619,14 @@ impl<N: Node> Api<N> {
                     node.account_state().await.map_err(node_error)?,
                 )?));
             }
+            // The page's own library state (Liked Songs) against the account's: what to add, drop and upload.
+            if *method == Method::POST && path == "/v1/account/merge-plan" {
+                let body = self.read_body(req.body).await?;
+                let local = body.get("localSnapshot").cloned().unwrap_or(Value::Null);
+                return Ok(Some(value(
+                    node.account_merge_plan(local).await.map_err(node_error)?,
+                )?));
+            }
             if *method == Method::PUT && path == "/v1/account/item" {
                 let body = self.read_body(req.body).await?;
                 let key = text(&body, "key");

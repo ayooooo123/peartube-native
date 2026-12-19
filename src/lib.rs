@@ -2,6 +2,7 @@
 #![doc = include_str!("../README.md")]
 
 pub mod account_apply;
+pub mod account_merge;
 pub mod cast;
 pub mod control_channel;
 pub mod control_protocol;

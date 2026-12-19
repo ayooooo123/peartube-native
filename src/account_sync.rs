@@ -184,7 +184,7 @@ fn num(value: Option<&Value>) -> f64 {
 }
 
 /// A JS number as JSON: integers without a fraction, as `JSON.stringify` writes them.
-fn num_value(n: f64) -> Value {
+pub(crate) fn num_value(n: f64) -> Value {
     if is_safe_integer(n) {
         json!(n as i64)
     } else {
@@ -192,12 +192,12 @@ fn num_value(n: f64) -> Value {
     }
 }
 
-fn truthy(value: Option<&Value>) -> bool {
+pub(crate) fn truthy(value: Option<&Value>) -> bool {
     value.is_some_and(js_truthy)
 }
 
 /// `a ?? b`.
-fn coalesce<'a>(a: Option<&'a Value>, b: Option<&'a Value>) -> Option<&'a Value> {
+pub(crate) fn coalesce<'a>(a: Option<&'a Value>, b: Option<&'a Value>) -> Option<&'a Value> {
     match a {
         None | Some(Value::Null) => b,
         some => some,
@@ -205,7 +205,7 @@ fn coalesce<'a>(a: Option<&'a Value>, b: Option<&'a Value>) -> Option<&'a Value>
 }
 
 /// `String(value || fallback)`.
-fn string_or(value: Option<&Value>, fallback: &str) -> String {
+pub(crate) fn string_or(value: Option<&Value>, fallback: &str) -> String {
     match value {
         Some(v) if js_truthy(v) => js_string(v),
         _ => fallback.to_owned(),
@@ -213,17 +213,17 @@ fn string_or(value: Option<&Value>, fallback: &str) -> String {
 }
 
 /// `cleanText(value || fallback)`: the first 300 UTF-16 units, made well-formed.
-fn clean(value: Option<&Value>, fallback: &str) -> String {
+pub(crate) fn clean(value: Option<&Value>, fallback: &str) -> String {
     truncate_utf16(&string_or(value, fallback), MAX_TITLE)
 }
 
 /// `typeof v === 'string' ? v.trim() : ''`.
-fn trimmed_str(value: Option<&Value>) -> &str {
+pub(crate) fn trimmed_str(value: Option<&Value>) -> &str {
     value.and_then(Value::as_str).map_or("", js_trim)
 }
 
 /// `normalizeTsMs`: seconds become milliseconds; anything not positive falls back.
-fn normalize_ts_ms(ts: Option<&Value>, fallback: f64) -> f64 {
+pub(crate) fn normalize_ts_ms(ts: Option<&Value>, fallback: f64) -> f64 {
     let n = num(ts);
     if !n.is_finite() || n <= 0.0 {
         return fallback;
@@ -245,7 +245,7 @@ fn clamp_non_neg_int(value: Option<&Value>, fallback: f64) -> f64 {
     }
 }
 
-fn watch_value(entry_key: &str, obj: &Map<String, Value>, now: f64) -> Value {
+pub(crate) fn watch_value(entry_key: &str, obj: &Map<String, Value>, now: f64) -> Value {
     let duration = clamp_non_neg_int(obj.get("durationMs"), 0.0);
     let raw_pos = clamp_non_neg_int(coalesce(obj.get("positionMs"), obj.get("posMs")), 0.0);
     let position = if duration > 0.0 {
@@ -287,7 +287,7 @@ fn music_order(raw: Option<&Value>, len: usize) -> Vec<usize> {
     (0..len).collect()
 }
 
-fn music_value(obj: &Map<String, Value>, now: f64) -> Value {
+pub(crate) fn music_value(obj: &Map<String, Value>, now: f64) -> Value {
     let track_key = trimmed_str(obj.get("trackKey"));
     let mut queue_keys: Vec<&str> = obj
         .get("queueKeys")
@@ -334,7 +334,7 @@ fn music_value(obj: &Map<String, Value>, now: f64) -> Value {
     })
 }
 
-fn source_value(channel: &str, obj: &Map<String, Value>, now: f64) -> Value {
+pub(crate) fn source_value(channel: &str, obj: &Map<String, Value>, now: f64) -> Value {
     let kind = obj.get("kind");
     let kind = match kind.and_then(Value::as_str) {
         Some("channel" | "tracker") => "channel".to_owned(),
@@ -424,7 +424,7 @@ fn access_value(key: &str, obj: &Map<String, Value>, now: f64) -> Result<Value, 
     }))
 }
 
-fn soulseek_value(obj: &Map<String, Value>, now: f64) -> Value {
+pub(crate) fn soulseek_value(obj: &Map<String, Value>, now: f64) -> Value {
     let mut out = Map::new();
     out.insert(
         "username".to_owned(),
@@ -453,7 +453,7 @@ fn soulseek_value(obj: &Map<String, Value>, now: f64) -> Value {
     Value::Object(out)
 }
 
-fn shelf_value(key_peer: &str, obj: &Map<String, Value>, now: f64) -> Value {
+pub(crate) fn shelf_value(key_peer: &str, obj: &Map<String, Value>, now: f64) -> Value {
     let peer = clean(obj.get("peer"), key_peer);
     let peer = match js_trim(&peer) {
         "" => key_peer.to_owned(),
@@ -498,7 +498,7 @@ fn unique_strings(
         .collect()
 }
 
-fn network_prefs_value(obj: &Map<String, Value>, now: f64) -> Value {
+pub(crate) fn network_prefs_value(obj: &Map<String, Value>, now: f64) -> Value {
     json!({
         "privateRouting": truthy(obj.get("privateRouting")),
         "relayThrough": unique_strings(obj.get("relayThrough"), |s| js_trim(s).to_lowercase(), is_hex64),

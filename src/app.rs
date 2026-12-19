@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Number, Value, json};
 use tokio::sync::mpsc::{self, UnboundedSender};
 
+use crate::account_merge::AccountMergePlan;
 use crate::app_settings::{self, AppSettings};
 use crate::node::Node;
 use crate::node::api::{
@@ -315,6 +316,14 @@ pub struct AccountPutRequest {
 #[serde(rename_all = "camelCase", default)]
 pub struct AccountDeleteRequest {
     pub key: String,
+}
+
+/// `accountMergePlan`: the device's snapshot, `localSnapshot` or (older hosts) `local`.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AccountMergePlanRequest {
+    pub local_snapshot: Option<Value>,
+    pub local: Option<Value>,
 }
 
 /// `pairApprove` and `pairDeny`; `reason` is the deny reason (`denied`).
@@ -2351,6 +2360,19 @@ where
     ) -> impl Future<Output = Result<AccountState, String>> + Send + 'static {
         let node = self.current();
         async move { Box::pin(node?.account_state()).await }
+    }
+
+    /// `accountMergePlan`.
+    pub fn account_merge_plan(
+        &self,
+        request: AccountMergePlanRequest,
+    ) -> impl Future<Output = Result<AccountMergePlan, String>> + Send + 'static {
+        let node = self.current();
+        let local = request
+            .local_snapshot
+            .or(request.local)
+            .unwrap_or(Value::Null);
+        async move { Box::pin(node?.account_merge_plan(local)).await }
     }
 
     /// `accountPut`.

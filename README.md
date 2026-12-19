@@ -74,8 +74,8 @@ The cast stack (the app's `createCastController`) opens with the node and
 answers `/v1/cast/*` from it, closing with a stop or reopen. `status.lan` reports
 `{host, port}`, as JS does. Not yet ported: JS plugins from `<storage>/plugins`.
 The UI and web player come from `PEARTUBE_WEB_DIR` (default: `web/` beside the binary).
-`relay.Dockerfile` builds the image from this stack and the app's `src/ui.js` and
-`web/assets`.
+`relay.Dockerfile` builds the image from this stack and the app's `src/ui.js`,
+`src/song-id.js` and `web/assets`.
 
 ## Module map
 

@@ -1,5 +1,6 @@
 pub mod api;
 
+use crate::account_merge::{AccountMergePlan, account_merge_plan};
 use api::*;
 use serde_json::Value;
 use std::future::Future;
@@ -322,6 +323,18 @@ pub trait Node: Send + Sync + 'static {
     }
     fn account_state(&self) -> impl Future<Output = Result<AccountState, String>> + Send {
         async { Err("Account sync is not available".to_owned()) }
+    }
+    /// `accountMergePlan`: the device's `local` snapshot against the account's state.
+    fn account_merge_plan(
+        &self,
+        local: Value,
+    ) -> impl Future<Output = Result<AccountMergePlan, String>> + Send {
+        let remote = self.account_state();
+        async move {
+            remote
+                .await
+                .map(|remote| account_merge_plan(&local, &remote))
+        }
     }
     fn account_put(
         &self,
