@@ -881,6 +881,7 @@ async fn stop_reaches_the_playing_tv_before_its_load_reply() {
         ("subscribe", "control"),
         ("dial", "stop"),
         ("after claim", "stop"),
+        ("replacement dial", "stop"),
         ("dial", "control"),
         ("fallback", "stop"),
         ("fallback", "control"),
@@ -917,7 +918,7 @@ async fn stop_reaches_the_playing_tv_before_its_load_reply() {
                 tv.recovery_gate = Some(tokio::sync::Notify::new());
             }
         }
-        if stage == "after claim" {
+        if matches!(stage, "after claim" | "replacement dial") {
             tv.dial_gate = Some(tokio::sync::Notify::new());
         }
         tv.load_gate = Some(tokio::sync::Notify::new());
@@ -937,20 +938,33 @@ async fn stop_reaches_the_playing_tv_before_its_load_reply() {
         if stage == "waiting" {
             assert!(futures_util::poll!(&mut waiting).is_pending());
         }
-        if stage == "after claim" {
+        if matches!(stage, "after claim" | "replacement dial") {
             node.tv.load_gate.as_ref().expect("gate").notify_one();
             (&mut first)
                 .await
                 .expect("first Play")
                 .expect("Load acknowledged");
-            node.conns.lock().expect("conns")[0].clone().close();
+            if stage == "replacement dial" {
+                assert!(futures_util::poll!(&mut waiting).is_pending());
+            } else {
+                node.conns.lock().expect("conns")[0].clone().close();
+            }
             tokio::time::timeout(Duration::from_secs(3), node.tv.recovering.notified())
                 .await
                 .expect("reconnect started");
-            let mut stop = Box::pin(cast.cast_stop(true));
-            assert!(futures_util::poll!(&mut stop).is_pending());
-            node.tv.dial_gate.as_ref().expect("dial").notify_one();
-            stop.await.expect("stop");
+            if stage == "replacement dial" {
+                let (stop, play) = tokio::join!(biased; cast.cast_stop(true), async {
+                    node.tv.dial_gate.as_ref().expect("dial").notify_one();
+                    waiting.await
+                });
+                stop.expect("stop");
+                assert!(play.is_err());
+            } else {
+                let mut stop = Box::pin(cast.cast_stop(true));
+                assert!(futures_util::poll!(&mut stop).is_pending());
+                node.tv.dial_gate.as_ref().expect("dial").notify_one();
+                stop.await.expect("stop");
+            }
             assert_eq!(receiver.state()["playing"], false);
             cast.close().await;
             receiver.close().await;

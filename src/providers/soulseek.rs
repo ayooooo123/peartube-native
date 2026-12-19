@@ -165,11 +165,11 @@ pub type MoveFile = Arc<dyn Fn(&Path, &Path, &Path) -> std::io::Result<()> + Sen
 
 /// `moveIntoPlace`: moves `from` to `to`, and never replaces a file at `to`. When `rename` cannot
 /// move it (another file system), it copies into `part_dir`, the placement's own temp folder on the
-/// side of `to`, writes the copy to the disk, and renames the copy onto `to`: a part copy never
-/// sits at a name that another file can have. Before that rename, a note in the temp folder
+/// side of `to`, syncs the copy, and publishes it without replacing a racing file.
+/// Before publication, a note in the temp folder
 /// (`PART_INTO`) names the source, `to` and the copy's size: the copy is a new file, and until `to`
 /// is on the list of mirrored files the note is the only proof that it is the download. A stop
-/// after the rename, or a source that does not go, leaves the note, and the next placement finds
+/// after publication, or a source that does not go, leaves the note, and the next placement finds
 /// by it that the copy landed ([`Placer::land_stopped_move`]). The note stays after the move: the
 /// caller lets it go once `to` is on the list ([`list_placed`]), and a temp folder that still holds
 /// a note takes no other move.
@@ -178,6 +178,34 @@ pub fn move_into_place(
     to: &Path,
     part_dir: &Path,
     rename: &dyn Fn(&Path, &Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    move_with_publish(from, to, part_dir, rename, &publish_copy)
+}
+
+fn publish_copy(part: &Path, to: &Path) -> std::io::Result<()> {
+    use std::io::ErrorKind;
+    if let Err(error) = std::fs::hard_link(part, to) {
+        if !matches!(
+            error.kind(),
+            ErrorKind::CrossesDevices | ErrorKind::Unsupported | ErrorKind::PermissionDenied
+        ) {
+            return Err(error);
+        }
+        // Volumes without links still require exclusive creation. Never remove a racing file.
+        let mut source = std::fs::File::open(part)?;
+        let mut dest = std::fs::File::create_new(to)?;
+        std::io::copy(&mut source, &mut dest)?;
+        dest.sync_all()?;
+    }
+    std::fs::remove_file(part)
+}
+
+fn move_with_publish(
+    from: &Path,
+    to: &Path,
+    part_dir: &Path,
+    rename: &dyn Fn(&Path, &Path) -> std::io::Result<()>,
+    publish: &dyn Fn(&Path, &Path) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
     let free = || {
         if to.try_exists()? {
@@ -220,7 +248,7 @@ pub fn move_into_place(
         &into,
         serde_json::to_vec(&note).map_err(std::io::Error::other)?,
     )?;
-    rename(&part, to)?;
+    publish(&part, to)?;
     remove_if_there(from)
 }
 
@@ -5932,16 +5960,17 @@ mod placing_retention_tests {
         let copying: MoveFile = Arc::new({
             let (snapshot, stage, half) = (snapshot.clone(), stage.clone(), full[..10].to_vec());
             move |from, to, part_dir| {
-                move_into_place(from, to, part_dir, &|a, b| {
+                let copy = |_: &Path, _: &Path| {
                     let mut stage = stage.lock().expect("stage");
-                    if a == from {
-                        if snapshot.take(&mut stage, "mid-copy") {
-                            std::fs::write(snapshot.at(&part_dir.join(PART_FILE)), &half)?;
-                        }
-                        return Err(std::io::Error::other("cross-device link not permitted"));
+                    if snapshot.take(&mut stage, "mid-copy") {
+                        std::fs::write(snapshot.at(&part_dir.join(PART_FILE)), &half)?;
                     }
+                    Err(std::io::ErrorKind::CrossesDevices.into())
+                };
+                move_with_publish(from, to, part_dir, &copy, &|a, b| {
+                    let mut stage = stage.lock().expect("stage");
                     snapshot.take(&mut stage, "after the copy");
-                    std::fs::rename(a, b)?;
+                    publish_copy(a, b)?;
                     snapshot.take(&mut stage, "after the rename");
                     if snapshot.take(&mut stage, "after the source removal") {
                         std::fs::remove_file(snapshot.at(from))?;
@@ -6899,6 +6928,26 @@ mod placing_retention_tests {
         second.stop();
     }
 
+    #[test]
+    fn copy_collision_at_publish_preserves_both_files() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let from = dir.path().join(".slsk-job-source");
+        let to = dir.path().join("track");
+        std::fs::write(&from, b"ours")?;
+        let publish = |src: &Path, dst: &Path| {
+            std::fs::write(dst, b"theirs")?;
+            publish_copy(src, dst)
+        };
+        let result = move_with_publish(&from, &to, dir.path(), &cross_device_rename, &publish);
+        assert_eq!(std::fs::read(&to)?, b"theirs");
+        assert_eq!(std::fs::read(&from)?, b"ours");
+        assert_eq!(
+            result.expect_err("collision").kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn stopped_copy_checks_the_content_before_claiming_a_destination() -> std::io::Result<()>
     {
@@ -6922,12 +6971,13 @@ mod placing_retention_tests {
             write_jobs(storage.path(), &[&entry]);
             let from = work.join(name);
             let to = root.join(name);
-            let err = move_into_place(&from, &to, &dir, &|src, dst| {
-                cross_device_rename(src, dst)?;
-                Err(std::io::Error::other("stop after rename"))
-            })
-            .expect_err("interrupted move");
-            assert_eq!(err.to_string(), "stop after rename");
+            let interrupt = |src: &Path, dst: &Path| {
+                publish_copy(src, dst)?;
+                Err(std::io::Error::other("stop after publish"))
+            };
+            let err = move_with_publish(&from, &to, &dir, &cross_device_rename, &interrupt)
+                .expect_err("interrupted move");
+            assert_eq!(err.to_string(), "stop after publish");
             if replaced {
                 std::fs::write(&to, track(2))?;
             }

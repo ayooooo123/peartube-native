@@ -844,7 +844,13 @@ impl Inner {
         };
         // A new open may wait for a delivered Load. Keep that Stop target
         // until another Load is actually sent or a session takes over.
-        let previous = active.take();
+        let mut previous = active.take();
+        if let Some(session) = previous.as_mut()
+            && session.pending_stops == 0
+            && let Some(target) = session.stop_target.take()
+        {
+            lock(&self.pending_load).target = Some(target);
+        }
         let mut opening = lock(&self.opening);
         let older = opening.get(receiver_id).map(|opening| opening.done.clone());
         let inner = self.clone();

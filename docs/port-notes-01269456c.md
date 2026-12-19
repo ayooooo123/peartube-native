@@ -430,3 +430,7 @@ start, the fallback folder when the drive is offline: it names no other folder.
   require the original source for comparison. Without proof, recovery leaves the files and note alone.
   App `9b76bfb34` retires only the refused Load's Stop target. A lost reply or a disconnect during
   playback keeps the target available to Stop while the controller reconnects.
+- 2026-12-19: App `4cf3d8b4d` (#933) includes other copies in Saved here. The native port
+  keeps source-aware access checks and counts shared ranges once. App `b599049d7` publishes
+  a finished cross-volume copy by hard link or exclusive creation, never replacing another file.
+  Stop still reaches the playing TV while the next Play dials it.

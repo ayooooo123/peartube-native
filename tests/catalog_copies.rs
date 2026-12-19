@@ -103,7 +103,7 @@ impl CatalogBlobs for HeldCopies {
         Box::pin(async move { held })
     }
 
-    fn resolve_video_key(&self, _entry: &Announce) -> bool {
+    fn resolve_video_key(&self, _source: &str, _entry: &Announce) -> bool {
         false
     }
 
