@@ -1911,10 +1911,6 @@ impl MirrorBridge {
     }
 }
 
-fn mirror_error(error: crate::mirror::MirrorError) -> HttpError {
-    HttpError::new(error.status.unwrap_or(500), error.message)
-}
-
 impl http::SourceSearch for MirrorHost<CoreNode> {
     fn search<'a>(
         &'a self,
@@ -1924,7 +1920,7 @@ impl http::SourceSearch for MirrorHost<CoreNode> {
         Box::pin(async move {
             self.search_sources(query, on_source)
                 .await
-                .map_err(mirror_error)
+                .map_err(HttpError::from)
         })
     }
 }
@@ -1941,7 +1937,7 @@ impl http::Mirror for MirrorBridge {
     ) -> BoxFuture<'a, Result<Value, HttpError>> {
         Box::pin(async move {
             let mirror = self.open()?;
-            mirror.run(plugin, payload).await.map_err(mirror_error)
+            mirror.run(plugin, payload).await.map_err(HttpError::from)
         })
     }
 
@@ -1962,12 +1958,14 @@ impl http::Mirror for MirrorBridge {
                 http::ProviderCall::Browse => mirror.browse_provider(name, payload).await,
                 http::ProviderCall::Mirror => mirror.mirror_provider(name, payload).await,
             }
-            .map_err(mirror_error)
+            .map_err(HttpError::from)
         })
     }
 
-    fn provider_jobs(&self) -> Option<Vec<Value>> {
-        self.current().map(|mirror| mirror.list_provider_jobs())
+    fn provider_jobs(&self) -> (Vec<Value>, bool) {
+        self.current()
+            .map(|mirror| mirror.provider_jobs())
+            .unwrap_or_default()
     }
 
     fn provider_job(&self, id: &str) -> Option<Value> {
@@ -1978,7 +1976,7 @@ impl http::Mirror for MirrorBridge {
         let Some(mirror) = self.current() else {
             return Ok(None);
         };
-        mirror.cancel_provider_job(id).map_err(mirror_error)
+        mirror.cancel_provider_job(id).map_err(HttpError::from)
     }
 
     fn retry_provider_job(&self, id: &str) -> Option<Value> {
@@ -2696,12 +2694,18 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         async fn request(addr: SocketAddr, route: &str, status: u16) -> Value {
+            send(addr, route, "", status).await
+        }
+
+        async fn send(addr: SocketAddr, route: &str, body: &str, status: u16) -> Value {
             tokio::time::timeout(Duration::from_secs(10), async {
                 let mut stream = tokio::net::TcpStream::connect(addr)
                     .await
                     .expect("loopback");
-                let message =
-                    format!("{route} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+                let message = format!(
+                    "{route} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
                 stream.write_all(message.as_bytes()).await.expect("request");
                 let mut raw = String::new();
                 stream.read_to_string(&mut raw).await.expect("response");
@@ -2714,6 +2718,7 @@ mod tests {
         }
 
         const ID: &str = "11111111-2222-4333-8444-555555555555";
+        const REMOVED: &str = "11111111-2222-4333-8444-555555555556";
 
         let storage = tempfile::tempdir().expect("a temporary storage folder");
         let created = std::time::SystemTime::now()
@@ -2724,7 +2729,10 @@ mod tests {
             "title": "Kept", "created": u64::try_from(created).expect("a millisecond clock") });
         std::fs::write(
             storage.path().join("youtube-jobs.json"),
-            json!({ "version": 1, "jobs": [kept] }).to_string(),
+            json!({ "version": 1, "jobs": [kept, {
+                "jobId": REMOVED, "created": kept["created"], "status": "done"
+            }] })
+            .to_string(),
         )
         .expect("write the job list");
         let env: HashMap<String, String> = [
@@ -2768,6 +2776,66 @@ mod tests {
             "the provider's job is listed while the startup is held: {jobs}"
         );
 
+        let downloads = {
+            let host = relay.0.host.lock().expect("the host slot");
+            crate::mirror::startup_hold::hold_download(host.as_deref().expect("host"))
+        };
+        let file = storage.path().join("youtube-jobs.json");
+        // Remove before any transfer can finish and consume the next injected sync fault.
+        crate::external::store::fail_next_parent_sync(&file);
+        let error = request(addr, &format!("DELETE /v1/jobs/{REMOVED}"), 503).await;
+        assert_eq!(error["code"], "JOB_DURABILITY_UNCERTAIN", "{error}");
+        assert_eq!(error["jobId"], REMOVED, "{error}");
+        assert_eq!(
+            error["error"],
+            format!("Job {REMOVED}: the change may have applied; check status before retrying.")
+        );
+        let save = "POST /v1/providers/youtube/mirror";
+        let payload = json!({
+            "artist": "An artist", "album": "A record",
+            "tracks": [{ "videoId": "abcdefghij1", "title": "Song" }]
+        });
+        crate::external::store::fail_next_parent_sync(&file);
+        let admission = send(addr, save, &payload.to_string(), 503).await;
+        let id = admission["jobId"].as_str().expect("uncertain admission id");
+        assert_eq!(admission["code"], "JOB_DURABILITY_UNCERTAIN");
+        assert_eq!(
+            admission["error"],
+            format!("Job {id}: the change may have applied; check status before retrying.")
+        );
+        let mut retry = payload;
+        retry["jobId"] = json!(id);
+        let same = send(addr, save, &retry.to_string(), 200).await;
+        assert_eq!(same["queued"], true);
+        assert_eq!(same["job"]["jobId"], id);
+        let run = "POST /v1/plugins/youtube/run";
+        let mut mismatch = retry.clone();
+        mismatch["album"] = json!("Another");
+        let conflict = send(addr, run, &mismatch.to_string(), 409).await;
+        assert_eq!(conflict["code"], "JOB_CONFLICT");
+        assert_eq!(conflict["jobId"], id);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while downloads.0.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the download starts");
+        crate::external::store::fail_next_parent_sync(&file);
+        let cancel = request(addr, &format!("DELETE /v1/jobs/{id}"), 503).await;
+        assert_eq!(cancel, admission);
+        assert_eq!(downloads.0.load(Ordering::SeqCst), 1);
+
+        let remaining = request(addr, "GET /v1/jobs", 200).await;
+        assert!(
+            remaining["jobs"]
+                .as_array()
+                .expect("jobs")
+                .iter()
+                .all(|job| job["jobId"] != REMOVED),
+            "{remaining}"
+        );
+
         release.notify_one();
         tokio::time::timeout(std::time::Duration::from_secs(30), starting)
             .await
@@ -2795,6 +2863,39 @@ mod tests {
         );
         assert_eq!(host.get_provider_job(ID).expect("listed")["status"], "done");
         drop(host);
+
+        // Reopening with one unreadable provider must not hide another provider's jobs.
+        let blocked = storage.path().join("soundcloud-jobs.json");
+        if blocked.exists() {
+            std::fs::remove_file(&blocked).expect("empty test store");
+        }
+        std::fs::create_dir(&blocked).expect("unreadable store");
+        let peer = crate::peer_commands::PeerCommands::new();
+        peer.set_api(Some(relay.0.api.clone()));
+        for complete in [false, true] {
+            if complete {
+                std::fs::remove_dir(&blocked).expect("restore store");
+                std::fs::write(&blocked, br#"{"version":1,"jobs":[]}"#).expect("empty store");
+            }
+            tokio::time::timeout(Duration::from_secs(30), relay.reopen())
+                .await
+                .expect("reopen ends")
+                .expect("reopen relay");
+            let response = request(addr, "GET /v1/jobs", 200).await;
+            assert_eq!(response["complete"], complete, "{response}");
+            let jobs = response["jobs"].as_array().expect("jobs");
+            assert!(jobs.iter().any(|j| j["jobId"] == ID), "{response}");
+            assert!(jobs.iter().all(|j| j["jobId"] != REMOVED), "{response}");
+            assert!(jobs.iter().all(|j| j["jobId"] != id), "{response}");
+            let remote = peer
+                .dispatch_control("jobs.list", Value::Null)
+                .await
+                .expect("jobs.list");
+            assert_eq!(remote, response);
+        }
+        let missing = send(addr, run, &retry.to_string(), 404).await;
+        assert_eq!(missing["code"], "JOB_NOT_FOUND");
+        assert_eq!(missing["jobId"], id);
         tokio::time::timeout(std::time::Duration::from_secs(10), relay.shutdown())
             .await
             .expect("the shutdown completes");

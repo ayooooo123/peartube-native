@@ -1,21 +1,23 @@
 # Jobs across an engine restart (app #936): port notes
 
-`JS_REF` `2a7efcb70` pairs app #919's `9bb058abb` with app #936. Its nine jobs contract files
-match #936 at `fa080be74`; its cast and Soulseek files match `9bb058abb`.
+`JS_REF` `1f3eee36b` pairs app #919's `155523e95` with app #936. Eleven jobs contract files
+match #936 at `b238cd13f`; `src/index.js` and `src/providers/soulseek.js` include both parents'
+changes. The cast files and `native.lock` match `155523e95`.
 
 ## What the port does
 
 - Each save provider (YouTube, SoundCloud, Rumble) keeps its jobs in `<storage>/<name>-jobs.json`
   through `save_jobs::JobStore`. The file has the app's format (`{ version: 1, jobs: [...] }`, each
-  entry the job's view plus its `request`), so the app and the port read each other's lists.
+  entry carrying the private `request` and `accountKey`), so the app and the port read each
+  other's lists. Neither field is in a public job response.
 - The list is written when a job's state changes, not on byte progress. At the close, the list is
   written and frozen before the running saves end: the next start finds them as they were and runs
   them again (`resume_saves`) with the same id and `created` time.
 - A save that was placing its files at the close ends `failed` with the app's reason and does not
   run again. A save whose list cannot be written just before its first file moves fails with "The job
   list could not be saved, so no file was moved." and moves nothing.
-- A change that a request makes holds only once the list is written. A new save, a Cancel or a
-  removal whose write fails is an error (503, "The job list could not be saved, so the save was not
+- A new save, a Cancel or a removal that fails before replacing the list returns an error
+  (503, "The job list could not be saved, so the save was not
   started / the job was not cancelled / the job was not removed. Try again.") and the jobs stay as
   the file has them: the job is not added, or runs on, or stays listed. `JobStore::hold` and
   `JobStore::cancel` keep the list locked from the change to its write, so no other write lands
@@ -34,14 +36,22 @@ match #936 at `fa080be74`; its cast and Soulseek files match `9bb058abb`.
   release the import folder. The scans cannot consume a resumed job's ordinary import timeout.
 - A save already importing can finish while the provider drains. Once another provider opens its
   list or the old provider stops, late import receipts cannot overwrite the next host's list.
-- `GET /v1/jobs` and the `jobs.list` peer command answer `complete`: false while no plugin host is
-  open.
+- `GET /v1/jobs` and `jobs.list` answer `complete: false` before the host opens or when any
+  provider list could not be read. They still return the available jobs. A missing file with no
+  quarantine is a valid empty list. Manual Soulseek retries queue until the initial scans finish.
+- A write rejected before replacement changes nothing. After replacement, a failed directory sync
+  reports 503 `JOB_DURABILITY_UNCERTAIN` with the job ID and keeps the visible change. A save
+  cannot place files without a confirmed import marker.
+- Repeating the same active request on the same account and provider joins it. `wait: true`
+  waits for the real result or reports `JOB_PENDING` if there is no runner. An explicit `jobId`
+  never creates a new save: an absent ID returns 404, a different request returns 409 and a
+  finished save returns its existing job (409 `JOB_FINISHED` when waiting). Without an ID,
+  repeating a finished save starts a new one.
 
 ## Deliberate differences
 
 | Area | App | Port | Why |
 | --- | --- | --- | --- |
-| `jobs.list` shape | `{ jobs, complete }`, provider jobs merged into `jobs` | `{ jobs, providerJobs, complete }` | The split shape predates #936; Android's loopback reads both lists. |
 | `/v1/jobs` row | The test holds the fake node's `syncLocalChannel` | `relay::tests` holds the startup through a `#[cfg(test)]` seam (`mirror::startup_hold`) | The relay's own node has no backfill hold. |
 
 ## Evidence
@@ -59,5 +69,9 @@ match #936 at `fa080be74`; its cast and Soulseek files match `9bb058abb`.
 - `write_stall` holds a startup scan past Soulseek's import budget and delivers a pending receipt
   after host shutdown. The next list survives. A normal drain records completion unless another
   host has successfully taken over that list.
-- `relay::tests::the_job_list_is_complete_while_the_plugin_host_starts`.
+- `relay::tests::the_job_list_is_complete_while_the_plugin_host_starts`: loopback save, Cancel
+  and removal report the uncertain job ID; the partial list and recovered list agree with the
+  `jobs.list` peer command after reopening.
+- `write_stall` covers closing before the providers stop, same-ID retries after restart,
+  account changes, waiters joining a real import, and repeated Soulseek Retry during startup.
 - `fixtures/http-reference.json`: `GET /v1/jobs` answers with `complete`.

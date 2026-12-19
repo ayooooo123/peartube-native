@@ -111,6 +111,10 @@ pub trait Node: Send + Sync + 'static {
     fn bootstrap(&self) -> Option<Value>;
     fn relay_through(&self) -> Option<Value>;
     fn peer_key(&self) -> String;
+    /// The active account used to scope duplicate saves; empty on a node without one.
+    fn account_key(&self) -> String {
+        String::new()
+    }
     fn closing(&self) -> bool;
     fn peer_connections(&self) -> Vec<Self::Connection>;
     fn on_connection(

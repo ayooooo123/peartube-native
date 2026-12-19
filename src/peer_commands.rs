@@ -273,19 +273,8 @@ impl PeerCommands {
                 acq.add(params).await.map_err(|e| e.message().to_owned())
             }
             "jobs.list" => {
-                let jobs = opts
-                    .acquirer
-                    .as_ref()
-                    .map(|a| a.list())
-                    .unwrap_or_else(|| json!([]));
-                let provider_jobs = opts.mirror.as_ref().and_then(|m| m.provider_jobs());
-                // `complete`: as `GET /v1/jobs`.
-                let complete = provider_jobs.is_some();
-                Ok(json!({
-                    "jobs": jobs,
-                    "providerJobs": provider_jobs.unwrap_or_default(),
-                    "complete": complete,
-                }))
+                let (jobs, complete) = api.jobs();
+                Ok(json!({ "jobs": jobs, "complete": complete }))
             }
             "jobs.get" => {
                 let id = str_field(&params, "id");

@@ -223,9 +223,8 @@ pub trait Mirror: Send + Sync {
         name: &'a str,
         payload: Value,
     ) -> BoxFuture<'a, Result<Value, HttpError>>;
-    /// `listProviderJobs()`; `None` while no plugin host is open (`state.mirror` unset), so the
-    /// provider job stores are not either.
-    fn provider_jobs(&self) -> Option<Vec<Value>>;
+    /// The available jobs and whether all provider job stores have opened successfully.
+    fn provider_jobs(&self) -> (Vec<Value>, bool);
     /// `getProviderJob(id)`.
     fn provider_job(&self, id: &str) -> Option<Value>;
     /// `cancelProviderJob(id)`: fails when the provider cannot keep the change.
@@ -679,9 +678,8 @@ impl<N: Node> Api<N> {
     }
 
     /// `acquirer.list()` (or the fallback list) plus the providers' jobs: `GET /v1/jobs`. With
-    /// it, whether the list holds every job store (`complete`): false while the plugin host is not
-    /// open, when a client keeps a job that the list lacks.
-    fn jobs(&self) -> (Value, bool) {
+    /// it, whether every job store is available. Clients keep missing jobs on a partial list.
+    pub(crate) fn jobs(&self) -> (Value, bool) {
         let mut jobs = match &self.options.acquirer {
             Some(acquirer) => acquirer.list(),
             None => self
@@ -691,9 +689,13 @@ impl<N: Node> Api<N> {
                 .map(|jobs| jobs())
                 .unwrap_or_else(|| Value::Array(Vec::new())),
         };
-        let provider_jobs = self.options.mirror.as_ref().and_then(|m| m.provider_jobs());
-        let complete = provider_jobs.is_some();
-        if let (Some(provider_jobs), Value::Array(jobs)) = (provider_jobs, &mut jobs) {
+        let (provider_jobs, complete) = self
+            .options
+            .mirror
+            .as_ref()
+            .map(|mirror| mirror.provider_jobs())
+            .unwrap_or_default();
+        if let Value::Array(jobs) = &mut jobs {
             jobs.extend(provider_jobs);
         }
         (jobs, complete)

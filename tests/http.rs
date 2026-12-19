@@ -938,11 +938,12 @@ impl Mirror for FakeMirror {
         })
     }
 
-    fn provider_jobs(&self) -> Option<Vec<Value>> {
-        Some(match self.library {
+    fn provider_jobs(&self) -> (Vec<Value>, bool) {
+        let jobs = match self.library {
             true => vec![provider_job("transferring")],
             false => Vec::new(),
-        })
+        };
+        (jobs, true)
     }
 
     fn provider_job(&self, id: &str) -> Option<Value> {

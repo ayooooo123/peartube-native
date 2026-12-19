@@ -282,6 +282,7 @@ pub struct Enqueue {
 pub struct MirrorError {
     pub message: String,
     pub status: Option<u16>,
+    pub job: Option<(&'static str, String)>,
 }
 
 impl MirrorError {
@@ -289,6 +290,7 @@ impl MirrorError {
         Self {
             message: message.into(),
             status: None,
+            job: None,
         }
     }
 
@@ -296,6 +298,20 @@ impl MirrorError {
         Self {
             message: message.into(),
             status: Some(status),
+            job: None,
+        }
+    }
+}
+
+impl From<MirrorError> for crate::http::HttpError {
+    fn from(error: MirrorError) -> Self {
+        let status = error.status.unwrap_or(500);
+        match error.job {
+            Some((code, id)) => {
+                let body = json!({ "error": error.message, "code": code, "jobId": id });
+                Self::with_body(status, error.message, body)
+            }
+            None => Self::new(status, error.message),
         }
     }
 }
@@ -350,13 +366,18 @@ pub trait MirrorProvider<N: Node>: Send + Sync {
     fn get_job(&self, job_id: &str) -> Option<Value>;
     /// Fails when the change cannot be kept (the job list cannot be written): nothing changed.
     fn cancel_job(&self, job_id: &str) -> Result<Option<Value>, MirrorError>;
-    fn retry_job(&self, _job_id: &str, _ctx: &Ctx<N>) -> Option<Value> {
+    fn retry_job(&self, _job_id: &str, _ctx: &Ctx<N>, _ready: &AtomicBool) -> Option<Value> {
         None
     }
     fn wake_jobs(&self, _ctx: &Ctx<N>) -> usize {
         0
     }
     fn resume_persisted(&self, _ctx: &Ctx<N>) {}
+    fn jobs_loaded(&self) -> bool {
+        true
+    }
+    /// Preserve resumable work before the host's close signal can interrupt a folder wait.
+    fn freeze_jobs(&self) {}
     /// A result's picture, served by the relay (`thumbnail(id)`). A provider without pictures has
     /// none.
     fn thumbnail<'a>(
@@ -1374,6 +1395,7 @@ fn provider_error(error: SoulseekError) -> MirrorError {
     MirrorError {
         message: error.message,
         status: error.status,
+        job: None,
     }
 }
 
@@ -1454,9 +1476,14 @@ where
         Ok(self.provider.cancel_job(job_id))
     }
 
-    fn retry_job(&self, job_id: &str, ctx: &Ctx<N>) -> Option<Value> {
+    fn jobs_loaded(&self) -> bool {
+        self.provider.jobs_loaded()
+    }
+
+    fn retry_job(&self, job_id: &str, ctx: &Ctx<N>, ready: &AtomicBool) -> Option<Value> {
         let host = place_and_scan(&self.watch, ctx, &self.staging_root);
-        self.provider.retry_job(job_id, Some(host))
+        self.provider
+            .retry_job_when(job_id, Some(host), || ready.load(Ordering::SeqCst))
     }
 
     fn wake_jobs(&self, ctx: &Ctx<N>) -> usize {
@@ -1483,6 +1510,7 @@ fn youtube_error(error: youtube::YoutubeError) -> MirrorError {
     MirrorError {
         message: error.message,
         status: error.status,
+        job: error.job,
     }
 }
 
@@ -1529,6 +1557,14 @@ impl<N: Node + 'static> MirrorProvider<N> for YoutubePlugin
 where
     N::Error: From<AcquireError>,
 {
+    fn jobs_loaded(&self) -> bool {
+        self.provider.jobs_loaded()
+    }
+
+    fn freeze_jobs(&self) {
+        self.provider.freeze_jobs();
+    }
+
     fn search<'a>(&'a self, payload: Value, _ctx: &'a Ctx<N>) -> ProviderFuture<'a> {
         Box::pin(async move { self.provider.search(&payload).await.map_err(youtube_error) })
     }
@@ -1623,6 +1659,14 @@ impl<N: Node + 'static> MirrorProvider<N> for SoundcloudPlugin
 where
     N::Error: From<AcquireError>,
 {
+    fn jobs_loaded(&self) -> bool {
+        self.provider.jobs_loaded()
+    }
+
+    fn freeze_jobs(&self) {
+        self.provider.freeze_jobs();
+    }
+
     fn search<'a>(&'a self, payload: Value, _ctx: &'a Ctx<N>) -> ProviderFuture<'a> {
         Box::pin(async move { self.provider.search(&payload).await.map_err(youtube_error) })
     }
@@ -1716,6 +1760,14 @@ impl<N: Node + 'static> MirrorProvider<N> for RumblePlugin
 where
     N::Error: From<AcquireError>,
 {
+    fn jobs_loaded(&self) -> bool {
+        self.provider.jobs_loaded()
+    }
+
+    fn freeze_jobs(&self) {
+        self.provider.freeze_jobs();
+    }
+
     fn search<'a>(&'a self, payload: Value, _ctx: &'a Ctx<N>) -> ProviderFuture<'a> {
         Box::pin(async move { self.provider.search(&payload).await.map_err(youtube_error) })
     }
@@ -1878,7 +1930,12 @@ where
                 opts.now_ms.clone(),
             )
         });
+        let account_key = {
+            let node = node.clone();
+            Arc::new(move || node.account_key())
+        };
         let youtube = youtube::Provider::new(youtube::Options {
+            account_key: account_key.clone(),
             staging_root: Some(staging_root.clone()),
             staging_label: staging_label.to_owned(),
             fetch: Some(opts.youtube.fetch.clone()),
@@ -1891,6 +1948,7 @@ where
             )
         });
         let soundcloud = soundcloud::Provider::new(soundcloud::Options {
+            account_key: account_key.clone(),
             staging_root: Some(staging_root.clone()),
             staging_label: staging_label.to_owned(),
             onchange: opts.onchange.clone(),
@@ -1903,6 +1961,7 @@ where
             )
         });
         let rumble = rumble::Provider::new(rumble::Options {
+            account_key,
             staging_root: Some(staging_root.clone()),
             staging_label: staging_label.to_owned(),
             onchange: opts.onchange.clone(),
@@ -2331,7 +2390,6 @@ where
     /// an import must receive its stop even if the importer's stop is still pending.
     /// Each call runs the stops again. The first call that finishes releases the traffic gate.
     pub async fn close(&self) {
-        self.closed.store(true, Ordering::SeqCst);
         if let Some(handle) = self.poll_task.lock().expect("poll task").take() {
             handle.abort();
         }
@@ -2342,6 +2400,10 @@ where
             .iter()
             .map(|(_, plugin)| plugin.clone())
             .collect();
+        for provider in plugins.iter().filter_map(|plugin| plugin.provider()) {
+            provider.freeze_jobs();
+        }
+        self.closed.store(true, Ordering::SeqCst);
         futures_util::future::join_all(plugins.iter().map(|plugin| plugin.stop())).await;
         let traffic = self.stop_traffic.lock().expect("traffic gate").take();
         if let Some(stop) = traffic {
@@ -2383,6 +2445,18 @@ where
     pub async fn provider_thumb(&self, name: &str, id: &str) -> Option<youtube::Picture> {
         let plugin = self.plugin(name)?;
         plugin.provider()?.thumbnail(id).await
+    }
+
+    /// Return the usable parts even if one of the files could not be opened.
+    pub fn provider_jobs(&self) -> (Vec<Value>, bool) {
+        let plugins = self.plugins.lock().expect("mirror plugins").clone();
+        let mut jobs = Vec::new();
+        let mut complete = true;
+        for provider in plugins.iter().filter_map(|(_, plugin)| plugin.provider()) {
+            complete &= provider.jobs_loaded();
+            jobs.extend(provider.list_jobs());
+        }
+        (jobs, complete)
     }
 
     /// `listProviderJobs()`: every provider's mirrors, for `/v1/jobs`.
@@ -2431,7 +2505,7 @@ where
         plugins
             .iter()
             .filter_map(|(_, plugin)| plugin.provider())
-            .find_map(|provider| provider.retry_job(job_id, &self.ctx))
+            .find_map(|provider| provider.retry_job(job_id, &self.ctx, &self.startup_scans_done))
     }
 
     /// `wakeProviderJobs()`: interrupts retry backoff and resumes transient-failed durable jobs.
@@ -2602,7 +2676,7 @@ pub(crate) mod startup_hold {
 
     static HOLDS: Mutex<Vec<(String, Arc<Notify>)>> = Mutex::new(Vec::new());
 
-    /// Holds the startups on `storage` until the returned notify is notified once.
+    /// Holds the next startup on `storage` until the returned notify is notified once.
     pub(crate) fn hold(storage: &str) -> Arc<Notify> {
         let release = Arc::new(Notify::new());
         HOLDS
@@ -2612,13 +2686,58 @@ pub(crate) mod startup_hold {
         release
     }
 
+    pub(crate) struct HeldDownload(pub std::sync::atomic::AtomicUsize);
+
+    impl super::youtube::Backend for HeldDownload {
+        fn info(&self, _: &str, _: f64) -> super::youtube::BackendFuture<serde_json::Value> {
+            unreachable!()
+        }
+
+        fn download(
+            &self,
+            _: &str,
+            _: &std::path::Path,
+            controller: crate::identify::Controller,
+            _: super::youtube::ProgressFn,
+        ) -> super::youtube::BackendFuture<std::path::PathBuf> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async move {
+                controller.aborted().await;
+                Err(super::youtube::BackendError {
+                    message: "aborted".to_owned(),
+                    status: None,
+                })
+            })
+        }
+    }
+
+    /// Keep a real HTTP save in flight without invoking a downloader or contacting a provider.
+    pub(crate) fn hold_download<N: super::Node + 'static>(
+        host: &super::MirrorHost<N>,
+    ) -> Arc<HeldDownload>
+    where
+        N::Error: From<super::AcquireError>,
+    {
+        let downloads = Arc::new(HeldDownload(Default::default()));
+        host.register(Arc::new(super::YoutubePlugin {
+            provider: super::youtube::Provider::new(super::youtube::Options::new(
+                host.storage.clone(),
+                Some(downloads.clone()),
+                Arc::new(super::OsRandom),
+                host.watch_state.now_ms.clone(),
+            )),
+            watch: host.watch_state.clone(),
+            staging_root: host.watch_state.staging_dir.clone(),
+        }));
+        downloads
+    }
+
     pub(super) async fn wait(storage: &str) {
-        let held = HOLDS
-            .lock()
-            .expect("startup holds")
-            .iter()
-            .find(|(held, _)| held == storage)
-            .map(|(_, release)| release.clone());
+        let held = {
+            let mut holds = HOLDS.lock().expect("startup holds");
+            let index = holds.iter().position(|(held, _)| held == storage);
+            index.map(|i| holds.swap_remove(i).1)
+        };
         if let Some(release) = held {
             release.notified().await;
         }

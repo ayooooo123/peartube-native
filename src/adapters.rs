@@ -137,10 +137,6 @@ impl http::Acquirer for PeerAcquirer {
 
 struct PeerMirror(Arc<MirrorHost<CoreNode>>);
 
-fn mirror_err(error: crate::mirror::MirrorError) -> HttpError {
-    HttpError::new(error.status.unwrap_or(500), error.message)
-}
-
 impl http::Mirror for PeerMirror {
     fn list(&self) -> Value {
         Value::Array(self.0.list())
@@ -151,7 +147,7 @@ impl http::Mirror for PeerMirror {
         plugin: &'a str,
         payload: Value,
     ) -> BoxFuture<'a, Result<Value, HttpError>> {
-        Box::pin(async move { self.0.run(plugin, payload).await.map_err(mirror_err) })
+        Box::pin(async move { self.0.run(plugin, payload).await.map_err(HttpError::from) })
     }
 
     fn source_search(self: Arc<Self>) -> Result<Arc<dyn http::SourceSearch>, HttpError> {
@@ -170,12 +166,12 @@ impl http::Mirror for PeerMirror {
                 http::ProviderCall::Browse => self.0.browse_provider(name, payload).await,
                 http::ProviderCall::Mirror => self.0.mirror_provider(name, payload).await,
             }
-            .map_err(mirror_err)
+            .map_err(HttpError::from)
         })
     }
 
-    fn provider_jobs(&self) -> Option<Vec<Value>> {
-        Some(self.0.list_provider_jobs())
+    fn provider_jobs(&self) -> (Vec<Value>, bool) {
+        self.0.provider_jobs()
     }
 
     fn provider_job(&self, id: &str) -> Option<Value> {
@@ -183,7 +179,7 @@ impl http::Mirror for PeerMirror {
     }
 
     fn cancel_provider_job(&self, id: &str) -> Result<Option<Value>, HttpError> {
-        self.0.cancel_provider_job(id).map_err(mirror_err)
+        self.0.cancel_provider_job(id).map_err(HttpError::from)
     }
 
     fn retry_provider_job(&self, id: &str) -> Option<Value> {

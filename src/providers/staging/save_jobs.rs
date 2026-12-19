@@ -7,19 +7,21 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, Weak};
 
-use futures_util::future::BoxFuture;
+use futures_util::FutureExt;
+use futures_util::future::{BoxFuture, Shared};
 use serde_json::{Map, Value, json};
 
 use super::{ALBUM_PIN, PlaceError, Scan, free_paths, note_mirrored, pinned_release, placed_here};
 use crate::app_settings::{js_string, js_truthy};
-use crate::external::store::{load_json_state, write_json_state};
+use crate::external::store::{Replacement, load_json_state, replace_json_state};
 use crate::identify::Controller;
 use crate::protocol::truncate_utf16;
+use crate::providers::youtube::YoutubeError;
 
 /// Above this many jobs, the oldest finished jobs go first…
-pub(crate) const JOBS_MOST: usize = 48;
+const JOBS_MOST: usize = 48;
 /// …down to this many.
-pub(crate) const JOBS_KEPT: usize = 32;
+const JOBS_KEPT: usize = 32;
 
 /// What a file that the import did not reach shows (it stopped at a close, or another write of
 /// that path still runs).
@@ -42,13 +44,21 @@ const PLACED_UNSAVED: &str = "The files were placed, but the job list could not 
 const RUNS_AGAIN: &str =
     "The job list could not record this, so the next start runs the save again.";
 
+type Reply = Result<Value, YoutubeError>;
+type Waiters = Mutex<Option<Vec<tokio::sync::oneshot::Sender<Reply>>>>;
+type Turn = Shared<BoxFuture<'static, ()>>;
+
 /// One save, as `/v1/jobs` lists it.
 pub(crate) struct Job {
     pub id: String,
+    /// Stored for reconciliation, never exposed in a job response.
+    pub account_key: String,
     /// The provider's name (`plugin` and `source`).
     pub plugin: &'static str,
     /// Aborting it ends the running download; the save then ends as cancelled.
     pub controller: Controller,
+    /// Only active runners accept waiters. An unclaimed restart job has no result to join.
+    pub waiters: Waiters,
     pub record: Mutex<JobRecord>,
 }
 
@@ -94,6 +104,10 @@ impl Job {
 
     /// `publicJob`: `idleMs` is how long a waiting or transferring job has gone without a new byte.
     pub fn view(&self, now: u64) -> Map<String, Value> {
+        self.fields(now, false)
+    }
+
+    fn fields(&self, now: u64, persisted: bool) -> Map<String, Value> {
         let record = self.record();
         let mut out = Map::new();
         out.insert("jobId".into(), json!(self.id));
@@ -114,13 +128,19 @@ impl Job {
         out.insert("file".into(), json!(record.file));
         out.insert("fileIndex".into(), json!(record.file_index));
         out.insert("fileCount".into(), json!(record.file_count));
-        out.insert("speed".into(), json!(record.speed));
+        if !persisted {
+            out.insert("speed".into(), json!(record.speed));
+        }
         out.insert("bytes".into(), json!(record.bytes));
         out.insert("total".into(), json!(record.total));
         out.insert("error".into(), json!(record.error));
         out.insert("skipped".into(), json!(record.skipped));
         if record.note_key == NoteKey::Initial {
             out.insert("note".into(), json!(record.note));
+        }
+        // `enqueue` adds the private account key before the import adds size and hashes.
+        if persisted {
+            out.insert("accountKey".into(), json!(self.account_key));
         }
         if let Some((size, sha256s)) = &record.done {
             out.insert("size".into(), json!(size));
@@ -129,9 +149,11 @@ impl Job {
         if record.note_key == NoteKey::Readded {
             out.insert("note".into(), json!(record.note));
         }
-        let idle = matches!(record.status, "queued" | "transferring")
-            .then(|| now.saturating_sub(record.progress_at));
-        out.insert("idleMs".into(), json!(idle));
+        if !persisted {
+            let idle = matches!(record.status, "queued" | "transferring")
+                .then(|| now.saturating_sub(record.progress_at));
+            out.insert("idleMs".into(), json!(idle));
+        }
         out
     }
 }
@@ -579,6 +601,7 @@ pub(crate) struct JobStore {
     /// `None` without a storage folder: nothing is kept.
     file: Option<PathBuf>,
     name: &'static str,
+    pub loaded: bool,
     kept: Arc<Mutex<Kept>>,
 }
 
@@ -586,6 +609,8 @@ pub(crate) struct JobStore {
 struct Kept {
     /// The save chain drained, or a new provider successfully opened this list.
     retired: bool,
+    /// The last replacement is visible, but its parent directory did not sync.
+    uncertain: bool,
     /// The request each job was made with, by job id: what a restart runs again.
     requests: HashMap<String, Value>,
     /// Jobs that a restart brought back queued, waiting to run again.
@@ -619,9 +644,10 @@ impl JobStore {
     pub fn open(storage: &str, name: &'static str, now: u64) -> (Self, Vec<Arc<Job>>) {
         let file = (!storage.is_empty())
             .then(|| super::resolve(Path::new(storage)).join(format!("{name}-jobs.json")));
-        let store = Self {
+        let mut store = Self {
             file,
             name,
+            loaded: true,
             kept: Arc::default(),
         };
         let Some(file) = &store.file else {
@@ -650,6 +676,7 @@ impl JobStore {
             if let Some(old) = &mut old {
                 old.revalidate = true;
             }
+            store.loaded = false;
             store.retire();
         }
         (store, jobs)
@@ -706,6 +733,14 @@ impl JobStore {
         }
         let opened = self.write(&mut kept, &jobs, now);
         (jobs, opened)
+    }
+
+    pub fn confirmed(&self, job: &Job, receipt: Value) -> Reply {
+        if self.kept().uncertain {
+            Err(YoutubeError::uncertain(&job.id))
+        } else {
+            Ok(receipt)
+        }
     }
 
     /// The chain has drained. A late import receipt can still update the old in-memory view,
@@ -775,7 +810,7 @@ impl JobStore {
             record.phase = "importing";
         }
         let jobs = jobs();
-        match self.write(&mut kept, &jobs, now) {
+        match self.write(&mut kept, &jobs, now) && !kept.uncertain {
             true => Ok(()),
             false => Err(PlaceError {
                 message: LIST_NOT_SAVED.to_owned(),
@@ -801,6 +836,14 @@ impl JobStore {
             .map(|job| (job.id.clone(), entry_of(job, &kept.requests, now)))
             .collect();
         kept.frozen = Some(frozen);
+        // Mark every waiter stopped before the watcher can observe host shutdown. The
+        // record then ends cancelled, but the file retains the pre-shutdown snapshot.
+        for job in &jobs {
+            let record = job.record();
+            if cancellable(record.status, record.phase) {
+                job.controller.abort();
+            }
+        }
     }
 
     /// The jobs that a restart brought back queued, each with its request, once: the provider runs
@@ -819,10 +862,9 @@ impl JobStore {
 
     /// `cancelJob`: cancels a save that has placed nothing yet, removes one that is over from the
     /// list, and leaves alone one whose own import has started. `jobs` answers the provider's jobs
-    /// and `remove` takes the job out of them. A Cancel or a removal holds only once the list is
-    /// written, and never while the engine closes: then the job stays as the file has it (and runs
-    /// on), and this answers the error the request fails with (503). `None` for a job the provider
-    /// does not have.
+    /// and `remove` takes the job out of them. Until replacement, a failure leaves the job alone.
+    /// After replacement, even a sync failure must apply the visible change and report uncertainty.
+    /// `None` for a job the provider does not have.
     pub fn cancel(
         &self,
         job_id: &str,
@@ -852,16 +894,21 @@ impl JobStore {
         if !self.write(&mut kept, &jobs, now) {
             return Err(unsaved(what));
         }
-        if cancel {
+        let action = if cancel {
             job.controller.abort();
             let mut record = job.record();
             (record.status, record.phase) = ("cancelled", "cancelled");
-            drop(record);
-            Ok(Some((job, Cancel::Cancelled)))
+            Cancel::Cancelled
         } else {
             remove();
-            Ok(Some((job, Cancel::Removed)))
-        }
+            Cancel::Removed
+        };
+        let outcome = if kept.uncertain {
+            Cancel::Uncertain
+        } else {
+            action
+        };
+        Ok(Some((job, outcome)))
     }
 
     fn write(&self, kept: &mut Kept, jobs: &[Arc<Job>], now: u64) -> bool {
@@ -900,7 +947,7 @@ impl JobStore {
                     .expect("writing to a String cannot fail");
             }
         }
-        if kept.written.as_deref() == Some(state.as_str()) {
+        if !kept.uncertain && kept.written.as_deref() == Some(state.as_str()) {
             return true;
         }
         if kept.revalidate {
@@ -923,8 +970,18 @@ impl JobStore {
             .to_string()
             .into_bytes();
         bytes.push(b'\n');
-        match write_json_state(file, &bytes) {
-            Ok(()) => {
+        match replace_json_state(file, &bytes, Some(0o600)) {
+            Ok(replacement) => {
+                kept.uncertain = match replacement {
+                    Replacement::Durable => false,
+                    Replacement::Unsynced(error) => {
+                        eprintln!(
+                            "{}: could not sync the job list directory: {error}",
+                            self.name
+                        );
+                        true
+                    }
+                };
                 kept.written = Some(state);
                 kept.written_bytes = bytes;
                 kept.disk = list
@@ -958,6 +1015,8 @@ pub(crate) enum Cancel {
     Removed,
     /// Its own import has started: it runs on.
     Left,
+    /// Cancel or removal is visible, but persistence across a crash is not certain.
+    Uncertain,
 }
 
 /// The list held for a request's change ([`JobStore::hold`]).
@@ -966,42 +1025,172 @@ pub(crate) struct HeldList<'a> {
     kept: MutexGuard<'a, Kept>,
 }
 
+pub(crate) enum Admission {
+    Existing(Value),
+    Waiting(tokio::sync::oneshot::Receiver<Reply>),
+    Start {
+        before: Turn,
+        over: tokio::sync::oneshot::Sender<()>,
+        uncertain: bool,
+    },
+}
+
+impl Admission {
+    /// A retry that waits joins the actual result, not a queued acknowledgement.
+    fn retry(job: &Job, wait: bool, now: u64) -> Result<Self, YoutubeError> {
+        let active = matches!(job.status(), "queued" | "transferring" | "announcing");
+        if !wait {
+            return Ok(Self::Existing(
+                json!({ "queued": active, "job": job.view(now) }),
+            ));
+        }
+        let mut waiters = job.waiters.lock().expect("save waiters");
+        let Some(waiters) = waiters.as_mut() else {
+            return Err(YoutubeError::job(
+                409,
+                if active {
+                    "JOB_PENDING"
+                } else {
+                    "JOB_FINISHED"
+                },
+                &job.id,
+                "check the job list for its status",
+            ));
+        };
+        let (send, receive) = tokio::sync::oneshot::channel();
+        waiters.push(send);
+        Ok(Self::Waiting(receive))
+    }
+
+    pub async fn run(
+        self,
+        job: &Arc<Job>,
+        wait: bool,
+        now: u64,
+        notify: impl FnOnce(),
+        save: impl Future<Output = Reply> + Send + 'static,
+    ) -> Reply {
+        let (before, over, uncertain) = match self {
+            Self::Existing(reply) => return Ok(reply),
+            Self::Waiting(receiver) => {
+                return receiver
+                    .await
+                    .map_err(|error| YoutubeError::plain(error.to_string()))?;
+            }
+            Self::Start {
+                before,
+                over,
+                uncertain,
+            } => (before, over, uncertain),
+        };
+        notify();
+        // Detach the download from the caller: losing the response must never stop the save.
+        let running = job.clone();
+        let task = tokio::spawn(async move {
+            let _over = over;
+            before.await;
+            let result = save.await;
+            if let Some(waiters) = running.waiters.lock().expect("save waiters").take() {
+                for waiter in waiters {
+                    let _ = waiter.send(result.clone());
+                }
+            }
+            result
+        });
+        if wait {
+            return task
+                .await
+                .map_err(|error| YoutubeError::plain(error.to_string()))?;
+        }
+        if uncertain {
+            return Err(YoutubeError::uncertain(&job.id));
+        }
+        Ok(json!({ "queued": true, "job": job.view(now) }))
+    }
+}
+
 impl HeldList<'_> {
-    /// Replace only the exact queued job selected for replay. A Cancel, removal or competing
-    /// replacement may have won the list lock while the provider validated the request.
+    /// Install the runner in the same list transaction as the file replacement. A request
+    /// matching an existing active job never gets a second turn on the download chain.
     pub fn admit(
         &mut self,
-        jobs: &mut Vec<Arc<Job>>,
+        mut jobs: Vec<Arc<Job>>,
         job: &Arc<Job>,
         resumed: Option<&Arc<Job>>,
-        request: &Value,
+        payload: &Value,
         now: u64,
-    ) -> Result<(), String> {
-        closing(&self.kept, NOT_STARTED)?;
+        install: impl FnOnce(Vec<Arc<Job>>, Turn) -> Turn,
+    ) -> Result<Admission, YoutubeError> {
+        closing(&self.kept, NOT_STARTED).map_err(|message| YoutubeError::status(503, message))?;
+        let mut request = payload.clone();
+        if let Value::Object(fields) = &mut request {
+            fields.shift_remove("wait");
+            fields.shift_remove("jobId");
+        }
         if let Some(original) = resumed {
             let Some(slot) = jobs.iter_mut().find(|other| Arc::ptr_eq(other, original)) else {
-                return Err("Cancelled".to_owned());
+                return Err(YoutubeError::cancelled());
             };
             if original.status() != "queued" || original.controller.is_aborted() {
-                return Err("Cancelled".to_owned());
+                return Err(YoutubeError::cancelled());
             }
             *slot = job.clone();
         } else {
+            let wait = payload["wait"] == true;
+            if let Some(id) = payload["jobId"].as_str().filter(|id| !id.is_empty()) {
+                let Some(existing) = jobs
+                    .iter()
+                    .find(|other| other.id == id && other.account_key == job.account_key)
+                else {
+                    return Err(YoutubeError::job(404, "JOB_NOT_FOUND", id, "not found"));
+                };
+                if self.kept.requests.get(id) != Some(&request) {
+                    return Err(YoutubeError::job(
+                        409,
+                        "JOB_CONFLICT",
+                        id,
+                        "the request does not match",
+                    ));
+                }
+                return Admission::retry(existing, wait, now);
+            }
+            if let Some(active) = jobs.iter().find(|other| {
+                other.account_key == job.account_key
+                    && matches!(other.status(), "queued" | "transferring" | "announcing")
+                    && self.kept.requests.get(&other.id) == Some(&request)
+            }) {
+                return Admission::retry(active, wait, now);
+            }
+            if jobs.len() > JOBS_MOST {
+                let mut left = jobs.len();
+                jobs.retain(|other| {
+                    let trim = left > JOBS_KEPT
+                        && matches!(other.status(), "done" | "failed" | "cancelled");
+                    if trim {
+                        left -= 1;
+                    }
+                    !trim
+                });
+            }
             jobs.push(job.clone());
         }
-        let mut request = request.clone();
-        if let Value::Object(fields) = &mut request {
-            fields.shift_remove("wait");
-        }
         let before = self.kept.requests.insert(job.id.clone(), request);
-        if self.store.write(&mut self.kept, jobs, now) {
-            return Ok(());
+        if !self.store.write(&mut self.kept, &jobs, now) {
+            match before {
+                Some(request) => self.kept.requests.insert(job.id.clone(), request),
+                None => self.kept.requests.remove(&job.id),
+            };
+            return Err(YoutubeError::status(503, unsaved(NOT_STARTED)));
         }
-        match before {
-            Some(request) => self.kept.requests.insert(job.id.clone(), request),
-            None => self.kept.requests.remove(&job.id),
+        let (over, done) = tokio::sync::oneshot::channel();
+        let turn = async move {
+            let _ = done.await;
         };
-        Err(unsaved(NOT_STARTED))
+        Ok(Admission::Start {
+            before: install(jobs, turn.boxed().shared()),
+            over,
+            uncertain: self.kept.uncertain,
+        })
     }
 }
 
@@ -1053,10 +1242,7 @@ fn settle_unsaved(job: &Job, disk: Option<(&'static str, &'static str)>) {
 /// A job as the list on disk keeps it: as `/v1/jobs` lists it, without its speed and idle time, with
 /// the request it was made with (`entryOf`).
 fn entry_of(job: &Job, requests: &HashMap<String, Value>, now: u64) -> Value {
-    let mut entry = job.view(now);
-    // `shift_remove` keeps the order of the keys: the list is JSON text, as the app writes it.
-    entry.shift_remove("speed");
-    entry.shift_remove("idleMs");
+    let mut entry = job.fields(now, true);
     entry.insert(
         "request".into(),
         requests.get(&job.id).cloned().unwrap_or(Value::Null),
@@ -1142,8 +1328,14 @@ fn restore(
     };
     let job = Job {
         id: id.to_owned(),
+        account_key: entry
+            .get("accountKey")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
         plugin,
         controller: Controller::new(),
+        waiters: Mutex::new(None),
         record: Mutex::new(record),
     };
     Some((job, restored))
@@ -1167,6 +1359,91 @@ mod tests {
     use super::*;
     use std::time::Duration;
     use tokio::time::timeout;
+
+    use crate::external::store::fail_next_parent_sync;
+    use crate::providers::youtube;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use crate::mirror::startup_hold::HeldDownload;
+
+    #[tokio::test]
+    async fn a_job_list_sync_failure_after_rename_preserves_the_visible_change() {
+        let dir = tempfile::tempdir().expect("storage");
+        let file = dir.path().join("youtube-jobs.json");
+        let downloads = Arc::new(HeldDownload(AtomicUsize::new(0)));
+        let open = || {
+            youtube::Provider::new(youtube::Options::new(
+                dir.path().to_string_lossy(),
+                Some(downloads.clone()),
+                Arc::new(crate::acquire::OsRandom),
+                Arc::new(|| 10),
+            ))
+        };
+        let payload = json!({
+            "artist": "An artist", "album": "A record",
+            "tracks": [{ "videoId": "abcdefghij1", "title": "Song" }]
+        });
+        let first = open();
+        fail_next_parent_sync(&file);
+        let error = first.mirror(&payload, None).await.expect_err("uncertain");
+        assert_eq!(error.status, Some(503));
+        let listed = first.list_jobs();
+        assert_eq!(listed.len(), 1, "the renamed job remains visible");
+        let id = listed[0]["jobId"].as_str().expect("id");
+        assert_eq!(error.job, Some(("JOB_DURABILITY_UNCERTAIN", id.to_owned())));
+        assert!(error.message.contains(id), "{}", error.message);
+        let retry = first.mirror(&payload, None).await.expect("same job");
+        assert_eq!(retry["job"]["jobId"], id);
+        first.stop().await;
+        assert_eq!(downloads.0.load(Ordering::SeqCst), 0);
+
+        let next = open();
+        let mut explicit = payload;
+        explicit["jobId"] = json!(id);
+        let retry = next.mirror(&explicit, None).await.expect("restored job");
+        assert_eq!(retry["job"]["jobId"], id);
+        explicit["wait"] = json!(true);
+        let pending = next.mirror(&explicit, None).await.expect_err("not running");
+        assert_eq!(pending.status, Some(409));
+        assert_eq!(pending.job, Some(("JOB_PENDING", id.to_owned())));
+        next.resume_persisted(None);
+        timeout(Duration::from_secs(5), async {
+            while downloads.0.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the one resumed download");
+        fail_next_parent_sync(&file);
+        let error = next.cancel_job(id).expect_err("uncertain Cancel");
+        assert_eq!(error.status, Some(503));
+        assert_eq!(error.job, Some(("JOB_DURABILITY_UNCERTAIN", id.to_owned())));
+        assert!(error.message.contains(id));
+        assert_eq!(next.get_job(id).expect("cancelled")["status"], "cancelled");
+        next.stop().await;
+        assert_eq!(downloads.0.load(Ordering::SeqCst), 1);
+        assert!(open().list_jobs().is_empty(), "the Cancel reached the file");
+    }
+
+    #[test]
+    fn a_job_list_sync_failure_before_placement_permits_no_move() {
+        let dir = tempfile::tempdir().expect("storage");
+        let file = dir.path().join("youtube-jobs.json");
+        let (store, _) = JobStore::open(&dir.path().to_string_lossy(), "youtube", 1);
+        let entry = json!({"jobId": "waiting", "status": "queued"});
+        let (job, _) =
+            restore(entry.as_object().expect("entry"), "youtube", true, 1).expect("queued");
+        let job = Arc::new(job);
+        {
+            let mut record = job.record();
+            (record.status, record.phase) = ("announcing", "waiting");
+        }
+        assert!(store.save(|| vec![job.clone()], 1));
+        fail_next_parent_sync(&file);
+        assert!(store.before_placing(&job, || vec![job.clone()], 2).is_err());
+        let (_, reopened) = JobStore::open(&dir.path().to_string_lossy(), "youtube", 3);
+        assert_eq!(reopened[0].status(), "failed");
+    }
 
     #[tokio::test]
     async fn a_delayed_cancel_write_decides_whether_a_waiting_import_can_place() {
