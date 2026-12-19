@@ -2589,14 +2589,26 @@ where
                 let mut cores = lock(&self.inner.cores);
                 cores.next_seq += 1;
                 let seq = cores.next_seq;
-                cores.map.insert(
-                    *key,
-                    CoreEntry {
-                        session: session.clone(),
-                        seq,
-                    },
-                );
-                session
+                // Another request opened this core while this one awaited its open: share that session, and close
+                // this one now. Eviction closes only the session in the map, so a second one would stay open.
+                if let Some(entry) = cores.map.get_mut(key) {
+                    entry.seq = seq;
+                    let winner = entry.session.clone();
+                    drop(cores);
+                    if !Arc::ptr_eq(&winner, &session) {
+                        session.close();
+                    }
+                    winner
+                } else {
+                    cores.map.insert(
+                        *key,
+                        CoreEntry {
+                            session: session.clone(),
+                            seq,
+                        },
+                    );
+                    session
+                }
             }
         };
         self.ensure_block_counter(&session).await;

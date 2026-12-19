@@ -2171,6 +2171,38 @@ async fn a_reopened_blob_core_counts_its_downloads() {
 }
 
 #[tokio::test]
+async fn concurrent_reopens_share_one_session_that_eviction_closes() {
+    let h = harness([0x86; 32], [0x87; 32], 1).await;
+    let key = [0x88; 32];
+    let first = h.blobs.blob_core(&key).await.expect("core");
+    for n in 0..24u8 {
+        h.blobs.blob_core(&[n; 32]).await.expect("other core");
+    }
+    assert!(first.is_closed(), "the core was evicted");
+    drop(first);
+
+    // Two range requests reopen the evicted core at once.
+    let (a, b) = tokio::join!(h.blobs.blob_core(&key), h.blobs.blob_core(&key));
+    let (a, b) = (a.expect("reopen a"), b.expect("reopen b"));
+    assert!(Arc::ptr_eq(&a, &b), "both reopens share one session");
+
+    for n in 24..48u8 {
+        h.blobs.blob_core(&[n; 32]).await.expect("other core");
+    }
+    assert!(a.is_closed(), "eviction closed the shared session");
+    let held = Arc::downgrade(&a);
+    drop((a, b));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while held.upgrade().is_some() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "a listener still holds the evicted session"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+#[tokio::test]
 async fn a_core_closed_before_its_counter_listens_is_released() {
     let h = harness([0x83; 32], [0x84; 32], 1).await;
     let key = [0x85; 32];
