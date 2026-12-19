@@ -1,7 +1,7 @@
 # Jobs across an engine restart (app #936): port notes
 
-`JS_REF` `e9f2a382e` is app #919's `b516a03d2` (the app commit of this branch's base) merged with
-app #936's head `1a7e66779`. The nine app files that #936 changes are the same at both.
+`JS_REF` `631377a15` pairs app #919's `1bec41660` with app #936. Its nine jobs contract files
+match #936 at `98c65d344`; its cast and Soulseek files match `1bec41660`.
 
 ## What the port does
 
@@ -51,6 +51,7 @@ app #936's head `1a7e66779`. The nine app files that #936 changes are the same a
 - `tests/acquire_mirror.rs` (`write_stall`), app #936 r2: a Cancel whose write fails (one row per
   save provider; the restart runs the job again, a written Cancel ends it for good), a removal and a
   new save whose write fails, a failed save and a done save whose end cannot be written, each
-  checked against the next start; a Cancel during the close (one row per save provider).
+  checked against the next start. For every save provider, a Cancel during the close leaves both
+  saves to finish after restart; a frozen list refuses a new save and keeps a finished one.
 - `relay::tests::the_job_list_is_complete_while_the_plugin_host_starts`.
 - `fixtures/http-reference.json`: `GET /v1/jobs` answers with `complete`.
