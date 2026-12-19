@@ -2,10 +2,7 @@
 //! magnet records across PearTube peers without querying external indexers from every client.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::fs::{self, OpenOptions};
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -19,6 +16,7 @@ use crate::control_channel::{
 };
 use crate::control_protocol::{Body, MAX_UINT};
 use crate::external::release_parser::{build_magnet, extract_info_hash, parse_release};
+use crate::external::store::{load_json_state, write_json_state};
 use crate::node::network::ConnectionHandle;
 use crate::private_overlay::diversity_bucket_for_address;
 use crate::protocol::hex_encode;
@@ -67,8 +65,6 @@ const SERVE_CHANNELS: usize = 64;
 const WINDOW: Duration = Duration::from_secs(10);
 const PER_CHANNEL: usize = 4;
 const PER_NODE: usize = 20;
-
-static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -167,6 +163,7 @@ pub struct PublishStats {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct StoredIndex {
+    #[serde(default)]
     version: u32,
     records: Vec<MagnetRecord>,
 }
@@ -660,39 +657,6 @@ fn format_hit(rec: &MagnetRecord, relays: usize, exact: bool) -> MagnetHit {
     }
 }
 
-fn write_atomic_0600(path: &Path, payload: &str) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    let seq = TMP_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
-    let mut tmp_os = path.as_os_str().to_os_string();
-    tmp_os.push(format!(".tmp.{}.{seq}", std::process::id()));
-    let tmp = PathBuf::from(tmp_os);
-    let mut options = OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let res = (|| -> std::io::Result<()> {
-        let mut file = options.open(&tmp)?;
-        file.write_all(payload.as_bytes())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(fs::Permissions::from_mode(0o600))?;
-        }
-        drop(file);
-        fs::rename(&tmp, path)
-    })();
-    if let Err(err) = res {
-        let _ = fs::remove_file(&tmp);
-        return Err(err.to_string());
-    }
-    Ok(())
-}
-
 struct Row {
     rec: MagnetRecord,
     relays: HashSet<String>,
@@ -1088,12 +1052,16 @@ impl MagnetIndex {
             (snapshot, inner.storage_file.clone())
         };
         if let (Some(records), Some(path)) = (snapshot, storage_file) {
-            let payload = serde_json::to_string(&StoredIndex {
+            let mut payload = serde_json::to_vec(&StoredIndex {
                 version: 1,
                 records,
             })
             .map_err(|e| e.to_string())?;
-            write_atomic_0600(&path, &payload)?;
+            payload.push(b'\n');
+            write_json_state(&path, &payload).map_err(|err| {
+                eprintln!("magnet-index.json save failed: {}", err.message());
+                "Failed to save magnet index".to_owned()
+            })?;
         }
         let rx = {
             let mut state = lock(&inner.state);
@@ -1238,15 +1206,21 @@ impl MagnetIndex {
 }
 
 fn load_store(path: &Path) -> Vec<MagnetRecord> {
-    let Ok(raw) = fs::read_to_string(path) else {
-        return Vec::new();
-    };
-    let Ok(parsed) = serde_json::from_str::<StoredIndex>(&raw) else {
-        return Vec::new();
-    };
+    let records = load_json_state(path, Vec::new, |bytes| {
+        if !bytes.trim_ascii_start().starts_with(b"{") {
+            return Err("Expected a magnet index object".to_owned());
+        }
+        serde_json::from_slice::<StoredIndex>(bytes)
+            .map(|index| index.records)
+            .map_err(|err| err.to_string())
+    })
+    .unwrap_or_else(|err| {
+        eprintln!("magnet-index.json load failed: {}", err.message());
+        Vec::new()
+    });
     let now = now_ms();
     let mut out: Vec<MagnetRecord> = Vec::new();
-    for item in parsed.records {
+    for item in records {
         let wire = to_wire_record(&item);
         let Some(rec) = validate_wire_record(&wire) else {
             continue;
@@ -1885,7 +1859,7 @@ mod tests {
     use super::*;
     use bytes::Bytes;
     use protomux::{FrameRead, FrameWrite, Mux, StreamInfo};
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
     struct UnitHost {
         swarm: peeroxide::SwarmHandle,
@@ -1985,6 +1959,66 @@ mod tests {
             trackers: Vec::new(),
             updated_at: now_ms(),
         }
+    }
+
+    fn state_record(hash: &str) -> MagnetRecord {
+        validate_wire_record(&sample_wire_record(hash, "tt0133093", "Film")).expect("record")
+    }
+
+    #[tokio::test]
+    async fn magnet_blocks_bad_state_and_stale_writes() {
+        let host = UnitHost::new().await;
+        crate::state_quarantine_tests::assert_write_blocked(
+            "magnet-index.json",
+            &[br#"{"version":1,"records":{}}"#, b"[1,[]]"],
+            br#"{"version":1,"records":[]}"#,
+            |path| MagnetIndex::open_with_options(Some(path.to_owned()), host.clone(), false, IDLE),
+            async |index| {
+                let result = index
+                    .publish_magnets(vec![state_record(&"1".repeat(40))], true)
+                    .await;
+                index.close();
+                assert_eq!(
+                    result.expect_err("blocked publish"),
+                    "Failed to save magnet index"
+                );
+            },
+        )
+        .await;
+        tokio::time::timeout(Duration::from_secs(5), host.swarm.destroy())
+            .await
+            .expect("shutdown deadline")
+            .expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn magnet_preserves_legacy_records_on_publish() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("magnet-index.json");
+        let host = UnitHost::new().await;
+        let open = || MagnetIndex::open_with_options(Some(path.clone()), host.clone(), false, IDLE);
+        let old_hash = "1".repeat(40);
+        let legacy = serde_json::json!({"records": [state_record(&old_hash)]});
+        std::fs::write(&path, legacy.to_string()).expect("legacy index");
+        let index = open();
+        index
+            .publish_magnets(vec![state_record(&"2".repeat(40))], true)
+            .await
+            .expect("publish");
+        index.close();
+        let reopened = open();
+        assert_eq!(reopened.len(), 2);
+        assert!(
+            lock(&reopened.inner.state)
+                .store
+                .iter()
+                .any(|record| record.info_hash == old_hash)
+        );
+        reopened.close();
+        tokio::time::timeout(Duration::from_secs(5), host.swarm.destroy())
+            .await
+            .expect("shutdown deadline")
+            .expect("shutdown");
     }
 
     #[tokio::test]

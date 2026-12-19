@@ -50,6 +50,8 @@ pub mod resolution;
 pub mod search;
 pub mod settings;
 pub mod ssrf;
+#[cfg(test)]
+mod state_quarantine_tests;
 mod suspend;
 pub mod tags;
 pub mod traffic;
