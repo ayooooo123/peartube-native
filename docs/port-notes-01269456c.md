@@ -431,6 +431,8 @@ start, the fallback folder when the drive is offline: it names no other folder.
   App `9b76bfb34` retires only the refused Load's Stop target. A lost reply or a disconnect during
   playback keeps the target available to Stop while the controller reconnects.
 - 2026-12-19: App `4cf3d8b4d` (#933) includes other copies in Saved here. The native port
-  keeps source-aware access checks and counts shared ranges once. App `b599049d7` publishes
-  a finished cross-volume copy by hard link or exclusive creation, never replacing another file.
+  keeps source-aware access checks and counts shared ranges once. App `67c6c1727` publishes
+  a finished cross-volume copy by hard link only. On volumes without links the placement
+  stays pending rather than exposing partial media. On Unix a restart between link and unlink
+  recognizes the two names for one file and checks the content before finishing the move.
   Stop still reaches the playing TV while the next Play dials it.

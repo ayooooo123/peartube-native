@@ -352,6 +352,8 @@ tested and rejected for lack of repeatable wins. No ACK, pacing or wire changes.
 
 ## Known gaps and differences
 
+- Soulseek downloads crossing volumes need a destination that supports hard links. Otherwise the download stays pending for retry rather than exposing a partial track in the library.
+
 - JS plugins from `<storage>/plugins` (`PEARTUBE_PLUGINS_DIR`, `*.mjs`) are a permanent difference: this crate cannot load JavaScript. Its built-in plugins register through `MirrorHost::register`; `p2p-replicate` (`replicate`) and `hiverelay-seed` are built on `CoreNode` and registered by the relay.
 - `hiverelay-seed` marks HiveRelay connections bulk on the shared traffic gate, which buckets them and reports `peersBusy`; the gate's `pause`/`resume` hold and release that connection's inbound reads (`ReadGate` in `src/node/network.rs`), so `hiverelayUploadMbps` caps what the peer can draw from it.
 - Global search (`search`): peeroxide's `join` has no per-lookup `limit`, so a Rust searcher dials every relay the search-topic lookup returns, where the app's hyperswarm join stops at 4. It still asks at most 4 relays (2 per `/24`) and closes the search-only connections a minute after the last search. `media-check` (`media_check`) is built on `CoreNode` and registered by the relay, like `hiverelay-seed`.

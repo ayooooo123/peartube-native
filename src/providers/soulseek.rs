@@ -131,8 +131,8 @@ fn placing_error(failure: &str) -> String {
 }
 
 /// `landedNote`: the note of the move whose copy landed in the placement's temp folder `record`.
-/// The copy landed when the folder holds the note of the move and no part copy (only the rename
-/// onto `to` takes it), and a file of the copy's size is at the noted name. No note, or one that a
+/// A remaining part must be a second link to the published file: a stop can fall between link
+/// and unlink. The destination must also have the noted size. No note, or one that a
 /// stop cut: the copy did not land. A lookup that fails other than by a missing path ([`found`])
 /// is an error, never a copy that did not land: the note stays.
 fn landed_note(record: &PartDir) -> std::io::Result<Option<MoveNote>> {
@@ -140,7 +140,7 @@ fn landed_note(record: &PartDir) -> std::io::Result<Option<MoveNote>> {
     let Some(owner) = found(std::fs::read_to_string(dir.join(PART_OWNER)))? else {
         return Ok(None);
     };
-    if owner != record.token || dir.join(PART_FILE).try_exists()? {
+    if owner != record.token {
         return Ok(None);
     }
     let Some(bytes) = found(std::fs::read(dir.join(PART_INTO)))? else {
@@ -149,6 +149,15 @@ fn landed_note(record: &PartDir) -> std::io::Result<Option<MoveNote>> {
     let Ok(note) = serde_json::from_slice::<MoveNote>(&bytes) else {
         return Ok(None);
     };
+    let part = dir.join(PART_FILE);
+    if part.try_exists()? {
+        let Some(identity) = identity_at(&part)? else {
+            return Ok(None);
+        };
+        if identity_at(Path::new(&note.to))? != Some(identity) {
+            return Ok(None);
+        }
+    }
     let landed = found(std::fs::symlink_metadata(&note.to))?
         .is_some_and(|meta| meta.is_file() && meta.len() == note.size);
     Ok(landed.then_some(note))
@@ -183,20 +192,16 @@ pub fn move_into_place(
 }
 
 fn publish_copy(part: &Path, to: &Path) -> std::io::Result<()> {
-    use std::io::ErrorKind;
-    if let Err(error) = std::fs::hard_link(part, to) {
-        if !matches!(
-            error.kind(),
-            ErrorKind::CrossesDevices | ErrorKind::Unsupported | ErrorKind::PermissionDenied
-        ) {
-            return Err(error);
-        }
-        // Volumes without links still require exclusive creation. Never remove a racing file.
-        let mut source = std::fs::File::open(part)?;
-        let mut dest = std::fs::File::create_new(to)?;
-        std::io::copy(&mut source, &mut dest)?;
-        dest.sync_all()?;
-    }
+    publish_with_link(part, to, |src, dst| std::fs::hard_link(src, dst))
+}
+
+fn publish_with_link(
+    part: &Path,
+    to: &Path,
+    link: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    // A direct copy exposes unfinished media. Leave the job pending if links are unavailable.
+    link(part, to)?;
     std::fs::remove_file(part)
 }
 
@@ -6928,6 +6933,45 @@ mod placing_retention_tests {
         second.stop();
     }
 
+    #[tokio::test]
+    async fn unsupported_links_keep_the_download_pending_until_retry() -> std::io::Result<()> {
+        use std::io::ErrorKind;
+        for kind in [
+            ErrorKind::Unsupported,
+            ErrorKind::PermissionDenied,
+            ErrorKind::CrossesDevices,
+        ] {
+            let storage = tempfile::tempdir()?;
+            let root = storage.path().join("staging");
+            std::fs::create_dir(&root)?;
+            let name = "01 - One.flac";
+            let (mut entry, work) = job_fixture(
+                storage.path(),
+                "copy",
+                "failed",
+                0,
+                &[(name, &track(1))],
+                &[(name, name)],
+                None,
+            );
+            entry["placing"][0]["root"] = json!(root);
+            write_jobs(storage.path(), &[&entry]);
+            let blocked: MoveFile = Arc::new(move |from, to, dir| {
+                move_with_publish(from, to, dir, &cross_device_rename, &|part, dest| {
+                    publish_with_link(part, dest, |_, _| Err(kind.into()))
+                })
+            });
+            plugin(storage.path(), &Arc::default(), &served(&[]), blocked).stop();
+            assert!(!root.join(name).try_exists()?);
+            assert_eq!(std::fs::read(work.join(name))?, track(1));
+            assert_eq!(saved_jobs(storage.path())[0]["placing"][0]["to"], name);
+            plain(storage.path()).stop();
+            assert_eq!(std::fs::read(root.join(name))?, track(1));
+            assert!(!root.join("01 - One (2).flac").try_exists()?);
+        }
+        Ok(())
+    }
+
     #[test]
     fn copy_collision_at_publish_preserves_both_files() -> std::io::Result<()> {
         let dir = tempfile::tempdir()?;
@@ -6951,7 +6995,11 @@ mod placing_retention_tests {
     #[tokio::test]
     async fn stopped_copy_checks_the_content_before_claiming_a_destination() -> std::io::Result<()>
     {
-        for replaced in [true, false] {
+        for stage in ["replaced", "published", "linked"] {
+            if stage == "linked" && !cfg!(unix) {
+                continue;
+            }
+            let replaced = stage == "replaced";
             let storage = tempfile::tempdir()?;
             let root = storage.path().join("staging");
             let dir = root.join(".slsk-part-Ab1234");
@@ -6972,7 +7020,11 @@ mod placing_retention_tests {
             let from = work.join(name);
             let to = root.join(name);
             let interrupt = |src: &Path, dst: &Path| {
-                publish_copy(src, dst)?;
+                if stage == "linked" {
+                    std::fs::hard_link(src, dst)?;
+                } else {
+                    publish_copy(src, dst)?;
+                }
                 Err(std::io::Error::other("stop after publish"))
             };
             let err = move_with_publish(&from, &to, &dir, &cross_device_rename, &interrupt)
