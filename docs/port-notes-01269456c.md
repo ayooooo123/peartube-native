@@ -394,3 +394,6 @@ start, the fallback folder when the drive is offline: it names no other folder.
   detached pairing step runs to its first wait before it moves to its own task. The matrix gains `AcceptThen…`,
   `ApproveThen…` and `JoinThen…` cells for a cancel, a vault lock and a close sent right behind each call; the app's
   matrix has the same cells, sent through the worker's dispatch (app `326a2e9c3`, test only).
+- 2026-12-19: `JS_REF` is app `f0ea5bb63` (app PR #919 head). Its contract change after `a9d57a528` is the move
+  note kept until the copy is listed (`9f6cc4fad`, `src/providers/soulseek.js`); `326a2e9c3` and `f0ea5bb63` change
+  tests only. `check.mjs` at `f0ea5bb63`: 15 of 15 match.
