@@ -493,10 +493,14 @@ async fn meta_sources_owner_guard_crud_and_peer_mesh_stats() {
         api_token: Some("meta-secret".to_owned()),
         on_meta_sources_changed: Some({
             let calls = changed_calls.clone();
-            Arc::new(move |_list, _change| {
+            Arc::new(move |_list, change| {
                 let calls = calls.clone();
                 Box::pin(async move {
-                    calls.fetch_add(1, Ordering::SeqCst);
+                    let prior = calls.fetch_add(1, Ordering::SeqCst);
+                    if prior == 3 && change.removed.is_some() {
+                        return Err(peartube_native::http::HttpError::new(500, "disk full"));
+                    }
+                    Ok(())
                 })
             })
         }),
@@ -617,6 +621,20 @@ async fn meta_sources_owner_guard_crud_and_peer_mesh_stats() {
     assert_eq!(deleted_json["failClosed"], true);
     assert_eq!(deleted_json["peerMesh"]["rejectedCorrupt"], 0);
     assert_eq!(changed_calls.load(Ordering::SeqCst), 3);
+
+    // The source is already gone on retry, but the failed pause still needs saving.
+    for expected in [StatusCode::INTERNAL_SERVER_ERROR, StatusCode::OK] {
+        let response = send_req(
+            addr,
+            Method::DELETE,
+            &format!("/v1/meta/sources/{key2}"),
+            &auth,
+            None,
+        )
+        .await;
+        assert_eq!(response.status, expected);
+    }
+    assert_eq!(changed_calls.load(Ordering::SeqCst), 5);
 
     close_all(server, node).await;
 }

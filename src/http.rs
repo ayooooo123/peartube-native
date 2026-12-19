@@ -2136,7 +2136,7 @@ impl<N: Node> Api<N> {
                 }
                 crate::node::api::OpenUri::Meta { source } => {
                     if let Some(meta) = node.meta() {
-                        self.meta_sources_changed(&meta, &source.key).await;
+                        self.meta_sources_changed(&meta, &source.key).await?;
                     }
                     broadcast(&self.sse, "update");
                 }
@@ -2577,14 +2577,19 @@ impl<N: Node> Api<N> {
     }
 
     /// The followed metadata sources changed after `/v1/open` followed `added`.
-    async fn meta_sources_changed(&self, meta: &crate::node::meta::MetaStore, added: &str) {
+    async fn meta_sources_changed(
+        &self,
+        meta: &crate::node::meta::MetaStore,
+        added: &str,
+    ) -> Result<(), HttpError> {
         if let Some(changed) = &self.options.on_meta_sources_changed {
             let change = crate::meta_http::MetaSourceChange {
                 added: Some(added.to_owned()),
                 removed: None,
             };
-            changed(meta.list_sources(), change).await;
+            changed(meta.list_sources(), change).await?;
         }
+        Ok(())
     }
 
     fn fallback_p2p_only(&self) -> bool {

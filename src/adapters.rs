@@ -613,6 +613,7 @@ impl ApiServerTrait<CoreNode> for LoopbackApi {
                             .lock()
                             .await
                             .update(&json!({ "metaSources": keys }));
+                        Ok(())
                     })
                 })
             }),

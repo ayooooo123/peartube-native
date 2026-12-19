@@ -419,32 +419,39 @@ impl Relay {
                                 } else {
                                     None
                                 };
-                                if let Some(followed) = followed
-                                    && followed == saved.paused
-                                {
-                                    saved.paused = !followed;
-                                    if let Err(error) = crate::node::meta_helpers::save_meta_channel(
-                                        &storage, &saved,
-                                    ) {
-                                        log(
-                                            "meta-channel pause update failed",
-                                            json!({ "error": error }),
-                                        );
-                                    }
+                                if let Some(followed) = followed {
+                                    let mut status =
+                                        meta_channel.lock().unwrap_or_else(|e| e.into_inner());
                                     if !followed {
                                         mirror_stop
                                             .lock()
                                             .unwrap_or_else(|e| e.into_inner())
                                             .store(true, Ordering::Release);
                                     }
-                                    *meta_channel.lock().unwrap_or_else(|e| e.into_inner()) =
-                                        if followed {
-                                            Value::Null
-                                        } else {
-                                            json!({ "key": saved.key, "state": "paused", "error": "" })
-                                        };
-                                    if let Some(inner) = followed.then(|| weak.upgrade()).flatten()
-                                    {
+                                    let resume =
+                                        followed && (saved.paused || status["state"] == "paused");
+                                    if !followed {
+                                        *status = json!({ "key": saved.key, "state": "paused", "error": "" });
+                                    }
+                                    if saved.paused == followed {
+                                        saved.paused = !followed;
+                                        if let Err(error) =
+                                            crate::node::meta_helpers::save_meta_channel(
+                                                &storage, &saved,
+                                            )
+                                        {
+                                            if !followed {
+                                                status["error"] = json!(format!(
+                                                    "Pause not saved; retry unfollow: {error}"
+                                                ));
+                                            }
+                                            return Err(http::HttpError::new(500, error));
+                                        }
+                                    }
+                                    if resume {
+                                        *status = Value::Null;
+                                    }
+                                    if let Some(inner) = resume.then(|| weak.upgrade()).flatten() {
                                         // Its own task: the open lock may be held by the caller.
                                         tokio::spawn(Relay(inner).retrigger_auto_mirror());
                                     }
@@ -455,6 +462,7 @@ impl Relay {
                                 .lock()
                                 .await
                                 .update(&json!({ "metaSources": keys }));
+                            Ok(())
                         })
                     })
                 }),
@@ -1809,14 +1817,28 @@ async fn run_auto_mirror_metadata(relay: &Relay, node: &Arc<CoreNode>) -> Result
     // by deleting the saved record. A saved channel that is lost (its corestore gone) or paused is
     // reported in `status.metaChannel`, never replaced: subscribers follow its key.
     let set_status = |key: &str, state: &str, error: &str| {
-        *relay
+        let mut status = relay
             .0
             .meta_channel
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) =
-            json!({ "key": key, "state": state, "error": error });
+            .unwrap_or_else(|e| e.into_inner());
+        if !stop.load(Ordering::Acquire) {
+            *status = json!({ "key": key, "state": state, "error": error });
+        }
     };
     let meta_key = match crate::node::meta_helpers::load_meta_channel(&relay.0.storage) {
+        Some(saved)
+            if {
+                let status = relay
+                    .0
+                    .meta_channel
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                status["state"] == "paused" && status["key"] == saved.key
+            } =>
+        {
+            return Ok(());
+        }
         Some(saved) if saved.paused => {
             set_status(&saved.key, "paused", "");
             return Ok(());
