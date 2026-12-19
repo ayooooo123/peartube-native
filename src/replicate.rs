@@ -397,7 +397,7 @@ impl Replicator {
                 "activeTitles",
                 json!([format!("{} · {}", slice.id, slice.title)]),
             );
-            let outcome = self.download_slice(&core, slice, min_free, stall).await;
+            let outcome = self.download_slice(&mut core, slice, min_free, stall).await;
             let after = partial(slice, slice.held(&core));
             done_bytes += after.saturating_sub(prior);
             self.set("replicatedBytes", json!(done_bytes));
@@ -448,7 +448,7 @@ impl Replicator {
     /// while the pacer spaces them out.
     async fn download_slice(
         &self,
-        core: &Arc<Session>,
+        core: &mut Arc<Session>,
         slice: &Slice,
         min_free: u64,
         stall: Duration,
@@ -464,7 +464,9 @@ impl Replicator {
             .map_or(65_536, |avg| avg.max(4096));
         let window = (16 * 1024 * 1024 / avg).clamp(16, 256);
         self.wait_while_viewers_busy().await;
-        let mut cur = self.open_window(core, slice.offset, end, window, avg).await;
+        let mut cur = self
+            .open_window(core, &slice.blobs, slice.offset, end, window, avg)
+            .await;
         // The next window opens from the loop below once its pacer slot comes, so waiting on the
         // pacer never keeps the current window from being checked.
         let mut planned = cur
@@ -494,7 +496,10 @@ impl Replicator {
                     if !self.running() {
                         return Outcome::Closed;
                     }
-                    let Some(again) = self.open_window(core, resume, end, window, avg).await else {
+                    let Some(again) = self
+                        .open_window(core, &slice.blobs, resume, end, window, avg)
+                        .await
+                    else {
                         return Outcome::Closed;
                     };
                     progress_at = progress_at.max(again.opened);
@@ -539,7 +544,7 @@ impl Replicator {
             }
             cur = match (next.take(), planned.take()) {
                 (Some(open), _) => Some(open),
-                (None, Some(due)) => match self.open_planned(core, due).await {
+                (None, Some(due)) => match self.open_planned(core, &slice.blobs, due).await {
                     Some(open) => Some(open),
                     None => return Outcome::Closed,
                 },
@@ -583,11 +588,23 @@ impl Replicator {
         })
     }
 
-    async fn open_planned(&self, core: &Arc<Session>, planned: Planned) -> Option<Window> {
+    async fn open_planned(
+        &self,
+        core: &mut Arc<Session>,
+        blobs: &str,
+        mut planned: Planned,
+    ) -> Option<Window> {
         while self.running() {
-            if !self.viewers_busy()
-                && let Some(window) = self.try_open(core, &planned)
-            {
+            // Viewer and pacing waits outlive idle blob sessions. Refresh the caller's
+            // session too, so progress and final byte accounting use the resumed core.
+            let busy = self.viewers_busy();
+            if !busy && core.is_closed() {
+                *core = self.0.node.blob_core(blobs).await.ok()?;
+                planned.missing = (planned.stop - planned.start)
+                    .saturating_sub(core.count_local(planned.start, planned.stop));
+                continue;
+            }
+            if !busy && let Some(window) = self.try_open(core, &planned) {
                 return Some(window);
             }
             tokio::time::sleep(POLL).await;
@@ -597,14 +614,15 @@ impl Replicator {
 
     async fn open_window(
         &self,
-        core: &Arc<Session>,
+        core: &mut Arc<Session>,
+        blobs: &str,
         start: u64,
         end: u64,
         window: u64,
         avg: u64,
     ) -> Option<Window> {
         let planned = self.plan_window(core, start, end, window, avg)?;
-        self.open_planned(core, planned).await
+        self.open_planned(core, blobs, planned).await
     }
 
     /// Clears cached spans of replica cores that no live catalog entry points at, so fresh

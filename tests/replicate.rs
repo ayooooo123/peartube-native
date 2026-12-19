@@ -241,6 +241,15 @@ async fn a_source_relay_does_not_count_a_replicas_backfill_as_a_viewer() {
 /// once the 3 s viewer hold ends. Before, only a source relay's busy claim held it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn backfill_stands_down_while_this_relay_serves_viewers() {
+    viewer_hold(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn backfill_resumes_after_eviction_during_playback() {
+    viewer_hold(true).await;
+}
+
+async fn viewer_hold(evict: bool) {
     use peartube_native::mirror::MirrorPlugin;
     use peartube_native::traffic::{Options as TrafficOptions, TrafficGate};
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -249,14 +258,15 @@ async fn backfill_stands_down_while_this_relay_serves_viewers() {
     let bootstrap = testnet(&udx).await;
     let (seed_dir, replica_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let seeder = node(seed_dir.path(), &bootstrap, None).await;
-    let bytes: Vec<u8> = (0..(2 * 1024 * 1024u64))
+    let size = if evict { 16 } else { 2 };
+    let bytes: Vec<u8> = (0..(size * 1024 * 1024u64))
         .map(|i| (i.wrapping_mul(2_654_435_761) >> 5) as u8)
         .collect();
     let published = publish_bytes(&seeder, "imdb:tt0000011", &bytes).await;
     let replica = node(replica_dir.path(), &bootstrap, Some(&published.channel)).await;
     wait_listed(&replica, &["imdb:tt0000011".to_owned()]).await;
 
-    let viewing = Arc::new(AtomicBool::new(true));
+    let viewing = Arc::new(AtomicBool::new(!evict));
     let gate = TrafficGate::new(TrafficOptions {
         auto_tick: false,
         http_viewing: Some({
@@ -266,10 +276,7 @@ async fn backfill_stands_down_while_this_relay_serves_viewers() {
         ..TrafficOptions::default()
     });
     gate.tick();
-    assert!(
-        gate.info().serving_viewers,
-        "premise: the relay serves a viewer"
-    );
+    assert_eq!(gate.info().serving_viewers, !evict);
     let blob = &published.announce.blob;
     let held = async || {
         replica
@@ -295,12 +302,35 @@ async fn backfill_stands_down_while_this_relay_serves_viewers() {
         async move { replicator.replicate(json!({ "once": true })).await }
     });
 
-    tokio::time::sleep(Duration::from_secs(3)).await;
-    assert_eq!(
-        held().await,
-        before,
-        "no block is copied while this relay serves a viewer"
-    );
+    if evict {
+        let session = replica.blob_core(&published.announce.blobs).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while session.core().pending_requests().await == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("backfill opened the range");
+        viewing.store(true, Ordering::SeqCst);
+        gate.tick();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(session.core().pending_requests().await, 0);
+        assert!(held().await < blob.block_length, "partial film");
+        for n in 0..32u8 {
+            replica
+                .blob_core(&format!("{n:02x}").repeat(32))
+                .await
+                .unwrap();
+        }
+        assert!(session.is_closed(), "the 24-core cap evicted the session");
+    } else {
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert_eq!(
+            held().await,
+            before,
+            "no block is copied while this relay serves a viewer"
+        );
+    }
     assert_eq!(replicator.info()["waitingForViewers"], true);
 
     viewing.store(false, Ordering::SeqCst);
@@ -314,6 +344,7 @@ async fn backfill_stands_down_while_this_relay_serves_viewers() {
         .await
         .expect("the pass resumes and ends")
         .expect("pass");
+    assert_eq!(done["skippedUnavailable"], 0, "healthy source: {done}");
     assert_eq!(done["replicatedEntries"], 1, "{done}");
     assert_eq!(
         local_bytes(&replica, &published.announce).await.as_deref(),
