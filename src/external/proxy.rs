@@ -20,6 +20,7 @@ use serde_json::json;
 use tokio::io::AsyncReadExt;
 use url::Url;
 
+use crate::acquire::{PEER_SOURCE_BITTORRENT, PEER_SOURCE_HEADER};
 use crate::discover_video::HlsTsSession;
 use crate::protocol::js_trim;
 use crate::virtual_webm::GuardedHttpPool;
@@ -618,10 +619,15 @@ async fn serve_torrent_range(
 
     let len = end - start + 1;
     let status = if range_header.is_some() { 206 } else { 200 };
+    // A relay saving this stream reads the header and waits for peers instead of calling a quiet stretch a stall.
     let mut headers = vec![
         ("content-type".to_owned(), content_type.to_owned()),
         ("accept-ranges".to_owned(), "bytes".to_owned()),
         ("content-length".to_owned(), len.to_string()),
+        (
+            PEER_SOURCE_HEADER.to_owned(),
+            PEER_SOURCE_BITTORRENT.to_owned(),
+        ),
     ];
     if status == 206 {
         headers.push((

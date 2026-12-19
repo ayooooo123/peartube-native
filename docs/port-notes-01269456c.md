@@ -32,6 +32,7 @@ note holds the rest. `PARITY.md` names the app PRs each Rust module absorbs.
 | A call still running when the worker closes ends with the node, or never answers once the worklet ends. | The backend answers `Node closed` to a call still running 2 s after the app's close. | A host's shutdown answers every call beside the loop, and a call that waits on no node (a `pairJoin` looking for its inviter) would hold it. |
 | A worker `remove` with no peer API still runs `removeEntries`. | With no API, `App::remove_entry` runs the same `removeEntries` without a mirror. | The mirror lives in the API; without it there is no staged copy to delete. |
 | `suspend()` closes idle connections only (`closeIdleConnections`, `src/peer-api.js:409-412`); a request in flight runs on and is answered. A handler never stops once called. | The suspend cuts every connection, busy ones too. A write runs to its end once its body is read (`http::Start`), but its answer is lost; a read, a write still sending its body, and the writes in `http::starts_itself` are dropped. | Kept from the app #827 port: no socket stays open across the suspend. A dropped handler had changed nothing, or finishes its node change in `finish_node_change`; the client retries as after any cut connection. |
+| A save from a magnet the engine rejects fails with "Source answered 400" (the engine's HTTP answer). | It fails with the engine's own message ("Invalid magnet link"): the bridge returns the engine's error before any HTTP answer. | The Rust bridge has no HTTP hop to the engine; the message is more useful. App #937 changes neither side. |
 
 ## Soulseek import folder rule
 
@@ -227,6 +228,8 @@ start, the fallback folder when the drive is offline: it names no other folder.
 
 ## Not compared with the app
 
+- App #937, a BitTorrent save against a live swarm: `tests/acquire_mirror.rs` drives the acquirer through a fake
+  engine (`HttpOpen`) that answers late, never, or not at all; no test runs the app's acquirer beside it.
 - App #902, the claim at open and after unlock: proving that the claim lands needs a live owner over a testnet;
   the offline test cannot see it, because Autobee holds an unadmitted optimistic write.
 - The `MEDIA_SUSPENDED` read path: the media session's unit tests cover it; no test drives it over a real HRPC
@@ -397,3 +400,8 @@ start, the fallback folder when the drive is offline: it names no other folder.
 - 2026-12-19: `JS_REF` is app `f0ea5bb63` (app PR #919 head). Its contract change after `a9d57a528` is the move
   note kept until the copy is listed (`9f6cc4fad`, `src/providers/soulseek.js`); `326a2e9c3` and `f0ea5bb63` change
   tests only. `check.mjs` at `f0ea5bb63`: 15 of 15 match.
+- 2026-12-19: `JS_REF` is app `230526dc9`: `f0ea5bb63` with app PR #937 (`f483e7dff`, `2d5af14dd`, `3b030f98b`, `dba44ea26`) on top, so the
+  four contract files it changes (`src/acquire-http.js`, `src/acquire.js`, `src/external/embedded-torrent.js`,
+  `src/external/proxy.js`) equal #937's head. A BitTorrent save waits up to 10 min for each piece, never
+  reconnects while quiet, shows `finding-peers`, and ends for good when no peer came (no retry, like a 404); torrent responses carry `x-peartube-source: bittorrent`. `check.mjs` at
+  `230526dc9`: 15 of 15 match.

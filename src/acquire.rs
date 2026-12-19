@@ -279,6 +279,226 @@ fn strong_etag(headers: &[(String, String)]) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Set on a response whose bytes come from BitTorrent peers: the in-process torrent stream and the player proxy.
+pub const PEER_SOURCE_HEADER: &str = "x-peartube-source";
+/// [`PEER_SOURCE_HEADER`]'s value for a torrent.
+pub const PEER_SOURCE_BITTORRENT: &str = "bittorrent";
+/// A quiet BitTorrent source is still finding peers or a piece, not a dead connection. Dropping its reader lets the
+/// engine pause the torrent and lose the peers it found, so a save waits this long for data before it gives up.
+pub const PEER_WAIT_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// The `err.code` of a BitTorrent source that sent nothing for the whole peer leash: a reconnect would not bring a
+/// peer, so the attempt fails at once.
+pub const NO_PEERS: &str = "NO_PEERS";
+/// A peer read quiet this long shows that it waits again instead of a rate.
+const PEER_QUIET_MS: u64 = 5_000;
+/// The rate a peer read shows averages this many whole seconds.
+const RATE_SECONDS: u64 = 5;
+
+fn serves_from_peers(headers: &[(String, String)]) -> bool {
+    header(headers, PEER_SOURCE_HEADER) == Some(PEER_SOURCE_BITTORRENT)
+}
+
+/// `formatWait`: `42s`, `3m 05s`, `5 min`, `1h 02m`.
+pub fn format_wait(ms: u64) -> String {
+    let s = ms / 1000;
+    if s < 60 {
+        return format!("{s}s");
+    }
+    let m = s / 60;
+    if m < 60 {
+        return if s.is_multiple_of(60) {
+            format!("{m} min")
+        } else {
+            format!("{m}m {:02}s", s % 60)
+        };
+    }
+    format!("{}h {:02}m", m / 60, m % 60)
+}
+
+/// `formatRate`: `1.3 MB/s`, `512 KB/s`, `40 B/s`.
+fn format_rate(bps: u64) -> String {
+    if bps >= 1_000_000 {
+        // `toFixed(1)` rounds an exact tie (a whole quarter megabyte) up; every other value formats the same way.
+        if bps.is_multiple_of(250_000) {
+            let tenths = (bps + 50_000) / 100_000;
+            return format!("{}.{} MB/s", tenths / 10, tenths % 10);
+        }
+        return format!("{:.1} MB/s", bps as f64 / 1e6);
+    }
+    if bps >= 1_000 {
+        return format!("{} KB/s", (bps + 500) / 1_000);
+    }
+    format!("{bps} B/s")
+}
+
+fn no_peers(wait: Duration) -> AcquireError {
+    AcquireError::Coded {
+        code: NO_PEERS,
+        message: format!(
+            "No BitTorrent peer sent data in {}",
+            format_wait(wait.as_millis() as u64)
+        ),
+    }
+}
+
+/// What a peer read shows on its job: why it waits, or how fast peers send.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PeerView {
+    /// `finding-peers` while nothing arrives; `None` once bytes flow.
+    pub phase: Option<&'static str>,
+    /// Bytes per second over the last few seconds.
+    pub speed: u64,
+    pub note: String,
+}
+
+struct MeterState {
+    started_at: u64,
+    last_byte_at: Option<u64>,
+    first_sec: Option<u64>,
+    sec: u64,
+    ring: [u64; RATE_SECONDS as usize],
+}
+
+impl MeterState {
+    /// Zero the seconds that passed without bytes.
+    fn roll(&mut self, sec: u64) {
+        if sec >= self.sec.saturating_add(RATE_SECONDS) {
+            self.ring = [0; RATE_SECONDS as usize];
+        } else {
+            for s in self.sec + 1..=sec {
+                self.ring[(s % RATE_SECONDS) as usize] = 0;
+            }
+        }
+        self.sec = self.sec.max(sec);
+    }
+}
+
+/// `PeerMeter`: what a save from BitTorrent peers shows, worked out when a client asks.
+pub struct PeerMeter {
+    now_ms: Arc<dyn Fn() -> u64 + Send + Sync>,
+    state: Mutex<MeterState>,
+}
+
+impl PeerMeter {
+    pub fn new(now_ms: Arc<dyn Fn() -> u64 + Send + Sync>) -> Self {
+        let started_at = now_ms();
+        Self {
+            now_ms,
+            state: Mutex::new(MeterState {
+                started_at,
+                last_byte_at: None,
+                first_sec: None,
+                sec: 0,
+                ring: [0; RATE_SECONDS as usize],
+            }),
+        }
+    }
+
+    pub fn add(&self, bytes: u64) {
+        let now = (self.now_ms)();
+        let sec = now / 1000;
+        let mut state = self.state.lock().expect("peer meter");
+        state.roll(sec);
+        state.first_sec.get_or_insert(sec);
+        state.ring[(sec % RATE_SECONDS) as usize] += bytes;
+        state.last_byte_at = Some(now);
+    }
+
+    pub fn view(&self) -> PeerView {
+        let now = (self.now_ms)();
+        let mut state = self.state.lock().expect("peer meter");
+        let Some(last_byte_at) = state.last_byte_at else {
+            let waited = now.saturating_sub(state.started_at);
+            return PeerView {
+                phase: Some("finding-peers"),
+                speed: 0,
+                note: format!("Finding BitTorrent peers · waited {}", format_wait(waited)),
+            };
+        };
+        let quiet = now.saturating_sub(last_byte_at);
+        if quiet >= PEER_QUIET_MS {
+            return PeerView {
+                phase: Some("finding-peers"),
+                speed: 0,
+                note: format!(
+                    "Waiting for BitTorrent peers · no data for {}",
+                    format_wait(quiet)
+                ),
+            };
+        }
+        let sec = now / 1000;
+        state.roll(sec);
+        let first = state.first_sec.unwrap_or(sec);
+        let span = RATE_SECONDS.min(sec.saturating_sub(first) + 1);
+        let sum: u64 = state.ring.iter().sum();
+        // `Math.round(sum / span)`.
+        let speed = (2 * sum + span) / (2 * span);
+        PeerView {
+            phase: None,
+            speed,
+            note: format!("{} from BitTorrent peers", format_rate(speed)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod peer_meter_tests {
+    use super::*;
+    use std::sync::atomic::AtomicU64;
+
+    #[test]
+    fn waits_and_rates_read_as_the_app_writes_them() {
+        assert_eq!(format_wait(59_999), "59s");
+        assert_eq!(format_wait(185_000), "3m 05s");
+        assert_eq!(format_wait(300_000), "5 min");
+        assert_eq!(format_wait(3_720_000), "1h 02m");
+        assert_eq!(format_rate(1_250_000), "1.3 MB/s");
+        assert_eq!(format_rate(1_150_000), "1.1 MB/s");
+        assert_eq!(format_rate(512_400), "512 KB/s");
+        assert_eq!(format_rate(40), "40 B/s");
+    }
+
+    #[test]
+    fn a_meter_shows_the_wait_then_the_rate_then_the_quiet() {
+        let now = Arc::new(AtomicU64::new(1_700_000_000_000));
+        let clock = now.clone();
+        let meter = PeerMeter::new(Arc::new(move || clock.load(Ordering::SeqCst)));
+        now.fetch_add(12_000, Ordering::SeqCst);
+        assert_eq!(meter.view().note, "Finding BitTorrent peers · waited 12s");
+        meter.add(3_000);
+        now.fetch_add(1_000, Ordering::SeqCst);
+        meter.add(1_000);
+        let flowing = meter.view();
+        assert_eq!((flowing.phase, flowing.speed), (None, 2_000));
+        assert_eq!(flowing.note, "2 KB/s from BitTorrent peers");
+        now.fetch_add(6_000, Ordering::SeqCst);
+        let quiet = meter.view();
+        assert_eq!(quiet.phase, Some("finding-peers"));
+        assert_eq!(quiet.note, "Waiting for BitTorrent peers · no data for 6s");
+    }
+}
+
+/// `openSource` with `openPeerStream`'s leash: the engine answers an in-process torrent stream only once peers sent
+/// the torrent's metadata, so that open waits up to the peer leash and the bridge adds no timeout of its own.
+async fn open_leashed(
+    http: &dyn HttpOpen,
+    url: &str,
+    headers: &[(String, String)],
+    cancel: &Cancel,
+    timeout: Duration,
+    peer_wait: Duration,
+) -> Result<SourceResponse, AcquireError> {
+    if !crate::external::ExternalHost::is_internal_stream_url(url) {
+        return open_source(http, url, headers, cancel, 0, timeout).await;
+    }
+    tokio::time::timeout(
+        peer_wait,
+        open_source(http, url, headers, cancel, 0, Duration::ZERO),
+    )
+    .await
+    .unwrap_or_else(|_| Err(no_peers(peer_wait)))
+}
+
 /// The offset a `content-range: bytes N-...` header answers with, the app's `/^bytes\s+(\d+)-/i`.
 pub fn content_range_start(value: &str) -> Option<u64> {
     let head = value.get(..5)?;
@@ -1168,6 +1388,11 @@ pub struct Resumable {
     max_reconnects: u32,
     job_id: String,
     eof: bool,
+    /// A BitTorrent source's meter: its reader keeps through quiet stretches up to `peer_wait`.
+    peers: Option<Arc<PeerMeter>>,
+    peer_wait: Duration,
+    /// Where an error that ends the job goes: the stream's own error reaches the job as text only.
+    sink: Arc<dyn JobSink>,
 }
 
 /// What a resumable read needs before its first byte.
@@ -1185,6 +1410,9 @@ struct ResumableConfig {
     retry_delay: Duration,
     max_reconnects: u32,
     job_id: String,
+    peers: Option<Arc<PeerMeter>>,
+    peer_wait: Duration,
+    sink: Arc<dyn JobSink>,
 }
 
 impl Resumable {
@@ -1211,11 +1439,33 @@ impl Resumable {
             max_reconnects: config.max_reconnects,
             job_id: config.job_id,
             eof: false,
+            peers: config.peers,
+            peer_wait: config.peer_wait,
+            sink: config.sink,
         }
     }
 
+    /// `endsJob`: a terminal HTTP status or a BitTorrent wait that ran out. No reopen helps, and the job ends
+    /// without a retry.
+    fn end_job(&self, error: &AcquireError) -> std::io::Error {
+        self.sink.on_source_error(error);
+        std::io::Error::other(error.message())
+    }
+
     fn seek_timeout(&self) -> Duration {
+        if self.peers.is_some() {
+            return self.peer_wait;
+        }
         self.stall * (self.reconnects + 2).min(6)
+    }
+
+    /// The leash between two chunks once bytes flow.
+    fn flow_timeout(&self) -> Duration {
+        if self.peers.is_some() {
+            self.peer_wait
+        } else {
+            self.stall
+        }
     }
 
     fn cancelled(&self) -> bool {
@@ -1318,8 +1568,9 @@ impl AsyncRead for Resumable {
                     let headers = this.request_headers();
                     let cancel = this.cancel.clone();
                     let timeout = this.seek_timeout();
+                    let peer_wait = this.peer_wait;
                     this.pending = Some(Box::pin(async move {
-                        open_source(&*http, &url, &headers, &cancel, 0, timeout).await
+                        open_leashed(&*http, &url, &headers, &cancel, timeout, peer_wait).await
                     }));
                 }
                 let pending = this.pending.as_mut().expect("set above");
@@ -1344,8 +1595,11 @@ impl AsyncRead for Resumable {
                         }
                         this.reconnects += 1;
                         if error.status().is_some_and(|s| TERMINAL_STATUS.contains(&s))
-                            || this.reconnects > this.max_reconnects
+                            || error.code() == Some(NO_PEERS)
                         {
+                            return Poll::Ready(Err(this.end_job(&error)));
+                        }
+                        if this.reconnects > this.max_reconnects {
                             return Poll::Ready(Err(std::io::Error::other(error.message())));
                         }
                         this.last_error = Some(error.message());
@@ -1359,7 +1613,7 @@ impl AsyncRead for Resumable {
                 let leash = if this.offset > 0 {
                     this.seek_timeout()
                 } else {
-                    this.stall
+                    this.flow_timeout()
                 };
                 arm(&mut this.deadline, leash);
             }
@@ -1375,6 +1629,10 @@ impl AsyncRead for Resumable {
                     }
                     this.current = None;
                     this.deadline = None;
+                    // Reconnecting would not bring a peer, and the gap lets the engine drop the ones it has.
+                    if this.peers.is_some() {
+                        return Poll::Ready(Err(this.end_job(&no_peers(this.peer_wait))));
+                    }
                     if this.total.is_none() || this.offset == 0 {
                         return Poll::Ready(Err(std::io::Error::other("Source stalled")));
                     }
@@ -1389,7 +1647,11 @@ impl AsyncRead for Resumable {
                     if read > 0 {
                         this.offset += read as u64;
                         this.reconnects = 0;
-                        arm(&mut this.deadline, this.stall);
+                        if let Some(peers) = &this.peers {
+                            peers.add(read as u64);
+                        }
+                        let leash = this.flow_timeout();
+                        arm(&mut this.deadline, leash);
                         return Poll::Ready(Ok(()));
                     }
                     this.current = None;
@@ -1431,6 +1693,9 @@ pub trait JobSink: Send + Sync {
     fn on_hash_state(&self, state: &[u8], bytes: u64);
     /// The first response's size and validators, when a transfer starts from zero.
     fn set_response(&self, total: Option<u64>, etag: Option<String>, last_modified: Option<String>);
+    /// The job's [`PeerMeter`], started on the first call: its source reads from BitTorrent peers, so its job shows
+    /// the wait or the rate. `None` when nobody watches the job.
+    fn peers(&self) -> Option<Arc<PeerMeter>>;
 }
 
 enum StreamKind {
@@ -1454,6 +1719,7 @@ pub struct JobSource<E> {
     retry_delay: Duration,
     max_reconnects: u32,
     job_id: String,
+    peer_wait: Duration,
     _error: std::marker::PhantomData<E>,
 }
 
@@ -1473,6 +1739,7 @@ impl<E: From<AcquireError> + Send> JobSource<E> {
         stall: Duration,
         retry_delay: Duration,
         max_reconnects: u32,
+        peer_wait: Duration,
     ) -> Self {
         Self {
             sink,
@@ -1488,6 +1755,7 @@ impl<E: From<AcquireError> + Send> JobSource<E> {
             retry_delay,
             max_reconnects,
             job_id,
+            peer_wait,
             _error: std::marker::PhantomData,
         }
     }
@@ -1508,6 +1776,7 @@ impl<E: From<AcquireError> + Send> JobSource<E> {
             retry_delay: Duration::ZERO,
             max_reconnects: 8,
             job_id: String::new(),
+            peer_wait: PEER_WAIT_TIMEOUT,
             _error: std::marker::PhantomData,
         }
     }
@@ -1532,8 +1801,20 @@ impl<E: From<AcquireError> + Send> JobSource<E> {
             retry_delay: Duration::ZERO,
             max_reconnects: 8,
             job_id: String::new(),
+            peer_wait: PEER_WAIT_TIMEOUT,
             _error: std::marker::PhantomData,
         }
+    }
+
+    /// The meter of a source that reads from BitTorrent peers: the in-process torrent stream from the open on,
+    /// since the engine answers it only once peers sent the torrent's metadata; any other source once its answer
+    /// says so.
+    fn track_peers(&self, url: &str, first: Option<&SourceResponse>) -> Option<Arc<PeerMeter>> {
+        let from_peers = match first {
+            Some(response) => serves_from_peers(&response.headers),
+            None => crate::external::ExternalHost::is_internal_stream_url(url),
+        };
+        if from_peers { self.sink.peers() } else { None }
     }
 
     /// `node.put`'s source factory: open at `offset`, updating `meta.expected_size` from the source.
@@ -1557,19 +1838,20 @@ impl<E: From<AcquireError> + Send> JobSource<E> {
                 let spec = self.spec.clone().expect("http source has a spec");
                 let http = self.http.clone().expect("http source has a client");
                 let base_headers = merge_headers(&[&spec.headers]);
+                let mut peers = self.track_peers(&spec.url, None);
                 if offset > 0 {
                     let mut resume_headers = base_headers.clone();
                     resume_headers.push(("range".into(), format!("bytes={offset}-")));
                     if let Some(validator) = self.etag.clone().or(self.last_modified.clone()) {
                         resume_headers.push(("if-range".into(), validator));
                     }
-                    let first = match open_source(
+                    let first = match open_leashed(
                         &*http,
                         &spec.url,
                         &resume_headers,
                         &self.cancel,
-                        0,
                         self.stall,
+                        self.peer_wait,
                     )
                     .await
                     {
@@ -1579,6 +1861,9 @@ impl<E: From<AcquireError> + Send> JobSource<E> {
                             return Err(E::from(error));
                         }
                     };
+                    if peers.is_none() {
+                        peers = self.track_peers(&spec.url, Some(&first));
+                    }
                     let start =
                         header(&first.headers, "content-range").and_then(content_range_start);
                     let rotated = self.etag.as_ref().is_some_and(|etag| {
@@ -1610,17 +1895,20 @@ impl<E: From<AcquireError> + Send> JobSource<E> {
                             retry_delay: self.retry_delay,
                             max_reconnects: self.max_reconnects,
                             job_id: self.job_id.clone(),
+                            peers,
+                            peer_wait: self.peer_wait,
+                            sink: self.sink.clone(),
                         },
                         first,
                     )))
                 } else {
-                    let first = match open_source(
+                    let first = match open_leashed(
                         &*http,
                         &spec.url,
                         &base_headers,
                         &self.cancel,
-                        0,
                         self.stall,
+                        self.peer_wait,
                     )
                     .await
                     {
@@ -1630,6 +1918,9 @@ impl<E: From<AcquireError> + Send> JobSource<E> {
                             return Err(E::from(error));
                         }
                     };
+                    if peers.is_none() {
+                        peers = self.track_peers(&spec.url, Some(&first));
+                    }
                     let total = header(&first.headers, "content-length")
                         .map(js_number)
                         .filter(|n| {
@@ -1660,6 +1951,9 @@ impl<E: From<AcquireError> + Send> JobSource<E> {
                             retry_delay: self.retry_delay,
                             max_reconnects: self.max_reconnects,
                             job_id: self.job_id.clone(),
+                            peers,
+                            peer_wait: self.peer_wait,
+                            sink: self.sink.clone(),
                         },
                         first,
                     )))
@@ -1761,6 +2055,8 @@ pub struct AcquireOptions {
     /// One attempt at the channel write of a stored file (`announceWithin`); the job then retries and shows why.
     pub announce_timeout: Duration,
     pub now_ms: Arc<dyn Fn() -> u64 + Send + Sync>,
+    /// A BitTorrent source that sends nothing for this long fails the attempt with that reason.
+    pub peer_wait: Duration,
 }
 
 impl Default for AcquireOptions {
@@ -1776,6 +2072,7 @@ impl Default for AcquireOptions {
             on_done: None,
             copy_stall: Duration::from_millis(120_000),
             announce_timeout: Duration::from_millis(60_000),
+            peer_wait: PEER_WAIT_TIMEOUT,
             now_ms: Arc::new(|| {
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -1818,6 +2115,8 @@ struct Inner<N: Node> {
     source_errors: Mutex<HashMap<String, AcquireError>>,
     concurrency: AtomicUsize,
     running: Mutex<HashMap<String, Arc<Cancel>>>,
+    /// Running jobs that read from BitTorrent peers; what they show is worked out when a client asks.
+    peer_meters: Mutex<HashMap<String, Arc<PeerMeter>>>,
     /// One channel write per job (`joinedWrites`): a retry joins the write that still runs instead of appending
     /// the op a second time.
     writes: Mutex<HashMap<String, JoinedWrite>>,
@@ -1860,6 +2159,27 @@ where
     fn with_job<R>(&self, id: &str, f: impl FnOnce(&mut Job) -> R) -> Option<R> {
         let mut jobs = self.jobs.lock().expect("acquirer jobs");
         jobs.iter_mut().find(|job| job.job_id == id).map(f)
+    }
+
+    /// `publicJob`, plus the phase, note and speed of a running peer read.
+    fn view(&self, job: &Job) -> Value {
+        let mut shown = job.public_json();
+        if job.status != JobStatus::Running {
+            return shown;
+        }
+        let meter = self
+            .peer_meters
+            .lock()
+            .expect("acquirer peer meters")
+            .get(&job.job_id)
+            .cloned();
+        if let (Some(meter), Some(map)) = (meter, shown.as_object_mut()) {
+            let view = meter.view();
+            map.insert("phase".into(), json!(view.phase));
+            map.insert("speed".into(), json!(view.speed));
+            map.insert("note".into(), json!(view.note));
+        }
+        shown
     }
 
     fn snapshot(&self, id: &str) -> Option<Job> {
@@ -1997,6 +2317,10 @@ where
 
     fn finish(self: &Arc<Self>, id: &str) {
         self.running.lock().expect("acquirer running").remove(id);
+        self.peer_meters
+            .lock()
+            .expect("acquirer peer meters")
+            .remove(id);
         self.save();
         if !self.node.closing() && !self.closed.load(Ordering::SeqCst) {
             self.next();
@@ -2320,6 +2644,7 @@ where
             self.opts.stall_timeout,
             self.opts.retry_delay,
             self.opts.max_reconnects,
+            self.opts.peer_wait,
         );
         self.source_errors
             .lock()
@@ -2486,11 +2811,13 @@ where
                 }
                 if !closed && job.status == JobStatus::Failed {
                     job.attempts = Some(job.attempts.unwrap_or(0) + 1);
-                    if error
+                    // A BitTorrent wait that ran out ends the job too: its error says no peer came, and a silent
+                    // re-run would hide that.
+                    let ended = error
                         .status()
                         .is_some_and(|status| TERMINAL_STATUS.contains(&status))
-                        || job.attempts.unwrap_or(0) >= u64::from(self.opts.max_attempts)
-                    {
+                        || error.code() == Some(NO_PEERS);
+                    if ended || job.attempts.unwrap_or(0) >= u64::from(self.opts.max_attempts) {
                         job.source = None;
                     }
                 }
@@ -2586,6 +2913,10 @@ impl JobSink for NoopSink {
         _last_modified: Option<String>,
     ) {
     }
+
+    fn peers(&self) -> Option<Arc<PeerMeter>> {
+        None
+    }
 }
 
 /// `JobSink` for one job; holds the acquirer weakly so the stream never keeps it alive.
@@ -2639,6 +2970,15 @@ where
             // Durable at once: a crash before the first hash checkpoint resumes with the response it saw.
             inner.save();
         }
+    }
+
+    fn peers(&self) -> Option<Arc<PeerMeter>> {
+        let inner = self.inner.upgrade()?;
+        let mut meters = inner.peer_meters.lock().expect("acquirer peer meters");
+        let meter = meters
+            .entry(self.job_id.clone())
+            .or_insert_with(|| Arc::new(PeerMeter::new(inner.opts.now_ms.clone())));
+        Some(meter.clone())
     }
 }
 
@@ -2705,6 +3045,7 @@ where
                 source_errors: Mutex::new(HashMap::new()),
                 concurrency: AtomicUsize::new(concurrency),
                 running: Mutex::new(HashMap::new()),
+                peer_meters: Mutex::new(HashMap::new()),
                 writes: Mutex::new(HashMap::new()),
                 announced_last: AtomicBool::new(false),
                 active: AtomicUsize::new(0),
@@ -2905,7 +3246,7 @@ where
     }
 
     pub fn get(&self, job_id: &str) -> Option<Value> {
-        self.inner.snapshot(job_id).map(|job| job.public_json())
+        self.inner.snapshot(job_id).map(|job| self.inner.view(&job))
     }
 
     pub fn list(&self) -> Vec<Value> {
@@ -2914,7 +3255,7 @@ where
             .lock()
             .expect("acquirer jobs")
             .iter()
-            .map(Job::public_json)
+            .map(|job| self.inner.view(job))
             .collect()
     }
 
