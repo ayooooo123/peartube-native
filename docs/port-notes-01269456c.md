@@ -402,3 +402,11 @@ start, the fallback folder when the drive is offline: it names no other folder.
 - 2026-12-19: `JS_REF` is app `f0ea5bb63` (app PR #919 head). Its contract change after `a9d57a528` is the move
   note kept until the copy is listed (`9f6cc4fad`, `src/providers/soulseek.js`); `326a2e9c3` and `f0ea5bb63` change
   tests only. `check.mjs` at `f0ea5bb63`: 15 of 15 match.
+- 2026-12-19: an inviter's approve of a device that sends its own writer key (stock clients send zeros) waited on
+  the writer grant with the request still pending, in both engines. A cancel, a vault lock, a close or the request's
+  timer behind it denied the device while the owner grant still landed, and the app's approve said approved. The app
+  now encrypts and takes the request before its first `await` (`src/node/pairing.js` `approve`, app `9cf7d39a4`), so
+  the device is approved exactly when its writer is granted; the port's `approve_v1` does the same before
+  `grant_writer`, and ends the session only if it is still the one it approved. Both matrices gain P5 and the
+  `GrantThen…` cells with a hand-played device that sends a writer key. `JS_REF` moves to an app commit at or after
+  `9cf7d39a4`.
