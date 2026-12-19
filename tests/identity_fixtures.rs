@@ -378,6 +378,56 @@ fn rust_written_identity_files_load_in_js() {
 }
 
 #[test]
+fn account_switch_restores_subscriber_passes_on_rollback_and_restart() {
+    for vaulted in [false, true] {
+        let dir = tempfile::tempdir().expect("private store");
+        let open = |seed: &str, vault_key: Option<String>| {
+            Identity::new(IdentityContext {
+                storage: dir.path().to_path_buf(),
+                mnemonic: None,
+                master_seed: Some(seed.repeat(32)),
+                vault_key,
+                best_effort_vault_key: false,
+                guest: false,
+                channel: MockChannel::from_config(&json!({ "primaryKey": "ab".repeat(32) })),
+            })
+            .expect("open account")
+        };
+        let request = |key: &str| json!({"channel":"ab".repeat(32),"epoch":1,"key":key.repeat(32)});
+        let id = format!("{}:1", "ab".repeat(32));
+        let mut a = open("a1", None);
+        block_on(a.add_access_key(&request("11"))).expect("A pass");
+        let vmk = vaulted.then(|| {
+            a.setup_vault(&json!({"slotKind":"keychain"}))
+                .expect("vault")
+                .vmk_hex
+        });
+        drop(a);
+        let mut b = open("b2", vmk.clone());
+        assert!(!b.access_keys().contains_key(&id), "B inherited A's pass");
+        block_on(b.add_access_key(&request("22"))).expect("B pass");
+        let rollback = b.begin_seed_switch().expect("snapshot");
+        b.switch_master_seed(&"a1".repeat(32)).expect("return A");
+        assert!(b.access_keys()[&id] == "11".repeat(32));
+        b.rollback_seed_switch(rollback).expect("rollback to B");
+        assert!(b.access_keys()[&id] == "22".repeat(32));
+        if let Some(key) = &vmk {
+            b.lock_vault();
+            assert!(b.access_keys().is_empty());
+            b.unlock_vault(&json!({"vmkHex":key})).expect("unlock");
+            let file = fs::read_to_string(dir.path().join("identity.json")).expect("plain header");
+            assert!(!file.contains("accessByAccount"));
+        }
+        drop(b);
+        let mut a = open("a1", vmk.clone());
+        assert!(a.access_keys()[&id] == "11".repeat(32));
+        a.ensure_vault_persisted().expect("persist A");
+        drop(a);
+        assert!(open("b2", vmk).access_keys()[&id] == "22".repeat(32));
+    }
+}
+
+#[test]
 fn master_seed_only_storage_and_legacy_vault_migration() {
     use peartube_native::mnemonic::derive_identity;
     use peartube_native::vault::{VaultManager, VaultMetadata};

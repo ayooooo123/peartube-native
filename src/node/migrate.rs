@@ -35,6 +35,8 @@ use crate::protocol::{hex_encode, is_hex64, js_trim};
 #[serde(rename_all = "camelCase", default)]
 pub struct MigrateOptions {
     pub legacy_dirs: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_channel: Option<String>,
     pub cleanup_ghosts: bool,
     pub force: bool,
 }
@@ -43,6 +45,7 @@ impl Default for MigrateOptions {
     fn default() -> Self {
         Self {
             legacy_dirs: Vec::new(),
+            source_channel: None,
             cleanup_ghosts: true,
             force: false,
         }
@@ -70,6 +73,12 @@ pub struct MigrateResult {
     pub zero_copy: u64,
     pub copied: u64,
     pub skipped: u64,
+    #[serde(default)]
+    pub failed: u64,
+    #[serde(default)]
+    pub errors: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub imported_channel: Option<String>,
     pub cleaned_sources: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dirs: Vec<LegacyDirMigration>,
@@ -129,7 +138,7 @@ pub async fn migrate_local_library(
 
 async fn run_migration(shared: &Shared, opts: MigrateOptions) -> Result<MigrateResult, String> {
     if closing(shared) {
-        return Ok(MigrateResult::default());
+        return Err("Library closed before migration finished".to_owned());
     }
     let (Some(channel), Some(catalog)) = (shared.channel.get(), shared.catalog.get()) else {
         return Err("Node is not open".to_owned());
@@ -144,9 +153,10 @@ async fn run_migration(shared: &Shared, opts: MigrateOptions) -> Result<MigrateR
     let mut migrated: Vec<[u8; 32]> = Vec::new();
     let mut failed_channels: HashSet<[u8; 32]> = HashSet::new();
     let mut unread: Vec<String> = Vec::new();
-    let (zero_copy, mut skipped) = migrate_same_store(
+    let (zero_copy, mut skipped, mut errors) = migrate_same_store(
         shared,
         channel,
+        opts.source_channel.as_deref(),
         &mut existing,
         &mut migrated,
         &mut failed_channels,
@@ -154,6 +164,15 @@ async fn run_migration(shared: &Shared, opts: MigrateOptions) -> Result<MigrateR
     )
     .await?;
 
+    // Prove the requested channel before adding any legacy-directory results.
+    let imported_channel = opts.source_channel.filter(|source| {
+        let complete = parse_hex32(source)
+            .is_some_and(|key| migrated.contains(&key) && !failed_channels.contains(&key));
+        if !complete && errors.is_empty() && unread.is_empty() {
+            errors.push("Original upload channel unavailable".to_owned());
+        }
+        complete
+    });
     let primary = channel.primary_key();
     let mut copied = 0u64;
     let mut failures: Vec<String> = Vec::new();
@@ -208,16 +227,20 @@ async fn run_migration(shared: &Shared, opts: MigrateOptions) -> Result<MigrateR
     }
     // Ghost sources must survive any run that did not finish clean: an unreadable store, an
     // unread channel, a copy failure, or a closing node all leave their sources in place.
-    let clean_migrated: Vec<[u8; 32]> =
-        if any_store_unreadable || closing(shared) || !unread.is_empty() || !failures.is_empty() {
-            Vec::new()
-        } else {
-            let mut seen = HashSet::new();
-            migrated
-                .into_iter()
-                .filter(|key| !failed_channels.contains(key) && seen.insert(*key))
-                .collect()
-        };
+    let clean_migrated: Vec<[u8; 32]> = if any_store_unreadable
+        || closing(shared)
+        || !unread.is_empty()
+        || !failures.is_empty()
+        || !errors.is_empty()
+    {
+        Vec::new()
+    } else {
+        let mut seen = HashSet::new();
+        migrated
+            .into_iter()
+            .filter(|key| !failed_channels.contains(key) && seen.insert(*key))
+            .collect()
+    };
     let cleaned_sources = if opts.cleanup_ghosts && !clean_migrated.is_empty() {
         cleanup_ghost_sources(shared, &primary, &clean_migrated).await
     } else {
@@ -239,11 +262,17 @@ async fn run_migration(shared: &Shared, opts: MigrateOptions) -> Result<MigrateR
             parts.join("; ")
         ));
     }
+    if closing(shared) {
+        errors.push("Library closed before migration finished".to_owned());
+    }
     Ok(MigrateResult {
         migrated: migrated_total,
         zero_copy,
         copied,
         skipped,
+        failed: errors.len() as u64,
+        errors,
+        imported_channel,
         cleaned_sources,
         dirs,
     })
@@ -317,16 +346,17 @@ async fn discover_candidate_channels(
 }
 
 /// `migrateSameStore`: every announce of a candidate channel whose blob core this device wrote is
-/// adopted and announced again in the running channel. Returns `(zeroCopy, skipped)`; a channel
+/// adopted and announced again in the running channel. Returns `(zeroCopy, skipped, errors)`; a channel
 /// that cannot be read lands in `unread`, and its ghost stays.
 async fn migrate_same_store(
     shared: &Shared,
     channel: &Channel,
+    source_channel: Option<&str>,
     existing: &mut HashSet<String>,
     migrated: &mut Vec<[u8; 32]>,
     failed_channels: &mut HashSet<[u8; 32]>,
     unread: &mut Vec<String>,
-) -> Result<(u64, u64), String> {
+) -> Result<(u64, u64, Vec<String>), String> {
     let (Some(blobs), Some(net)) = (shared.blobs.get(), shared.net.get()) else {
         return Err("Node is not open".to_owned());
     };
@@ -336,7 +366,9 @@ async fn migrate_same_store(
         .await
         .as_ref()
         .map(|identity| {
-            std::iter::once(identity.founded_key())
+            source_channel
+                .into_iter()
+                .chain(std::iter::once(identity.founded_key()))
                 .chain(identity.former_founded_keys().iter().map(String::as_str))
                 .map(str::to_owned)
                 .collect()
@@ -346,6 +378,7 @@ async fn migrate_same_store(
     let primary = channel.primary_key();
     let mut zero_copy = 0;
     let mut skipped = 0;
+    let mut errors = Vec::new();
     for (ns, key) in discover_candidate_channels(store, &founded, &primary).await? {
         if closing(shared) {
             break;
@@ -360,37 +393,51 @@ async fn migrate_same_store(
                 break;
             }
             let fingerprint = entry_fingerprint(&op);
-            if existing.contains(&fingerprint) || op.get("wrappedKey").is_some_and(js_truthy) {
+            if existing.contains(&fingerprint) {
                 skipped += 1;
                 continue;
             }
-            let adopted = match announce_from_op(&op) {
-                Some(entry) => blobs
+            let result: Result<(), String> = async {
+                if op.get("wrappedKey").is_some_and(js_truthy) {
+                    return Err("Private upload belongs to the original account".to_owned());
+                }
+                let Some(entry) = announce_from_op(&op) else {
+                    return Err("Upload data unavailable".to_owned());
+                };
+                let Some(blob_key) = op
+                    .get("blobs")
+                    .and_then(Value::as_str)
+                    .and_then(parse_hex32)
+                else {
+                    return Err("Upload data unavailable".to_owned());
+                };
+                if !blobs
                     .adopt_owned(&entry)
                     .await
-                    .map_err(|error| error.to_string())?,
-                None => false,
-            };
-            let Some(blob_key) = op
-                .get("blobs")
-                .and_then(Value::as_str)
-                .and_then(parse_hex32)
-                .filter(|_| adopted)
-            else {
-                skipped += 1;
+                    .map_err(|error| error.to_string())?
+                {
+                    return Err("Upload data unavailable".to_owned());
+                }
+                net.announce_content(blob_key);
+                let before = channel.local_length();
+                channel
+                    .append(Value::Object(next_announce(&op)))
+                    .await
+                    .map_err(|error| error.to_string())?;
+                // A dry-run can accept an op without writing it.
+                if channel.local_length() <= before {
+                    return Err("Library migration stopped: a copied entry did not land".to_owned());
+                }
+                Ok(())
+            }
+            .await;
+            if let Err(error) = result {
+                failed_channels.insert(key);
+                errors.push(format!(
+                    "channel {} adopt failed: {error}",
+                    hex_encode(&key[..6])
+                ));
                 continue;
-            };
-            net.announce_content(blob_key);
-            let before = channel.local_length();
-            channel
-                .append(Value::Object(next_announce(&op)))
-                .await
-                .map_err(|error| error.to_string())?;
-            // `append` returns without writing when its dry-run takes the op as a no-op. A copy
-            // that did not land must not cost the old channel its ghost source, so the call fails
-            // here, before the cleanup runs.
-            if channel.local_length() <= before {
-                return Err("Library migration stopped: a copied entry did not land".to_owned());
             }
             existing.insert(fingerprint);
             zero_copy += 1;
@@ -399,7 +446,7 @@ async fn migrate_same_store(
             migrated.push(key);
         }
     }
-    Ok((zero_copy, skipped))
+    Ok((zero_copy, skipped, errors))
 }
 
 /// The announce the running channel gets: the old one's public fields, nothing it did not have.
@@ -666,6 +713,44 @@ pub(crate) fn read_legacy_identity(dir: &Path) -> LegacyIdentity {
         )),
     }
     out
+}
+
+/// Before opening a new seed, reserve the pre-upgrade device list for its
+/// original account. An empty owner never grants access to the next account.
+pub(super) fn preserve_discover_owner(root: &Path) -> Result<(), String> {
+    let file = root.join("discover-owner.json");
+    let exists = |path: &Path| path.try_exists().map_err(|error| error.to_string());
+    if exists(&file)? {
+        return Ok(());
+    }
+    if !exists(&root.join("discover.json"))? && !exists(&root.join("discover.enc"))? {
+        let path = root.join("settings.json");
+        if !exists(&path)? {
+            return Ok(());
+        }
+        let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
+        let settings: Map<String, Value> =
+            serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
+        if !settings
+            .keys()
+            .any(|key| key.starts_with("slsk") && !key.contains(':'))
+        {
+            return Ok(());
+        }
+    }
+    let previous = read_legacy_identity(root);
+    previous
+        .check()
+        .map_err(|_| "Cannot identify the previous Discover account".to_owned())?;
+    let owner = if !previous.channel_key.is_empty() {
+        previous.channel_key.clone()
+    } else if !previous.seed.is_empty() {
+        channel_key_of(&previous.seed).ok_or("Cannot identify the previous Discover account")?
+    } else {
+        previous.founded.clone()
+    };
+    let bytes = format!("{{\n  \"owner\": \"{owner}\"\n}}\n");
+    write_json_state(&file, bytes.as_bytes()).map_err(|error| error.message().to_owned())
 }
 
 /// The channel a master seed owns.
@@ -1367,8 +1452,7 @@ pub async fn reclaim_legacy_storage(
         Arc::clone(&shared),
         MigrateOptions {
             legacy_dirs: legacy_dirs.clone(),
-            cleanup_ghosts: true,
-            force: false,
+            ..MigrateOptions::default()
         },
     )
     .await?;

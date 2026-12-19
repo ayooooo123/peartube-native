@@ -396,10 +396,17 @@ impl ApiServerTrait<CoreNode> for LoopbackApi {
         on_sources: Arc<dyn Fn(Vec<Source>) + Send + Sync>,
     ) -> Result<Option<String>, Self::Error> {
         let storage = node.storage_dir().to_path_buf();
+        let creator_storage = node.discover_storage()?;
         let ubit_config = storage.join("ubit").display().to_string();
-        let settings = Arc::new(tokio::sync::Mutex::new(Settings::new(
+        let soulseek_owner = if creator_storage == storage {
+            None
+        } else {
+            Some(node.status().await.channel.to_ascii_lowercase())
+        };
+        let settings = Arc::new(tokio::sync::Mutex::new(Settings::open(
             &storage,
             HashMap::new(),
+            soulseek_owner,
         )));
         let (
             slsk_user,
@@ -580,8 +587,9 @@ impl ApiServerTrait<CoreNode> for LoopbackApi {
             ubit: String::new(),
             allow_private: false,
         };
-        let discover = crate::discover::DiscoverHost::open(
-            storage,
+        let discover = crate::discover::DiscoverHost::open_with_creator_storage(
+            &storage,
+            &creator_storage,
             false,
             {
                 let node = node.clone();
