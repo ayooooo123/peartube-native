@@ -1,9 +1,10 @@
 //! Every storage-folder case in `fixtures/storage-format-reference.json` (the app's own
 //! `test/fixtures/storage-format.json`, which the app's JS engine passes) must open, stay locked or
 //! be refused here exactly as the table says, with the same error code. Each `preOpen` row runs one
-//! way the app opens its folders through the app loop, refused before any pre-open step writes.
+//! way the app opens its folders (a start, a TV receiver, the relay), refused before any pre-open
+//! step writes and before any node opens under a new key.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::future::Future;
 use std::path::Path;
@@ -11,6 +12,7 @@ use std::pin::Pin;
 
 use peartube_native::app::{AppHost, NativeApp, ReceiverStartRequest, StartRequest};
 use peartube_native::identity::{Channel, Identity, IdentityContext};
+use peartube_native::relay::Relay;
 use peartube_native::vault::decrypt_vault_payload;
 use serde_json::{Value, json};
 
@@ -228,8 +230,43 @@ type Task = Box<
         + Send,
 >;
 
-/// One `preOpen` row, as the app's `test/storage-format.test.js` runs it through its worklet.
-fn open_before(row: &Value) {
+/// Runs `task` in the app loop, as the host calls it, with cast storage `cast_storage`.
+fn in_app(cast_storage: Option<String>, task: Task) -> Result<(), String> {
+    let host = AppHost::spawn(cast_storage).expect("spawn");
+    let opened = runtime().block_on(host.call(task));
+    host.shutdown();
+    opened
+}
+
+/// The relay binary's open: `listen` (settings, keys, API) and then `start` (the node).
+fn open_relay(storage: String) -> Result<(), String> {
+    let env: HashMap<String, String> = [
+        ("PEARTUBE_STORAGE", storage),
+        ("PEARTUBE_API_HOST", "127.0.0.1".into()),
+        ("PEARTUBE_API_PORT", "0".into()),
+        ("PEARTUBE_STREAM_HOST", "127.0.0.1".into()),
+        ("PEARTUBE_STREAM_PORT", "0".into()),
+        ("PEARTUBE_HTTPS_PORT", "0".into()),
+        ("PEARTUBE_BOOTSTRAP", "127.0.0.1:9".into()),
+        ("PEARTUBE_LAN", "0".into()),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_owned(), v))
+    .collect();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    runtime.block_on(async {
+        let relay = Relay::listen(env).await?;
+        let started = relay.start().await.map(drop);
+        relay.shutdown().await;
+        started
+    })
+}
+
+/// One `preOpen` row, as the app's `test/storage-format.test.js` runs it: what it got wrong.
+fn open_before(row: &Value) -> Vec<String> {
     let name = row["name"].as_str().expect("name");
     let expect = &row["expect"];
     let root = tempfile::tempdir().expect("tempdir");
@@ -249,17 +286,21 @@ fn open_before(row: &Value) {
     let before = snapshots();
     let path = |rel: &str| root.path().join(rel).display().to_string();
     let settings = json!({ "join": false, "lan": false, "bootstrap": [] });
-    let (cast_storage, task): (Option<String>, Task) = match row["entry"].as_str() {
+    let use_receiver_key = row["useReceiverKey"] == json!(true);
+    let opened = match row["entry"].as_str() {
         Some("start") => {
-            let request: StartRequest = serde_json::from_value(json!({
+            let mut request = json!({
                 "trackersDir": path("trackers"),
                 "defaultFolder": "channels-v2",
                 "storageDir": path("node"),
                 "settings": settings,
-            }))
-            .expect("start request");
-            (
-                None,
+            });
+            if use_receiver_key {
+                request["useReceiverKey"] = json!(true);
+            }
+            let request: StartRequest = serde_json::from_value(request).expect("start request");
+            in_app(
+                use_receiver_key.then(|| path("cast")),
                 Box::new(move |app| Box::pin(async move { app.start(request).await.map(drop) })),
             )
         }
@@ -270,27 +311,41 @@ fn open_before(row: &Value) {
                 "peerStorage": row["peerStorage"].as_str().map(path),
             }))
             .expect("receiverStart request");
-            (
+            in_app(
                 Some(path("cast")),
                 Box::new(move |app| {
                     Box::pin(async move { app.receiver_start(request).await.map(drop) })
                 }),
             )
         }
+        Some("relay") => open_relay(path("relay")),
         entry => panic!("{name}: no entry {entry:?}"),
     };
-    let host = AppHost::spawn(cast_storage).expect("spawn");
-    let refused = runtime().block_on(host.call(task));
-    host.shutdown();
     let code = expect["error"].as_str().expect("error");
-    let error = refused.expect_err(&format!(
-        "{name}: opened a folder it must refuse with {code}"
-    ));
-    assert!(error.starts_with(&format!("{code}: ")), "{name}: {error}");
-    assert!(
-        snapshots() == before,
-        "{name}: every refused folder keeps every byte and gains no file or folder"
-    );
+    let mut wrong = Vec::new();
+    match opened {
+        Ok(()) => wrong.push(format!(
+            "{name}: opened a folder it must refuse with {code}"
+        )),
+        Err(error) if !error.starts_with(&format!("{code}: ")) => {
+            wrong.push(format!("{name}: refused with {error}, not {code}"));
+        }
+        Err(_) => {}
+    }
+    if snapshots() != before {
+        wrong.push(format!(
+            "{name}: every refused folder keeps every byte and gains no file or folder"
+        ));
+    }
+    for rel in expect["absent"].as_array().into_iter().flatten() {
+        let rel = rel.as_str().expect("absent path");
+        if root.path().join(rel).exists() {
+            wrong.push(format!(
+                "{name}: no node opened under a new key, yet {rel} exists"
+            ));
+        }
+    }
+    wrong
 }
 
 #[test]
@@ -298,7 +353,6 @@ fn every_way_into_a_folder_refuses_a_newer_one_before_it_writes() {
     let table: Value = serde_json::from_str(FIXTURES).expect("storage-format-reference.json");
     let rows = table["preOpen"].as_array().expect("preOpen");
     assert!(!rows.is_empty());
-    for row in rows {
-        open_before(row);
-    }
+    let wrong: Vec<String> = rows.iter().flat_map(open_before).collect();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

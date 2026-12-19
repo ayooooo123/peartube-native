@@ -797,6 +797,8 @@ pub trait CastFactory<N: crate::node::Node>: Send + Sync {
     /// `openReceiverStorage`: the storage gate, then the low-disk purge of stale Corestores.
     fn open_storage(&self, storage: &str) -> Result<(), String>;
     /// `receiverKeyPair(castStorage)` as a `createNode({ keyPair })` option: the receiver's node
-    /// runs under the key saved in its `receiver.json`, so senders find it after a restart.
-    fn receiver_key_pair(&self, storage: &str) -> Option<Value>;
+    /// runs under the key saved in its `receiver.json`, so senders find it after a restart. A cast
+    /// folder it cannot open (one a newer engine wrote) fails the open: a node under a new key
+    /// would lose every pairing. `None` only where no cast adapters are configured.
+    fn receiver_key_pair(&self, storage: &str) -> Result<Option<Value>, String>;
 }
