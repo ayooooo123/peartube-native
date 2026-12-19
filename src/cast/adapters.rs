@@ -518,8 +518,10 @@ impl CastFactory<CoreNode> for Factory {
         disk::open_receiver_storage(Path::new(storage))
     }
 
-    fn receiver_key_pair(&self, storage: &str) -> Option<Value> {
-        super::receiver::receiver_key_pair_json(Path::new(storage)).ok()
+    fn receiver_key_pair(&self, storage: &str) -> Result<Option<Value>, String> {
+        super::receiver::receiver_key_pair_json(Path::new(storage))
+            .map(Some)
+            .map_err(cast_error)
     }
 }
 

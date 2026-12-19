@@ -1435,8 +1435,8 @@ impl<N: crate::node::Node> crate::node::api::CastFactory<N> for Unconfigured {
     fn open_storage(&self, _storage: &str) -> Result<(), String> {
         Ok(())
     }
-    fn receiver_key_pair(&self, _storage: &str) -> Option<Value> {
-        None
+    fn receiver_key_pair(&self, _storage: &str) -> Result<Option<Value>, String> {
+        Ok(None)
     }
 }
 

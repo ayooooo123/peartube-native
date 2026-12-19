@@ -1432,7 +1432,7 @@ where
         }
         // Under the receiver's saved key, so the senders that paired with this TV find it again
         // after a restart.
-        let key_pair = factory.receiver_key_pair(&storage);
+        let key_pair = factory.receiver_key_pair(&storage)?;
         // The store is on disk (`peer_dir/corestore`), as the app's receiver keeps it. A RAM store
         // (RocksDB's memory env, since removed) kept everything it received on the Pi 4: 4.1–4.5 GB
         // on a 4K film against a 1.5 GB budget, while the disk store held 323–325 MB and played the
@@ -1763,13 +1763,9 @@ where
             .use_receiver_key
             .as_ref()
             .is_some_and(app_settings::js_truthy);
-        let key_pair = if use_receiver_key {
-            self.cast_factory
-                .as_ref()
-                .zip(self.cast_storage.as_deref())
-                .and_then(|(factory, storage)| factory.receiver_key_pair(storage))
-        } else {
-            None
+        let key_pair = match (use_receiver_key, &self.cast_factory, &self.cast_storage) {
+            (true, Some(factory), Some(storage)) => factory.receiver_key_pair(storage)?,
+            _ => None,
         };
         self.last_settings = Some(settings);
         let mut node_cfg = json!({
