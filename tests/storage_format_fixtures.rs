@@ -174,6 +174,25 @@ fn open_case(table: &Value, case: &Value) {
                 .block_on(identity.add_access_key(&case["accessKey"]))
                 .expect("access key");
         }
+        if let Some(key) = case["enrollKey"].as_str() {
+            // `enrollKey`: enroll and lock; the locked identity holds no seed or access key (it keeps
+            // only the identity.json fields this engine does not read), and the save after unlocking
+            // writes those from what it kept, not from the removed file.
+            let creds = json!({ "rawKeyHex": key });
+            identity.setup_vault(&creds).expect("setup vault");
+            identity.lock_vault();
+            assert!(identity.is_vault_locked(), "{name}: locked");
+            assert!(
+                identity.access_keys().is_empty(),
+                "{name}: a locked vault holds no access key"
+            );
+            assert!(
+                identity.ensure_vault().is_none(),
+                "{name}: a locked vault holds no seed"
+            );
+            fs::remove_file(dir.path().join("identity.json")).expect("remove identity.json");
+            identity.unlock_vault(&creds).expect("unlock vault");
+        }
         identity.save_identity().expect("save");
         let saved = read_json(dir.path(), "identity.json").expect("identity.json");
         let mut want = expect["identity"].clone();

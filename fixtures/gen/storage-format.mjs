@@ -51,6 +51,12 @@ async function mismatch (c) {
     } else {
       const vault = id.ensureVaultPersisted()
       if (c.accessKey) await id.addAccessKey(c.accessKey)
+      if (c.enrollKey) {
+        id.setupVault({ rawKeyHex: c.enrollKey })
+        id.lockVault()
+        rmSync(join(dir, 'identity.json'))
+        id.unlockVault({ rawKeyHex: c.enrollKey })
+      }
       id.saveIdentity()
       const saved = readJson(dir, 'identity.json')
       const minted = expect.channelKey === 'minted'
