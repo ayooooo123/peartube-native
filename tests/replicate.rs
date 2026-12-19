@@ -326,6 +326,100 @@ async fn backfill_stands_down_while_this_relay_serves_viewers() {
     seeder.close().await.expect("seeder closes");
 }
 
+/// A viewer arriving while the next window waits on the pacer still closes the open window at
+/// once, and replication switched off while it waits for the viewer ends the pass.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_viewer_closes_the_open_window_while_the_next_waits_on_the_pacer() {
+    use peartube_native::mirror::MirrorPlugin;
+    use peartube_native::traffic::{Options as TrafficOptions, TrafficGate};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let udx = libudx::UdxRuntime::new().expect("udx");
+    let bootstrap = testnet(&udx).await;
+    let (seed_dir, replica_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let seeder = node(seed_dir.path(), &bootstrap, None).await;
+    // 48 blocks of 512 KiB: a 32-block window, then a 16-block one.
+    let bytes: Vec<u8> = (0..(24 * 1024 * 1024u64))
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 5) as u8)
+        .collect();
+    let published = publish_bytes(&seeder, "imdb:tt0000012", &bytes).await;
+    let blob = &published.announce.blob;
+    // A gap in the first window: it can never finish, so an open window keeps requesting blocks.
+    seeder
+        .blob_core(&published.announce.blobs)
+        .await
+        .unwrap()
+        .clear(blob.block_offset + 4, blob.block_offset + 8)
+        .await
+        .expect("seeder drops 4 blocks");
+    let replica = node(replica_dir.path(), &bootstrap, Some(&published.channel)).await;
+    wait_listed(&replica, &["imdb:tt0000012".to_owned()]).await;
+
+    let viewing = Arc::new(AtomicBool::new(false));
+    let gate = TrafficGate::new(TrafficOptions {
+        auto_tick: false,
+        http_viewing: Some({
+            let viewing = viewing.clone();
+            Arc::new(move || viewing.load(Ordering::SeqCst))
+        }),
+        ..TrafficOptions::default()
+    });
+    gate.tick();
+    let core = replica.blob_core(&published.announce.blobs).await.unwrap();
+    assert_eq!(
+        core.core().pending_requests().await,
+        0,
+        "premise: nothing is requested before the pass"
+    );
+    // 2 Mbps books the next window more than a minute after the first one opens.
+    let replicator = Replicator::new(
+        replica.clone(),
+        replica_dir.path().to_owned(),
+        gate.clone(),
+        ReplicateConfig::new(true, &[], 0.0, 2.0),
+        None,
+    );
+    let pass = tokio::spawn({
+        let replicator = replicator.clone();
+        async move { replicator.replicate(json!({ "once": true })).await }
+    });
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while core.count_local(blob.block_offset, blob.block_offset + 4) < 4
+            || core.core().pending_requests().await == 0
+        {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("premise: the first window reaches the gap and keeps requesting");
+
+    viewing.store(true, Ordering::SeqCst);
+    gate.tick();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        core.core().pending_requests().await,
+        0,
+        "the open window closes as soon as this relay serves a viewer"
+    );
+    assert_eq!(replicator.info()["waitingForViewers"], true);
+
+    replicator.configure(ReplicateConfig::new(false, &[], 0.0, 0.0));
+    tokio::time::timeout(Duration::from_secs(5), pass)
+        .await
+        .expect("a pass switched off while it waits for a viewer ends")
+        .expect("pass");
+    viewing.store(false, Ordering::SeqCst);
+    assert_eq!(
+        core.core().pending_requests().await,
+        0,
+        "nothing is requested after the switch-off"
+    );
+
+    gate.stop();
+    replica.close().await.expect("replica closes");
+    seeder.close().await.expect("seeder closes");
+}
+
 async fn publish_bytes(
     node: &CoreNode,
     id: &str,
