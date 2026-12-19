@@ -384,3 +384,11 @@ start, the fallback folder when the drive is offline: it names no other folder.
   note kept until the source is gone (`6a9b84b81`) and pairing accepts that end on cancel, vault lock or close, with
   an owner for each direct peer join (`a9d57a528`, `src/node/peer-refs.js`); the port has both. `check.mjs` at
   `a9d57a528`: 15 of 15 match.
+- 2026-12-18: a cancel sent right behind a `pairAccept` could still lose to it. The worker runs each call up to its
+  first wait before the next one, but the port started `pairAccept`, `pairApprove` and `pairJoin` on a task of their
+  own that had not run yet, so the cancel ran first and the accept then took a fresh generation and showed its code.
+  The app runs an async function up to its first `await` at call time (`pair-candidate-dialer.js` takes `gen` before
+  its first `await`, and every worker method waits for the same `current()`). The port now does the same: a
+  detached pairing step runs to its first wait before it moves to its own task. The matrix gains `AcceptThen…`,
+  `ApproveThen…` and `JoinThen…` cells for a cancel, a vault lock and a close sent right behind each call; the app's
+  matrix has the same cells, sent through the worker's dispatch (app `326a2e9c3`, test only).
