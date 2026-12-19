@@ -207,7 +207,7 @@ struct Active {
     recovery: u64,
     pending_stops: usize,
     receiver_id: String,
-    receiver_name: String,
+    target: ReceiverTarget,
     state: CastState,
     remote: Arc<Remote>,
 }
@@ -301,7 +301,7 @@ impl Active {
     fn to_json(&self) -> Value {
         json!({
             "receiverId": self.receiver_id,
-            "receiverName": self.receiver_name,
+            "receiverName": self.target.name,
             "transport": self.remote.link.transport,
             "state": state::to_json(&self.state)
         })
@@ -633,7 +633,6 @@ impl Inner {
                 event_inner.emit_change();
             }
         });
-        let receiver_name = target.name.clone();
         let on_close: OpenHandler = Arc::new(move |_: Control| {
             let taken = {
                 let mut active = lock(&close_inner.active);
@@ -641,6 +640,12 @@ impl Inner {
                     Some(session) if session.serial == serial => {
                         if session.pending_stops != 0 {
                             close_inner.stream_relay.clear();
+                        } else {
+                            // Hand off Stop before making the disconnected session invisible.
+                            *lock(&close_inner.pending_load) = PendingLoad {
+                                target: Some(session.target.clone()),
+                                ..PendingLoad::default()
+                            };
                         }
                         active.take()
                     }
@@ -713,10 +718,21 @@ impl Inner {
                 }
                 call.as_mut().now_or_never()
             };
-            match first {
+            let result = match first {
                 Some(result) => result,
                 None => call.await,
-            }?
+            };
+            if command["action"] == "load"
+                && let Err(error) = &result
+                && matches!(error.code.as_deref(), Some("HANDLER_ERROR" | "UNKNOWN_OP"))
+            {
+                // A lost reply is not a refusal. A newer Load can already own Stop.
+                let mut pending = lock(&self.pending_load);
+                if pending.live.ptr_eq(&Arc::downgrade(&remote)) {
+                    *pending = PendingLoad::default();
+                }
+            }
+            result?
         };
         let Body::CastState(reply) = reply else {
             unreachable!("response type checked by the control channel")
@@ -729,7 +745,7 @@ impl Inner {
             recovery: mine.generation,
             pending_stops: 0,
             receiver_id: receiver_id.to_owned(),
-            receiver_name,
+            target: target.clone(),
             state,
             remote,
         })

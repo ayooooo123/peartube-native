@@ -90,12 +90,19 @@ const PART_FILE: &str = "part";
 const PART_INTO: &str = "into";
 
 /// What [`move_into_place`] writes in the temp folder before it renames its copy onto `to`: the
-/// source, `to` (both absolute) and the copy's size.
+/// source, `to` (both absolute), size and SHA-256 of the copy.
 #[derive(Serialize, Deserialize)]
 struct MoveNote {
     from: String,
     to: String,
     size: u64,
+    sha256: Option<String>,
+}
+
+fn copy_digest(path: &Path) -> std::io::Result<String> {
+    let mut hash = Sha256::new();
+    std::io::copy(&mut std::fs::File::open(path)?, &mut hash)?;
+    Ok(format!("{:x}", hash.finalize()))
 }
 
 /// Removes the file at `path`; a file that is not there is gone too (`rmSync` with `force`).
@@ -207,6 +214,7 @@ pub fn move_into_place(
         from: resolve(from).to_string_lossy().into_owned(),
         to: resolve(to).to_string_lossy().into_owned(),
         size,
+        sha256: Some(copy_digest(&part)?),
     };
     std::fs::write(
         &into,
@@ -528,6 +536,18 @@ impl Placer<'_> {
         else {
             return;
         };
+        // Old notes need the original download as proof. Never unlink a replacement source.
+        let Ok(source) = found(copy_digest(Path::new(&note.from))) else {
+            return;
+        };
+        let Some(expected) = note.sha256.as_ref().or(source.as_ref()) else {
+            return;
+        };
+        if source.as_ref().is_some_and(|hash| hash != expected)
+            || copy_digest(&to).as_ref().ok() != Some(expected)
+        {
+            return;
+        }
         if let Err(error) = remove_if_there(Path::new(&note.from)) {
             eprintln!("soulseek source removal failed: {error}");
             return;
@@ -6877,6 +6897,56 @@ mod placing_retention_tests {
             "a file of another program under the part-copy name keeps its bytes after a restart"
         );
         second.stop();
+    }
+
+    #[tokio::test]
+    async fn stopped_copy_checks_the_content_before_claiming_a_destination() -> std::io::Result<()>
+    {
+        for replaced in [true, false] {
+            let storage = tempfile::tempdir()?;
+            let root = storage.path().join("staging");
+            let dir = root.join(".slsk-part-Ab1234");
+            std::fs::create_dir_all(&dir)?;
+            std::fs::write(dir.join("owner"), "token")?;
+            let name = "01 - One.flac";
+            let (mut entry, work) = job_fixture(
+                storage.path(),
+                "copy",
+                "failed",
+                0,
+                &[(name, &track(1))],
+                &[(name, name)],
+                Some((&dir, "token")),
+            );
+            entry["placing"][0]["root"] = json!(root);
+            write_jobs(storage.path(), &[&entry]);
+            let from = work.join(name);
+            let to = root.join(name);
+            let err = move_into_place(&from, &to, &dir, &|src, dst| {
+                cross_device_rename(src, dst)?;
+                Err(std::io::Error::other("stop after rename"))
+            })
+            .expect_err("interrupted move");
+            assert_eq!(err.to_string(), "stop after rename");
+            if replaced {
+                std::fs::write(&to, track(2))?;
+            }
+            plugin(storage.path(), &Arc::default(), &served(&[]), rename_move()).stop();
+            assert_eq!(sha_at(&to), sha(&track(if replaced { 2 } else { 1 })));
+            let list = root.join(MIRRORED_LIST);
+            let names: Vec<String> = if list.try_exists()? {
+                serde_json::from_slice(&std::fs::read(list)?)?
+            } else {
+                Vec::new()
+            };
+            assert_eq!(names.iter().any(|n| n == name), !replaced);
+            if replaced {
+                assert_eq!(sha_at(&from), sha(&track(1)));
+            } else {
+                assert!(!from.try_exists()?);
+            }
+        }
+        Ok(())
     }
 
     /// A mirror whose move across file systems stops right after the move: the download is gone,

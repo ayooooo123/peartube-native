@@ -840,6 +840,34 @@ async fn failed_lookup_preserves_recovery_until_stop_or_new_play() {
 }
 
 #[tokio::test]
+async fn refused_load_is_not_a_stop_target_while_a_second_tv_connects() {
+    let dir = tempfile::tempdir().expect("storage");
+    let mut receiver = tv(Site::Cast, Some(Fault::CallFails), None);
+    receiver.dial_gate = Some(tokio::sync::Notify::new());
+    let (node, cast) = setup(&dir, receiver).await;
+    let failure = cast
+        .cast_play(&json!({"receiverId":"tv","streamUrl":"https://media.example/A"}))
+        .await
+        .expect_err("TV refused Load");
+    assert_eq!(failure.message, "No");
+    let sender = cast.clone();
+    let next = tokio::spawn(async move {
+        sender
+            .cast_play(&json!({"receiverId":"second","streamUrl":"https://media.example/B"}))
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(3), node.tv.recovering.notified())
+        .await
+        .expect("second TV connecting");
+    node.tv.stop_gate.notify_one();
+    cast.cast_stop(true).await.expect("stop");
+    node.tv.dial_gate.as_ref().expect("dial").notify_one();
+    assert!(next.await.expect("second Play").is_err());
+    assert_eq!(node.tv.commands.lock().expect("commands").as_slice(), &[1]);
+    cast.close().await;
+}
+
+#[tokio::test]
 async fn stop_reaches_the_playing_tv_before_its_load_reply() {
     use peartube_native::cast::{Receiver, ReceiverOptions};
     for (stage, method) in [
@@ -852,6 +880,7 @@ async fn stop_reaches_the_playing_tv_before_its_load_reply() {
         ("subscribe", "stop"),
         ("subscribe", "control"),
         ("dial", "stop"),
+        ("after claim", "stop"),
         ("dial", "control"),
         ("fallback", "stop"),
         ("fallback", "control"),
@@ -888,10 +917,13 @@ async fn stop_reaches_the_playing_tv_before_its_load_reply() {
                 tv.recovery_gate = Some(tokio::sync::Notify::new());
             }
         }
+        if stage == "after claim" {
+            tv.dial_gate = Some(tokio::sync::Notify::new());
+        }
         tv.load_gate = Some(tokio::sync::Notify::new());
         let (node, cast) = setup(&dir, tv).await;
         let sender = cast.clone();
-        let first = tokio::spawn(async move {
+        let mut first = tokio::spawn(async move {
             sender
                 .cast_play(&json!({"receiverId":"tv","streamUrl":"https://media.example/A"}))
                 .await
@@ -904,6 +936,25 @@ async fn stop_reaches_the_playing_tv_before_its_load_reply() {
         let mut waiting = Box::pin(cast.cast_play(&replacement));
         if stage == "waiting" {
             assert!(futures_util::poll!(&mut waiting).is_pending());
+        }
+        if stage == "after claim" {
+            node.tv.load_gate.as_ref().expect("gate").notify_one();
+            (&mut first)
+                .await
+                .expect("first Play")
+                .expect("Load acknowledged");
+            node.conns.lock().expect("conns")[0].clone().close();
+            tokio::time::timeout(Duration::from_secs(3), node.tv.recovering.notified())
+                .await
+                .expect("reconnect started");
+            let mut stop = Box::pin(cast.cast_stop(true));
+            assert!(futures_util::poll!(&mut stop).is_pending());
+            node.tv.dial_gate.as_ref().expect("dial").notify_one();
+            stop.await.expect("stop");
+            assert_eq!(receiver.state()["playing"], false);
+            cast.close().await;
+            receiver.close().await;
+            continue;
         }
         if node.tv.disconnect.is_some() {
             node.tv.load_gate.as_ref().expect("gate").notify_one();
