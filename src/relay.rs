@@ -132,6 +132,8 @@ impl Relay {
                 .map_or("./peartube-data", String::as_str),
         );
         create_private_dir(&storage).map_err(|e| format!("storage {}: {e}", storage.display()))?;
+        // A folder a newer engine wrote stops the relay before it writes settings or keys there.
+        crate::storage_format::assert_storage_format(&storage).map_err(|e| e.to_string())?;
         let settings = Settings::new(&storage, env.clone());
         let cinemeta = text(&settings.get("cinemetaUrl"));
         let channel = text(&settings.get("channel"));

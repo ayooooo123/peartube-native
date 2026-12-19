@@ -22,6 +22,7 @@ use crate::mnemonic::{
     generate_mnemonic, mnemonic_to_master_seed, normalize_mnemonic, validate_mnemonic,
 };
 use crate::protocol::{clean_text, hex_encode, is_hex64, js_trim};
+use crate::storage_format::{StorageError, assert_storage_format, mark_storage_format};
 use crate::vault::{
     PublicVaultSlot, VaultError, VaultManager, VaultMetadata, VaultRemoveSlotResult,
     VaultSealPendingResult, VaultSetupResult, VaultStatus, VaultUnlockResult,
@@ -80,18 +81,68 @@ pub struct IdentityContext<C> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IdentityError {
     message: String,
+    code: Option<&'static str>,
 }
 
 impl IdentityError {
     fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
+            code: None,
         }
     }
 
     pub fn message(&self) -> &str {
         &self.message
     }
+
+    /// The app error's `code` for a refused folder (`STORAGE_FORMAT_TOO_NEW`,
+    /// `STORAGE_FORMAT_UNREADABLE`, `IDENTITY_UNREADABLE`); `None` for any other error.
+    pub fn code(&self) -> Option<&'static str> {
+        self.code
+    }
+}
+
+impl From<StorageError> for IdentityError {
+    fn from(error: StorageError) -> Self {
+        Self {
+            message: error.message().to_owned(),
+            code: Some(error.code()),
+        }
+    }
+}
+
+/// The `identity.json` fields this engine reads. Any other field belongs to a newer engine and is
+/// written back as found.
+const IDENTITY_FIELDS: [&str; 5] = [
+    "masterSeed",
+    "mnemonic",
+    "founded",
+    "formerFounded",
+    "accessKeys",
+];
+
+/// `identityUnreadable`: the open fails and mints nothing.
+fn identity_unreadable(detail: impl fmt::Display) -> IdentityError {
+    StorageError::new(
+        "IDENTITY_UNREADABLE",
+        format_args!("{detail}; refusing to create a new identity beside it"),
+    )
+    .into()
+}
+
+/// `vaultSeed`: the seed of an unlocked vault payload. A payload with no seed this engine reads is
+/// a newer engine's: the vault locks again and nothing mints a seed over it.
+fn vault_seed(vault_mgr: &mut VaultManager, payload: &Value) -> Result<String, IdentityError> {
+    let seed = parse_optional_seed_from_json(payload, false)?;
+    if !seed.is_empty() {
+        return Ok(seed);
+    }
+    vault_mgr.lock();
+    Err(identity_unreadable(format_args!(
+        "{} holds no identity this engine can read",
+        vault_mgr.vault_file().display()
+    )))
 }
 
 impl fmt::Display for IdentityError {
@@ -187,6 +238,8 @@ pub struct Identity<C: Channel> {
     /// Channels this device founded before `founded_key` replaced them, in the order they were
     /// replaced; same-store migration still imports their items.
     former_founded: Vec<String>,
+    /// The `identity.json` fields this engine does not read, written back as found.
+    extra_fields: Map<String, Value>,
     guest: bool,
     dirty: bool,
 }
@@ -471,11 +524,14 @@ fn resolve_setup_slot(opts: &Value) -> Value {
 }
 
 impl<C: Channel> Identity<C> {
-    /// Reads `vault.enc` (if configured) and refuses an unreadable or corrupt `identity.json`.
+    /// Refuses a folder a newer engine wrote, an `identity.json` or `vault.enc` it cannot read
+    /// (left byte for byte), then reads `vault.enc` (if configured) and records the folder format.
     pub fn new(ctx: IdentityContext<C>) -> Result<Self, IdentityError> {
         let file = ctx.storage.join("identity.json");
+        // A folder a newer engine wrote is refused before anything here reads or writes it.
+        let folder_format = assert_storage_format(&ctx.storage)?;
         let mut vault_mgr = VaultManager::new(&ctx.storage);
-        let saved = match crate::external::store::load_json_state(
+        let saved = crate::external::store::load_json_state_in_place(
             &file,
             || Value::Object(Map::new()),
             |bytes| {
@@ -485,24 +541,27 @@ impl<C: Channel> Identity<C> {
                 }
                 Ok(value)
             },
-        ) {
-            Ok(saved) => saved,
-            Err(crate::external::store::StateReadError::Unreadable { .. }) => {
-                return Err(IdentityError::new(
-                    "unreadable identity.json; never silently regenerates keys on repeat read or restart",
-                ));
-            }
-            Err(crate::external::store::StateReadError::Quarantined { .. }) => {
-                return Err(IdentityError::new(
-                    "identity.json was quarantined earlier; refusing to regenerate keys on repeat read or restart",
-                ));
-            }
-            Err(crate::external::store::StateReadError::Corrupt { .. }) => {
-                return Err(IdentityError::new(
-                    "corrupt identity.json quarantined (see .corrupt-* backup); never silently regenerates keys",
-                ));
-            }
-        };
+        )
+        .map_err(|err| {
+            identity_unreadable(format_args!(
+                "cannot read {} ({})",
+                file.display(),
+                err.message()
+            ))
+        })?;
+        if !vault_mgr.is_configured() && vault_mgr.vault_file().exists() {
+            return Err(identity_unreadable(format_args!(
+                "cannot read {}",
+                vault_mgr.vault_file().display()
+            )));
+        }
+        let extra_fields: Map<String, Value> = saved
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(key, _)| !IDENTITY_FIELDS.contains(&key.as_str()))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
 
         let mut access_keys = Map::new();
         let vault_meta = vault_mgr.metadata();
@@ -537,14 +596,11 @@ impl<C: Channel> Identity<C> {
             if let Some(vk) = ctx.vault_key.filter(|k| !k.is_empty()) {
                 match vault_mgr.unlock(&json!({ "vmkHex": vk })) {
                     Ok(unlocked) => {
-                        current_seed_hex = parse_optional_seed_from_json(&unlocked, false)?;
-                        if !current_seed_hex.is_empty() {
-                            vault = Some(derive_identity_from_seed_hex(&current_seed_hex)?);
-                        }
+                        current_seed_hex = vault_seed(&mut vault_mgr, &unlocked)?;
+                        vault = Some(derive_identity_from_seed_hex(&current_seed_hex)?);
                         load_access_map(&mut access_keys, unlocked.get("accessKeys"));
-                        if unlocked.get("mnemonic").is_some_and(js_truthy)
-                            && !current_seed_hex.is_empty()
-                        {
+                        // Auto-migrate legacy vault payloads that still contained plaintext `mnemonic`.
+                        if unlocked.get("mnemonic").is_some_and(js_truthy) {
                             dirty = true;
                         }
                     }
@@ -599,6 +655,7 @@ impl<C: Channel> Identity<C> {
             dirty = (!current_seed_hex.is_empty() && current_seed_hex != saved_seed)
                 || (saved.get("mnemonic").is_some_and(js_truthy) && !current_seed_hex.is_empty());
         }
+        mark_storage_format(&ctx.storage, folder_format)?;
 
         Ok(Self {
             channel: ctx.channel,
@@ -610,6 +667,7 @@ impl<C: Channel> Identity<C> {
             vault,
             founded_key,
             former_founded,
+            extra_fields,
             guest: ctx.guest,
             dirty,
         })
@@ -714,6 +772,7 @@ impl<C: Channel> Identity<C> {
             ),
         );
         payload.insert("accessKeys".to_owned(), Value::Object(access_keys.clone()));
+        payload.extend(self.extra_fields.clone());
         let mut text = serde_json::to_string_pretty(&Value::Object(payload))
             .map_err(|e| IdentityError::new(e.to_string()))?;
         // `writeJsonState` writes a trailing newline; keep the bytes byte-equal to the app's.
@@ -814,19 +873,16 @@ impl<C: Channel> Identity<C> {
     /// `masterSeed`-only, and drains `sealed-pending.ndjson`.
     pub fn unlock_vault(&mut self, creds: &Value) -> Result<VaultUnlockResult, IdentityError> {
         let payload = self.vault_mgr.unlock(creds)?;
+        let next_seed = vault_seed(&mut self.vault_mgr, &payload)?;
         if let Some(mut old) = self.vault.take() {
             old.zeroize();
         }
         self.current_seed_hex.zeroize();
-        self.current_seed_hex = parse_optional_seed_from_json(&payload, false)?;
-        self.vault = if !self.current_seed_hex.is_empty() {
-            derive_identity_from_seed_hex(&self.current_seed_hex).ok()
-        } else {
-            None
-        };
+        self.current_seed_hex = next_seed;
+        self.vault = derive_identity_from_seed_hex(&self.current_seed_hex).ok();
         load_access_map(&mut self.access_keys, payload.get("accessKeys"));
         // Silently migrate legacy vault.enc payloads that stored `mnemonic` to `masterSeed`-only on unlock.
-        if payload.get("mnemonic").is_some_and(js_truthy) && !self.current_seed_hex.is_empty() {
+        if payload.get("mnemonic").is_some_and(js_truthy) {
             let _ = self.save_identity();
         }
         let pending = match &self.vault {
@@ -1401,43 +1457,26 @@ mod tests {
     }
 
     #[test]
-    fn corrupt_identity_quarantines_and_never_regenerates_on_first_repeat_or_fresh_open() {
+    fn corrupt_identity_stays_in_place_and_never_regenerates_on_first_or_repeat_open() {
         let dir = tempfile::tempdir().expect("tempdir");
         let file = dir.path().join("identity.json");
         let corrupt = b"{ this is not valid identity json ";
         std::fs::write(&file, corrupt).expect("write corrupt identity");
 
-        // First read, repeat read, and fresh open all fail loudly instead of minting new keys.
-        assert!(
-            Identity::new(context(dir.path())).is_err(),
-            "first read must fail"
-        );
-        assert!(
-            Identity::new(context(dir.path())).is_err(),
-            "repeat read must fail"
-        );
-        assert!(
-            Identity::new(context(dir.path())).is_err(),
-            "fresh open must fail"
-        );
+        // First and repeat reads both fail loudly instead of minting new keys.
+        for attempt in ["first", "repeat"] {
+            let error = Identity::new(context(dir.path()))
+                .err()
+                .unwrap_or_else(|| panic!("{attempt} read must fail"));
+            assert_eq!(error.code(), Some("IDENTITY_UNREADABLE"), "{attempt} read");
+        }
 
-        // No live identity.json was regenerated; the corrupt bytes are preserved in a backup.
-        assert!(
-            !file.exists(),
-            "corrupt identity.json must not be silently overwritten"
-        );
-        let backups: Vec<_> = std::fs::read_dir(dir.path())
-            .expect("read dir")
-            .filter_map(|e| e.ok())
-            .filter(|e| e.file_name().to_string_lossy().contains("corrupt"))
-            .collect();
-        assert!(
-            !backups.is_empty(),
-            "a .corrupt-* backup must preserve the original bytes"
-        );
+        // The corrupt bytes stay where they were, and the folder gains no file.
+        assert_eq!(std::fs::read(&file).expect("identity bytes"), corrupt);
         assert_eq!(
-            std::fs::read(backups[0].path()).expect("read backup"),
-            corrupt
+            std::fs::read_dir(dir.path()).expect("read dir").count(),
+            1,
+            "nothing is written beside a corrupt identity.json"
         );
     }
 

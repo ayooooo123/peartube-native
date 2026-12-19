@@ -53,6 +53,7 @@ pub mod settings;
 pub mod ssrf;
 #[cfg(test)]
 mod state_quarantine_tests;
+pub mod storage_format;
 mod suspend;
 pub mod tags;
 pub mod traffic;
