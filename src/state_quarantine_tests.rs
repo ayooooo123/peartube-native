@@ -251,7 +251,7 @@ fn a_corrupt_meta_channel_file_keeps_the_owned_key() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("meta-channel.json");
     fs::write(&path, b"[]").expect("wrong shape");
-    assert!(load_meta_channel(dir.path()).is_none());
+    assert!(load_meta_channel(dir.path()).is_err());
     let backup = find_quarantine_backup(&path)
         .expect("scan")
         .expect("backup");
@@ -268,11 +268,20 @@ fn a_corrupt_meta_channel_file_keeps_the_owned_key() {
     );
 
     let fresh = tempfile::tempdir().expect("tempdir");
+    assert_eq!(load_meta_channel(fresh.path()).expect("first setup"), None);
     fs::write(fresh.path().join("meta-channel.json"), b"{}").expect("no key");
-    assert!(load_meta_channel(fresh.path()).is_none());
-    save_meta_channel(fresh.path(), &replacement).expect("an object without a key is no channel");
+    assert!(load_meta_channel(fresh.path()).is_err());
+    assert!(save_meta_channel(fresh.path(), &replacement).is_err());
+    fs::write(
+        fresh.path().join("meta-channel.json"),
+        serde_json::to_vec(&replacement).expect("encode"),
+    )
+    .expect("restore");
     assert_eq!(
-        load_meta_channel(fresh.path()).expect("saved").key,
+        load_meta_channel(fresh.path())
+            .expect("read")
+            .expect("saved")
+            .key,
         "cc".repeat(32)
     );
 }

@@ -405,8 +405,20 @@ impl Relay {
                             // only following it again resumes it, at once; any other change (a
                             // lost channel missing from the list) leaves it as it is. The saved key
                             // is never forgotten.
+                            if let Some(key) = change.removed.as_deref().and_then(meta_key_of) {
+                                let mut status =
+                                    meta_channel.lock().unwrap_or_else(|e| e.into_inner());
+                                if status["key"] == key {
+                                    mirror_stop
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .store(true, Ordering::Release);
+                                    *status = json!({ "key": key, "state": "paused", "error": "Pause not saved; retry unfollow" });
+                                }
+                            }
                             if let Some(mut saved) =
                                 crate::node::meta_helpers::load_meta_channel(&storage)
+                                    .map_err(|error| HttpError::new(500, error))?
                             {
                                 let names = |spec: &Option<String>| {
                                     spec.as_deref().and_then(meta_key_of).as_ref()
@@ -767,7 +779,7 @@ impl Relay {
             "shareMagnetIndex": self.0.external.capabilities().p2p_magnet_index
                 && !js_truthy(&cfg("privateRouting")),
             "relayThrough": list("relayThrough"),
-            "metaSources": node_meta_sources(&self.0.storage, strings(&cfg("metaSources"))),
+            "metaSources": node_meta_sources(&self.0.storage, strings(&cfg("metaSources")))?,
             "p2pOnlyMetadata": p2p_only_meta,
             "seedFullMetadata": js_truthy(&cfg("seedFullMetadata")),
             // A relay's job: announce the complete copies it caches, not only what it published.
@@ -1275,7 +1287,7 @@ impl Relay {
             self.sync_directory(&node, &sources).await?;
         }
         self.apply_meta_settings(&node, &changed, &auto_mirror)
-            .await;
+            .await?;
         if has(&["cinemetaUrl"]) {
             self.0
                 .external_settings
@@ -1681,12 +1693,12 @@ impl Relay {
         node: &Arc<CoreNode>,
         changed: &[String],
         auto_mirror: &AutoMirror,
-    ) {
+    ) -> Result<(), String> {
         let has = |keys: &[&str]| changed.iter().any(|key| keys.contains(&key.as_str()));
         if has(&["metaSources"]) {
             let meta = node.meta();
             let want: std::collections::HashSet<String> =
-                node_meta_sources(&self.0.storage, strings(&self.cfg("metaSources").await))
+                node_meta_sources(&self.0.storage, strings(&self.cfg("metaSources").await))?
                     .into_iter()
                     .collect();
             for src in meta.list_sources() {
@@ -1712,6 +1724,7 @@ impl Relay {
         {
             self.trigger_auto_mirror_metadata(node, auto_mirror).await;
         }
+        Ok(())
     }
 
     /// Opens the relay's own metadata channel and, when the auto-mirror is on, mirrors into it.
@@ -1761,14 +1774,11 @@ impl Relay {
 /// `nodeMetaSources`: the followed metadata sources the node opens itself, every one but the
 /// relay's own channel, which opens only through `run_auto_mirror_metadata`. A channel whose
 /// corestore is gone is then reported as lost instead of stopping the open.
-fn node_meta_sources(storage: &Path, keys: Vec<String>) -> Vec<String> {
-    let Some(own) = crate::node::meta_helpers::load_meta_channel(storage).map(|saved| saved.key)
-    else {
-        return keys;
-    };
-    keys.into_iter()
-        .filter(|key| meta_key_of(key).as_ref() != Some(&own))
-        .collect()
+fn node_meta_sources(storage: &Path, mut keys: Vec<String>) -> Result<Vec<String>, String> {
+    if let Some(own) = crate::node::meta_helpers::load_meta_channel(storage)? {
+        keys.retain(|key| meta_key_of(key).as_ref() != Some(&own.key));
+    }
+    Ok(keys)
 }
 
 /// `metaKeyOf`: the key a metadata source spec names, as the node opens it (any case, a 64-hex key
@@ -1826,7 +1836,7 @@ async fn run_auto_mirror_metadata(relay: &Relay, node: &Arc<CoreNode>) -> Result
             *status = json!({ "key": key, "state": state, "error": error });
         }
     };
-    let meta_key = match crate::node::meta_helpers::load_meta_channel(&relay.0.storage) {
+    let meta_key = match crate::node::meta_helpers::load_meta_channel(&relay.0.storage)? {
         Some(saved)
             if {
                 let status = relay

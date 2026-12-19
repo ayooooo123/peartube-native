@@ -148,6 +148,47 @@ async fn wait_meta(addr: SocketAddr, done: impl Fn(&Value) -> bool) -> Value {
 
 const TOKEN: &str = "owner-token";
 
+#[tokio::test(flavor = "multi_thread")]
+async fn unreadable_metadata_state_blocks_startup_and_unfollow_until_restored() {
+    for startup in [true, false] {
+        let dir = tempfile::tempdir().expect("storage");
+        let file = dir.path().join("meta-channel.json");
+        let mut options = env(dir.path());
+        options.insert("PEARTUBE_API_TOKEN".into(), TOKEN.into());
+        options.insert("PEARTUBE_AUTO_MIRROR_METADATA".into(), "1".into());
+        let relay = Relay::listen(options).await.expect("listen");
+        if startup {
+            std::fs::create_dir(&file).expect("unreadable record");
+            assert!(relay.start().await.is_err(), "must not found a channel");
+        } else {
+            relay.start().await.expect("first setup");
+            let addr = relay.addresses()[0];
+            let status = wait_meta(addr, |s| !s.is_null()).await;
+            let key = status["key"].as_str().expect("saved key");
+            let path = format!("/v1/meta/sources/{key}");
+            let saved = std::fs::read(&file).expect("backup");
+            std::fs::remove_file(&file).expect("move aside");
+            std::fs::create_dir(&file).expect("unreadable record");
+            for expected in [500, 200] {
+                let route = path.clone();
+                tokio::task::spawn_blocking(move || {
+                    try_request_json_as(addr, "DELETE", &route, "", TOKEN, expected)
+                })
+                .await
+                .expect("response");
+                if expected == 500 {
+                    std::fs::remove_dir(&file).expect("remove obstruction");
+                    std::fs::write(&file, &saved).expect("restore");
+                }
+            }
+            let record: Value =
+                serde_json::from_slice(&std::fs::read(file).expect("read")).expect("json");
+            assert_eq!(record["paused"], true);
+        }
+        relay.shutdown().await;
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Step {
     None,
@@ -284,7 +325,7 @@ async fn the_relays_own_metadata_channel_over_its_lifecycle() {
             assert_eq!(status["state"], "lost", "{name}: lost without its store");
             let body = json!({ "key": "cd".repeat(32) }).to_string();
             tokio::task::spawn_blocking(move || {
-                try_request_json_as(addr, "POST", "/v1/meta/sources", &body, TOKEN)
+                try_request_json_as(addr, "POST", "/v1/meta/sources", &body, TOKEN, 200)
             })
             .await
             .unwrap();
@@ -310,7 +351,7 @@ async fn the_relays_own_metadata_channel_over_its_lifecycle() {
             let key = status["key"].as_str().unwrap_or_default().to_owned();
             let path = format!("/v1/meta/sources/{key}");
             tokio::task::spawn_blocking(move || {
-                try_request_json_as(addr, "DELETE", &path, "", TOKEN)
+                try_request_json_as(addr, "DELETE", &path, "", TOKEN, 200)
             })
             .await
             .unwrap();
@@ -318,7 +359,7 @@ async fn the_relays_own_metadata_channel_over_its_lifecycle() {
             assert_eq!(paused["state"], "paused", "{name}: unfollowing pauses");
             let body = json!({ "uri": format!("peartube://meta/{key}") }).to_string();
             tokio::task::spawn_blocking(move || {
-                try_request_json_as(addr, "POST", "/v1/meta/sources", &body, TOKEN)
+                try_request_json_as(addr, "POST", "/v1/meta/sources", &body, TOKEN, 200)
             })
             .await
             .unwrap();
@@ -371,6 +412,7 @@ fn try_request_json_as(
     path: &str,
     body: &str,
     token: &str,
+    expected: u16,
 ) -> (u16, Value) {
     let mut stream = TcpStream::connect(addr).expect("api listens");
     stream
@@ -392,7 +434,7 @@ fn try_request_json_as(
         .and_then(|code| code.parse().ok())
         .expect("status");
     let answer = serde_json::from_str(body).unwrap_or(Value::Null);
-    assert_eq!(status, 200, "{method} {path}: {answer}");
+    assert_eq!(status, expected, "{method} {path}: {answer}");
     (status, answer)
 }
 

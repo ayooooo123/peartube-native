@@ -1528,26 +1528,22 @@ pub fn save_meta_channel(storage_dir: &Path, channel: &PersistedMetaChannel) -> 
         .map_err(|e| e.message())
 }
 
-/// Loads the node's own metadata channel info from `<storage>/meta-channel.json`. A file that is
-/// not a JSON object is moved aside (`readSavedMetaChannelKey`); an object without a valid key is
-/// no channel.
-pub fn load_meta_channel(storage_dir: &Path) -> Option<PersistedMetaChannel> {
-    let saved = crate::external::store::load_json_state(
+/// Only an absent, unblocked state file means first setup.
+pub fn load_meta_channel(storage_dir: &Path) -> Result<Option<PersistedMetaChannel>, String> {
+    crate::external::store::load_json_state(
         &storage_dir.join("meta-channel.json"),
         || None,
-        |bytes| match serde_json::from_slice::<Value>(bytes) {
-            Ok(value) if value.is_object() => Ok(Some(value)),
-            Ok(_) => Err("State file failed schema validation".to_owned()),
-            Err(err) => Err(err.to_string()),
+        |bytes| {
+            let mut rec: PersistedMetaChannel =
+                serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+            rec.key.make_ascii_lowercase();
+            if !is_hex64(&rec.key) {
+                return Err("Invalid metadata channel key".to_owned());
+            }
+            Ok(Some(rec))
         },
     )
-    .unwrap_or_else(|error| {
-        eprintln!("meta-channel.json load failed: {}", error.message());
-        None
-    })?;
-    let mut rec: PersistedMetaChannel = serde_json::from_value(saved).ok()?;
-    rec.key = rec.key.trim().to_ascii_lowercase();
-    is_hex64(&rec.key).then_some(rec)
+    .map_err(|error| format!("meta-channel.json load failed: {}", error.message()))
 }
 
 // --- Deterministic ACL-gated Autobee Handlers for Metadata Channels ---
