@@ -925,7 +925,7 @@ impl Relay {
         // (`state.mirror = mirrorHost = host`) the API reaches the plugins and lists every
         // provider's jobs, not only after the startup backfill.
         *self.0.host.lock().unwrap() = Some(mirror.clone());
-        *self.0.mirror.lock().unwrap() = Some(mirror.clone());
+        *self.0.mirror.lock().expect("the mirror slot") = Some(mirror.clone());
         node.serve_search(search_serve(&media_check, global_search));
         let (done, started) = tokio::sync::watch::channel(false);
         let replication = self
@@ -2730,7 +2730,7 @@ mod tests {
         });
         // `onstarting`: the relay holds the opened plugin host.
         tokio::time::timeout(std::time::Duration::from_secs(30), async {
-            while relay.0.host.lock().unwrap().is_none() {
+            while relay.0.host.lock().expect("the host slot").is_none() {
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
         })

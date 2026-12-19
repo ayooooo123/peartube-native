@@ -1101,7 +1101,9 @@ impl Node for FakeNode {
     async fn sync_local_channel(&self) -> Result<SyncResult, Self::Error> {
         self.push(json!({"method": "syncLocalChannel"}));
         let mut held = self.backfill_held.subscribe();
-        let _ = held.wait_for(|held| !*held).await;
+        held.wait_for(|held| !*held)
+            .await
+            .expect("the node keeps the backfill hold");
         Ok(self.backfill.lock().unwrap().clone())
     }
 
@@ -6170,7 +6172,10 @@ mod write_stall {
             "the backfill still holds the startup"
         );
         bench.node.backfill_held.send_replace(false);
-        starting.await.expect("the startup ends");
+         tokio::time::timeout(Duration::from_secs(10), starting)
+             .await
+             .expect("the backfill finishes")
+             .expect("the startup ends");
         host.close().await;
     }
 
@@ -6283,8 +6288,11 @@ mod write_stall {
             on_progress: youtube::ProgressFn,
         ) -> youtube::BackendFuture<PathBuf> {
             if self.downloads.fetch_add(1, Ordering::SeqCst) + 1 == 2 {
-                *self.held.lock().unwrap() = std::fs::read(&self.list).ok();
-                let _ = std::fs::remove_file(&self.list);
+                let held = std::fs::read(&self.list).ok();
+                if held.is_some() {
+                    std::fs::remove_file(&self.list).unwrap();
+                }
+                *self.held.lock().unwrap() = held;
                 std::fs::create_dir_all(self.list.join("blocked")).unwrap();
             }
             youtube::Backend::download(
@@ -6537,22 +6545,22 @@ mod write_stall {
                 "queued",
                 "{kind}: the second save waits"
             );
-            let closing = tokio::spawn({
-                let host = host.clone();
-                async move { host.close().await }
-            });
-            // The close keeps the list before it ends the running save.
-            until!(
-                format!("{kind}: the close ends the first save"),
-                ended(&job(&host, &first))
-            );
+             // Stop freezes the list and then waits for the download. Cancel before the
+             // download task runs again, while the second job is still queued.
+             let closing = host.close();
+             tokio::pin!(closing);
+             assert!(futures_util::poll!(&mut closing).is_pending());
             let answer = cancel(&host, &id);
             assert!(
                 refused(&answer, "closing"),
                 "{kind}: Cancel fails while the engine closes: {answer:?}"
             );
-            closing.await.unwrap();
-            let saved: Value = serde_json::from_slice(&std::fs::read(&list).unwrap()).unwrap();
+             assert!(refused(&answer, "not cancelled"), "{kind}: {answer:?}");
+             tokio::time::timeout(Duration::from_secs(10), closing)
+                 .await
+                 .expect("the close finishes");
+             assert!(ended(&job(&host, &first)), "{kind}: the first save stops");
+             let saved: Value = serde_json::from_slice(&std::fs::read(&list).unwrap()).unwrap();
             let entry = saved["jobs"]
                 .as_array()
                 .and_then(|jobs| jobs.iter().find(|entry| entry["jobId"] == id.as_str()));
@@ -6561,6 +6569,45 @@ mod write_stall {
                 Some(json!("queued")),
                 "{kind}: the file still has it queued: {saved}"
             );
+
+             let restarted = bench.host(HostOpts::default()).await;
+             until!(
+                 format!("{kind}: both interrupted saves finish after the restart"),
+                 job(&restarted, &first)["status"] == "done"
+                     && job(&restarted, &id)["status"] == "done"
+             );
+             assert_eq!(job(&restarted, &id)["created"], second["job"]["created"]);
+             restarted.close().await;
+         }
+     }
+
+     #[tokio::test]
+     async fn a_frozen_list_refuses_new_saves_and_removals_across_a_restart() {
+         for kind in SAVERS {
+             let bench = Bench::new();
+             let host = bench.host(HostOpts::default()).await;
+             let done = save_wait(&host, kind, restart_payload(kind)).await;
+             let id = done["jobId"].as_str().expect("the save ends");
+             host.close().await;
+
+             let removal = cancel(&host, id);
+             assert!(refused(&removal, "closing"), "{kind}: {removal:?}");
+             assert!(refused(&removal, "not removed"), "{kind}: {removal:?}");
+             let save = host
+                 .mirror_provider(kind, late_save(kind, "Other", 1, 'o'))
+                 .await;
+             assert!(
+                 matches!(&save, Err(error) if error.status == Some(503)
+                     && error.message.contains("closing") && error.message.contains("not started")),
+                 "{kind}: {save:?}"
+             );
+             assert_eq!(host.list_provider_jobs().len(), 1);
+             assert_eq!(job(&host, id)["status"], "done");
+
+             let restarted = bench.host(HostOpts::default()).await;
+             assert_eq!(restarted.list_provider_jobs().len(), 1);
+             assert_eq!(job(&restarted, id)["status"], "done");
+             restarted.close().await;
         }
     }
 

@@ -3,7 +3,7 @@
 //! the move of the saved files into the import folder, and the result of their import.
 
 use std::collections::HashMap;
-use std::fmt::Write as _;
+ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -738,6 +738,10 @@ impl JobStore {
     /// runs again what the close cancels.
     pub fn freeze(&self, jobs: impl FnOnce() -> Vec<Arc<Job>>, now: u64) {
         let mut kept = self.kept();
+         // A repeated stop must not replace the restart snapshot with shutdown cancellations.
+         if kept.frozen.is_some() {
+             return;
+         }
         kept.restored.clear();
         let jobs = jobs();
         self.write(&mut kept, &jobs, now);
@@ -843,7 +847,8 @@ impl JobStore {
                 }
             };
             if status != "cancelled" {
-                let _ = write!(state, "{}:{status}:{phase}:{note}:{skipped}|", job.id);
+                 write!(state, "{}:{status}:{phase}:{note}:{skipped}|", job.id)
+                     .expect("writing to a String cannot fail");
             }
         }
         if kept.written.as_deref() == Some(state.as_str()) {
