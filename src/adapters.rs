@@ -32,6 +32,10 @@ use crate::protocol::API_PORT;
 use crate::providers::{soulseek, youtube};
 use crate::settings::{CINEMETA_URL, Settings};
 
+/// The providers whose save jobs write `<name>-work`. Acquire jobs use their own `ubit-dl-*` folders and Soulseek
+/// uses `.slsk-job-*`, so neither of them holds Clear Cache back.
+const WORK_PROVIDERS: [&str; 3] = ["youtube", "rumble", "soundcloud"];
+
 /// `state.posterUrl` / `state.backdropUrl`: Metahub's artwork host, addressed by IMDb id.
 fn metahub(kind: &str, size: &str) -> ArtLookup {
     let base = format!("https://images.metahub.space/{kind}/{size}/");
@@ -220,6 +224,7 @@ struct RunningApi {
     acquirer: Acquirer<CoreNode>,
     mirror: Arc<MirrorHost<CoreNode>>,
     external: Arc<ExternalHost>,
+    discover: Arc<crate::discover::DiscoverHost>,
     account_sync: tokio::task::JoinHandle<()>,
     vault_unlock: tokio::task::JoinHandle<()>,
     pair_notify: tokio::task::JoinHandle<()>,
@@ -715,7 +720,7 @@ impl ApiServerTrait<CoreNode> for LoopbackApi {
                     })
                 }),
             )),
-            discover: Some(discover),
+            discover: Some(discover.clone()),
             external: Some(external.clone()),
             ..Options::default()
         };
@@ -799,6 +804,7 @@ impl ApiServerTrait<CoreNode> for LoopbackApi {
             acquirer,
             mirror,
             external,
+            discover,
             account_sync,
             vault_unlock,
             pair_notify,
@@ -926,6 +932,47 @@ impl ApiServerTrait<CoreNode> for LoopbackApi {
         mirror.staged_copies(drop).await.map(Some)
     }
 
+    fn import_legacy_follows(&self, dir: &std::path::Path) -> bool {
+        let discover = {
+            let guard = self
+                .running
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            guard.as_ref().map(|running| Arc::clone(&running.discover))
+        };
+        discover.is_some_and(|discover| discover.import_legacy_follows(dir))
+    }
+
+    async fn remove_entries(
+        &self,
+        node: Arc<CoreNode>,
+        body: Value,
+    ) -> Option<Result<Value, String>> {
+        let api = {
+            let guard = self
+                .running
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            guard.as_ref().map(|running| Arc::clone(&running.api))
+        }?;
+        Some(
+            Box::pin(api.remove_entries(&node, &body))
+                .await
+                .map_err(|error| error.to_string()),
+        )
+    }
+
+    async fn diagnostics(&self, extra: Value) -> Option<Value> {
+        let api = {
+            let guard = self
+                .running
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            guard.as_ref().map(|running| Arc::clone(&running.api))
+        }?;
+        Some(api.diagnostics_report(extra).await)
+    }
+
     async fn clear_aux_cache(&self) -> u64 {
         let running = {
             let guard = self
@@ -935,31 +982,18 @@ impl ApiServerTrait<CoreNode> for LoopbackApi {
             guard.as_ref().map(|running| {
                 (
                     Arc::clone(&running.external),
-                    running.acquirer.list(),
-                    running.mirror.list_provider_jobs(),
+                    running.mirror.list_provider_jobs_of(&WORK_PROVIDERS),
                     running.node.storage_dir().to_path_buf(),
                 )
             })
         };
-        let Some((external, acquire_jobs, provider_jobs, storage_dir)) = running else {
+        let Some((external, work_jobs, storage_dir)) = running else {
             return 0;
         };
-        let mut freed = external.clear_cache().await;
-        let has_active_job = acquire_jobs.iter().chain(provider_jobs.iter()).any(|job| {
-            matches!(
-                job.get("state").and_then(Value::as_str),
-                Some("queued" | "running")
-            )
-        });
-        if !has_active_job {
-            for name in ["youtube-work", "rumble-work", "soundcloud-work"] {
-                freed = freed.saturating_add(crate::node::safe_dir_scan::purge_dir_contents_safe(
-                    &storage_dir.join(name),
-                    8,
-                ));
-            }
-        }
-        freed
+        external
+            .clear_cache()
+            .await
+            .saturating_add(clear_work_dirs(&storage_dir, &work_jobs))
     }
 
     async fn close(&self) {
@@ -987,6 +1021,111 @@ impl ApiServerTrait<CoreNode> for LoopbackApi {
             running.acquirer.close();
             running.external.shutdown().await;
         }
+    }
+}
+
+/// Empties the `<name>-work` folders of [`WORK_PROVIDERS`] unless one of `work_jobs` (their save jobs) is live, and
+/// answers the bytes freed. A save job may still have files in its work folder until it ends: any status other than
+/// done, failed or cancelled is live.
+fn clear_work_dirs(storage_dir: &Path, work_jobs: &[Value]) -> u64 {
+    let has_live_job = work_jobs.iter().any(|job| {
+        !matches!(
+            job.get("status").and_then(Value::as_str),
+            Some("done" | "failed" | "cancelled")
+        )
+    });
+    if has_live_job {
+        return 0;
+    }
+    WORK_PROVIDERS.iter().fold(0u64, |freed, name| {
+        freed.saturating_add(crate::node::safe_dir_scan::purge_dir_contents_safe(
+            &storage_dir.join(format!("{name}-work")),
+            8,
+        ))
+    })
+}
+
+#[cfg(test)]
+mod clear_work_dirs_tests {
+    use super::*;
+
+    /// clear-cache-work-dirs.test.js `setup`: a 4096-byte partial in `youtube-work`, and the save jobs of each
+    /// plugin by name, listed for [`WORK_PROVIDERS`] as `list_provider_jobs_of` does.
+    fn clear(provider_jobs: &[(&str, Value)]) -> (tempfile::TempDir, PathBuf, u64) {
+        let storage = tempfile::tempdir().expect("tempdir");
+        let part = storage.path().join("youtube-work/job-1/video.part");
+        std::fs::create_dir_all(part.parent().expect("part folder")).expect("work dir");
+        std::fs::write(&part, vec![1u8; 4096]).expect("partial");
+        let work_jobs: Vec<Value> = provider_jobs
+            .iter()
+            .filter(|(name, _)| WORK_PROVIDERS.contains(name))
+            .map(|(_, job)| job.clone())
+            .collect();
+        let freed = clear_work_dirs(storage.path(), &work_jobs);
+        (storage, part, freed)
+    }
+
+    #[test]
+    fn clear_cache_keeps_the_work_folders_while_a_save_is_live() {
+        for (name, provider, status) in [
+            ("a YouTube save transfers", "youtube", "transferring"),
+            ("a Rumble save is queued", "rumble", "queued"),
+            ("a SoundCloud save announces", "soundcloud", "announcing"),
+        ] {
+            let (_storage, part, freed) =
+                clear(&[(provider, json!({"jobId": "p", "status": status}))]);
+            assert!(part.exists(), "the partial download stays while {name}");
+            assert_eq!(freed, 0, "{name}");
+        }
+    }
+
+    /// Neither an acquire job nor a Soulseek job writes a work folder; a queued Soulseek job is restored after every
+    /// restart. (Acquire jobs are never listed here: the acquirer is not asked.)
+    #[test]
+    fn clear_cache_empties_the_work_folders_while_only_other_jobs_are_live() {
+        let (_storage, part, freed) = clear(&[
+            ("youtube", json!({"jobId": "y", "status": "done"})),
+            ("rumble", json!({"jobId": "r", "status": "failed"})),
+            ("soundcloud", json!({"jobId": "s", "status": "cancelled"})),
+            ("soulseek", json!({"jobId": "q", "status": "queued"})),
+        ]);
+        assert!(!part.exists(), "the abandoned partial is gone");
+        assert!(freed >= 4096, "{freed}");
+    }
+
+    /// storage-clear-aux.test.js, the work-folder half (the meta, art and torrent caches and the symlink refusal
+    /// are in `tests/storage_clear_cache.rs`): while a provider save runs the work folders stay; once no save is
+    /// live they are emptied; staging is never touched.
+    #[test]
+    fn idle_work_dirs_are_reclaimed_only_once_no_provider_save_runs_and_staging_stays() {
+        let storage = tempfile::tempdir().expect("tempdir");
+        let dir = storage.path();
+        let yt_part = dir.join("youtube-work/abandoned.part");
+        let rumble_part = dir.join("rumble-work/abandoned.ts");
+        let staged = dir.join("staging/user-download.mkv");
+        for (path, len) in [
+            (&yt_part, 32 * 1024),
+            (&rumble_part, 16 * 1024),
+            (&staged, 24 * 1024),
+        ] {
+            std::fs::create_dir_all(path.parent().expect("parent dir")).expect("dir");
+            std::fs::write(path, vec![7u8; len]).expect("file");
+        }
+        let first = clear_work_dirs(dir, &[json!({"jobId": "j1", "status": "transferring"})]);
+        assert_eq!(first, 0);
+        assert!(
+            yt_part.exists(),
+            "active provider save protects youtube-work"
+        );
+        assert!(staged.exists(), "staging file preserved");
+        let second = clear_work_dirs(dir, &[]);
+        assert!(
+            second >= 48 * 1024,
+            "expected idle work dirs reclaimed, got {second}"
+        );
+        assert!(!yt_part.exists(), "idle youtube-work cleared");
+        assert!(!rumble_part.exists(), "idle rumble-work cleared");
+        assert!(staged.exists(), "staging file still preserved");
     }
 }
 

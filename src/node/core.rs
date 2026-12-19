@@ -26,7 +26,7 @@ use super::api::PutMeta as BlobPutMeta;
 use super::api::*;
 use super::apply::{Apply, Mirror};
 use super::blobs::{BlobHost, Blobs, BlobsError, Compact, EvictOptions, RechunkOptions};
-use super::catalog::{Catalog, CatalogBlobs};
+use super::catalog::{Catalog, CatalogBlobs, EntryUsage};
 use super::channel::{AppendAuthority, Channel, ChannelError, Hooks};
 use super::local_db::LocalDb;
 use super::meta::{MetaDeps, MetaStore};
@@ -102,6 +102,11 @@ impl From<String> for NodeError {
         Self(error)
     }
 }
+
+/// Only the test's freshly derived channel can consume this one-shot append failure.
+#[cfg(test)]
+pub(crate) static FAIL_CLAIM_APPEND: std::sync::LazyLock<Mutex<HashSet<String>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashSet::new()));
 
 impl From<corestore::Error> for NodeError {
     fn from(error: corestore::Error) -> Self {
@@ -307,6 +312,10 @@ impl IdentityChannel for ChannelHandle {
     }
 
     async fn append(&mut self, op: Value) -> Result<(), String> {
+        #[cfg(test)]
+        if op["type"] == "claim" && lock(&FAIL_CLAIM_APPEND).remove(&self.require().primary_key()) {
+            return Err("injected claim failure".to_owned());
+        }
         self.require()
             .append(op)
             .await
@@ -358,6 +367,18 @@ impl AppendAuthority for Authority {
         vault
             .as_ref()
             .map(|vault| vault.sign_claim(channel, writer))
+    }
+
+    fn vault_locked(&self) -> bool {
+        self.0
+            .upgrade()
+            .is_some_and(|shared| shared.is_vault_locked())
+    }
+
+    fn vault_generation(&self) -> u64 {
+        self.0
+            .upgrade()
+            .map_or(0, |shared| shared.vault_generation.load(Ordering::Acquire))
     }
 
     fn epoch_access(&self, epoch: u64) -> Option<(String, String)> {
@@ -609,7 +630,12 @@ pub struct Shared {
     pub pairing: OnceLock<Arc<DevicePairing>>,
     pub identity: tokio::sync::Mutex<Option<IdentityStore<ChannelHandle>>>,
     pub vault: Mutex<Option<crate::mnemonic::Identity>>,
+    /// Bumped whenever `vault` becomes another vault or none (lock, unlock, seed switch).
+    pub vault_generation: AtomicU64,
     pub vault_locked: AtomicBool,
+    /// [`Node::hold_vault_keys`]. Read under the `identity` lock, so an unlock either finishes
+    /// before the app's suspend locks the vault or sees the hold.
+    vault_keys_held: AtomicBool,
     pub founded_key: Mutex<String>,
     pub access_keys: Mutex<Map<String, Value>>,
     pub handle: ChannelHandle,
@@ -618,6 +644,8 @@ pub struct Shared {
     pub vault_unlocks: watch::Sender<u64>,
     pub primary_alias: Mutex<String>,
     pub close_started: Mutex<bool>,
+    /// The order of `revokeWriter` and `renameWriter`, from the app loop and the HTTP API.
+    pub writer_order: super::WriterOrder,
     pub swarm_cell: OnceLock<NetworkSwarm>,
     pub dht: OnceLock<peeroxide_dht::hyperdht::HyperDhtHandle>,
     pub blob_server: OnceLock<std::net::SocketAddr>,
@@ -689,10 +717,19 @@ impl Shared {
     /// Copies the vault and saved access keys out for the synchronous callers.
     fn refresh_from(&self, identity: &IdentityStore<ChannelHandle>) {
         let mut slot = lock(&self.vault);
+        let next = identity.id_vault().cloned();
+        let same = match (slot.as_ref(), next.as_ref()) {
+            (Some(old), Some(new)) => old.master_seed == new.master_seed,
+            (None, None) => true,
+            _ => false,
+        };
+        if !same {
+            self.vault_generation.fetch_add(1, Ordering::AcqRel);
+        }
         if let Some(mut old) = slot.take() {
             old.zeroize();
         }
-        *slot = identity.id_vault().cloned();
+        *slot = next;
         self.vault_locked
             .store(identity.is_vault_locked(), Ordering::Release);
         // What Account Sync reads: `foundedKey() || vaultMetadata()?.founded || ''`.
@@ -768,6 +805,74 @@ impl Shared {
             )
             .await;
     }
+}
+
+/// `ensureOwnerAndClaim`: the founder writes the owner record its view lacks; a device holding this
+/// channel's vault but no writer role sends its claim. The claim is not awaited: it lands only
+/// once this device's view holds the owner record, which can take a peer, and opening the node
+/// (or unlocking the vault) must not wait for one.
+async fn ensure_owner_and_claim(shared: &Shared, channel: &Arc<Channel>) -> Result<(), NodeError> {
+    if shared.closing.load(Ordering::Acquire) || lock(&shared.vault).is_none() {
+        return Ok(());
+    }
+    let primary = channel.primary_key();
+    let founded_here = shared
+        .identity
+        .lock()
+        .await
+        .as_ref()
+        .is_some_and(|identity| identity.founded_key() == primary);
+    if channel.writable() && founded_here && channel.view_get_timeout(b"meta/owner").await.is_none()
+    {
+        let owner = lock(&shared.vault)
+            .as_ref()
+            .map(|vault| vault.owner_public_key.clone());
+        if let Some(owner) = owner {
+            channel
+                .append(json!({ "type": "owner", "owner": owner }))
+                .await?;
+        }
+    }
+    if channel.writable() {
+        return Ok(());
+    }
+    let sig = lock(&shared.vault)
+        .as_ref()
+        .filter(|vault| vault.channel_key == primary)
+        .map(|vault| vault.sign_claim(&primary, &channel.local_key()));
+    if let Some(sig) = sig {
+        eprintln!("channel claim sent");
+        let channel = Arc::clone(channel);
+        tokio::spawn(async move {
+            if let Err(error) = channel
+                .append(json!({ "type": "claim", "sig": sig, "alias": "" }))
+                .await
+            {
+                eprintln!("channel claim failed: {error}");
+            }
+        });
+    }
+    Ok(())
+}
+
+/// `node.append(op)`: the channel write, then the local catalog and the app see it.
+async fn append_op(
+    channel: Arc<Channel>,
+    catalog: Arc<Catalog>,
+    op: Value,
+) -> Result<(), NodeError> {
+    channel.append(op.clone()).await?;
+    match op.get("type").and_then(Value::as_str) {
+        Some("announce") => catalog.record_local_announce(&op),
+        Some("remove") => {
+            if let Some(key) = op.get("key").and_then(Value::as_str) {
+                catalog.remove_local_announce(key);
+            }
+        }
+        _ => {}
+    }
+    channel.changed();
+    Ok(())
 }
 
 /// The real node: `createNode(opts)`.
@@ -905,6 +1010,18 @@ impl CoreNode {
         streams: Option<Arc<dyn crate::node::blobs::BlobStreams>>,
     ) {
         self.blobs().register_media_streams(streams);
+    }
+
+    /// `streamProgress()`: the furthest byte a live HTTP or media-session stream read of core
+    /// `core_key_hex`, if one reads it.
+    pub fn stream_progress(&self, core_key_hex: &str) -> Option<u64> {
+        let key = parse_hex32(core_key_hex)?;
+        self.blobs().stream_progress().get(&key).copied()
+    }
+
+    /// `sourceOf(key)`: the channel a listing key comes from, or the source a watch link named.
+    pub fn source_of(&self, key: &str) -> Option<String> {
+        self.catalog().source_of(key)
     }
 
     /// Triggers any storage compaction that was deferred while a media stream was active.
@@ -1462,10 +1579,31 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
         .get("storageWal")
         .and_then(Value::as_bool)
         .unwrap_or(true);
+    let handle = ChannelHandle::default();
+    let guest_opt = options.get("guest").is_some_and(js_truthy);
+    // First: an identity this engine cannot read, or a folder a newer engine wrote, fails the open
+    // before any store is created or opened in the folder.
+    let identity = IdentityStore::new(IdentityContext {
+        storage: PathBuf::from(&storage_path),
+        mnemonic: options
+            .get("mnemonic")
+            .and_then(Value::as_str)
+            .map(|text| text.to_owned()),
+        master_seed: options
+            .get("masterSeed")
+            .and_then(Value::as_str)
+            .map(|text| text.to_owned()),
+        vault_key: options
+            .get("vaultKey")
+            .and_then(Value::as_str)
+            .map(|text| text.to_owned()),
+        best_effort_vault_key: options.get("bestEffortVaultKey").is_some_and(js_truthy),
+        guest: guest_opt,
+        channel: handle.clone(),
+    })?;
     let storage = Storage::open(&storage_path, worklet, wal)?;
     let local_db = Arc::new(LocalDb::new(storage.store().store().clone()));
     let closing = Arc::new(AtomicBool::new(false));
-    let handle = ChannelHandle::default();
     let replication = ScopedReplication::new(storage.store().clone(), closing.clone());
 
     let stream_host = options
@@ -1514,7 +1652,9 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
         pairing: OnceLock::new(),
         identity: tokio::sync::Mutex::new(None),
         vault: Mutex::new(None),
+        vault_generation: AtomicU64::new(0),
         vault_locked: AtomicBool::new(false),
+        vault_keys_held: AtomicBool::new(false),
         founded_key: Mutex::new(String::new()),
         access_keys: Mutex::new(Map::new()),
         handle: handle.clone(),
@@ -1522,6 +1662,7 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
         vault_unlocks: watch::channel(0u64).0,
         primary_alias: Mutex::new(String::new()),
         close_started: Mutex::new(false),
+        writer_order: super::WriterOrder::default(),
         swarm_cell: OnceLock::new(),
         dht: OnceLock::new(),
         blob_server: OnceLock::new(),
@@ -1544,25 +1685,6 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
         *lock(&shared.changes) = Some(sender);
     }
 
-    let guest_opt = options.get("guest").is_some_and(js_truthy);
-    let identity = IdentityStore::new(IdentityContext {
-        storage: PathBuf::from(&storage_path),
-        mnemonic: options
-            .get("mnemonic")
-            .and_then(Value::as_str)
-            .map(|text| text.to_owned()),
-        master_seed: options
-            .get("masterSeed")
-            .and_then(Value::as_str)
-            .map(|text| text.to_owned()),
-        vault_key: options
-            .get("vaultKey")
-            .and_then(Value::as_str)
-            .map(|text| text.to_owned()),
-        best_effort_vault_key: options.get("bestEffortVaultKey").is_some_and(js_truthy),
-        guest: guest_opt,
-        channel: handle.clone(),
-    })?;
     {
         let mut slot = shared.identity.lock().await;
         *slot = Some(identity);
@@ -1782,13 +1904,21 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
         .await;
     shared.watch_core_anomalies(channel.auto().bootstrap.core());
     shared.watch_core_anomalies(&channel.auto().local);
+    // `settleChannelFounder`: the active identity's genesis writer founds the channel, also over
+    // an earlier seed's channel (first launch); an older channel whose genesis key is still in the
+    // store must not take the record from the active identity.
+    let genesis = !is_guest && channel.signs_genesis();
     if !is_guest {
         let mut guard = shared.identity.lock().await;
         let identity = guard.as_mut().expect("identity constructed");
-        if !is_guest && channel.writable() && identity.founded_key().is_empty() {
+        let owns_record = identity.founded_key().is_empty()
+            || identity
+                .id_vault()
+                .is_some_and(|vault| vault.channel_key == primary_hex);
+        if genesis && owns_record {
             identity.mark_founded(&primary_hex);
         }
-        if !is_guest && identity.is_dirty() {
+        if identity.is_dirty() {
             let _ = identity.save_identity();
         }
         shared.refresh_from(identity);
@@ -1798,7 +1928,8 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
     let _ = shared.channel.set(channel.clone());
     channel.set_authority(Arc::new(Authority(weak.clone())));
 
-    if !is_guest && target_key.is_none() && channel.local_length() == 0 && channel.writable() {
+    // `founding`: opened as its founder, not by key.
+    if genesis && target_key.is_none() && channel.local_length() == 0 {
         let owner = lock(&shared.vault)
             .as_ref()
             .map(|vault| vault.owner_public_key.clone());
@@ -1829,25 +1960,8 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
     if !is_guest && !channel.has_entries() && !channel.records().await.is_empty() {
         channel.mark_has_entries();
     }
-    let founded_here = !is_guest && {
-        let guard = shared.identity.lock().await;
-        guard
-            .as_ref()
-            .is_some_and(|identity| identity.founded_key() == primary_hex)
-    };
-    if !is_guest
-        && channel.writable()
-        && founded_here
-        && channel.view_get_timeout(b"meta/owner").await.is_none()
-    {
-        let owner = lock(&shared.vault)
-            .as_ref()
-            .map(|vault| vault.owner_public_key.clone());
-        if let Some(owner) = owner {
-            channel
-                .append(json!({ "type": "owner", "owner": owner }))
-                .await?;
-        }
+    if !is_guest {
+        ensure_owner_and_claim(&shared, &channel).await?;
     }
 
     let bootstrap = super::network::bootstrap_list(options.get("bootstrap"));
@@ -1948,13 +2062,13 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
             leave_topic: {
                 let weak = weak.clone();
                 Arc::new(move |id: String| {
-                    let Some(net) = weak.upgrade().and_then(|shared| shared.net.get().cloned())
-                    else {
-                        return;
-                    };
-                    tokio::spawn(async move {
-                        net.leave_overlay_topic(&id).await;
+                    let net = weak.upgrade().and_then(|shared| shared.net.get().cloned());
+                    let future: Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(async move {
+                        if let Some(net) = net {
+                            net.leave_overlay_topic(&id);
+                        }
                     });
+                    future
                 })
             },
             make_apply: {
@@ -2022,6 +2136,29 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
                     future
                 })
             },
+            add_access_key: {
+                let weak = weak.clone();
+                Arc::new(move |channel: String, epoch: u64, key: String| {
+                    let weak = weak.clone();
+                    let future: Pin<Box<dyn Future<Output = Result<(), String>> + Send>> =
+                        Box::pin(async move {
+                            let shared = weak.upgrade().ok_or_else(|| "Node closed".to_owned())?;
+                            let mut guard = shared.identity.lock().await;
+                            let identity = guard
+                                .as_mut()
+                                .ok_or_else(|| "Identity unavailable".to_owned())?;
+                            identity
+                                .add_access_key(
+                                    &json!({ "channel": channel, "epoch": epoch, "key": key }),
+                                )
+                                .await
+                                .map_err(|e| e.to_string())?;
+                            shared.refresh_from(identity);
+                            Ok(())
+                        });
+                    future
+                })
+            },
             cache_file: PathBuf::from(&storage_path).join("catalog-cache.json"),
             local_db: Some(shared.local_db.clone()),
             worklet,
@@ -2039,10 +2176,8 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
         storage: PathBuf::from(&storage_path),
         wal,
         join: join_opt,
-        has_tracker: options
-            .get("tracker")
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.trim().is_empty()),
+        tracker: tracker_opt.unwrap_or_default(),
+        found: found_opt,
         blind_mirror_account: options.get("blindMirrorAccount").is_some_and(js_truthy),
         account_key: options
             .get("accountKey")
@@ -2067,6 +2202,7 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
         Arc::new(BlobOps(weak.clone())),
         (!is_guest).then(|| PathBuf::from(&storage_path)),
         Some(shared.local_db.clone()),
+        options.get("includeSynthetic").and_then(Value::as_bool) == Some(true),
     );
     let _ = shared.catalog.set(catalog.clone());
     // Phase 2 boot readiness: refresh woken followed channels asynchronously under the bounded
@@ -2126,7 +2262,8 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
     let search = crate::search::GlobalSearch::new(Arc::new(SearchOps {
         shared: weak.clone(),
         swarm: net.swarm().clone(),
-    }));
+    }))
+    .include_synthetic(options.get("includeSynthetic") == Some(&Value::Bool(true)));
     let _ = net.search.set(search.clone());
     {
         let search = search.clone();
@@ -2347,19 +2484,26 @@ impl PairHost for PairHostImpl {
         alias: String,
         indexer: bool,
     ) -> futures_util::future::BoxFuture<'static, Result<(), String>> {
+        // A pairing's grant is a writer change too: in the node's order of them, so a rename
+        // of the same writer reads its role after this grant, or writes before it.
+        let turn = self.0.upgrade().map(|shared| shared.writer_order.turn());
         let weak = self.0.clone();
         Box::pin(async move {
+            let Some(mut turn) = turn else {
+                return Err("Channel unavailable".to_owned());
+            };
+            turn.ready().await;
             let Some(channel) = weak
                 .upgrade()
                 .and_then(|shared| shared.channel.get().cloned())
             else {
                 return Err("Channel unavailable".to_owned());
             };
-            channel
+            let granted = channel
                 .grant_writer_with_options(&writer, &role, &alias, indexer)
-                .await
-                .map(|_| ())
-                .map_err(|e| e.to_string())
+                .await;
+            drop(turn);
+            granted.map(|_| ()).map_err(|e| e.to_string())
         })
     }
 
@@ -2373,18 +2517,19 @@ impl PairHost for PairHostImpl {
             let Some(shared) = weak.upgrade() else {
                 return Err("Node closed".to_owned());
             };
-            let value = {
+            // The claim appends without the identity lock, as `finalizeClaim` takes none.
+            let claim = {
                 let mut guard = shared.identity.lock().await;
                 let identity = guard
                     .as_mut()
                     .ok_or_else(|| "Identity unavailable".to_owned())?;
-                let value = identity
+                let claim = identity
                     .claim_with_seed(&master_seed, &alias)
-                    .await
                     .map_err(|e| e.to_string())?;
                 shared.refresh_from(identity);
-                value
+                claim
             };
+            let value = claim.append().await.map_err(|e| e.to_string())?;
             Ok(value
                 .get("reopenNeeded")
                 .and_then(Value::as_bool)
@@ -2575,11 +2720,10 @@ impl PairHost for PairHostImpl {
         })
     }
 
-    fn network(&self) -> Arc<Network> {
+    fn network(&self) -> Option<Arc<Network>> {
         self.0
             .upgrade()
             .and_then(|shared| shared.net.get().cloned())
-            .expect("network open")
     }
 
     fn update(&self) {
@@ -2978,9 +3122,26 @@ impl CatalogBlobs for BlobOps {
         })
     }
 
-    fn resolve_video_key(&self, entry: &Announce) -> bool {
+    fn entry_usage<'a>(
+        &'a self,
+        blob: &'a [u8; 32],
+        entry: &'a Announce,
+    ) -> Pin<Box<dyn Future<Output = EntryUsage> + Send + 'a>> {
+        Box::pin(async move {
+            let Some(blobs) = self.blobs() else {
+                return EntryUsage::default();
+            };
+            let core = blobs.open_core(blob);
+            blobs.entry_usage(core.as_ref(), entry).await
+        })
+    }
+
+    fn resolve_video_key(&self, source: &str, entry: &Announce) -> bool {
+        let Some(source) = parse_hex32(source) else {
+            return false;
+        };
         self.blobs()
-            .is_some_and(|blobs| blobs.resolve_video_key(entry).is_some())
+            .is_some_and(|blobs| blobs.resolve_video_key_from(source, entry).is_some())
     }
 
     fn offer_copy(&self, blob: &[u8; 32]) {
@@ -3008,7 +3169,7 @@ impl CatalogBlobs for BlobOps {
             return;
         };
         let id = format!("source-swarm:{}", hex(source));
-        tokio::spawn(async move { net.leave_overlay_topic(&id).await });
+        net.leave_overlay_topic(&id);
     }
 
     fn join_source_swarm(&self, source: &[u8; 32]) {
@@ -3041,6 +3202,18 @@ impl CatalogBlobs for BlobOps {
     fn stream_url(&self, entry: &Announce) -> String {
         self.blobs()
             .map_or_else(String::new, |blobs| blobs.stream_url(entry))
+    }
+
+    fn entry_health(&self, entry: &Announce) -> EntryHealth {
+        let Some(shared) = self.0.upgrade() else {
+            return EntryHealth::default();
+        };
+        let (Some(blobs), Some(net)) = (shared.blobs.get(), shared.net.get()) else {
+            return EntryHealth::default();
+        };
+        blobs.entry_health(entry, |_| {
+            net.connections().iter().filter(|c| c.is_lan()).count() as u64
+        })
     }
 
     fn warm<'a>(&'a self, entry: &'a Announce) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
@@ -3162,11 +3335,11 @@ impl Node for CoreNode {
     }
 
     async fn join_peer(&self, key: &str, lan_first: bool) {
-        self.net().join_peer(key, lan_first);
+        self.net().join_peer("node", key, lan_first);
     }
 
     async fn leave_peer(&self, key: &str) {
-        self.net().leave_peer(key);
+        self.net().leave_peer("node", key);
     }
 
     async fn evict_behind(
@@ -3260,18 +3433,26 @@ impl Node for CoreNode {
     }
 
     async fn append(&self, op: Value) -> Result<(), Self::Error> {
-        self.channel().append(op.clone()).await?;
-        match op.get("type").and_then(Value::as_str) {
-            Some("announce") => self.catalog().record_local_announce(&op),
-            Some("remove") => {
-                if let Some(key) = op.get("key").and_then(Value::as_str) {
-                    self.catalog().remove_local_announce(key);
+        append_op(self.channel(), self.catalog(), op).await
+    }
+
+    async fn append_within(
+        &self,
+        op: Value,
+        unadmitted_wait: Duration,
+    ) -> Result<(), super::admission::AppendError> {
+        let channel = self.channel();
+        // The write runs on its own so it can still land after the caller stops waiting.
+        let write = tokio::spawn(append_op(channel.clone(), self.catalog(), op));
+        let landing: futures_util::future::BoxFuture<'static, Result<(), String>> =
+            Box::pin(async move {
+                match write.await {
+                    Ok(result) => result.map_err(|error| error.to_string()),
+                    Err(error) => Err(error.to_string()),
                 }
-            }
-            _ => {}
-        }
-        self.channel().changed();
-        Ok(())
+            });
+        let landing = futures_util::FutureExt::shared(landing);
+        super::admission::bound_admission(landing, unadmitted_wait, || channel.writable()).await
     }
 
     async fn publish(
@@ -3632,6 +3813,9 @@ impl Node for CoreNode {
     async fn setup_vault(&self, opts: Value) -> Result<VaultSetupResult, String> {
         let res = {
             let mut guard = self.inner.identity.lock().await;
+            if self.inner.vault_keys_held.load(Ordering::Acquire) {
+                return Err(super::VAULT_KEYS_HELD.to_owned());
+            }
             let identity = guard.as_mut().expect("identity constructed");
             let res = identity.setup_vault(&opts).map_err(|e| e.to_string())?;
             self.inner.refresh_from(identity);
@@ -3651,8 +3835,14 @@ impl Node for CoreNode {
     }
 
     async fn unlock_vault(&self, creds: Value) -> Result<VaultUnlockResult, String> {
+        if self.inner.closing.load(Ordering::Acquire) {
+            return Err("Node closing".to_owned());
+        }
         let res = {
             let mut guard = self.inner.identity.lock().await;
+            if self.inner.vault_keys_held.load(Ordering::Acquire) {
+                return Err(super::VAULT_KEYS_HELD.to_owned());
+            }
             let identity = guard.as_mut().expect("identity constructed");
             let res = identity.unlock_vault(&creds).map_err(|e| e.to_string())?;
             self.inner.refresh_from(identity);
@@ -3670,7 +3860,21 @@ impl Node for CoreNode {
         self.inner
             .vault_unlocks
             .send_modify(|count| *count = count.wrapping_add(1));
+        if let Some(channel) = self.inner.channel.get().cloned()
+            && !channel.is_guest()
+        {
+            let shared = Arc::clone(&self.inner);
+            tokio::spawn(async move {
+                if let Err(error) = ensure_owner_and_claim(&shared, &channel).await {
+                    eprintln!("channel owner/claim failed: {error}");
+                }
+            });
+        }
         Ok(res)
+    }
+
+    fn hold_vault_keys(&self, held: bool) {
+        self.inner.vault_keys_held.store(held, Ordering::Release);
     }
 
     async fn lock_vault(&self) -> VaultStatus {
@@ -3860,6 +4064,10 @@ impl Node for CoreNode {
         serde_json::from_value(value).map_err(|error| NodeError(error.to_string()))
     }
 
+    fn writer_turn(&self) -> super::WriterTurn {
+        self.inner.writer_order.turn()
+    }
+
     async fn revoke_writer(
         &self,
         writer: &str,
@@ -3895,13 +4103,17 @@ impl Node for CoreNode {
     }
 
     async fn claim_with_seed(&self, master_seed: &str, alias: &str) -> Result<Claim, Self::Error> {
-        let value = {
+        // The claim appends without the identity lock, as `finalizeClaim` takes none: a claim
+        // whose owner record no peer serves yet waits for it with no limit, and suspend and the
+        // vault calls need that lock meanwhile.
+        let claim = {
             let mut guard = self.inner.identity.lock().await;
             let identity = guard.as_mut().expect("identity constructed");
-            let value = identity.claim_with_seed(master_seed, alias).await?;
+            let claim = identity.claim_with_seed(master_seed, alias)?;
             self.inner.refresh_from(identity);
-            value
+            claim
         };
+        let value = claim.append().await?;
         let reopen_needed = value
             .get("reopenNeeded")
             .and_then(Value::as_bool)
@@ -3977,13 +4189,15 @@ impl Node for CoreNode {
     }
 
     async fn claim_with_mnemonic(&self, mnemonic: &str, alias: &str) -> Result<Claim, Self::Error> {
-        let value = {
+        // Like `claim_with_seed`, the claim appends without the identity lock.
+        let claim = {
             let mut guard = self.inner.identity.lock().await;
             let identity = guard.as_mut().expect("identity constructed");
-            let value = identity.claim_with_mnemonic(mnemonic, alias).await?;
+            let claim = identity.claim_with_mnemonic(mnemonic, alias)?;
             self.inner.refresh_from(identity);
-            value
+            claim
         };
+        let value = claim.append().await?;
         let reopen_needed = value
             .get("reopenNeeded")
             .and_then(Value::as_bool)
@@ -3997,10 +4211,18 @@ impl Node for CoreNode {
     }
 
     async fn rotate_epoch(&self) -> Result<Epoch, Self::Error> {
+        // The append runs without the identity lock: on a device with no grant it waits with no
+        // limit (app #871), and vaultStatus, the vault calls and the claims go on meanwhile.
+        let rotation = {
+            let mut guard = self.inner.identity.lock().await;
+            let identity = guard.as_mut().expect("identity constructed");
+            identity.rotate_epoch().await?
+        };
+        let epoch = rotation.append().await?;
         let value = {
             let mut guard = self.inner.identity.lock().await;
             let identity = guard.as_mut().expect("identity constructed");
-            let value = identity.rotate_epoch().await?;
+            let value = identity.rotated_epoch(epoch)?;
             self.inner.refresh_from(identity);
             value
         };
@@ -4067,9 +4289,15 @@ impl Node for CoreNode {
         &self,
         legacy_dirs: Vec<String>,
         protect_dirs: Vec<String>,
+        import_follows: Option<super::migrate::FollowsImporter>,
     ) -> Result<ReclaimLegacyStorageResult, String> {
-        super::migrate::reclaim_legacy_storage(Arc::clone(&self.inner), legacy_dirs, protect_dirs)
-            .await
+        super::migrate::reclaim_legacy_storage(
+            Arc::clone(&self.inner),
+            legacy_dirs,
+            protect_dirs,
+            import_follows,
+        )
+        .await
     }
 
     async fn has_blob_blocks(&self, blobs_hex: &str, block_offset: u64, block_length: u64) -> bool {
@@ -4182,6 +4410,10 @@ impl Node for CoreNode {
         }
     }
 
+    fn begin_close(&self) {
+        self.inner.closing.store(true, Ordering::Release);
+    }
+
     async fn close(&self) -> Result<(), Self::Error> {
         CoreNode::close(self).await
     }
@@ -4216,6 +4448,272 @@ fn api_meta(meta: super::api::PutMeta) -> BlobPutMeta {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Offline node options on `dir`, merged with `extra`.
+    fn offline(dir: &std::path::Path, extra: Value) -> Value {
+        let mut options = json!({ "storage": dir, "bootstrap": ["127.0.0.1:9"], "worklet": true });
+        if let (Value::Object(options), Value::Object(extra)) = (&mut options, extra) {
+            options.extend(extra);
+        }
+        options
+    }
+
+    fn announce_op(id: &str) -> Value {
+        json!({
+            "type": "announce", "id": id, "title": id, "size": 1,
+            "sha256": "33".repeat(32), "blobs": "22".repeat(32),
+            "blob": { "blockOffset": 0, "blockLength": 1, "byteOffset": 0, "byteLength": 1 }
+        })
+    }
+
+    /// `watch(positionMs)` in app `test/new-channel-after-first-launch.test.js`.
+    fn watch(position_ms: u64) -> Value {
+        json!({
+            "key": "imdb:tt0894001",
+            "id": "imdb:tt0894001",
+            "positionMs": position_ms,
+            "durationMs": 600_000,
+            "updatedAt": 1_700_000_000_000u64 + position_ms,
+        })
+    }
+
+    /// App #894 (`test/new-channel-after-first-launch.test.js`): "Create channel" after a first
+    /// launch opens the phrase's channel as its genesis writer, founds the account too, records
+    /// `founded` with the first launch's channel in `formerFounded`, and the next start still
+    /// writes to both.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_channel_created_after_the_first_launch_is_founded_with_its_account() {
+        use std::time::Duration;
+        const PHRASE: &str =
+            "legal winner thank year wave sausage worth useful legal winner thank yellow";
+        const WATCH_KEY: &str = "watch:imdb:tt0894001";
+        let channel_key = crate::mnemonic::derive_identity(PHRASE)
+            .expect("derive")
+            .channel_key
+            .clone();
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        let first = create_node(offline(dir.path(), json!({})))
+            .await
+            .expect("first node");
+        let first_channel = first.status().await.channel;
+        assert_ne!(first_channel, channel_key);
+        first.close().await.expect("close");
+
+        let created = create_node(offline(
+            dir.path(),
+            json!({ "tracker": channel_key, "mnemonic": PHRASE, "found": true }),
+        ))
+        .await
+        .expect("created node");
+        assert_eq!(
+            created.status().await.writer,
+            channel_key,
+            "Create opens the channel as its genesis writer"
+        );
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            created.claim_with_mnemonic(PHRASE, "Phone"),
+        )
+        .await
+        .expect("the device claim took over 10 s")
+        .expect("the device claim");
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            created.account_put(WATCH_KEY, watch(1_000)),
+        )
+        .await
+        .expect("the account write took over 10 s")
+        .expect("this device founded the account, so it indexes its own write");
+        created.close().await.expect("close");
+
+        let saved: Value = serde_json::from_slice(
+            &std::fs::read(dir.path().join("identity.json")).expect("identity.json"),
+        )
+        .expect("identity json");
+        assert_eq!(saved["founded"], channel_key.as_str());
+        assert_eq!(saved["formerFounded"], json!([first_channel]));
+
+        let next = create_node(offline(dir.path(), json!({ "tracker": channel_key })))
+            .await
+            .expect("next node");
+        assert_eq!(
+            next.status().await.writer,
+            channel_key,
+            "the next start opens it as its genesis writer again"
+        );
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            next.account_put(WATCH_KEY, watch(2_000)),
+        )
+        .await
+        .expect("the next account write took over 10 s")
+        .expect("the next account write");
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            next.append(announce_op("yt:newchannel1:s01e01")),
+        )
+        .await
+        .expect("the next write took over 10 s")
+        .expect("the next write");
+        next.close().await.expect("close");
+    }
+
+    /// `unclaimableFollower` in app `test/channel-unclaimable-append.test.js`: another identity
+    /// follows that channel as its own. The first directory keeps the owner's store.
+    async fn unclaimable_follower() -> (Arc<CoreNode>, [tempfile::TempDir; 2]) {
+        let owner_dir = tempfile::tempdir().expect("tempdir");
+        let owner = create_node(offline(owner_dir.path(), json!({})))
+            .await
+            .expect("owner node");
+        let channel_key = owner.status().await.channel;
+        owner.close().await.expect("close");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let node = create_node(offline(dir.path(), json!({ "tracker": channel_key })))
+            .await
+            .expect("follower node");
+        assert!(!node.status().await.writable);
+        (node, [owner_dir, dir])
+    }
+
+    /// App #871: only the acquirer's admission wait is bounded; a plain write from a device that
+    /// can neither write nor claim keeps waiting for a grant instead of ending silently.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unclaimable_plain_write_keeps_waiting_for_a_grant() {
+        use std::time::Duration;
+        let (node, _dirs) = unclaimable_follower().await;
+        let waiting = tokio::time::timeout(
+            Duration::from_secs(8),
+            node.append(announce_op("yt:unclaimable01:s01e01")),
+        )
+        .await;
+        assert!(
+            waiting.is_err(),
+            "an unadmitted write must keep waiting, it ended as {waiting:?}"
+        );
+        node.close().await.expect("close");
+    }
+
+    /// App #892 (`test/channel-unclaimable-append.test.js`): a bounded write to a channel the
+    /// device can neither write nor claim fails as CHANNEL_NOT_WRITABLE once no grant arrives.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unclaimable_bounded_write_ends_as_not_writable() {
+        use std::time::Duration;
+        let (node, _dirs) = unclaimable_follower().await;
+        let bounded = tokio::time::timeout(
+            Duration::from_secs(3),
+            node.append_within(
+                announce_op("yt:unclaimable02:s01e01"),
+                Duration::from_millis(500),
+            ),
+        )
+        .await
+        .expect("the bounded write ends");
+        let not_writable = match bounded {
+            Err(crate::node::admission::AppendError::NotWritable(not_writable)) => Ok(not_writable),
+            other => Err(other),
+        }
+        .expect("the bounded write ends as NotWritable");
+        assert_eq!(
+            not_writable.code(),
+            crate::node::admission::CHANNEL_NOT_WRITABLE
+        );
+        node.close().await.expect("close");
+    }
+
+    /// `rotateEpoch` in `src/index.js` takes no lock across its append: while the epoch write of a
+    /// device with no grant waits for one (app #871), the vault still answers, and the close ends
+    /// the write.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_vault_answers_while_an_epoch_rotation_waits_for_a_grant() {
+        use std::time::Duration;
+        let owner_dir = tempfile::tempdir().expect("tempdir");
+        let owner = create_node(offline(owner_dir.path(), json!({})))
+            .await
+            .expect("owner node");
+        let channel_key = owner.status().await.channel;
+        owner.close().await.expect("close");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let node = create_node(offline(
+            dir.path(),
+            json!({ "tracker": channel_key, "masterSeed": "44".repeat(32) }),
+        ))
+        .await
+        .expect("follower node");
+        assert!(!node.status().await.writable);
+        let rotating = tokio::spawn({
+            let node = Arc::clone(&node);
+            async move { node.rotate_epoch().await.map(|_| ()) }
+        });
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(
+            !rotating.is_finished(),
+            "the epoch write must wait for a grant"
+        );
+        tokio::time::timeout(Duration::from_secs(5), node.vault_status())
+            .await
+            .expect("vaultStatus waited behind the epoch rotation");
+        node.close().await.expect("close");
+        let ended = tokio::time::timeout(Duration::from_secs(5), rotating)
+            .await
+            .expect("the close ends the epoch write")
+            .expect("the rotation task");
+        assert!(ended.is_err(), "the epoch write cannot land: {ended:?}");
+    }
+
+    /// App #832 (`test/account-shutdown.test.js`): once close starts, a late vault unlock and an
+    /// account write end with "Node closing" and change nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_closing_node_refuses_late_unlocks_and_account_writes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let node = create_node(offline(
+            dir.path(),
+            json!({ "masterSeed": "33".repeat(32) }),
+        ))
+        .await
+        .expect("node");
+        node.setup_vault(json!({ "passphrase": "vault-pass", "iterations": 10_000 }))
+            .await
+            .expect("vault setup");
+        node.lock_vault().await;
+        node.close().await.expect("close");
+        let unlocked = node
+            .unlock_vault(json!({ "passphrase": "vault-pass" }))
+            .await
+            .map(|_| ());
+        assert_eq!(unlocked, Err("Node closing".to_owned()));
+        let put = node
+            .account_put("watch:imdb:tt0832001", watch(20_000))
+            .await
+            .map(|_| ());
+        assert_eq!(put, Err("Node closing".to_owned()));
+        assert!(node.vault_status().await.locked, "the vault stays locked");
+    }
+
+    #[tokio::test]
+    async fn a_node_refuses_a_folder_a_newer_engine_wrote_before_it_opens_a_store()
+    -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let marker = dir.path().join("storage-format.json");
+        let newer = "{\"format\":2}\n";
+        std::fs::write(&marker, newer)?;
+        let error = create_node(json!({
+            "storage": dir.path(), "bootstrap": ["127.0.0.1:9"], "worklet": true
+        }))
+        .await
+        .err()
+        .expect("the node opened a folder a newer engine wrote");
+        assert!(
+            error.to_string().starts_with("STORAGE_FORMAT_TOO_NEW: "),
+            "{error}"
+        );
+        let names = std::fs::read_dir(dir.path())?
+            .map(|entry| entry.map(|file| file.file_name()))
+            .collect::<std::io::Result<Vec<_>>>()?;
+        assert_eq!(names, ["storage-format.json"]);
+        assert_eq!(std::fs::read_to_string(&marker)?, newer);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn primary_catalog_cache_tracks_applied_heads() {

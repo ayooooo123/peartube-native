@@ -125,6 +125,9 @@ pub struct PublishedSource {
     pub kind: String,
     pub title: String,
 }
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Blob {
@@ -173,6 +176,13 @@ pub struct Entry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pinned: Option<bool>,
     pub cached_bytes: u64,
+    /// Bytes held here of the other copies of this title's file (same id and sha256, another
+    /// core) that the listing folds into this entry: after a failover the node holds both.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub copy_bytes: u64,
+    /// Contribution to library storage when another title already counts a shared range.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listed_bytes: Option<u64>,
     #[serde(rename = "private")]
     pub private_entry: bool,
     pub epoch: u64,
@@ -189,6 +199,30 @@ pub struct Entry {
     pub year: Option<String>,
     pub stream_url: String,
     pub magnet_url: String,
+    /// Live swarm playability on a catalog listing; other entry producers have none.
+    #[serde(flatten)]
+    pub availability: Option<Availability>,
+}
+/// `entryView`'s swarm fields: read only from in-memory state, so a listing never triggers a
+/// DHT lookup or opens a closed core.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Availability {
+    /// The serving core is open here (`entryHealth.open`).
+    pub open: bool,
+    /// Peers holding the whole file; 0 when the core is not open.
+    pub seeders: u64,
+    pub swarm_state: SwarmState,
+    /// A complete local copy, or an open core with a seeder.
+    pub playable: bool,
+}
+/// Whether the seeder count is a verdict yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SwarmState {
+    /// The latest lookup of the serving core finished and every peer it found sent its ranges.
+    Settled,
+    Discovering,
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -199,6 +233,12 @@ pub struct EntryHealth {
     pub using_other_copy: bool,
     pub peers: u64,
     pub whole_peers: u64,
+    /// The serving core's latest lookup settled and its peers are still connected; open cores only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discovery_settled: Option<bool>,
+    /// The serving core's peers have told it their ranges; open cores only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ranges_known: Option<bool>,
     pub lan_peers: u64,
     pub rate_bps: u64,
     pub sources: u64,
@@ -682,6 +722,26 @@ pub trait ApiServer<N: crate::node::Node>: Send + Sync {
     fn clear_aux_cache(&self) -> impl Future<Output = u64> + Send {
         async { 0 }
     }
+    /// `diagnosticsReport(peerApi.state, extra)` while the API runs: its node, acquirer and
+    /// provider jobs. `None` when no API is running, so the worker reports its node alone.
+    fn diagnostics(&self, _extra: Value) -> impl Future<Output = Option<Value>> + Send {
+        async { None }
+    }
+    /// `peerApi.state.discover.importLegacyFollows(dir)`: merges a legacy store's Discover follows
+    /// into the running store before reclaim deletes that store. `false` (keep the folder) when
+    /// no API runs or the import did not land.
+    fn import_legacy_follows(&self, _dir: &std::path::Path) -> bool {
+        false
+    }
+    /// `removeEntries(node, peerApi.state, …, body)` while the API runs, so a removed item's
+    /// staged or mirrored copy goes with it. `None` when no API runs.
+    fn remove_entries(
+        &self,
+        _node: std::sync::Arc<N>,
+        _body: Value,
+    ) -> impl Future<Output = Option<Result<Value, String>>> + Send {
+        async { None }
+    }
     fn close(&self) -> impl Future<Output = ()> + Send;
 }
 
@@ -737,15 +797,18 @@ pub trait CastFactory<N: crate::node::Node>: Send + Sync {
         &self,
         options: CastOptions<N>,
     ) -> impl Future<Output = Result<std::sync::Arc<dyn Cast>, String>> + Send;
-    /// `resolvePeerStorage`: the receiver's own node folder, probed and created if missing.
+    /// `resolvePeerStorage`: the receiver's own node folder, probed and created if missing. A
+    /// folder a newer engine wrote is refused before the probe writes in it.
     fn peer_storage(
         &self,
         candidate: Option<&str>,
         fallback: &str,
-    ) -> impl Future<Output = String> + Send;
-    /// `reclaimLowDiskReceiverStorage`: purges stale Corestores when the disk is nearly full.
-    fn reclaim(&self, storage: &str);
+    ) -> impl Future<Output = Result<String, String>> + Send;
+    /// `openReceiverStorage`: the storage gate, then the low-disk purge of stale Corestores.
+    fn open_storage(&self, storage: &str) -> Result<(), String>;
     /// `receiverKeyPair(castStorage)` as a `createNode({ keyPair })` option: the receiver's node
-    /// runs under the key saved in its `receiver.json`, so senders find it after a restart.
-    fn receiver_key_pair(&self, storage: &str) -> Option<Value>;
+    /// runs under the key saved in its `receiver.json`, so senders find it after a restart. A cast
+    /// folder it cannot open (one a newer engine wrote) fails the open: a node under a new key
+    /// would lose every pairing. `None` only where no cast adapters are configured.
+    fn receiver_key_pair(&self, storage: &str) -> Result<Option<Value>, String>;
 }

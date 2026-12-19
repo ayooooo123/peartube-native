@@ -173,6 +173,7 @@ jobs:
         working-directory: peartube-native/tests/js
       # Fails when a committed reference is not what the app at JS_REF produces.
       - run: node fixtures/gen/check.mjs
+      - run: sh ffi/tests/no-build-paths.sh
       # relay.Dockerfile builds with --locked: fail here when Cargo.lock is out of date.
       - run: cargo metadata --locked --format-version 1 > /dev/null
       - run: cargo fmt --check -p peartube-native -p peartube-native-ffi

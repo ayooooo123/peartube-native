@@ -19,6 +19,67 @@ pub trait PutSource: Send {
     fn on_hash_state(&mut self, state: &[u8], bytes: u64);
 }
 
+/// The order of a node's writer changes, fixed when each is requested.
+///
+/// `renameWriter` reads a writer's role and grants it again: run beside a `revokeWriter` of the
+/// same writer, its grant could land after the revoke and admit the writer back, and beside a
+/// `grantWriter` that changes the role, it could grant the old role back. So each change starts
+/// once every change requested before it ended, also when one between them was dropped before its
+/// turn came (the app chains each change on the one before and drops none).
+#[derive(Default)]
+pub struct WriterOrder(std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<Handoff>>>);
+
+impl WriterOrder {
+    /// The next place in the order; it ends when the [`WriterTurn`] drops.
+    pub fn turn(&self) -> WriterTurn {
+        let (done, next) = tokio::sync::oneshot::channel();
+        let before = self
+            .0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .replace(next);
+        WriterTurn {
+            before,
+            done: Some(done),
+        }
+    }
+}
+
+/// What a turn dropped before its turn came sends the next one: the wait it had left, for the
+/// change before it. A turn whose change ended sends nothing; its sender drops.
+struct Handoff(tokio::sync::oneshot::Receiver<Handoff>);
+
+/// A writer change's place in its node's [`WriterOrder`]. The default waits for nothing.
+#[derive(Default)]
+pub struct WriterTurn {
+    /// The wait for the change before; `None` once that change ended.
+    before: Option<tokio::sync::oneshot::Receiver<Handoff>>,
+    /// Lets the next change go on when the turn drops.
+    done: Option<tokio::sync::oneshot::Sender<Handoff>>,
+}
+
+impl WriterTurn {
+    /// Waits until every change requested before this one ended. A caller may drop the wait: the
+    /// turn keeps its place.
+    pub async fn ready(&mut self) {
+        while let Some(before) = self.before.as_mut() {
+            self.before = before.await.ok().map(|Handoff(earlier)| earlier);
+        }
+    }
+}
+
+impl Drop for WriterTurn {
+    fn drop(&mut self) {
+        // Dropped before its turn came: the next change waits for the change before this one.
+        if let (Some(before), Some(done)) = (self.before.take(), self.done.take()) {
+            drop(done.send(Handoff(before)));
+        }
+    }
+}
+
+/// The answer to a vault unlock or setup while [`Node::hold_vault_keys`] holds them.
+pub const VAULT_KEYS_HELD: &str = "The app is in the background: unlock the vault after it resumes";
+
 /// Application-facing operations and native handles returned by `createNode`.
 /// Native handles and streams are deliberately not JSON values.
 pub trait Node: Send + Sync + 'static {
@@ -125,6 +186,20 @@ pub trait Node: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Announce, Self::Error>> + Send;
     fn drop_store(&self, name: &str) -> impl Future<Output = Result<(), Self::Error>> + Send;
     fn append(&self, op: Value) -> impl Future<Output = Result<(), Self::Error>> + Send;
+    /// `append(op, { unadmittedWaitMs })`: [`Node::append`], except that a write this device
+    /// cannot get admitted ends after `unadmitted_wait` with
+    /// [`admission::AppendError::NotWritable`], which carries the still-running write.
+    fn append_within(
+        &self,
+        op: Value,
+        _unadmitted_wait: std::time::Duration,
+    ) -> impl Future<Output = Result<(), admission::AppendError>> + Send {
+        async move {
+            self.append(op)
+                .await
+                .map_err(|error| admission::AppendError::Failed(error.to_string()))
+        }
+    }
     fn publish(
         &self,
         meta: PutMeta,
@@ -234,6 +309,10 @@ pub trait Node: Send + Sync + 'static {
     fn reopen_vault_key(&self) -> impl Future<Output = Option<String>> + Send {
         async { None }
     }
+    /// While `held`, `setup_vault` and `unlock_vault` answer [`VAULT_KEYS_HELD`]: the app locked
+    /// the vault for the background, and every caller (the host's lines, HRPC, the loopback HTTP
+    /// API) waits for the resume. A node with no vault has no keys to hold.
+    fn hold_vault_keys(&self, _held: bool) {}
     fn add_vault_slot(
         &self,
         _slot_opts: Value,
@@ -343,6 +422,12 @@ pub trait Node: Send + Sync + 'static {
         role: &str,
         alias: &str,
     ) -> impl Future<Output = Result<Grant, Self::Error>> + Send;
+    /// The next place in the order of this node's writer changes (see [`WriterOrder`]): take it
+    /// when `grantWriter`, `revokeWriter` or `renameWriter` is requested, and hold it until the
+    /// change ends.
+    fn writer_turn(&self) -> WriterTurn {
+        WriterTurn::default()
+    }
     fn revoke_writer(
         &self,
         writer: &str,
@@ -398,10 +483,12 @@ pub trait Node: Send + Sync + 'static {
     ) -> impl Future<Output = Value> + Send {
         async { Value::Null }
     }
+    /// `reclaimLegacyStorage({ legacyDirs, protectDirs, importDiscoverFollows })`.
     fn reclaim_legacy_storage(
         &self,
         _legacy_dirs: Vec<String>,
         _protect_dirs: Vec<String>,
+        _import_follows: Option<migrate::FollowsImporter>,
     ) -> impl Future<Output = Result<ReclaimLegacyStorageResult, String>> + Send {
         async { Ok(ReclaimLegacyStorageResult::default()) }
     }
@@ -451,10 +538,15 @@ pub trait Node: Send + Sync + 'static {
     fn resume_blob_server(&self) -> impl Future<Output = ()> + Send {
         async {}
     }
+    /// The start of `close()` (`ctx.life.closing = true`), from outside the worker loop: a call
+    /// that still waits, such as a write waiting for a grant that may never come, ends with
+    /// "Node closed before the write was durable", so the loop reaches its shutdown.
+    fn begin_close(&self) {}
     fn close(&self) -> impl Future<Output = Result<(), Self::Error>> + Send;
 }
 
 pub mod account;
+pub mod admission;
 pub mod blobs;
 pub mod catalog;
 pub mod channel;
@@ -462,6 +554,7 @@ pub mod core;
 pub mod dht_cache;
 pub mod factory;
 pub mod hash_state;
+mod key_order;
 pub mod local_db;
 pub mod meta;
 pub mod meta_helpers;
@@ -470,6 +563,8 @@ pub mod migrate;
 pub mod network;
 pub mod pair_candidate_dialer;
 pub mod pair_candidate_host;
+#[cfg(test)]
+mod pair_matrix;
 pub mod pair_transport;
 pub mod pairing;
 pub mod replication;
@@ -477,5 +572,7 @@ pub mod safe_dir_scan;
 pub mod sources;
 pub mod storage;
 pub mod storage_breakdown;
+#[cfg(test)]
+mod writer_order_tests;
 
 pub mod apply;

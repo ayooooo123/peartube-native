@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use peartube_native::providers::staging::{Cancelled, Place, PlaceAndScan, PlaceError};
+use peartube_native::providers::staging::{Cancelled, Place, PlaceAndScan, PlaceError, Scan};
 use serde_json::{Value, json};
 
 use super::files::{sha256_hex, sorted_names};
@@ -71,10 +71,10 @@ impl FakeHost {
     /// The host as a provider is given it.
     pub fn place_and_scan(self: &Arc<Self>) -> PlaceAndScan {
         let host = self.clone();
-        Arc::new(move |place, cancelled| Box::pin(host.clone().run(place, cancelled)))
+        Arc::new(move |place, cancelled, _await_late| Box::pin(host.clone().run(place, cancelled)))
     }
 
-    async fn run(self: Arc<Self>, place: Place, cancelled: Cancelled) -> Result<Value, PlaceError> {
+    async fn run(self: Arc<Self>, place: Place, cancelled: Cancelled) -> Result<Scan, PlaceError> {
         let limit = self.limit.load(Ordering::SeqCst);
         let end = (self.now_ms)().saturating_add(limit);
         while (self.now_ms)() < self.held_until.load(Ordering::SeqCst) {
@@ -96,7 +96,11 @@ impl FakeHost {
             return Err(PlaceError::cancelled());
         }
         place()?;
-        Ok(self.scan().await)
+        Ok(Scan {
+            result: self.scan().await,
+            late: Vec::new(),
+            recorded: None,
+        })
     }
 
     async fn scan(&self) -> Value {

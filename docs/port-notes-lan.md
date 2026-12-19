@@ -159,6 +159,18 @@ Deviations from `lan.js`:
 - a Rust publisher answers a wakeup lookup with its drained, attached writers (JS
   `_getWakeupWriters`); a Rust follower starts downloading the bootstrap core from that announce.
 
+## LAN demand (app #895, ported)
+
+A relay announces a whole file that a LAN peer looks up: `lan.js` emits `remote-tokens` with the tokens of each
+LAN record, and `network-topics.js` queues them as demand (`onLanWants`, `drainLanDemand`). The Rust port emits
+the same event from `src/lan/discovery.rs` and drains it in `node/network`. Two differences:
+
+- the Rust discovery browses when it opens, before `set_lan`, where the app attaches its listener before
+  `ready()`. Up to 1024 tokens seen before the first `remote-tokens` subscriber are replayed to it.
+- the app wakes the LAN queue in `start()`; Rust wakes it in `prime_content` and after `hydrate_owned`.
+
+No interop test compares `remote-tokens` with the app: `tests/js/lan-interop.mjs` needs LAN multicast.
+
 ## Multicast receive regression and environment evidence (2026-11-07)
 
 `cargo test --lib independent_daemons_receive_each_others_loopback_advertisements -- --ignored`

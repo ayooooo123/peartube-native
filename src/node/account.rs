@@ -132,6 +132,32 @@ async fn select_namespace(
     Ok((ns, local_hex, has_local))
 }
 
+/// `storeSignsGenesis(ns, keyHex)`: this store already opened the base `key_hex` as its genesis
+/// writer, so Autobee recorded the genesis core as its own local writer. A store that joined
+/// records its own writer core there. A missing core is not created by the probe: a core created by
+/// key never learns its signer.
+async fn store_signs_genesis(ns: &Corestore, key_hex: &str) -> Result<bool, String> {
+    let Some(key) = parse_hex32(key_hex) else {
+        return Ok(false);
+    };
+    let discovery = hypercore::crypto::discovery_key(&key);
+    if !ns
+        .storage()
+        .has_core(&discovery)
+        .map_err(|e| e.to_string())?
+    {
+        return Ok(false);
+    }
+    let mut opts = StoreGetOptions::key(key);
+    opts.inactive = true;
+    let core = ns.get(opts).await.map_err(|e| e.to_string())?;
+    let local = core.user_data("autobee/local");
+    core.close();
+    Ok(local
+        .map_err(|e| e.to_string())?
+        .is_some_and(|local| local[..] == key[..]))
+}
+
 /// The namespace's `local` core: its key, whether it has blocks, and its `referrer` (hex, or
 /// empty).
 pub(super) async fn probe_local(ns: &Corestore) -> Result<(String, bool, String), String> {
@@ -147,6 +173,13 @@ pub(super) async fn probe_local(ns: &Corestore) -> Result<(String, bool, String)
         .map(|bytes| hex_encode(&bytes))
         .unwrap_or_default();
     Ok((local_hex, has_local, ref_hex))
+}
+
+/// What a put or a delete wrote.
+struct Written {
+    slot_key: String,
+    rev: u64,
+    ts: u64,
 }
 
 /// `accountSyncStatus()` reply shape.
@@ -221,7 +254,11 @@ pub struct AccountOptions {
     pub storage: PathBuf,
     pub wal: bool,
     pub join: bool,
-    pub has_tracker: bool,
+    /// `opts.tracker`, trimmed and lowercase (empty when none).
+    pub tracker: String,
+    /// `opts.found`: "Create channel" names its own channel as the tracker and founds the account
+    /// too.
+    pub found: bool,
     pub blind_mirror_account: bool,
     pub account_key: String,
     pub account_auth_key: Option<[u8; 32]>,
@@ -281,6 +318,9 @@ pub struct AccountSync {
     /// notifications and rejects stale/provisional provider-config sync until pairing commits or
     /// rolls back.
     epoch: Mutex<AccountEpoch>,
+    /// `lockEpoch`: bumped by every vault lock before it waits for the lifecycle lock, so an open
+    /// that is still running stops before it joins the swarm.
+    lock_epoch: AtomicU64,
     changes: watch::Sender<u64>,
     listeners: Mutex<Vec<(u64, ChangeListener)>>,
     next_listener: AtomicU64,
@@ -358,6 +398,7 @@ impl AccountSync {
                 generation: 1,
                 provisional_owner: None,
             }),
+            lock_epoch: AtomicU64::new(0),
             changes,
             listeners: Mutex::new(Vec::new()),
             next_listener: AtomicU64::new(0),
@@ -473,17 +514,23 @@ impl AccountSync {
             return;
         }
         let conn_id = conn.id();
-        let (store, bee, inserted) = {
+        let (store, bee, wakeup, inserted) = {
             let mut st = lock(&self.state);
-            let (Some(store), Some(bee)) = (st.store.clone(), st.bee.clone()) else {
+            let (Some(store), Some(bee), Some(wakeup)) =
+                (st.store.clone(), st.bee.clone(), st.wakeup.clone())
+            else {
                 return;
             };
             let inserted = st.auth_peers.insert(conn_id);
-            (store, bee, inserted)
+            (store, bee, wakeup, inserted)
         };
         if inserted {
-            store.replicate(conn.mux());
-            bee.wakeup.add_stream(conn.mux());
+            self.host.network().replication().attach_secondary_store(
+                conn.mux(),
+                &store,
+                &wakeup,
+                |mux| bee.wakeup.add_stream(mux),
+            );
             let weak = self.weak.clone();
             let mux = conn.mux().clone();
             tokio::spawn(async move {
@@ -851,6 +898,12 @@ impl AccountSync {
             c.close();
         }
         if let Some(wk) = wakeup {
+            if !self.host.closing() {
+                self.host
+                    .network()
+                    .replication()
+                    .detach_secondary_store(&wk);
+            }
             wk.destroy();
         }
         if let Some(bee) = bee {
@@ -899,7 +952,17 @@ impl AccountSync {
                 return Ok(());
             }
         }
+        // A vault lock or a node close that lands during this open stops it before it keeps a
+        // store or joins the swarm.
+        let epoch = self.lock_epoch.load(Ordering::Acquire);
+        let cancelled = || self.host.closing() || self.lock_epoch.load(Ordering::Acquire) != epoch;
         self.close_unlocked().await;
+        if cancelled() {
+            if let Some(mut v) = id_vault.take() {
+                v.zeroize();
+            }
+            return Ok(());
+        }
 
         let acc_dir = self.opts.storage.join("account-store");
         let store = match Corestore::open_with_options(
@@ -917,7 +980,14 @@ impl AccountSync {
                 return Err(err.to_string());
             }
         };
-        let account_wakeup = Arc::new(WakeupSwarm::new(|_, _| {}));
+        if cancelled() {
+            store.close().await;
+            if let Some(mut v) = id_vault.take() {
+                v.zeroize();
+            }
+            return Ok(());
+        }
+        let account_wakeup = self.host.network().replication().routed_wakeup_swarm();
 
         let vault_channel_key = id_vault.as_ref().map(|v| v.channel_key.clone());
         let (ns, local_hex, has_local) = match select_namespace(
@@ -938,21 +1008,43 @@ impl AccountSync {
                 return Err(err);
             }
         };
+        if cancelled() {
+            account_wakeup.destroy();
+            ns.close().await;
+            store.close().await;
+            if let Some(mut v) = id_vault.take() {
+                v.zeroize();
+            }
+            return Ok(());
+        }
 
         // The app also requires `!identity.isGuest()` here; a guest has no vault, so
-        // `use_founder` is already false for it.
-        let is_existing_founder = has_local && local_hex == target_acc_key;
-        let founded_vault_channel =
-            !founded.is_empty() && vault_channel_key.as_deref() == Some(founded.as_str());
+        // `use_founder` is already false for it. A Create retried over an account first opened
+        // by key founded it there, and that core never stores its signer.
+        let is_existing_founder = (has_local && local_hex == target_acc_key)
+            || match store_signs_genesis(&ns, &target_acc_key).await {
+                Ok(signs) => signs,
+                Err(err) => {
+                    account_wakeup.destroy();
+                    ns.close().await;
+                    store.close().await;
+                    if let Some(mut v) = id_vault.take() {
+                        v.zeroize();
+                    }
+                    return Err(err);
+                }
+            };
+        // A home relay or a content tracker does not join another device's account; a `tracker`
+        // naming this vault's own channel does, unless this start founds it ("Create channel").
+        let joining_own_channel = !self.opts.found
+            && !self.opts.tracker.is_empty()
+            && vault_channel_key.as_deref() == Some(self.opts.tracker.as_str());
         // `isNewFounder`: no `local` core yet, and not a device that pairing links (`join`).
-        // Port only: a device that founded its vault's channel is a new founder even with a
-        // `tracker`, which the native apps pass when they found a channel. The `local` check also
-        // holds for this rule, because the port marks a channel founded on any device that can
-        // write to it: a linked device that writes to the account as a joiner keeps its own core.
         let is_new_founder = !has_local
             && !self.opts.join
             && !join
-            && (founded_vault_channel || (!self.opts.has_tracker && founded.is_empty()));
+            && !joining_own_channel
+            && (founded.is_empty() || vault_channel_key.as_deref() == Some(founded.as_str()));
         let use_founder =
             !can_blind && id_vault.is_some() && (is_existing_founder || is_new_founder);
 
@@ -993,10 +1085,24 @@ impl AccountSync {
                 return Err(err.to_string());
             }
         };
+        if cancelled() {
+            if let Err(err) = bee.close().await {
+                eprintln!("closing the account bee of a cancelled open failed: {err}");
+            }
+            account_wakeup.destroy();
+            store.close().await;
+            if let Some(mut v) = id_vault.take() {
+                v.zeroize();
+            }
+            return Ok(());
+        }
 
+        // `signsGenesis(accountBee)`: a retried Create reopens a bootstrap first opened by key,
+        // whose session stays read-only, while its local writer signs the genesis core.
         if use_founder
             && bee.local.length() == 0
-            && bee.bootstrap.writable()
+            && bee.local.writable()
+            && *bee.local.key() == bee.key
             && let Some(v) = &id_vault
         {
             let init_op = json!({ "type": "init", "owner": v.owner_public_key });
@@ -1023,6 +1129,16 @@ impl AccountSync {
         }
         if let Some(mut v) = id_vault.take() {
             v.zeroize();
+        }
+        // The lock's or the close's cleanup waits behind this open, but the swarm can already be
+        // gone.
+        if cancelled() {
+            if let Err(err) = bee.close().await {
+                eprintln!("closing the account bee of a cancelled open failed: {err}");
+            }
+            account_wakeup.destroy();
+            store.close().await;
+            return Ok(());
         }
 
         let topic = account_topic(&target_acc_key).map_err(|e| e.to_string())?;
@@ -1073,6 +1189,7 @@ impl AccountSync {
 
     /// Called when the vault locks: closes the Account Sync store & Autobee immediately.
     pub async fn on_vault_lock(&self) {
+        self.lock_epoch.fetch_add(1, Ordering::AcqRel);
         let _guard = self.lifecycle.lock().await;
         self.close_unlocked().await;
     }
@@ -1133,6 +1250,21 @@ impl AccountSync {
         self.close_unlocked().await;
     }
 
+    /// Runs a pre-append read of the account view until it ends or the account closes. A read of
+    /// a block no peer serves waits with no limit; `appendOp` in `src/node/account.js` reads a view
+    /// snapshot that the closing session ends.
+    async fn until_closed<T>(&self, read: impl Future<Output = T>) -> Result<T, String> {
+        let mut read = std::pin::pin!(read);
+        loop {
+            if self.host.closing() || lock(&self.state).bee.is_none() {
+                return Err("Account sync closed before write was durable".to_owned());
+            }
+            if let Ok(done) = tokio::time::timeout(APPLIED_TIMEOUT, read.as_mut()).await {
+                return Ok(done);
+            }
+        }
+    }
+
     async fn append_op(&self, op: Value) -> Result<(), String> {
         self.append_op_with_generation(op, None).await
     }
@@ -1183,9 +1315,9 @@ impl AccountSync {
         // Pre-append `dry_run` guard: prevent invalid, unauthorized, or stale-rev no-op ops
         // from growing the account writer core.
         if writable {
-            let would_mutate = bee
-                .dry_run(vec![raw.clone()], false)
-                .await
+            let would_mutate = self
+                .until_closed(bee.dry_run(vec![raw.clone()], false))
+                .await?
                 .map_err(|e| e.to_string())?;
             if !would_mutate {
                 return Err(format!(
@@ -1193,18 +1325,16 @@ impl AccountSync {
                 ));
             }
         } else if bee.view.view().head().is_some_and(|head| head.length > 0)
-            && bee
-                .view
-                .view()
-                .get(b"meta/owner")
-                .await
+            && self
+                .until_closed(bee.view.view().get(b"meta/owner"))
+                .await?
                 .ok()
                 .flatten()
                 .is_some()
         {
-            let would_mutate = bee
-                .dry_run(vec![raw.clone()], true)
-                .await
+            let would_mutate = self
+                .until_closed(bee.dry_run(vec![raw.clone()], true))
+                .await?
                 .map_err(|e| e.to_string())?;
             if !would_mutate {
                 return Err(format!(
@@ -1239,11 +1369,9 @@ impl AccountSync {
         Ok(())
     }
 
-    async fn read_current_rev(&self, slot_key: &str) -> u64 {
-        let Some(bee) = lock(&self.state).bee.clone() else {
-            return 0;
-        };
-        applied(&bee).await;
+    /// `readCurrentRev(bee, slotKey)`: read from the Autobee that the write checked.
+    async fn read_current_rev(bee: &Autobee, slot_key: &str) -> u64 {
+        applied(bee).await;
         let path = format!("a/{slot_key}");
         let Ok(Some(entry)) = bee.view.view().get(path.as_bytes()).await else {
             return 0;
@@ -1275,99 +1403,106 @@ impl AccountSync {
         value: Value,
         expected_gen: Option<u64>,
     ) -> Result<AccountPutResult, String> {
-        self.check_generation(expected_gen)?;
-        if self.host.is_vault_locked() {
-            return Err("Vault is locked".to_owned());
-        }
-        if self.host.vault().is_none() {
-            return Err("Vault is locked".to_owned());
-        }
-        self.open().await?;
-        self.check_generation(expected_gen)?;
-        let Some(mut id_vault) = self.host.vault() else {
-            return Err("Vault is locked".to_owned());
-        };
-        let acc_key = lock(&self.state).account_key.clone();
-        if let Err(err) = self.check_generation(expected_gen) {
-            id_vault.zeroize();
-            return Err(err);
-        }
-        let slot_key = match derive_account_slot_key(&id_vault.account_encryption_key, logical_key)
-        {
-            Ok(s) => s,
-            Err(err) => {
-                id_vault.zeroize();
-                return Err(err.to_string());
-            }
-        };
-        let rev = self.read_current_rev(&slot_key).await + 1;
-        let ts = now_ms();
-        let op = encrypt_account_value(
-            &id_vault.account_encryption_key,
-            &acc_key,
-            logical_key,
-            false,
-            Some(&value),
-            rev,
-            ts,
-            None,
-        );
-        id_vault.zeroize();
-        let op = op.map_err(|e| e.to_string())?;
-        let op_val = serde_json::to_value(&op).map_err(|e| e.to_string())?;
-        self.append_op_with_generation(op_val, expected_gen).await?;
+        let written = self.write(logical_key, Some(&value), expected_gen).await?;
         Ok(AccountPutResult {
             key: logical_key.to_owned(),
-            slot_key,
-            rev,
-            ts,
+            slot_key: written.slot_key,
+            rev: written.rev,
+            ts: written.ts,
         })
     }
 
     /// Encrypts and appends a deletion tombstone `set` op (`d: true`, `rev = cur + 1`).
     pub async fn del(&self, logical_key: &str) -> Result<AccountDeleteResult, String> {
+        let written = self.write(logical_key, None, None).await?;
+        Ok(AccountDeleteResult {
+            key: logical_key.to_owned(),
+            slot_key: written.slot_key,
+            rev: written.rev,
+            ts: written.ts,
+            deleted: true,
+        })
+    }
+
+    /// `write(logicalKey, value, deleted)`: a put (`value`) or a tombstone (`None`). The write
+    /// belongs to the identity that is current when it starts; a close, a lock or a replaced
+    /// identity that lands during the open wait or the version read refuses it before any op is
+    /// appended.
+    async fn write(
+        &self,
+        logical_key: &str,
+        value: Option<&Value>,
+        expected_gen: Option<u64>,
+    ) -> Result<Written, String> {
+        if self.host.closing() {
+            return Err("Node closing".to_owned());
+        }
+        self.check_generation(expected_gen)?;
         if self.host.is_vault_locked() {
             return Err("Vault is locked".to_owned());
         }
-        if self.host.vault().is_none() {
-            return Err("Vault is locked".to_owned());
-        }
-        self.open().await?;
         let Some(mut id_vault) = self.host.vault() else {
             return Err("Vault is locked".to_owned());
         };
-        let acc_key = lock(&self.state).account_key.clone();
-        let slot_key = match derive_account_slot_key(&id_vault.account_encryption_key, logical_key)
-        {
-            Ok(s) => s,
-            Err(err) => {
-                id_vault.zeroize();
-                return Err(err.to_string());
-            }
+        let result = self
+            .write_as(&id_vault, logical_key, value, expected_gen)
+            .await;
+        id_vault.zeroize();
+        result
+    }
+
+    async fn write_as(
+        &self,
+        id_vault: &VaultIdentity,
+        logical_key: &str,
+        value: Option<&Value>,
+        expected_gen: Option<u64>,
+    ) -> Result<Written, String> {
+        self.open().await?;
+        let (bee, acc_key) = {
+            let st = lock(&self.state);
+            (st.bee.clone(), st.account_key.clone())
         };
-        let rev = self.read_current_rev(&slot_key).await + 1;
+        let ensure_open = || -> Result<Arc<Autobee>, String> {
+            if self.host.closing() {
+                return Err("Node closing".to_owned());
+            }
+            let current_bee = lock(&self.state).bee.clone();
+            let current = (!self.host.is_vault_locked())
+                .then(|| self.host.vault())
+                .flatten();
+            let same_bee = matches!((&bee, &current_bee), (Some(a), Some(b)) if Arc::ptr_eq(a, b));
+            let Some(mut current) = current.filter(|_| same_bee) else {
+                return Err("Account sync unavailable while locked or suspended".to_owned());
+            };
+            let same_owner = current.account_key == id_vault.account_key;
+            current.zeroize();
+            if !same_owner {
+                return Err("Account changed during the write".to_owned());
+            }
+            self.check_generation(expected_gen)?;
+            Ok(current_bee.expect("checked above"))
+        };
+        let bee = ensure_open()?;
+        let slot_key = derive_account_slot_key(&id_vault.account_encryption_key, logical_key)
+            .map_err(|err| err.to_string())?;
+        let rev = Self::read_current_rev(&bee, &slot_key).await + 1;
+        ensure_open()?;
         let ts = now_ms();
         let op = encrypt_account_value(
             &id_vault.account_encryption_key,
             &acc_key,
             logical_key,
-            true,
-            None,
+            value.is_none(),
+            value,
             rev,
             ts,
             None,
-        );
-        id_vault.zeroize();
-        let op = op.map_err(|e| e.to_string())?;
+        )
+        .map_err(|e| e.to_string())?;
         let op_val = serde_json::to_value(&op).map_err(|e| e.to_string())?;
-        self.append_op(op_val).await?;
-        Ok(AccountDeleteResult {
-            key: logical_key.to_owned(),
-            slot_key,
-            rev,
-            ts,
-            deleted: true,
-        })
+        self.append_op_with_generation(op_val, expected_gen).await?;
+        Ok(Written { slot_key, rev, ts })
     }
 
     /// Hex public key of this device's local Account Sync writer core, if open.
@@ -1578,9 +1713,21 @@ impl AccountSync {
         }
     }
 
-    /// Flushes drained `sealed-pending.ndjson` records into the Account Sync Autobee.
+    /// Flushes drained `sealed-pending.ndjson` records into the Account Sync Autobee. A close or a
+    /// replaced identity stops it, so the next record does not go to another account.
     pub async fn flush_pending(&self, pending: &[Value]) {
+        let owner_key = |host: &dyn AccountHost| {
+            host.vault().map(|mut vault| {
+                let key = std::mem::take(&mut vault.account_key);
+                vault.zeroize();
+                key
+            })
+        };
+        let owner = owner_key(self.host.as_ref());
         for item in pending {
+            if self.host.closing() || owner.is_none() || owner_key(self.host.as_ref()) != owner {
+                break;
+            }
             let Some(rec) = item.get("record").filter(|r| r.is_object()) else {
                 continue;
             };

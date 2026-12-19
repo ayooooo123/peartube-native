@@ -14,6 +14,7 @@ use serde_json::Value;
 
 use super::CastError;
 use super::state::CastState;
+use crate::protocol::ParsedEntry;
 
 /// One connection to a peer, as `node.peerConnections()` / `node.onConnection()` hand it out:
 /// its Protomux mux (the cast channel opens on it), whether it came over the LAN, and its close.
@@ -121,14 +122,18 @@ pub trait CastPeer: Send + Sync {
         &self,
         callback: Arc<dyn Fn(PeerConn) + Send + Sync>,
     ) -> Box<dyn Fn() + Send + Sync>;
-    /// `node.connectPeer(key, { lan })`: the open connection to that peer, else a LAN dial and a DHT join.
+    /// `node.connectPeer(key, { lan, owner })`: the open connection to that peer, else a LAN dial
+    /// and a DHT join under `owner`, which a peer that does not connect leaves again.
     fn connect_peer(
         &self,
         key: &str,
+        owner: &str,
         lan: Option<LanAddress>,
         timeout: Duration,
     ) -> BoxFuture<'_, Result<PeerConn, CastError>>;
-    fn leave_peer(&self, _key: &str) {}
+    /// `node.leavePeer(key, { owner })`: `owner` no longer needs the peer; the node leaves it once
+    /// no owner joins it.
+    fn leave_peer(&self, _key: &str, _owner: &str) {}
     fn open_uri(
         &self,
         uri: &str,
@@ -148,10 +153,33 @@ pub trait CastPeer: Send + Sync {
     fn search(&self, id: &str) -> BoxFuture<'_, Vec<Value>>;
     /// `node.warm(raw)`: start replicating the video's blocks from its raw announcement.
     fn warm(&self, raw: &Value) -> BoxFuture<'_, ()>;
+    /// `node.sourceOf(key)`: the channel a listing key comes from, or the source a watch link
+    /// named.
+    fn source_of(&self, _key: &str) -> Option<String> {
+        None
+    }
+    /// `node.searchHolders(file)`: the relays that answered a global-search hit for the file at
+    /// `<blobs>:<blockOffset>`, at most four.
+    fn search_holders(&self, _file: &str) -> Vec<String> {
+        Vec::new()
+    }
+    /// `node.joinHolder(keyHex, entry)`: read `entry` from the peer a cast link names as holding
+    /// it. The returned closure stops: it leaves the peer and closes the connections made for it.
+    fn join_holder(&self, _key_hex: &str, _entry: &ParsedEntry) -> HolderStop {
+        Box::new(|| {})
+    }
+    /// `node.streamProgress().get(coreKeyHex)`: the byte a player last read of that core over the
+    /// media session or HTTP, while one reads it.
+    fn stream_progress(&self, _core_key_hex: &str) -> Option<u64> {
+        None
+    }
     /// `node.close()`.
     fn close(&self) -> BoxFuture<'_, ()>;
 }
 
+/// What stops one `join_holder`: it leaves the peer and closes the connections it made, unless
+/// something else uses them by then.
+pub type HolderStop = Box<dyn FnOnce() + Send>;
 /// Called by a receiver for every command it accepts; `update_state` is the state the player
 /// should report back through `reportState`.
 pub type CommandSink = Arc<dyn Fn(Value) + Send + Sync>;

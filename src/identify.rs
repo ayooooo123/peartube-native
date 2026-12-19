@@ -836,9 +836,10 @@ pub fn ubit_info_result(stdout: &[u8], stderr: &[u8], code: i32) -> Result<Value
         return Err(IdentifyError::tagged(message.clone(), tag_status(&message)));
     }
     let info: Value = serde_json::from_slice(stdout)
-        .ok()
-        .filter(Value::is_object)
-        .ok_or_else(|| IdentifyError::new("ubit returned no metadata"))?;
+        .map_err(|_| IdentifyError::new("ubit returned no metadata"))?;
+    if !info.is_object() {
+        return Err(IdentifyError::new("ubit returned invalid metadata"));
+    }
     if info.get("isDRM").is_some_and(js_truthy) {
         return Err(IdentifyError::tagged(
             "This video is DRM-protected",

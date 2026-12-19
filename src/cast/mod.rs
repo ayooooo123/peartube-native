@@ -27,6 +27,7 @@ pub mod control;
 pub mod controller;
 pub mod device_profile;
 pub mod disk;
+mod holders;
 pub mod http;
 pub mod mdns;
 pub mod media;

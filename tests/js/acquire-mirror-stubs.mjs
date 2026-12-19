@@ -139,6 +139,7 @@ export function readSync (path, buffer, offset, length, position) {
 }
 
 export function closeSync () {}
+export { constants } from 'node:fs'
 
 export function statfsSync () {
   return { bavail: 1000, bsize: 4096 }

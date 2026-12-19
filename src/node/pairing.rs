@@ -6,7 +6,7 @@
 //! vault, and immediately claims ownership. In candidate mode the TV shows a QR and the phone that
 //! reads it delivers its vault (see `pair_candidate_host` and `pair_candidate_dialer`).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
@@ -17,15 +17,17 @@ use peeroxide::JoinOpts;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, oneshot, watch};
+use tokio::time::Instant;
 use zeroize::Zeroize;
 
-use super::api::{CodedError, LanEndpoint, present_nullable};
-use super::network::{ConnectionHandle, Network};
+use super::api::{CodedError, present_nullable};
+use super::network::{ConnectionHandle, Network, TopicJoin};
 use super::pair_candidate_dialer::CandidateDialer;
 use super::pair_candidate_host::CandidateHost;
+use super::pair_transport::{PairDial, is_conn_closed_err, open_pair_proto_channel};
 use crate::app_settings::js_string_or_empty;
 use crate::control_channel::{
-    Control, ControlHandlers, RequestHandler, ServeHandle, Spec, open_channel, serve_channel,
+    Control, ControlHandlers, OpenHandler, RequestHandler, ServeHandle, Spec, serve_channel,
 };
 use crate::control_protocol::Body;
 use crate::identity::SeedSwitch;
@@ -34,9 +36,9 @@ use crate::mnemonic::{
     validate_mnemonic,
 };
 use crate::pairing::{
-    PAIR_DEFAULT_TTL_MS, compute_pair_request_mac, compute_pair_sas_code, create_pair_invite,
-    decrypt_pair_payload, derive_pair_keys, derive_pair_session_key, encrypt_pair_payload,
-    parse_pair_invite,
+    PAIR_DEFAULT_TTL_MS, PairKeys, ParsedPairInvite, compute_pair_request_mac,
+    compute_pair_sas_code, create_pair_invite, decrypt_pair_payload, derive_pair_keys,
+    derive_pair_session_key, encrypt_pair_payload, parse_pair_invite,
 };
 use crate::protocol::{clean_name, hex_decode, hex_encode, is_hex64};
 use crate::traffic::Connection as _;
@@ -45,8 +47,10 @@ use crate::wire::peartube::{PairDecision, PairRequest};
 const PAIR_INVITER_LAN_TOPIC_ID: &str = "pair:inviter";
 const PAIR_JOIN_LAN_TOPIC_ID: &str = "pair:join";
 const ZERO_NONCE: [u8; 24] = [0u8; 24];
+const PAIR_UNREACHABLE: &str =
+    "Could not reach the other device. Check the code and keep both devices online.";
 
-static PAIR_SPEC: Spec = Spec {
+pub(super) static PAIR_SPEC: Spec = Spec {
     protocol: &crate::control_protocol::PAIR,
     label: "DevicePair",
     refused: "The other device is not currently accepting pairing requests",
@@ -58,15 +62,24 @@ pub(super) fn lock<T>(cell: &Mutex<T>) -> MutexGuard<'_, T> {
     cell.lock().unwrap_or_else(|error| error.into_inner())
 }
 
-/// Runs a phone-side pairing step on a task of its own. A caller that goes away (an HTTP client
-/// that hangs up) then does not stop the step halfway: the step ends and cleans up after
-/// itself, as the app's promise does.
+/// Runs a pairing step as the app runs its async function: up to its first pending await at
+/// call time, then on a task of its own. What the step takes before it waits (the accept's
+/// generation, the session an approve delivers to, a join's attempt) is then taken before any
+/// call sent after it, so a cancel, a vault lock or a close sent next ends it rather than
+/// running first. A caller that goes away (an HTTP client that hangs up) does not stop the
+/// rest halfway: the step ends and cleans up after itself, as the app's promise does.
 async fn run_detached<T: Send + 'static>(
-    step: impl Future<Output = Result<T, CodedError>> + Send + 'static,
-) -> Result<T, CodedError> {
-    tokio::spawn(step)
-        .await
-        .unwrap_or_else(|error| Err(CodedError::new(format!("Pairing stopped: {error}"))))
+    step: impl Future<Output = T> + Send + 'static,
+) -> Result<T, tokio::task::JoinError> {
+    let mut step = Box::pin(step);
+    if let std::task::Poll::Ready(done) = futures_util::poll!(step.as_mut()) {
+        return Ok(done);
+    }
+    tokio::spawn(step).await
+}
+
+fn stopped<T>(error: tokio::task::JoinError) -> Result<T, CodedError> {
+    Err(CodedError::new(format!("Pairing stopped: {error}")))
 }
 
 pub(super) fn now_ms() -> u64 {
@@ -386,7 +399,9 @@ pub trait PairHost: Send + Sync + 'static {
     /// Opens and joins the vault's account for `token`; the joined account key, `None` without an
     /// account.
     fn open_account_join(&self, token: u64) -> BoxFuture<'static, Result<Option<String>, String>>;
-    fn network(&self) -> Arc<Network>;
+    /// The node's network; `None` once the node is gone, when a late timer or close handler
+    /// has nothing left to release.
+    fn network(&self) -> Option<Arc<Network>>;
     fn update(&self);
 }
 
@@ -394,6 +409,9 @@ struct PendingRequest {
     request_id: String,
     device_name: String,
     sas_code: String,
+    /// The connection and channel the request came on: the request ends when they close.
+    conn: ConnectionHandle,
+    control: Control,
     candidate_pub: [u8; 32],
     nonce_c: [u8; 32],
     channel_writer_key_hex: String,
@@ -427,8 +445,36 @@ impl Drop for ActiveSession {
 #[derive(Default)]
 struct State {
     active: Option<ActiveSession>,
-    joining: Option<PairJoining>,
+    /// Each live `pairJoin` attempt's verification code, by attempt number. Attempts run side by
+    /// side (a retry with another code while the first still looks for its inviter): the device
+    /// shows the newest attempt's code, so a late answer of an older one neither replaces it
+    /// nor clears it.
+    joins: BTreeMap<u64, Option<PairJoining>>,
+    /// The last `pairJoin` attempt's number.
+    join_attempts: u64,
     served: HashMap<u64, ServeHandle>,
+}
+
+impl State {
+    /// The code the device shows: the newest live attempt's.
+    fn shown_joining(&self) -> Option<PairJoining> {
+        self.joins
+            .last_key_value()
+            .and_then(|(_, code)| code.clone())
+    }
+}
+
+/// A `pairJoin` attempt once it holds its pair topic: what its task owns and releases.
+struct JoinRun {
+    attempt: u64,
+    net: Arc<Network>,
+    invite: ParsedPairInvite,
+    keys: PairKeys,
+    device_name: String,
+    apply_now: bool,
+    topic_join: Option<TopicJoin>,
+    lan_topic_id: String,
+    dial: PairDial,
 }
 
 type ChangeListener = Arc<dyn Fn(PairStatus) + Send + Sync>;
@@ -494,13 +540,15 @@ impl DevicePairing {
         });
 
         let weak_conn = pairing.weak.clone();
-        let unlisten = pairing.host.network().on_connection(Arc::new(move |conn| {
-            if let Some(pairing) = weak_conn.upgrade() {
-                pairing.serve_pair_on_conn(&conn);
-                pairing.cand_host.serve_on_conn(&conn);
-            }
-        }));
-        *lock(&pairing.conn_unlisten) = Some(unlisten);
+        if let Some(net) = pairing.host.network() {
+            let unlisten = net.on_connection(Arc::new(move |conn| {
+                if let Some(pairing) = weak_conn.upgrade() {
+                    pairing.serve_pair_on_conn(&conn);
+                    pairing.cand_host.serve_on_conn(&conn);
+                }
+            }));
+            *lock(&pairing.conn_unlisten) = Some(unlisten);
+        }
         pairing
     }
 
@@ -557,7 +605,7 @@ impl DevicePairing {
                 state: Some(host.state.to_owned()),
                 phone_connected: Some(host.phone_connected),
                 sas_code: Some(host.sas_code),
-                joining: lock(&self.state).joining.clone(),
+                joining: lock(&self.state).shown_joining(),
                 accepting,
                 last_event,
                 ..PairStatus::default()
@@ -579,13 +627,13 @@ impl DevicePairing {
                     channel_writer_key: p.channel_writer_key_hex.clone(),
                     peer_key: hex_encode(&p.candidate_pub),
                 }),
-                joining: st.joining.clone(),
+                joining: st.shown_joining(),
                 accepting,
                 last_event,
                 ..PairStatus::default()
             },
             None => PairStatus {
-                joining: st.joining.clone(),
+                joining: st.shown_joining(),
                 accepting,
                 last_event,
                 ..PairStatus::default()
@@ -617,14 +665,15 @@ impl DevicePairing {
                 let _ = reply.send(denied_decision(deny_reason));
             }
         }
-        let net = self.host.network();
-        net.release_lan_topic(PAIR_INVITER_LAN_TOPIC_ID);
-        if cur.joined_swarm && !self.host.closing() {
-            let topic = cur.pair_topic;
-            let swarm = net.swarm().clone();
-            tokio::spawn(async move {
-                let _ = swarm.leave(topic).await;
-            });
+        if let Some(net) = self.host.network() {
+            net.release_lan_topic(PAIR_INVITER_LAN_TOPIC_ID);
+            if cur.joined_swarm && !self.host.closing() {
+                let topic = cur.pair_topic;
+                let swarm = net.swarm().clone();
+                tokio::spawn(async move {
+                    let _ = swarm.leave(topic).await;
+                });
+            }
         }
         cur.invite_secret.zeroize();
         cur.invite_auth_key.zeroize();
@@ -646,7 +695,7 @@ impl DevicePairing {
         }
         let weak = self.weak.clone();
         let conn_for_handler = conn.clone();
-        let on_request: RequestHandler = Arc::new(move |op, body, _ctrl: Control| {
+        let on_request: RequestHandler = Arc::new(move |op, body, ctrl: Control| {
             let weak = weak.clone();
             let conn = conn_for_handler.clone();
             Box::pin(async move {
@@ -660,10 +709,18 @@ impl DevicePairing {
                     return Err("Invalid pairing request".to_owned());
                 };
                 pairing
-                    .handle_pair_request(&conn, req)
+                    .handle_pair_request(&conn, ctrl, req)
                     .await
                     .map(Into::into)
             })
+        });
+        // `onClose`: the request waiting on this connection ends with it, so the device's retry
+        // on another connection is not refused as a second device.
+        let weak = self.weak.clone();
+        let on_close: OpenHandler = Arc::new(move |_ctrl: Control| {
+            if let Some(pairing) = weak.upgrade() {
+                pairing.on_pair_channel_close(conn_id);
+            }
         });
 
         let handle = serve_channel(
@@ -674,7 +731,7 @@ impl DevicePairing {
                 on_request: Some(on_request),
                 on_event: None,
                 on_open: None,
-                on_close: None,
+                on_close: Some(on_close),
             },
         );
         {
@@ -691,15 +748,35 @@ impl DevicePairing {
         });
     }
 
+    /// The pairing channel of `conn_id` closed: a request waiting on it ends
+    /// (`servePairOnConn`'s `onClose`).
+    fn on_pair_channel_close(&self, conn_id: u64) {
+        let closed = {
+            let mut st = lock(&self.state);
+            st.active
+                .as_mut()
+                .and_then(|cur| cur.pending.take_if(|p| p.conn.id() == conn_id))
+        };
+        let Some(mut pending) = closed else {
+            return;
+        };
+        pending.timer.abort();
+        if let Some(reply) = pending.reply.take() {
+            let _ = reply.send(denied_decision("Pairing connection closed"));
+        }
+        self.notify();
+    }
+
     async fn handle_pair_request(
         &self,
         conn: &ConnectionHandle,
+        control: Control,
         req: PairRequest,
     ) -> Result<PairDecision, String> {
-        let Some(remote_pub) = crate::traffic::Connection::remote_public_key(conn) else {
-            return Ok(denied_decision("Invalid pairing session"));
+        let Some(net) = self.host.network() else {
+            return Ok(denied_decision("Node closed"));
         };
-        let local_pub = self.host.network().peer_key();
+        let local_pub = net.peer_key();
         let rx = {
             let mut st = lock(&self.state);
             let Some(cur) = st.active.as_mut() else {
@@ -708,11 +785,9 @@ impl DevicePairing {
             if now_ms() > cur.expires_at {
                 return Ok(denied_decision("Pairing session expired or inactive"));
             }
-            if cur.pending.is_some() {
-                return Ok(denied_decision(
-                    "Another device is already waiting for approval",
-                ));
-            }
+            let Some(remote_pub) = crate::traffic::Connection::remote_public_key(conn) else {
+                return Ok(denied_decision("Invalid pairing session"));
+            };
             if !ct_eq(&req.session_id, &cur.session_id) {
                 return Ok(denied_decision("Invalid pairing session"));
             }
@@ -727,6 +802,24 @@ impl DevicePairing {
             );
             if !ct_eq(&expected_mac, &req.mac) {
                 return Ok(denied_decision("Pairing authentication failed"));
+            }
+            // One request waits at a time. One whose channel or connection went, or one of the
+            // same device (its retry on another connection), gives way to this one.
+            if let Some(p) = cur.pending.as_ref() {
+                let stale = p.control.is_closed()
+                    || p.conn.destroyed()
+                    || ct_eq(&p.candidate_pub, &remote_pub);
+                if !stale {
+                    return Ok(denied_decision(
+                        "Another device is already waiting for approval",
+                    ));
+                }
+            }
+            if let Some(mut replaced) = cur.pending.take() {
+                replaced.timer.abort();
+                if let Some(reply) = replaced.reply.take() {
+                    let _ = reply.send(denied_decision("Pairing connection replaced"));
+                }
             }
             let sas_code = compute_pair_sas_code(
                 &cur.invite_auth_key,
@@ -772,6 +865,8 @@ impl DevicePairing {
                 request_id,
                 device_name,
                 sas_code,
+                conn: conn.clone(),
+                control,
                 candidate_pub: remote_pub,
                 nonce_c: req.nonce_c,
                 channel_writer_key_hex: hex_encode(&req.channel_writer_key),
@@ -813,7 +908,7 @@ impl DevicePairing {
             .filter(|&ms| ms > 0)
             .unwrap_or(PAIR_DEFAULT_TTL_MS)
             .clamp(15_000, 15 * 60_000);
-        let net = self.host.network();
+        let net = self.host.network().ok_or("Node closed")?;
         let lan_ep = net.lan_endpoint();
         let invite = create_pair_invite(
             None,
@@ -876,7 +971,9 @@ impl DevicePairing {
     /// `pairAccept(opts)`: this phone read a TV's candidate QR.
     pub async fn accept(&self, opts: PairAcceptOptions) -> Result<PairAcceptResult, CodedError> {
         let dialer = Arc::clone(&self.cand_dialer);
-        run_detached(async move { dialer.accept(opts).await }).await
+        run_detached(async move { dialer.accept(opts).await })
+            .await
+            .unwrap_or_else(stopped)
     }
 
     /// The vault locked: a TV session that no phone reached, the phone's session and the v1
@@ -900,7 +997,9 @@ impl DevicePairing {
         if !self.v1_pending() && self.cand_dialer.has_accepting() {
             let dialer = Arc::clone(&self.cand_dialer);
             let request_id = request_id.to_owned();
-            return run_detached(async move { dialer.approve(&request_id).await }).await;
+            return run_detached(async move { dialer.approve(&request_id).await })
+                .await
+                .unwrap_or_else(stopped);
         }
         self.approve_v1(request_id).await.map_err(CodedError::new)
     }
@@ -958,6 +1057,30 @@ impl DevicePairing {
         } else {
             id_vault.channel_key.clone()
         };
+        let mut master_seed_hex = id_vault.master_seed_hex();
+        let payload = json!({
+            "masterSeed": master_seed_hex,
+            "channelKey": account_channel_key,
+            "accountKey": id_vault.account_key,
+            "inviterName": inviter_name,
+        });
+        master_seed_hex.zeroize();
+        id_vault.zeroize();
+        let encrypted = encrypt_pair_payload(&session_key, &payload, None);
+        session_key.zeroize();
+        let (nonce, ciphertext) = encrypted?;
+
+        // The request is this approve's from here, before its first wait (the app's `approve`
+        // takes it before its first `await`): a cancel, a vault lock, a close or the request's
+        // timer behind it no longer deny it, so the device is approved exactly when its writer
+        // is granted and this approve says so.
+        let Some(mut pending) = lock(&self.state).active.as_mut().and_then(|cur| {
+            let matches = cur.pending.as_ref().is_some_and(|p| p.request_id == req_id);
+            matches.then(|| cur.pending.take()).flatten()
+        }) else {
+            return Err("No matching pairing request waiting for approval".to_owned());
+        };
+        pending.timer.abort();
         if self.host.channel_writable()
             && primary_key == account_channel_key
             && !channel_writer_key_hex.is_empty()
@@ -974,45 +1097,23 @@ impl DevicePairing {
                 )
                 .await;
         }
-        let mut master_seed_hex = id_vault.master_seed_hex();
-        let payload = json!({
-            "masterSeed": master_seed_hex,
-            "channelKey": account_channel_key,
-            "accountKey": id_vault.account_key,
-            "inviterName": inviter_name,
-        });
-        master_seed_hex.zeroize();
-        id_vault.zeroize();
-
-        let encrypted = encrypt_pair_payload(&session_key, &payload, None);
-        session_key.zeroize();
-        let (nonce, ciphertext) = encrypted?;
-
-        let delivered = {
-            let mut st = lock(&self.state);
-            match st.active.as_mut().and_then(|cur| {
-                let matches = cur.pending.as_ref().is_some_and(|p| p.request_id == req_id);
-                matches.then(|| cur.pending.take()).flatten()
-            }) {
-                Some(mut pending) => {
-                    pending.timer.abort();
-                    if let Some(reply) = pending.reply.take() {
-                        let _ = reply.send(PairDecision {
-                            approved: true,
-                            nonce,
-                            ciphertext: Bytes::from(ciphertext),
-                            error: String::new(),
-                        });
-                    }
-                    true
-                }
-                None => false,
-            }
-        };
-        if !delivered {
-            return Err("No matching pairing request waiting for approval".to_owned());
+        if let Some(reply) = pending.reply.take() {
+            let _ = reply.send(PairDecision {
+                approved: true,
+                nonce,
+                ciphertext: Bytes::from(ciphertext),
+                error: String::new(),
+            });
         }
-        self.end_active("Pairing completed");
+        // An end that ran during the grant ended this session already; a session started since
+        // is not this approve's to end.
+        let still_active = lock(&self.state)
+            .active
+            .as_ref()
+            .is_some_and(|cur| cur.session_id == session_id);
+        if still_active {
+            self.end_active("Pairing completed");
+        }
         Ok(PairApproveResult {
             approved: true,
             linked: None,
@@ -1056,96 +1157,21 @@ impl DevicePairing {
         })
     }
 
-    async fn find_inviter_conn(
-        &self,
-        peer_key: &str,
-        lan_host: &str,
-        lan_port: u16,
-        pair_topic: [u8; 32],
-        timeout: Duration,
-    ) -> Result<ConnectionHandle, String> {
-        let net = self.host.network();
-        let target_key = parse_hex32(peer_key);
-        let matches_conn = move |conn: &ConnectionHandle| -> bool {
-            if conn.destroyed() {
-                return false;
-            }
-            let Some(remote_pub) = crate::traffic::Connection::remote_public_key(conn) else {
-                return false;
-            };
-            target_key.is_none_or(|target| remote_pub == target)
-        };
-        if let Some(conn) = net.connections().into_iter().find(matches_conn) {
-            return Ok(conn);
-        }
-
-        let (tx, mut rx) = oneshot::channel::<ConnectionHandle>();
-        let sender = Arc::new(Mutex::new(Some(tx)));
-        let unlisten = {
-            let sender = Arc::clone(&sender);
-            net.on_connection(Arc::new(move |conn| {
-                if !matches_conn(&conn) {
-                    return;
-                }
-                if let Some(tx) = lock(&sender).take() {
-                    let _ = tx.send(conn);
-                }
-            }))
-        };
-
-        // Re-check after registering the listener so no connection is missed in the race window.
-        if let Some(conn) = net.connections().into_iter().find(matches_conn) {
-            unlisten();
-            return Ok(conn);
-        }
-
-        if !peer_key.is_empty() {
-            if !lan_host.is_empty() && lan_port > 0 {
-                net.dial_lan_peer(&LanEndpoint {
-                    host: lan_host.to_owned(),
-                    port: lan_port,
-                    public_key: peer_key.to_owned(),
-                });
-            }
-            net.join_peer(peer_key, false);
-        }
-
-        let refresh_net = Arc::clone(&net);
-        let refresh_peer_key = peer_key.to_owned();
-        let refresh_task = tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_millis(1500));
-            interval.tick().await;
-            loop {
-                interval.tick().await;
-                if !refresh_net.private_routing() {
-                    let swarm = refresh_net.swarm();
-                    let _ = swarm.leave(pair_topic).await;
-                    let mut opts = JoinOpts::default();
-                    opts.server = true;
-                    opts.client = true;
-                    let _ = swarm.join(pair_topic, opts).await;
-                }
-                if !refresh_peer_key.is_empty() {
-                    refresh_net.join_peer(&refresh_peer_key, false);
-                }
-            }
-        });
-
-        let found = tokio::time::timeout(timeout, &mut rx).await;
-        refresh_task.abort();
-        unlisten();
-
-        match found {
-            Ok(Ok(conn)) => Ok(conn),
-            _ => Err(
-                "Could not reach the other device. Check the code and keep both devices online."
-                    .to_owned(),
-            ),
+    /// Sets or clears the verification code of `attempt` while it runs.
+    fn set_joining(&self, attempt: u64, code: Option<PairJoining>) {
+        if let Some(slot) = lock(&self.state).joins.get_mut(&attempt) {
+            *slot = code;
         }
     }
 
-    /// Joins an active pairing session as the candidate device (`pairJoin`).
+    /// Joins an active pairing session as the candidate device (`pairJoin`). Once the attempt
+    /// holds its pair topic it runs as [`run_detached`] runs a step: a caller that goes away (an
+    /// HTTP request the app's suspend cut off) does not stop it halfway, and it releases its
+    /// holds when it ends, as the app's promise does.
     pub async fn join(&self, opts: PairJoinOptions) -> Result<PairJoinResult, String> {
+        let Some(pairing) = self.weak.upgrade() else {
+            return Err("Node closed".to_owned());
+        };
         let raw_input = opts
             .uri
             .as_deref()
@@ -1161,82 +1187,162 @@ impl DevicePairing {
         let clean_dev_name = clean_name(opts.device_name.as_deref(), "New Device");
         let timeout_ms = opts.timeout_ms.filter(|&ms| ms > 0).unwrap_or(120_000);
         let apply_now = opts.apply_now.unwrap_or(true);
-        let net = self.host.network();
-        let joined_swarm = !net.private_routing();
-        if joined_swarm {
-            net.join_lan_topic(PAIR_JOIN_LAN_TOPIC_ID, keys.pair_topic);
-            let mut join_opts = JoinOpts::default();
-            join_opts.server = true;
-            join_opts.client = true;
-            let _ = net.swarm().join(keys.pair_topic, join_opts).await;
-        }
+        let Some(net) = self.host.network() else {
+            invite.zeroize();
+            keys.zeroize();
+            return Err("Node closed".to_owned());
+        };
+        // Attempts run side by side (a retry with another code while the first still looks for
+        // its inviter): each holds its own LAN topic and topic session, and clears only the
+        // verification code it set, or the first one's end undid the retry's.
+        let attempt = {
+            let mut st = lock(&self.state);
+            st.join_attempts += 1;
+            let attempt = st.join_attempts;
+            st.joins.insert(attempt, None);
+            attempt
+        };
+        let lan_topic_id = format!("{PAIR_JOIN_LAN_TOPIC_ID}:{attempt}");
+        let topic_join = if net.private_routing() {
+            None
+        } else {
+            net.join_lan_topic(&lan_topic_id, keys.pair_topic);
+            net.join_session_topic(keys.pair_topic, true, true)
+        };
+        let dial = PairDial {
+            target: parse_hex32(&invite.peer_key),
+            lan_host: invite.lan_host.clone(),
+            lan_port: invite.lan_port,
+            pair_topic: keys.pair_topic,
+            refresh: topic_join.as_ref().map(TopicJoin::refresher),
+            lan_topic_id: lan_topic_id.clone(),
+            deadline: Instant::now() + Duration::from_millis(timeout_ms),
+            spec: &PAIR_SPEC,
+            unreachable: PAIR_UNREACHABLE,
+        };
+        let run = JoinRun {
+            attempt,
+            net,
+            invite,
+            keys,
+            device_name: clean_dev_name,
+            apply_now,
+            topic_join,
+            lan_topic_id,
+            dial,
+        };
+        run_detached(async move { pairing.run_join(run).await })
+            .await
+            .unwrap_or_else(|error| Err(format!("Pairing stopped: {error}")))
+    }
 
+    /// `runPairJoin` from the first dial to the release of the attempt's holds.
+    async fn run_join(&self, run: JoinRun) -> Result<PairJoinResult, String> {
+        let JoinRun {
+            attempt,
+            net,
+            mut invite,
+            mut keys,
+            device_name: clean_dev_name,
+            apply_now,
+            topic_join,
+            lan_topic_id,
+            dial,
+        } = run;
         let mut ctrl_slot: Option<Control> = None;
         let mut session_key: Option<[u8; 32]> = None;
 
         let result = async {
-            let conn = self
-                .find_inviter_conn(
-                    &invite.peer_key,
-                    &invite.lan_host,
-                    invite.lan_port,
-                    keys.pair_topic,
-                    Duration::from_millis(timeout_ms.min(30_000)),
-                )
-                .await?;
-            let Some(inviter_pub) = crate::traffic::Connection::remote_public_key(&conn) else {
-                return Err("Could not identify remote peer".to_owned());
-            };
             let local_pub = net.peer_key();
-            let ctrl = open_channel(
-                conn.mux(),
-                &PAIR_SPEC,
-                ControlHandlers::default(),
-                Duration::from_secs(15),
-            )
-            .await
-            .map_err(|e| e.message)?;
-            ctrl_slot = Some(ctrl.clone());
-
-            let nonce_c: [u8; 32] = rand::random();
-            let mac = compute_pair_request_mac(
-                &keys.invite_auth_key,
-                &invite.session_id,
-                &local_pub,
-                &inviter_pub,
-                &nonce_c,
-                &clean_dev_name,
-            );
-            let sas_code = compute_pair_sas_code(
-                &keys.invite_auth_key,
-                &invite.session_id,
-                &local_pub,
-                &inviter_pub,
-                &nonce_c,
-                None,
-            );
-            lock(&self.state).joining = Some(PairJoining {
-                sas_code: sas_code.clone(),
-                device_name: clean_dev_name.clone(),
-                started_at: now_ms(),
-            });
-            self.notify();
-
-            let req = PairRequest {
-                session_id: invite.session_id,
-                nonce_c,
-                mac,
-                device_name: clean_dev_name.clone(),
-                channel_writer_key: [0u8; 32],
-                account_writer_key: [0u8; 32],
-            };
-            let decision = match ctrl
-                .call(0, req.into(), Duration::from_millis(timeout_ms))
+            let mut skip = HashSet::new();
+            // `runPairJoin`: a request whose connection closed under it (a duplicate connection
+            // the swarm dropped) goes again on another connection, and without a target so does
+            // one the device answered for another session.
+            let (decision, nonce_c, sas_code) = loop {
+                let (conn, ctrl) = open_pair_proto_channel(
+                    &net,
+                    || self.host.closing(),
+                    &dial,
+                    &mut skip,
+                    |_| ControlHandlers::default(),
+                )
                 .await
-                .map_err(|e| e.message)?
-            {
-                Body::PairDecision(decision) => decision,
-                _ => return Err("Unexpected pairing response".to_owned()),
+                .map_err(|e| e.message)?;
+                ctrl_slot = Some(ctrl.clone());
+                let Some(inviter_pub) = crate::traffic::Connection::remote_public_key(&conn) else {
+                    return Err("Could not identify remote peer".to_owned());
+                };
+
+                let nonce_c: [u8; 32] = rand::random();
+                let mac = compute_pair_request_mac(
+                    &keys.invite_auth_key,
+                    &invite.session_id,
+                    &local_pub,
+                    &inviter_pub,
+                    &nonce_c,
+                    &clean_dev_name,
+                );
+                let sas_code = compute_pair_sas_code(
+                    &keys.invite_auth_key,
+                    &invite.session_id,
+                    &local_pub,
+                    &inviter_pub,
+                    &nonce_c,
+                    None,
+                );
+                self.set_joining(
+                    attempt,
+                    Some(PairJoining {
+                        sas_code: sas_code.clone(),
+                        device_name: clean_dev_name.clone(),
+                        started_at: now_ms(),
+                    }),
+                );
+                self.notify();
+
+                let req = PairRequest {
+                    session_id: invite.session_id,
+                    nonce_c,
+                    mac,
+                    device_name: clean_dev_name.clone(),
+                    channel_writer_key: [0u8; 32],
+                    account_writer_key: [0u8; 32],
+                };
+                let wait = dial
+                    .deadline
+                    .saturating_duration_since(Instant::now())
+                    .max(Duration::from_secs(1));
+                let decision = match ctrl.call(0, req.into(), wait).await {
+                    Ok(Body::PairDecision(decision)) => decision,
+                    Ok(_) => return Err("Unexpected pairing response".to_owned()),
+                    Err(error) => {
+                        ctrl.close();
+                        ctrl_slot = None;
+                        self.set_joining(attempt, None);
+                        self.notify();
+                        if self.host.closing()
+                            || Instant::now() >= dial.deadline
+                            || !is_conn_closed_err(&error, &conn)
+                        {
+                            return Err(error.message);
+                        }
+                        skip.insert(conn.id());
+                        continue;
+                    }
+                };
+                let retry = !decision.approved
+                    && invite.peer_key.is_empty()
+                    && (decision.error == "Invalid pairing session"
+                        || decision.error == "Pairing session expired or inactive");
+                if retry && Instant::now() < dial.deadline {
+                    ctrl.close();
+                    ctrl_slot = None;
+                    self.set_joining(attempt, None);
+                    self.notify();
+                    skip.insert(conn.id());
+                    continue;
+                }
+                break (decision, nonce_c, sas_code);
             };
 
             if !decision.approved {
@@ -1326,19 +1432,18 @@ impl DevicePairing {
         }
         .await;
 
-        lock(&self.state).joining = None;
+        lock(&self.state).joins.remove(&attempt);
         if let Some(ctrl) = ctrl_slot.take() {
             ctrl.close();
         }
-        if joined_swarm {
-            net.release_lan_topic(PAIR_JOIN_LAN_TOPIC_ID);
-            if !self.host.closing() {
-                let topic = keys.pair_topic;
-                let swarm = net.swarm().clone();
-                tokio::spawn(async move {
-                    let _ = swarm.leave(topic).await;
-                });
-            }
+        net.release_lan_topic(&lan_topic_id);
+        if let Some(target) = dial.target {
+            net.leave_peer(&lan_topic_id, &hex_encode(&target));
+        }
+        if let Some(join) = topic_join
+            && !self.host.closing()
+        {
+            join.leave();
         }
         if let Some(mut sk) = session_key.take() {
             sk.zeroize();
@@ -1367,6 +1472,7 @@ mod tests {
     use super::*;
     use crate::node::Node as _;
     use crate::node::core::create_node;
+    use protomux::{Mux, StreamInfo};
 
     type RecordedGrant = (String, String, String, bool);
 
@@ -1465,10 +1571,39 @@ mod tests {
         ) -> BoxFuture<'static, Result<Option<String>, String>> {
             Box::pin(async { Ok(None) })
         }
-        fn network(&self) -> Arc<Network> {
-            Arc::clone(&self.network)
+        fn network(&self) -> Option<Arc<Network>> {
+            Some(Arc::clone(&self.network))
         }
         fn update(&self) {}
+    }
+
+    /// A pairing channel from `peer` over an in-memory connection, as a request's connection and
+    /// channel; the remote half that keeps it open comes with it.
+    async fn request_channel(peer: [u8; 32]) -> (ConnectionHandle, Control, (Mux, ServeHandle)) {
+        let ((ar, aw), (br, bw)) = protomux::memory::duplex(64);
+        let local = Mux::new(
+            ar,
+            aw,
+            StreamInfo {
+                is_initiator: true,
+                ..StreamInfo::default()
+            },
+        );
+        let remote = Mux::new(br, bw, StreamInfo::default());
+        let served = serve_channel(&remote, &PAIR_SPEC, ControlHandlers::default());
+        let control = crate::control_channel::open_channel(
+            &local,
+            &PAIR_SPEC,
+            ControlHandlers::default(),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("pairing channel");
+        (
+            ConnectionHandle::for_test(peer, local, false, Vec::new()),
+            control,
+            (remote, served),
+        )
     }
 
     #[tokio::test]
@@ -1549,6 +1684,86 @@ mod tests {
         owner.close().await.unwrap();
     }
 
+    /// A `pairJoin` or a `pairAccept` that fails beside another one still looking for its device
+    /// releases only its own LAN topic hold. Both held one id, so the first to end released the
+    /// other's, and the LAN no longer found that one's device.
+    #[tokio::test]
+    async fn a_failed_dial_keeps_the_lan_topic_of_the_dial_beside_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let node = create_node(json!({
+            "storage": dir.path(),
+            "bootstrap": ["127.0.0.1:9"],
+            "worklet": true,
+        }))
+        .await
+        .expect("create_node");
+        let net = node.net();
+        let vault = derive_identity_from_seed_hex(&"77".repeat(32)).expect("derive vault");
+        let host = Arc::new(FakeHost::new(
+            Arc::clone(&net),
+            vault.channel_key.clone(),
+            Some(vault),
+            true,
+        ));
+        let pairing = DevicePairing::create(host);
+        // A device that is nowhere: a dial to it waits until its timeout.
+        let nowhere = "ab".repeat(32);
+
+        let waiting = crate::pairing::create_pair_invite(None, None, &nowhere, "", 0);
+        let waiting_topic = derive_pair_keys(&waiting.invite_secret).pair_topic;
+        let mut joining = std::pin::pin!(pairing.join(PairJoinOptions {
+            uri: Some(waiting.uri.clone()),
+            timeout_ms: Some(60_000),
+            ..PairJoinOptions::default()
+        }));
+        assert!(futures_util::poll!(&mut joining).is_pending());
+        assert!(net.lan_holds(waiting_topic));
+        let failing = crate::pairing::create_pair_invite(None, None, &nowhere, "", 0);
+        let failed = pairing
+            .join(PairJoinOptions {
+                uri: Some(failing.uri.clone()),
+                timeout_ms: Some(200),
+                ..PairJoinOptions::default()
+            })
+            .await;
+        assert!(failed.is_err(), "{failed:?}");
+        assert!(
+            net.lan_holds(waiting_topic),
+            "the failed join released the LAN topic of the join beside it"
+        );
+
+        let accept = |uri: String, timeout_ms: u64| PairAcceptOptions {
+            uri,
+            phone_name: "Phone".to_owned(),
+            device_name: String::new(),
+            timeout_ms: Some(timeout_ms),
+        };
+        let tv = crate::pairing::create_pair_candidate_invite(None, None, &nowhere, "", 0)
+            .expect("TV invite");
+        let tv_topic = crate::pairing::derive_pair_candidate_keys(&tv.candidate_secret).pair_topic;
+        let mut accepting = std::pin::pin!(
+            pairing
+                .cand_dialer
+                .accept(accept(tv.qr_payload.clone(), 60_000))
+        );
+        assert!(futures_util::poll!(&mut accepting).is_pending());
+        assert!(net.lan_holds(tv_topic));
+        let other = crate::pairing::create_pair_candidate_invite(None, None, &nowhere, "", 0)
+            .expect("TV invite");
+        let failed = pairing
+            .cand_dialer
+            .accept(accept(other.qr_payload.clone(), 200))
+            .await;
+        assert!(failed.is_err(), "{failed:?}");
+        assert!(
+            net.lan_holds(tv_topic),
+            "the failed accept released the LAN topic of the accept beside it"
+        );
+
+        pairing.close();
+        node.close().await.expect("close node");
+    }
+
     #[tokio::test]
     async fn pair_status_exposes_lowercase_peer_key_and_zero_channel_writer_key() {
         let dir = tempfile::tempdir().unwrap();
@@ -1573,6 +1788,7 @@ mod tests {
 
         let candidate_pub = [0xABu8; 32];
         let zero_writer = "00".repeat(32);
+        let (conn, control, _link) = request_channel(candidate_pub).await;
         {
             let mut st = lock(&pairing.state);
             let cur = st.active.as_mut().expect("active session");
@@ -1581,6 +1797,8 @@ mod tests {
                 request_id: "req-test-1".to_owned(),
                 device_name: "Cross-Channel Phone".to_owned(),
                 sas_code: "0420".to_owned(),
+                conn,
+                control,
                 candidate_pub,
                 nonce_c: [0x22; 32],
                 channel_writer_key_hex: zero_writer.clone(),
@@ -1630,6 +1848,7 @@ mod tests {
 
         let candidate_writer = "cc".repeat(32);
         let (tx, rx) = oneshot::channel();
+        let (conn, control, _link) = request_channel([0xCDu8; 32]).await;
         {
             let mut st = lock(&pairing.state);
             let cur = st.active.as_mut().expect("active session");
@@ -1637,6 +1856,8 @@ mod tests {
                 request_id: "req-approve-indexer".to_owned(),
                 device_name: "Paired Phone".to_owned(),
                 sas_code: "1337".to_owned(),
+                conn,
+                control,
                 candidate_pub: [0xCDu8; 32],
                 nonce_c: [0x33; 32],
                 channel_writer_key_hex: candidate_writer.clone(),

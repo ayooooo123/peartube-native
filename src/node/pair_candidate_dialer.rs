@@ -67,6 +67,8 @@ struct Accepting {
     ctrl: Control,
     /// The pair topic's join on the swarm that routes this node, when the dial joined one.
     join: Option<TopicJoin>,
+    /// This dial's hold on the pair topic's LAN join.
+    lan_topic_id: String,
     state: &'static str,
 }
 
@@ -90,6 +92,11 @@ impl Accepting {
 struct DialerState {
     accepting: Option<Accepting>,
     next_generation: u64,
+    /// Why the last generation ended: `replaced` by a newer accept, a cancel's reason,
+    /// `vault_locked` or `node_closed`.
+    ended_by: String,
+    /// The last dial's number, which names its LAN topic hold.
+    dials: u64,
 }
 
 /// What the handshake learned from the TV.
@@ -151,11 +158,17 @@ impl CandidateDialer {
             );
         }
         acc.ctrl.close();
-        self.leave(acc.join.take());
+        self.leave(acc.join.take(), &acc.lan_topic_id, &acc.peer_key);
     }
 
-    fn leave(&self, join: Option<TopicJoin>) {
-        self.ctx.network().release_lan_topic(DIAL_LAN_TOPIC_ID);
+    /// Ends a dial's holds on its pair topic and its TV. Each dial holds the LAN topic and joins
+    /// the TV under its own id: two accepts run side by side, and the first one's end released
+    /// the other's hold.
+    fn leave(&self, join: Option<TopicJoin>, lan_topic_id: &str, peer_key: &str) {
+        if let Some(net) = self.ctx.network() {
+            net.release_lan_topic(lan_topic_id);
+            net.leave_peer(lan_topic_id, peer_key);
+        }
         if let Some(join) = join
             && !self.ctx.closing()
         {
@@ -184,9 +197,14 @@ impl CandidateDialer {
         }));
     }
 
-    /// The TV ended the session with a `result` event.
-    fn on_remote_result(&self, res: PairCandidateResult) {
-        let Some(acc) = lock(&self.state).accepting.take() else {
+    /// The TV ended the session with a `result` event on `channel`. Only the session of that
+    /// channel ends: a dial still in its handshake, or one another accept replaced, ended the
+    /// session that waits for approval.
+    fn on_remote_result(&self, channel: u64, res: PairCandidateResult) {
+        let taken = lock(&self.state)
+            .accepting
+            .take_if(|acc| acc.ctrl.id() == channel);
+        let Some(acc) = taken else {
             return;
         };
         let reason = if res.reason.is_empty() {
@@ -207,10 +225,11 @@ impl CandidateDialer {
         self.hooks.notify();
     }
 
-    fn on_close(&self, conn_id: u64) {
+    /// `channel` closed: the session on it ends, and no other one on the same connection.
+    fn on_close(&self, channel: u64) {
         let taken = lock(&self.state)
             .accepting
-            .take_if(|acc| acc.conn.id() == conn_id);
+            .take_if(|acc| acc.ctrl.id() == channel);
         let Some(acc) = taken else {
             return;
         };
@@ -226,8 +245,17 @@ impl CandidateDialer {
         self.hooks.notify();
     }
 
+    /// Ends the accept that runs now: its session, or a handshake still under way, which then
+    /// tells its TV `reason` and fails with it.
+    fn end_current(&self, reason: &str) -> Option<Accepting> {
+        let mut st = lock(&self.state);
+        st.next_generation += 1;
+        st.ended_by = reason.to_owned();
+        st.accepting.take()
+    }
+
     pub(super) fn on_vault_lock(&self) {
-        let Some(acc) = lock(&self.state).accepting.take() else {
+        let Some(acc) = self.end_current("vault_locked") else {
             return;
         };
         let session_id = acc.session_id_hex.clone();
@@ -243,10 +271,10 @@ impl CandidateDialer {
     }
 
     pub(super) fn cancel(&self, reason: &str) {
-        let Some(acc) = lock(&self.state).accepting.take() else {
+        let reason = cap_pair_candidate_reason(reason);
+        let Some(acc) = self.end_current(&reason) else {
             return;
         };
-        let reason = cap_pair_candidate_reason(reason);
         let session_id = acc.session_id_hex.clone();
         self.teardown(acc, &reason);
         self.emit_failed(&session_id, "cancelled", &reason, false);
@@ -254,27 +282,26 @@ impl CandidateDialer {
     }
 
     pub(super) fn close(&self) {
-        let taken = lock(&self.state).accepting.take();
+        let taken = self.end_current("node_closed");
         if let Some(acc) = taken {
             self.teardown(acc, "node_closed");
         }
     }
 
-    fn handlers(&self, conn: &ConnectionHandle) -> ControlHandlers {
-        let conn_id = conn.id();
+    fn handlers(&self) -> ControlHandlers {
         let on_event: EventHandler = {
             let weak = self.weak.clone();
-            Arc::new(move |_op, body, _control| {
+            Arc::new(move |_op, body, control: Control| {
                 if let (Some(dialer), Body::PairCandidateResult(res)) = (weak.upgrade(), body) {
-                    dialer.on_remote_result(res);
+                    dialer.on_remote_result(control.id(), res);
                 }
             })
         };
         let on_close: OpenHandler = {
             let weak = self.weak.clone();
-            Arc::new(move |_control| {
+            Arc::new(move |control: Control| {
                 if let Some(dialer) = weak.upgrade() {
-                    dialer.on_close(conn_id);
+                    dialer.on_close(control.id());
                 }
             })
         };
@@ -317,20 +344,36 @@ impl CandidateDialer {
             &clean_name(Some(name), "PearTube Phone"),
             PAIR_CANDIDATE_MAX_NAME_BYTES,
         );
-        let replaced = lock(&self.state).accepting.take();
+        let Some(net) = self.ctx.network() else {
+            invite.zeroize();
+            keys.zeroize();
+            return Err(CodedError::new("Node closed"));
+        };
+        // The generation is this accept's before it dials: one that started later, a cancel, a
+        // vault lock or the node's close supersedes it, whichever finishes first.
+        let (generation, replaced) = {
+            let mut st = lock(&self.state);
+            st.next_generation += 1;
+            st.ended_by = "replaced".to_owned();
+            (st.next_generation, st.accepting.take())
+        };
         if let Some(prev) = replaced {
             self.teardown(prev, "replaced");
         }
-        let net = self.ctx.network();
+        let lan_topic_id = {
+            let mut st = lock(&self.state);
+            st.dials += 1;
+            format!("{DIAL_LAN_TOPIC_ID}:{}", st.dials)
+        };
         let join = net.join_session_topic(keys.pair_topic, false, true);
-        net.join_lan_topic(DIAL_LAN_TOPIC_ID, keys.pair_topic);
+        net.join_lan_topic(&lan_topic_id, keys.pair_topic);
         let dial = PairDial {
             target: Some(tv_pub),
             lan_host: invite.lan_host.clone(),
             lan_port: invite.lan_port,
             pair_topic: keys.pair_topic,
             refresh: join.as_ref().map(TopicJoin::refresher),
-            lan_topic_id: DIAL_LAN_TOPIC_ID,
+            lan_topic_id,
             deadline: Instant::now() + Duration::from_millis(opts.timeout_ms.unwrap_or(120_000)),
             spec: &PAIR_CANDIDATE_SPEC,
             unreachable: UNREACHABLE,
@@ -353,7 +396,7 @@ impl CandidateDialer {
                 if let Some(ctrl) = opened {
                     ctrl.close();
                 }
-                self.leave(join);
+                self.leave(join, &dial.lan_topic_id, &hex_encode(&tv_pub));
                 invite.zeroize();
                 keys.zeroize();
                 return Err(error);
@@ -372,7 +415,7 @@ impl CandidateDialer {
             state: "sas".to_owned(),
         };
         let acc = Accepting {
-            generation: 0,
+            generation,
             request_id,
             session_id: invite.session_id,
             session_id_hex,
@@ -388,19 +431,29 @@ impl CandidateDialer {
             conn: done.conn,
             ctrl: done.ctrl,
             join,
+            lan_topic_id: dial.lan_topic_id,
             state: "sas",
         };
         invite.zeroize();
-        // Another accept that finished meanwhile is replaced, as one that ran before is.
-        let replaced = {
+        // A later accept, a cancel, a vault lock or the close supersedes this one: its TV hears
+        // why, the accept fails with it, and a newer session stays.
+        let superseded = {
             let mut st = lock(&self.state);
-            st.next_generation += 1;
-            let mut acc = acc;
-            acc.generation = st.next_generation;
-            st.accepting.replace(acc)
+            if st.next_generation == generation {
+                // The newest accept took any earlier session when it started.
+                st.accepting = Some(acc);
+                None
+            } else {
+                Some((acc, st.ended_by.clone()))
+            }
         };
-        if let Some(prev) = replaced {
-            self.teardown(prev, "replaced");
+        if let Some((acc, reason)) = superseded {
+            self.teardown(acc, &reason);
+            return Err(if reason == "vault_locked" {
+                CodedError::vault_locked()
+            } else {
+                CodedError::coded(&reason)
+            });
         }
         self.hooks.emit(json!({
             "type": "sas",
@@ -426,7 +479,10 @@ impl CandidateDialer {
         nonce_o: &mut Zeroizing<[u8; 32]>,
         opened: &mut Option<Control>,
     ) -> Result<Handshake, CodedError> {
-        let net = self.ctx.network();
+        let net = self
+            .ctx
+            .network()
+            .ok_or_else(|| CodedError::new("Node closed"))?;
         let local_pub = net.peer_key();
         let mut skip = HashSet::new();
         let (conn, tv_pub, ack, nonce_o_commit) = loop {
@@ -435,7 +491,7 @@ impl CandidateDialer {
                 || self.ctx.closing(),
                 dial,
                 &mut skip,
-                |conn| self.handlers(conn),
+                |_| self.handlers(),
             )
             .await?;
             let Some(tv_pub) = crate::traffic::Connection::remote_public_key(&conn) else {

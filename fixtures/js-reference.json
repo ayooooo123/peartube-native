@@ -1,9 +1,9 @@
 {
   "meta": {
     "source": "fixtures/gen/gen.mjs from the PEARTUBE_APP checkout",
-    "commit": "90e19081f78fbcbc9197c9fe6ba2c10610993430",
+    "commit": "0da05f82d1d637b650562801b5a967900e054f88",
     "node": "v24.18.0",
-    "hypercore": "github:ayooooo123/hypercore#ca652cae7aca0430a1e9d86c1acd4f783243a265",
+    "hypercore": "github:ayooooo123/hypercore#7d69eaf3e3a4350cf0fd84e2b2983e498fced7e7",
     "hypercoreCrypto": "^3.7.0",
     "sodiumNative": "5.1.0"
   },
@@ -1395,6 +1395,7 @@
         "action": "watch",
         "sourceKey": null,
         "sourceKind": "channel",
+        "peers": [],
         "entry": {
           "type": "announce",
           "id": "clip:4282adcc4ad5",
@@ -1418,6 +1419,7 @@
         "action": "watch",
         "sourceKey": null,
         "sourceKind": "channel",
+        "peers": [],
         "entry": {
           "type": "announce",
           "id": "clip:abc",
@@ -1441,6 +1443,7 @@
         "action": "watch",
         "sourceKey": "7198a8190771df59f73b80c074b6a191fa07bc5152d2c7d3e06780997b3996e3",
         "sourceKind": "channel",
+        "peers": [],
         "entry": {
           "type": "announce",
           "id": "series:show:s01e02",
@@ -1464,6 +1467,7 @@
         "action": "watch",
         "sourceKey": null,
         "sourceKind": "channel",
+        "peers": [],
         "entry": {
           "type": "announce",
           "id": "clip:4282adcc4ad5",
@@ -1487,6 +1491,7 @@
         "action": "watch",
         "sourceKey": null,
         "sourceKind": "channel",
+        "peers": [],
         "entry": {
           "type": "announce",
           "id": "clip:zzz",
@@ -1510,6 +1515,7 @@
         "action": "watch",
         "sourceKey": null,
         "sourceKind": "channel",
+        "peers": [],
         "entry": {
           "type": "announce",
           "id": "clip:4282adcc4ad5",
@@ -1533,6 +1539,7 @@
         "action": "watch",
         "sourceKey": null,
         "sourceKind": "channel",
+        "peers": [],
         "entry": {
           "type": "announce",
           "id": "clip:4282adcc4ad5",
@@ -1596,6 +1603,7 @@
         "action": "watch",
         "sourceKey": null,
         "sourceKind": "channel",
+        "peers": [],
         "entry": {
           "type": "announce",
           "id": "clip:4282adcc4ad5",
@@ -1619,6 +1627,7 @@
         "action": "watch",
         "sourceKey": null,
         "sourceKind": "channel",
+        "peers": [],
         "entry": {
           "type": "announce",
           "id": "clip:4282adcc4ad5",
@@ -1642,6 +1651,7 @@
         "action": "watch",
         "sourceKey": null,
         "sourceKind": "channel",
+        "peers": [],
         "entry": {
           "type": "announce",
           "id": "clip:4282adcc4ad5",
@@ -1665,6 +1675,7 @@
         "action": "watch",
         "sourceKey": null,
         "sourceKind": "channel",
+        "peers": [],
         "entry": {
           "type": "announce",
           "id": "clip:4282adcc4ad5",
@@ -1693,6 +1704,7 @@
         "action": "watch",
         "sourceKey": null,
         "sourceKind": "channel",
+        "peers": [],
         "entry": {
           "type": "announce",
           "id": "clip:abc",
@@ -1716,6 +1728,7 @@
         "action": "watch",
         "sourceKey": null,
         "sourceKind": "channel",
+        "peers": [],
         "entry": {
           "type": "announce",
           "id": "clip:4282adcc4ad5",

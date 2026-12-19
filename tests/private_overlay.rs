@@ -1477,7 +1477,7 @@ async fn guards_and_swarms_rendezvous_and_exchange_bytes() {
     source_a.refresh().await;
     swarm_a.join_peer(key(4).public_key);
     swarm_a.leave_peer(key(4).public_key);
-    swarm_a.leave_source("source").await;
+    swarm_a.leave_source("source");
     assert_eq!(swarm_a.topics().len(), 0);
     swarm_a.suspend().await;
     assert_eq!(swarm_a.private_routing().status(), RoutingState::Suspended);

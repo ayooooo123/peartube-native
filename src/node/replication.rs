@@ -20,6 +20,10 @@ use tokio::task::JoinHandle;
 
 use crate::protocol::hex_encode;
 
+mod holds;
+
+pub use holds::CoreHold;
+
 const WAKEUP_PROTOCOL: &str = "wakeup";
 
 fn lock<T>(cell: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -67,6 +71,13 @@ fn del_map_set<K: Eq + std::hash::Hash, V: Eq + std::hash::Hash>(
     }
 }
 
+/// An isolated Corestore (Account Sync) that replicates over a connection this manager serves.
+#[derive(Clone)]
+struct Secondary {
+    store: Corestore,
+    wakeup: Arc<WakeupSwarm>,
+}
+
 struct ConnState {
     mux: Mux,
     scopes: HashSet<String>,
@@ -74,6 +85,7 @@ struct ConnState {
     wakeup_scopes: HashSet<String>,
     remote_offered: HashSet<[u8; 32]>,
     weak_sessions: Vec<Session>,
+    secondaries: Vec<Secondary>,
     strict: bool,
     closed: bool,
     wakeup_router: Option<JoinHandle<()>>,
@@ -89,6 +101,7 @@ impl ConnState {
             wakeup_scopes: HashSet::new(),
             remote_offered: HashSet::new(),
             weak_sessions: Vec::new(),
+            secondaries: Vec::new(),
             strict: false,
             closed: false,
             wakeup_router: None,
@@ -107,6 +120,7 @@ impl ConnState {
         for session in self.weak_sessions.drain(..) {
             session.close();
         }
+        self.secondaries.clear();
     }
 }
 
@@ -246,6 +260,7 @@ pub struct ScopedReplication {
     store: Corestore,
     closing: Arc<AtomicBool>,
     state: Mutex<State>,
+    holds: Arc<holds::CoreHolds>,
 }
 
 impl ScopedReplication {
@@ -256,6 +271,7 @@ impl ScopedReplication {
             store: store.clone(),
             closing,
             state: Mutex::new(State::default()),
+            holds: Arc::default(),
         });
         let mut opened = store.watch();
         let weak = manager.weak.clone();
@@ -550,6 +566,19 @@ impl ScopedReplication {
         }
     }
 
+    /// A `WakeupSwarm` for a connection this manager serves. Its `add_stream` pairs `wakeup` for
+    /// every id until the router pairs again, so an open in between for a topic the swarm lacks
+    /// goes through the router's logic instead of being rejected. Every swarm whose stream this
+    /// manager's connections carry is made here.
+    pub fn routed_wakeup_swarm(&self) -> Arc<WakeupSwarm> {
+        let weak = self.weak.clone();
+        Arc::new(WakeupSwarm::new(move |raw, mux| {
+            if let (Some(manager), Ok(id)) = (weak.upgrade(), <[u8; 32]>::try_from(raw)) {
+                manager.route_wakeup_open(mux_id(mux), mux, id);
+            }
+        }))
+    }
+
     /// Returns or creates the per-scope `WakeupSwarm` and attaches it to connections sharing `scope_id`.
     pub fn wakeup_for(&self, scope_id: &str) -> Arc<WakeupSwarm> {
         let (wakeup, targets) = {
@@ -558,7 +587,7 @@ impl ScopedReplication {
             if let Some(existing) = st.scope_wakeups.get(&resolved) {
                 return existing.clone();
             }
-            let wakeup = Arc::new(WakeupSwarm::new(|_, _| {}));
+            let wakeup = self.routed_wakeup_swarm();
             st.scope_wakeups.insert(resolved.clone(), wakeup.clone());
             let mut targets = Vec::new();
             for (&conn_id, conn) in &mut st.conns {
@@ -632,18 +661,103 @@ impl ScopedReplication {
         conn_id
     }
 
-    /// Marks an unscoped connection as strict for `scope_id`.
-    pub fn mark_strict_if_unscoped(&self, mux: &Mux, scope_id: &str) {
+    /// `attachSecondaryStore`: replicates an isolated Corestore (Account Sync) over a connection
+    /// this manager already serves, and `add_wakeup_stream` registers the connection with the
+    /// store's wakeup swarm `wakeup`. The wakeup pairs its protocol for every id, which would
+    /// take every later `wakeup` open on the connection away from this manager, so the router
+    /// pairs again afterwards and hands on the opens only the secondary store answers.
+    ///
+    /// The store is not given the connection with `Corestore::replicate`, which pairs
+    /// `hypercore/alpha` for every id too. JS pairs both and takes the protocol back in the same
+    /// tick, but here the mux reader runs on another thread: a remote open landing between the
+    /// two pairs reached the secondary store, which rejected a channel core it does not hold,
+    /// and the remote never opened that core again on the connection. So this manager's pairer
+    /// stays the only one: the store's open cores, and those it opens later, go out on the
+    /// connection, and remote opens of its stored cores reach `serve_secondary_open`. Returns
+    /// `false` for a connection this manager does not serve.
+    pub fn attach_secondary_store(
+        self: &Arc<Self>,
+        mux: &Mux,
+        store: &Corestore,
+        wakeup: &Arc<WakeupSwarm>,
+        add_wakeup_stream: impl FnOnce(&Mux),
+    ) -> bool {
+        let conn_id = mux_id(mux);
+        {
+            let mut st = lock(&self.state);
+            let Some(conn) = st.conns.get_mut(&conn_id) else {
+                return false;
+            };
+            if conn.closed || mux.is_destroyed() {
+                return false;
+            }
+            if !conn
+                .secondaries
+                .iter()
+                .any(|held| Arc::ptr_eq(&held.wakeup, wakeup))
+            {
+                conn.secondaries.push(Secondary {
+                    store: store.clone(),
+                    wakeup: wakeup.clone(),
+                });
+            }
+        }
+        let mut opened = store.watch();
+        for core in store.open_cores() {
+            core.replicate(mux);
+        }
+        let task_mux = mux.clone();
+        let handle = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    core = opened.recv() => match core {
+                        Some(core) => core.replicate(&task_mux),
+                        None => break,
+                    },
+                    () = task_mux.closed() => break,
+                }
+            }
+        });
+        match lock(&self.state).conns.get_mut(&conn_id) {
+            Some(conn) if !conn.closed => conn.tasks.push(handle),
+            _ => handle.abort(),
+        }
+        add_wakeup_stream(mux);
+        self.install_wakeup_router(conn_id, mux);
+        true
+    }
+
+    /// `detachSecondaryStore`: no connection hands opens on to this secondary store any more.
+    pub fn detach_secondary_store(&self, wakeup: &Arc<WakeupSwarm>) {
+        let mut st = lock(&self.state);
+        for conn in st.conns.values_mut() {
+            conn.secondaries
+                .retain(|held| !Arc::ptr_eq(&held.wakeup, wakeup));
+        }
+    }
+
+    /// Marks an unscoped connection as strict for `scope_id`. Returns whether the connection had
+    /// no scope, and so is now kept to `scope_id`.
+    pub fn mark_strict_if_unscoped(&self, mux: &Mux, scope_id: &str) -> bool {
         let conn_id = mux_id(mux);
         let mut st = lock(&self.state);
         let resolved = st.resolve_scope(scope_id);
-        if let Some(conn) = st.conns.get_mut(&conn_id)
-            && !conn.closed
-            && conn.scopes.is_empty()
-        {
-            conn.strict = true;
-            conn.scopes.insert(resolved);
+        let Some(conn) = st.conns.get_mut(&conn_id) else {
+            return false;
+        };
+        if conn.closed || !conn.scopes.is_empty() {
+            return false;
         }
+        conn.strict = true;
+        conn.scopes.insert(resolved);
+        true
+    }
+
+    /// `withCoreHeld(key)`: while the returned hold lives, no peer's request opens the core
+    /// named by `key`. The future resolves once the weak opens already in flight have finished;
+    /// a purge of a core peers can request runs under it.
+    pub fn hold_core(&self, key: &[u8; 32]) -> impl Future<Output = CoreHold> + Send + 'static {
+        self.holds.hold(hypercore::crypto::discovery_key(key))
     }
 
     /// Marks an unscoped connection as strictly `search`-only.
@@ -897,8 +1011,11 @@ impl ScopedReplication {
         });
         let mut st = lock(&self.state);
         if let Some(conn) = st.conns.get_mut(&conn_id) {
+            // The previous router stops by itself once it has answered the opens already handed
+            // to it: aborting it would drop them, and a dropped request rejects the remote's open.
             if let Some(prev) = conn.wakeup_router.replace(handle) {
-                prev.abort();
+                conn.tasks.retain(|task| !task.is_finished());
+                conn.tasks.push(prev);
             }
         } else {
             handle.abort();
@@ -920,14 +1037,46 @@ impl ScopedReplication {
         });
     }
 
+    /// Keeps `req` alive until the topic's channel opened, so the open pairs with
+    /// `info.incoming`; dropping it first rejects the remote's open.
     fn on_wakeup_pair(&self, conn_id: u64, mux: &Mux, req: PairRequest) {
-        let Some(id) = req
+        if let Some(id) = req
             .id
             .as_deref()
             .and_then(|raw| <[u8; 32]>::try_from(raw).ok())
-        else {
-            return;
+        {
+            self.route_wakeup_open(conn_id, mux, id);
+        }
+        drop(req);
+    }
+
+    /// Answers a remote open of wakeup topic `id` on `mux`, while the caller holds its request.
+    fn route_wakeup_open(&self, conn_id: u64, mux: &Mux, id: [u8; 32]) {
+        let secondary = {
+            let st = lock(&self.state);
+            (!st.topic_scopes.contains_key(&id)).then(|| {
+                st.conns
+                    .get(&conn_id)
+                    .filter(|conn| !conn.closed)
+                    .map(|conn| {
+                        conn.secondaries
+                            .iter()
+                            .map(|held| held.wakeup.clone())
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default()
+            })
         };
+        if let Some(wakeups) = secondary {
+            // `secWake.addStream(stream)`: a secondary swarm's session answers its own topic.
+            // Opening the session's channel pairs it with `req`, so `req` lives until then.
+            for wakeup in wakeups {
+                for session in wakeup.get_sessions_by_id(&id) {
+                    session.add_stream(mux);
+                }
+            }
+            return;
+        }
         let (effects, repairs) = {
             let mut st = lock(&self.state);
             let Some(raw_scopes) = st.topic_scopes.get(&id).cloned() else {
@@ -969,7 +1118,10 @@ impl ScopedReplication {
             }
             (effects_list, repairs)
         };
-        // Keep `req` alive while wakeups open and pair with `info.incoming`.
+        let mut swarms: Vec<Arc<WakeupSwarm>> = effects
+            .iter()
+            .flat_map(|effects| effects.wakeups.iter().cloned())
+            .collect();
         for effects in effects {
             self.apply_grant_effects(conn_id, effects);
         }
@@ -979,11 +1131,22 @@ impl ScopedReplication {
                 wakeup.add_stream(mux);
                 repaired = true;
             }
+            swarms.push(wakeup);
         }
         if repaired {
             self.install_wakeup_router(conn_id, mux);
         }
-        drop(req);
+        // The router took the swarm's own pairer, which opens a topic it holds when the remote
+        // asks (JS `_onpair`). `add_stream` opens only active topics, and nothing on a stream it
+        // already holds, so the router opens the asked topic itself.
+        for wakeup in swarms {
+            for session in wakeup.get_sessions_by_id(&id) {
+                if mux.is_destroyed() {
+                    return;
+                }
+                session.add_stream(mux);
+            }
+        }
     }
 
     fn admit_direct_topic_scopes(
@@ -1082,6 +1245,65 @@ impl ScopedReplication {
         else {
             return;
         };
+        if let Some(req) = self.serve_alpha_open(conn_id, mux, disc, req).await {
+            self.serve_secondary_open(conn_id, mux, disc, req).await;
+        }
+    }
+
+    /// `onDiscoveryKey`'s secondary half: a core only a secondary store holds opens there.
+    async fn serve_secondary_open(
+        &self,
+        conn_id: u64,
+        mux: &Mux,
+        disc: [u8; 32],
+        req: PairRequest,
+    ) {
+        let stores: Vec<Corestore> = lock(&self.state)
+            .conns
+            .get(&conn_id)
+            .filter(|conn| !conn.closed)
+            .map(|conn| {
+                conn.secondaries
+                    .iter()
+                    .map(|held| held.store.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        for store in stores {
+            let opts = StoreGetOptions {
+                discovery_key: Some(disc),
+                inactive: true,
+                ..StoreGetOptions::default()
+            };
+            let Ok(session) = store.get(opts).await else {
+                continue;
+            };
+            if self.closing.load(Ordering::Acquire) || mux.is_destroyed() || !req.is_wanted() {
+                session.close();
+                return;
+            }
+            session.core().replicate_paired(mux, req);
+            let mut st = lock(&self.state);
+            if let Some(conn) = st.conns.get_mut(&conn_id)
+                && !conn.closed
+            {
+                conn.weak_sessions.push(session);
+            } else {
+                session.close();
+            }
+            return;
+        }
+    }
+
+    /// Serves `req` from the main store. Returns it when the main store does not hold the core,
+    /// so a secondary store may.
+    async fn serve_alpha_open(
+        &self,
+        conn_id: u64,
+        mux: &Mux,
+        disc: [u8; 32],
+        req: PairRequest,
+    ) -> Option<PairRequest> {
         let (authorized, effects, live) = {
             let mut st = lock(&self.state);
             let (ok, effects) = self.authorize_disc(&mut st, conn_id, disc);
@@ -1091,23 +1313,32 @@ impl ScopedReplication {
         for effect in effects {
             self.apply_grant_effects(conn_id, effect);
         }
-        if !authorized || !req.is_wanted() {
-            return;
+        if !req.is_wanted() {
+            return None;
+        }
+        if !authorized {
+            return Some(req);
         }
         if let Some(core) = live
             && !core.is_closed()
         {
             core.replicate_paired(mux, req);
-            return;
+            return None;
         }
+        // `openWeakCore`: a core under a purge's hold gets no new session, not even one that
+        // shares a session still open. The check and the open's registration are one step, so
+        // a purge either refuses this open or waits until it is served or closed.
+        let opening = self.holds.begin_open(disc)?;
         if let Some(core) = self
             .store
             .open_cores()
             .into_iter()
             .find(|core| core.discovery_key() == &disc && !core.is_closed())
         {
-            core.replicate_paired(mux, req);
-            return;
+            if opening.unheld() {
+                core.replicate_paired(mux, req);
+            }
+            return None;
         }
         // Core is closed at rest on disk: open an inactive session only if stored locally.
         let opts = StoreGetOptions {
@@ -1115,12 +1346,15 @@ impl ScopedReplication {
             inactive: true,
             ..StoreGetOptions::default()
         };
-        let Ok(session) = self.store.get(opts).await else {
-            return;
+        let opened = self.store.get(opts).await;
+        let unheld = opening.unheld();
+        let Ok(session) = opened else {
+            return Some(req);
         };
-        if self.closing.load(Ordering::Acquire) || mux.is_destroyed() || !req.is_wanted() {
+        if !unheld || self.closing.load(Ordering::Acquire) || mux.is_destroyed() || !req.is_wanted()
+        {
             session.close();
-            return;
+            return None;
         }
         session.core().replicate_paired(mux, req);
         let mut st = lock(&self.state);
@@ -1131,6 +1365,7 @@ impl ScopedReplication {
         } else {
             session.close();
         }
+        None
     }
 
     async fn on_store_watch(&self, core: Core) {
@@ -1264,5 +1499,294 @@ mod tests {
             "a connection with a shared scope is not strict"
         );
         replication.close();
+    }
+
+    fn handshaken_mux_pair() -> (Mux, Mux) {
+        let ((ar, aw), (br, bw)) = protomux::memory::duplex(64);
+        let info = |initiator| StreamInfo {
+            is_initiator: initiator,
+            remote_public_key: Some(if initiator { [2; 32] } else { [1; 32] }),
+            handshake_hash: Some([7; 64]),
+        };
+        (Mux::new(ar, aw, info(true)), Mux::new(br, bw, info(false)))
+    }
+
+    async fn first_block(session: &Session) -> Vec<u8> {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            session.get(0, hypercore::GetOptions::default()),
+        )
+        .await
+        .expect("block 0 arrives within 10 s")
+        .expect("read block 0")
+        .expect("block 0 present")
+        .to_vec()
+    }
+
+    /// Account Sync attaches its own store and wakeup to a connection after this manager did.
+    /// Both pair their protocol for every id, yet the remote's later opens of a channel core and
+    /// of the channel's wakeup topic still reach this manager, while the account store keeps
+    /// serving its own cores and wakeup topics. Before, the account's pairers took every later
+    /// open, so a linked device that joined after Account Sync never got the channel.
+    #[tokio::test]
+    async fn an_account_store_on_a_connection_leaves_the_channel_reachable() {
+        let main_dir = tempfile::tempdir().expect("tempdir");
+        let main = Corestore::open(main_dir.path()).expect("main corestore");
+        let replication = ScopedReplication::new(main.clone(), Arc::new(AtomicBool::new(false)));
+        let channel = main
+            .get(StoreGetOptions::name("channel"))
+            .await
+            .expect("channel core");
+        channel.append(&[b"catalog"]).await.expect("append catalog");
+        let channel_topic = [9u8; 32];
+        replication.register_core(channel.core(), "channel:ab");
+        replication.register_topic(channel_topic, "channel:ab");
+
+        let account_dir = tempfile::tempdir().expect("tempdir");
+        let account = Corestore::open(account_dir.path()).expect("account corestore");
+        let account_core = account
+            .get(StoreGetOptions::name("account"))
+            .await
+            .expect("account core");
+        account_core
+            .append(&[b"devices"])
+            .await
+            .expect("append devices");
+        let account_wakeup = Arc::new(WakeupSwarm::new(|_, _| {}));
+        // Inactive, so adding the stream opens nothing and the remote's open needs the router.
+        let account_session = account_wakeup.session(
+            [5; 32],
+            protomux_wakeup::SessionHandlers {
+                active: false,
+                ..Default::default()
+            },
+        );
+
+        let (local, remote) = handshaken_mux_pair();
+        let conn_id = replication.replicate_conn(&local, &[]);
+        assert!(
+            replication.attach_secondary_store(&local, &account, &account_wakeup, |mux| {
+                account_wakeup.add_stream(mux)
+            })
+        );
+        local.ready();
+
+        let remote_dir = tempfile::tempdir().expect("tempdir");
+        let remote_store = Corestore::open(remote_dir.path()).expect("remote corestore");
+        let remote_channel = remote_store
+            .get(StoreGetOptions::key(*channel.key()))
+            .await
+            .expect("remote channel core");
+        let remote_account = remote_store
+            .get(StoreGetOptions::key(*account_core.key()))
+            .await
+            .expect("remote account core");
+        remote_channel.core().replicate(&remote);
+        remote_account.core().replicate(&remote);
+        let remote_wakeup = WakeupSwarm::new(|_, _| {});
+        let channel_wakeup = remote_wakeup.session(
+            [6; 32],
+            protomux_wakeup::SessionHandlers {
+                discovery_key: Some(channel_topic),
+                ..Default::default()
+            },
+        );
+        let remote_account_wakeup = remote_wakeup.session([5; 32], Default::default());
+        channel_wakeup.add_stream(&remote);
+        remote_account_wakeup.add_stream(&remote);
+        remote.ready();
+
+        assert_eq!(first_block(&remote_channel).await, b"catalog");
+        assert_eq!(first_block(&remote_account).await, b"devices");
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let granted = lock(&replication.state)
+                .conns
+                .get(&conn_id)
+                .is_some_and(|conn| conn.scopes.contains("channel:ab"));
+            if granted && !account_session.peers().is_empty() {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "channel wakeup granted: {granted}; account wakeup peers: {}",
+                account_session.peers().len()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        replication.close();
+    }
+
+    /// A remote open of a channel core that lands while Account Sync attaches its store still
+    /// reaches the channel. Before, the account store paired `hypercore/alpha` for every id
+    /// until this manager paired again, and rejected an open in between for a core it does not
+    /// hold, so the remote never got the channel over that connection.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_channel_open_while_an_account_store_attaches_still_reaches_the_channel() {
+        let main_dir = tempfile::tempdir().expect("tempdir");
+        let main = Corestore::open(main_dir.path()).expect("main corestore");
+        let replication = ScopedReplication::new(main.clone(), Arc::new(AtomicBool::new(false)));
+        let channel = main
+            .get(StoreGetOptions::name("channel"))
+            .await
+            .expect("channel core");
+        channel.append(&[b"catalog"]).await.expect("append catalog");
+        replication.register_core(channel.core(), "channel:ab");
+
+        let account_dir = tempfile::tempdir().expect("tempdir");
+        let account = Corestore::open(account_dir.path()).expect("account corestore");
+        let account_wakeup = Arc::new(WakeupSwarm::new(|_, _| {}));
+
+        let (local, remote) = handshaken_mux_pair();
+        replication.replicate_conn(&local, &[]);
+        local.ready();
+        remote.ready();
+        let remote_dir = tempfile::tempdir().expect("tempdir");
+        let remote_store = Corestore::open(remote_dir.path()).expect("remote corestore");
+        let remote_channel = remote_store
+            .get(StoreGetOptions::key(*channel.key()))
+            .await
+            .expect("remote channel core");
+
+        let runtime = tokio::runtime::Handle::current();
+        let mut answered = false;
+        assert!(
+            replication.attach_secondary_store(&local, &account, &account_wakeup, |mux| {
+                account_wakeup.add_stream(mux);
+                // The remote opens the channel core in the middle of the attach.
+                remote_channel.core().replicate(&remote);
+                let block = tokio::task::block_in_place(|| {
+                    runtime.block_on(tokio::time::timeout(
+                        std::time::Duration::from_secs(2),
+                        remote_channel.get(0, hypercore::GetOptions::default()),
+                    ))
+                });
+                answered = matches!(block, Ok(Ok(Some(_))));
+            })
+        );
+        assert!(
+            answered,
+            "the channel core opened during the attach replicates"
+        );
+        assert_eq!(first_block(&remote_channel).await, b"catalog");
+        replication.close();
+    }
+
+    /// A remote open of a wakeup topic this manager holds gets its channel while the router, not
+    /// the topic's swarm, holds the `wakeup` pairer, even with the topic inactive here (as the
+    /// swarm's own pairer answers it). Before, the router only added the stream again, which
+    /// opens active topics and nothing on a stream the swarm already holds, so it rejected the
+    /// open and the remote's lookups and claims never reached this device.
+    #[tokio::test]
+    async fn a_remote_wakeup_open_reaches_a_topic_the_router_holds() {
+        let storage = tempfile::tempdir().expect("tempdir");
+        let replication = ScopedReplication::new(
+            Corestore::open(storage.path()).expect("corestore"),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let topic = [9u8; 32];
+        replication.register_topic(topic, "channel:ab");
+        let wakeup = replication.wakeup_for("channel:ab");
+        let session = wakeup.session(
+            [6; 32],
+            protomux_wakeup::SessionHandlers {
+                discovery_key: Some(topic),
+                active: false,
+                ..Default::default()
+            },
+        );
+        let (local, remote) = handshaken_mux_pair();
+        replication.replicate_conn(&local, &[topic]);
+        local.ready();
+
+        let remote_wakeup = WakeupSwarm::new(|_, _| {});
+        let remote_session = remote_wakeup.session(
+            [6; 32],
+            protomux_wakeup::SessionHandlers {
+                discovery_key: Some(topic),
+                ..Default::default()
+            },
+        );
+        remote_session.add_stream(&remote);
+        remote.ready();
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while session.peers().is_empty() || remote_session.peers().is_empty() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the remote's wakeup open got a channel: local peers {}, remote peers {}",
+                session.peers().len(),
+                remote_session.peers().len()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        replication.close();
+    }
+
+    /// Every wakeup swarm a connection carries holds the connection's `wakeup` pairer between its
+    /// `add_stream` and the router pairing again. A remote open landing then for a channel topic
+    /// that swarm lacks still opens the channel's wakeup. Before, the swarm dropped the open,
+    /// which rejected it, and the remote's claim and lookups never reached this device.
+    #[tokio::test]
+    async fn a_wakeup_open_while_any_swarm_holds_the_pairer_still_reaches_the_channel() {
+        type Make = fn(&Arc<ScopedReplication>) -> Arc<WakeupSwarm>;
+        let users: [(&str, Make); 2] = [
+            ("another scope's swarm (wakeup_for)", |replication| {
+                replication.wakeup_for("channel:cd")
+            }),
+            ("Account Sync's swarm (account.rs)", |replication| {
+                replication.routed_wakeup_swarm()
+            }),
+        ];
+        let mut missed = Vec::new();
+        for (user, make) in users {
+            let storage = tempfile::tempdir().expect("tempdir");
+            let replication = ScopedReplication::new(
+                Corestore::open(storage.path()).expect("corestore"),
+                Arc::new(AtomicBool::new(false)),
+            );
+            let topic = [9u8; 32];
+            replication.register_topic(topic, "channel:ab");
+            let channel_session = replication.wakeup_for("channel:ab").session(
+                [6; 32],
+                protomux_wakeup::SessionHandlers {
+                    discovery_key: Some(topic),
+                    ..Default::default()
+                },
+            );
+            let holder = make(&replication);
+            let _holder_session = holder.session([5; 32], Default::default());
+
+            let (local, remote) = handshaken_mux_pair();
+            replication.replicate_conn(&local, &[]);
+            // The swarm's `add_stream` without the router pairing again: the window, held open.
+            holder.add_stream(&local);
+            local.ready();
+
+            let remote_wakeup = WakeupSwarm::new(|_, _| {});
+            let remote_session = remote_wakeup.session(
+                [6; 32],
+                protomux_wakeup::SessionHandlers {
+                    discovery_key: Some(topic),
+                    ..Default::default()
+                },
+            );
+            remote_session.add_stream(&remote);
+            remote.ready();
+
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+            while channel_session.peers().is_empty() || remote_session.peers().is_empty() {
+                if tokio::time::Instant::now() >= deadline {
+                    missed.push(user);
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            replication.close();
+        }
+        assert!(
+            missed.is_empty(),
+            "the channel's wakeup open was dropped while these swarms held the pairer: {missed:?}"
+        );
     }
 }

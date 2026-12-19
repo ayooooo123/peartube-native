@@ -12,7 +12,7 @@ use serde_json::Value;
 use tokio::sync::broadcast;
 
 use crate::art::{CINEMETA_URL, is_imdb_id};
-use crate::meta_wire::{MetaCard, MetaDetail, MetaDetailItem, MetaExternalId};
+use crate::meta_wire::{MetaCard, MetaDetail, MetaDetailItem, MetaExternalId, MetaIndexHit};
 use crate::node::api::{Entry, SearchOptions};
 use crate::node::meta_helpers::{CacheLocalDetailInput, CacheLocalMetaInput};
 use crate::protocol::{encode_uri_component, js_number, js_trim, truncate_utf16};
@@ -590,6 +590,36 @@ fn write_through_title(store: &dyn ExternalMeta, meta: &RawTitleMeta) {
     });
 }
 
+/// A browse card from a peer search hit. A hit without an IMDb id has no title page.
+fn peer_catalog_item(hit: &MetaIndexHit, media_type: &str) -> Option<CatalogItem> {
+    let imdb_id = hit.id.strip_prefix("imdb:").filter(|id| is_imdb_id(id))?;
+    let poster = if hit.poster_hash.is_empty() {
+        format!("/v1/poster/{imdb_id}")
+    } else {
+        format!("/v1/art/{}", hit.poster_hash)
+    };
+    Some(CatalogItem {
+        imdb_id: imdb_id.to_owned(),
+        id: format!("imdb:{imdb_id}"),
+        media_type: media_type.to_owned(),
+        title: if hit.title.is_empty() {
+            imdb_id.to_owned()
+        } else {
+            hit.title.clone()
+        },
+        year: (hit.year > 0).then_some(u32::from(hit.year)),
+        rating: String::new(),
+        runtime: String::new(),
+        genres: Vec::new(),
+        description: hit.subtitle.clone(),
+        poster,
+        backdrop: format!("/v1/backdrop/{imdb_id}"),
+        in_library: false,
+        saved_locally: false,
+        library_copies: 0,
+    })
+}
+
 /// The title as the P2P metadata mesh knows it: from its card, its detail, or both.
 fn p2p_title_meta(
     imdb_id: &str,
@@ -921,6 +951,12 @@ impl CatalogService {
         }
 
         loop {
+            // The cache holds Cinemeta answers only, so P2P-only mode must not read it. Checked on
+            // every pass: a request that waited on another one's fetch may have to fetch itself,
+            // and the user can turn P2P-only on while it waited.
+            let Some(base) = Self::clearnet_base(node, settings) else {
+                return self.browse_peer_index(&query, media_type, node).await;
+            };
             let cached = {
                 let guard = lock(&self.catalog_cache);
                 guard.get(&key).and_then(|c| {
@@ -935,15 +971,6 @@ impl CatalogService {
                     error: None,
                 };
             }
-
-            let Some(base) = Self::clearnet_base(node, settings) else {
-                return CatalogBrowseResponse {
-                    items: Vec::new(),
-                    source: "p2p-only".to_owned(),
-                    note: Some("Clearnet metadata disabled".to_owned()),
-                    error: None,
-                };
-            };
 
             let mode = {
                 let mut inflight = lock(&self.browse_inflight);
@@ -1103,6 +1130,45 @@ impl CatalogService {
                     };
                 }
             }
+        }
+    }
+
+    /// P2P-only browse: answers a text query from the search snapshots that metadata peers
+    /// publish (`meta.search`), one page of `MAX_BROWSE_ITEMS` after `skip`. A list or genre
+    /// without a query has no peer answer.
+    async fn browse_peer_index(
+        &self,
+        query: &CatalogBrowseQuery,
+        media_type: &str,
+        node: Option<&dyn ExternalNode>,
+    ) -> CatalogBrowseResponse {
+        let text = js_trim(&query.query);
+        let skip = usize::try_from(query.skip).unwrap_or(usize::MAX);
+        let mut items = Vec::new();
+        if let Some(store) = node.and_then(|n| n.meta()).filter(|_| !text.is_empty()) {
+            let limit = skip.saturating_add(MAX_BROWSE_ITEMS);
+            items = store
+                .search(text, media_type, limit)
+                .await
+                .iter()
+                .filter_map(|h| peer_catalog_item(&h.hit, media_type))
+                .skip(skip)
+                .take(MAX_BROWSE_ITEMS)
+                .collect();
+        }
+        if items.is_empty() {
+            return CatalogBrowseResponse {
+                items,
+                source: "p2p-only".to_owned(),
+                note: Some("Clearnet metadata disabled".to_owned()),
+                error: None,
+            };
+        }
+        CatalogBrowseResponse {
+            items: self.annotate(items, node).await,
+            source: "p2p".to_owned(),
+            note: None,
+            error: None,
         }
     }
 
@@ -1348,7 +1414,7 @@ mod tests {
     use crate::node::account::AccountState;
     use crate::node::api::OpenUri;
     use crate::node::meta_helpers::{
-        CacheLocalMetaResult, MetaCardWithSource, MetaDetailWithSource,
+        CacheLocalMetaResult, MetaCardWithSource, MetaDetailWithSource, MetaSearchHit,
     };
     use bytes::Bytes;
     use futures_util::future::BoxFuture;
@@ -1381,6 +1447,14 @@ mod tests {
         }
         fn get_detail<'a>(&'a self, _id: &'a str) -> BoxFuture<'a, Option<MetaDetailWithSource>> {
             Box::pin(async { self.detail.clone() })
+        }
+        fn search<'a>(
+            &'a self,
+            _query: &'a str,
+            _kind: &'a str,
+            _limit: usize,
+        ) -> BoxFuture<'a, Vec<MetaSearchHit>> {
+            Box::pin(async { Vec::new() })
         }
         fn cache_local(
             &self,
@@ -1465,6 +1539,7 @@ mod tests {
 
     fn mk_entry(id: &str, local: bool) -> Entry {
         Entry {
+            availability: None,
             key: "k".to_owned(),
             id: id.to_owned(),
             title: "t".to_owned(),
@@ -1473,6 +1548,8 @@ mod tests {
             local,
             pinned: None,
             cached_bytes: 0,
+            copy_bytes: 0,
+            listed_bytes: None,
             private_entry: false,
             epoch: 0,
             locked: false,
@@ -1730,6 +1807,194 @@ mod tests {
         assert_eq!(hits.load(Ordering::Relaxed), 0);
 
         handle.abort();
+    }
+
+    /// A real node whose own metadata channel publishes a search snapshot: three Matrix
+    /// movies and one Matrix series under the `mat` prefix, as a metadata peer serves them.
+    async fn peer_index_node(dir: &std::path::Path) -> Arc<crate::node::core::CoreNode> {
+        use crate::meta_wire::{MetaIndexBucket, MetaIndexHit, fold_prefix3};
+        let core = crate::node::core::create_node(json!({
+            "storage": dir, "bootstrap": ["127.0.0.1:9"], "worklet": false
+        }))
+        .await
+        .expect("node");
+        let meta = core.meta();
+        let channel = meta.create_channel(None).await.expect("meta channel");
+        let hit =
+            |id: &str, title: &str, year: u16, score: u16, poster_hash: String| MetaIndexHit {
+                id: format!("imdb:{id}"),
+                title: title.to_owned(),
+                subtitle: String::new(),
+                year,
+                score,
+                thumb_hash: Vec::new(),
+                poster_hash,
+            };
+        let bucket = |kind: &str, hits: Vec<MetaIndexHit>| MetaIndexBucket {
+            kind: kind.to_owned(),
+            prefix: fold_prefix3("matrix"),
+            hits,
+            updated_at: 1,
+        };
+        let movies = vec![
+            hit("tt0133093", "The Matrix", 1999, 870, "a".repeat(64)),
+            hit("tt0234215", "Matrix Reloaded", 2003, 720, String::new()),
+            hit("tt0242653", "Matrix Revolutions", 2003, 680, String::new()),
+        ];
+        let series = vec![hit(
+            "tt0900001",
+            "Matrix Chronicles",
+            2021,
+            700,
+            String::new(),
+        )];
+        meta.publish_search_snapshot(
+            &channel.key,
+            Vec::new(),
+            vec![bucket("movie", movies), bucket("series", series)],
+            4,
+        )
+        .await
+        .expect("publish snapshot");
+        core
+    }
+
+    fn matrix_query(media_type: &str, skip: u64) -> CatalogBrowseQuery {
+        CatalogBrowseQuery {
+            media_type: media_type.to_owned(),
+            query: "matrix".to_owned(),
+            skip,
+            ..CatalogBrowseQuery::default()
+        }
+    }
+
+    fn browse_ids(res: &CatalogBrowseResponse) -> Vec<&str> {
+        res.items.iter().map(|i| i.imdb_id.as_str()).collect()
+    }
+
+    #[tokio::test]
+    async fn p2p_only_browse_answers_a_query_from_the_peer_index() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let core = peer_index_node(dir.path()).await;
+        core.meta().set_p2p_only(true);
+        let node = super::super::bridge::CoreExternalNode(Arc::clone(&core));
+        let settings = StaticSettings {
+            cinemeta: "http://127.0.0.1:9".to_owned(),
+            p2p_only: true,
+        };
+        let svc = CatalogService::new(true);
+
+        let movies = svc
+            .browse(matrix_query("movie", 0), Some(&node), &settings)
+            .await;
+        assert_eq!(movies.source, "p2p");
+        assert_eq!(movies.note, None);
+        assert_eq!(browse_ids(&movies), ["tt0234215", "tt0242653", "tt0133093"]);
+        let matrix = &movies.items[2];
+        assert_eq!(matrix.id, "imdb:tt0133093");
+        assert_eq!(matrix.media_type, "movie");
+        assert_eq!(matrix.title, "The Matrix");
+        assert_eq!(matrix.year, Some(1999));
+        assert_eq!(matrix.poster, format!("/v1/art/{}", "a".repeat(64)));
+        assert_eq!(movies.items[0].poster, "/v1/poster/tt0234215");
+
+        // The movie or series filter picks the index bucket of that kind only.
+        let series = svc
+            .browse(matrix_query("series", 0), Some(&node), &settings)
+            .await;
+        assert_eq!(browse_ids(&series), ["tt0900001"]);
+        assert_eq!(series.items[0].media_type, "series");
+
+        // `skip` pages through the same ranked hits.
+        let page = svc
+            .browse(matrix_query("movie", 1), Some(&node), &settings)
+            .await;
+        assert_eq!(browse_ids(&page), ["tt0242653", "tt0133093"]);
+        let past_end = svc
+            .browse(matrix_query("movie", 3), Some(&node), &settings)
+            .await;
+        assert!(past_end.items.is_empty());
+        assert_eq!(past_end.source, "p2p-only");
+
+        // A list without a query has no peer answer yet.
+        let top = svc
+            .browse(CatalogBrowseQuery::default(), Some(&node), &settings)
+            .await;
+        assert_eq!(top.source, "p2p-only");
+        assert!(top.items.is_empty());
+        assert_eq!(top.note.as_deref(), Some("Clearnet metadata disabled"));
+        core.close().await.expect("close node");
+    }
+
+    #[tokio::test]
+    async fn switch_to_p2p_only_does_not_serve_cached_clearnet_browse() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let handle = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let hits = Arc::clone(&hits_srv);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |_req: Request<Incoming>| {
+                        hits.fetch_add(1, Ordering::Relaxed);
+                        let body = json!({ "metas": [
+                            { "id": "tt9999998", "type": "movie", "name": "Matrix Clearnet Only" }
+                        ] });
+                        async move {
+                            Ok::<_, std::convert::Infallible>(Response::new(Full::new(
+                                Bytes::from(body.to_string()),
+                            )))
+                        }
+                    });
+                    if let Err(err) = http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await
+                    {
+                        eprintln!("test server connection ended: {err}");
+                    }
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let core = peer_index_node(dir.path()).await;
+        let node = super::super::bridge::CoreExternalNode(Arc::clone(&core));
+        let settings = StaticSettings {
+            cinemeta: format!("http://127.0.0.1:{port}"),
+            p2p_only: false,
+        };
+        let svc = CatalogService::new(true);
+
+        core.meta().set_p2p_only(false);
+        let clearnet = svc
+            .browse(matrix_query("movie", 0), Some(&node), &settings)
+            .await;
+        assert_eq!(clearnet.source, "cinemeta");
+        assert_eq!(browse_ids(&clearnet), ["tt9999998"]);
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+
+        core.meta().set_p2p_only(true);
+        let p2p = svc
+            .browse(matrix_query("movie", 0), Some(&node), &settings)
+            .await;
+        assert_eq!(
+            p2p.source, "p2p",
+            "P2P-only mode served the cached clearnet answer"
+        );
+        assert_eq!(browse_ids(&p2p), ["tt0234215", "tt0242653", "tt0133093"]);
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+
+        // Back on clearnet, the cached Cinemeta answer is still good.
+        core.meta().set_p2p_only(false);
+        let again = svc
+            .browse(matrix_query("movie", 0), Some(&node), &settings)
+            .await;
+        assert_eq!(browse_ids(&again), ["tt9999998"]);
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+
+        handle.abort();
+        core.close().await.expect("close node");
     }
 
     #[tokio::test]
@@ -2082,6 +2347,14 @@ mod tests {
             });
             Box::pin(async move { detail })
         }
+        fn search<'a>(
+            &'a self,
+            _query: &'a str,
+            _kind: &'a str,
+            _limit: usize,
+        ) -> BoxFuture<'a, Vec<MetaSearchHit>> {
+            Box::pin(async { Vec::new() })
+        }
         fn cache_local(
             &self,
             input: CacheLocalMetaInput,
@@ -2317,5 +2590,124 @@ mod tests {
         assert!(store2.art.get(&replaced_hash).is_none());
 
         handle.abort();
+    }
+
+    /// Settings whose P2P-only switch the test flips while a request waits.
+    struct LiveSettings {
+        cinemeta: String,
+        p2p_only: std::sync::atomic::AtomicBool,
+    }
+
+    impl ExternalSettings for LiveSettings {
+        fn cinemeta_url(&self) -> String {
+            self.cinemeta.clone()
+        }
+        fn p2p_only_metadata(&self) -> bool {
+            self.p2p_only.load(Ordering::SeqCst)
+        }
+    }
+
+    /// A browse waiting on another request's fetch must not fetch from Cinemeta itself once the
+    /// user turned P2P-only on: when the first request is cancelled, the waiter answers from the
+    /// peer index instead of retrying through the public network.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_waiting_browse_rechecks_p2p_only_before_it_fetches() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let first_started = Arc::new(tokio::sync::Notify::new());
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let server = {
+            let hits = Arc::clone(&hits);
+            let first_started = Arc::clone(&first_started);
+            tokio::spawn(async move {
+                loop {
+                    let Ok((stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let hits = Arc::clone(&hits);
+                    let first_started = Arc::clone(&first_started);
+                    tokio::spawn(async move {
+                        let svc = service_fn(move |_req: Request<Incoming>| {
+                            let hits = Arc::clone(&hits);
+                            let first_started = Arc::clone(&first_started);
+                            async move {
+                                // The first fetch hangs until it is cancelled; any later one
+                                // answers at once.
+                                if hits.fetch_add(1, Ordering::SeqCst) == 0 {
+                                    first_started.notify_one();
+                                    std::future::pending::<()>().await;
+                                }
+                                let body = json!({
+                                    "metas": [{ "id": "tt0133093", "type": "movie", "name": "The Matrix" }]
+                                });
+                                Ok::<_, std::convert::Infallible>(Response::new(Full::new(
+                                    Bytes::from(body.to_string()),
+                                )))
+                            }
+                        });
+                        if let Err(err) = http1::Builder::new()
+                            .serve_connection(TokioIo::new(stream), svc)
+                            .await
+                        {
+                            eprintln!("test server connection ended: {err}");
+                        }
+                    });
+                }
+            })
+        };
+
+        let svc = Arc::new(CatalogService::new(true));
+        let settings = Arc::new(LiveSettings {
+            cinemeta: format!("http://127.0.0.1:{port}"),
+            p2p_only: std::sync::atomic::AtomicBool::new(false),
+        });
+        let browse = |svc: &Arc<CatalogService>, settings: &Arc<LiveSettings>| {
+            let svc = Arc::clone(svc);
+            let settings = Arc::clone(settings);
+            tokio::spawn(async move {
+                let node = MockNode {
+                    entries: Vec::new(),
+                    private: false,
+                    meta: None,
+                };
+                svc.browse(
+                    CatalogBrowseQuery::default(),
+                    Some(&node),
+                    settings.as_ref(),
+                )
+                .await
+            })
+        };
+
+        let first = browse(&svc, &settings);
+        tokio::time::timeout(TEST_TIMEOUT, first_started.notified())
+            .await
+            .expect("the first browse reaches Cinemeta");
+        let waiter = browse(&svc, &settings);
+        let key = "movie:top:::0";
+        let deadline = Instant::now() + TEST_TIMEOUT;
+        while lock(&svc.browse_inflight)
+            .get(key)
+            .is_none_or(|tx| tx.receiver_count() == 0)
+        {
+            assert!(Instant::now() < deadline, "the second browse never waited");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        settings.p2p_only.store(true, Ordering::SeqCst);
+        first.abort();
+        let answer = tokio::time::timeout(TEST_TIMEOUT, waiter)
+            .await
+            .expect("the waiting browse answers")
+            .expect("the waiting browse task");
+
+        assert_eq!(answer.source, "p2p-only");
+        assert!(answer.items.is_empty());
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "no Cinemeta request after P2P-only was turned on"
+        );
+        server.abort();
     }
 }

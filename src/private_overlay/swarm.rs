@@ -144,7 +144,7 @@ impl SourceHandle {
     /// `handle.destroy()`.
     pub async fn destroy(&self) {
         match &self.id {
-            Some(id) => self.inner.leave_source(id).await,
+            Some(id) => self.inner.leave_source(id),
             None => self.inner.leave_topic(&self.topic),
         }
     }
@@ -492,11 +492,16 @@ impl SwarmInner {
     }
 
     /// `admitInnerStream(enc, expectedRemoteKey, topic)`: waits for `enc.opened`, then admits.
+    /// The peer of this side's own dial (`dialed`) leaves `dialing` only then, so no second dial
+    /// to it starts while the handshake runs. The app's `dialCard` clears `dialingPeers` once the
+    /// circuit is set up, and a second dial in that window (the pair topic's poll and the dial
+    /// of the QR's key, say) replaces the first stream when it opens, with every channel on it.
     fn admit_inner_stream(
         self: &Arc<Self>,
         pending: PendingNoise,
         expected: Option<[u8; 32]>,
         topic: Option<[u8; 32]>,
+        dialed: Option<[u8; 32]>,
     ) {
         let inner = Arc::clone(self);
         let close = Arc::clone(&pending.close);
@@ -505,6 +510,13 @@ impl SwarmInner {
             match pending.opened.await {
                 Ok(opened) => inner.admit_opened(opened, close, closed, expected, topic),
                 Err(_) => close(),
+            }
+            if let Some(peer) = dialed {
+                inner
+                    .dialing
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&peer);
             }
         });
     }
@@ -1154,19 +1166,14 @@ impl SwarmInner {
                     guard.untrack(udx_id);
                     close();
                 });
-                self.admit_inner_stream(pending, Some(card.inner_public_key), topic);
+                self.admit_inner_stream(pending, Some(peer), topic, Some(peer));
                 raw = None;
                 Ok(())
             }
             .await;
             match result {
-                Ok(()) => {
-                    self.dialing
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(&peer);
-                    return;
-                }
+                // The admission clears `dialing` once the handshake settles.
+                Ok(()) => return,
                 Err(Error::Rejected("Non-diverse hop")) => {
                     if let Some(stream) = &raw {
                         stream.destroy();
@@ -1344,8 +1351,8 @@ impl SwarmInner {
         while work.next().await.is_some() {}
     }
 
-    /// `leaveSource(id)`.
-    async fn leave_source(self: &Arc<Self>, id: &str) {
+    /// `leaveSource(id)`: synchronous, so a join of the id made after it is not undone by it.
+    fn leave_source(self: &Arc<Self>, id: &str) {
         let source = self
             .joined
             .lock()
@@ -1500,7 +1507,7 @@ async fn inc_open(inner: Arc<SwarmInner>, guard: Arc<Guard>, open: GuardOpen) ->
             close();
             stream.destroy();
         });
-        inner.admit_inner_stream(pending, None, None);
+        inner.admit_inner_stream(pending, None, None, None);
         Ok::<u32, Error>(udx_id)
     }
     .await;
@@ -1656,8 +1663,8 @@ impl PrivateSwarm {
     }
 
     /// `swarm.leaveSource(id)`.
-    pub async fn leave_source(&self, id: &str) {
-        self.inner.leave_source(id).await;
+    pub fn leave_source(&self, id: &str) {
+        self.inner.leave_source(id);
     }
 
     /// `swarm.join(topic, { server, client })`: a session on `topic`. While a server session is
@@ -1720,6 +1727,15 @@ impl PrivateSwarm {
         tokio::spawn(async move {
             inner.lookup_and_dial_peer(public_key).await;
         });
+    }
+
+    /// Whether `join_peer` named this peer and no `leave_peer` came since.
+    pub fn names_peer(&self, public_key: [u8; 32]) -> bool {
+        self.inner
+            .explicit_peers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&public_key)
     }
 
     /// `swarm.leavePeer(publicKey)`.
@@ -1850,7 +1866,7 @@ impl PrivateSwarm {
             .cloned()
             .collect();
         for id in ids {
-            self.inner.leave_source(&id).await;
+            self.inner.leave_source(&id);
         }
         let topics: Vec<[u8; 32]> = self
             .inner

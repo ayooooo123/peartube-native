@@ -44,6 +44,19 @@ pub use crate::node::api::WorkerEvent as AppEvent;
 const MAX_LINGER_MS: u64 = 5_000;
 /// Bounded wall-clock teardown budget for shutdown across worker, backend, and FFI.
 pub(crate) const SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+/// The app's own close budget (`teardownMs`): 1 s inside the hosts' [`SHUTDOWN_TIMEOUT`] grace,
+/// so a stalled close is reported and the diagnostics log flushed before the host stops waiting.
+pub(crate) const TEARDOWN_TIMEOUT: std::time::Duration = teardown_budget(SHUTDOWN_TIMEOUT);
+
+/// `teardownMs = max(1 s, grace - 1 s)`.
+const fn teardown_budget(grace: std::time::Duration) -> std::time::Duration {
+    let budget = grace.saturating_sub(std::time::Duration::from_secs(1));
+    if budget.as_millis() < 1_000 {
+        std::time::Duration::from_secs(1)
+    } else {
+        budget
+    }
+}
 
 /// RAII guard that notifies a `sync_channel(1)` waiter when a worker thread exits (even on panic).
 pub(crate) struct SignalOnDrop(Option<std_mpsc::SyncSender<()>>);
@@ -63,15 +76,16 @@ impl Drop for SignalOnDrop {
 }
 
 /// Waits up to `timeout` for a thread guarded by [`SignalOnDrop`] to finish before joining;
-/// logs a warning and detaches on timeout so shutdown never hangs indefinitely.
+/// logs a warning and detaches on timeout so shutdown never hangs indefinitely. Returns whether
+/// it joined the thread.
 pub(crate) fn join_with_timeout(
     handle: JoinHandle<()>,
     done: Option<std_mpsc::Receiver<()>>,
     timeout: std::time::Duration,
     label: &str,
-) {
+) -> bool {
     if handle.thread().id() == thread::current().id() {
-        return;
+        return false;
     }
     let finished = match done {
         Some(rx) => match rx.recv_timeout(timeout) {
@@ -82,14 +96,22 @@ pub(crate) fn join_with_timeout(
     };
     if finished {
         if let Err(err) = handle.join() {
-            eprintln!("{label}: worker thread panicked on shutdown: {err:?}");
+            crate::diagnostics::log(
+                crate::diagnostics::Level::Error,
+                format_args!("{label}: worker thread panicked on shutdown: {err:?}"),
+            );
         }
     } else {
-        eprintln!(
-            "{label}: thread shutdown timed out after {}s; detaching",
-            timeout.as_secs()
+        crate::diagnostics::log(
+            crate::diagnostics::Level::Error,
+            format_args!(
+                "{label}: thread shutdown timed out after {}s; detaching",
+                timeout.as_secs()
+            ),
         );
     }
+    crate::diagnostics::flush();
+    finished
 }
 /// Re-check the device's address on this cadence.
 const LAN_POLL_MS: u64 = 10_000;
@@ -111,6 +133,24 @@ fn legacy_path_may_exist(path: &std::path::Path) -> bool {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
         Err(_) => true,
     }
+}
+
+/// Whether automatic post-start migration still owes one of `auto_dirs` a run: its legacy store
+/// may exist and it holds no `.migrated-to-` marker for `primary`. A folder the last run found or
+/// left marked (`marked`) is done even when its marker is gone by now: a migrated folder that is
+/// being deleted can lose its marker before its store, and a rerun would reopen that store in the
+/// middle of the delete and leave files behind.
+fn auto_migrate_pending(primary: &str, auto_dirs: &[String], marked: &[String]) -> bool {
+    let marker = format!(".migrated-to-{}", primary.get(..16).unwrap_or(primary));
+    !primary.is_empty()
+        && auto_dirs.iter().any(|dir| {
+            let path = std::path::Path::new(dir);
+            !marked
+                .iter()
+                .any(|done| crate::node::migrate::same_dir(std::path::Path::new(done), path))
+                && legacy_path_may_exist(&path.join("corestore"))
+                && std::fs::metadata(path.join(&marker)).is_err()
+        })
 }
 
 /// Leave room for memtables, metadata and simultaneous old/new blobs during GC.
@@ -142,6 +182,16 @@ fn lock<T>(cell: &Mutex<T>) -> MutexGuard<'_, T> {
 pub(crate) enum Owner {
     App,
     Receiver,
+}
+
+impl Owner {
+    /// `nodeOwner` as `worker.js` names it.
+    fn name(self) -> &'static str {
+        match self {
+            Self::App => "app",
+            Self::Receiver => "receiver",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -556,6 +606,82 @@ struct Shared<N: Node, A> {
     guest_receiver_storage: Mutex<Option<String>>,
     /// Guest receiver store bound to the channel key produced by a committed QR link.
     pending_guest_handoff: Mutex<Option<PendingGuestHandoff>>,
+    /// Who opened the current node (`nodeOwner`).
+    node_owner: Mutex<Option<Owner>>,
+    /// Why the last legacy provider-config recovery failed, if it did.
+    external_migration_error: Mutex<Option<String>>,
+}
+
+/// What a call beside the loop sends as it ends: the events it emits, and the `update` it asks
+/// for, which the loop runs ahead of the call's answer.
+#[derive(Clone)]
+struct Outbox {
+    events: UnboundedSender<AppEvent>,
+    changes: UnboundedSender<()>,
+}
+
+impl Outbox {
+    // A host that shut down reads neither.
+    fn send(&self, event: AppEvent) {
+        self.events.send(event).ok();
+    }
+
+    fn update(&self) {
+        self.changes.send(()).ok();
+    }
+}
+
+/// Starts the node's close beside the app loop. `worker.js` runs a write outside `serial`, so its
+/// teardown (`serial(close)`) never waits behind that write, and the close it starts ends the
+/// write. A host's shutdown marks the node closing first, so a write that waits (a remove with no
+/// grant) ends, whether it holds the loop (an [`AppHost`] call) or the backend's teardown waits
+/// for it.
+pub(crate) struct NodeCloser<N: Node, A> {
+    shared: Arc<Shared<N, A>>,
+}
+
+impl<N: Node, A> NodeCloser<N, A> {
+    pub(crate) fn begin(&self) {
+        if let Some(node) = lock(&self.shared.node).clone() {
+            node.begin_close();
+        }
+    }
+}
+
+/// Answers `diagnostics` beside the app loop: `worker.js` never queues it behind `serial`, so a
+/// report comes back while a start or a call hangs there.
+pub(crate) struct DiagnosticsReporter<N: Node, A> {
+    shared: Arc<Shared<N, A>>,
+}
+
+impl<N: Node, A> Clone for DiagnosticsReporter<N, A> {
+    fn clone(&self) -> Self {
+        Self {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+}
+
+impl<N: Node, A: ApiServer<N>> DiagnosticsReporter<N, A> {
+    /// `diagnosticsReport(peerApi?.state || { node }, { nodeOwner, suspended })`.
+    pub(crate) async fn report(&self) -> Value {
+        let extra = json!({
+            "nodeOwner": lock(&self.shared.node_owner).map(Owner::name),
+            "suspended": self.shared.suspended.load(Ordering::Relaxed),
+        });
+        let api = lock(&self.shared.api).clone();
+        if let Some(api) = api
+            && let Some(report) = api.diagnostics(extra.clone()).await
+        {
+            return report;
+        }
+        let node = lock(&self.shared.node).clone();
+        let channel = match node {
+            Some(node) => Some(crate::diagnostics::channel(&node.status().await)),
+            None => None,
+        };
+        crate::diagnostics::report(channel, &[], extra)
+    }
 }
 
 pub struct App<N, F, C, L, A, K>
@@ -581,12 +707,10 @@ where
     cast_storage: Option<String>,
     cast_peer_storage: Option<String>,
     legacy_external_storage_dirs: Vec<String>,
-    last_external_migration_error: Option<String>,
     migrate_task: Option<tokio::task::JoinHandle<()>>,
     /// The forwarder tasks `attach_node` spawned for the current node, aborted on restart/retire
     /// so the closed node and its caches are actually dropped.
     node_tasks: Vec<tokio::task::JoinHandle<()>>,
-    node_owner: Option<Owner>,
     current_storage_dir: Option<String>,
     api_url: Option<String>,
     lan_wanted: bool,
@@ -636,6 +760,8 @@ where
             live_ip: Mutex::new(None),
             guest_receiver_storage: Mutex::new(None),
             pending_guest_handoff: Mutex::new(None),
+            node_owner: Mutex::new(None),
+            external_migration_error: Mutex::new(None),
         });
         let mut app = Self {
             factory,
@@ -652,10 +778,8 @@ where
             cast_storage: None,
             cast_peer_storage: None,
             legacy_external_storage_dirs: Vec::new(),
-            last_external_migration_error: None,
             migrate_task: None,
             node_tasks: Vec::new(),
-            node_owner: None,
             current_storage_dir: None,
             api_url: None,
             lan_wanted: false,
@@ -747,11 +871,14 @@ where
     /// suspension thread's number for this host suspend. Secret vault keys are zeroized
     /// immediately on suspend, before the linger window, even if media stays active.
     pub(crate) async fn suspend(&mut self, linger_ms: u64, generation: u64) {
-        if let Some(node) = self.node()
-            && node.vault_status().await.configured
-        {
-            let vault = node.lock_vault().await;
-            self.send(AppEvent::Vault { vault });
+        if let Some(node) = self.node() {
+            // Held before the lock: an unlock racing this suspend from another task either
+            // finishes first and is locked here, or is refused.
+            node.hold_vault_keys(true);
+            if node.vault_status().await.configured {
+                let vault = node.lock_vault().await;
+                self.send(AppEvent::Vault { vault });
+            }
         }
         let pending = self.suspending.take();
         self.cancel(pending);
@@ -766,6 +893,9 @@ where
         let pending = self.suspending.take();
         self.cancel(pending);
         self.set_suspended(false);
+        if let Some(node) = self.node() {
+            node.hold_vault_keys(false);
+        }
         if let Some(error) = store_error {
             self.fatal(error);
             return;
@@ -826,6 +956,28 @@ where
     pub(crate) async fn shutdown(&mut self) {
         self.timers.clear();
         self.close_worker().await;
+        crate::diagnostics::flush();
+    }
+
+    /// The handle a host answers `diagnostics` with outside this app's loop.
+    pub(crate) fn diagnostics_reporter(&self) -> DiagnosticsReporter<N, A> {
+        DiagnosticsReporter {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+
+    /// The handle that starts the node's close outside this app's loop, as a host's shutdown
+    /// does while a call still holds the loop.
+    pub(crate) fn node_closer(&self) -> NodeCloser<N, A> {
+        NodeCloser {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+
+    /// `diagnostics`: the redacted log and state (Settings > Share diagnostics).
+    pub fn diagnostics(&self) -> impl Future<Output = Value> + Send + 'static {
+        let reporter = self.diagnostics_reporter();
+        async move { reporter.report().await }
     }
 
     /// The host could not read its input; the app reports it and carries on.
@@ -852,8 +1004,24 @@ where
         self.shared.suspended.load(Ordering::Relaxed)
     }
 
+    /// [`Self::suspend`] locks the vault, and it stays locked until the host resumes: no request
+    /// (a call racing the suspend on another channel, the loopback HTTP API, a `start` with a
+    /// `vaultKey`) puts the secret keys back in memory while the app is in the background. The
+    /// node enforces it ([`Node::hold_vault_keys`]); a node attached meanwhile inherits it.
+    fn vault_keys_held(&self) -> bool {
+        self.suspending.is_some() || self.is_suspended()
+    }
+
     fn set_suspended(&self, suspended: bool) {
         self.shared.suspended.store(suspended, Ordering::Relaxed);
+    }
+
+    fn node_owner(&self) -> Option<Owner> {
+        *lock(&self.shared.node_owner)
+    }
+
+    fn set_node_owner(&self, owner: Option<Owner>) {
+        *lock(&self.shared.node_owner) = owner;
     }
 
     fn node(&self) -> Option<Arc<N>> {
@@ -1028,8 +1196,9 @@ where
     }
 
     async fn attach_node(&mut self, node: Arc<N>, owner: Owner) {
+        node.hold_vault_keys(self.vault_keys_held());
         self.set_node(Some(node.clone()));
-        self.node_owner = Some(owner);
+        self.set_node_owner(Some(owner));
         let changes = self.changes.clone();
         let listener = node.swarm().on_update(Arc::new(move || {
             let _ = changes.send(());
@@ -1149,20 +1318,20 @@ where
         (config_storage, legacy_dirs)
     }
 
-    pub fn last_external_migration_error(&self) -> Option<&str> {
-        self.last_external_migration_error.as_deref()
+    pub fn last_external_migration_error(&self) -> Option<String> {
+        lock(&self.shared.external_migration_error).clone()
     }
 
     async fn sync_external_storage_best_effort(&mut self, api: &Arc<A>) {
         let (config_storage, legacy_dirs) = self.external_storage_paths();
-        match api.sync_external_storage(config_storage, legacy_dirs).await {
-            Ok(_) => {
-                self.last_external_migration_error = None;
-            }
-            Err(error) => {
-                eprintln!("external store legacy recovery failed: {error}");
-                self.last_external_migration_error = Some(error);
-            }
+        drop(sync_external_storage(&self.shared, api, config_storage, legacy_dirs).await);
+    }
+
+    /// What a call beside the loop sends as it ends.
+    fn outbox(&self) -> Outbox {
+        Outbox {
+            events: self.events.clone(),
+            changes: self.changes.clone(),
         }
     }
 
@@ -1225,8 +1394,8 @@ where
             .ok_or_else(|| "The app must send init with its cast storage first".to_owned())?;
         let peer_dir = factory
             .peer_storage(self.cast_peer_storage.as_deref(), &storage)
-            .await;
-        factory.reclaim(&peer_dir);
+            .await?;
+        factory.open_storage(&peer_dir)?;
         let budget =
             receiver_memory_bytes(&std::fs::read_to_string("/proc/meminfo").unwrap_or_default());
         let live_bytes = budget * 2 / 5;
@@ -1256,14 +1425,14 @@ where
         let vault_key = request
             .and_then(|req| req.vault_key.as_deref())
             .map(str::trim)
-            .filter(|key| !key.is_empty())
+            .filter(|key| !key.is_empty() && !self.vault_keys_held())
             .map(str::to_owned);
         if let Some(settings) = clean_settings {
             self.last_settings = Some(settings);
         }
         // Under the receiver's saved key, so the senders that paired with this TV find it again
         // after a restart.
-        let key_pair = factory.receiver_key_pair(&storage);
+        let key_pair = factory.receiver_key_pair(&storage)?;
         // The store is on disk (`peer_dir/corestore`), as the app's receiver keeps it. A RAM store
         // (RocksDB's memory env, since removed) kept everything it received on the Pi 4: 4.1–4.5 GB
         // on a 4K film against a 1.5 GB budget, while the disk store held 323–325 MB and played the
@@ -1372,11 +1541,21 @@ where
 
     /// The old swarm's listener goes first: closing it fires an update per connection.
     async fn close_worker(&mut self) {
-        if let Some(task) = self.migrate_task.take() {
+        let migrate = self.migrate_task.take();
+        for task in self.node_tasks.iter().chain(&migrate) {
             task.abort();
         }
-        for task in self.node_tasks.drain(..) {
-            task.abort();
+        // Wait for every forwarder and the migration run to observe the abort before the node
+        // state is cleared, so an in-flight pair-event forwarder cannot revive a dead node.
+        for task in self.node_tasks.drain(..).chain(migrate) {
+            if let Err(error) = task.await
+                && !error.is_cancelled()
+            {
+                crate::diagnostics::log(
+                    crate::diagnostics::Level::Error,
+                    format_args!("node task failed: {error}"),
+                );
+            }
         }
         let update_timer = self.update_timer.take();
         self.cancel(update_timer);
@@ -1388,19 +1567,22 @@ where
         self.set_cast(None);
         self.api_url = None;
         self.current_storage_dir = None;
-        self.node_owner = None;
+        self.set_node_owner(None);
         self.lan_host = None;
         self.lan_error = None;
         self.lan_note = None;
-        let deadline = tokio::time::Instant::now() + SHUTDOWN_TIMEOUT;
+        let deadline = tokio::time::Instant::now() + TEARDOWN_TIMEOUT;
         if let Some(cast) = cast {
             let budget = deadline
                 .saturating_duration_since(tokio::time::Instant::now())
                 .min(std::time::Duration::from_secs(3));
             if tokio::time::timeout(budget, cast.close()).await.is_err() {
-                eprintln!(
-                    "app: cast.close() timed out after {}s during shutdown",
-                    budget.as_secs()
+                crate::diagnostics::log(
+                    crate::diagnostics::Level::Warn,
+                    format_args!(
+                        "app: cast.close() timed out after {}s during shutdown",
+                        budget.as_secs()
+                    ),
                 );
             }
         }
@@ -1409,9 +1591,12 @@ where
                 .saturating_duration_since(tokio::time::Instant::now())
                 .min(std::time::Duration::from_secs(4));
             if tokio::time::timeout(budget, api.close()).await.is_err() {
-                eprintln!(
-                    "app: api.close() timed out after {}s during shutdown",
-                    budget.as_secs()
+                crate::diagnostics::log(
+                    crate::diagnostics::Level::Warn,
+                    format_args!(
+                        "app: api.close() timed out after {}s during shutdown",
+                        budget.as_secs()
+                    ),
                 );
             }
         }
@@ -1422,10 +1607,16 @@ where
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         match tokio::time::timeout(remaining, node.close()).await {
             Ok(Ok(())) => {}
-            Ok(Err(error)) => eprintln!("node close failed: {error}"),
-            Err(_) => eprintln!(
-                "app: node.close() timed out after {}s total shutdown budget",
-                SHUTDOWN_TIMEOUT.as_secs()
+            Ok(Err(error)) => crate::diagnostics::log(
+                crate::diagnostics::Level::Error,
+                format_args!("node close failed: {error}"),
+            ),
+            Err(_) => crate::diagnostics::log(
+                crate::diagnostics::Level::Error,
+                format_args!(
+                    "app: node.close() timed out after {}s total shutdown budget",
+                    TEARDOWN_TIMEOUT.as_secs()
+                ),
             ),
         }
     }
@@ -1452,36 +1643,40 @@ where
     /// `registerExternalLegacyDirs`: registers newly available legacy provider-config directories
     /// (such as a late-mounted USB volume on a paired TV) and triggers live recovery without
     /// restarting or moving the running node or closing the serving API on write errors.
-    pub async fn register_external_legacy_dirs(
+    ///
+    /// The folders are remembered here, in the loop; the recovery runs beside it, since it pushes
+    /// the recovered configs to Account Sync.
+    pub fn register_external_legacy_dirs(
         &mut self,
         request: RegisterExternalLegacyDirsRequest,
-    ) -> Result<RegisterExternalLegacyDirsReply, String> {
+    ) -> impl Future<Output = Result<RegisterExternalLegacyDirsReply, String>> + Send + 'static
+    {
         if let Some(peer) = request.peer_storage.as_deref().filter(|d| !d.is_empty()) {
             self.remember_legacy_external_dir(Some(peer));
         }
         for dir in &request.legacy_external_dirs {
             self.remember_legacy_external_dir(Some(dir));
         }
-        let Some(api) = self.api().or_else(|| self.api_factory.clone()) else {
-            return Ok(RegisterExternalLegacyDirsReply {
-                ok: true,
-                recovered: false,
-            });
-        };
+        let api = self.api().or_else(|| self.api_factory.clone());
         let (config_storage, legacy_dirs) = self.external_storage_paths();
-        match api.sync_external_storage(config_storage, legacy_dirs).await {
-            Ok(recovered) => {
-                self.last_external_migration_error = None;
-                Ok(RegisterExternalLegacyDirsReply {
-                    ok: true,
-                    recovered,
-                })
-            }
-            Err(error) => {
-                eprintln!("external store legacy recovery failed: {error}");
-                self.last_external_migration_error = Some(error.clone());
-                Err(error)
-            }
+        let shared = Arc::clone(&self.shared);
+        async move {
+            let recovered = match api {
+                Some(api) => {
+                    Box::pin(sync_external_storage(
+                        &shared,
+                        &api,
+                        config_storage,
+                        legacy_dirs,
+                    ))
+                    .await?
+                }
+                None => false,
+            };
+            Ok(RegisterExternalLegacyDirsReply {
+                ok: true,
+                recovered,
+            })
         }
     }
 
@@ -1505,8 +1700,14 @@ where
             request.keep_current_storage,
             self.current_storage_dir.as_deref(),
         )?;
-        let explicit_vault_key = request.vault_key.filter(|k| !k.is_empty());
-        let carry_vault_key = if explicit_vault_key.is_none() {
+        // A start in the background opens the node locked: its vault key waits for the resume,
+        // as an unlock does (`vault_keys_held`).
+        let keys_held = self.vault_keys_held();
+        let explicit_vault_key = request
+            .vault_key
+            .filter(|k| !k.is_empty())
+            .filter(|_| !keys_held);
+        let carry_vault_key = if explicit_vault_key.is_none() && !keys_held {
             if let Some(node) = self.node() {
                 if !node.vault_status().await.locked {
                     node.reopen_vault_key().await
@@ -1544,17 +1745,27 @@ where
         options.join = !found
             && (master_seed.is_some() || options.mnemonic.is_some())
             && options.tracker.is_none();
+        // A guest start stays a guest: the host chose it because node/ held no account.
+        let names = (!request.keep_current_storage && !guest).then(|| {
+            (
+                options.tracker.as_deref().unwrap_or_default(),
+                request
+                    .master_seed
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| request.settings.get("masterSeed").and_then(Value::as_str))
+                    .unwrap_or_default(),
+                options.mnemonic.as_deref().unwrap_or_default(),
+            )
+        });
+        crate::node::migrate::open_start_storage(std::path::Path::new(&options.storage), names)?;
         let use_receiver_key = request
             .use_receiver_key
             .as_ref()
             .is_some_and(app_settings::js_truthy);
-        let key_pair = if use_receiver_key {
-            self.cast_factory
-                .as_ref()
-                .zip(self.cast_storage.as_deref())
-                .and_then(|(factory, storage)| factory.receiver_key_pair(storage))
-        } else {
-            None
+        let key_pair = match (use_receiver_key, &self.cast_factory, &self.cast_storage) {
+            (true, Some(factory), Some(storage)) => factory.receiver_key_pair(storage)?,
+            _ => None,
         };
         self.last_settings = Some(settings);
         let mut node_cfg = json!({
@@ -1585,6 +1796,19 @@ where
             .create(node_cfg)
             .await
             .map_err(|error| error.to_string())?;
+        // `openNode` attaches the log file once the storage dir is open; the native factory opens
+        // storage, network and meta in one call, so the three events follow it.
+        if !options.storage.is_empty() {
+            crate::diagnostics::attach_log_file(std::path::Path::new(&options.storage));
+        }
+        crate::diagnostics::event(
+            crate::diagnostics::Level::Info,
+            "node",
+            "storage open",
+            Some(json!({ "worklet": true, "guest": guest })),
+        );
+        crate::diagnostics::event(crate::diagnostics::Level::Info, "node", "network up", None);
+        crate::diagnostics::event(crate::diagnostics::Level::Info, "node", "open", None);
         self.attach_node(node.clone(), Owner::App).await;
         self.current_storage_dir = (!options.storage.is_empty()).then(|| options.storage.clone());
         let vault = node.vault_status().await;
@@ -1681,7 +1905,7 @@ where
                 if !still_current || running_node.closing() {
                     return;
                 }
-                match running_node
+                let marked = match running_node
                     .migrate_local_library(MigrateOptions {
                         legacy_dirs: auto_dirs.clone(),
                         cleanup_ghosts: true,
@@ -1693,24 +1917,22 @@ where
                         if res.migrated > 0 || !res.cleaned_sources.is_empty() {
                             let _ = changes.send(());
                         }
+                        res.dirs
+                            .into_iter()
+                            .filter(|dir| dir.marked)
+                            .map(|dir| dir.dir)
+                            .collect()
                     }
                     Err(error) => {
                         crate::relay::log(
                             "library-migration failed",
                             json!({ "error": error, "legacyDirs": auto_dirs }),
                         );
+                        Vec::new()
                     }
-                }
+                };
                 let primary = running_node.status().await.channel;
-                let marker = format!(".migrated-to-{}", primary.get(..16).unwrap_or(&primary));
-                let pending = !primary.is_empty()
-                    && auto_dirs.iter().any(|dir| {
-                        let path = std::path::Path::new(dir);
-                        let store_may_exist = legacy_path_may_exist(&path.join("corestore"));
-                        let marked = std::fs::metadata(path.join(&marker)).is_ok();
-                        store_may_exist && !marked
-                    });
-                if !pending {
+                if !auto_migrate_pending(&primary, &auto_dirs, &marked) {
                     return;
                 }
                 let Some(rem) = deadline.checked_duration_since(tokio::time::Instant::now()) else {
@@ -1759,344 +1981,491 @@ where
     }
 
     /// `normalizeSettings`: the settings form as `settings.json` stores it.
-    pub async fn normalize_settings(
-        &mut self,
+    pub fn normalize_settings(
+        &self,
         request: NormalizeSettingsRequest,
-    ) -> Result<AppSettings, String> {
-        let previous = match self.node() {
-            Some(node) => Some(json!({"sources": node.list_sources().await})),
+    ) -> impl Future<Output = Result<AppSettings, String>> + Send + 'static {
+        let node = self.node();
+        let last = match &node {
+            Some(_) => None,
             None => self
                 .last_settings
                 .as_ref()
                 .map(|settings| serde_json::to_value(settings).unwrap_or(Value::Null)),
         };
-        app_settings::normalize_app_settings(
-            &request.settings,
-            request
-                .require_channel
-                .as_ref()
-                .is_some_and(app_settings::js_truthy),
-            previous.as_ref(),
-        )
-        .map_err(|error| error.to_string())
+        async move {
+            let previous = match node {
+                Some(node) => Some(json!({"sources": Box::pin(node.list_sources()).await})),
+                None => last,
+            };
+            app_settings::normalize_app_settings(
+                &request.settings,
+                request
+                    .require_channel
+                    .as_ref()
+                    .is_some_and(app_settings::js_truthy),
+                previous.as_ref(),
+            )
+            .map_err(|error| error.to_string())
+        }
     }
 
     /// `status`: the node's status, the LAN note and the loopback API's URL.
-    pub async fn status(&mut self) -> Result<Report, String> {
-        let Some(node) = self.node() else {
-            return Ok(self.report(Vec::new()).await);
-        };
-        let discovered = node
-            .discovered_sources()
-            .await
-            .map_err(|error| error.to_string())?;
-        Ok(self.report(discovered).await)
+    pub fn status(&self) -> impl Future<Output = Result<Report, String>> + Send + 'static {
+        let node = self.node();
+        let lan = self.lan_note.clone();
+        let api_url = self.api_url.clone();
+        let storage_dir = self.current_storage_dir.clone();
+        async move {
+            let (discovered_sources, status) = match node {
+                Some(node) => (
+                    Box::pin(node.discovered_sources())
+                        .await
+                        .map_err(|error| error.to_string())?,
+                    Box::pin(node.status()).await,
+                ),
+                None => (Vec::new(), idle_status()),
+            };
+            Ok(Report {
+                status,
+                lan,
+                api_url,
+                storage_dir,
+                discovered_sources,
+            })
+        }
     }
 
     /// `search`: every entry for `id`, or the catalog the query filters.
-    pub async fn search(&mut self, request: SearchRequest) -> Result<Vec<SearchEntry>, String> {
-        let node = self.current()?;
-        let options = crate::node::api::SearchOptions {
-            source: Some(request.source),
-            query: Some(request.query),
-            limit: Some(request.limit.unwrap_or_else(|| Number::from(0))),
-            offset: Some(request.offset.unwrap_or_else(|| Number::from(0))),
-        };
-        let entries = node
-            .search(request.id.as_deref(), options)
-            .await
-            .map_err(|error| error.to_string())?;
+    pub fn search(
+        &self,
+        request: SearchRequest,
+    ) -> impl Future<Output = Result<Vec<SearchEntry>, String>> + Send + 'static {
+        let node = self.current();
         let api_url = self.api_url.clone();
-        entries
-            .into_iter()
-            .map(|entry| with_download(entry, api_url.as_deref()))
-            .collect()
+        async move {
+            let node = node?;
+            let options = crate::node::api::SearchOptions {
+                source: Some(request.source),
+                query: Some(request.query),
+                limit: Some(request.limit.unwrap_or_else(|| Number::from(0))),
+                offset: Some(request.offset.unwrap_or_else(|| Number::from(0))),
+            };
+            let entries = Box::pin(node.search(request.id.as_deref(), options))
+                .await
+                .map_err(|error| error.to_string())?;
+            entries
+                .into_iter()
+                .map(|entry| with_download(entry, api_url.as_deref()))
+                .collect()
+        }
     }
 
     /// `searchGlobal`: rows carry `magnetUrl`; play one with `openUri`. The same query again
     /// within 10 s returns the answers that arrived since; after that it asks the relays again.
-    pub async fn search_global(
-        &mut self,
+    pub fn search_global(
+        &self,
         request: SearchGlobalRequest,
-    ) -> Result<Vec<Value>, String> {
-        let node = self.current()?;
-        let limit = crate::search::request_limit(request.limit.as_ref());
-        node.search_global(
-            request.query.as_deref().unwrap_or(""),
-            request.id.as_ref().filter(|id| !id.is_null()),
-            limit,
-        )
-        .await
+    ) -> impl Future<Output = Result<Vec<Value>, String>> + Send + 'static {
+        let node = self.current();
+        async move {
+            let node = node?;
+            let limit = crate::search::request_limit(request.limit.as_ref());
+            Box::pin(node.search_global(
+                request.query.as_deref().unwrap_or(""),
+                request.id.as_ref().filter(|id| !id.is_null()),
+                limit,
+            ))
+            .await
+        }
     }
 
     /// `focusSource`.
-    pub async fn focus_source(&mut self, request: KeyRequest) -> Result<OkResult, String> {
-        let node = self.current()?;
-        let ok = node
-            .focus_source(&request.key)
-            .await
-            .map_err(|error| error.to_string())?;
-        Ok(OkResult { ok })
+    pub fn focus_source(
+        &self,
+        request: KeyRequest,
+    ) -> impl Future<Output = Result<OkResult, String>> + Send + 'static {
+        let node = self.current();
+        async move {
+            let ok = Box::pin(node?.focus_source(&request.key))
+                .await
+                .map_err(|error| error.to_string())?;
+            Ok(OkResult { ok })
+        }
     }
 
     /// `setPlayerActive`: stop fetching blocks ahead while a film plays here.
-    pub async fn set_player_active(&mut self, request: ActiveRequest) -> Result<OkResult, String> {
-        let node = self.current()?;
-        Ok(node
-            .set_player_active(request.active.as_ref().is_some_and(app_settings::js_truthy))
-            .await)
+    pub fn set_player_active(
+        &self,
+        request: ActiveRequest,
+    ) -> impl Future<Output = Result<OkResult, String>> + Send + 'static {
+        let node = self.current();
+        let active = request.active.as_ref().is_some_and(app_settings::js_truthy);
+        async move { Ok(Box::pin(node?.set_player_active(active)).await) }
     }
 
     /// `warm`.
-    pub async fn warm(&mut self, request: KeyRequest) -> Result<OkResult, String> {
-        let node = self.current()?;
-        let entry = node
-            .find_entry(&request.key)
-            .await
-            .map_err(|error| error.to_string())?;
-        if let Some(entry) = &entry {
-            node.warm(entry).await.map_err(|error| error.to_string())?;
+    pub fn warm(
+        &self,
+        request: KeyRequest,
+    ) -> impl Future<Output = Result<OkResult, String>> + Send + 'static {
+        let node = self.current();
+        async move {
+            let node = node?;
+            let entry = Box::pin(node.find_entry(&request.key))
+                .await
+                .map_err(|error| error.to_string())?;
+            if let Some(entry) = &entry {
+                Box::pin(node.warm(entry))
+                    .await
+                    .map_err(|error| error.to_string())?;
+            }
+            Ok(OkResult {
+                ok: entry.is_some(),
+            })
         }
-        Ok(OkResult {
-            ok: entry.is_some(),
-        })
     }
 
     /// `addSource`.
-    pub async fn add_source(&mut self, spec: SourceSpec) -> Result<AddSourceReply, String> {
-        let node = self.current()?;
-        let source = node
-            .add_source(spec, true)
-            .await
-            .map_err(|error| error.to_string())?;
-        Ok(AddSourceReply {
-            source,
-            sources: node.list_sources().await,
-            discovered: node
-                .discovered_sources()
+    pub fn add_source(
+        &self,
+        spec: SourceSpec,
+    ) -> impl Future<Output = Result<AddSourceReply, String>> + Send + 'static {
+        let node = self.current();
+        async move {
+            let node = node?;
+            let source = Box::pin(node.add_source(spec, true))
                 .await
-                .map_err(|error| error.to_string())?,
-        })
+                .map_err(|error| error.to_string())?;
+            Ok(AddSourceReply {
+                source,
+                sources: Box::pin(node.list_sources()).await,
+                discovered: Box::pin(node.discovered_sources())
+                    .await
+                    .map_err(|error| error.to_string())?,
+            })
+        }
     }
 
     /// `removeSource`.
-    pub async fn remove_source(
-        &mut self,
+    pub fn remove_source(
+        &self,
         request: KeyRequest,
-    ) -> Result<RemoveSourceReply, String> {
-        let node = self.current()?;
-        let removed = node
-            .remove_source(&request.key)
-            .await
-            .map_err(|error| error.to_string())?;
-        Ok(RemoveSourceReply {
-            removed: removed.removed,
-            sources: node.list_sources().await,
-            discovered: node
-                .discovered_sources()
+    ) -> impl Future<Output = Result<RemoveSourceReply, String>> + Send + 'static {
+        let node = self.current();
+        async move {
+            let node = node?;
+            let removed = Box::pin(node.remove_source(&request.key))
                 .await
-                .map_err(|error| error.to_string())?,
-        })
+                .map_err(|error| error.to_string())?;
+            Ok(RemoveSourceReply {
+                removed: removed.removed,
+                sources: Box::pin(node.list_sources()).await,
+                discovered: Box::pin(node.discovered_sources())
+                    .await
+                    .map_err(|error| error.to_string())?,
+            })
+        }
     }
 
-    /// `remove`: deletes an entry from the catalog this device writes.
-    pub async fn remove_entry(&mut self, request: KeyRequest) -> Result<RemoveReply, String> {
-        let node = self.current()?;
-        node.remove(&request.key)
-            .await
-            .map_err(|error| error.to_string())?;
-        self.update();
-        Ok(RemoveReply {
-            removed: true,
-            key: Some(request.key).filter(|key| !key.is_empty()),
-        })
+    /// `remove`: the library's Delete (`removeEntries`) for one key, so the copy this device
+    /// staged or mirrored for the item goes with its announces. A device with no grant waits for
+    /// one with no limit (app #871).
+    pub fn remove_entry(
+        &self,
+        request: KeyRequest,
+    ) -> impl Future<Output = Result<RemoveReply, String>> + Send + 'static {
+        let node = self.current();
+        let api = lock(&self.shared.api).clone();
+        let outbox = self.outbox();
+        async move {
+            let node = node?;
+            let body = json!({ "key": request.key });
+            // Boxed: both removal futures are large, and inline they would grow the write's task.
+            let through_api = match api {
+                Some(api) => Box::pin(api.remove_entries(Arc::clone(&node), body.clone())).await,
+                None => None,
+            };
+            let res = match through_api {
+                Some(res) => res?,
+                None => Box::pin(crate::http::remove_entries(&*node, None, &body))
+                    .await
+                    .map_err(|error| error.to_string())?,
+            };
+            if res["removed"].as_array().is_none_or(Vec::is_empty) {
+                let reason = res["notRemoved"][0]["reason"]
+                    .as_str()
+                    .filter(|reason| !reason.is_empty())
+                    .unwrap_or("Remove failed");
+                return Err(reason.to_owned());
+            }
+            // `removeEntries` calls `notify` once an entry went.
+            outbox.update();
+            Ok(RemoveReply {
+                removed: true,
+                key: Some(request.key).filter(|key| !key.is_empty()),
+            })
+        }
     }
 
     /// `identity`. The 12-word recovery phrase is never revealed here.
-    pub async fn identity(&mut self, _request: IdentityRequest) -> Result<Identity, String> {
-        let node = self.current()?;
-        node.identity(false)
-            .await
-            .map_err(|error| error.to_string())
+    pub fn identity(
+        &self,
+        _request: IdentityRequest,
+    ) -> impl Future<Output = Result<Identity, String>> + Send + 'static {
+        let node = self.current();
+        async move {
+            Box::pin(node?.identity(false))
+                .await
+                .map_err(|error| error.to_string())
+        }
     }
 
     /// `ensureVault`: an identity with no vault on disk (a guest) gets one.
-    pub async fn ensure_vault(&mut self) -> Result<EnsuredVault, String> {
-        let node = self.current()?;
-        let res = node.ensure_vault().await.map_err(String::from)?;
-        self.update();
-        Ok(res)
+    pub fn ensure_vault(
+        &self,
+    ) -> impl Future<Output = Result<EnsuredVault, String>> + Send + 'static {
+        let node = self.current();
+        let outbox = self.outbox();
+        async move {
+            let res = Box::pin(node?.ensure_vault()).await.map_err(String::from)?;
+            outbox.update();
+            Ok(res)
+        }
     }
 
     /// `vaultStatus`.
-    pub async fn vault_status(&mut self) -> Result<VaultStatus, String> {
-        let node = self.current()?;
-        Ok(node.vault_status().await)
+    pub fn vault_status(
+        &self,
+    ) -> impl Future<Output = Result<VaultStatus, String>> + Send + 'static {
+        let node = self.current();
+        async move { Ok(Box::pin(node?.vault_status()).await) }
     }
 
     /// `vaultSetup`.
-    pub async fn vault_setup(&mut self, params: Value) -> Result<VaultSetupResult, String> {
-        let node = self.current()?;
-        let res = node.setup_vault(params).await?;
-        self.send(AppEvent::Vault {
-            vault: res.status.clone(),
-        });
-        self.update();
-        Ok(res)
+    pub fn vault_setup(
+        &self,
+        params: Value,
+    ) -> impl Future<Output = Result<VaultSetupResult, String>> + Send + 'static {
+        let node = self.current();
+        let outbox = self.outbox();
+        async move {
+            let res = Box::pin(node?.setup_vault(params)).await?;
+            outbox.send(AppEvent::Vault {
+                vault: res.status.clone(),
+            });
+            outbox.update();
+            Ok(res)
+        }
     }
 
     /// `vaultUnlock`.
-    pub async fn vault_unlock(&mut self, params: Value) -> Result<VaultUnlockResult, String> {
-        let node = self.current()?;
-        let res = node.unlock_vault(params).await?;
-        self.send(AppEvent::Vault {
-            vault: res.status.clone(),
-        });
-        self.update();
-        Ok(res)
+    pub fn vault_unlock(
+        &self,
+        params: Value,
+    ) -> impl Future<Output = Result<VaultUnlockResult, String>> + Send + 'static {
+        let node = self.current();
+        let outbox = self.outbox();
+        async move {
+            let res = Box::pin(node?.unlock_vault(params)).await?;
+            outbox.send(AppEvent::Vault {
+                vault: res.status.clone(),
+            });
+            outbox.update();
+            Ok(res)
+        }
     }
 
     /// `vaultLock`.
-    pub async fn vault_lock(&mut self) -> Result<VaultStatus, String> {
-        let node = self.current()?;
-        let vault = node.lock_vault().await;
-        self.send(AppEvent::Vault {
-            vault: vault.clone(),
-        });
-        self.update();
-        Ok(vault)
+    pub fn vault_lock(&self) -> impl Future<Output = Result<VaultStatus, String>> + Send + 'static {
+        let node = self.current();
+        let outbox = self.outbox();
+        async move {
+            let vault = Box::pin(node?.lock_vault()).await;
+            outbox.send(AppEvent::Vault {
+                vault: vault.clone(),
+            });
+            outbox.update();
+            Ok(vault)
+        }
     }
 
     /// `vaultAddSlot`.
-    pub async fn vault_add_slot(&mut self, params: Value) -> Result<PublicVaultSlot, String> {
-        let node = self.current()?;
-        let slot = node.add_vault_slot(params).await?;
-        let vault = node.vault_status().await;
-        self.send(AppEvent::Vault { vault });
-        self.update();
-        Ok(slot)
+    pub fn vault_add_slot(
+        &self,
+        params: Value,
+    ) -> impl Future<Output = Result<PublicVaultSlot, String>> + Send + 'static {
+        let node = self.current();
+        let outbox = self.outbox();
+        async move {
+            let node = node?;
+            let slot = Box::pin(node.add_vault_slot(params)).await?;
+            let vault = Box::pin(node.vault_status()).await;
+            outbox.send(AppEvent::Vault { vault });
+            outbox.update();
+            Ok(slot)
+        }
     }
 
     /// `vaultRemoveSlot`.
-    pub async fn vault_remove_slot(
-        &mut self,
+    pub fn vault_remove_slot(
+        &self,
         request: VaultRemoveSlotRequest,
-    ) -> Result<VaultRemoveSlotResult, String> {
-        let node = self.current()?;
+    ) -> impl Future<Output = Result<VaultRemoveSlotResult, String>> + Send + 'static {
+        let node = self.current();
+        let outbox = self.outbox();
         let force = request.force.as_ref().is_some_and(app_settings::js_truthy);
-        let res = node.remove_vault_slot(&request.id, force).await?;
-        let vault = node.vault_status().await;
-        self.send(AppEvent::Vault { vault });
-        self.update();
-        Ok(res)
+        async move {
+            let node = node?;
+            let res = Box::pin(node.remove_vault_slot(&request.id, force)).await?;
+            let vault = Box::pin(node.vault_status()).await;
+            outbox.send(AppEvent::Vault { vault });
+            outbox.update();
+            Ok(res)
+        }
     }
 
     /// `vaultSealPending`.
-    pub async fn vault_seal_pending(
-        &mut self,
+    pub fn vault_seal_pending(
+        &self,
         request: VaultSealPendingRequest,
-    ) -> Result<VaultSealPendingResult, String> {
-        let node = self.current()?;
-        node.seal_pending(request.record).await
+    ) -> impl Future<Output = Result<VaultSealPendingResult, String>> + Send + 'static {
+        let node = self.current();
+        async move { Box::pin(node?.seal_pending(request.record)).await }
     }
 
     /// `accountSyncStatus`.
-    pub async fn account_sync_status(&mut self) -> Result<AccountSyncStatus, String> {
-        let node = self.current()?;
-        Ok(node.account_sync_status().await)
+    pub fn account_sync_status(
+        &self,
+    ) -> impl Future<Output = Result<AccountSyncStatus, String>> + Send + 'static {
+        let node = self.current();
+        async move { Ok(Box::pin(node?.account_sync_status()).await) }
     }
 
     /// `accountState`.
-    pub async fn account_state(&mut self) -> Result<AccountState, String> {
-        let node = self.current()?;
-        node.account_state().await
+    pub fn account_state(
+        &self,
+    ) -> impl Future<Output = Result<AccountState, String>> + Send + 'static {
+        let node = self.current();
+        async move { Box::pin(node?.account_state()).await }
     }
 
     /// `accountPut`.
-    pub async fn account_put(
-        &mut self,
+    pub fn account_put(
+        &self,
         request: AccountPutRequest,
-    ) -> Result<AccountPutResult, String> {
-        let node = self.current()?;
-        let res = node.account_put(&request.key, request.value).await?;
-        self.send(AppEvent::Account);
-        Ok(res)
+    ) -> impl Future<Output = Result<AccountPutResult, String>> + Send + 'static {
+        let node = self.current();
+        let outbox = self.outbox();
+        async move {
+            let res = Box::pin(node?.account_put(&request.key, request.value)).await?;
+            outbox.send(AppEvent::Account);
+            Ok(res)
+        }
     }
 
     /// `accountDelete`.
-    pub async fn account_delete(
-        &mut self,
+    pub fn account_delete(
+        &self,
         request: AccountDeleteRequest,
-    ) -> Result<AccountDeleteResult, String> {
-        let node = self.current()?;
-        let res = node.account_delete(&request.key).await?;
-        self.send(AppEvent::Account);
-        Ok(res)
+    ) -> impl Future<Output = Result<AccountDeleteResult, String>> + Send + 'static {
+        let node = self.current();
+        let outbox = self.outbox();
+        async move {
+            let res = Box::pin(node?.account_delete(&request.key)).await?;
+            outbox.send(AppEvent::Account);
+            Ok(res)
+        }
     }
 
     /// `pairStart`.
-    pub async fn pair_start(&mut self, request: PairStartOptions) -> Result<PairStatus, String> {
-        let node = self.current()?;
-        node.pair_start(request).await.map_err(String::from)
+    pub fn pair_start(
+        &self,
+        request: PairStartOptions,
+    ) -> impl Future<Output = Result<PairStatus, String>> + Send + 'static {
+        let node = self.current();
+        async move {
+            Box::pin(node?.pair_start(request))
+                .await
+                .map_err(String::from)
+        }
     }
 
     /// `pairCancel`.
-    pub async fn pair_cancel(&mut self, request: PairCancelRequest) -> Result<PairStatus, String> {
-        let node = self.current()?;
-        let reason = request.reason.as_deref().unwrap_or("cancelled");
-        Ok(node.pair_cancel(reason).await)
+    pub fn pair_cancel(
+        &self,
+        request: PairCancelRequest,
+    ) -> impl Future<Output = Result<PairStatus, String>> + Send + 'static {
+        let node = self.current();
+        async move {
+            let reason = request.reason.as_deref().unwrap_or("cancelled");
+            Ok(Box::pin(node?.pair_cancel(reason)).await)
+        }
     }
 
     /// `pairStatus`.
-    pub async fn pair_status(&mut self) -> Result<PairStatus, String> {
-        let node = self.current()?;
-        Ok(node.pair_status().await)
+    pub fn pair_status(&self) -> impl Future<Output = Result<PairStatus, String>> + Send + 'static {
+        let node = self.current();
+        async move { Ok(Box::pin(node?.pair_status()).await) }
     }
 
     /// `pairApprove`.
-    pub async fn pair_approve(
-        &mut self,
+    pub fn pair_approve(
+        &self,
         request: PairRequestIdRequest,
-    ) -> Result<PairApproveResult, String> {
-        let node = self.current()?;
-        node.pair_approve(&request.request_id)
-            .await
-            .map_err(String::from)
+    ) -> impl Future<Output = Result<PairApproveResult, String>> + Send + 'static {
+        let node = self.current();
+        async move {
+            Box::pin(node?.pair_approve(&request.request_id))
+                .await
+                .map_err(String::from)
+        }
     }
 
     /// `pairDeny`.
-    pub async fn pair_deny(
-        &mut self,
+    pub fn pair_deny(
+        &self,
         request: PairRequestIdRequest,
-    ) -> Result<PairDenyResult, String> {
-        let node = self.current()?;
-        let reason = request.reason.as_deref().unwrap_or("denied");
-        node.pair_deny(&request.request_id, reason)
-            .await
-            .map_err(String::from)
+    ) -> impl Future<Output = Result<PairDenyResult, String>> + Send + 'static {
+        let node = self.current();
+        async move {
+            let reason = request.reason.as_deref().unwrap_or("denied");
+            Box::pin(node?.pair_deny(&request.request_id, reason))
+                .await
+                .map_err(String::from)
+        }
     }
 
-    /// `pairJoin`.
-    pub async fn pair_join(&mut self, request: PairJoinOptions) -> Result<PairJoinResult, String> {
-        let node = self.current()?;
-        node.pair_join(request).await
+    /// `pairJoin`: it looks for the inviter for up to `timeoutMs`, and then claims the device.
+    pub fn pair_join(
+        &self,
+        request: PairJoinOptions,
+    ) -> impl Future<Output = Result<PairJoinResult, String>> + Send + 'static {
+        let node = self.current();
+        async move { Box::pin(node?.pair_join(request)).await }
     }
 
     /// `pairAccept`: the phone read the TV's candidate QR.
-    pub async fn pair_accept(
-        &mut self,
+    pub fn pair_accept(
+        &self,
         request: PairAcceptOptions,
-    ) -> Result<PairAcceptResult, String> {
-        let node = self.current()?;
-        node.pair_accept(request).await.map_err(String::from)
+    ) -> impl Future<Output = Result<PairAcceptResult, String>> + Send + 'static {
+        let node = self.current();
+        async move {
+            Box::pin(node?.pair_accept(request))
+                .await
+                .map_err(String::from)
+        }
     }
 
     /// `migrateLocalLibrary`, with `defaultLegacyDirs(lastTrackersDir, lastDefaultFolder, legacyDirs)`.
-    pub async fn migrate_local_library(
-        &mut self,
+    /// Each copied entry is a channel write that waits for a grant with no limit on a device that
+    /// has none (app #871).
+    pub fn migrate_local_library(
+        &self,
         request: MigrateLocalLibraryRequest,
-    ) -> Result<MigrateResult, String> {
-        let node = self.current()?;
+    ) -> impl Future<Output = Result<MigrateResult, String>> + Send + 'static {
+        let node = self.current();
         let mut legacy_dirs = request.legacy_dirs;
         if let Some(trackers_dir) = self.last_trackers_dir.as_deref() {
             if let Some(folder) = self
@@ -2110,29 +2479,36 @@ where
                 legacy_dirs.push(app_settings::join(trackers_dir, folder));
             }
         }
-        let channel = node.status().await.channel;
-        if let Some(handoff) = lock(&self.shared.pending_guest_handoff).clone()
-            && !channel.is_empty()
-            && handoff.channel_key == channel
-        {
-            legacy_dirs.push(handoff.source_dir);
-        }
-        let res = node
-            .migrate_local_library(MigrateOptions {
+        let handoff = lock(&self.shared.pending_guest_handoff).clone();
+        let cleanup_ghosts = app_settings::js_truthy(&request.cleanup_ghosts);
+        let force = app_settings::js_truthy(&request.force);
+        let outbox = self.outbox();
+        async move {
+            let node = node?;
+            if let Some(handoff) = handoff {
+                let channel = node.status().await.channel;
+                if !channel.is_empty() && handoff.channel_key == channel {
+                    legacy_dirs.push(handoff.source_dir);
+                }
+            }
+            // Boxed, like each write here: the node's future is large, and inline it would grow
+            // the loop's frame that starts the write.
+            let res = Box::pin(node.migrate_local_library(MigrateOptions {
                 legacy_dirs,
-                cleanup_ghosts: app_settings::js_truthy(&request.cleanup_ghosts),
-                force: app_settings::js_truthy(&request.force),
-            })
+                cleanup_ghosts,
+                force,
+            }))
             .await?;
-        if res.migrated > 0 || !res.cleaned_sources.is_empty() {
-            self.update();
+            if res.migrated > 0 || !res.cleaned_sources.is_empty() {
+                outbox.update();
+            }
+            Ok(res)
         }
-        Ok(res)
     }
 
     /// `generateRecoveryPhrase`: generates a show-once 12/24-word recovery phrase without storing it.
-    pub async fn generate_recovery_phrase(
-        &mut self,
+    pub fn generate_recovery_phrase(
+        &self,
         request: GenerateRecoveryPhraseRequest,
     ) -> Result<RecoveryPhrase, String> {
         let (mnemonic, channel_key, account_key) =
@@ -2144,162 +2520,220 @@ where
         })
     }
 
-    /// `claimDevice`.
-    pub async fn claim_device(&mut self, request: ClaimDeviceRequest) -> Result<Claim, String> {
-        let node = self.current()?;
-        let res = if !request.master_seed.trim().is_empty() {
-            node.claim_with_seed(&request.master_seed, &request.alias)
-                .await
-                .map_err(|error| error.to_string())?
-        } else {
-            node.claim_with_mnemonic(&request.mnemonic, &request.alias)
-                .await
-                .map_err(|error| error.to_string())?
-        };
-        if !res.reopen_needed {
-            let _ = node.account_claim_device(&request.alias).await;
+    /// `claimDevice`: the claim of a device whose owner record no peer serves yet waits for it
+    /// with no limit.
+    pub fn claim_device(
+        &self,
+        request: ClaimDeviceRequest,
+    ) -> impl Future<Output = Result<Claim, String>> + Send + 'static {
+        let node = self.current();
+        let outbox = self.outbox();
+        async move {
+            let node = node?;
+            let res = if !request.master_seed.trim().is_empty() {
+                Box::pin(node.claim_with_seed(&request.master_seed, &request.alias))
+                    .await
+                    .map_err(|error| error.to_string())?
+            } else {
+                Box::pin(node.claim_with_mnemonic(&request.mnemonic, &request.alias))
+                    .await
+                    .map_err(|error| error.to_string())?
+            };
+            if !res.reopen_needed {
+                // `.catch(() => {})` in `node-methods.js`.
+                drop(Box::pin(node.account_claim_device(&request.alias)).await);
+            }
+            outbox.update();
+            Ok(res)
         }
-        self.update();
-        Ok(res)
     }
 
-    /// `revokeWriter`.
-    pub async fn revoke_writer(&mut self, request: RevokeWriterRequest) -> Result<Revoke, String> {
-        let node = self.current()?;
-        let revoke = node
-            .revoke_writer(
-                &request.writer,
-                request
-                    .purge_entries
-                    .as_ref()
-                    .is_some_and(app_settings::js_truthy),
-            )
-            .await
-            .map_err(|error| error.to_string())?;
-        self.update();
-        Ok(revoke)
+    /// `revokeWriter`, in the order of the node's writer changes taken here (see
+    /// [`crate::node::WriterOrder`]).
+    pub fn revoke_writer(
+        &self,
+        request: RevokeWriterRequest,
+    ) -> impl Future<Output = Result<Revoke, String>> + Send + 'static {
+        let node = self.current();
+        let mut turn = node.as_ref().map(|node| node.writer_turn()).ok();
+        let purge = request
+            .purge_entries
+            .as_ref()
+            .is_some_and(app_settings::js_truthy);
+        let outbox = self.outbox();
+        async move {
+            let node = node?;
+            if let Some(turn) = &mut turn {
+                turn.ready().await;
+            }
+            let revoked = Box::pin(node.revoke_writer(&request.writer, purge)).await;
+            drop(turn);
+            let revoked = revoked.map_err(|error| error.to_string())?;
+            outbox.update();
+            Ok(revoked)
+        }
     }
 
-    /// `renameWriter`.
-    pub async fn rename_writer(&mut self, request: RenameWriterRequest) -> Result<Rename, String> {
-        let node = self.current()?;
-        let renamed = node
-            .rename_writer(&request.writer, &request.name)
-            .await
-            .map_err(|error| error.to_string())?;
-        self.update();
-        Ok(renamed)
+    /// `renameWriter`. Like [`Self::revoke_writer`], in the order of the node's writer changes.
+    pub fn rename_writer(
+        &self,
+        request: RenameWriterRequest,
+    ) -> impl Future<Output = Result<Rename, String>> + Send + 'static {
+        let node = self.current();
+        let mut turn = node.as_ref().map(|node| node.writer_turn()).ok();
+        let outbox = self.outbox();
+        async move {
+            let node = node?;
+            if let Some(turn) = &mut turn {
+                turn.ready().await;
+            }
+            let renamed = Box::pin(node.rename_writer(&request.writer, &request.name)).await;
+            drop(turn);
+            let renamed = renamed.map_err(|error| error.to_string())?;
+            outbox.update();
+            Ok(renamed)
+        }
     }
 
-    /// `rotateEpoch`.
-    pub async fn rotate_epoch(&mut self) -> Result<Epoch, String> {
-        let node = self.current()?;
-        let epoch = node
-            .rotate_epoch()
-            .await
-            .map_err(|error| error.to_string())?;
-        self.update();
-        Ok(epoch)
+    /// `rotateEpoch`: on a device with no grant its channel write waits for one with no limit
+    /// (app #871).
+    pub fn rotate_epoch(&self) -> impl Future<Output = Result<Epoch, String>> + Send + 'static {
+        let node = self.current();
+        let outbox = self.outbox();
+        async move {
+            let epoch = Box::pin(node?.rotate_epoch())
+                .await
+                .map_err(|error| error.to_string())?;
+            outbox.update();
+            Ok(epoch)
+        }
     }
 
     /// `clearCache`: one entry's cache, or every entry's when no key is given.
-    pub async fn clear_cache(
-        &mut self,
+    pub fn clear_cache(
+        &self,
         request: ClearCacheRequest,
-    ) -> Result<CacheCleared, String> {
-        let node = self.current()?;
-        let mut cleared = node
-            .clear_cache(request.key.as_deref(), None)
-            .await
-            .map_err(|error| error.to_string())?;
-        if request.key.is_none() {
-            let api = lock(&self.shared.api).clone();
-            if let Some(api) = api {
-                let extra = api.clear_aux_cache().await;
+    ) -> impl Future<Output = Result<CacheCleared, String>> + Send + 'static {
+        let node = self.current();
+        let api = lock(&self.shared.api).clone();
+        let outbox = self.outbox();
+        async move {
+            let mut cleared = Box::pin(node?.clear_cache(request.key.as_deref(), None))
+                .await
+                .map_err(|error| error.to_string())?;
+            if request.key.is_none()
+                && let Some(api) = api
+            {
+                let extra = Box::pin(api.clear_aux_cache()).await;
                 cleared.reclaimed_bytes = cleared.reclaimed_bytes.saturating_add(extra);
             }
+            outbox.update();
+            Ok(cleared)
         }
-        self.update();
-        Ok(cleared)
     }
 
     /// `pin`: pins or unpins one entry in Tier 1 ("Saved on device").
-    pub async fn pin(&mut self, request: PinRequest) -> Result<PinResult, String> {
-        let node = self.current()?;
+    pub fn pin(
+        &self,
+        request: PinRequest,
+    ) -> impl Future<Output = Result<PinResult, String>> + Send + 'static {
+        let node = self.current();
         let on = request.on.as_ref().is_none_or(app_settings::js_truthy);
-        let res = node
-            .pin(&request.key, on)
-            .await
-            .map_err(|error| error.message)?;
-        self.update();
-        Ok(res)
+        let outbox = self.outbox();
+        async move {
+            let res = Box::pin(node?.pin(&request.key, on))
+                .await
+                .map_err(|error| error.message)?;
+            outbox.update();
+            Ok(res)
+        }
     }
 
     /// `pins`: lists all pinned entries with local progress.
-    pub async fn pins(&mut self) -> Result<Vec<PinEntry>, String> {
-        let node = self.current()?;
-        Ok(node.pins().await)
+    pub fn pins(&self) -> impl Future<Output = Result<Vec<PinEntry>, String>> + Send + 'static {
+        let node = self.current();
+        async move { Ok(Box::pin(node?.pins()).await) }
     }
 
     /// `storageBreakdown`: read-only inspection of Corestore, core buckets, and app storage folders.
-    pub async fn storage_breakdown(&mut self) -> Result<Value, String> {
-        let node = self.current()?;
+    pub fn storage_breakdown(
+        &self,
+    ) -> impl Future<Output = Result<Value, String>> + Send + 'static {
+        let node = self.current();
         let opts = StorageBreakdownOptions {
             trackers_dir: self.last_trackers_dir.clone(),
             cast_dir: self.cast_storage.clone(),
         };
-        Ok(node.storage_breakdown(opts).await)
+        async move { Ok(Box::pin(node?.storage_breakdown(opts)).await) }
     }
 
     /// `reclaimLegacyStorage`: copies owned media from legacy folders and deletes finished folders.
-    pub async fn reclaim_legacy_storage(
-        &mut self,
+    pub fn reclaim_legacy_storage(
+        &self,
         request: ReclaimLegacyStorageRequest,
-    ) -> Result<ReclaimLegacyStorageResult, String> {
-        let node = self.current()?;
-        let mut protect_dirs = Vec::new();
-        if let Some(cast_dir) = self.cast_storage.clone() {
-            protect_dirs.push(cast_dir);
-        }
-        let res = node
-            .reclaim_legacy_storage(request.legacy_dirs, protect_dirs)
+    ) -> impl Future<Output = Result<ReclaimLegacyStorageResult, String>> + Send + 'static {
+        let node = self.current();
+        let protect_dirs = self.cast_storage.clone().into_iter().collect::<Vec<_>>();
+        let api = lock(&self.shared.api).clone();
+        let outbox = self.outbox();
+        async move {
+            let res = Box::pin(node?.reclaim_legacy_storage(
+                request.legacy_dirs,
+                protect_dirs,
+                Some(Arc::new(move |dir| {
+                    api.as_ref()
+                        .is_some_and(|api| api.import_legacy_follows(dir))
+                })),
+            ))
             .await?;
-        if res.migrated > 0 || res.removed > 0 {
-            self.update();
+            if res.migrated > 0 || res.removed > 0 {
+                outbox.update();
+            }
+            Ok(res)
         }
-        Ok(res)
     }
 
     /// `stagedCopies`: inspects or deletes verified duplicate files in `<storage>/staging`.
-    pub async fn staged_copies(
-        &mut self,
+    pub fn staged_copies(
+        &self,
         request: StagedCopiesRequest,
-    ) -> Result<Option<StagedCopiesResult>, String> {
+    ) -> impl Future<Output = Result<Option<StagedCopiesResult>, String>> + Send + 'static {
         let drop = request
             .drop
             .as_ref()
             .is_some_and(|v| v.as_bool() == Some(true));
         let api = lock(&self.shared.api).clone();
-        let Some(api) = api else {
-            return Ok(None);
-        };
-        api.staged_copies(drop).await
+        async move {
+            match api {
+                Some(api) => Box::pin(api.staged_copies(drop)).await,
+                None => Ok(None),
+            }
+        }
     }
 
     /// `setCacheMax`: the playback cache ceiling, applied without reopening the node.
-    pub async fn set_cache_max(&mut self, request: SetCacheMaxRequest) -> Result<CacheMax, String> {
-        let node = self.current()?;
-        let cache_max_bytes = node
-            .set_cache_max_bytes(request.max_bytes.unwrap_or(0.0))
-            .await;
-        self.update();
-        Ok(CacheMax { cache_max_bytes })
+    pub fn set_cache_max(
+        &self,
+        request: SetCacheMaxRequest,
+    ) -> impl Future<Output = Result<CacheMax, String>> + Send + 'static {
+        let node = self.current();
+        let outbox = self.outbox();
+        async move {
+            let cache_max_bytes =
+                Box::pin(node?.set_cache_max_bytes(request.max_bytes.unwrap_or(0.0))).await;
+            outbox.update();
+            Ok(CacheMax { cache_max_bytes })
+        }
     }
 
-    /// `castStatus`.
-    pub async fn cast_status(&mut self) -> Result<CastStatus, String> {
-        let status = self.ensure_cast().await?.status();
-        serde_json::from_value(status).map_err(|error| error.to_string())
+    /// The cast controller a cast call uses, made in the loop: it is the app's own, and a sender's
+    /// call first turns LAN discovery on (`castOnLan`). The call itself then runs beside the loop.
+    pub(crate) async fn cast_for(&mut self, on_lan: bool) -> Result<Arc<dyn Cast>, String> {
+        if on_lan {
+            self.cast_on_lan().await
+        } else {
+            self.ensure_cast().await
+        }
     }
 
     /// `castOnLan`: a sender reaches a TV on the LAN first, so pairing, casting and attaching turn
@@ -2320,47 +2754,6 @@ where
         Ok(cast)
     }
 
-    /// `castPair`.
-    pub async fn cast_pair(&mut self, params: Value) -> Result<CastPairReply, String> {
-        let cast = self.cast_on_lan().await?;
-        let receiver = cast.pair_receiver(&params).await?;
-        let paired_id = receiver
-            .get("id")
-            .and_then(Value::as_str)
-            .filter(|id| !id.is_empty())
-            .unwrap_or("")
-            .to_owned();
-        let status = serde_json::from_value(cast.status()).map_err(|error| error.to_string())?;
-        Ok(CastPairReply { status, paired_id })
-    }
-
-    /// `castRemove`.
-    pub async fn cast_remove(&mut self, request: CastRemoveRequest) -> Result<CastStatus, String> {
-        let cast = self.ensure_cast().await?;
-        cast.remove_receiver(&request.id);
-        serde_json::from_value(cast.status()).map_err(|error| error.to_string())
-    }
-
-    /// `castPlay`.
-    pub async fn cast_play(&mut self, params: Value) -> Result<Value, String> {
-        self.cast_on_lan().await?.cast_play(&params).await
-    }
-
-    /// `castAttach`.
-    pub async fn cast_attach(&mut self, params: Value) -> Result<Value, String> {
-        self.cast_on_lan().await?.cast_attach(&params).await
-    }
-
-    /// `castControl`.
-    pub async fn cast_control(&mut self, params: Value) -> Result<Value, String> {
-        self.ensure_cast().await?.cast_control(&params).await
-    }
-
-    /// `castStop`.
-    pub async fn cast_stop(&mut self, params: Value) -> Result<Value, String> {
-        self.ensure_cast().await?.cast_stop(&params).await
-    }
-
     /// `receiverStart`: this device becomes the TV a sender pairs with.
     pub async fn receiver_start(&mut self, request: ReceiverStartRequest) -> Result<Value, String> {
         let next_peer = request
@@ -2371,7 +2764,7 @@ where
         let retire = match self.cast() {
             Some(cast) => {
                 moved_peer
-                    && self.node_owner == Some(Owner::Receiver)
+                    && self.node_owner() == Some(Owner::Receiver)
                     && cast
                         .status()
                         .get("receiverMode")
@@ -2416,69 +2809,140 @@ where
         Ok(info)
     }
 
-    /// `receiverReportState`: the TV's playback state, or the whole request when it has none.
-    pub async fn receiver_report_state(&mut self, params: Value) -> Result<Value, String> {
-        let cast = self.ensure_cast().await?;
-        let patch = match params
-            .get("state")
-            .filter(|state| app_settings::js_truthy(state))
-            .cloned()
-        {
-            Some(state) => state,
-            None => params,
-        };
-        Ok(cast
-            .report_local_receiver_state(&patch)
-            .await
-            .unwrap_or(Value::Null))
-    }
-
-    /// `openUri`: a channel, access, watch or receiver link.
-    pub async fn open_uri(&mut self, request: OpenUriRequest) -> Result<OpenUriReply, String> {
-        let parsed = protocol::parse_uri(&request.uri).map_err(|error| error.to_string())?;
-        if matches!(&parsed, ParsedUri::Receiver { .. }) {
-            let cast = self.ensure_cast().await?;
-            let receiver = cast
-                .pair_receiver(&json!({"uri": protocol::js_trim(&request.uri)}))
-                .await?;
-            return Ok(OpenUriReply::Receiver { receiver });
-        }
-        if self.node().is_none()
-            && let ParsedUri::Source { key, kind, alias } = parsed
-        {
-            return Ok(OpenUriReply::Source {
-                source: OpenedSource::Brief(FollowedSource {
-                    key,
-                    kind: kind.to_owned(),
-                    alias,
-                }),
-            });
-        }
-        let node = self.current()?;
-        let opened = node
-            .open_uri(&request.uri, false)
-            .await
-            .map_err(|error| error.to_string())?;
+    /// `openUri`: a channel, access or watch link. A receiver link pairs a TV instead, with the
+    /// app's cast controller ([`pair_receiver_link`]).
+    pub fn open_uri(
+        &self,
+        request: OpenUriRequest,
+    ) -> impl Future<Output = Result<OpenUriReply, String>> + Send + 'static {
+        let node = self.node();
         let api_url = self.api_url.clone();
-        Ok(match opened {
-            OpenUri::Source { source } => OpenUriReply::Source {
-                source: OpenedSource::Full(source),
-            },
-            OpenUri::Access {
-                channel,
-                epoch,
-                source,
-            } => OpenUriReply::Access {
-                channel,
-                epoch,
-                source,
-            },
-            OpenUri::Meta { source } => OpenUriReply::Meta { source },
-            OpenUri::Watch { entry } => OpenUriReply::Watch {
-                entry: Box::new(with_download(entry, api_url.as_deref())?),
-            },
-        })
+        async move {
+            let parsed = protocol::parse_uri(&request.uri).map_err(|error| error.to_string())?;
+            let Some(node) = node else {
+                let ParsedUri::Source { key, kind, alias } = parsed else {
+                    return Err("Not started".to_owned());
+                };
+                return Ok(OpenUriReply::Source {
+                    source: OpenedSource::Brief(FollowedSource {
+                        key,
+                        kind: kind.to_owned(),
+                        alias,
+                    }),
+                });
+            };
+            let opened = Box::pin(node.open_uri(&request.uri, false))
+                .await
+                .map_err(|error| error.to_string())?;
+            Ok(match opened {
+                OpenUri::Source { source } => OpenUriReply::Source {
+                    source: OpenedSource::Full(source),
+                },
+                OpenUri::Access {
+                    channel,
+                    epoch,
+                    source,
+                } => OpenUriReply::Access {
+                    channel,
+                    epoch,
+                    source,
+                },
+                OpenUri::Meta { source } => OpenUriReply::Meta { source },
+                OpenUri::Watch { entry } => OpenUriReply::Watch {
+                    entry: Box::new(with_download(entry, api_url.as_deref())?),
+                },
+            })
+        }
     }
+}
+
+/// `castStatus`.
+pub async fn cast_status(cast: Arc<dyn Cast>) -> Result<CastStatus, String> {
+    serde_json::from_value(cast.status()).map_err(|error| error.to_string())
+}
+
+/// `castPair`.
+pub async fn cast_pair(cast: Arc<dyn Cast>, params: Value) -> Result<CastPairReply, String> {
+    let receiver = cast.pair_receiver(&params).await?;
+    let paired_id = receiver
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .unwrap_or("")
+        .to_owned();
+    let status = serde_json::from_value(cast.status()).map_err(|error| error.to_string())?;
+    Ok(CastPairReply { status, paired_id })
+}
+
+/// `castRemove`.
+pub async fn cast_remove(
+    cast: Arc<dyn Cast>,
+    request: CastRemoveRequest,
+) -> Result<CastStatus, String> {
+    cast.remove_receiver(&request.id);
+    serde_json::from_value(cast.status()).map_err(|error| error.to_string())
+}
+
+/// `castPlay`.
+pub async fn cast_play(cast: Arc<dyn Cast>, params: Value) -> Result<Value, String> {
+    cast.cast_play(&params).await
+}
+
+/// `castAttach`.
+pub async fn cast_attach(cast: Arc<dyn Cast>, params: Value) -> Result<Value, String> {
+    cast.cast_attach(&params).await
+}
+
+/// `castControl`.
+pub async fn cast_control(cast: Arc<dyn Cast>, params: Value) -> Result<Value, String> {
+    cast.cast_control(&params).await
+}
+
+/// `castStop`.
+pub async fn cast_stop(cast: Arc<dyn Cast>, params: Value) -> Result<Value, String> {
+    cast.cast_stop(&params).await
+}
+
+/// `receiverReportState`: the TV's playback state, or the whole request when it has none.
+pub async fn receiver_report_state(cast: Arc<dyn Cast>, params: Value) -> Result<Value, String> {
+    let patch = match params
+        .get("state")
+        .filter(|state| app_settings::js_truthy(state))
+        .cloned()
+    {
+        Some(state) => state,
+        None => params,
+    };
+    Ok(cast
+        .report_local_receiver_state(&patch)
+        .await
+        .unwrap_or(Value::Null))
+}
+
+/// `openUri` for a receiver link: the sender pairs the TV it names.
+pub async fn pair_receiver_link(
+    cast: Arc<dyn Cast>,
+    request: OpenUriRequest,
+) -> Result<OpenUriReply, String> {
+    let receiver = cast
+        .pair_receiver(&json!({"uri": protocol::js_trim(&request.uri)}))
+        .await?;
+    Ok(OpenUriReply::Receiver { receiver })
+}
+
+/// `api.syncExternalStorage`, with its error kept for [`App::last_external_migration_error`].
+async fn sync_external_storage<N: Node, A: ApiServer<N>>(
+    shared: &Shared<N, A>,
+    api: &A,
+    config_storage: Option<std::path::PathBuf>,
+    legacy_dirs: Vec<std::path::PathBuf>,
+) -> Result<bool, String> {
+    let synced = api.sync_external_storage(config_storage, legacy_dirs).await;
+    if let Err(error) = &synced {
+        eprintln!("external store legacy recovery failed: {error}");
+    }
+    *lock(&shared.external_migration_error) = synced.as_ref().err().cloned();
+    synced
 }
 
 fn options_clone<N: Node>(options: &CastOptions<N>) -> CastOptions<N> {
@@ -2663,6 +3127,8 @@ enum Command {
 /// A [`NativeApp`] on its own thread, called and subscribed to by typed messages.
 pub struct AppHost {
     commands: UnboundedSender<Command>,
+    /// The shutdown starts the node's close beside the loop, which a call may still hold.
+    closer: NodeCloser<crate::node::core::CoreNode, crate::adapters::LoopbackApi>,
     suspension: Suspension,
     subscribers: Arc<Mutex<Vec<Subscriber>>>,
     thread: Mutex<Option<JoinHandle<()>>>,
@@ -2693,10 +3159,7 @@ impl AppHost {
             .spawn(move || {
                 let _done = SignalOnDrop::new(done_tx);
                 let runtime = match crate::backend::runtime() {
-                    Ok(runtime) => {
-                        let _ = ready.send(Ok(()));
-                        runtime
-                    }
+                    Ok(runtime) => runtime,
                     Err(error) => {
                         let _ = ready.send(Err(error.to_string()));
                         return;
@@ -2717,6 +3180,10 @@ impl AppHost {
                         changes,
                         parker,
                     );
+                    // `spawn` returned when nobody waits for this answer: there is no host.
+                    if ready.send(Ok(app.node_closer())).is_err() {
+                        return;
+                    }
                     let _ = app
                         .init(InitRequest {
                             cast_storage,
@@ -2751,12 +3218,13 @@ impl AppHost {
                 });
             })
             .map_err(|error| error.to_string())?;
-        started
+        let closer = started
             .recv()
             .map_err(|error| error.to_string())?
             .map_err(|error: String| error)?;
         Ok(Self {
             commands,
+            closer,
             suspension,
             subscribers,
             thread: Mutex::new(Some(thread)),
@@ -2815,6 +3283,7 @@ impl AppHost {
     pub fn shutdown(&self) {
         let deadline = std::time::Instant::now() + SHUTDOWN_TIMEOUT;
         self.suspension.release_with_timeout(SHUTDOWN_TIMEOUT);
+        self.closer.begin();
         let _ = self.commands.send(Command::Shutdown);
         if let Some(handle) = lock(&self.thread).take() {
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
@@ -2866,6 +3335,32 @@ mod memory_budget_tests {
     }
 }
 
+/// app #827: `teardownMs = Math.max(1_000, grace - 1_000)` leaves the app a second inside the
+/// host's grace to report a stalled close and flush the diagnostics log.
+#[cfg(test)]
+mod teardown_tests {
+    use std::time::Duration;
+
+    use super::{SHUTDOWN_TIMEOUT, TEARDOWN_TIMEOUT, teardown_budget};
+
+    #[test]
+    fn teardown_ends_a_second_inside_the_host_grace() {
+        assert_eq!(
+            teardown_budget(Duration::from_secs(5)),
+            Duration::from_secs(4)
+        );
+        assert_eq!(
+            teardown_budget(Duration::from_secs(15)),
+            Duration::from_secs(14)
+        );
+        assert_eq!(
+            teardown_budget(Duration::from_millis(1_500)),
+            Duration::from_secs(1)
+        );
+        assert_eq!(TEARDOWN_TIMEOUT, SHUTDOWN_TIMEOUT - Duration::from_secs(1));
+    }
+}
+
 /// `suspend()`/`resume()` in `src/index.js` through the host's handle, with a real node.
 #[cfg(test)]
 mod suspend_tests {
@@ -2878,8 +3373,11 @@ mod suspend_tests {
     use crate::node::api::{SearchOptions, StoreSuspension};
     use crate::node::core::{CoreNode, create_node};
 
-    const LONG: Duration = Duration::from_secs(20);
-    /// How long an access must stay unanswered to count as waiting for the resume.
+    /// Bounds a wait that only guards against a hang: a slow runner can take many seconds for a
+    /// start or a store open, and a hung call never answers.
+    const LONG: Duration = Duration::from_secs(60);
+    /// How long an access must stay unanswered to count as waiting for the resume. A slow runner
+    /// can only make this check miss a bug, never fail one that waits.
     const BLOCKED: Duration = Duration::from_millis(300);
 
     type Task<T> = Box<
@@ -3121,6 +3619,9 @@ mod suspend_tests {
         let node = open(&host, dir.path());
         host.suspend(200);
         host.resume();
+        // Both steps reach the loop before the call below: the suspension thread hands them on in
+        // its own time.
+        host.suspension.settle();
         thread::sleep(Duration::from_millis(500));
         let state = done(&call(
             &host,
@@ -3338,6 +3839,79 @@ mod suspend_tests {
         host.shutdown();
     }
 
+    /// `close_worker` aborts and awaits every forwarder before it returns, so the old generation is
+    /// quiescent at the restart boundary: its `CoreNode` is already released, not just eventually.
+    #[test]
+    fn close_worker_joins_the_forwarders_before_it_returns() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let host = Arc::new(AppHost::spawn(None).expect("spawn host"));
+        let node = open(&host, dir.path());
+        let weak = Arc::downgrade(&node);
+        drop(node);
+
+        done(&call(
+            &host,
+            Box::new(move |app| {
+                Box::pin(async move {
+                    app.close_worker().await;
+                    Ok(())
+                })
+            }),
+        ))
+        .expect("close_worker call");
+
+        assert!(
+            weak.upgrade().is_none(),
+            "the old node must be fully released when close_worker returns"
+        );
+        host.shutdown();
+    }
+
+    #[test]
+    fn close_waits_for_an_event_already_in_a_forwarder_poll() {
+        let host = Arc::new(AppHost::spawn(None).expect("host"));
+        let (entered, running) = std_mpsc::channel();
+        let (release, resume) = std_mpsc::channel();
+        let (sent, event) = std_mpsc::channel();
+        done(&call(
+            &host,
+            Box::new(move |app| {
+                Box::pin(async move {
+                    let events = app.events.clone();
+                    app.node_tasks.push(tokio::spawn(async move {
+                        // Model the synchronous section between receiving and forwarding a pair event.
+                        entered.send(()).expect("enter poll");
+                        resume.recv_timeout(LONG).expect("release poll");
+                        events.send(AppEvent::Account).expect("forward event");
+                        sent.send(()).expect("sent");
+                    }));
+                    Ok(())
+                })
+            }),
+        ))
+        .expect("attach");
+        done(&running);
+        let (starting, started) = std_mpsc::channel();
+        let closed = call(
+            &host,
+            Box::new(move |app| {
+                Box::pin(async move {
+                    starting.send(()).expect("start close");
+                    app.close_worker().await;
+                    Ok(())
+                })
+            }),
+        );
+        done(&started);
+        assert!(blocked(&closed), "close retired a running forwarder");
+        release.send(()).expect("release");
+        done(&closed).expect("close");
+        event
+            .try_recv()
+            .expect("old event must finish before close returns");
+        host.shutdown();
+    }
+
     /// A shutdown right behind a suspend returns whether the park lands before the release or
     /// after it, and keeps what was written.
     #[test]
@@ -3350,6 +3924,138 @@ mod suspend_tests {
         let closing = host.clone();
         done(&on_thread(move || closing.shutdown()));
         assert_eq!(titles_after_reopen(dir.path()), ["imdb:tt0000001"]);
+    }
+
+    /// A vault unlock that reaches the loop after the host's suspend (an HRPC call racing it)
+    /// is refused: the vault the suspend locked stays locked until the host resumes.
+    #[test]
+    fn a_vault_unlock_after_a_suspend_leaves_the_vault_locked() {
+        fn unlock(host: &Arc<AppHost>) -> (Result<(), String>, bool) {
+            done(&call(
+                host,
+                Box::new(|app| {
+                    Box::pin(async move {
+                        let unlocked = app
+                            .vault_unlock(json!({ "passphrase": "suspend-pass" }))
+                            .await
+                            .map(|_| ());
+                        Ok((unlocked, app.vault_status().await?.locked))
+                    })
+                }),
+            ))
+            .expect("vault calls")
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cast_dir = dir.path().join("cast");
+        std::fs::create_dir_all(&cast_dir).expect("create cast dir");
+        let node_dir = dir.path().join("node").display().to_string();
+        let host = Arc::new(AppHost::spawn(Some(cast_dir.display().to_string())).expect("spawn"));
+        done(&call(
+            &host,
+            Box::new(move |app| {
+                Box::pin(async move {
+                    app.start(StartRequest {
+                        storage_dir: Some(node_dir),
+                        settings: json!({ "lanDiscovery": false, "bootstrap": ["127.0.0.1:9"] }),
+                        ..StartRequest::default()
+                    })
+                    .await?;
+                    app.vault_setup(json!({
+                        "slotKind": "passphrase",
+                        "slotLabel": "Test",
+                        "passphrase": "suspend-pass",
+                        "iterations": 10_000,
+                    }))
+                    .await?;
+                    Ok(())
+                })
+            }),
+        ))
+        .expect("start with a vault");
+
+        host.suspend(5_000);
+        until(&host, |app| app.suspending.is_some());
+        let (unlocked, locked) = unlock(&host);
+        assert_eq!(unlocked, Err(crate::node::VAULT_KEYS_HELD.to_owned()));
+        assert!(locked, "the vault stays locked while the app is suspended");
+
+        host.resume();
+        until(&host, |app| app.suspending.is_none() && !app.is_suspended());
+        let (unlocked, locked) = unlock(&host);
+        assert_eq!(unlocked, Ok(()));
+        assert!(!locked, "the vault unlocks after the resume");
+        host.shutdown();
+    }
+
+    /// A `start` with the vault's key while the app is in the background opens the node locked;
+    /// the same key unlocks it once the app resumes.
+    #[test]
+    fn a_start_with_a_vault_key_after_a_suspend_leaves_the_vault_locked() {
+        /// Starts on `node_dir` and answers whether the vault is locked.
+        fn start(host: &Arc<AppHost>, node_dir: &str, vault_key: Option<String>) -> bool {
+            let node_dir = node_dir.to_owned();
+            done(&call(
+                host,
+                Box::new(move |app| {
+                    Box::pin(async move {
+                        app.start(StartRequest {
+                            storage_dir: Some(node_dir),
+                            settings: json!({ "lanDiscovery": false, "bootstrap": ["127.0.0.1:9"] }),
+                            vault_key,
+                            ..StartRequest::default()
+                        })
+                        .await?;
+                        Ok(app.vault_status().await?.locked)
+                    })
+                }),
+            ))
+            .expect("start")
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cast_dir = dir.path().join("cast");
+        std::fs::create_dir_all(&cast_dir).expect("create cast dir");
+        let node_dir = dir.path().join("node").display().to_string();
+        let host = Arc::new(AppHost::spawn(Some(cast_dir.display().to_string())).expect("spawn"));
+        start(&host, &node_dir, None);
+        let key = done(&call(
+            &host,
+            Box::new(|app| {
+                Box::pin(async move {
+                    app.vault_setup(json!({
+                        "slotKind": "passphrase",
+                        "slotLabel": "Test",
+                        "passphrase": "suspend-pass",
+                        "iterations": 10_000,
+                    }))
+                    .await?;
+                    let key = app
+                        .current()?
+                        .reopen_vault_key()
+                        .await
+                        .ok_or("an unlocked vault has a key")?;
+                    app.vault_lock().await?;
+                    Ok(key)
+                })
+            }),
+        ))
+        .expect("a vault key");
+
+        host.suspend(5_000);
+        until(&host, |app| app.suspending.is_some());
+        assert!(
+            start(&host, &node_dir, Some(key.clone())),
+            "a start in the background unlocked the vault"
+        );
+
+        host.resume();
+        until(&host, |app| app.suspending.is_none() && !app.is_suspended());
+        assert!(
+            !start(&host, &node_dir, Some(key)),
+            "the key unlocks the vault after the resume"
+        );
+        host.shutdown();
     }
 
     /// A shutdown called from the loop thread does not join itself; the loop stops after it.
@@ -3456,7 +4162,7 @@ mod suspend_tests {
         let addr = api_url.trim_start_matches("http://");
         let mut stream = std::net::TcpStream::connect(addr).expect("loopback api must listen");
         stream
-            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .set_read_timeout(Some(LONG))
             .expect("set read timeout");
         write!(
             stream,
@@ -3480,10 +4186,10 @@ mod suspend_tests {
         let addr = api_url.trim_start_matches("http://");
         let mut stream = std::net::TcpStream::connect(addr).expect("loopback api must listen");
         stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
+            .set_read_timeout(Some(LONG))
             .expect("set read timeout");
         stream
-            .set_write_timeout(Some(Duration::from_secs(5)))
+            .set_write_timeout(Some(LONG))
             .expect("set write timeout");
         if let Some(payload) = body {
             write!(
@@ -3685,7 +4391,7 @@ mod suspend_tests {
                         })
                         .await
                         .expect_err("expected migration write failure");
-                    let recorded_err = app.last_external_migration_error().map(str::to_owned);
+                    let recorded_err = app.last_external_migration_error();
                     let node = app
                         .node()
                         .ok_or("node must remain live after failed write")?;
@@ -4124,6 +4830,36 @@ mod suspend_tests {
         host.shutdown();
     }
 
+    /// A folder the last automatic run marked is not migrated again once its marker is gone,
+    /// as when the folder is being deleted: the rerun reopened the half-deleted store, the
+    /// delete failed with `ENOTEMPTY`, and files stayed behind. A folder no run marked still is.
+    #[test]
+    fn a_folder_the_last_run_marked_is_not_migrated_again_after_its_marker_goes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let legacy = dir.path().join("guest-receiver");
+        std::fs::create_dir_all(legacy.join("corestore")).expect("create legacy corestore");
+        let primary = "ab".repeat(32);
+        let auto_dirs = vec![legacy.display().to_string()];
+
+        assert!(
+            auto_migrate_pending(&primary, &auto_dirs, &[]),
+            "an unmarked legacy store still needs a run"
+        );
+        assert!(
+            !auto_migrate_pending(&primary, &auto_dirs, &auto_dirs),
+            "the folder the last run marked is done although its marker is gone"
+        );
+        std::fs::write(
+            legacy.join(format!(".migrated-to-{}", &primary[..16])),
+            b"{}",
+        )
+        .expect("write marker");
+        assert!(
+            !auto_migrate_pending(&primary, &auto_dirs, &[]),
+            "a marked folder is done"
+        );
+    }
+
     /// `skipAutoMigrate: true` suppresses background migration scheduling after a guest QR
     /// handoff (while preserving the handoff for explicit migration), whereas
     /// `skipAutoMigrate: false` still schedules it.
@@ -4297,20 +5033,192 @@ mod suspend_tests {
         host.shutdown();
     }
 
+    /// `worker.js` runs only `init`, `start` and `receiverStart` inside `serial`. The loop runs
+    /// those to their end, and `vaultSetup` and `vaultUnlock`, which a later suspend refuses
+    /// (`lifecycle::VAULT_KEYS`). It only starts every other call of `worker.js` and
+    /// `node-methods.js` (and the host's `registerExternalLegacyDirs`), which runs beside it: a
+    /// write from a device with no grant waits for one with no limit (app #871), a pairing join
+    /// for its inviter, a reclaim for the migration it joins.
+    #[test]
+    fn only_the_serial_and_vault_key_calls_run_in_the_loop() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let host = Arc::new(AppHost::spawn(Some(dir.path().display().to_string())).expect("spawn"));
+        let in_loop = done(&call(
+            &host,
+            Box::new(move |app| {
+                Box::pin(async move {
+                    let mut in_loop = Vec::new();
+                    for method in [
+                        "init",
+                        "start",
+                        "normalizeSettings",
+                        "diagnostics",
+                        "status",
+                        "openUri",
+                        "receiverStart",
+                        "registerExternalLegacyDirs",
+                        "search",
+                        "searchGlobal",
+                        "focusSource",
+                        "stagedCopies",
+                        "setPlayerActive",
+                        "warm",
+                        "addSource",
+                        "removeSource",
+                        "remove",
+                        "identity",
+                        "ensureVault",
+                        "vaultStatus",
+                        "vaultSetup",
+                        "vaultUnlock",
+                        "vaultLock",
+                        "vaultAddSlot",
+                        "vaultRemoveSlot",
+                        "vaultSealPending",
+                        "accountSyncStatus",
+                        "accountState",
+                        "accountGet",
+                        "accountMergePlan",
+                        "accountPut",
+                        "accountDelete",
+                        "pairStart",
+                        "pairCancel",
+                        "pairStatus",
+                        "pairApprove",
+                        "pairDeny",
+                        "pairJoin",
+                        "pairAccept",
+                        "generateRecoveryPhrase",
+                        "claimDevice",
+                        "migrateLocalLibrary",
+                        "reclaimLegacyStorage",
+                        "renameWriter",
+                        "revokeWriter",
+                        "rotateEpoch",
+                        "clearCache",
+                        "pin",
+                        "pins",
+                        "storageBreakdown",
+                        "setCacheMax",
+                        "castStatus",
+                        "castPair",
+                        "castRemove",
+                        "castPlay",
+                        "castAttach",
+                        "castControl",
+                        "castStop",
+                        "receiverReportState",
+                    ] {
+                        // Params no method decodes: a call the loop runs fails there at once, and
+                        // a call it starts is dropped unpolled.
+                        let reply = crate::lifecycle::begin(app, method, json!(5)).await;
+                        if matches!(reply, crate::lifecycle::Reply::Ready(_)) {
+                            in_loop.push(method);
+                        }
+                    }
+                    Ok(in_loop)
+                })
+            }),
+        ))
+        .expect("the calls begin");
+        assert_eq!(
+            in_loop,
+            [
+                "init",
+                "start",
+                "receiverStart",
+                "vaultSetup",
+                "vaultUnlock"
+            ]
+        );
+        host.shutdown();
+    }
+
+    /// `renameWriter` reads a writer's role and grants it again. It starts once a `revokeWriter`
+    /// of the same writer requested before it ended, so its grant never lands after the revoke
+    /// and admits the writer back.
+    #[test]
+    fn a_rename_waits_for_the_revoke_requested_before_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cast_dir = dir.path().join("cast");
+        std::fs::create_dir_all(&cast_dir).expect("create cast dir");
+        let node_dir = dir.path().join("node").display().to_string();
+        let host = Arc::new(AppHost::spawn(Some(cast_dir.display().to_string())).expect("spawn"));
+        let (early, renamed, admitted) = done(&call(
+            &host,
+            Box::new(move |app| {
+                Box::pin(async move {
+                    app.start(StartRequest {
+                        storage_dir: Some(node_dir),
+                        settings: json!({ "lanDiscovery": false, "bootstrap": ["127.0.0.1:9"] }),
+                        ..StartRequest::default()
+                    })
+                    .await?;
+                    let node = app.current()?;
+                    let writer = "12".repeat(32);
+                    node.grant_writer(&writer, "writer", "Phone")
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    let crate::lifecycle::Reply::Pending(revoke) =
+                        crate::lifecycle::begin(app, "revokeWriter", json!({ "writer": writer }))
+                            .await
+                    else {
+                        return Err("revokeWriter ran in the loop".to_owned());
+                    };
+                    let crate::lifecycle::Reply::Pending(mut rename) = crate::lifecycle::begin(
+                        app,
+                        "renameWriter",
+                        json!({ "writer": writer, "name": "TV" }),
+                    )
+                    .await
+                    else {
+                        return Err("renameWriter ran in the loop".to_owned());
+                    };
+                    let early = tokio::time::timeout(Duration::from_secs(3), &mut rename)
+                        .await
+                        .ok();
+                    if early.is_some() {
+                        // The revoke may now wait for a removal the rename's grant undid.
+                        return Ok((early, Ok(Value::Null), true));
+                    }
+                    revoke.await?;
+                    let renamed = rename.await;
+                    let admitted = node
+                        .identity(false)
+                        .await
+                        .map_err(|error| error.to_string())?
+                        .writers
+                        .iter()
+                        .any(|listed| listed.key == writer);
+                    Ok((early, renamed, admitted))
+                })
+            }),
+        ))
+        .expect("the writer changes");
+        assert!(
+            early.is_none(),
+            "the rename ran before the revoke requested ahead of it: {early:?}"
+        );
+        assert!(
+            renamed.is_err(),
+            "the rename found the revoked writer: {renamed:?}"
+        );
+        assert!(!admitted, "the revoked writer was admitted back");
+        host.shutdown();
+    }
+
     #[test]
     fn join_with_timeout_joins_fast_thread_and_detaches_stalled_thread() {
         let (tx, rx) = std_mpsc::sync_channel(1);
         let fast = thread::spawn(move || {
             let _done = SignalOnDrop::new(tx);
         });
-        let start = std::time::Instant::now();
-        join_with_timeout(
+        assert!(join_with_timeout(
             fast,
             Some(rx),
             std::time::Duration::from_secs(2),
             "test-fast",
-        );
-        assert!(start.elapsed() < std::time::Duration::from_secs(1));
+        ));
 
         let (tx, rx) = std_mpsc::sync_channel(1);
         let (release_tx, release_rx) = std_mpsc::sync_channel::<()>(1);
@@ -4320,16 +5228,15 @@ mod suspend_tests {
                 .recv_timeout(std::time::Duration::from_secs(5))
                 .is_ok();
         });
-        let start = std::time::Instant::now();
-        join_with_timeout(
-            stalled,
-            Some(rx),
-            std::time::Duration::from_millis(50),
-            "test-stalled",
-        );
+        // The thread waits 5 s for its release: a join that ignored the timeout would join it.
         assert!(
-            start.elapsed() < std::time::Duration::from_secs(1),
-            "timed join must return promptly when thread stalls"
+            !join_with_timeout(
+                stalled,
+                Some(rx),
+                std::time::Duration::from_millis(50),
+                "test-stalled",
+            ),
+            "timed join must give up on a stalled thread"
         );
         let _sent = release_tx.send(()).is_ok();
     }

@@ -85,10 +85,53 @@ it, subscribes, and sends `load` (20 s) or `status` (10 s). The session records 
 (`Receiver connection closed`); the retry keeps the attempt its first try started with, so a newer
 cast, attach or stop issued meanwhile wins and the retry refuses to install its connection.
 `connectReceiver` itself opens one connection and one channel on it: a connection that is already
-gone is reported, not redialed. A `stop` resets the receiver's state as `updateState(idleCastState())`
-does, spreading the idle fields over the old state (the player's `videoDecoder` and
-`droppedFrames` survive it). When the channel closes under the active session, the controller
-re-attaches to the TV on the link that is left.
+gone is reported, not redialed. As the app's `withReceiver` (app #919), each channel joins the
+receiver's peer under an owner of its own (`cast:<n>`), so a pairing or a newer cast never leaves
+the join of a live session to the same TV. The channel and its join live in one value
+(`ReceiverLink`) that closes the channel and leaves the peer when dropped: an open that fails,
+times out, is replaced by a newer cast or a stop, or is closed with the controller drops it; only
+the session `claim` makes active keeps it, until a stop, a newer session or its channel's close
+takes it out. As the app's `stillCurrent` (app #919 `1bec41660`), an open checks that its attempt
+is still current after each wait (the dial and the channel open, the subscribe, the command), so a
+stop or a newer cast during any of them sends the TV no load or status command; `claim` checks and
+installs the session under the same lock used to retire it. Play records intent before resolving
+or warming a film. Starting a relay listener does not publish the route: the controller checks
+intent and switches or clears the route together. Stop retires the session before awaiting
+the TV, so its reply cannot clear a later stream.
+
+App #919 `9bb058abb` (2026-12-19): the worker records Play and Stop before LAN setup. A Stop
+queued during setup prevents dispatch (`tests/ipc.rs`). The cast test holds a film in warm,
+starts a replacement with and without an intervening Stop, then fetches the replacement's bytes
+through its relay after the film resumes (`tests/cast_peer_release.rs`).
+
+A `stop` resets the receiver's state as
+`updateState(idleCastState())` does, spreading the idle fields over the old state (the player's
+`videoDecoder` and `droppedFrames` survive it). When the channel closes under the active session,
+the controller leaves that session's join and re-attaches to the TV on the link that is left.
+Recovery keeps the dropped session's attempt. It can finish while the next film is being
+looked up or warmed, but a Stop or replacement opening a new channel cancels it. A new Play
+prevents an older Play from sending Load. Once the TV has received Load, a pending lookup
+cannot take its controls or relay away (app #919 `863c72577`). `tests/cast_peer_release.rs`
+covers both completion orders for lookup and recovery or Load reply, including a failed
+lookup, replacement and Stop.
+App #919 `f1b0e799d`: when a successful reply and close arrive together, the controller
+asks for status once on a fresh channel instead of installing dead controls or replaying
+Load. Both forms of playback Stop reach the TV on the channel that sent Load even when
+its reply is outstanding. Detach and controller close leave the TV playing. The tests
+batch the reply and close over Protomux and inspect the real receiver's playback state.
+App #919 `70af0c6a1`: a queued Stop still needs the channel when the worker dispatches
+it. A Load accepted before dispatch can claim the remote. A same-TV Play waiting to
+open does not erase the prior Load's Stop target. After a reply plus close, Stop uses
+the recovery channel before Subscribe or while it is outstanding, with one Stop-only
+dial if acquisition failed. The entire recovery Stop has ten seconds, and a newer
+session prevents late delivery. Unlike the app's synchronous holder join, a native
+reconnect can overlap cleanup: each holder has its own owner and leaves a late join.
+During either Stop, losing the link releases the old stream without reconnecting. A TV that
+refuses a control Stop on a live link stays connected and can recover again (app #919
+`728cd90af`). Native warm returns no error; the test cancels the request during warm instead.
+App #919 `155523e95` (2026-12-19): `tests/cast_peer_release.rs` delays both kinds of Stop
+reply until the next film is warming or playing. A refusal or a successful reply leaves the
+new film alone. For a live relay the test reads the film bytes through the replacement URL.
 
 Pairing: by a `peartube://receiver/<64-hex key>?token=…` link (the token is trusted as given), or
 by the 64-hex key plus the code. A discovered receiver contributes its LAN address, display name
@@ -113,7 +156,8 @@ opens, and a stop or reopen closes it before the node it drives.
 `src/cast/traits.rs` narrows the host to what the app's node API offers:
 
 - `CastPeer` — `peerKey`, `privateRouting`, `hasLan`, `lanEndpoint`, `status`, `joinLanTopic`,
-  `peerConnections`, `onConnection`, `connectPeer`, `openUri`, `blobCore`, `clearCache`,
+  `peerConnections`, `onConnection`, `connectPeer` and `leavePeer` (both with the join's owner),
+  `openUri`, `blobCore`, `clearCache`,
   `evictBehind`, `findEntry`, `search`, `warm`, `close`.
 - `PeerConnection` — `id`, `remotePublicKey`, `isLan` (`node.isLanConnection`), `destroyed`, `mux`
   (`Protomux.from(conn)`), `closed` and `close`.
@@ -147,6 +191,11 @@ Node hooks added for this port:
 | `interfaceAdapter`/`selfAddressAdapter` per host | one `mdns-sd` daemon per role, advertising the LAN IPv4 it was given | same simplification as the LAN port (see `docs/port-notes-lan.md`) |
 | `os.hostname()` default receiver name | callers pass `name`; `ReceiverOptions::default()` uses `"PearTube TV"` | `std` has no `gethostname` without `unsafe`; the worker always passes the TV name |
 | Physical disk reserve | read-ahead reserves 4/3 of new cached bytes and eviction budgets four rather than three logical windows | the storage engine gates blob relocation at 25% garbage, avoiding live-video rewrites while bounding retained garbage |
+| `loadIdleMs` is a receiver option | `LOAD_IDLE` is fixed at 120 s, the app's default | the app sets the option only in tests, and a new field would change every `ReceiverOptions` literal |
+| the idle load check compares `servedBytes` | it reads the stream's `last_reader_at` (moved by every HTTP read) and `stream_progress` | `Media` keeps its served bytes private |
+| the left-holder watch belongs to the node | it belongs to the `NodePeer` that ran the casts (one per receiver or controller) and unregisters its connection listener when that peer drops | `cast/holders.rs` is reached only through `CastPeer::join_holder` |
+| `castPlay`/`castAttach` await `ensureNode()` when the node is not up yet | `get_node` is synchronous, and with no node the cast fails at once (`P2P node is not started`) | no wait there, so the app's two `stop during ensure node` rows have no Rust row (`tests/cast_peer_release.rs` ports the other 11) |
+| `startSession` returns a promise that runs whether or not the caller waits | `start_session` spawns its open; its settle removes the `opening` entry only while that entry is still its own | the same behavior without a caller-held future |
 | Receiver-only cache writes | only `App::open_receiver_node` passes `storageWal: false`; ordinary app and writer nodes retain the WAL | re-fetchable verified blocks need one flash write rather than WAL plus blob writes |
 
 ## Not ported
@@ -154,3 +203,5 @@ Node hooks added for this port:
 - The app's `#1`/`#2` cast e2e scenarios around a 3rd peer seeding and private-routing casts are
   covered by the JS suite; the Rust tests cover pairing, the control channel, the data path and
   both interop directions.
+- No interop test runs a JS relay that answered a global search against the Rust TV's `join_holder`
+  (app #899); `cast/holders.rs` has Rust tests only.

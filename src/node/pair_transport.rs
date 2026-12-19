@@ -38,7 +38,7 @@ pub(super) struct PairDial {
     pub pair_topic: [u8; 32],
     /// The pair topic's refresh, when this dial joined the topic: it runs while the dial waits.
     pub refresh: Option<TopicRefresh>,
-    pub lan_topic_id: &'static str,
+    pub lan_topic_id: String,
     pub deadline: Instant,
     pub spec: &'static Spec,
     pub unreachable: &'static str,
@@ -107,9 +107,9 @@ async fn find_pair_conn(
                 public_key: peer_key.clone(),
             });
         }
-        net.join_peer(&peer_key, false);
+        net.join_peer(&dial.lan_topic_id, &peer_key, false);
     }
-    net.join_lan_topic(dial.lan_topic_id, dial.pair_topic);
+    net.join_lan_topic(&dial.lan_topic_id, dial.pair_topic);
     let refresh = dial.refresh.clone().map(|topic| {
         tokio::spawn(async move {
             let mut every = tokio::time::interval(Duration::from_millis(1_500));

@@ -22,6 +22,7 @@ use crate::mnemonic::{
     generate_mnemonic, mnemonic_to_master_seed, normalize_mnemonic, validate_mnemonic,
 };
 use crate::protocol::{clean_text, hex_encode, is_hex64, js_trim};
+use crate::storage_format::{StorageError, assert_storage_format, mark_storage_format};
 use crate::vault::{
     PublicVaultSlot, VaultError, VaultManager, VaultMetadata, VaultRemoveSlotResult,
     VaultSealPendingResult, VaultSetupResult, VaultStatus, VaultUnlockResult,
@@ -80,18 +81,68 @@ pub struct IdentityContext<C> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IdentityError {
     message: String,
+    code: Option<&'static str>,
 }
 
 impl IdentityError {
     fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
+            code: None,
         }
     }
 
     pub fn message(&self) -> &str {
         &self.message
     }
+
+    /// The app error's `code` for a refused folder (`STORAGE_FORMAT_TOO_NEW`,
+    /// `STORAGE_FORMAT_UNREADABLE`, `IDENTITY_UNREADABLE`); `None` for any other error.
+    pub fn code(&self) -> Option<&'static str> {
+        self.code
+    }
+}
+
+impl From<StorageError> for IdentityError {
+    fn from(error: StorageError) -> Self {
+        Self {
+            message: error.message().to_owned(),
+            code: Some(error.code()),
+        }
+    }
+}
+
+/// The `identity.json` fields this engine reads. Any other field belongs to a newer engine and is
+/// written back as found.
+const IDENTITY_FIELDS: [&str; 5] = [
+    "masterSeed",
+    "mnemonic",
+    "founded",
+    "formerFounded",
+    "accessKeys",
+];
+
+/// `identityUnreadable`: the open fails and mints nothing.
+fn identity_unreadable(detail: impl fmt::Display) -> IdentityError {
+    StorageError::new(
+        "IDENTITY_UNREADABLE",
+        format_args!("{detail}; refusing to create a new identity beside it"),
+    )
+    .into()
+}
+
+/// `vaultSeed`: the seed of an unlocked vault payload. A payload with no seed this engine reads is
+/// a newer engine's: the vault locks again and nothing mints a seed over it.
+fn vault_seed(vault_mgr: &mut VaultManager, payload: &Value) -> Result<String, IdentityError> {
+    let seed = parse_optional_seed_from_json(payload, false)?;
+    if !seed.is_empty() {
+        return Ok(seed);
+    }
+    vault_mgr.lock();
+    Err(identity_unreadable(format_args!(
+        "{} holds no identity this engine can read",
+        vault_mgr.vault_file().display()
+    )))
 }
 
 impl fmt::Display for IdentityError {
@@ -114,6 +165,66 @@ impl From<VaultError> for IdentityError {
     }
 }
 
+/// A `rotateEpoch` whose checks passed, with its epoch op still to append.
+///
+/// It holds no identity: on a device with no grant the append waits for one with no limit (app
+/// #871), and in JS the vault calls go on meanwhile.
+pub struct EpochRotation<C> {
+    channel: C,
+    epoch: u64,
+}
+
+impl<C: Channel> EpochRotation<C> {
+    /// Appends the epoch op; the epoch once it landed.
+    pub async fn append(mut self) -> Result<u64, IdentityError> {
+        let mut op = Map::new();
+        op.insert("type".to_owned(), Value::String("epoch".to_owned()));
+        op.insert("epoch".to_owned(), Value::from(self.epoch));
+        self.channel
+            .append(Value::Object(op))
+            .await
+            .map_err(IdentityError::new)?;
+        Ok(self.epoch)
+    }
+}
+
+/// The rest of `finalizeClaim` once the seed switched: the claim op, when this device is not a
+/// writer yet, and the reply.
+///
+/// It holds no identity, as `finalizeClaim` takes no lock: a claim whose owner record no peer
+/// serves yet waits for it with no limit, and in JS the vault calls go on meanwhile.
+pub struct DeviceClaim<C> {
+    channel: C,
+    op: Option<Value>,
+    /// The vault's channel, when it is not the open one: the claim needs a reopen there.
+    reopen: Option<String>,
+}
+
+impl<C: Channel> DeviceClaim<C> {
+    /// Appends the claim op, if any; the `claimWithSeed` reply once it landed.
+    pub async fn append(mut self) -> Result<Value, IdentityError> {
+        let mut out = Map::new();
+        if let Some(channel) = self.reopen {
+            out.insert("claimed".to_owned(), Value::Bool(false));
+            out.insert("reopenNeeded".to_owned(), Value::Bool(true));
+            out.insert("channel".to_owned(), Value::String(channel));
+            return Ok(Value::Object(out));
+        }
+        if let Some(op) = self.op {
+            self.channel.append(op).await.map_err(IdentityError::new)?;
+        }
+        self.channel.update();
+        out.insert("claimed".to_owned(), Value::Bool(true));
+        out.insert("reopenNeeded".to_owned(), Value::Bool(false));
+        out.insert(
+            "channel".to_owned(),
+            Value::String(self.channel.primary_key()),
+        );
+        out.insert("writer".to_owned(), Value::String(self.channel.local_key()));
+        Ok(Value::Object(out))
+    }
+}
+
 /// `createIdentity(ctx)`: the vault, the saved subscriber keys and the channel calls that use them.
 pub struct Identity<C: Channel> {
     channel: C,
@@ -124,6 +235,11 @@ pub struct Identity<C: Channel> {
     current_seed_hex: String,
     vault: Option<Vault>,
     founded_key: String,
+    /// Channels this device founded before `founded_key` replaced them, in the order they were
+    /// replaced; same-store migration still imports their items.
+    former_founded: Vec<String>,
+    /// The `identity.json` fields this engine does not read, written back as found.
+    extra_fields: Map<String, Value>,
     guest: bool,
     dirty: bool,
 }
@@ -147,6 +263,7 @@ pub struct SeedSwitch {
     vault_file: Option<Vec<u8>>,
     seed_hex: String,
     founded: String,
+    former_founded: Vec<String>,
 }
 
 impl SeedSwitch {
@@ -299,6 +416,17 @@ fn validate_persisted_identity(value: &Value) -> bool {
             return false;
         }
     }
+    if let Some(former) = map.get("formerFounded") {
+        let Value::Array(keys) = former else {
+            return false;
+        };
+        if !keys
+            .iter()
+            .all(|key| key.as_str().is_some_and(is_lower_hex64))
+        {
+            return false;
+        }
+    }
     if let Some(keys) = map.get("accessKeys") {
         let Value::Object(keys) = keys else {
             return false;
@@ -314,6 +442,11 @@ fn validate_persisted_identity(value: &Value) -> bool {
         }
     }
     true
+}
+
+/// `HEX64.test(key)`: lowercase only, as a saved key is written.
+fn is_lower_hex64(key: &str) -> bool {
+    key.len() == 64 && key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn load_access_map(target: &mut Map<String, Value>, entries: Option<&Value>) {
@@ -391,52 +524,38 @@ fn resolve_setup_slot(opts: &Value) -> Value {
 }
 
 impl<C: Channel> Identity<C> {
-    /// Reads `vault.enc` (if configured) and `identity.json`. Only a missing `identity.json` with no
-    /// `.corrupt-*` backup starts empty; a corrupt, unreadable or unverifiable one is an error, so
-    /// keys are never regenerated over it.
+    /// Refuses a folder a newer engine wrote, an `identity.json` or `vault.enc` it cannot read
+    /// (left byte for byte), then reads `vault.enc` (if configured) and records the folder format.
     pub fn new(ctx: IdentityContext<C>) -> Result<Self, IdentityError> {
         let file = ctx.storage.join("identity.json");
+        // A folder a newer engine wrote is refused before anything here reads or writes it.
+        let folder_format = assert_storage_format(&ctx.storage)?;
         let mut vault_mgr = VaultManager::new(&ctx.storage);
-        let saved = match fs::read_to_string(&file) {
-            Ok(text) => match serde_json::from_str::<Value>(&text) {
-                Ok(v) => {
-                    if !validate_persisted_identity(&v) {
-                        crate::external::store::quarantine_corrupt_file(&file);
-                        return Err(IdentityError::new(
-                            "corrupt identity.json quarantined (see .corrupt-* backup); never silently regenerates keys",
-                        ));
-                    }
-                    v
+        let saved = crate::external::store::load_json_state_in_place(
+            &file,
+            || Value::Object(Map::new()),
+            |bytes| {
+                let value: Value = serde_json::from_slice(bytes).map_err(|err| err.to_string())?;
+                if !validate_persisted_identity(&value) {
+                    return Err("state file failed schema validation".to_owned());
                 }
-                Err(_) => {
-                    crate::external::store::quarantine_corrupt_file(&file);
-                    return Err(IdentityError::new(
-                        "corrupt identity.json quarantined (see .corrupt-* backup); never silently regenerates keys",
-                    ));
-                }
+                Ok(value)
             },
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                match crate::external::store::find_quarantine_backup(&file) {
-                    Ok(None) => Value::Object(Map::new()),
-                    Ok(Some(_)) => {
-                        return Err(IdentityError::new(
-                            "identity.json was quarantined earlier; refusing to regenerate keys on repeat read or restart",
-                        ));
-                    }
-                    Err(err) => {
-                        return Err(IdentityError::new(format!(
-                            "cannot check identity.json backups ({err}); never silently regenerates keys"
-                        )));
-                    }
-                }
-            }
-            // The file stays in place: it may hold the only copy of the keys.
-            Err(err) => {
-                return Err(IdentityError::new(format!(
-                    "unreadable identity.json ({err}); never silently regenerates keys on repeat read or restart"
-                )));
-            }
-        };
+        )
+        .map_err(|err| {
+            identity_unreadable(format_args!(
+                "cannot read {} ({})",
+                file.display(),
+                err.message()
+            ))
+        })?;
+        if !vault_mgr.is_configured() && vault_mgr.vault_file().exists() {
+            return Err(identity_unreadable(format_args!(
+                "cannot read {}",
+                vault_mgr.vault_file().display()
+            )));
+        }
+        let extra_fields = crate::storage_format::unknown_fields(&saved, &IDENTITY_FIELDS);
 
         let mut access_keys = Map::new();
         let vault_meta = vault_mgr.metadata();
@@ -447,6 +566,18 @@ impl<C: Channel> Identity<C> {
                 _ => String::new(),
             },
         };
+        let mut former_founded: Vec<String> = Vec::new();
+        for key in saved
+            .get("formerFounded")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            if !former_founded.iter().any(|seen| seen == key) {
+                former_founded.push(key.to_owned());
+            }
+        }
 
         let option_seed = ctx.master_seed.filter(|seed| !seed.is_empty());
         let option_phrase = ctx.mnemonic.filter(|phrase| !phrase.is_empty());
@@ -459,14 +590,11 @@ impl<C: Channel> Identity<C> {
             if let Some(vk) = ctx.vault_key.filter(|k| !k.is_empty()) {
                 match vault_mgr.unlock(&json!({ "vmkHex": vk })) {
                     Ok(unlocked) => {
-                        current_seed_hex = parse_optional_seed_from_json(&unlocked, false)?;
-                        if !current_seed_hex.is_empty() {
-                            vault = Some(derive_identity_from_seed_hex(&current_seed_hex)?);
-                        }
+                        current_seed_hex = vault_seed(&mut vault_mgr, &unlocked)?;
+                        vault = Some(derive_identity_from_seed_hex(&current_seed_hex)?);
                         load_access_map(&mut access_keys, unlocked.get("accessKeys"));
-                        if unlocked.get("mnemonic").is_some_and(js_truthy)
-                            && !current_seed_hex.is_empty()
-                        {
+                        // Auto-migrate legacy vault payloads that still contained plaintext `mnemonic`.
+                        if unlocked.get("mnemonic").is_some_and(js_truthy) {
                             dirty = true;
                         }
                     }
@@ -521,6 +649,7 @@ impl<C: Channel> Identity<C> {
             dirty = (!current_seed_hex.is_empty() && current_seed_hex != saved_seed)
                 || (saved.get("mnemonic").is_some_and(js_truthy) && !current_seed_hex.is_empty());
         }
+        mark_storage_format(&ctx.storage, folder_format)?;
 
         Ok(Self {
             channel: ctx.channel,
@@ -531,6 +660,8 @@ impl<C: Channel> Identity<C> {
             current_seed_hex,
             vault,
             founded_key,
+            former_founded,
+            extra_fields,
             guest: ctx.guest,
             dirty,
         })
@@ -570,12 +701,22 @@ impl<C: Channel> Identity<C> {
         &self.founded_key
     }
 
-    /// `markFounded`.
+    /// `formerFoundedKeys()`.
+    pub fn former_founded_keys(&self) -> &[String] {
+        &self.former_founded
+    }
+
+    /// `markFounded`: the key it replaces joins the former founded keys.
     pub fn mark_founded(&mut self, key: &str) {
-        if self.founded_key != key {
-            self.founded_key = key.to_owned();
-            self.dirty = true;
+        if self.founded_key == key {
+            return;
         }
+        let previous = std::mem::replace(&mut self.founded_key, key.to_owned());
+        if !previous.is_empty() && !self.former_founded.contains(&previous) {
+            self.former_founded.push(previous);
+        }
+        self.former_founded.retain(|former| former != key);
+        self.dirty = true;
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -615,12 +756,23 @@ impl<C: Channel> Identity<C> {
             Value::String(master_seed.to_owned()),
         );
         payload.insert("founded".to_owned(), Value::String(founded.to_owned()));
+        payload.insert(
+            "formerFounded".to_owned(),
+            Value::Array(
+                self.former_founded
+                    .iter()
+                    .map(|key| Value::String(key.clone()))
+                    .collect(),
+            ),
+        );
         payload.insert("accessKeys".to_owned(), Value::Object(access_keys.clone()));
+        payload.extend(self.extra_fields.clone());
         let mut text = serde_json::to_string_pretty(&Value::Object(payload))
             .map_err(|e| IdentityError::new(e.to_string()))?;
         // `writeJsonState` writes a trailing newline; keep the bytes byte-equal to the app's.
         text.push('\n');
-        write_file_0600(&self.file, text.as_bytes()).map_err(|e| IdentityError::new(e.to_string()))
+        crate::external::store::write_json_state(&self.file, text.as_bytes())
+            .map_err(|error| IdentityError::new(error.message()))
     }
 
     /// `saveIdentity`: tmp then rename with mode `0600`; throws when `identity.json` or
@@ -715,19 +867,16 @@ impl<C: Channel> Identity<C> {
     /// `masterSeed`-only, and drains `sealed-pending.ndjson`.
     pub fn unlock_vault(&mut self, creds: &Value) -> Result<VaultUnlockResult, IdentityError> {
         let payload = self.vault_mgr.unlock(creds)?;
+        let next_seed = vault_seed(&mut self.vault_mgr, &payload)?;
         if let Some(mut old) = self.vault.take() {
             old.zeroize();
         }
         self.current_seed_hex.zeroize();
-        self.current_seed_hex = parse_optional_seed_from_json(&payload, false)?;
-        self.vault = if !self.current_seed_hex.is_empty() {
-            derive_identity_from_seed_hex(&self.current_seed_hex).ok()
-        } else {
-            None
-        };
+        self.current_seed_hex = next_seed;
+        self.vault = derive_identity_from_seed_hex(&self.current_seed_hex).ok();
         load_access_map(&mut self.access_keys, payload.get("accessKeys"));
         // Silently migrate legacy vault.enc payloads that stored `mnemonic` to `masterSeed`-only on unlock.
-        if payload.get("mnemonic").is_some_and(js_truthy) && !self.current_seed_hex.is_empty() {
+        if payload.get("mnemonic").is_some_and(js_truthy) {
             let _ = self.save_identity();
         }
         let pending = match &self.vault {
@@ -832,24 +981,24 @@ impl<C: Channel> Identity<C> {
         res
     }
 
-    async fn finalize_claim(&mut self, alias: &str) -> Result<Value, IdentityError> {
-        let channel_key = self
-            .vault
-            .as_ref()
-            .expect("just derived")
-            .channel_key
-            .clone();
+    /// `finalizeClaim` up to its append: the claim op, signed by the vault just switched to, that
+    /// [`DeviceClaim::append`] writes.
+    fn finalize_claim(&self, alias: &str) -> DeviceClaim<C>
+    where
+        C: Clone,
+    {
+        let vault = self.vault.as_ref().expect("just derived");
         let primary = self.channel.primary_key();
-        let mut out = Map::new();
-        if channel_key != primary {
-            out.insert("claimed".to_owned(), Value::Bool(false));
-            out.insert("reopenNeeded".to_owned(), Value::Bool(true));
-            out.insert("channel".to_owned(), Value::String(channel_key));
-            return Ok(Value::Object(out));
+        let channel = self.channel.clone();
+        if vault.channel_key != primary {
+            return DeviceClaim {
+                channel,
+                op: None,
+                reopen: Some(vault.channel_key.clone()),
+            };
         }
-        if !self.channel.writable() {
+        let op = (!self.channel.writable()).then(|| {
             let writer = self.channel.local_key();
-            let vault = self.vault.as_ref().expect("just derived");
             let mut op = Map::new();
             op.insert("type".to_owned(), Value::String("claim".to_owned()));
             op.insert(
@@ -860,41 +1009,49 @@ impl<C: Channel> Identity<C> {
                 "alias".to_owned(),
                 Value::String(clean_text(Some(alias), "")),
             );
-            self.channel
-                .append(Value::Object(op))
-                .await
-                .map_err(IdentityError::new)?;
+            Value::Object(op)
+        });
+        DeviceClaim {
+            channel,
+            op,
+            reopen: None,
         }
-        self.channel.update();
-        out.insert("claimed".to_owned(), Value::Bool(true));
-        out.insert("reopenNeeded".to_owned(), Value::Bool(false));
-        out.insert("channel".to_owned(), Value::String(primary));
-        out.insert("writer".to_owned(), Value::String(self.channel.local_key()));
-        Ok(Value::Object(out))
     }
 
-    /// `claimWithSeed`: adopt a 64-hex master seed, then claim the open channel for it when it matches.
-    pub async fn claim_with_seed(
+    /// `claimWithSeed` up to its append: adopt a 64-hex master seed, then claim the open channel
+    /// for it when it matches, through [`DeviceClaim::append`].
+    pub fn claim_with_seed(
         &mut self,
         seed_hex: &str,
         alias: &str,
-    ) -> Result<Value, IdentityError> {
+    ) -> Result<DeviceClaim<C>, IdentityError>
+    where
+        C: Clone,
+    {
         self.switch_master_seed(seed_hex)?;
-        self.finalize_claim(alias).await
+        Ok(self.finalize_claim(alias))
     }
 
-    /// `claimWithMnemonic`: adopt a phrase (converting to `masterSeed`), then claim the open channel for it when it matches.
-    pub async fn claim_with_mnemonic(
+    /// `claimWithMnemonic` up to its append: adopt a phrase (converting to `masterSeed`), then
+    /// claim the open channel for it when it matches, through [`DeviceClaim::append`].
+    pub fn claim_with_mnemonic(
         &mut self,
         phrase: &str,
         alias: &str,
-    ) -> Result<Value, IdentityError> {
+    ) -> Result<DeviceClaim<C>, IdentityError>
+    where
+        C: Clone,
+    {
         self.switch_mnemonic(phrase)?;
-        self.finalize_claim(alias).await
+        Ok(self.finalize_claim(alias))
     }
 
-    /// `rotateEpoch`: append the next epoch and hand back its access link.
-    pub async fn rotate_epoch(&mut self) -> Result<Value, IdentityError> {
+    /// `rotateEpoch` up to its append: the next epoch, appended by [`EpochRotation::append`];
+    /// [`Self::rotated_epoch`] then hands back its access link.
+    pub async fn rotate_epoch(&mut self) -> Result<EpochRotation<C>, IdentityError>
+    where
+        C: Clone,
+    {
         if self.vault_mgr.is_locked() {
             return Err(IdentityError::new("Vault is locked"));
         }
@@ -903,29 +1060,30 @@ impl<C: Channel> Identity<C> {
                 "Account vault required to rotate subscriber epochs",
             ));
         }
-        let next_epoch = self.channel.current_channel_epoch().await + 1;
-        let mut op = Map::new();
-        op.insert("type".to_owned(), Value::String("epoch".to_owned()));
-        op.insert("epoch".to_owned(), Value::from(next_epoch));
-        self.channel
-            .append(Value::Object(op))
-            .await
-            .map_err(IdentityError::new)?;
+        let epoch = self.channel.current_channel_epoch().await + 1;
+        Ok(EpochRotation {
+            channel: self.channel.clone(),
+            epoch,
+        })
+    }
+
+    /// The rest of `rotateEpoch` once `epoch` landed: its access link, from the vault as it is
+    /// now; a vault that locked while the append waited gives none.
+    pub fn rotated_epoch(&mut self, epoch: u64) -> Result<Value, IdentityError> {
+        let Some(vault) = self.vault.as_ref() else {
+            return Err(IdentityError::new(
+                "Vault locked while rotating subscriber epochs",
+            ));
+        };
         let primary = self.channel.primary_key();
-        let epoch_key = hex_encode(
-            &self
-                .vault
-                .as_ref()
-                .expect("checked above")
-                .epoch_key(&primary, next_epoch),
-        );
+        let epoch_key = hex_encode(&vault.epoch_key(&primary, epoch));
         self.channel.update();
         let mut out = Map::new();
-        out.insert("epoch".to_owned(), Value::from(next_epoch));
+        out.insert("epoch".to_owned(), Value::from(epoch));
         out.insert("epochKey".to_owned(), Value::String(epoch_key.clone()));
         out.insert(
             "accessUri".to_owned(),
-            Value::String(format_access_uri(&primary, next_epoch, &epoch_key)),
+            Value::String(format_access_uri(&primary, epoch, &epoch_key)),
         );
         Ok(Value::Object(out))
     }
@@ -990,6 +1148,7 @@ impl<C: Channel> Identity<C> {
             vault_file: None,
             seed_hex: self.current_seed_hex.clone(),
             founded: self.founded_key.clone(),
+            former_founded: self.former_founded.clone(),
         };
         snapshot.identity_file = read_if_present(&snapshot.identity_path)?;
         snapshot.vault_file = read_if_present(&snapshot.vault_path)?;
@@ -1004,6 +1163,7 @@ impl<C: Channel> Identity<C> {
             failed.zeroize();
         }
         self.founded_key = std::mem::take(&mut snapshot.founded);
+        self.former_founded = std::mem::take(&mut snapshot.former_founded);
         self.current_seed_hex.zeroize();
         self.current_seed_hex.clear();
         if self.vault_mgr.is_locked() {
@@ -1125,6 +1285,7 @@ mod tests {
     use super::*;
     use std::path::Path;
 
+    #[derive(Clone)]
     struct MockChannel;
 
     impl Channel for MockChannel {
@@ -1164,6 +1325,7 @@ mod tests {
         }
     }
 
+    #[derive(Clone)]
     struct FailingChannel;
 
     impl Channel for FailingChannel {
@@ -1218,44 +1380,97 @@ mod tests {
         }
     }
 
+    /// App #894 (`test/new-channel-after-first-launch.test.js`): "Create channel" after a first
+    /// launch founds the phrase's channel; identity.json then names it `founded` and keeps the
+    /// first launch's channel in `formerFounded`, which the next start reads back.
     #[test]
-    fn corrupt_identity_quarantines_and_never_regenerates_on_first_repeat_or_fresh_open() {
+    fn a_replaced_founded_channel_stays_in_former_founded() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let first_launch = "11".repeat(32);
+        let created = crate::mnemonic::derive_identity(
+            "legal winner thank year wave sausage worth useful legal winner thank yellow",
+        )
+        .expect("derive")
+        .channel_key
+        .clone();
+        let read = || -> Value {
+            serde_json::from_slice(&std::fs::read(dir.path().join("identity.json")).expect("read"))
+                .expect("identity.json")
+        };
+        {
+            let mut identity = Identity::new(context(dir.path())).expect("identity");
+            identity.mark_founded(&first_launch);
+            identity.save_identity().expect("save");
+            identity.mark_founded(&created);
+            identity.save_identity().expect("save");
+        }
+        let saved = read();
+        assert_eq!(saved["founded"], created.as_str());
+        assert_eq!(saved["formerFounded"], json!([first_launch]));
+
+        // The next start reads the list back; founding the first channel again swaps them.
+        let mut identity = Identity::new(context(dir.path())).expect("reopen");
+        identity.mark_founded(&first_launch);
+        identity.save_identity().expect("save");
+        let saved = read();
+        assert_eq!(saved["founded"], first_launch.as_str());
+        assert_eq!(saved["formerFounded"], json!([created]));
+    }
+
+    /// App #894: a `formerFounded` that is not a list of channel keys stops the start, as a
+    /// malformed `founded` does, and its bytes are kept aside.
+    #[test]
+    fn a_malformed_former_founded_list_refuses_the_start() {
+        for former in [
+            json!("11".repeat(32)),
+            json!(["XYZ"]),
+            json!(["AB".repeat(32)]),
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            {
+                let mut identity = Identity::new(context(dir.path())).expect("identity");
+                identity.mark_founded(&"22".repeat(32));
+                identity.save_identity().expect("save");
+            }
+            let file = dir.path().join("identity.json");
+            let mut saved: Value =
+                serde_json::from_slice(&std::fs::read(&file).expect("read")).expect("json");
+            saved["formerFounded"] = former.clone();
+            let bytes = serde_json::to_vec(&saved).expect("encode");
+            std::fs::write(&file, &bytes).expect("write");
+            assert!(
+                Identity::new(context(dir.path())).is_err(),
+                "formerFounded {former} must refuse the start"
+            );
+            let kept = std::fs::read_dir(dir.path())
+                .expect("read dir")
+                .filter_map(Result::ok)
+                .any(|entry| std::fs::read(entry.path()).is_ok_and(|kept| kept == bytes));
+            assert!(kept, "the malformed bytes stay on disk");
+        }
+    }
+
+    #[test]
+    fn corrupt_identity_stays_in_place_and_never_regenerates_on_first_or_repeat_open() {
         let dir = tempfile::tempdir().expect("tempdir");
         let file = dir.path().join("identity.json");
         let corrupt = b"{ this is not valid identity json ";
         std::fs::write(&file, corrupt).expect("write corrupt identity");
 
-        // First read, repeat read, and fresh open all fail loudly instead of minting new keys.
-        assert!(
-            Identity::new(context(dir.path())).is_err(),
-            "first read must fail"
-        );
-        assert!(
-            Identity::new(context(dir.path())).is_err(),
-            "repeat read must fail"
-        );
-        assert!(
-            Identity::new(context(dir.path())).is_err(),
-            "fresh open must fail"
-        );
+        // First and repeat reads both fail loudly instead of minting new keys.
+        for attempt in ["first", "repeat"] {
+            let error = Identity::new(context(dir.path()))
+                .err()
+                .expect("a corrupt identity must fail on every read");
+            assert_eq!(error.code(), Some("IDENTITY_UNREADABLE"), "{attempt} read");
+        }
 
-        // No live identity.json was regenerated; the corrupt bytes are preserved in a backup.
-        assert!(
-            !file.exists(),
-            "corrupt identity.json must not be silently overwritten"
-        );
-        let backups: Vec<_> = std::fs::read_dir(dir.path())
-            .expect("read dir")
-            .filter_map(|e| e.ok())
-            .filter(|e| e.file_name().to_string_lossy().contains("corrupt"))
-            .collect();
-        assert!(
-            !backups.is_empty(),
-            "a .corrupt-* backup must preserve the original bytes"
-        );
+        // The corrupt bytes stay where they were, and the folder gains no file.
+        assert_eq!(std::fs::read(&file).expect("identity bytes"), corrupt);
         assert_eq!(
-            std::fs::read(backups[0].path()).expect("read backup"),
-            corrupt
+            std::fs::read_dir(dir.path()).expect("read dir").count(),
+            1,
+            "nothing is written beside a corrupt identity.json"
         );
     }
 
@@ -1350,7 +1565,8 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let mut identity = Identity::new(failing_context(dir.path())).expect("identity");
         identity.ensure_vault().expect("unlocked vault");
-        let error = block_on(identity.rotate_epoch()).expect_err("append failure must surface");
+        let rotation = block_on(identity.rotate_epoch()).expect("an unlocked vault rotates");
+        let error = block_on(rotation.append()).expect_err("append failure must surface");
         assert_eq!(error.message(), "append failed");
     }
 }
