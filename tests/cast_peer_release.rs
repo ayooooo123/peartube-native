@@ -172,6 +172,8 @@ struct Tv {
     stop_requested: tokio::sync::Notify,
     stop_gate: tokio::sync::Notify,
     recovery_gate: Option<tokio::sync::Notify>,
+    dial_gate: Option<tokio::sync::Notify>,
+    recovering: tokio::sync::Notify,
     lookup_gate: Option<tokio::sync::Notify>,
     load_gate: Option<tokio::sync::Notify>,
     loaded: tokio::sync::Notify,
@@ -226,6 +228,7 @@ impl Tv {
                     if n == 2
                         && let Some(gate) = &tv.recovery_gate
                     {
+                        tv.recovering.notify_one();
                         tokio::time::timeout(Duration::from_secs(5), gate.notified())
                             .await
                             .expect("recovery subscribe was not released");
@@ -234,9 +237,13 @@ impl Tv {
                 }
                 if op == 2 {
                     tv.commands.lock().expect("commands").push(n);
-                    if n == 1 && tv.disconnect == Some(Disconnect::WithReply) {
+                    if n == 1
+                        && tv.disconnect == Some(Disconnect::WithReply)
+                        && tv.receiver.is_none()
+                    {
                         // The handler answers inline. Batch its answer and the close so
                         // the reader sees both before the command waiter can resume.
+                        let control = control.clone();
                         control.mux().cork();
                         tokio::spawn(async move {
                             control.close();
@@ -259,6 +266,13 @@ impl Tv {
                                 )
                                 .await
                                 .expect("Load reply was not released");
+                                if tv.disconnect == Some(Disconnect::WithReply) {
+                                    control.mux().cork();
+                                    tokio::spawn(async move {
+                                        control.close();
+                                        control.mux().uncork();
+                                    });
+                                }
                             }
                             return Ok(state_to_wire(&state).into());
                         }
@@ -371,6 +385,14 @@ impl CastPeer for FakeNode {
         self.owners.lock().expect("owners").insert(joined.clone());
         Box::pin(async move {
             self.tv.at(Point::Connect, n).await;
+            if n == 2
+                && let Some(gate) = &self.tv.dial_gate
+            {
+                self.tv.recovering.notify_one();
+                tokio::time::timeout(Duration::from_secs(15), gate.notified())
+                    .await
+                    .expect("dial released");
+            }
             let faulty = if n == self.tv.faulted {
                 self.tv.fault
             } else {
@@ -532,6 +554,8 @@ fn tv(site: Site, fault: Option<Fault>, stop_at: Option<Point>) -> Tv {
         stop_requested: tokio::sync::Notify::new(),
         stop_gate: tokio::sync::Notify::new(),
         recovery_gate: None,
+        dial_gate: None,
+        recovering: tokio::sync::Notify::new(),
         lookup_gate: None,
         load_gate: None,
         loaded: tokio::sync::Notify::new(),
@@ -818,7 +842,22 @@ async fn failed_lookup_preserves_recovery_until_stop_or_new_play() {
 #[tokio::test]
 async fn stop_reaches_the_playing_tv_before_its_load_reply() {
     use peartube_native::cast::{Receiver, ReceiverOptions};
-    for method in ["stop", "control", "detach", "close"] {
+    for (stage, method) in [
+        ("pending", "stop"),
+        ("pending", "control"),
+        ("pending", "detach"),
+        ("pending", "close"),
+        ("waiting", "stop"),
+        ("waiting", "control"),
+        ("subscribe", "stop"),
+        ("subscribe", "control"),
+        ("dial", "stop"),
+        ("dial", "control"),
+        ("fallback", "stop"),
+        ("fallback", "control"),
+        ("expired", "control"),
+        ("replaced", "control"),
+    ] {
         let dir = tempfile::tempdir().expect("storage");
         let receiver_dir = tempfile::tempdir().expect("receiver storage");
         let (peer, _remote) = setup(&receiver_dir, tv(Site::Cast, None, None)).await;
@@ -834,6 +873,21 @@ async fn stop_reaches_the_playing_tv_before_its_load_reply() {
         );
         let mut tv = tv(Site::Cast, None, None);
         tv.receiver = Some(receiver.clone());
+        if matches!(
+            stage,
+            "subscribe" | "dial" | "fallback" | "expired" | "replaced"
+        ) {
+            tv.disconnect = Some(Disconnect::WithReply);
+            if stage == "fallback" {
+                tv.faulted = 2;
+                tv.fault = Some(Fault::ConnectTimeout);
+            }
+            if stage != "subscribe" {
+                tv.dial_gate = Some(tokio::sync::Notify::new());
+            } else {
+                tv.recovery_gate = Some(tokio::sync::Notify::new());
+            }
+        }
         tv.load_gate = Some(tokio::sync::Notify::new());
         let (node, cast) = setup(&dir, tv).await;
         let sender = cast.clone();
@@ -846,21 +900,80 @@ async fn stop_reaches_the_playing_tv_before_its_load_reply() {
             .await
             .expect("TV accepted A");
         assert_eq!(receiver.state()["playing"], true);
-        match method {
-            "control" => {
-                cast.cast_control(&json!({"action":"stop"}))
-                    .await
-                    .expect("control Stop");
+        let replacement = json!({"receiverId":"tv","streamUrl":"https://media.example/waiting"});
+        let mut waiting = Box::pin(cast.cast_play(&replacement));
+        if stage == "waiting" {
+            assert!(futures_util::poll!(&mut waiting).is_pending());
+        }
+        if node.tv.disconnect.is_some() {
+            node.tv.load_gate.as_ref().expect("gate").notify_one();
+            tokio::time::timeout(Duration::from_secs(3), node.tv.recovering.notified())
+                .await
+                .expect("recovery started");
+        }
+        if matches!(stage, "expired" | "replaced") {
+            let cmd = json!({"action":"stop"});
+            let mut stop = Box::pin(cast.cast_control(&cmd));
+            assert!(futures_util::poll!(&mut stop).is_pending());
+            if stage == "expired" {
+                tokio::time::pause();
+                tokio::time::advance(Duration::from_secs(10)).await;
+                assert!(stop.await.is_err());
+                tokio::time::resume();
+                node.tv.dial_gate.as_ref().expect("dial").notify_one();
+            } else {
+                cast.cast_play(
+                    &json!({"receiverId":"second","streamUrl":"https://media.example/B"}),
+                )
+                .await
+                .expect("replacement");
+                node.tv.dial_gate.as_ref().expect("dial").notify_one();
+                assert!(stop.await.is_err());
             }
-            "close" => cast.close().await,
-            _ => {
-                cast.cast_stop(method == "stop").await.expect("Stop");
+            assert!(first.await.expect("task").is_err());
+            assert_eq!(receiver.state()["playing"], true);
+            assert_eq!(
+                node.tv.commands.lock().expect("commands").as_slice(),
+                if stage == "expired" {
+                    &[1][..]
+                } else {
+                    &[1, 3][..]
+                }
+            );
+            cast.close().await;
+            receiver.close().await;
+            continue;
+        }
+        let mut stopping = Box::pin(async {
+            match method {
+                "control" => {
+                    cast.cast_control(&json!({"action":"stop"}))
+                        .await
+                        .expect("control Stop");
+                }
+                "close" => cast.close().await,
+                _ => {
+                    cast.cast_stop(method == "stop").await.expect("Stop");
+                }
             }
+        });
+        if matches!(stage, "dial" | "fallback") {
+            assert!(futures_util::poll!(&mut stopping).is_pending());
+            node.tv.dial_gate.as_ref().expect("dial").notify_one();
+        }
+        tokio::time::timeout(Duration::from_secs(3), stopping)
+            .await
+            .expect("Stop completed");
+        if let Some(gate) = &node.tv.recovery_gate {
+            gate.notify_one();
+        }
+        if stage == "waiting" {
+            assert!(waiting.await.is_err());
         }
         assert_eq!(
             receiver.state()["playing"],
             matches!(method, "detach" | "close"),
-            "{method}: TV playback before Load reply"
+            "{stage} {method}: TV playback before Load reply"
         );
         assert!(cast.status()["session"].is_null());
         if method != "close" {

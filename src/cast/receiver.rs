@@ -1259,6 +1259,7 @@ mod tests {
     /// A node whose `open_uri` waits until the test lets it go, and that records the holders a
     /// load reads from and leaves.
     struct SlowPeer {
+        connection: Mutex<Option<PeerConn>>,
         gate: tokio::sync::Semaphore,
         joined: Mutex<Vec<String>>,
         left: Arc<Mutex<Vec<String>>>,
@@ -1280,6 +1281,7 @@ mod tests {
 
         fn build(opens: usize, failing_core: Option<String>, core_opens: usize) -> Self {
             Self {
+                connection: Mutex::default(),
                 gate: tokio::sync::Semaphore::new(opens),
                 joined: Mutex::default(),
                 left: Arc::default(),
@@ -1287,6 +1289,144 @@ mod tests {
                 core_gate: tokio::sync::Semaphore::new(core_opens),
                 core_waiting: tokio::sync::Notify::new(),
             }
+        }
+    }
+
+    struct SenderConn(protomux::Mux);
+
+    impl crate::cast::traits::PeerConnection for SenderConn {
+        fn id(&self) -> u64 {
+            1
+        }
+        fn remote_public_key(&self) -> String {
+            "22".repeat(32)
+        }
+        fn is_lan(&self) -> bool {
+            true
+        }
+        fn destroyed(&self) -> bool {
+            self.0.is_destroyed()
+        }
+        fn mux(&self) -> protomux::Mux {
+            self.0.clone()
+        }
+        fn closed(&self) -> BoxFuture<'static, ()> {
+            let mux = self.0.clone();
+            Box::pin(async move { mux.closed().await })
+        }
+        fn close(&self) {
+            self.0.destroy();
+        }
+    }
+
+    #[tokio::test]
+    async fn queued_stop_keeps_the_accepted_load_until_dispatch() {
+        use crate::cast::{CastController, ControllerOptions};
+        use tokio::sync::Notify;
+        use tokio::time::{Duration, timeout};
+        let limit = Duration::from_secs(3);
+        for control in [false, true] {
+            let storage = tempfile::tempdir().expect("storage");
+            let receiver = Arc::new(
+                Receiver::start(ReceiverOptions {
+                    storage: storage.path().to_owned(),
+                    port: 0,
+                    peer: Some(SlowPeer::new(0)),
+                    ..Default::default()
+                })
+                .await
+                .expect("receiver"),
+            );
+            let ((ar, aw), (br, bw)) = protomux::memory::duplex(64);
+            let peer = SlowPeer::new(0);
+            *lock(&peer.connection) = Some(Arc::new(SenderConn(protomux::Mux::new(
+                ar,
+                aw,
+                Default::default(),
+            ))));
+            let mux = protomux::Mux::new(br, bw, Default::default());
+            let loaded = Arc::new(Notify::new());
+            let release = Arc::new(Notify::new());
+            let handler: RequestHandler = {
+                let tv = receiver.clone();
+                let loaded = loaded.clone();
+                let release = release.clone();
+                Arc::new(move |_, body, _| {
+                    let tv = tv.clone();
+                    let loaded = loaded.clone();
+                    let release = release.clone();
+                    Box::pin(async move {
+                        let Payload::CastCommand(command) = body else {
+                            return Ok(state_to_wire(&tv.state()).into());
+                        };
+                        let request = command_from_wire(command);
+                        let state = tv.command(&request).await.map_err(|e| e.message)?;
+                        if request["action"] == "load" {
+                            loaded.notify_one();
+                            timeout(limit, release.notified())
+                                .await
+                                .expect("Load released");
+                        }
+                        Ok(state_to_wire(&state).into())
+                    })
+                })
+            };
+            let _server = serve_control(
+                &mux,
+                ControlHandlers {
+                    on_request: Some(handler),
+                    ..Default::default()
+                },
+            );
+            let mut saved = SavedReceivers::default();
+            saved.set(SavedReceiver {
+                id: "tv".into(),
+                name: "TV".into(),
+                public_key: "22".repeat(32),
+                token: "t".into(),
+            });
+            saved.save(storage.path()).expect("saved");
+            let cast = Arc::new(
+                CastController::start(ControllerOptions {
+                    storage: storage.path().to_owned(),
+                    get_node: Arc::new(move || Some(peer.clone())),
+                    ..Default::default()
+                })
+                .await
+                .expect("controller"),
+            );
+            let (intent, record_stop) = crate::backend::queued_cast_stop(control);
+            let sender = cast.clone();
+            let load = tokio::spawn(crate::backend::CAST_INTENT.scope(intent, async move {
+                sender
+                    .cast_play(&json!({"receiverId":"tv","streamUrl":"https://media.example/A"}))
+                    .await
+            }));
+            timeout(limit, loaded.notified())
+                .await
+                .expect("Load delivered");
+            assert_eq!(receiver.state()["playing"], true);
+            record_stop();
+            release.notify_one();
+            let accepted = timeout(limit, load)
+                .await
+                .expect("Load reply")
+                .expect("task");
+            let stopped = if control {
+                cast.cast_control(&json!({"action":"stop"})).await
+            } else {
+                cast.cast_stop(true).await
+            };
+            assert_eq!(
+                receiver.state()["playing"],
+                false,
+                "queued Stop lost its channel"
+            );
+            accepted.expect("Load accepted before dispatch");
+            stopped.expect("Stop dispatched");
+            assert!(cast.status()["session"].is_null());
+            cast.close().await;
+            receiver.close().await;
         }
     }
 
@@ -1323,7 +1463,11 @@ mod tests {
             _lan: Option<LanAddress>,
             _timeout: Duration,
         ) -> BoxFuture<'_, Result<PeerConn, CastError>> {
-            Box::pin(async { Err(CastError::bad_request("no peers here")) })
+            Box::pin(async {
+                lock(&self.connection)
+                    .clone()
+                    .ok_or_else(|| CastError::bad_request("no peers here"))
+            })
         }
         fn open_uri(
             &self,

@@ -93,7 +93,13 @@ impl Drop for LeftHolders {
     }
 }
 
+fn holder_owner() -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    format!("cast:holder:{}", NEXT.fetch_add(1, Ordering::Relaxed))
+}
+
 struct Holder {
+    owner: String,
     key_hex: String,
     blobs: [u8; 32],
     id: String,
@@ -114,14 +120,32 @@ impl Holder {
 
     /// The peer is dialed only when no other part of the node has joined it.
     fn join(&self, net: &Network) {
-        if self.stopped.load(Ordering::Acquire)
-            || self.joined.load(Ordering::Acquire)
-            || net.is_explicit_peer(&self.key_hex)
-        {
+        if !net.is_explicit_peer(&self.key_hex) {
+            self.register(
+                |owner| {
+                    net.join_peer(owner, &self.key_hex, false);
+                },
+                |owner| net.leave_peer(owner, &self.key_hex),
+            );
+        }
+    }
+
+    fn register(&self, join: impl FnOnce(&str), leave: impl FnOnce(&str)) {
+        if self.stopped.load(Ordering::Acquire) || self.joined.swap(true, Ordering::SeqCst) {
             return;
         }
-        self.joined.store(true, Ordering::Release);
-        net.join_peer("cast:holder", &self.key_hex, false);
+        join(&self.owner);
+        // Cleanup may have left before the network inserted this owner. An
+        // idempotent leave here cannot remove a newer holder of the same peer.
+        if self.stopped.load(Ordering::SeqCst) {
+            leave(&self.owner);
+        }
+    }
+
+    fn leave(&self, leave: impl FnOnce(&str)) {
+        if self.joined.load(Ordering::SeqCst) {
+            leave(&self.owner);
+        }
     }
 
     fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) {
@@ -185,6 +209,7 @@ pub(crate) fn join_holder(
     left.forget(key_hex);
     let net = node.net();
     let holder = Arc::new(Holder {
+        owner: holder_owner(),
         key_hex: key_hex.to_owned(),
         blobs,
         id: entry.id.clone(),
@@ -232,7 +257,7 @@ pub(crate) fn join_holder(
     let node = node.clone();
     let left = left.clone();
     Box::new(move || {
-        if holder.stopped.swap(true, Ordering::AcqRel) {
+        if holder.stopped.swap(true, Ordering::SeqCst) {
             return;
         }
         unlisten();
@@ -246,11 +271,68 @@ pub(crate) fn join_holder(
                 conn.close();
             }
         }
-        if !holder.joined.load(Ordering::Acquire) {
-            return;
-        }
-        node.net().leave_peer("cast:holder", &holder.key_hex);
-        // A dial still under way or queued opens a connection with no scope after this.
-        left.add(&holder.key_hex);
+        holder.leave(|owner| {
+            node.net().leave_peer(owner, &holder.key_hex);
+            // A dial still under way or queued opens a connection with no scope after this.
+            left.add(&holder.key_hex);
+        });
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    fn holder() -> Holder {
+        Holder {
+            owner: holder_owner(),
+            key_hex: "12".repeat(32),
+            blobs: [3; 32],
+            id: "film".into(),
+            title: "Film".into(),
+            stopped: AtomicBool::new(false),
+            joined: AtomicBool::new(false),
+            made: Mutex::default(),
+            tasks: Mutex::default(),
+        }
+    }
+
+    #[test]
+    fn reconnect_registration_cannot_outlive_cleanup_or_leave_a_replacement() {
+        for replace in [false, true] {
+            let owners = Mutex::new(HashSet::new());
+            let join = |owner: &str| {
+                lock(&owners).insert(owner.to_owned());
+            };
+            let leave = |owner: &str| {
+                lock(&owners).remove(owner);
+            };
+            let old = holder();
+            let next = holder();
+            old.register(
+                |owner| {
+                    // A reconnect has passed its check, but the network has not yet
+                    // inserted its owner. Run cleanup before registration completes.
+                    old.stopped.store(true, Ordering::Release);
+                    old.leave(leave);
+                    if replace {
+                        next.register(join, leave);
+                    }
+                    join(owner);
+                },
+                leave,
+            );
+            assert_eq!(
+                lock(&owners).len(),
+                usize::from(replace),
+                "late holder join leaked"
+            );
+            old.register(join, leave);
+            assert_eq!(lock(&owners).len(), usize::from(replace));
+            next.stopped.store(true, Ordering::Release);
+            next.leave(leave);
+            assert!(lock(&owners).is_empty());
+        }
+    }
 }
