@@ -50,7 +50,7 @@ const ZERO_NONCE: [u8; 24] = [0u8; 24];
 const PAIR_UNREACHABLE: &str =
     "Could not reach the other device. Check the code and keep both devices online.";
 
-static PAIR_SPEC: Spec = Spec {
+pub(super) static PAIR_SPEC: Spec = Spec {
     protocol: &crate::control_protocol::PAIR,
     label: "DevicePair",
     refused: "The other device is not currently accepting pairing requests",
@@ -1057,6 +1057,30 @@ impl DevicePairing {
         } else {
             id_vault.channel_key.clone()
         };
+        let mut master_seed_hex = id_vault.master_seed_hex();
+        let payload = json!({
+            "masterSeed": master_seed_hex,
+            "channelKey": account_channel_key,
+            "accountKey": id_vault.account_key,
+            "inviterName": inviter_name,
+        });
+        master_seed_hex.zeroize();
+        id_vault.zeroize();
+        let encrypted = encrypt_pair_payload(&session_key, &payload, None);
+        session_key.zeroize();
+        let (nonce, ciphertext) = encrypted?;
+
+        // The request is this approve's from here, before its first wait (the app's `approve`
+        // takes it before its first `await`): a cancel, a vault lock, a close or the request's
+        // timer behind it no longer deny it, so the device is approved exactly when its writer
+        // is granted and this approve says so.
+        let Some(mut pending) = lock(&self.state).active.as_mut().and_then(|cur| {
+            let matches = cur.pending.as_ref().is_some_and(|p| p.request_id == req_id);
+            matches.then(|| cur.pending.take()).flatten()
+        }) else {
+            return Err("No matching pairing request waiting for approval".to_owned());
+        };
+        pending.timer.abort();
         if self.host.channel_writable()
             && primary_key == account_channel_key
             && !channel_writer_key_hex.is_empty()
@@ -1073,45 +1097,23 @@ impl DevicePairing {
                 )
                 .await;
         }
-        let mut master_seed_hex = id_vault.master_seed_hex();
-        let payload = json!({
-            "masterSeed": master_seed_hex,
-            "channelKey": account_channel_key,
-            "accountKey": id_vault.account_key,
-            "inviterName": inviter_name,
-        });
-        master_seed_hex.zeroize();
-        id_vault.zeroize();
-
-        let encrypted = encrypt_pair_payload(&session_key, &payload, None);
-        session_key.zeroize();
-        let (nonce, ciphertext) = encrypted?;
-
-        let delivered = {
-            let mut st = lock(&self.state);
-            match st.active.as_mut().and_then(|cur| {
-                let matches = cur.pending.as_ref().is_some_and(|p| p.request_id == req_id);
-                matches.then(|| cur.pending.take()).flatten()
-            }) {
-                Some(mut pending) => {
-                    pending.timer.abort();
-                    if let Some(reply) = pending.reply.take() {
-                        let _ = reply.send(PairDecision {
-                            approved: true,
-                            nonce,
-                            ciphertext: Bytes::from(ciphertext),
-                            error: String::new(),
-                        });
-                    }
-                    true
-                }
-                None => false,
-            }
-        };
-        if !delivered {
-            return Err("No matching pairing request waiting for approval".to_owned());
+        if let Some(reply) = pending.reply.take() {
+            let _ = reply.send(PairDecision {
+                approved: true,
+                nonce,
+                ciphertext: Bytes::from(ciphertext),
+                error: String::new(),
+            });
         }
-        self.end_active("Pairing completed");
+        // An end that ran during the grant ended this session already; a session started since
+        // is not this approve's to end.
+        let still_active = lock(&self.state)
+            .active
+            .as_ref()
+            .is_some_and(|cur| cur.session_id == session_id);
+        if still_active {
+            self.end_active("Pairing completed");
+        }
         Ok(PairApproveResult {
             approved: true,
             linked: None,

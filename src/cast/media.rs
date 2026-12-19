@@ -1017,6 +1017,7 @@ mod tests {
         fn connect_peer(
             &self,
             _key: &str,
+            _owner: &str,
             _lan: Option<super::super::traits::LanAddress>,
             _timeout: Duration,
         ) -> futures_util::future::BoxFuture<'_, Result<super::super::traits::PeerConn, CastError>>

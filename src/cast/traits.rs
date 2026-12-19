@@ -122,14 +122,18 @@ pub trait CastPeer: Send + Sync {
         &self,
         callback: Arc<dyn Fn(PeerConn) + Send + Sync>,
     ) -> Box<dyn Fn() + Send + Sync>;
-    /// `node.connectPeer(key, { lan })`: the open connection to that peer, else a LAN dial and a DHT join.
+    /// `node.connectPeer(key, { lan, owner })`: the open connection to that peer, else a LAN dial
+    /// and a DHT join under `owner`, which a peer that does not connect leaves again.
     fn connect_peer(
         &self,
         key: &str,
+        owner: &str,
         lan: Option<LanAddress>,
         timeout: Duration,
     ) -> BoxFuture<'_, Result<PeerConn, CastError>>;
-    fn leave_peer(&self, _key: &str) {}
+    /// `node.leavePeer(key, { owner })`: `owner` no longer needs the peer; the node leaves it once
+    /// no owner joins it.
+    fn leave_peer(&self, _key: &str, _owner: &str) {}
     fn open_uri(
         &self,
         uri: &str,

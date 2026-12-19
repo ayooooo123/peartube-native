@@ -1,0 +1,566 @@
+//! Every way a sender opens a cast channel joins the receiver's peer on the node. Each failure or
+//! cancel on the way must leave that peer again: a peer left joined keeps the swarm dialing a TV
+//! that no session uses. And a stop at any wait of an open must keep the TV from getting a
+//! command: no load starts playback on a TV the user already stopped. Mirrors the app's
+//! `test/cast-peer-release.test.js`.
+
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::Duration;
+
+use futures_util::future::BoxFuture;
+use hyperblobs::BlobId;
+use hypercore::Core;
+use protomux::memory::{MemoryReader, MemoryWriter};
+use protomux::{Mux, StreamInfo};
+use serde_json::{Value, json};
+
+use peartube_native::cast::control::{
+    ControlHandlers, RequestHandler, ServeHandle, serve_control, state_to_wire,
+};
+use peartube_native::cast::traits::{
+    CastPeer, ClearCacheOptions, EvictOptions, LanAddress, LanEndpoint, OpenedMedia, PeerConn,
+    PeerConnection, PeerStatus,
+};
+use peartube_native::cast::{
+    CastController, CastError, ControllerOptions, SavedReceiver, SavedReceivers, state,
+};
+use peartube_native::control_protocol::Body;
+use peartube_native::wire::peartube::CastPaired;
+
+const TV: &str = "7b2f0c4d9e1a3b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f9001122334";
+const FILM_BLOBS: &str = "5c1e0d2b3a4f5e6d7c8b9a0f1e2d3c4b5a69788796a5b4c3d2e1f00112233445";
+
+fn film() -> Value {
+    json!({
+        "id": "film",
+        "title": "Film",
+        "size": 10,
+        "sha256": "",
+        "blobs": FILM_BLOBS,
+        "blob": { "blockOffset": 0, "blockLength": 1, "byteOffset": 0, "byteLength": 10 }
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fault {
+    /// A TV that never answers: the open waits out its timeout.
+    OpenTimesOut,
+    /// A peer that never connects, which the node leaves before the dial fails.
+    ConnectTimeout,
+    /// The TV refuses the pairing or the command.
+    CallFails,
+    /// The sender stops before the TV answers.
+    StopDuringOpen,
+    /// The sender closes before the TV answers.
+    CloseDuringOpen,
+}
+
+const FAULTS: [Fault; 5] = [
+    Fault::OpenTimesOut,
+    Fault::ConnectTimeout,
+    Fault::CallFails,
+    Fault::StopDuringOpen,
+    Fault::CloseDuringOpen,
+];
+
+/// The waits of a cast: finding and warming the film, the dial, the TV serving the channel and
+/// the TV answering the subscribe. The app's `ensure node` wait has no Rust counterpart: the host
+/// hands the controller a node that already runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Point {
+    Resolve,
+    Warm,
+    Connect,
+    Open,
+    Subscribe,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Site {
+    Pair,
+    Cast,
+    Attach,
+    /// The TV's link drops under a live session, and the sender takes the remote back on a new
+    /// channel.
+    Reattach,
+}
+
+const SITES: [Site; 4] = [Site::Pair, Site::Cast, Site::Attach, Site::Reattach];
+
+/// Each wait a stop can come during, per site that opens a session.
+const STOP_SITES: [(Site, &[Point]); 3] = [
+    (
+        Site::Cast,
+        &[
+            Point::Resolve,
+            Point::Warm,
+            Point::Connect,
+            Point::Open,
+            Point::Subscribe,
+        ],
+    ),
+    (
+        Site::Attach,
+        &[Point::Connect, Point::Open, Point::Subscribe],
+    ),
+    (
+        Site::Reattach,
+        &[Point::Connect, Point::Open, Point::Subscribe],
+    ),
+];
+
+impl Site {
+    /// The dial (1-based) that meets the fault.
+    fn faulted(self) -> u64 {
+        match self {
+            Site::Reattach => 2,
+            Site::Pair | Site::Cast | Site::Attach => 1,
+        }
+    }
+}
+
+struct MemConn {
+    id: u64,
+    mux: Mux,
+}
+
+impl PeerConnection for MemConn {
+    fn id(&self) -> u64 {
+        self.id
+    }
+    fn remote_public_key(&self) -> String {
+        TV.to_owned()
+    }
+    fn is_lan(&self) -> bool {
+        false
+    }
+    fn destroyed(&self) -> bool {
+        self.mux.is_destroyed()
+    }
+    fn mux(&self) -> Mux {
+        self.mux.clone()
+    }
+    fn closed(&self) -> BoxFuture<'static, ()> {
+        let mux = self.mux.clone();
+        Box::pin(async move { mux.closed().await })
+    }
+    fn close(&self) {
+        self.mux.destroy();
+    }
+}
+
+/// The TV and the sender's controller as one row drives them. The `faulted`-th connection
+/// (1-based) meets `fault`, and a stop comes at `stop_at` on it.
+struct Tv {
+    fault: Option<Fault>,
+    stop_at: Option<Point>,
+    faulted: u64,
+    stopped: AtomicBool,
+    /// The connection number of each command the TV got.
+    commands: Mutex<Vec<u64>>,
+    served: Mutex<Vec<(Mux, ServeHandle)>>,
+    cast: OnceLock<Weak<CastController>>,
+}
+
+impl Tv {
+    fn controller(&self) -> Option<Arc<CastController>> {
+        self.cast.get().and_then(Weak::upgrade)
+    }
+
+    /// Runs at each wait of a cast: the stop comes once, at `stop_at` on the faulted connection.
+    async fn at(&self, point: Point, n: u64) {
+        if self.stop_at != Some(point)
+            || n != self.faulted
+            || self.stopped.swap(true, Ordering::SeqCst)
+        {
+            return;
+        }
+        if let Some(cast) = self.controller() {
+            cast.cast_stop(true).await.expect("stop");
+        }
+    }
+
+    /// Serves the cast channel on the TV's end of connection `n`.
+    fn serve(self: &Arc<Self>, (reader, writer): (MemoryReader, MemoryWriter), n: u64) {
+        let mux = Mux::new(reader, writer, StreamInfo::default());
+        let served = serve_control(
+            &mux,
+            ControlHandlers {
+                on_request: Some(self.answers(n)),
+                ..Default::default()
+            },
+        );
+        self.served.lock().expect("served").push((mux, served));
+    }
+
+    /// The TV's answers on connection `n`: on the faulted one, a refusal, or a stop or close of
+    /// the sender before it answers.
+    fn answers(self: &Arc<Self>, n: u64) -> RequestHandler {
+        let tv = self.clone();
+        Arc::new(move |op, _, _| {
+            let tv = tv.clone();
+            Box::pin(async move {
+                let idle: Body = state_to_wire(&state::idle(0)).into();
+                if op == 1 {
+                    tv.at(Point::Subscribe, n).await;
+                    return Ok(idle);
+                }
+                if op == 2 {
+                    tv.commands.lock().expect("commands").push(n);
+                }
+                let faulty = if n == tv.faulted { tv.fault } else { None };
+                match (faulty, tv.controller()) {
+                    (Some(Fault::CallFails), _) => return Err("No".to_owned()),
+                    (Some(Fault::StopDuringOpen), Some(cast)) => {
+                        cast.cast_stop(false).await.map_err(|error| error.message)?;
+                    }
+                    (Some(Fault::CloseDuringOpen), Some(cast)) => cast.close().await,
+                    _ => {}
+                }
+                if op == 0 {
+                    return Ok(CastPaired {
+                        device_id: "tv".to_owned(),
+                        name: "TV".to_owned(),
+                        public_key: peartube_native::node::sources::topic_key(TV)
+                            .ok_or("TV key")?,
+                        token: "t".to_owned(),
+                    }
+                    .into());
+                }
+                Ok(idle)
+            })
+        })
+    }
+}
+
+/// A node whose peer joins are counted by owner, as `NetworkHandle`'s owners keep them, and whose
+/// connections reach the TV.
+struct FakeNode {
+    tv: Arc<Tv>,
+    owners: Mutex<HashSet<String>>,
+    dials: AtomicU64,
+    conns: Mutex<Vec<PeerConn>>,
+    /// The TV ends nothing reads: a mux would refuse the channel at once.
+    silent: Mutex<Vec<(MemoryReader, MemoryWriter)>>,
+}
+
+impl FakeNode {
+    fn joined(&self) -> usize {
+        self.owners.lock().expect("owners").len()
+    }
+    fn dials(&self) -> u64 {
+        self.dials.load(Ordering::SeqCst)
+    }
+}
+
+impl CastPeer for FakeNode {
+    fn peer_key(&self) -> String {
+        "aa".repeat(32)
+    }
+    fn private_routing(&self) -> bool {
+        false
+    }
+    fn has_lan(&self) -> bool {
+        false
+    }
+    fn lan_endpoint(&self) -> Option<LanEndpoint> {
+        None
+    }
+    fn status(&self) -> PeerStatus {
+        PeerStatus {
+            peers: 0,
+            lan_peers: 0,
+            routes: None,
+        }
+    }
+    fn join_lan_topic(&self, _id: &str, _topic: [u8; 32]) {}
+    fn peer_connections(&self) -> Vec<PeerConn> {
+        Vec::new()
+    }
+    fn on_connection(
+        &self,
+        _callback: Arc<dyn Fn(PeerConn) + Send + Sync>,
+    ) -> Box<dyn Fn() + Send + Sync> {
+        Box::new(|| {})
+    }
+    fn connect_peer(
+        &self,
+        key: &str,
+        owner: &str,
+        _lan: Option<LanAddress>,
+        _timeout: Duration,
+    ) -> BoxFuture<'_, Result<PeerConn, CastError>> {
+        let n = self.dials.fetch_add(1, Ordering::SeqCst) + 1;
+        let joined = format!("{key}/{owner}");
+        self.owners.lock().expect("owners").insert(joined.clone());
+        Box::pin(async move {
+            self.tv.at(Point::Connect, n).await;
+            let faulty = if n == self.tv.faulted {
+                self.tv.fault
+            } else {
+                None
+            };
+            // As the node's own `connect_peer`: a peer that never connects is left before the
+            // dial fails.
+            if faulty == Some(Fault::ConnectTimeout) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                self.owners.lock().expect("owners").remove(&joined);
+                return Err(CastError::new("The peer did not connect", 0));
+            }
+            let ((ar, aw), tv_end) = protomux::memory::duplex(64);
+            let sender = Mux::new(ar, aw, StreamInfo::default());
+            if faulty == Some(Fault::OpenTimesOut) {
+                self.silent.lock().expect("silent").push(tv_end);
+            } else if self.tv.stop_at == Some(Point::Open) && n == self.tv.faulted {
+                // The TV serves the channel only once the stop came.
+                let tv = self.tv.clone();
+                tokio::spawn(async move {
+                    tv.at(Point::Open, n).await;
+                    tv.serve(tv_end, n);
+                });
+            } else {
+                self.tv.serve(tv_end, n);
+            }
+            let conn: PeerConn = Arc::new(MemConn { id: n, mux: sender });
+            self.conns.lock().expect("conns").push(conn.clone());
+            Ok(conn)
+        })
+    }
+    fn leave_peer(&self, key: &str, owner: &str) {
+        self.owners
+            .lock()
+            .expect("owners")
+            .remove(&format!("{key}/{owner}"));
+    }
+    fn open_uri(
+        &self,
+        _uri: &str,
+        _join_source: bool,
+    ) -> BoxFuture<'_, Result<Option<OpenedMedia>, CastError>> {
+        Box::pin(async { Ok(None) })
+    }
+    fn blob_core(&self, _blobs_hex: &str) -> BoxFuture<'_, Result<Option<Core>, CastError>> {
+        Box::pin(async { Ok(None) })
+    }
+    fn clear_cache(&self, _opts: ClearCacheOptions) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
+    fn evict_behind(
+        &self,
+        _core_key_hex: &str,
+        _blob: BlobId,
+        _opts: EvictOptions,
+    ) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
+    fn find_entry(&self, _key: &str) -> BoxFuture<'_, Option<Value>> {
+        Box::pin(async {
+            self.tv.at(Point::Resolve, self.tv.faulted).await;
+            Some(film())
+        })
+    }
+    fn search(&self, _id: &str) -> BoxFuture<'_, Vec<Value>> {
+        Box::pin(async {
+            let mut item = film();
+            item["key"] = json!("film-key");
+            item["source"] = json!("");
+            item["local"] = json!(true);
+            vec![item]
+        })
+    }
+    fn warm(&self, _raw: &Value) -> BoxFuture<'_, ()> {
+        Box::pin(async {
+            self.tv.at(Point::Warm, self.tv.faulted).await;
+        })
+    }
+    fn close(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
+}
+
+/// A controller with the TV paired, over a node that reaches it.
+async fn setup(dir: &tempfile::TempDir, tv: Tv) -> (Arc<FakeNode>, Arc<CastController>) {
+    let mut saved = SavedReceivers::load(dir.path());
+    saved.set(SavedReceiver {
+        id: "tv".to_owned(),
+        name: "TV".to_owned(),
+        public_key: TV.to_owned(),
+        token: "t".to_owned(),
+    });
+    saved.save(dir.path()).expect("saved receivers");
+    let node = Arc::new(FakeNode {
+        tv: Arc::new(tv),
+        owners: Mutex::new(HashSet::new()),
+        dials: AtomicU64::new(0),
+        conns: Mutex::new(Vec::new()),
+        silent: Mutex::new(Vec::new()),
+    });
+    let get = node.clone();
+    let cast = Arc::new(
+        CastController::start(ControllerOptions {
+            storage: dir.path().to_path_buf(),
+            get_node: Arc::new(move || Some(get.clone() as Arc<dyn CastPeer>)),
+            get_lan_host: Arc::new(|| None),
+            mdns: false,
+            on_change: None,
+        })
+        .await
+        .expect("controller starts"),
+    );
+    node.tv
+        .cast
+        .set(Arc::downgrade(&cast))
+        .expect("the TV reaches the controller");
+    (node, cast)
+}
+
+fn tv(site: Site, fault: Option<Fault>, stop_at: Option<Point>) -> Tv {
+    Tv {
+        fault,
+        stop_at,
+        faulted: site.faulted(),
+        stopped: AtomicBool::new(false),
+        commands: Mutex::new(Vec::new()),
+        served: Mutex::new(Vec::new()),
+        cast: OnceLock::new(),
+    }
+}
+
+/// Opens a channel as `site` does; a reattach attaches, then drops the first link under the
+/// session so the sender opens the faulted channel on its own.
+async fn run(site: Site, node: &FakeNode, cast: &CastController) -> Result<(), CastError> {
+    match site {
+        Site::Pair => cast
+            .pair_receiver(&json!({ "address": TV, "code": "ABC234" }))
+            .await
+            .map(drop),
+        Site::Cast => cast
+            .cast_play(&json!({
+                "receiverId": "tv",
+                "streamUrl": "https://media.example/film.mp4"
+            }))
+            .await
+            .map(drop),
+        Site::Attach => cast
+            .cast_attach(&json!({ "receiverId": "tv" }))
+            .await
+            .map(drop),
+        Site::Reattach => {
+            let attached = cast.cast_attach(&json!({ "receiverId": "tv" })).await;
+            if attached.is_ok() {
+                let first = node.conns.lock().expect("conns")[0].clone();
+                first.close();
+            }
+            attached.map(drop)
+        }
+    }
+}
+
+/// Runs one peer-release row; returns what is wrong with it, if anything.
+async fn row(site: Site, fault: Fault) -> Option<String> {
+    let dir = tempfile::tempdir().expect("storage");
+    let (node, cast) = setup(&dir, tv(site, Some(fault), None)).await;
+    let faulted = site.faulted();
+    if let Err(error) = run(site, &node, &cast).await {
+        eprintln!("{site:?} × {fault:?}: {}", error.message);
+    }
+    // A reattach runs on its own once the link drops: wait for its dial, then for the peer to be
+    // left.
+    for _ in 0..750 {
+        if node.dials() >= faulted && node.joined() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let (dials, joined) = (node.dials(), node.joined());
+    cast.close().await;
+    if dials != faulted {
+        return Some(format!(
+            "{site:?} × {fault:?}: {dials} dials, the faulted one is {faulted}"
+        ));
+    }
+    (joined > 0).then(|| format!("{site:?} × {fault:?}: the receiver's peer is still joined"))
+}
+
+/// On the paused clock, so an open that waits out its timeout takes no wall time.
+#[tokio::test(start_paused = true)]
+async fn a_cast_channel_that_never_becomes_a_session_leaves_its_peer() {
+    let mut failed = Vec::new();
+    for site in SITES {
+        for fault in FAULTS {
+            failed.extend(row(site, fault).await);
+        }
+    }
+    assert!(
+        failed.is_empty(),
+        "{} of 20 rows failed:\n{}",
+        failed.len(),
+        failed.join("\n")
+    );
+}
+
+/// Runs one stop row; returns what is wrong with it, if anything.
+async fn stop_row(site: Site, point: Point) -> Option<String> {
+    let dir = tempfile::tempdir().expect("storage");
+    let (node, cast) = setup(&dir, tv(site, None, Some(point))).await;
+    let faulted = site.faulted();
+    let ran = match site {
+        Site::Cast => cast
+            .cast_play(&json!({ "receiverId": "tv", "key": "film-key" }))
+            .await
+            .map(drop),
+        Site::Pair | Site::Attach | Site::Reattach => run(site, &node, &cast).await,
+    };
+    if let Err(error) = ran {
+        eprintln!("{site:?} × stop during {point:?}: {}", error.message);
+    }
+    for _ in 0..150 {
+        if node.tv.stopped.load(Ordering::SeqCst) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let stopped = node.tv.stopped.load(Ordering::SeqCst);
+    let commands = node
+        .tv
+        .commands
+        .lock()
+        .expect("commands")
+        .iter()
+        .filter(|&&n| n == faulted)
+        .count();
+    let session = cast.status()["session"].clone();
+    cast.close().await;
+    if !stopped {
+        return Some(format!("{site:?}: the stop never came during {point:?}"));
+    }
+    if commands > 0 {
+        return Some(format!(
+            "{site:?} × stop during {point:?}: the TV got a command after the stop"
+        ));
+    }
+    (!session.is_null()).then(|| format!("{site:?} × stop during {point:?}: a session plays"))
+}
+
+/// A stop at any wait of a cast, an attach or a reattach keeps the TV from getting a command.
+#[tokio::test(start_paused = true)]
+async fn a_stop_during_an_open_sends_the_tv_no_command() {
+    let mut failed = Vec::new();
+    let mut rows = 0;
+    for (site, points) in STOP_SITES {
+        for &point in points {
+            rows += 1;
+            failed.extend(stop_row(site, point).await);
+        }
+    }
+    assert!(
+        failed.is_empty(),
+        "{} of {rows} rows failed:\n{}",
+        failed.len(),
+        failed.join("\n")
+    );
+}

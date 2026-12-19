@@ -8,6 +8,8 @@
 //! - P3: every LAN hold, topic count, direct peer join and listener an attempt took is released
 //!   when it ends, by any path.
 //! - P4: the inviter holds at most one request, and it is the joining device's.
+//! - P5: an inviter's approve grants the device's writer, approves the device and says it
+//!   approved, all three or none.
 //!
 //! The devices meet over in-memory connections, so each cell decides when a connection comes
 //! and goes. Attempt A starts first, attempt B second; B waits at its inviter while A's cell runs.
@@ -27,24 +29,27 @@ use protomux::{Mux, StreamInfo};
 use serde_json::json;
 use tempfile::TempDir;
 
+use super::Node as _;
 use super::api::CodedError;
 use super::core::{CoreNode, create_node};
 use super::network::ConnectionHandle;
 use super::pair_candidate_host::OP_RESULT;
 use super::pair_transport::PAIR_CANDIDATE_SPEC;
 use super::pairing::{
-    DevicePairing, PairAcceptOptions, PairAcceptResult, PairApproveResult, PairJoinOptions,
-    PairJoinResult, PairStartOptions,
+    DevicePairing, PAIR_SPEC, PairAcceptOptions, PairAcceptResult, PairApproveResult,
+    PairJoinOptions, PairJoinResult, PairStartOptions,
 };
-use crate::control_channel::{Control, ControlHandlers, RequestHandler, serve_channel};
+use crate::control_channel::{
+    Control, ControlHandlers, RequestHandler, open_channel, serve_channel,
+};
 use crate::control_protocol::Body;
 use crate::mnemonic::generate_recovery_phrase;
 use crate::pairing::{
-    create_pair_candidate_invite, derive_pair_candidate_keys, derive_pair_keys,
-    parse_pair_candidate_invite, parse_pair_invite,
+    compute_pair_request_mac, create_pair_candidate_invite, derive_pair_candidate_keys,
+    derive_pair_keys, parse_pair_candidate_invite, parse_pair_invite,
 };
 use crate::protocol::hex_encode;
-use crate::wire::peartube::PairCandidateResult;
+use crate::wire::peartube::{PairCandidateResult, PairRequest};
 
 /// The longest wait for one step; the devices are in one process.
 const STEP: Duration = Duration::from_secs(15);
@@ -93,6 +98,14 @@ enum Cell {
     JoinThenVaultLock,
     /// The device sends a pairing request and closes its pairing right behind it.
     JoinThenClose,
+    /// A device that sends its own writer key is approved and the inviter cancels right behind.
+    GrantThenCancel,
+    /// A device that sends its own writer key is approved and the inviter's vault locks right
+    /// behind.
+    GrantThenVaultLock,
+    /// A device that sends its own writer key is approved and the inviter closes its pairing
+    /// right behind.
+    GrantThenClose,
 }
 
 impl Cell {
@@ -103,11 +116,12 @@ impl Cell {
                 | Self::AcceptThenClose
                 | Self::ApproveThenClose
                 | Self::JoinThenClose
+                | Self::GrantThenClose
         )
     }
 }
 
-const CELLS: [Cell; 21] = [
+const CELLS: [Cell; 24] = [
     Cell::ConnectsLate,
     Cell::Rejected,
     Cell::ClosedBeforeRequest,
@@ -129,6 +143,9 @@ const CELLS: [Cell; 21] = [
     Cell::JoinThenCancel,
     Cell::JoinThenVaultLock,
     Cell::JoinThenClose,
+    Cell::GrantThenCancel,
+    Cell::GrantThenVaultLock,
+    Cell::GrantThenClose,
 ];
 
 /// A pairing call the cell sends as the worker does.
@@ -157,14 +174,16 @@ fn end_attempt(cell: Cell, pairing: &DevicePairing) -> &'static str {
         Cell::CancelWhileConnecting
         | Cell::AcceptThenCancel
         | Cell::ApproveThenCancel
-        | Cell::JoinThenCancel => {
+        | Cell::JoinThenCancel
+        | Cell::GrantThenCancel => {
             pairing.cancel("cancelled");
             "cancelled"
         }
         Cell::VaultLockWhileConnecting
         | Cell::AcceptThenVaultLock
         | Cell::ApproveThenVaultLock
-        | Cell::JoinThenVaultLock => {
+        | Cell::JoinThenVaultLock
+        | Cell::GrantThenVaultLock => {
             pairing.on_vault_lock();
             "vault_locked"
         }
@@ -203,6 +222,9 @@ async fn on_one_thread(cell: Cell) -> Findings {
                     Cell::ApproveThenCancel
                     | Cell::ApproveThenVaultLock
                     | Cell::ApproveThenClose => run_approve_then_end_cell(cell).await,
+                    Cell::GrantThenCancel | Cell::GrantThenVaultLock | Cell::GrantThenClose => {
+                        run_grant_then_end_cell(cell).await
+                    }
                     _ => run_join_then_end_cell(cell).await,
                 }
             })
@@ -588,7 +610,10 @@ async fn run_join_cell(cell: Cell) -> Findings {
         | Cell::ApproveThenClose
         | Cell::JoinThenCancel
         | Cell::JoinThenVaultLock
-        | Cell::JoinThenClose => unreachable!("a cell of its own runner"),
+        | Cell::JoinThenClose
+        | Cell::GrantThenCancel
+        | Cell::GrantThenVaultLock
+        | Cell::GrantThenClose => unreachable!("a cell of its own runner"),
     }
 
     deny(&inviter_a);
@@ -1016,10 +1041,109 @@ async fn run_join_then_end_cell(cell: Cell) -> Findings {
     found
 }
 
+/// Whether `inviter`'s channel lists `writer`.
+async fn lists_writer(inviter: &Peer, writer: &str) -> bool {
+    inviter
+        .node
+        .identity(false)
+        .await
+        .is_ok_and(|identity| identity.writers.iter().any(|w| w.key == writer))
+}
+
+/// A pairing request from a device that sends its own writer key (stock clients send zeros),
+/// then the inviter's approve with a cancel, a vault lock or the pairing's close right behind it.
+/// The approve was sent first: the device is approved, and the inviter grants its writer key and
+/// says it approved, all three or none.
+async fn run_grant_then_end_cell(cell: Cell) -> Findings {
+    let mut found = Findings::default();
+    let inviter = Peer::open(false).await;
+    let uri = inviter
+        .pairing()
+        .start(PairStartOptions::default())
+        .expect("start")
+        .uri
+        .expect("uri");
+    let invite = parse_pair_invite(&uri).expect("invite");
+    let keys = derive_pair_keys(&invite.invite_secret);
+
+    // The device is played by hand, so it can send a writer key of its own.
+    let device_key = [0x6b; 32];
+    let writer = [0x6e; 32];
+    let (inviter_mux, device_mux) = muxes();
+    let _conn = inviter.node.net().attach_test_conn(device_key, inviter_mux);
+    let ctrl = open_channel(&device_mux, &PAIR_SPEC, ControlHandlers::default(), STEP)
+        .await
+        .expect("the device's pairing channel");
+    let nonce_c = [7u8; 32];
+    let request = PairRequest {
+        session_id: invite.session_id,
+        nonce_c,
+        mac: compute_pair_request_mac(
+            &keys.invite_auth_key,
+            &invite.session_id,
+            &device_key,
+            &inviter.key(),
+            &nonce_c,
+            "Device",
+        ),
+        device_name: "Device".to_owned(),
+        channel_writer_key: writer,
+        account_writer_key: [0u8; 32],
+    };
+    let deciding = {
+        let ctrl = ctrl.clone();
+        tokio::spawn(async move { ctrl.call(0, request.into(), STEP).await })
+    };
+    let pairing = inviter.pairing();
+    let pending = eventually(|| pairing.status().pending_request.is_some()).await;
+    found.check("P4", pending, "the inviter holds no request");
+
+    let mut approve: Call<Result<PairApproveResult, CodedError>> = {
+        let pairing = inviter.pairing();
+        Box::pin(async move { pairing.approve("").await })
+    };
+    let sent = send(&mut approve).await;
+    end_attempt(cell, &inviter.pairing());
+    let approved = reply(sent, approve)
+        .await
+        .map(|done| done.map(|res| res.approved).map_err(|error| error.message));
+    let decision = match tokio::time::timeout(STEP, deciding).await {
+        Ok(Ok(Ok(Body::PairDecision(decision)))) => Ok(decision),
+        Ok(Ok(other)) => Err(format!("{other:?}")),
+        Ok(Err(error)) => Err(error.to_string()),
+        Err(_) => Err("still running".to_owned()),
+    };
+    let device_approved = decision.as_ref().is_ok_and(|decision| decision.approved);
+    let granted = lists_writer(&inviter, &hex_encode(&writer)).await;
+    let said = matches!(approved, Some(Ok(true)));
+    found.check(
+        "P5",
+        granted == device_approved && said == device_approved,
+        format!("granted {granted}, device approved {device_approved}, approve said {approved:?}"),
+    );
+    found.check(
+        "P5",
+        device_approved,
+        format!(
+            "the approve sent before the end lost to it: {:?}",
+            decision.map(|decision| decision.error)
+        ),
+    );
+    found.check(
+        "P4",
+        inviter.pairing().status().pending_request.is_none(),
+        "the inviter still holds the request",
+    );
+
+    ctrl.close();
+    inviter.close().await;
+    found
+}
+
 /// The matrix: every cell runs on fresh devices, and the table of what broke is the failure.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn overlapping_pairing_attempts_keep_the_pairing_invariants() {
-    let mut table = format!("{:<28} P1  P2  P3  P4\n", "cell");
+    let mut table = format!("{:<28} P1  P2  P3  P4  P5\n", "cell");
     let mut failures = Vec::new();
     for cell in CELLS {
         let found = match cell {
@@ -1038,17 +1162,21 @@ async fn overlapping_pairing_attempts_keep_the_pairing_invariants() {
             | Cell::ApproveThenClose
             | Cell::JoinThenCancel
             | Cell::JoinThenVaultLock
-            | Cell::JoinThenClose => on_one_thread(cell).await,
+            | Cell::JoinThenClose
+            | Cell::GrantThenCancel
+            | Cell::GrantThenVaultLock
+            | Cell::GrantThenClose => on_one_thread(cell).await,
             _ => run_join_cell(cell).await,
         };
         let mark = |invariant| if found.broke(invariant) { "X " } else { "ok" };
         table.push_str(&format!(
-            "{:<28} {}  {}  {}  {}\n",
+            "{:<28} {}  {}  {}  {}  {}\n",
             format!("{cell:?}"),
             mark("P1"),
             mark("P2"),
             mark("P3"),
-            mark("P4")
+            mark("P4"),
+            mark("P5")
         ));
         for (invariant, what) in found.0 {
             failures.push(format!("{cell:?} {invariant}: {what}"));
