@@ -18,7 +18,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::art::{CINEMETA_URL, SendOptions, send_bytes};
+use crate::art::{CINEMETA_URL, SendOptions, send_bytes_until};
 use crate::external::http_client::BROWSER_UA;
 use crate::meta_image::sniff_art_header;
 use crate::meta_transcode::transcode_art_and_thumbhash;
@@ -637,7 +637,7 @@ impl MetaMirror {
             return Err(MIRROR_STOPPED_ERR.to_owned());
         }
         self.require_clearnet()?;
-        let res = send_bytes(
+        let res = send_bytes_until(
             url,
             SendOptions {
                 headers,
@@ -646,9 +646,13 @@ impl MetaMirror {
                 allow_private: self.allow_private,
                 ..Default::default()
             },
+            || self.stopped(),
         )
-        .await
-        .map_err(|e| e.to_string())?;
+        .await;
+        if self.stopped() {
+            return Err(MIRROR_STOPPED_ERR.to_owned());
+        }
+        let res = res.map_err(|e| e.to_string())?;
         if !(200..300).contains(&res.status) {
             return Err(format!("HTTP {} fetching {url}", res.status));
         }

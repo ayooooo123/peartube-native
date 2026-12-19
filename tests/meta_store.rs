@@ -818,11 +818,12 @@ async fn a_catalog_scan_is_bounded_by_its_limit_and_its_stop() {
                 if sock.read(&mut req_buf).await.unwrap_or(0) == 0 {
                     continue;
                 }
-                sock.write_all(
-                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                )
-                .await
-                .unwrap_or(());
+                let reply: &[u8] = if Some(hit) == stop_at {
+                    b"HTTP/1.1 302 Found\r\nLocation: /target\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                } else {
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                };
+                sock.write_all(reply).await.unwrap_or(());
             }
         });
         let mirror = MetaMirror::new(

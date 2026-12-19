@@ -134,11 +134,22 @@ pub async fn send(url: &str, opts: SendOptions) -> Result<HttpResponse, HttpErro
 
 /// `send` with `binary`: the same exchange, with the reply's body as its bytes.
 pub async fn send_bytes(url: &str, opts: SendOptions) -> Result<HttpResponse<Vec<u8>>, HttpError> {
+    send_bytes_until(url, opts, || false).await
+}
+
+pub(crate) async fn send_bytes_until(
+    url: &str,
+    opts: SendOptions,
+    stopped: impl Fn() -> bool,
+) -> Result<HttpResponse<Vec<u8>>, HttpError> {
     let mut current = Url::parse(url).map_err(|_| HttpError::new("Not a valid link"))?;
     let mut redirects = opts.redirects;
     loop {
         if !matches!(current.scheme(), "http" | "https") {
             return Err(HttpError::new("Only http(s) links can be added"));
+        }
+        if stopped() {
+            return Err(HttpError::new("Request cancelled"));
         }
         let response = tokio::time::timeout(opts.timeout, hop(&current, &opts))
             .await
