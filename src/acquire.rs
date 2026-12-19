@@ -206,8 +206,10 @@ impl Cancel {
     }
 
     pub async fn aborted(&self) {
-        while !self.is_aborted() {
-            self.notify.notified().await;
+        // Subscribe before checking the flag: notify_waiters does not store a permit.
+        let notified = self.notify.notified();
+        if !self.is_aborted() {
+            notified.await;
         }
     }
 }
@@ -1318,13 +1320,15 @@ async fn open_source(
         if cancel.is_aborted() {
             return Err(AcquireError::Message("Cancelled".into()));
         }
-        let response = http
-            .open(SourceRequest {
+        let response = tokio::select! {
+            biased;
+            () = cancel.aborted() => return Err(AcquireError::Message("Cancelled".into())),
+            result = http.open(SourceRequest {
                 url: current.as_str().to_owned(),
                 headers: headers.clone(),
                 timeout,
-            })
-            .await?;
+            }) => result?,
+        };
         let location = header(&response.headers, "location").map(str::to_owned);
         if (300..400).contains(&response.status) && location.is_some() && redirects < 10 {
             let location = location.unwrap_or_default();
@@ -1377,6 +1381,8 @@ pub struct Resumable {
     reconnects: u32,
     current: Option<Box<dyn AsyncRead + Send + Unpin>>,
     pending: Option<PendingResponse>,
+    // Keep the subscription across polls, including backoff and silent body reads.
+    aborted: Pin<Box<dyn Future<Output = ()> + Send>>,
     delay: Option<Pin<Box<Sleep>>>,
     deadline: Option<Pin<Box<Sleep>>>,
     last_error: Option<String>,
@@ -1417,7 +1423,9 @@ struct ResumableConfig {
 
 impl Resumable {
     fn new(config: ResumableConfig, first: SourceResponse) -> Self {
+        let cancel = config.cancel.clone();
         Self {
+            aborted: Box::pin(async move { cancel.aborted().await }),
             http: config.http,
             url: config.url,
             base_headers: config.base_headers,
@@ -1550,6 +1558,9 @@ impl AsyncRead for Resumable {
         let this = self.get_mut();
         if this.eof {
             return Poll::Ready(Ok(()));
+        }
+        if this.cancelled() || this.aborted.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(Err(std::io::Error::other("Cancelled")));
         }
         loop {
             if this.cancelled() {

@@ -1869,6 +1869,107 @@ fn assert_shows(job: &Value, want: &[(&str, Shows)], label: &str) {
     }
 }
 
+/// The receiver closes only when the pending read or open is dropped.
+struct SilentReader(tokio::sync::oneshot::Sender<()>);
+
+impl AsyncRead for SilentReader {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        _: &mut ReadBuf<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        self.get_mut().0.poll_closed(cx).map(|()| Ok(()))
+    }
+}
+
+struct SilentTorrent {
+    blocked: tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Receiver<()>>,
+}
+
+impl HttpOpen for SilentTorrent {
+    fn open(
+        &self,
+        request: SourceRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<SourceResponse, SourceError>> + Send>> {
+        let blocked = self.blocked.clone();
+        Box::pin(async move {
+            let body: BoxReader = if request.url.ends_with("/next") {
+                Box::new(&b"abcdefgh"[..])
+            } else if request.url.ends_with("/range")
+                && !request
+                    .headers
+                    .iter()
+                    .any(|(name, _)| name.eq_ignore_ascii_case("range"))
+            {
+                Box::new(&b"abcd"[..])
+            } else {
+                let (mut held, released) = tokio::sync::oneshot::channel();
+                blocked.send(released).unwrap();
+                if !request.url.ends_with("/read") {
+                    held.closed().await;
+                    unreachable!("the test keeps the receiver until cancellation")
+                }
+                Box::new(SilentReader(held))
+            };
+            Ok(SourceResponse {
+                status: 200,
+                headers: vec![("content-length".into(), "8".into())],
+                url: request.url,
+                body,
+            })
+        })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelling_a_silent_torrent_releases_the_reader_and_slot() {
+    for stage in ["read", "range", "open"] {
+        let (blocked, mut waiting) = tokio::sync::mpsc::unbounded_channel();
+        let harness = Harness::with_source(
+            AcquirePath::Acquirer,
+            None,
+            Some(Arc::new(SilentTorrent { blocked })),
+            |_, opts| {
+                opts.concurrency = 1;
+                opts.retry_delay = Duration::from_millis(10);
+            },
+        );
+        let acquirer = harness.acquirer.as_ref().unwrap();
+        for session in [stage, "next"] {
+            add_film(
+                &harness,
+                session,
+                session,
+                &format!("http://peartube.internal/external/stream/{session}"),
+                &[],
+            );
+        }
+        let released = tokio::time::timeout(Duration::from_secs(2), waiting.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let jobs = acquirer.list();
+        assert_eq!(jobs[1]["status"], "queued");
+        if stage == "range" {
+            assert_eq!(jobs[0]["bytes"], 4);
+        }
+        acquirer.cancel(jobs[0]["jobId"].as_str().unwrap()).unwrap();
+        let promptly = tokio::time::timeout(Duration::from_secs(1), async {
+            assert!(released.await.is_err());
+            acquirer.wait_idle().await;
+        })
+        .await;
+        assert!(
+            promptly.is_ok(),
+            "{stage}: Cancel must release the reader and slot"
+        );
+        assert_eq!(
+            acquirer.get(jobs[1]["jobId"].as_str().unwrap()).unwrap()["status"],
+            "done"
+        );
+    }
+}
+
 struct PeerRow {
     name: &'static str,
     session: &'static str,
