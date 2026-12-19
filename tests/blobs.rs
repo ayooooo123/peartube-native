@@ -2177,6 +2177,81 @@ async fn a_reopened_blob_core_counts_its_downloads() {
     assert_eq!(h.blobs.cached_total_bytes().await, byte_length);
 }
 
+/// A relay keeps 24 blob cores open and closes the oldest, and `p2p-replicate` opens every core
+/// to count it before it copies, so its downloads land on reopened cores. A reopened core must
+/// still record the peer that serves it: otherwise that source relay's `peartube/bulk-busy`
+/// claim never counts, and the replica keeps pulling while the source's viewers stall.
+#[tokio::test]
+async fn a_reopened_blob_core_still_records_the_peer_that_serves_it() {
+    let h = harness([0x74; 32], [0x75; 32], 1).await;
+    let writer_dir = tempfile::tempdir().unwrap();
+    let writer_store = Corestore::open(writer_dir.path()).unwrap();
+    let writer = writer_store
+        .get(StoreGetOptions {
+            key_pair: Some(hypercore::crypto::KeyPair::from_seed(&[0x76; 32])),
+            ..Default::default()
+        })
+        .await
+        .expect("writer core");
+    writer.append(&[vec![9u8; 4096]]).await.expect("append");
+    let key = *writer.key();
+    let writer_peer = h.store.create_key_pair("remote-writer").public_key;
+
+    let first = h.blobs.blob_core(&key).await.expect("first open");
+    for i in 0..30 {
+        let idle = h.store.create_key_pair(format!("idle-{i}")).public_key;
+        h.blobs.blob_core(&idle).await.expect("idle core");
+    }
+    assert!(
+        first.core().is_closed(),
+        "premise: the 24-core cap closed the oldest core"
+    );
+    drop(first);
+    let viewer = h.blobs.blob_core(&key).await.expect("reopened core");
+
+    let ((ar, aw), (br, bw)) = protomux::memory::duplex(64);
+    let handshake = Some([7u8; 64]);
+    let ma = protomux::Mux::new(
+        ar,
+        aw,
+        protomux::StreamInfo {
+            is_initiator: true,
+            handshake_hash: handshake,
+            remote_public_key: None,
+        },
+    );
+    let mb = protomux::Mux::new(
+        br,
+        bw,
+        protomux::StreamInfo {
+            is_initiator: false,
+            handshake_hash: handshake,
+            remote_public_key: Some(writer_peer),
+        },
+    );
+    writer.core().replicate(&ma);
+    viewer.core().replicate(&mb);
+    let block = tokio::time::timeout(
+        Duration::from_secs(10),
+        viewer.get(0, GetOptions::default()),
+    )
+    .await
+    .expect("download")
+    .expect("download ok")
+    .expect("block");
+    assert_eq!(&block[..], vec![9u8; 4096].as_slice());
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !h.blobs.is_source_peer(&hex(&writer_peer)) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the reopened core records the peer that served it"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    ma.destroy();
+    mb.destroy();
+}
+
 #[tokio::test]
 async fn concurrent_reopens_share_one_session_that_eviction_closes() {
     let h = harness([0x86; 32], [0x87; 32], 1).await;

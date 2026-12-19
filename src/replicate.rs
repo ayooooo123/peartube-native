@@ -164,8 +164,14 @@ impl Replicator {
         tokio::time::sleep(wait).await;
     }
 
-    async fn wait_while_peers_busy(&self) {
-        while !self.0.closed.load(Ordering::SeqCst) && self.0.traffic.peers_busy() {
+    /// Backfill stands down while this relay serves viewers (its disk and uplink are theirs) or a
+    /// source relay reports viewers over `peartube/bulk-busy`.
+    fn viewers_busy(&self) -> bool {
+        self.0.traffic.serving_viewers() || self.0.traffic.peers_busy()
+    }
+
+    async fn wait_while_viewers_busy(&self) {
+        while !self.0.closed.load(Ordering::SeqCst) && self.viewers_busy() {
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
     }
@@ -432,7 +438,7 @@ impl Replicator {
             .checked_div(slice.length)
             .map_or(65_536, |avg| avg.max(4096));
         let window = (16 * 1024 * 1024 / avg).clamp(16, 256);
-        self.wait_while_peers_busy().await;
+        self.wait_while_viewers_busy().await;
         let mut cur = self.open_window(core, slice.offset, end, window, avg).await;
         let mut next = match &cur {
             Some(w) if w.end < end => self.open_window(core, w.end, end, window, avg).await,
@@ -452,12 +458,12 @@ impl Replicator {
                 if !self.running() {
                     return Outcome::Closed;
                 }
-                if self.0.traffic.peers_busy() {
+                if self.viewers_busy() {
                     // Drop the windows so no requests sit queued at the seeder, then resume here.
                     let resume = window_now.start;
                     drop(next.take());
                     drop(window_now);
-                    self.wait_while_peers_busy().await;
+                    self.wait_while_viewers_busy().await;
                     if !self.running() {
                         return Outcome::Closed;
                     }
@@ -531,7 +537,7 @@ impl Replicator {
         let stop = end.min(start + window);
         let missing = (stop - start).saturating_sub(core.count_local(start, stop));
         self.pace(missing * avg).await;
-        self.wait_while_peers_busy().await;
+        self.wait_while_viewers_busy().await;
         if !self.running() {
             return None;
         }
@@ -703,10 +709,7 @@ impl MirrorPlugin<CoreNode> for Replicator {
             );
             map.insert("minFreeBytes".into(), json!(config.min_free_bytes));
             map.insert("freeDiskBytes".into(), json!(self.free_disk()));
-            map.insert(
-                "waitingForViewers".into(),
-                json!(self.0.traffic.peers_busy()),
-            );
+            map.insert("waitingForViewers".into(), json!(self.viewers_busy()));
         }
         info
     }
