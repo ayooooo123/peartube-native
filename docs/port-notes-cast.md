@@ -85,10 +85,16 @@ it, subscribes, and sends `load` (20 s) or `status` (10 s). The session records 
 (`Receiver connection closed`); the retry keeps the attempt its first try started with, so a newer
 cast, attach or stop issued meanwhile wins and the retry refuses to install its connection.
 `connectReceiver` itself opens one connection and one channel on it: a connection that is already
-gone is reported, not redialed. A `stop` resets the receiver's state as `updateState(idleCastState())`
-does, spreading the idle fields over the old state (the player's `videoDecoder` and
-`droppedFrames` survive it). When the channel closes under the active session, the controller
-re-attaches to the TV on the link that is left.
+gone is reported, not redialed. As the app's `withReceiver` (app #919), each channel joins the
+receiver's peer under an owner of its own (`cast:<n>`), so a pairing or a newer cast never leaves
+the join of a live session to the same TV. The channel and its join live in one value
+(`ReceiverLink`) that closes the channel and leaves the peer when dropped: an open that fails,
+times out, is replaced by a newer cast or a stop, or is closed with the controller drops it; only
+the session `claim` makes active keeps it, until a stop, a newer session or its channel's close
+takes it out. A `stop` resets the receiver's state as `updateState(idleCastState())` does,
+spreading the idle fields over the old state (the player's `videoDecoder` and `droppedFrames`
+survive it). When the channel closes under the active session, the controller leaves that
+session's join and re-attaches to the TV on the link that is left.
 
 Pairing: by a `peartube://receiver/<64-hex key>?token=…` link (the token is trusted as given), or
 by the 64-hex key plus the code. A discovered receiver contributes its LAN address, display name
@@ -113,7 +119,8 @@ opens, and a stop or reopen closes it before the node it drives.
 `src/cast/traits.rs` narrows the host to what the app's node API offers:
 
 - `CastPeer` — `peerKey`, `privateRouting`, `hasLan`, `lanEndpoint`, `status`, `joinLanTopic`,
-  `peerConnections`, `onConnection`, `connectPeer`, `openUri`, `blobCore`, `clearCache`,
+  `peerConnections`, `onConnection`, `connectPeer` and `leavePeer` (both with the join's owner),
+  `openUri`, `blobCore`, `clearCache`,
   `evictBehind`, `findEntry`, `search`, `warm`, `close`.
 - `PeerConnection` — `id`, `remotePublicKey`, `isLan` (`node.isLanConnection`), `destroyed`, `mux`
   (`Protomux.from(conn)`), `closed` and `close`.

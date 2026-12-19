@@ -168,11 +168,13 @@ impl CastPeer for NodePeer {
     fn connect_peer(
         &self,
         key: &str,
+        owner: &str,
         lan: Option<LanAddress>,
         timeout: Duration,
     ) -> BoxFuture<'_, Result<PeerConn, CastError>> {
         let node = Arc::clone(&self.node);
         let key = key.to_lowercase();
+        let owner = owner.to_owned();
         Box::pin(async move {
             if parse_hex32(&key).is_none() {
                 return Err(CastError::new("A peer key is 64 hex characters", 0));
@@ -205,7 +207,7 @@ impl CastPeer for NodePeer {
                     public_key: key.clone(),
                 });
             }
-            let cancel_lan_first = net.join_peer_with_handle("cast", &key, had_lan);
+            let cancel_lan_first = net.join_peer_with_handle(&owner, &key, had_lan);
             let result = tokio::time::timeout(timeout, rx).await;
             if let Some(handle) = cancel_lan_first {
                 handle.abort();
@@ -214,14 +216,14 @@ impl CastPeer for NodePeer {
             match result {
                 Ok(Ok(handle)) => Ok(Arc::new(Conn::new(handle)) as PeerConn),
                 _ => {
-                    net.leave_peer("cast", &key);
+                    net.leave_peer(&owner, &key);
                     Err(CastError::new("The peer did not connect", 0))
                 }
             }
         })
     }
-    fn leave_peer(&self, key: &str) {
-        self.node.net().leave_peer("cast", key);
+    fn leave_peer(&self, key: &str, owner: &str) {
+        self.node.net().leave_peer(owner, key);
     }
     fn open_uri(
         &self,
