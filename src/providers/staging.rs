@@ -6,13 +6,19 @@
 //! holds half a pair until the file system call or `toWellFormed` replaces it with the same. Both
 //! count as three bytes toward a name's byte limit.
 
+pub(crate) mod save_jobs;
+
+use std::collections::HashSet;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
+use futures_util::future::{BoxFuture, Shared};
+use icu_normalizer::ComposingNormalizerBorrowed;
 use serde_json::{Value, json};
 
+use crate::external::store::{StateRead, read_state_bytes};
 use crate::protocol::{is_js_space, js_trim, truncate_utf16};
 
 /// A mirror told which album it fills pins its folder to that release in this dot file (skipped by
@@ -66,18 +72,133 @@ pub fn clip_bytes(text: &str, max: usize) -> &str {
     text
 }
 
-/// `<dir>/<name>`, or `<stem> (2)<ext>`… when that name is taken: a mirror never overwrites a file
-/// already there.
-pub(crate) fn free_path(dir: &Path, name: &str) -> PathBuf {
-    let (stem, ext) = split_ext(name);
-    let mut candidate = dir.join(name);
-    for n in 2..1000 {
-        if std::fs::metadata(&candidate).is_err() {
-            return candidate;
+/// Pin paths whose last read failed (`readJsonState` keeps such a path blocked): every later read
+/// fails too, also with the pin gone, until a read finds a valid pin.
+fn blocked_pins() -> MutexGuard<'static, HashSet<PathBuf>> {
+    static BLOCKED: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Mutex::default);
+    BLOCKED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// The release that the [`ALBUM_PIN`] of `dir` names, or `None` when `dir` has no pin
+/// (`pinnedRelease`). Fails when a pin is there but cannot be read or names no release, or when
+/// only a moved-aside copy of a pin is there: then nothing shows whose folder it is, so no save may
+/// take it or write a new pin. The pin stays where it is (no quarantine).
+pub(crate) fn pinned_release(dir: &Path) -> Result<Option<String>, String> {
+    let path = dir.join(ALBUM_PIN);
+    let bytes = match read_state_bytes(&path).map_err(|error| error.message())? {
+        StateRead::Missing if blocked_pins().contains(&path) => {
+            return Err(format!(
+                "State file is quarantined awaiting recovery ({})",
+                path.display()
+            ));
         }
-        candidate = dir.join(format!("{stem} ({n}){ext}"));
+        StateRead::Missing => return Ok(None),
+        StateRead::Loaded { bytes, .. } => bytes,
+    };
+    let release = std::str::from_utf8(&bytes)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&crate::ipc::well_formed(text)).ok())
+        .and_then(|pin| match pin.get("release") {
+            Some(Value::String(release)) if !release.is_empty() => Some(release.clone()),
+            _ => None,
+        });
+    match release {
+        Some(release) => {
+            blocked_pins().remove(&path);
+            Ok(Some(release))
+        }
+        None => {
+            blocked_pins().insert(path);
+            Err("State file failed schema validation".to_owned())
+        }
     }
-    candidate
+}
+
+/// Whether a file is at `path`, or its sidecar (`<path>.json`) is (`nameTaken`). A file placed
+/// beside a sidecar another program wrote would pair with it: the import reads it as the file's
+/// sidecar, and a removal of the file deletes it.
+pub(crate) fn name_taken(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok()
+        || std::fs::symlink_metadata(format!("{}.json", path.display())).is_ok()
+}
+
+/// The last numbered name [`free_path`] tries: `<stem> (999)<ext>`.
+const LAST_FREE_NUMBER: u32 = 999;
+
+/// The key by which a case-insensitive or normalization-insensitive volume (APFS, HFS+, NTFS,
+/// exFAT) can compare two names (`nameKey`): `Clip` and `clip`, or `Café` in NFC and in NFD, can
+/// be one file there. Two names with one key are never given to two files, on any host.
+pub(crate) fn name_key(path: &str) -> String {
+    let folded = path.to_uppercase().to_lowercase();
+    ComposingNormalizerBorrowed::new_nfc()
+        .normalize(&folded)
+        .into_owned()
+}
+
+/// The keys of the paths in `taken` and of the names in `dir` (none when `dir` is not made yet).
+fn taken_keys(dir: &Path, taken: &[PathBuf]) -> std::io::Result<HashSet<String>> {
+    let mut keys: HashSet<String> = taken
+        .iter()
+        .map(|path| name_key(&path.to_string_lossy()))
+        .collect();
+    match std::fs::read_dir(dir) {
+        Ok(entries) => {
+            for entry in entries {
+                keys.insert(name_key(&dir.join(entry?.file_name()).to_string_lossy()));
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    Ok(keys)
+}
+
+/// `<dir>/<name>`, or `<stem> (2)<ext>` up to `<stem> (999)<ext>` when that name is taken: a mirror
+/// never overwrites a file already there, or pairs with a sidecar already there. A name is taken
+/// when its key ([`name_key`]) or the key of its sidecar is the key of a name in `dir` or of a path
+/// in `taken` (paths already given to other files of the same placement, not on disk yet), or when
+/// [`name_taken`] finds it. Fails (`EEXIST`) when every one of those names is taken.
+pub(crate) fn free_path(dir: &Path, name: &str, taken: &[PathBuf]) -> std::io::Result<PathBuf> {
+    first_free(dir, name, &taken_keys(dir, taken)?)
+}
+
+fn first_free(dir: &Path, name: &str, keys: &HashSet<String>) -> std::io::Result<PathBuf> {
+    let (stem, ext) = split_ext(name);
+    for n in 1..=LAST_FREE_NUMBER {
+        let candidate = if n == 1 {
+            dir.join(name)
+        } else {
+            dir.join(format!("{stem} ({n}){ext}"))
+        };
+        let key = name_key(&candidate.to_string_lossy());
+        if !keys.contains(&key) && !keys.contains(&format!("{key}.json")) && !name_taken(&candidate)
+        {
+            return Ok(candidate);
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        format!(
+            "No free name for “{name}” in its folder: “{stem} ({LAST_FREE_NUMBER}){ext}” and every name before it are taken"
+        ),
+    ))
+}
+
+/// A free path in `dir` for each of `names`, all chosen before the first file moves (`freePaths`):
+/// two files never get the same name or two names with one key, and a folder with no free name for
+/// one file fails the placement before it places any file.
+pub(crate) fn free_paths(dir: &Path, names: &[String]) -> std::io::Result<Vec<PathBuf>> {
+    let mut keys = taken_keys(dir, &[])?;
+    names
+        .iter()
+        .map(|name| {
+            let dest = first_free(dir, name, &keys)?;
+            keys.insert(name_key(&dest.to_string_lossy()));
+            Ok(dest)
+        })
+        .collect()
 }
 
 /// A file name as its stem and its extension with the dot (`basename(name, ext)` and
@@ -151,22 +272,30 @@ pub fn format_album_dir(
 /// deletion reads.
 pub(crate) fn note_mirrored(dir: &Path, names: &[String]) -> std::io::Result<()> {
     let file = dir.join(MIRRORED_LIST);
-    let listed = std::fs::read_to_string(&file)
-        .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&crate::ipc::well_formed(&text)).ok());
+    // A corrupt list is moved aside and never overwritten: deletion reads it to tell the files
+    // this relay mirrored from the owner's.
+    let listed = crate::external::store::load_json_state(&file, Vec::new, |bytes| {
+        let text = std::str::from_utf8(bytes).map_err(|err| err.to_string())?;
+        match serde_json::from_str::<Value>(&crate::ipc::well_formed(text)) {
+            Ok(Value::Array(list)) => Ok(list),
+            Ok(_) => Err("State file failed schema validation".to_owned()),
+            Err(err) => Err(err.to_string()),
+        }
+    })
+    .map_err(|err| std::io::Error::other(err.message()))?;
     let mut next: Vec<Value> = Vec::new();
-    let listed = listed
-        .as_ref()
-        .and_then(Value::as_array)
+    for name in listed
         .into_iter()
-        .flatten();
-    for name in listed.cloned().chain(names.iter().map(|name| json!(name))) {
+        .chain(names.iter().map(|name| json!(name)))
+    {
         // A list or an object is never the same as another one, as in the app's `Set`.
         if name.is_array() || name.is_object() || !next.contains(&name) {
             next.push(name);
         }
     }
-    std::fs::write(file, format!("{}\n", Value::Array(next)))
+    let text = format!("{}\n", Value::Array(next));
+    crate::external::store::write_json_state_mode(&file, text.as_bytes(), None)
+        .map_err(|err| std::io::Error::other(err.message()))
 }
 
 /// A provider's finished files moving into the import folder (the app's `place`). The host runs
@@ -195,14 +324,62 @@ impl PlaceError {
     }
 }
 
-/// What one import answers (`scanFolder`'s result), or why nothing was placed.
-pub type PlaceFuture = Pin<Box<dyn Future<Output = Result<Value, PlaceError>> + Send>>;
+/// A channel write that ran past its limit and still runs: settles with the op once it lands (and
+/// the ledger is up to date), or `None` if it fails.
+pub type LateOp = Shared<BoxFuture<'static, Option<Value>>>;
+
+/// A file of an import whose channel write still runs (`scan.late`): not failed, not yet imported.
+#[derive(Clone)]
+pub struct LateFile {
+    pub file: String,
+    pub rel: String,
+    pub error: String,
+    pub written: LateOp,
+}
+
+/// The sha256 that the ledger records for a path inside the imported folder, when the record
+/// matches the file as it now is (`scan.recorded`).
+pub type Recorded = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
+/// What one import answers (`scanFolder`'s result): `result` is `{ scanned, ingested, failed,
+/// items }` as JSON; `late` lists the files whose write still runs; `recorded` reads the ledger.
+#[derive(Clone)]
+pub struct Scan {
+    pub result: Value,
+    pub late: Vec<LateFile>,
+    pub recorded: Option<Recorded>,
+}
+
+impl Scan {
+    /// What a provider with no host to import for it answers: nothing was imported.
+    pub fn empty() -> Self {
+        Self {
+            result: json!({ "scanned": 0, "ingested": 0, "items": [] }),
+            late: Vec::new(),
+            recorded: None,
+        }
+    }
+
+    /// The rows of `result[key]` (`items`, `failed`).
+    pub fn rows(&self, key: &str) -> &[Value] {
+        self.result
+            .get(key)
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
+}
+
+/// What one import answers, or why nothing was placed.
+pub type PlaceFuture = Pin<Box<dyn Future<Output = Result<Scan, PlaceError>> + Send>>;
 
 /// The host's `placeAndScan`, as a provider is given it. `place` runs once no other import holds
 /// the folder, and the import starts in the same step, so no other import sees a half-placed
 /// album. While the host waits nothing is placed: a save that is cancelled, or that the host
-/// gives up on, leaves nothing behind.
-pub type PlaceAndScan = Arc<dyn Fn(Place, Cancelled) -> PlaceFuture + Send + Sync>;
+/// gives up on, leaves nothing behind. With `await_late` (`awaitLate`) the host also waits, for
+/// a bounded time, for the writes that ran past their limit; a caller that tracks `late` itself
+/// passes false.
+pub type PlaceAndScan = Arc<dyn Fn(Place, Cancelled, bool) -> PlaceFuture + Send + Sync>;
 
 /// Whether a row of the import's answer is a file this save placed. By path inside the import
 /// folder (the app's `rel === folder/file`): another album's file of the same name is not this
@@ -216,4 +393,112 @@ pub fn placed_here(row: &Value, placed: &[String], folder: &str) -> bool {
                 .and_then(|rest| rest.strip_prefix('/'))
                 == Some(file)
     })
+}
+
+#[cfg(test)]
+mod name_key_tests {
+    use super::*;
+
+    // staging-name-keys.test.js: names that one case-insensitive or normalization-insensitive
+    // volume reads as one file get different numbers in one placement.
+    fn plan(dir: &Path, names: &[&str]) -> Vec<String> {
+        let names: Vec<String> = names.iter().map(|name| (*name).to_owned()).collect();
+        free_paths(dir, &names)
+            .expect("plan")
+            .iter()
+            .map(|path| {
+                path.file_name()
+                    .expect("a file name")
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn names_that_differ_only_in_case_get_different_numbers() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let dir = root.path().join("Album");
+        assert_eq!(
+            plan(&dir, &["Clip.m4a", "clip.m4a", "CLIP.m4a"]),
+            ["Clip.m4a", "clip (2).m4a", "CLIP (3).m4a"]
+        );
+    }
+
+    #[test]
+    fn nfc_and_nfd_forms_of_a_name_get_different_numbers() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let dir = root.path().join("Album");
+        assert_eq!(
+            plan(&dir, &["Caf\u{e9}.m4a", "Cafe\u{301}.m4a", "CAF\u{c9}.m4a"]),
+            ["Caf\u{e9}.m4a", "Cafe\u{301} (2).m4a", "CAF\u{c9} (3).m4a"]
+        );
+    }
+
+    #[test]
+    fn a_numbered_name_takes_that_number_for_every_case() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let dir = root.path().join("Album");
+        assert_eq!(
+            plan(&dir, &["Clip (2).m4a", "clip.m4a", "CLIP.m4a"]),
+            ["Clip (2).m4a", "clip.m4a", "CLIP (3).m4a"]
+        );
+    }
+
+    #[test]
+    fn a_planned_path_in_taken_takes_the_names_with_its_key() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let dir = root.path().join("Album");
+        assert_eq!(
+            free_path(&dir, "clip.m4a", &[dir.join("Clip.m4a")]).expect("free"),
+            dir.join("clip (2).m4a")
+        );
+    }
+
+    #[test]
+    fn a_file_or_sidecar_in_the_folder_takes_the_names_with_its_key() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let dir = root.path();
+        std::fs::write(dir.join("Clip.m4a"), "the owner's clip").expect("file");
+        std::fs::write(dir.join("clip (2).m4a.json"), "{\"id\":\"theirs\"}").expect("sidecar");
+        assert_eq!(plan(dir, &["CLIP.m4a"]), ["CLIP (3).m4a"]);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("Clip.m4a")).expect("kept"),
+            "the owner's clip"
+        );
+    }
+
+    // provider-placement-names.test.js: a pin that does not show whose folder it is blocks every
+    // read, also once it is gone, until a valid pin is there; the pin is never moved aside.
+    #[test]
+    fn a_bad_pin_blocks_every_read_until_a_valid_pin_is_there() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let dir = root.path();
+        assert_eq!(pinned_release(&dir.join("no folder")), Ok(None));
+        let pin = dir.join(ALBUM_PIN);
+        std::fs::write(&pin, r#"{"release":"yt:abc","title":"Album"}"#).expect("pin");
+        assert_eq!(pinned_release(dir), Ok(Some("yt:abc".to_owned())));
+        for text in [
+            "{\"release\":\"yt:",
+            "null\n",
+            "{\"title\":\"Album\"}\n",
+            "{\"release\":\"\"}\n",
+        ] {
+            std::fs::write(&pin, text).expect("bad pin");
+            for _ in 0..2 {
+                let error = pinned_release(dir).expect_err(text);
+                assert!(error.to_lowercase().contains("state file"), "{error}");
+            }
+            assert_eq!(std::fs::read_to_string(&pin).expect("kept"), text);
+        }
+        std::fs::remove_file(&pin).expect("rm");
+        assert!(
+            pinned_release(dir).is_err(),
+            "the pin is gone, the block stays"
+        );
+        std::fs::write(&pin, r#"{"release":"yt:abc"}"#).expect("pin");
+        assert_eq!(pinned_release(dir), Ok(Some("yt:abc".to_owned())));
+        std::fs::remove_file(&pin).expect("rm");
+        assert_eq!(pinned_release(dir), Ok(None));
+    }
 }

@@ -16,7 +16,7 @@ mod network;
 #[path = "support/trace.rs"]
 mod trace;
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io;
 use std::path::Path;
 use std::pin::Pin;
@@ -24,12 +24,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use futures_util::FutureExt;
 use peartube_native::acquire::{
     AcquireError, AcquireOptions, Acquirer, AddJob, HttpOpen, JobFiles, JobSource, PageDownloader,
     PageOptions, PutStreamFactory, RandomSource, SourceError, SourceRequest, SourceResponse,
     SourceSpec,
 };
 use peartube_native::mirror::{DirEntry, FileStat, MirrorFiles};
+use peartube_native::node::admission::{AppendError, Landing, NotWritable};
 use peartube_native::node::api::{Announce, Entry, PutMeta, SearchOptions, SyncResult};
 use peartube_native::node::{Node, PutSource};
 use serde_json::{Map, Value, json};
@@ -550,6 +552,195 @@ struct FakeNode {
     writable: std::sync::atomic::AtomicBool,
     /// The messages the next `append` calls fail with, in order.
     append_errors: Mutex<VecDeque<String>>,
+    /// While set, `put` and `append` wait until the test settles them.
+    gate: Mutex<Option<Arc<Gate>>>,
+    /// While set (with a gate), every channel write is refused for now (`CHANNEL_NOT_WRITABLE`) at once and keeps
+    /// running: it lands when the test settles it on the gate.
+    refuse_writes: std::sync::atomic::AtomicBool,
+    /// The `keepCopy` calls: `keep <first 4 of blobs> <on>`.
+    kept: Mutex<Vec<String>>,
+    /// While set, `append` and the next `put` behave as its mode says (library-write-stall.test.js `stallingNode`).
+    stall: Mutex<Option<Arc<Stall>>>,
+}
+
+/// What a stalled `append` does (library-write-stall.test.js `ctl.mode`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum StallMode {
+    /// Straight through.
+    Pass,
+    /// Waits until the test releases or fails it, or for good.
+    Hold,
+    /// Fails after the limit.
+    Fail,
+    /// Lands after the limit.
+    Slow,
+    /// Fails at once.
+    Reject,
+    /// Fails at once, then passes.
+    RejectOnce,
+}
+
+/// One held write: the op it carries, and how the test settles it (`true` lands it).
+struct Held {
+    op: Value,
+    settle: Mutex<Option<tokio::sync::oneshot::Sender<bool>>>,
+}
+
+impl Held {
+    fn release(&self) {
+        if let Some(settle) = self.settle.lock().unwrap().take() {
+            // A write that nobody waits for any more (its host closed) has nothing to settle.
+            settle.send(true).ok();
+        }
+    }
+
+    fn fail(&self) {
+        if let Some(settle) = self.settle.lock().unwrap().take() {
+            settle.send(false).ok();
+        }
+    }
+
+    fn sha256(&self) -> String {
+        self.op["sha256"].as_str().unwrap_or_default().to_owned()
+    }
+}
+
+/// The node as the mirror sees it in library-write-stall.test.js: every append goes to `appends`, a write that lands
+/// goes to `landed` (the library), and `held` keeps each held or late-failing write.
+struct Stall {
+    mode: Mutex<StallMode>,
+    appends: Mutex<Vec<Value>>,
+    held: Mutex<Vec<Arc<Held>>>,
+    landed: Mutex<Vec<Value>>,
+    /// `holdNextPut`: the next put waits until the test stops it, then fails.
+    next_put: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+}
+
+const VAULT_LOCKED: &str = "Vault is locked";
+
+impl Stall {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            mode: Mutex::new(StallMode::Pass),
+            appends: Mutex::new(Vec::new()),
+            held: Mutex::new(Vec::new()),
+            landed: Mutex::new(Vec::new()),
+            next_put: Mutex::new(None),
+        })
+    }
+
+    fn set(&self, mode: StallMode) {
+        *self.mode.lock().unwrap() = mode;
+    }
+
+    fn appends(&self) -> Vec<Value> {
+        self.appends.lock().unwrap().clone()
+    }
+
+    fn held(&self) -> Vec<Arc<Held>> {
+        self.held.lock().unwrap().clone()
+    }
+
+    fn landed(&self) -> usize {
+        self.landed.lock().unwrap().len()
+    }
+
+    fn in_library(&self, sha256: &str) -> bool {
+        self.landed
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|op| op["sha256"] == sha256)
+    }
+
+    /// `holdNextPut`: answers what stops it, as the process stops mid-import.
+    fn hold_next_put(&self) -> tokio::sync::oneshot::Sender<()> {
+        let (stop, gate) = tokio::sync::oneshot::channel();
+        *self.next_put.lock().unwrap() = Some(gate);
+        stop
+    }
+
+    fn release_all(&self) {
+        for held in self.held() {
+            held.release();
+        }
+    }
+
+    async fn append(&self, op: Value) -> Result<(), AcquireError> {
+        self.appends.lock().unwrap().push(op.clone());
+        let locked = || Err(AcquireError::Message(VAULT_LOCKED.to_owned()));
+        let mode = {
+            let mut mode = self.mode.lock().unwrap();
+            let now = *mode;
+            if now == StallMode::RejectOnce {
+                *mode = StallMode::Pass;
+            }
+            now
+        };
+        match mode {
+            StallMode::Pass => {}
+            StallMode::Reject | StallMode::RejectOnce => return locked(),
+            StallMode::Slow => tokio::time::sleep(Duration::from_millis(600)).await,
+            StallMode::Fail => {
+                self.held.lock().unwrap().push(Arc::new(Held {
+                    op,
+                    settle: Mutex::new(None),
+                }));
+                tokio::time::sleep(Duration::from_millis(600)).await;
+                return locked();
+            }
+            StallMode::Hold => {
+                let (settle, settled) = tokio::sync::oneshot::channel();
+                self.held.lock().unwrap().push(Arc::new(Held {
+                    op: op.clone(),
+                    settle: Mutex::new(Some(settle)),
+                }));
+                if settled.await != Ok(true) {
+                    return locked();
+                }
+            }
+        }
+        self.landed.lock().unwrap().push(op);
+        Ok(())
+    }
+}
+
+/// How the test settles a gated `put` or `append`.
+enum Settle {
+    Land,
+    Fail(String),
+}
+
+/// `put` and `append` that wait until the test settles them, so each run ends where the test says
+/// (acquire-announce-retry.test.js `oneSlot`). `calls` is `put <title>` / `append <op id>` in call order.
+#[derive(Default)]
+struct Gate {
+    calls: Mutex<Vec<String>>,
+    pending: Mutex<HashMap<String, tokio::sync::oneshot::Sender<Settle>>>,
+}
+
+impl Gate {
+    /// Records the call now; the future ends when the test settles `key`.
+    fn start(&self, key: String) -> impl Future<Output = Settle> + Send + 'static {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.calls.lock().unwrap().push(key.clone());
+        self.pending.lock().unwrap().insert(key, tx);
+        async move {
+            rx.await
+                .unwrap_or_else(|_| Settle::Fail("the test ended".to_owned()))
+        }
+    }
+
+    fn calls(&self) -> Vec<String> {
+        self.calls.lock().unwrap().clone()
+    }
+
+    fn settle(&self, key: &str, how: Settle) {
+        let pending = self.pending.lock().unwrap().remove(key);
+        let tx = pending.unwrap_or_else(|| panic!("{key} runs: {}", self.calls().join(", ")));
+        // A cancelled job may have dropped the op that waited for this answer.
+        tx.send(how).ok();
+    }
 }
 
 impl FakeNode {
@@ -574,6 +765,10 @@ impl FakeNode {
             parked: std::sync::atomic::AtomicUsize::new(0),
             writable: std::sync::atomic::AtomicBool::new(true),
             append_errors: Mutex::new(VecDeque::new()),
+            gate: Mutex::new(None),
+            refuse_writes: std::sync::atomic::AtomicBool::new(false),
+            kept: Mutex::new(Vec::new()),
+            stall: Mutex::new(None),
         })
     }
 
@@ -733,6 +928,19 @@ impl Node for FakeNode {
         mut meta: PutMeta,
         mut source: BoxedSource,
     ) -> Result<Announce, Self::Error> {
+        let stall = self.stall.lock().unwrap().clone();
+        let next_put = stall.and_then(|stall| stall.next_put.lock().unwrap().take());
+        if let Some(gate) = next_put {
+            // A dropped gate stops the put as well as a sent one.
+            gate.await.ok();
+            return Err(AcquireError::Message("the process stopped".to_owned()));
+        }
+        let gate = self.gate.lock().unwrap().clone();
+        if let Some(gate) = gate
+            && let Settle::Fail(message) = gate.start(format!("put {}", meta.title)).await
+        {
+            return Err(AcquireError::Message(message));
+        }
         let plan = self
             .put_plan
             .lock()
@@ -809,11 +1017,51 @@ impl Node for FakeNode {
     }
 
     async fn append(&self, op: Value) -> Result<(), Self::Error> {
+        let stall = self.stall.lock().unwrap().clone();
+        if let Some(stall) = stall {
+            return stall.append(op).await;
+        }
+        let gate = self.gate.lock().unwrap().clone();
+        if let Some(gate) = gate {
+            let key = format!("append {}", op["id"].as_str().unwrap_or_default());
+            return match gate.start(key).await {
+                Settle::Land => Ok(()),
+                Settle::Fail(message) => Err(AcquireError::Message(message)),
+            };
+        }
         self.push(json!({"method": "append", "op": op}));
         match self.append_errors.lock().unwrap().pop_front() {
             Some(message) => Err(AcquireError::Message(message)),
             None => Ok(()),
         }
+    }
+
+    async fn append_within(
+        &self,
+        op: Value,
+        _unadmitted_wait: Duration,
+    ) -> Result<(), AppendError> {
+        let gate = self.gate.lock().unwrap().clone();
+        if let Some(gate) = gate.filter(|_| self.refuse_writes.load(Ordering::SeqCst)) {
+            let landed = gate.start(format!("append {}", op["id"].as_str().unwrap_or_default()));
+            let landing: Landing = async move {
+                match landed.await {
+                    Settle::Land => Ok(()),
+                    Settle::Fail(message) => Err(message),
+                }
+            }
+            .boxed()
+            .shared();
+            return Err(AppendError::NotWritable(NotWritable { landing }));
+        }
+        self.append(op)
+            .await
+            .map_err(|error| AppendError::Failed(error.to_string()))
+    }
+
+    fn keep_copy(&self, blobs: &str, on: bool) {
+        let head: String = blobs.chars().take(4).collect();
+        self.kept.lock().unwrap().push(format!("keep {head} {on}"));
     }
 
     async fn publish(
@@ -1146,6 +1394,15 @@ impl Harness {
     }
 
     fn with_jobs(path: AcquirePath, jobs: Option<Value>) -> Self {
+        Self::with_options(path, jobs, |_, _| ())
+    }
+
+    /// `with_jobs`, with the node and the options set up by `configure` before the acquirer starts.
+    fn with_options(
+        path: AcquirePath,
+        jobs: Option<Value>,
+        configure: impl FnOnce(&FakeNode, &mut AcquireOptions),
+    ) -> Self {
         let node = FakeNode::new();
         let files = Files::new();
         if let Some(jobs) = jobs {
@@ -1156,7 +1413,7 @@ impl Harness {
         let pages = Pages::new(files.clone());
         let done = Arc::new(Mutex::new(Vec::new()));
         let done_sink = done.clone();
-        let opts = AcquireOptions {
+        let mut opts = AcquireOptions {
             concurrency: path.concurrency(),
             retry_delay: Duration::ZERO,
             ubit_config_dir: Some("/work/ubit".to_owned()),
@@ -1169,6 +1426,7 @@ impl Harness {
             })),
             ..AcquireOptions::default()
         };
+        configure(&node, &mut opts);
         let acquirer = Acquirer::new(
             node.clone(),
             files.clone(),
@@ -1890,6 +2148,449 @@ async fn a_changed_source_drops_the_half_written_core() {
     let request = &trace["http"][0]["headers"];
     assert_eq!(request["range"], "bytes=4-");
     assert_eq!(request["if-range"], "\"v1\"");
+}
+
+// ---------------------------------------------------------------- acquire-announce-retry.test.js
+
+/// Lets every spawned task run to its next wait (the app's `setImmediate` turns).
+async fn turns() {
+    for _ in 0..200 {
+        tokio::task::yield_now().await;
+    }
+}
+
+fn done_ids(harness: &Harness) -> Vec<String> {
+    harness
+        .done
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|call| call["job"]["jobId"].as_str().unwrap_or_default().to_owned())
+        .collect()
+}
+
+fn saved_ids(harness: &Harness) -> Vec<String> {
+    saved_jobs(harness)
+        .iter()
+        .map(|job| job["jobId"].as_str().unwrap_or_default().to_owned())
+        .collect()
+}
+
+/// One acquirer with one slot over saved jobs (`oneSlot`): `put` and `append` wait until the test settles them,
+/// and the clock moves only when the test ticks it, so each announce backoff ends where the test says. The
+/// acquirer's own 3 s backoff timer is real time and does not fire inside a test.
+struct OneSlot {
+    harness: Harness,
+    gate: Arc<Gate>,
+    clock: Arc<AtomicU64>,
+}
+
+impl OneSlot {
+    fn new(records: &[(&str, &str)]) -> Self {
+        Self::with_node(records, |_| ())
+    }
+
+    fn with_node(records: &[(&str, &str)], node_setup: impl FnOnce(&FakeNode)) -> Self {
+        let jobs: Vec<Value> = records
+            .iter()
+            .enumerate()
+            .map(|(i, (job_id, status))| {
+                let mut job = json!({
+                    "jobId": job_id,
+                    "id": format!("imdb:tt990010{i}"),
+                    "title": job_id,
+                    "plugin": "http-acquire",
+                    "channel": true,
+                    "status": status,
+                    "created": 1_000_000,
+                });
+                if *status == "announcing" {
+                    job["announce"] = json!({
+                        "type": "announce",
+                        "id": job_id,
+                        "size": 1,
+                        "sha256": "2".repeat(64),
+                        "blobs": "6".repeat(64),
+                        "blob": {"blockOffset": i}
+                    });
+                } else {
+                    job["source"] = json!({"url": format!("https://example.invalid/{job_id}.mp4")});
+                }
+                job
+            })
+            .collect();
+        let gate = Arc::new(Gate::default());
+        let clock = Arc::new(AtomicU64::new(1_000_000));
+        let harness =
+            Harness::with_options(AcquirePath::Acquirer, Some(json!(jobs)), |node, opts| {
+                *node.gate.lock().unwrap() = Some(gate.clone());
+                node_setup(node);
+                let clock = clock.clone();
+                opts.now_ms = Arc::new(move || clock.load(Ordering::SeqCst));
+            });
+        Self {
+            harness,
+            gate,
+            clock,
+        }
+    }
+
+    fn acquirer(&self) -> &Acquirer<FakeNode> {
+        self.harness.acquirer.as_ref().unwrap()
+    }
+
+    fn calls(&self) -> Vec<String> {
+        self.gate.calls()
+    }
+
+    fn tick(&self, ms: u64) {
+        self.clock.fetch_add(ms, Ordering::SeqCst);
+    }
+
+    /// Lands the write that waits on `key`.
+    async fn land(&self, key: &str) {
+        self.gate.settle(key, Settle::Land);
+        turns().await;
+    }
+
+    /// Ends the run that waits on `key` with an error, then lets the acquirer pick the next job.
+    async fn fail(&self, key: &str) {
+        self.gate.settle(key, Settle::Fail(format!("{key} failed")));
+        turns().await;
+    }
+}
+
+#[tokio::test]
+async fn two_stalled_announces_that_take_turns_leave_the_one_slot_to_a_queued_download() {
+    let slot = OneSlot::new(&[("a", "announcing"), ("b", "announcing"), ("c", "queued")]);
+    turns().await;
+    assert_eq!(slot.calls(), ["append a"]);
+    // Each announce attempt ends after its 3 s backoff of the other one ran out.
+    slot.tick(3_100);
+    slot.fail("append a").await;
+    slot.tick(3_100);
+    if slot.calls().last().map(String::as_str) == Some("append b") {
+        slot.fail("append b").await;
+    }
+    let calls = slot.calls();
+    assert!(
+        calls.iter().any(|call| call == "put c"),
+        "the queued download ran: {calls:?}"
+    );
+    assert_eq!(
+        calls[..2],
+        ["append a", "put c"],
+        "right after the first announce"
+    );
+}
+
+/// Two announces that never land each ended an attempt after the other's 3 s backoff ran out; the first ready
+/// announce in the list got the slot every time, so a third ready announce never ran.
+#[tokio::test]
+async fn two_stalled_announces_that_take_turns_leave_the_one_slot_to_a_third_announce() {
+    let slot = OneSlot::new(&[
+        ("a", "announcing"),
+        ("b", "announcing"),
+        ("c", "announcing"),
+    ]);
+    turns().await;
+    for key in ["append a", "append b"] {
+        slot.tick(3_100);
+        slot.fail(key).await;
+    }
+    assert_eq!(
+        slot.calls(),
+        ["append a", "append b", "append c"],
+        "c goes before a gets a second turn"
+    );
+    slot.tick(3_100);
+    slot.fail("append c").await;
+    assert_eq!(
+        slot.calls()[3..],
+        ["append a"],
+        "then the turns go round again"
+    );
+}
+
+#[tokio::test]
+async fn a_long_queue_of_downloads_leaves_the_one_slot_to_an_announce_whose_backoff_ran_out() {
+    let slot = OneSlot::new(&[("a", "announcing"), ("q1", "queued"), ("q2", "queued")]);
+    turns().await;
+    slot.fail("append a").await;
+    assert_eq!(
+        slot.calls(),
+        ["append a", "put q1"],
+        "the announce waits out its backoff"
+    );
+    slot.tick(3_100);
+    slot.fail("put q1").await;
+    assert_eq!(
+        slot.calls(),
+        ["append a", "put q1", "append a"],
+        "the announce goes before q2"
+    );
+}
+
+#[tokio::test]
+async fn a_job_left_announcing_with_a_future_retry_at_is_announced_at_once_after_a_restart() {
+    let announce = json!({
+        "type": "announce", "id": "imdb:tt9900031", "title": "Backoff", "size": 1,
+        "sha256": "0".repeat(64), "blobs": "0".repeat(64)
+    });
+    let job = json!({
+        "jobId": "backoff-job", "id": "imdb:tt9900031", "title": "Backoff", "plugin": "http-acquire",
+        "channel": true, "status": "announcing", "created": NOW, "announce": announce, "source": null,
+        "retryAt": NOW + 60_000
+    });
+    let harness = Harness::with_jobs(AcquirePath::Acquirer, Some(json!([job])));
+    let acquirer = harness.acquirer.as_ref().unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        until(|| {
+            acquirer
+                .get("backoff-job")
+                .is_some_and(|job| job["status"] == "done")
+        }),
+    )
+    .await
+    .expect("the announce runs at once, not after the dead process's backoff");
+    let appended: Vec<Value> = harness
+        .node
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|call| call["method"] == "append")
+        .map(|call| call["op"].clone())
+        .collect();
+    assert_eq!(appended, [announce]);
+}
+
+/// A stored file whose channel write never returned sat at "Saving" for good. Each attempt now gives up with a
+/// reason, the retry joins the same write instead of appending twice, and the write finishes the job when it lands.
+#[tokio::test(start_paused = true)]
+async fn a_channel_write_that_never_returns_ends_each_attempt_with_a_reason_and_finishes_the_job_when_it_lands()
+ {
+    let announce = json!({
+        "type": "announce", "id": "imdb:tt9900032", "title": "Stalled write", "size": 1,
+        "sha256": "1".repeat(64), "blobs": "1".repeat(64)
+    });
+    let job = json!({
+        "jobId": "stalled-job", "id": "imdb:tt9900032", "title": "Stalled write", "plugin": "http-acquire",
+        "channel": true, "status": "announcing", "created": NOW, "announce": announce, "source": null
+    });
+    let gate = Arc::new(Gate::default());
+    let start = tokio::time::Instant::now();
+    let harness = Harness::with_options(AcquirePath::Acquirer, Some(json!([job])), |node, opts| {
+        *node.gate.lock().unwrap() = Some(gate.clone());
+        opts.announce_timeout = Duration::from_millis(100);
+        opts.now_ms = Arc::new(move || NOW + start.elapsed().as_millis() as u64);
+    });
+    let acquirer = harness.acquirer.as_ref().unwrap();
+    let job = || acquirer.get("stalled-job").expect("job");
+    async fn within_5s(mut ok: impl FnMut() -> bool, what: &str) {
+        let end = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !ok() && tokio::time::Instant::now() < end {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(ok(), "{what}");
+    }
+    within_5s(
+        || job()["error"].is_string(),
+        "the stalled attempt ends with a reason",
+    )
+    .await;
+    let stalled = job();
+    assert_eq!(stalled["status"], "announcing");
+    let error = stalled["error"].as_str().unwrap();
+    assert!(error.contains("took over 1 s"), "{error}");
+    // The retry 3 s later must join the write that still runs, not append the announce again.
+    tokio::time::sleep(Duration::from_millis(3_600)).await;
+    assert_eq!(gate.calls(), ["append imdb:tt9900032"]);
+    gate.settle("append imdb:tt9900032", Settle::Land);
+    within_5s(
+        || job()["status"] == "done",
+        "the late write finishes the job",
+    )
+    .await;
+    assert_eq!(job()["error"], Value::Null);
+    // A retry after the late write lands neither appends again nor finishes the job a second time.
+    acquirer.kick();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(done_ids(&harness), ["stalled-job"]);
+    assert_eq!(gate.calls(), ["append imdb:tt9900032"]);
+}
+
+/// One saved job left `announcing` whose channel write the test lands or fails (`announcingJob`).
+fn announcing_job(job_id: &str, existing: Option<Value>) -> (Harness, Arc<Gate>, String) {
+    let id = format!("imdb:tt99000{}", job_id.len());
+    let blobs = if existing.is_some() { "4" } else { "5" }.repeat(64);
+    let mut job = json!({
+        "jobId": job_id, "id": id, "title": job_id, "plugin": "http-acquire", "channel": true,
+        "status": "announcing", "created": NOW, "store": format!("video:{}", "a".repeat(32)),
+        "announce": {
+            "type": "announce", "id": id, "title": job_id, "size": 1, "sha256": "3".repeat(64), "blobs": blobs
+        },
+        "source": null
+    });
+    if let Some(existing) = existing {
+        job["existing"] = existing;
+    }
+    let gate = Arc::new(Gate::default());
+    let harness = Harness::with_options(AcquirePath::Acquirer, Some(json!([job])), |node, _| {
+        *node.gate.lock().unwrap() = Some(gate.clone());
+    });
+    (harness, gate, format!("append {id}"))
+}
+
+/// What the node was asked to drop or keep: nothing, for an announce the library may hold.
+fn drops_and_keeps(harness: &Harness) -> Vec<String> {
+    let mut out: Vec<String> = harness
+        .node
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|call| call["method"] == "dropStore")
+        .map(|call| format!("drop {}", call["name"].as_str().unwrap_or_default()))
+        .collect();
+    out.extend(harness.node.kept.lock().unwrap().iter().cloned());
+    out
+}
+
+/// Cancel did nothing for an announcing job: it sat in the list for good while its write hung.
+#[tokio::test]
+async fn cancel_removes_an_announcing_job_whose_write_hangs_and_a_late_landing_does_not_bring_it_back()
+ {
+    let (harness, gate, key) = announcing_job("hung", None);
+    let acquirer = harness.acquirer.as_ref().unwrap();
+    turns().await;
+    assert_eq!(gate.calls(), [key.as_str()], "the announce runs");
+    let removed = acquirer.cancel("hung").expect("cancel");
+    assert_eq!(removed["status"], "removed");
+    assert_eq!(removed["jobId"], "hung");
+    assert!(acquirer.list().is_empty());
+    assert!(saved_ids(&harness).is_empty());
+    gate.settle(&key, Settle::Land);
+    turns().await;
+    assert!(
+        acquirer.get("hung").is_none(),
+        "the landed write does not bring the job back"
+    );
+    assert!(saved_ids(&harness).is_empty());
+    assert!(done_ids(&harness).is_empty());
+    assert!(
+        drops_and_keeps(&harness).is_empty(),
+        "a landed announce keeps its file: the library holds it"
+    );
+}
+
+/// A write refused for now may still land later and the library then refers to the job's core, so a cancelled
+/// announce keeps its file and its kept copy.
+#[tokio::test]
+async fn cancel_of_an_announcing_job_whose_write_fails_keeps_its_file_and_kept_copy_and_stays_gone()
+{
+    let existing = json!({
+        "key": null, "size": 1, "sha256": "3".repeat(64), "blobs": "4".repeat(64), "blob": {}
+    });
+    let (harness, gate, key) = announcing_job("failing", Some(existing));
+    let acquirer = harness.acquirer.as_ref().unwrap();
+    turns().await;
+    assert_eq!(
+        acquirer.cancel("failing").expect("cancel")["status"],
+        "removed"
+    );
+    gate.settle(&key, Settle::Fail("refused".to_owned()));
+    turns().await;
+    acquirer.kick();
+    turns().await;
+    assert!(drops_and_keeps(&harness).is_empty());
+    assert!(acquirer.list().is_empty());
+    assert!(saved_ids(&harness).is_empty());
+    assert!(done_ids(&harness).is_empty());
+}
+
+/// A run can wait minutes for a cancelled job's write to settle; the slot it held went to nobody until then.
+#[tokio::test]
+async fn cancel_of_an_announcing_job_whose_write_hangs_gives_its_slot_to_a_queued_download_at_once()
+{
+    let slot = OneSlot::new(&[("a", "announcing"), ("b", "queued")]);
+    turns().await;
+    assert_eq!(slot.calls(), ["append a"]);
+    assert_eq!(
+        slot.acquirer().cancel("a").expect("cancel")["status"],
+        "removed"
+    );
+    turns().await;
+    assert_eq!(slot.calls(), ["append a", "put b"]);
+}
+
+/// A write refused for now still waits and lands once the device is granted. A retry that appended the op again
+/// left copies that all landed after the grant. (The app tests `joinedWrites` directly; here the same write is
+/// driven through the acquirer, which keeps its joined writes inside.)
+#[tokio::test]
+async fn a_retry_after_a_write_was_refused_for_now_joins_that_write_and_the_write_still_finishes_the_job()
+ {
+    let slot = OneSlot::with_node(&[("job", "announcing")], |node| {
+        node.refuse_writes.store(true, Ordering::SeqCst);
+    });
+    let acquirer = slot.acquirer();
+    turns().await;
+    assert_eq!(slot.calls(), ["append job"]);
+    let refused = acquirer.get("job").expect("job");
+    assert_eq!(refused["status"], "announcing");
+    assert_eq!(
+        refused["retryAt"],
+        1_000_000 + 15_000,
+        "CHANNEL_NOT_WRITABLE waits the locked backoff"
+    );
+    // The retry gets the same refusal at once and does not append the op again.
+    acquirer.kick();
+    turns().await;
+    assert_eq!(
+        slot.calls(),
+        ["append job"],
+        "the retry did not append the op again"
+    );
+    let again = acquirer.get("job").expect("job");
+    assert_eq!(again["status"], "announcing");
+    assert_eq!(again["error"], refused["error"]);
+    assert_eq!(again["retryAt"], 1_000_000 + 15_000);
+    slot.land("append job").await;
+    assert_eq!(acquirer.get("job").expect("job")["status"], "done");
+    assert_eq!(done_ids(&slot.harness), ["job"]);
+    acquirer.kick();
+    turns().await;
+    assert_eq!(slot.calls(), ["append job"]);
+    assert_eq!(done_ids(&slot.harness), ["job"]);
+}
+
+/// `repointBlob` replaced the job while `running` kept the old one: Cancel then freed no slot, and the old job's
+/// late write finished the job that Cancel had removed.
+#[tokio::test]
+async fn cancel_after_the_announcing_job_was_repointed_frees_its_slot_and_its_late_write_does_not_finish_it()
+ {
+    let slot = OneSlot::new(&[("a", "announcing"), ("b", "queued")]);
+    turns().await;
+    assert_eq!(slot.calls(), ["append a"]);
+    let target = json!({"blobs": "7".repeat(64), "blob": {"blockOffset": 0}});
+    assert_eq!(
+        slot.acquirer()
+            .repoint_blob(&format!("{}:0", "6".repeat(64)), &target),
+        1
+    );
+    assert_eq!(
+        slot.acquirer().cancel("a").expect("cancel")["status"],
+        "removed"
+    );
+    turns().await;
+    assert_eq!(slot.calls(), ["append a", "put b"]);
+    slot.land("append a").await;
+    assert!(
+        done_ids(&slot.harness).is_empty(),
+        "the removed job did not finish"
+    );
+    assert!(slot.acquirer().get("a").is_none());
 }
 
 fn compare(rust: &Value, js: &Value) {
@@ -3263,5 +3964,1963 @@ mod library {
             differs.join("\n  ")
         );
         assert!(records > 150, "{records} records compared");
+    }
+}
+
+// ---- library-write-stall.test.js
+//
+// A save whose files were placed sat at "Saving" with a full bar for good when its library write never returned. A
+// Soulseek job must show why within bounded time, must not claim "done" before the track is in the library, and must
+// never download the album again. A provider that waits for its import (YouTube) must report a slow write as imported
+// once it lands, not as failed.
+mod write_stall {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, UNIX_EPOCH};
+
+    use peartube_native::identify::Controller;
+    use peartube_native::mirror::{
+        LocalMirrorFiles, MirrorError, MirrorHost, MirrorOptions, SoulseekSettings, YoutubeSettings,
+    };
+    use peartube_native::providers::soulseek::MoveFile;
+    use peartube_native::providers::soulseek::client::{
+        Backend as SlskBackend, Client, ClientFuture, ClientSetup, ClientState,
+        ProgressFn as SlskProgress,
+    };
+    use peartube_native::providers::soulseek::rank::PeerFile;
+    use peartube_native::providers::staging::{ALBUM_PIN, MIRRORED_LIST};
+    use peartube_native::providers::youtube;
+    use serde_json::{Value, json};
+    use sha2::{Digest, Sha256};
+
+    use super::network::flac;
+    use super::{Factory, FakeNode, Feeds, Held, RechunkFactory, Stall, StallMode};
+
+    type Host = Arc<MirrorHost<FakeNode>>;
+    type Downloads = Arc<Mutex<HashMap<String, u32>>>;
+
+    /// Polls `$ok` every 25 ms for up to 10 s.
+    macro_rules! until {
+        ($what:expr, $ok:expr) => {{
+            let mut reached = false;
+            for _ in 0..400 {
+                if $ok {
+                    reached = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            assert!(reached, "{}", $what);
+        }};
+    }
+
+    async fn sleep(ms: u64) {
+        tokio::time::sleep(Duration::from_millis(ms)).await;
+    }
+
+    /// `promise`, or `None` when it has not settled within `ms`.
+    async fn within<T>(ms: u64, future: impl Future<Output = T>) -> Option<T> {
+        tokio::time::timeout(Duration::from_millis(ms), future)
+            .await
+            .ok()
+    }
+
+    fn digest(bytes: &[u8]) -> String {
+        format!("{:x}", Sha256::digest(bytes))
+    }
+
+    fn sha(path: &Path) -> String {
+        assert!(path.exists(), "{} is there", path.display());
+        digest(&std::fs::read(path).unwrap())
+    }
+
+    fn text(path: &Path) -> String {
+        assert!(path.exists(), "{} is there", path.display());
+        std::fs::read_to_string(path).unwrap()
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut out: Vec<String> = std::fs::read_dir(dir)
+            .map(|entries| {
+                entries
+                    .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        out.sort();
+        out
+    }
+
+    fn set_mtime(path: &Path, secs: u64) {
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_secs(secs))
+            .unwrap();
+    }
+
+    fn mtime_ms(path: &Path) -> u128 {
+        std::fs::metadata(path)
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis()
+    }
+
+    /// The tags of `@@m\Artist\<Album> (<Year>)\<NN> - <Title>.flac`, so each album lands in its own folder.
+    fn tags_of(filename: &str) -> (String, Vec<(String, String)>) {
+        let mut parts = filename.rsplit('\\');
+        let file = parts.next().unwrap();
+        let (album, year) = parts.next().unwrap().rsplit_once(" (").unwrap();
+        let (track, title) = file
+            .strip_suffix(".flac")
+            .unwrap()
+            .split_once(" - ")
+            .unwrap();
+        let tag = |key: &str, value: &str| (key.to_owned(), value.to_owned());
+        let tags = vec![
+            tag("TRACKNUMBER", track),
+            tag("TITLE", title),
+            tag("ALBUM", album),
+            tag("ARTIST", "Artist"),
+            tag("DATE", year.trim_end_matches(')')),
+        ];
+        (album.to_owned(), tags)
+    }
+
+    /// The Soulseek client: a download completes with the tags its name gives. `downloads` counts them per album,
+    /// across every host of a test: a second download of an album is the bug.
+    struct Tagged(Downloads);
+
+    impl SlskBackend for Tagged {
+        fn client(&self, _setup: ClientSetup) -> Arc<dyn Client> {
+            Arc::new(TaggedClient(self.0.clone()))
+        }
+    }
+
+    struct TaggedClient(Downloads);
+
+    impl Client for TaggedClient {
+        fn state(&self) -> ClientState {
+            ClientState {
+                connected: true,
+                logged_in: true,
+                listen_port: 50300,
+            }
+        }
+
+        fn login<'a>(
+            &'a self,
+            _host: &'a str,
+            _port: u16,
+            _user: &'a str,
+            _pass: &'a str,
+        ) -> ClientFuture<'a, bool> {
+            Box::pin(async { Ok(true) })
+        }
+
+        fn search<'a>(&'a self, _query: &'a str, _wait_ms: u64) -> ClientFuture<'a, Vec<PeerFile>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn browse<'a>(
+            &'a self,
+            _user: &'a str,
+            _timeout_ms: u64,
+        ) -> ClientFuture<'a, Vec<PeerFile>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn download<'a>(
+            &'a self,
+            _user: &'a str,
+            filename: &'a str,
+            dest: &'a Path,
+            _cancel: Arc<AtomicBool>,
+            _progress: SlskProgress,
+        ) -> ClientFuture<'a, u64> {
+            let (album, tags) = tags_of(filename);
+            *self.0.lock().unwrap().entry(album).or_default() += 1;
+            let bytes = flac(&tags, 32 * 1024);
+            Box::pin(async move {
+                std::fs::write(dest, &bytes).map_err(|error| error.to_string())?;
+                Ok(bytes.len() as u64)
+            })
+        }
+
+        fn close(&self) {}
+    }
+
+    /// Downloads that are synthetic M4A files holding their URL; `at` is the mtime (seconds) of each download, or
+    /// `None` for the time of the write.
+    struct Synthetic {
+        at: Option<u64>,
+    }
+
+    fn m4a(body: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![0, 0, 0, 24];
+        bytes.extend_from_slice(b"ftypM4A ");
+        bytes.extend_from_slice(body);
+        bytes
+    }
+
+    impl youtube::Backend for Synthetic {
+        fn info(&self, _query: &str, _timeout_ms: f64) -> youtube::BackendFuture<Value> {
+            Box::pin(async { Ok(json!({ "entries": [] })) })
+        }
+
+        fn download(
+            &self,
+            url: &str,
+            out_dir: &Path,
+            _controller: Controller,
+            _on_progress: youtube::ProgressFn,
+        ) -> youtube::BackendFuture<PathBuf> {
+            let path = out_dir.join("audio.m4a");
+            let bytes = m4a(url.as_bytes());
+            let at = self.at;
+            Box::pin(async move {
+                std::fs::write(&path, &bytes).map_err(|error| youtube::BackendError {
+                    message: error.to_string(),
+                    status: None,
+                })?;
+                if let Some(at) = at {
+                    set_mtime(&path, at);
+                }
+                Ok(path)
+            })
+        }
+    }
+
+    struct NoPictures;
+
+    impl youtube::Fetch for NoPictures {
+        fn fetch(
+            &self,
+            _url: &str,
+        ) -> std::pin::Pin<Box<dyn Future<Output = Result<youtube::Fetched, String>> + Send>>
+        {
+            Box::pin(async {
+                Ok(youtube::Fetched {
+                    status: 404,
+                    content_type: None,
+                    body: Vec::new(),
+                })
+            })
+        }
+    }
+
+    #[derive(Default)]
+    struct HostOpts {
+        soulseek: bool,
+        move_file: Option<MoveFile>,
+        import_wait_ms: Option<u64>,
+        announce_timeout_ms: Option<u64>,
+        youtube_at: Option<u64>,
+    }
+
+    /// One test's folders, node and clients (`setup`).
+    struct Bench {
+        _root: tempfile::TempDir,
+        storage: PathBuf,
+        watch: PathBuf,
+        node: Arc<FakeNode>,
+        stall: Arc<Stall>,
+        downloads: Downloads,
+    }
+
+    impl Bench {
+        fn new() -> Self {
+            let root = tempfile::tempdir().unwrap();
+            let storage = root.path().join("storage");
+            let watch = root.path().join("import");
+            std::fs::create_dir_all(&storage).unwrap();
+            std::fs::create_dir_all(&watch).unwrap();
+            let node = FakeNode::new();
+            let stall = Stall::new();
+            *node.stall.lock().unwrap() = Some(stall.clone());
+            Self {
+                _root: root,
+                storage,
+                watch,
+                node,
+                stall,
+                downloads: Arc::default(),
+            }
+        }
+
+        async fn host(&self, opts: HostOpts) -> Host {
+            let defaults = MirrorOptions::default();
+            let soulseek = if opts.soulseek {
+                let defaults = SoulseekSettings::default();
+                SoulseekSettings {
+                    user: "alice".to_owned(),
+                    pass: "secret".to_owned(),
+                    durable: true,
+                    backend: Some(Arc::new(Tagged(self.downloads.clone()))),
+                    move_file: opts.move_file.unwrap_or(defaults.move_file.clone()),
+                    ..defaults
+                }
+            } else {
+                SoulseekSettings::default()
+            };
+            let host = MirrorHost::start(
+                self.node.clone(),
+                None,
+                Arc::new(LocalMirrorFiles),
+                Arc::new(Factory),
+                Arc::new(RechunkFactory),
+                Feeds::new(),
+                Vec::new(),
+                MirrorOptions {
+                    storage: self.storage.to_string_lossy().into_owned(),
+                    mirror_channel: false,
+                    rechunk: false,
+                    watch_dir: Some(self.watch.to_string_lossy().into_owned()),
+                    soulseek,
+                    youtube: YoutubeSettings {
+                        backend: Some(Arc::new(Synthetic {
+                            at: opts.youtube_at,
+                        })),
+                        fetch: Arc::new(NoPictures),
+                        ..YoutubeSettings::default()
+                    },
+                    poll_interval_ms: 0,
+                    import_wait_ms: opts.import_wait_ms.unwrap_or(defaults.import_wait_ms),
+                    announce_timeout_ms: opts.announce_timeout_ms.unwrap_or(200),
+                    ..defaults
+                },
+            )
+            .await;
+            Arc::new(host)
+        }
+
+        async fn slsk(&self, move_file: Option<MoveFile>) -> Host {
+            self.host(HostOpts {
+                soulseek: true,
+                move_file,
+                ..HostOpts::default()
+            })
+            .await
+        }
+
+        async fn youtube(&self, import_wait_ms: Option<u64>, at: Option<u64>) -> Host {
+            self.host(HostOpts {
+                import_wait_ms,
+                youtube_at: at,
+                ..HostOpts::default()
+            })
+            .await
+        }
+
+        fn jobs_file(&self) -> PathBuf {
+            self.storage.join("soulseek-jobs.json")
+        }
+
+        fn downloads(&self, album: &str) -> u32 {
+            self.downloads
+                .lock()
+                .unwrap()
+                .get(album)
+                .copied()
+                .unwrap_or(0)
+        }
+
+        /// The tracks placed in the album folders whose name holds `album`, sorted.
+        fn files(&self, album: &str) -> Vec<String> {
+            let mut out: Vec<String> = names(&self.watch)
+                .into_iter()
+                .filter(|dir| dir.contains(album))
+                .flat_map(|dir| names(&self.watch.join(dir)))
+                .filter(|name| name.ends_with(".flac"))
+                .collect();
+            out.sort();
+            out
+        }
+
+        /// The media files that the saves of `album` placed.
+        fn media(&self, album: &str) -> Vec<String> {
+            names(&self.watch)
+                .into_iter()
+                .filter(|dir| dir.starts_with(&format!("Late - {album}")))
+                .flat_map(|dir| names(&self.watch.join(dir)))
+                .filter(|name| name.ends_with(".m4a"))
+                .collect()
+        }
+
+        /// The import ledger, or `{}` before its first record.
+        fn ledger(&self) -> Value {
+            std::fs::read_to_string(self.storage.join("mirror-watch.json"))
+                .map(|text| serde_json::from_str(&text).unwrap())
+                .unwrap_or_else(|_| json!({}))
+        }
+    }
+
+    fn job(host: &Host, id: &str) -> Value {
+        host.get_provider_job(id).expect("the job is listed")
+    }
+
+    fn error(job: &Value) -> String {
+        job["error"].as_str().unwrap_or_default().to_owned()
+    }
+
+    fn note(job: &Value) -> String {
+        job["note"].as_str().unwrap_or_default().to_owned()
+    }
+
+    /// No Retry is offered: a Retry would download the album a second time.
+    fn no_retry(job: &Value) -> bool {
+        job.get("retryable").is_none_or(Value::is_null)
+    }
+
+    async fn ingested(host: &Host) -> u64 {
+        host.run("watch-dir", Value::Null)
+            .await
+            .expect("the import ran")["ingested"]
+            .as_u64()
+            .expect("ingested")
+    }
+
+    /// One import, whose outcome a caller that polls does not need: the folder may be busy.
+    async fn scan(host: &Host) {
+        host.run("watch-dir", Value::Null).await.ok();
+    }
+
+    fn slsk_files(album: &str, tracks: &[&str]) -> Value {
+        tracks
+            .iter()
+            .map(|name| json!({ "filename": format!("@@m\\Artist\\{album} (2001)\\{name}.flac"), "size": 100 }))
+            .collect()
+    }
+
+    async fn start(
+        host: &Host,
+        album: &str,
+        wait: bool,
+        tracks: &[&str],
+    ) -> Result<Value, MirrorError> {
+        host.mirror_provider(
+            "soulseek",
+            json!({ "username": "bob", "files": slsk_files(album, tracks), "wait": wait }),
+        )
+        .await
+    }
+
+    /// A save that waits: its job id once it answers, which a held library write must not stop.
+    async fn mirror_album(host: &Host, album: &str) -> String {
+        let res = within(20_000, start(host, album, true, &["01 - One"]))
+            .await
+            .expect("the mirror never answered: its library write holds it")
+            .expect("the mirror answered");
+        res["jobId"].as_str().unwrap().to_owned()
+    }
+
+    /// A save that does not wait: its job id at once.
+    async fn queue(host: &Host, album: &str, tracks: &[&str]) -> String {
+        let res = start(host, album, false, tracks).await.expect("queued");
+        res["job"]["jobId"].as_str().unwrap().to_owned()
+    }
+
+    #[tokio::test]
+    async fn a_soulseek_write_that_stalls_keeps_the_job_open_with_its_reason_until_the_late_write_lands()
+     {
+        let bench = Bench::new();
+        let host = bench.slsk(None).await;
+        bench.stall.set(StallMode::Hold);
+        let first = mirror_album(&host, "First").await;
+        assert_eq!(
+            bench.stall.held().len(),
+            1,
+            "the import wrote the track once"
+        );
+        let open = job(&host, &first);
+        assert_eq!(
+            open["status"], "announcing",
+            "not done while the track is not in the library"
+        );
+        assert_eq!(open["phase"], "importing");
+        assert!(error(&open).contains("took over 1 s"), "{open}");
+        sleep(1_000).await;
+        let open = job(&host, &first);
+        assert_eq!(
+            open["status"], "announcing",
+            "still open, still not done, after five times the limit"
+        );
+        assert!(
+            no_retry(&open),
+            "a Retry would download the album a second time"
+        );
+        assert_eq!(
+            ingested(&host).await,
+            0,
+            "a scan while the write runs does not put it again"
+        );
+        assert_eq!(bench.stall.held().len(), 1);
+        let held = bench.stall.held()[0].clone();
+        held.release();
+        until!(
+            "the late write finishes the job",
+            job(&host, &first)["status"] == "done"
+        );
+        let done = job(&host, &first);
+        assert_eq!(done["error"], Value::Null);
+        assert_eq!(done["sha256s"], json!([held.sha256()]));
+        assert!(
+            bench.stall.in_library(&held.sha256()),
+            "and the track is in the library"
+        );
+        assert_eq!(
+            host.retry_provider_job(&first).unwrap()["status"],
+            "done",
+            "Retry after the late write does nothing"
+        );
+        host.wake_provider_jobs();
+        assert_eq!(
+            ingested(&host).await,
+            0,
+            "the file is recorded: no scan imports it again"
+        );
+        assert_eq!(bench.downloads("First"), 1, "downloaded once");
+        assert_eq!(bench.files("First").len(), 1, "placed once");
+        host.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_soulseek_write_that_fails_after_the_limit_fails_the_job_and_the_next_import_adds_the_file()
+     {
+        let bench = Bench::new();
+        let host = bench.slsk(None).await;
+        bench.stall.set(StallMode::Fail);
+        let second = mirror_album(&host, "Second").await;
+        until!(
+            "a failed late write fails the job",
+            job(&host, &second)["status"] == "failed"
+        );
+        let failed = job(&host, &second);
+        let reason = error(&failed);
+        assert!(
+            reason.contains("not added to the library")
+                && reason.contains("next import tries it again"),
+            "{reason}"
+        );
+        assert!(no_retry(&failed));
+        assert_eq!(
+            host.retry_provider_job(&second).unwrap()["status"],
+            "failed",
+            "Retry does not download it again"
+        );
+        host.wake_provider_jobs();
+        bench.stall.set(StallMode::Pass);
+        let import = host.run("watch-dir", Value::Null).await.unwrap();
+        assert_eq!(import["ingested"], 1, "the next import adds the saved file");
+        assert!(
+            bench
+                .stall
+                .in_library(import["items"][0]["sha256"].as_str().unwrap())
+        );
+        assert_eq!(bench.downloads("Second"), 1, "downloaded once");
+        assert_eq!(bench.files("Second").len(), 1, "placed once");
+        host.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_soulseek_write_that_never_lands_before_a_close_says_so_after_the_restart() {
+        let bench = Bench::new();
+        let host = bench.slsk(None).await;
+        bench.stall.set(StallMode::Hold);
+        let third = mirror_album(&host, "Third").await;
+        assert_eq!(job(&host, &third)["status"], "announcing");
+        host.close().await;
+        bench.stall.set(StallMode::Pass);
+        let host = bench.slsk(None).await;
+        let failed = job(&host, &third);
+        assert_eq!(failed["status"], "failed");
+        assert!(
+            error(&failed).contains("closed before the file reached the library"),
+            "{failed}"
+        );
+        assert!(no_retry(&failed));
+        // The reopened host imports on start, so one run may find the folder busy or the file already added.
+        let never_landed = bench.stall.held().last().unwrap().sha256();
+        until!("the next import adds the file whose write never landed", {
+            scan(&host).await;
+            bench.stall.in_library(&never_landed)
+        });
+        assert_eq!(bench.downloads("Third"), 1, "downloaded once");
+        assert_eq!(bench.files("Third").len(), 1, "placed once");
+        host.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_soulseek_job_whose_process_stops_before_the_import_wrote_is_not_downloaded_again() {
+        let bench = Bench::new();
+        let stopped_host = bench.slsk(None).await;
+        let stop = bench.stall.hold_next_put();
+        let fourth = queue(&stopped_host, "Fourth", &["01 - One"]).await;
+        until!(
+            "the files are placed and the import runs",
+            job(&stopped_host, &fourth)["phase"] == "importing"
+        );
+        let before = bench.stall.landed();
+        // The stopped host stays open, as a killed process leaves its files.
+        let host = bench.slsk(None).await;
+        let failed = job(&host, &fourth);
+        assert_eq!(failed["status"], "failed");
+        assert!(
+            error(&failed).contains("closed before the file reached the library"),
+            "{failed}"
+        );
+        assert!(no_retry(&failed));
+        assert_eq!(
+            host.retry_provider_job(&fourth).unwrap()["status"],
+            "failed"
+        );
+        host.wake_provider_jobs();
+        until!("the next import adds the placed file", {
+            scan(&host).await;
+            bench.stall.landed() == before + 1
+        });
+        sleep(500).await;
+        assert_eq!(
+            bench.downloads("Fourth"),
+            1,
+            "the album was not downloaded again"
+        );
+        assert_eq!(
+            bench.files("Fourth"),
+            ["01 - One.flac"],
+            "and no second copy was placed"
+        );
+        stop.send(()).ok();
+        stopped_host.close().await;
+        host.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_soulseek_write_that_fails_at_once_fails_the_job_with_the_reason() {
+        let bench = Bench::new();
+        let host = bench.slsk(None).await;
+        bench.stall.set(StallMode::Reject);
+        let before = bench.stall.landed();
+        let fifth = queue(&host, "Fifth", &["01 - One"]).await;
+        until!(
+            "a write that fails at once fails the job",
+            job(&host, &fifth)["status"] == "failed"
+        );
+        let failed = job(&host, &fifth);
+        let reason = error(&failed);
+        assert!(
+            reason.starts_with("The track was not added to the library: Vault is locked.")
+                && reason.contains("next import tries it again"),
+            "{reason}"
+        );
+        assert!(no_retry(&failed));
+        assert_eq!(
+            host.retry_provider_job(&fifth).unwrap()["status"],
+            "failed",
+            "Retry does not download it again"
+        );
+        host.wake_provider_jobs();
+        bench.stall.set(StallMode::Pass);
+        until!("the next import adds the refused track", {
+            scan(&host).await;
+            bench.stall.landed() == before + 1
+        });
+        assert_eq!(bench.downloads("Fifth"), 1);
+        assert_eq!(bench.files("Fifth").len(), 1);
+        host.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_soulseek_album_with_one_refused_track_of_two_fails_and_says_how_many_are_missing() {
+        let bench = Bench::new();
+        let host = bench.slsk(None).await;
+        bench.stall.set(StallMode::RejectOnce);
+        let before = bench.stall.landed();
+        let sixth = queue(&host, "Sixth", &["01 - One", "02 - Two"]).await;
+        until!(
+            "one refused track of two fails the job",
+            job(&host, &sixth)["status"] == "failed"
+        );
+        let reason = error(&job(&host, &sixth));
+        assert!(
+            reason.starts_with("1 of 2 tracks were not added to the library: Vault is locked."),
+            "{reason}"
+        );
+        assert_eq!(
+            bench.stall.landed(),
+            before + 1,
+            "the other track is in the library"
+        );
+        assert_eq!(host.retry_provider_job(&sixth).unwrap()["status"], "failed");
+        host.wake_provider_jobs();
+        until!("the next import adds the refused track", {
+            scan(&host).await;
+            bench.stall.landed() == before + 2
+        });
+        sleep(300).await;
+        assert_eq!(
+            bench.downloads("Sixth"),
+            2,
+            "each track was downloaded once"
+        );
+        assert_eq!(bench.files("Sixth"), ["01 - One.flac", "02 - Two.flac"]);
+        host.close().await;
+    }
+
+    /// `crash`: the host stops right after the first file of `album` moved, and `jobs` keeps the job file as it
+    /// was at that moment, as a killed process leaves it. `fail_moves`: every move stops part way and leaves a part
+    /// copy in the temp folder that the plugin gives the move.
+    #[derive(Default)]
+    struct Crash {
+        album: Option<String>,
+        jobs: Option<Vec<u8>>,
+        fail_moves: bool,
+    }
+
+    fn crashing_move(jobs_file: PathBuf, crash: Arc<Mutex<Crash>>) -> MoveFile {
+        Arc::new(move |from, to, part_dir| {
+            let mut crash = crash.lock().unwrap();
+            if crash.fail_moves {
+                let bytes = std::fs::read(from)?;
+                std::fs::write(part_dir.join("part"), &bytes[..100])?;
+                return Err(std::io::Error::other("disk is full"));
+            }
+            std::fs::rename(from, to)?;
+            let hit = crash
+                .album
+                .as_deref()
+                .is_some_and(|album| to.to_string_lossy().contains(album));
+            if !hit || crash.jobs.is_some() {
+                return Ok(());
+            }
+            crash.jobs = Some(std::fs::read(&jobs_file)?);
+            Err(std::io::Error::other("the process stopped"))
+        })
+    }
+
+    /// Starts a two-track save of `album` that stops after its first move, closes the host, and puts back the job
+    /// file of that moment. Answers the job id.
+    async fn stop_between_moves(bench: &Bench, crash: &Arc<Mutex<Crash>>, album: &str) -> String {
+        let mover = crashing_move(bench.jobs_file(), crash.clone());
+        let host = bench.slsk(Some(mover)).await;
+        crash.lock().unwrap().album = Some(album.to_owned());
+        let id = queue(&host, album, &["01 - One", "02 - Two"]).await;
+        until!(
+            "the process stopped after the first move",
+            job(&host, &id)["status"] == "failed"
+        );
+        let jobs = crash
+            .lock()
+            .unwrap()
+            .jobs
+            .take()
+            .expect("the job file of that moment");
+        assert_eq!(
+            bench.files(album).len(),
+            1,
+            "one track moved, one still in the download folder"
+        );
+        host.close().await;
+        std::fs::write(bench.jobs_file(), jobs).unwrap();
+        crash.lock().unwrap().album = None;
+        id
+    }
+
+    #[tokio::test]
+    async fn a_soulseek_restart_after_a_stop_between_two_moves_finishes_them_and_downloads_nothing_again()
+     {
+        let bench = Bench::new();
+        let crash = Arc::new(Mutex::new(Crash::default()));
+        let seventh = stop_between_moves(&bench, &crash, "Seventh").await;
+        let before = bench.stall.landed();
+        let host = bench
+            .slsk(Some(crashing_move(bench.jobs_file(), crash.clone())))
+            .await;
+        let failed = job(&host, &seventh);
+        assert_eq!(failed["status"], "failed");
+        assert!(
+            error(&failed).contains("closed before the file reached the library"),
+            "{failed}"
+        );
+        assert!(no_retry(&failed));
+        assert_eq!(
+            bench.files("Seventh"),
+            ["01 - One.flac", "02 - Two.flac"],
+            "the restart moved the rest"
+        );
+        assert_eq!(
+            host.retry_provider_job(&seventh).unwrap()["status"],
+            "failed"
+        );
+        host.wake_provider_jobs();
+        until!("the next import adds both tracks", {
+            scan(&host).await;
+            bench.stall.landed() == before + 2
+        });
+        sleep(500).await;
+        assert_eq!(
+            bench.downloads("Seventh"),
+            2,
+            "each track was downloaded once"
+        );
+        assert_eq!(
+            bench.files("Seventh"),
+            ["01 - One.flac", "02 - Two.flac"],
+            "and placed once"
+        );
+        host.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_soulseek_restart_that_cannot_move_the_rest_keeps_the_download_until_a_later_restart_moves_it()
+     {
+        let bench = Bench::new();
+        let crash = Arc::new(Mutex::new(Crash::default()));
+        let eighth = stop_between_moves(&bench, &crash, "Eighth").await;
+        let work_dir = bench.storage.join(format!(".slsk-job-{eighth}"));
+        let left = names(&work_dir).remove(0);
+        let full_size = std::fs::metadata(work_dir.join(&left)).unwrap().len();
+        let before = bench.stall.landed();
+        crash.lock().unwrap().fail_moves = true;
+        let host = bench
+            .slsk(Some(crashing_move(bench.jobs_file(), crash.clone())))
+            .await;
+        crash.lock().unwrap().fail_moves = false;
+        let failed = job(&host, &eighth);
+        assert_eq!(failed["status"], "failed");
+        assert!(
+            error(&failed)
+                .contains("Moving the saved files into the import folder failed: disk is full"),
+            "{failed}"
+        );
+        assert!(no_retry(&failed));
+        assert_eq!(
+            names(&work_dir),
+            [left.as_str()],
+            "the only full copy is kept"
+        );
+        assert_eq!(
+            bench.files("Eighth").len(),
+            1,
+            "the part copy is not imported"
+        );
+        until!("the next import adds the track that was moved", {
+            scan(&host).await;
+            bench.stall.landed() == before + 1
+        });
+        host.close().await;
+        let host = bench
+            .slsk(Some(crashing_move(bench.jobs_file(), crash.clone())))
+            .await;
+        let reason = error(&job(&host, &eighth));
+        assert!(
+            reason.contains("closed before the file reached the library"),
+            "{reason}"
+        );
+        assert_eq!(
+            bench.files("Eighth"),
+            ["01 - One.flac", "02 - Two.flac"],
+            "the next restart moved it"
+        );
+        let moved = names(&bench.watch)
+            .into_iter()
+            .find(|dir| dir.contains("Eighth"))
+            .unwrap();
+        assert!(
+            names(&bench.watch)
+                .iter()
+                .all(|name| !name.starts_with(".slsk-part-")),
+            "the temp folder with the part copy was removed"
+        );
+        assert_eq!(
+            std::fs::metadata(bench.watch.join(moved).join(&left))
+                .unwrap()
+                .len(),
+            full_size,
+            "the full file, not a part copy"
+        );
+        until!("the next import adds it", {
+            scan(&host).await;
+            bench.stall.landed() == before + 2
+        });
+        sleep(300).await;
+        assert_eq!(
+            bench.downloads("Eighth"),
+            2,
+            "each track was downloaded once"
+        );
+        host.close().await;
+    }
+
+    /// Polls `host.close()` once, so the close has begun (every plugin's stop has started), then runs `meanwhile`
+    /// and answers whether the close ends within `ms`.
+    async fn close_while(host: &Host, ms: u64, meanwhile: impl FnOnce()) -> bool {
+        let mut closing = Box::pin(host.close());
+        let done =
+            std::future::poll_fn(|cx| std::task::Poll::Ready(closing.as_mut().poll(cx).is_ready()))
+                .await;
+        meanwhile();
+        done || within(ms, closing).await.is_some()
+    }
+
+    #[tokio::test]
+    async fn a_soulseek_album_whose_import_stops_at_a_close_after_its_first_track_is_not_done_and_the_restart_says_so()
+     {
+        let bench = Bench::new();
+        let tracks = ["01 - One", "02 - Two"];
+        let host = bench.slsk(None).await;
+
+        // Control: with no close, the album is done with both tracks.
+        let whole = within(20_000, start(&host, "Whole", true, &tracks))
+            .await
+            .expect("the save answered")
+            .expect("the save ended well");
+        let done = job(&host, whole["jobId"].as_str().unwrap());
+        assert_eq!(done["status"], "done");
+        let appends = bench.stall.appends();
+        assert_eq!(appends.len(), 2);
+        let mut shas: Vec<Value> = done["sha256s"].as_array().unwrap().clone();
+        let mut written: Vec<Value> = appends.iter().map(|op| op["sha256"].clone()).collect();
+        shas.sort_by_key(Value::to_string);
+        written.sort_by_key(Value::to_string);
+        assert_eq!(shas, written);
+
+        // Another album's file with the name of the second track: the same import writes it first, and it is not
+        // this save's.
+        let other = bench.watch.join("Artist - Aaa (2001)/02 - Two.flac");
+        std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+        let tag = |key: &str, value: &str| (key.to_owned(), value.to_owned());
+        std::fs::write(
+            &other,
+            flac(
+                &[
+                    tag("TRACKNUMBER", "2"),
+                    tag("TITLE", "Other"),
+                    tag("ALBUM", "Aaa"),
+                    tag("ARTIST", "Artist"),
+                    tag("DATE", "2001"),
+                ],
+                32 * 1024,
+            ),
+        )
+        .unwrap();
+        let other_sha = sha(&other);
+
+        // The host closes while the first track's write runs; that write lands, and the import stops before the
+        // second.
+        bench.stall.set(StallMode::Hold);
+        let halted = tokio::spawn({
+            let host = host.clone();
+            async move {
+                within(20_000, start(&host, "Halt", true, &tracks))
+                    .await
+                    .is_some()
+            }
+        });
+        let mut own: Option<Arc<Held>> = None;
+        until!("the first track write started", {
+            for held in bench.stall.held() {
+                if held.sha256() == other_sha {
+                    held.release();
+                } else {
+                    own = Some(held);
+                }
+            }
+            own.is_some()
+        });
+        let own = own.unwrap();
+        assert!(
+            close_while(&host, 20_000, || own.release()).await,
+            "the host stopped"
+        );
+        assert!(halted.await.unwrap(), "the save ended");
+        assert!(
+            bench.stall.in_library(&other_sha),
+            "the other file landed in the same import"
+        );
+        assert_eq!(
+            bench.stall.appends().len(),
+            4,
+            "the import stopped before the second track"
+        );
+        let saved: Value = serde_json::from_str(&text(&bench.jobs_file())).unwrap();
+        let entry = saved["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|job| {
+                job["items"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|item| item["filename"].as_str().unwrap().contains("Halt"))
+            })
+            .expect("the saved job")
+            .clone();
+        assert_ne!(entry["status"], "done", "the saved job is not done");
+
+        // After the restart, the job says the album did not reach the library, offers no Retry that downloads
+        // again, and both saved files stay; the next import adds the second track once.
+        bench.stall.set(StallMode::Pass);
+        let host = bench.slsk(None).await;
+        let failed = job(&host, entry["id"].as_str().unwrap());
+        assert_eq!(failed["status"], "failed");
+        assert!(
+            error(&failed).contains("closed before the file reached the library"),
+            "{failed}"
+        );
+        assert!(no_retry(&failed));
+        assert_eq!(bench.files("Halt").len(), 2);
+        let halt = names(&bench.watch)
+            .into_iter()
+            .find(|dir| dir.contains("Halt"))
+            .unwrap();
+        let saved_sha = |name: &str| sha(&bench.watch.join(&halt).join(name));
+        let (one, two) = (saved_sha("01 - One.flac"), saved_sha("02 - Two.flac"));
+        assert_eq!(
+            own.sha256(),
+            one,
+            "the write that landed at the close was the first track"
+        );
+        assert!(bench.stall.in_library(&one));
+        // The reopened host imports on start, so one run may find the folder busy or the track already added.
+        until!("the next import adds the second track", {
+            scan(&host).await;
+            bench.stall.in_library(&two)
+        });
+        let appends = bench.stall.appends();
+        assert_eq!(appends.len(), 5);
+        assert_eq!(
+            appends[4]["sha256"], two,
+            "the one write after the restart is the second track"
+        );
+        assert_eq!(ingested(&host).await, 0, "and adds it once");
+        assert_eq!(bench.files("Halt").len(), 2);
+        host.close().await;
+    }
+
+    /// The answer of a save that waits, or `{ error }` when it fails.
+    async fn save_wait(host: &Host, name: &str, mut payload: Value) -> Value {
+        payload["wait"] = json!(true);
+        host.mirror_provider(name, payload)
+            .await
+            .unwrap_or_else(|error| json!({ "error": error.message }))
+    }
+
+    async fn save_one(host: &Host, album: &str, video_id: &str) -> Value {
+        save_wait(
+            host,
+            "youtube",
+            json!({ "artist": "Held", "album": album, "tracks": [{ "videoId": video_id, "title": album }] }),
+        )
+        .await
+    }
+
+    /// A save of `n` tracks for each provider that ends its save with `finishSave`. Each URL is new for each album.
+    fn late_save(provider: &str, album: &str, n: usize, seed: char) -> Value {
+        let encoded = album.replace(' ', "%20");
+        let tracks: Vec<Value> = (1..=n)
+            .map(|i| match provider {
+                "youtube" => json!({
+                    "videoId": format!("{}{i}", seed.to_string().repeat(10)),
+                    "title": format!("Track {i}")
+                }),
+                "soundcloud" => json!({
+                    "url": format!("https://soundcloud.com/late/{encoded}-{i}"),
+                    "title": format!("Track {i}")
+                }),
+                _ => json!({
+                    "url": format!("https://rumble.com/v{encoded}-{i}.html"),
+                    "title": format!("Track {i}")
+                }),
+            })
+            .collect();
+        let mut payload = json!({ "artist": "Late", "album": album, "tracks": tracks });
+        if provider == "rumble" {
+            payload["audio"] = json!(true);
+        }
+        payload
+    }
+
+    fn absent(value: &Value, key: &str) -> bool {
+        value.get(key).is_none_or(Value::is_null)
+    }
+
+    #[tokio::test]
+    async fn a_youtube_save_whose_library_write_is_slow_is_imported_once_the_write_lands_not_reported_as_failed()
+     {
+        let bench = Bench::new();
+        let host = bench.youtube(None, None).await;
+        bench.stall.set(StallMode::Slow);
+        let ok = save_wait(
+            &host,
+            "youtube",
+            json!({ "artist": "Slow", "album": "Write", "tracks": [{ "videoId": "aaaaaaaaaa1", "title": "One" }] }),
+        )
+        .await;
+        assert_eq!(ok["files"], 1, "{ok}");
+        assert_eq!(ok["ingested"], 1, "the slow write counts as imported");
+        assert_eq!(ok["skipped"], json!([]));
+        let done = job(&host, ok["jobId"].as_str().unwrap());
+        assert_eq!(done["status"], "done");
+        assert!(absent(&done, "note"), "no track is reported as not saved");
+        assert_eq!(done["sha256s"].as_array().unwrap().len(), 1);
+        assert!(bench.stall.in_library(done["sha256s"][0].as_str().unwrap()));
+        assert_eq!(bench.stall.appends().len(), 1, "written once");
+        bench.stall.set(StallMode::Pass);
+        assert_eq!(
+            ingested(&host).await,
+            0,
+            "and recorded: no scan imports it again"
+        );
+        host.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_youtube_save_whose_library_write_never_lands_ends_after_its_wait_and_the_write_is_recorded_once_when_it_lands()
+     {
+        let bench = Bench::new();
+        let host = bench.youtube(Some(1_000), None).await;
+        bench.stall.set(StallMode::Hold);
+        let held = within(20_000, save_one(&host, "First", "aaaaaaaaaa1"))
+            .await
+            .expect("the save answered while its library write still runs");
+        assert_eq!(held["files"], 1, "{held}");
+        assert_eq!(held["ingested"], 0, "the write has not landed");
+        assert_eq!(held["pending"], 1);
+        let id = held["jobId"].as_str().unwrap().to_owned();
+        let open = job(&host, &id);
+        assert_eq!(
+            [&open["status"], &open["phase"]],
+            ["announcing", "importing"],
+            "not done yet"
+        );
+        assert!(
+            note(&open).contains("1 of 1 tracks are still being added to the library"),
+            "{open}"
+        );
+        assert_eq!(open["sha256s"], json!([]));
+        assert_eq!(bench.stall.held().len(), 1);
+
+        bench.stall.set(StallMode::Pass);
+        let next = within(20_000, save_one(&host, "Second", "aaaaaaaaaa2"))
+            .await
+            .expect("the next save ran");
+        assert_eq!(next["ingested"], 1, "{next}");
+        assert!(
+            bench
+                .stall
+                .in_library(next["items"][0]["sha256"].as_str().unwrap())
+        );
+        assert_eq!(ingested(&host).await, 0, "no scan puts the held file again");
+        assert_eq!(bench.stall.appends().len(), 2, "one write per track");
+
+        let first = bench.stall.held()[0].clone();
+        first.release();
+        until!(
+            "the held write lands",
+            bench.stall.in_library(&first.sha256())
+        );
+        until!(
+            "the job is done once its write lands",
+            job(&host, &id)["status"] == "done"
+        );
+        let done = job(&host, &id);
+        assert_eq!(done["sha256s"], json!([first.sha256()]));
+        assert!(
+            absent(&done, "note"),
+            "no track is reported as pending or not saved"
+        );
+        sleep(200).await;
+        assert_eq!(
+            ingested(&host).await,
+            0,
+            "the ledger records the late write"
+        );
+        assert_eq!(bench.stall.appends().len(), 2, "still one write per track");
+        host.close().await;
+    }
+
+    #[tokio::test]
+    async fn each_provider_shows_a_late_library_write_as_pending_until_it_settles_and_keeps_the_file_of_a_write_that_fails()
+     {
+        let bench = Bench::new();
+        let host = bench.youtube(Some(1_000), None).await;
+        for name in ["youtube", "soundcloud", "rumble"] {
+            // One write lands late, one fails late.
+            let album = format!("Split {name}");
+            bench.stall.set(StallMode::Hold);
+            let from = bench.stall.held().len();
+            let before = bench.stall.appends().len();
+            let res = within(
+                20_000,
+                save_wait(&host, name, late_save(name, &album, 2, 'b')),
+            )
+            .await
+            .unwrap_or_else(|| panic!("{name}: the save answered while its writes still run"));
+            assert_eq!(
+                [
+                    &res["error"],
+                    &res["files"],
+                    &res["ingested"],
+                    &res["pending"]
+                ],
+                [&Value::Null, &json!(2), &json!(0), &json!(2)],
+                "{name}: {res}"
+            );
+            let id = res["jobId"].as_str().unwrap().to_owned();
+            let open = job(&host, &id);
+            assert_eq!(
+                [&open["status"], &open["phase"], &open["sha256s"]],
+                [&json!("announcing"), &json!("importing"), &json!([])],
+                "{name}: not done while its writes run"
+            );
+            let pending = note(&open);
+            assert!(
+                pending.starts_with("2 of 2 ")
+                    && pending.contains(" are still being added to the library"),
+                "{name}: {pending}"
+            );
+            let held = bench.stall.held();
+            let (lands, fails) = (held[from].clone(), held[from + 1].clone());
+            lands.release();
+            until!(
+                format!("{name}: the write that landed counts"),
+                job(&host, &id)["sha256s"].as_array().unwrap().len() == 1
+            );
+            let open = job(&host, &id);
+            assert_eq!(open["status"], "announcing", "{name}: one write still runs");
+            let pending = note(&open);
+            assert!(
+                pending.starts_with("1 of 2 ")
+                    && pending.contains(" are still being added to the library"),
+                "{name}: {pending}"
+            );
+            bench.stall.set(StallMode::Pass);
+            fails.fail();
+            until!(
+                format!("{name}: done once each write settled"),
+                job(&host, &id)["status"] == "done"
+            );
+            let done = job(&host, &id);
+            assert_eq!(done["sha256s"], json!([lands.sha256()]));
+            assert!(bench.stall.in_library(&lands.sha256()));
+            let skipped = done["skipped"].as_array().unwrap();
+            assert_eq!(skipped.len(), 1, "{name}: {done}");
+            assert!(
+                skipped[0]["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Adding to the library failed"),
+                "{name}: {done}"
+            );
+            let saved = note(&done);
+            assert!(
+                saved.contains("1 of 2 ") && saved.contains(" not saved"),
+                "{name}: {saved}"
+            );
+            assert!(!saved.contains("still being added"), "{name}: {saved}");
+            assert_eq!(bench.media(&album).len(), 2, "{name}: both files stay");
+            assert_eq!(
+                bench.stall.appends().len() - before,
+                2,
+                "{name}: one write per file"
+            );
+            sleep(200).await;
+            assert_eq!(ingested(&host).await, 1, "{name}: the next import adds it");
+            assert_eq!(ingested(&host).await, 0, "{name}: once");
+            assert_eq!(
+                bench.stall.appends().len() - before,
+                3,
+                "{name}: no second write of the landed file"
+            );
+
+            // The only write fails late: the job fails, and the file stays for the next import.
+            let gone = format!("Gone {name}");
+            bench.stall.set(StallMode::Hold);
+            let one = within(
+                20_000,
+                save_wait(&host, name, late_save(name, &gone, 1, 'c')),
+            )
+            .await
+            .unwrap_or_else(|| panic!("{name}: the second save answered"));
+            assert_eq!(
+                [&one["error"], &one["pending"]],
+                [&Value::Null, &json!(1)],
+                "{name}: {one}"
+            );
+            bench.stall.set(StallMode::Pass);
+            bench.stall.held().last().unwrap().fail();
+            let gone_id = one["jobId"].as_str().unwrap().to_owned();
+            until!(
+                format!("{name}: a save with no file imported fails"),
+                job(&host, &gone_id)["status"] == "failed"
+            );
+            let reason = error(&job(&host, &gone_id));
+            assert!(
+                reason.contains("could not import the saved ")
+                    && reason.contains("Adding to the library failed"),
+                "{name}: {reason}"
+            );
+            assert_eq!(bench.media(&gone).len(), 1, "{name}: its file stays");
+            sleep(200).await;
+            assert_eq!(ingested(&host).await, 1, "{name}: the next import adds it");
+        }
+        bench.stall.release_all();
+        host.close().await;
+    }
+
+    /// The import stops at a close before the second of two tracks; `settle` ends the held first write once the close
+    /// has begun. Answers the job as the closed host shows it, and the held write.
+    async fn stop_during_first_write(settle: fn(&Held)) -> (Value, Arc<Held>) {
+        let bench = Bench::new();
+        // Longer than the test takes to settle the write: the close waits for it, not for this limit.
+        let host = bench
+            .host(HostOpts {
+                announce_timeout_ms: Some(5_000),
+                ..HostOpts::default()
+            })
+            .await;
+        bench.stall.set(StallMode::Hold);
+        let queued = host
+            .mirror_provider("youtube", late_save("youtube", "Stop", 2, 'd'))
+            .await
+            .expect("queued");
+        until!("the first write started", bench.stall.held().len() == 1);
+        let held = bench.stall.held()[0].clone();
+        assert!(
+            close_while(&host, 10_000, || settle(&held)).await,
+            "the host stopped"
+        );
+        assert_eq!(
+            bench.stall.appends().len(),
+            1,
+            "the import stopped before the second track"
+        );
+        assert_eq!(bench.media("Stop").len(), 2, "both files stay");
+        let id = queued["job"]["jobId"].as_str().unwrap();
+        (job(&host, id), held)
+    }
+
+    #[tokio::test]
+    async fn a_save_whose_first_write_fails_at_a_close_does_not_count_its_second_track() {
+        let (job, _) = stop_during_first_write(Held::fail).await;
+        assert_ne!(job["status"], "done", "no track was imported: {job}");
+        assert_eq!(
+            job.get("sha256s").cloned().unwrap_or(json!([])),
+            json!([]),
+            "{job}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_save_whose_first_write_lands_at_a_close_counts_only_that_track_and_names_the_track_never_reached()
+     {
+        let (job, held) = stop_during_first_write(Held::release).await;
+        assert_eq!(job["status"], "done", "{job}");
+        assert_eq!(job["sha256s"], json!([held.sha256()]));
+        assert!(note(&job).contains("1 of 2 tracks not saved"), "{job}");
+        let skipped: Vec<Value> = job["skipped"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|skip| json!([skip["title"], skip["error"]]))
+            .collect();
+        assert_eq!(
+            skipped,
+            [json!([
+                "Track 2",
+                "Not imported: The import did not add this file. The next import adds it."
+            ])]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_placed_file_that_the_ledger_already_records_counts_as_imported_with_its_recorded_sha256()
+     {
+        let bench = Bench::new();
+        let at = 1_700_000_000;
+        let url = "https://www.youtube.com/watch?v=eeeeeeeeee1";
+        let recorded = "e".repeat(64);
+        std::fs::write(
+            bench.storage.join("mirror-watch.json"),
+            json!({
+                "Late - Known [YouTube]/01 - Track 1.m4a": {
+                    "size": 12 + url.len(), "mtimeMs": at * 1000, "id": "recorded", "sha256": recorded
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let host = bench.youtube(None, Some(at)).await;
+        let res = within(
+            20_000,
+            save_wait(&host, "youtube", late_save("youtube", "Known", 1, 'e')),
+        )
+        .await
+        .expect("the save answered");
+        assert_eq!(
+            [&res["error"], &res["files"], &res["ingested"]],
+            [&Value::Null, &json!(1), &json!(0)],
+            "nothing new to write: {res}"
+        );
+        assert_eq!(bench.stall.appends().len(), 0);
+        let done = job(&host, res["jobId"].as_str().unwrap());
+        assert_eq!(
+            [&done["status"], &done["sha256s"]],
+            [&json!("done"), &json!([recorded])]
+        );
+        assert!(absent(&done, "note"), "{done}");
+        host.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_placed_file_that_a_held_write_still_covers_is_not_counted_and_is_written_once_after_that_write_fails()
+     {
+        let bench = Bench::new();
+        let host = bench.youtube(Some(1_000), None).await;
+        bench.stall.set(StallMode::Hold);
+        let first = within(
+            20_000,
+            save_wait(&host, "youtube", late_save("youtube", "Reuse", 1, 'f')),
+        )
+        .await
+        .expect("the first save answered while its write runs");
+        assert_eq!(
+            [&first["error"], &first["pending"]],
+            [&Value::Null, &json!(1)],
+            "{first}"
+        );
+        // The held file moves out of the folder, so the next save of the album places its file under the same name.
+        let name = bench.watch.join("Late - Reuse [YouTube]/01 - Track 1.m4a");
+        let moved = bench.storage.join("moved.m4a");
+        std::fs::rename(&name, &moved).unwrap();
+        bench.stall.set(StallMode::Pass);
+        let second = within(
+            20_000,
+            save_wait(&host, "youtube", late_save("youtube", "Reuse", 1, 'g')),
+        )
+        .await
+        .expect("the second save answered");
+        assert!(
+            second["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("could not import the saved tracks: The import did not add this file"),
+            "{second}"
+        );
+        assert_eq!(
+            ingested(&host).await,
+            0,
+            "no scan writes a file a held write covers"
+        );
+        assert_eq!(bench.stall.appends().len(), 1, "only the held write");
+
+        bench.stall.held()[0].fail();
+        let id = first["jobId"].as_str().unwrap().to_owned();
+        until!(
+            "the first save fails once its write fails",
+            job(&host, &id)["status"] == "failed"
+        );
+        assert_eq!(job(&host, &id)["sha256s"], json!([]));
+        sleep(200).await;
+        assert_eq!(
+            ingested(&host).await,
+            1,
+            "the next import adds the placed file"
+        );
+        assert_eq!(ingested(&host).await, 0, "once");
+        assert_eq!(bench.stall.appends().len(), 2, "one write per file");
+        assert!(name.exists() && moved.exists(), "both files stay");
+        host.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_late_write_that_lands_after_its_file_was_replaced_records_only_an_unchanged_file() {
+        let bench = Bench::new();
+        let at = 1_700_000_000;
+        let host = bench.youtube(Some(1_000), Some(at)).await;
+        // Control: a late write that lands on its unchanged file is recorded, so no scan writes it again.
+        bench.stall.set(StallMode::Hold);
+        let kept = within(
+            20_000,
+            save_wait(&host, "youtube", late_save("youtube", "Kept", 1, 'h')),
+        )
+        .await
+        .expect("the control save answered");
+        assert_eq!(
+            [&kept["error"], &kept["pending"]],
+            [&Value::Null, &json!(1)],
+            "{kept}"
+        );
+        let control = bench.stall.held()[0].clone();
+        control.release();
+        until!(
+            "the ledger records the unchanged file",
+            bench.ledger()["Late - Kept [YouTube]/01 - Track 1.m4a"]["sha256"] == control.sha256()
+        );
+        assert_eq!(
+            job(&host, kept["jobId"].as_str().unwrap())["status"],
+            "done"
+        );
+        assert_eq!(ingested(&host).await, 0, "no second write of the control");
+
+        let first = within(
+            20_000,
+            save_wait(&host, "youtube", late_save("youtube", "Swap", 1, 'i')),
+        )
+        .await
+        .expect("the first save answered while its write runs");
+        assert_eq!(
+            [&first["error"], &first["pending"]],
+            [&Value::Null, &json!(1)],
+            "{first}"
+        );
+        let name = bench.watch.join("Late - Swap [YouTube]/01 - Track 1.m4a");
+        let original = bench.storage.join("original.m4a");
+        std::fs::rename(&name, &original).unwrap();
+        bench.stall.set(StallMode::Pass);
+        let second = within(
+            20_000,
+            save_wait(&host, "youtube", late_save("youtube", "Swap", 1, 'j')),
+        )
+        .await
+        .expect("the second save answered");
+        assert!(
+            second["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("The import did not add this file"),
+            "a held write covers it: {second}"
+        );
+        assert_eq!(
+            std::fs::metadata(&name).unwrap().len(),
+            std::fs::metadata(&original).unwrap().len(),
+            "the same size"
+        );
+        assert_eq!(mtime_ms(&name), mtime_ms(&original), "and mtime");
+        assert_ne!(sha(&name), sha(&original), "other bytes");
+
+        let landed = bench.stall.held()[1].clone();
+        landed.release();
+        let id = first["jobId"].as_str().unwrap().to_owned();
+        until!(
+            "the first save is done once its write lands",
+            job(&host, &id)["status"] == "done"
+        );
+        assert_eq!(landed.sha256(), sha(&original));
+        assert_eq!(job(&host, &id)["sha256s"], json!([landed.sha256()]));
+        let mut added = 0;
+        until!("the next import adds the replacement", {
+            if let Ok(run) = host.run("watch-dir", Value::Null).await {
+                added += run["ingested"].as_u64().unwrap_or(0);
+            }
+            added > 0
+        });
+        assert_eq!(added, 1);
+        assert!(
+            bench.stall.in_library(&sha(&name)),
+            "the replacement is in the library"
+        );
+        assert_eq!(ingested(&host).await, 0, "once");
+        assert_eq!(bench.stall.appends().len(), 3, "one write per file");
+        assert!(name.exists() && original.exists(), "both files stay");
+        host.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_late_write_whose_file_got_a_new_mtime_but_kept_its_bytes_is_recorded_as_the_file_is_now()
+     {
+        let bench = Bench::new();
+        let at = 1_700_000_000;
+        let host = bench.youtube(Some(1_000), Some(at)).await;
+        bench.stall.set(StallMode::Hold);
+        let res = within(
+            20_000,
+            save_wait(&host, "youtube", late_save("youtube", "Touch", 1, 'l')),
+        )
+        .await
+        .expect("the save answered while its write runs");
+        assert_eq!(
+            [&res["error"], &res["pending"]],
+            [&Value::Null, &json!(1)],
+            "{res}"
+        );
+        let rel = "Late - Touch [YouTube]/01 - Track 1.m4a";
+        let name = bench.watch.join(rel);
+        let bytes = sha(&name);
+        set_mtime(&name, at + 60);
+        bench.stall.set(StallMode::Pass);
+        let held = bench.stall.held()[0].clone();
+        held.release();
+        let id = res["jobId"].as_str().unwrap().to_owned();
+        until!(
+            "the save is done once its write lands",
+            job(&host, &id)["status"] == "done"
+        );
+        assert_eq!(job(&host, &id)["sha256s"], json!([held.sha256()]));
+        assert_eq!(held.sha256(), bytes);
+        until!(
+            "the ledger records the file",
+            bench.ledger()[rel]["sha256"] == bytes
+        );
+        assert_eq!(
+            bench.ledger()[rel]["mtimeMs"],
+            json!((at + 60) * 1000),
+            "as it is now"
+        );
+        assert_eq!(
+            ingested(&host).await,
+            0,
+            "no second write of the same bytes"
+        );
+        assert_eq!(bench.stall.appends().len(), 1);
+        assert_eq!(sha(&name), bytes, "the file stays");
+        host.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_host_stops_while_a_youtube_save_waits_for_a_library_write_that_never_lands() {
+        let bench = Bench::new();
+        // Far longer than the test: only the stop can end the wait.
+        let host = bench.youtube(Some(600_000), None).await;
+        bench.stall.set(StallMode::Hold);
+        let settled = tokio::spawn({
+            let host = host.clone();
+            async move { save_one(&host, "Stopped", "aaaaaaaaaa3").await }
+        });
+        until!("the library write started", bench.stall.held().len() == 1);
+        sleep(400).await;
+        assert!(
+            within(10_000, host.close()).await.is_some(),
+            "the host stopped"
+        );
+        assert!(within(1_000, settled).await.is_some(), "the save answered");
+        assert_eq!(bench.stall.appends().len(), 1, "written once");
+    }
+
+    /// The import adds every file in `album_dir`, then the user removes them all from the library.
+    async fn import_then_remove_all(bench: &Bench, host: &Host, album_dir: &Path) {
+        until!("the import adds every file", {
+            scan(host).await;
+            let ledger = bench.ledger();
+            let keys: Vec<&String> = ledger.as_object().unwrap().keys().collect();
+            names(album_dir)
+                .iter()
+                .filter(|name| name.ends_with(".flac"))
+                .all(|name| keys.iter().any(|key| key.ends_with(&format!("/{name}"))))
+        });
+        let gone: Vec<(String, String)> = bench
+            .ledger()
+            .as_object()
+            .unwrap()
+            .values()
+            .map(|row| {
+                (
+                    row["id"].as_str().unwrap().to_owned(),
+                    row["sha256"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect();
+        host.forget_imported(&gone).await;
+    }
+
+    /// `release_id`: the mirror pins its album folder to that release (ALBUM_PIN) before it moves a file. `all_gone`:
+    /// no download is in its folder at the restart, so the restore moves nothing. `orphans`: another program has a
+    /// sidecar with no file beside it at the free name of One and at the planned name of Three. The process is still
+    /// stopped at the restart, so the restore at load moves nothing, and the user then dismisses the job: the dismiss
+    /// moves the files.
+    async fn restart_keeps_other_files(release_id: Option<&str>, all_gone: bool, orphans: bool) {
+        let bench = Bench::new();
+        // `stop`: the process stops after the plan is saved, before any file moves.
+        let stop = Arc::new(AtomicBool::new(false));
+        let mover: MoveFile = Arc::new({
+            let stop = stop.clone();
+            move |from, to, _part_dir| {
+                if stop.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err(std::io::Error::other("the process stopped"));
+                }
+                std::fs::rename(from, to)
+            }
+        });
+        let set_stop = |on: bool| stop.store(on, std::sync::atomic::Ordering::SeqCst);
+        let first = bench.slsk(Some(mover.clone())).await;
+        set_stop(true);
+        let mut payload = json!({
+            "username": "bob",
+            "files": slsk_files("Owned", &["01 - One", "02 - Two", "03 - Three"]),
+            "wait": true
+        });
+        if let Some(release) = release_id {
+            payload["releaseId"] = json!(release);
+        }
+        // The save stops with the process; only the plan it saved matters here.
+        first.mirror_provider("soulseek", payload).await.ok();
+        first.close().await;
+        let saved: Value = serde_json::from_str(&text(&bench.jobs_file())).unwrap();
+        let entry = saved["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|job| job.get("placing").is_some_and(|placing| !placing.is_null()))
+            .expect("the plan was saved before the stop")
+            .clone();
+        let id = entry["id"].as_str().unwrap().to_owned();
+        let work_dir = bench.storage.join(format!(".slsk-job-{id}"));
+        let mut planned: HashMap<String, PathBuf> = HashMap::new();
+        let mut src: HashMap<String, PathBuf> = HashMap::new();
+        for place in entry["placing"].as_array().unwrap() {
+            let to = place["to"].as_str().unwrap();
+            let track = Path::new(to)
+                .file_stem()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            planned.insert(track.clone(), bench.watch.join(to));
+            src.insert(track, work_dir.join(place["from"].as_str().unwrap()));
+        }
+        let album_dir = planned["01 - One"].parent().unwrap().to_path_buf();
+        assert_eq!(
+            album_dir.join(ALBUM_PIN).exists(),
+            release_id.is_some(),
+            "the folder has a pin only when the mirror names a release"
+        );
+
+        // Before the restart, another program puts files at two planned names, each with a sidecar: a copy with the
+        // same bytes as the download of One, and a different file at Two, whose download is no longer in its folder
+        // (with `all_gone`, no download is).
+        let ours: HashMap<String, Vec<u8>> = src
+            .iter()
+            .map(|(track, path)| (track.clone(), std::fs::read(path).unwrap()))
+            .collect();
+        let tag = |key: &str, value: &str| (key.to_owned(), value.to_owned());
+        let their_one = ours["01 - One"].clone();
+        let their_two = flac(
+            &[
+                tag("TRACKNUMBER", "2"),
+                tag("TITLE", "Theirs"),
+                tag("ALBUM", "Owned"),
+                tag("ARTIST", "Other"),
+            ],
+            32 * 1024,
+        );
+        let sidecar = |path: &Path| PathBuf::from(format!("{}.json", path.display()));
+        std::fs::create_dir_all(&album_dir).unwrap();
+        std::fs::write(&planned["01 - One"], &their_one).unwrap();
+        std::fs::write(sidecar(&planned["01 - One"]), r#"{"id":"theirs-one"}"#).unwrap();
+        std::fs::write(&planned["02 - Two"], &their_two).unwrap();
+        std::fs::write(sidecar(&planned["02 - Two"]), r#"{"id":"theirs-two"}"#).unwrap();
+        let kept = bench.storage.join("kept-download");
+        std::fs::create_dir(&kept).unwrap();
+        let gone: Vec<String> = if all_gone {
+            let mut all: Vec<String> = src.keys().cloned().collect();
+            all.sort();
+            all
+        } else {
+            vec!["02 - Two".to_owned()]
+        };
+        for track in &gone {
+            std::fs::rename(&src[track], kept.join(format!("{track}.flac"))).unwrap();
+        }
+        let orphan_sidecars: Vec<(PathBuf, &str)> = if orphans {
+            vec![
+                (
+                    album_dir.join("01 - One (2).flac.json"),
+                    r#"{"id":"theirs-one-2"}"#,
+                ),
+                (sidecar(&planned["03 - Three"]), r#"{"id":"theirs-three"}"#),
+            ]
+        } else {
+            Vec::new()
+        };
+        for (path, body) in &orphan_sidecars {
+            std::fs::write(path, body).unwrap();
+        }
+
+        set_stop(orphans);
+        let second = bench.slsk(Some(mover)).await;
+        let ours_at_free_name =
+            album_dir.join(format!("01 - One ({}).flac", if orphans { 3 } else { 2 }));
+        let ours_three = if orphans {
+            album_dir.join("03 - Three (2).flac")
+        } else {
+            planned["03 - Three"].clone()
+        };
+        if orphans {
+            assert!(
+                second.get_provider_job(&id).is_some(),
+                "the restore at load keeps the job"
+            );
+            assert!(
+                src["03 - Three"].exists(),
+                "and its download, which it did not move"
+            );
+            set_stop(false);
+            let dismissed = second.cancel_provider_job(&id);
+            assert_eq!(
+                dismissed.map(|job| job["status"].clone()),
+                Some(json!("removed")),
+                "the dismiss moves the files and removes the job"
+            );
+            assert!(second.get_provider_job(&id).is_none());
+        }
+        let list_file = album_dir.join(MIRRORED_LIST);
+        let marked: Option<Vec<String>> = list_file.exists().then(|| {
+            let mut list: Vec<String> = serde_json::from_str(&text(&list_file)).unwrap();
+            list.sort();
+            list
+        });
+
+        import_then_remove_all(&bench, &second, &album_dir).await;
+
+        for (path, body) in &orphan_sidecars {
+            assert_eq!(text(path), *body, "their sidecar {} stays", path.display());
+        }
+        assert_eq!(
+            sha(&planned["01 - One"]),
+            digest(&their_one),
+            "their copy with the same bytes stays"
+        );
+        assert_eq!(
+            text(&sidecar(&planned["01 - One"])),
+            r#"{"id":"theirs-one"}"#,
+            "with its sidecar"
+        );
+        assert_eq!(
+            sha(&planned["02 - Two"]),
+            digest(&their_two),
+            "their file at a name whose download was gone stays"
+        );
+        assert_eq!(
+            text(&sidecar(&planned["02 - Two"])),
+            r#"{"id":"theirs-two"}"#,
+            "with its sidecar"
+        );
+        let file_name = |path: &Path| path.file_name().unwrap().to_string_lossy().into_owned();
+        let expected = if all_gone {
+            Vec::new()
+        } else {
+            let mut list = vec![file_name(&ours_at_free_name), file_name(&ours_three)];
+            list.sort();
+            list
+        };
+        assert_eq!(
+            marked,
+            Some(expected),
+            "the restart marked only the files that it moved as mirrored, in a list that exists even when it is empty"
+        );
+        assert!(
+            !ours_at_free_name.exists(),
+            "the removal deletes the files that the relay mirrored"
+        );
+        assert!(
+            !ours_three.exists(),
+            "including the file of a normal recovery"
+        );
+        for track in &gone {
+            assert_eq!(
+                sha(&kept.join(format!("{track}.flac"))),
+                digest(&ours[track])
+            );
+        }
+        second.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_restart_marks_only_the_files_that_it_moved_as_mirrored_so_a_removal_keeps_every_file_of_another_program()
+     {
+        restart_keeps_other_files(None, false, false).await;
+    }
+
+    #[tokio::test]
+    async fn in_a_folder_pinned_to_a_release_a_removal_after_a_restart_also_keeps_every_file_of_another_program()
+     {
+        restart_keeps_other_files(Some(&format!("mb:{}", "e".repeat(32))), false, false).await;
+    }
+
+    #[tokio::test]
+    async fn in_a_pinned_folder_where_the_restore_moves_nothing_a_removal_keeps_every_file_of_another_program()
+     {
+        restart_keeps_other_files(Some(&format!("mb:{}", "f".repeat(32))), true, false).await;
+    }
+
+    #[tokio::test]
+    async fn a_restart_a_dismiss_and_a_removal_keep_every_sidecar_of_another_program_at_a_planned_or_a_numbered_name()
+     {
+        restart_keeps_other_files(None, false, true).await;
+    }
+
+    /// A mirror with no stop, into a folder where another program has a sidecar with no file beside it at the name of
+    /// One, and a file at the name of Two with a sidecar with no file beside it at the next free name of Two.
+    #[tokio::test]
+    async fn a_mirror_never_pairs_a_file_with_a_sidecar_of_another_program_so_a_removal_keeps_every_sidecar()
+     {
+        let bench = Bench::new();
+        let host = bench.slsk(None).await;
+        let album_dir = bench
+            .watch
+            .join(peartube_native::providers::staging::format_album_dir(
+                "Artist",
+                "Fresh",
+                Some(2001),
+                "",
+            ));
+        std::fs::create_dir_all(&album_dir).unwrap();
+        let tag = |key: &str, value: &str| (key.to_owned(), value.to_owned());
+        let their_two = flac(
+            &[
+                tag("TRACKNUMBER", "2"),
+                tag("TITLE", "Theirs"),
+                tag("ALBUM", "Fresh"),
+                tag("ARTIST", "Other"),
+            ],
+            32 * 1024,
+        );
+        std::fs::write(album_dir.join("02 - Two.flac"), &their_two).unwrap();
+        let orphan_sidecars = [
+            (
+                album_dir.join("01 - One.flac.json"),
+                r#"{"id":"theirs-one"}"#,
+            ),
+            (
+                album_dir.join("02 - Two (2).flac.json"),
+                r#"{"id":"theirs-two-2"}"#,
+            ),
+        ];
+        for (path, body) in &orphan_sidecars {
+            std::fs::write(path, body).unwrap();
+        }
+
+        let res = start(&host, "Fresh", true, &["01 - One", "02 - Two"])
+            .await
+            .expect("the mirror answered");
+        assert_eq!(job(&host, res["jobId"].as_str().unwrap())["status"], "done");
+        let ours = [
+            album_dir.join("01 - One (2).flac"),
+            album_dir.join("02 - Two (3).flac"),
+        ];
+        for path in &ours {
+            sha(path);
+        }
+        import_then_remove_all(&bench, &host, &album_dir).await;
+
+        for (path, body) in &orphan_sidecars {
+            assert_eq!(text(path), *body, "their sidecar {} stays", path.display());
+        }
+        assert_eq!(
+            sha(&album_dir.join("02 - Two.flac")),
+            digest(&their_two),
+            "their file stays"
+        );
+        for path in &ours {
+            assert!(!path.exists(), "{} is removed", path.display());
+        }
+        host.close().await;
     }
 }

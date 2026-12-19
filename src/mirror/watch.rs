@@ -11,6 +11,7 @@
 //! The same sweep runs over `<storage>/staging`, where a mirror puts its files when the import
 //! folder cannot take them; its ledger rows carry the `staging:` prefix.
 
+use std::collections::HashSet;
 use std::future::Future;
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
@@ -18,16 +19,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use futures_util::FutureExt;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
-use super::{Ctx, FileStat, MirrorError, MirrorFiles, MirrorPlugin};
+use super::{Ctx, FileStat, IngestError, MirrorError, MirrorFiles, MirrorPlugin};
 use crate::acquire::AcquireError;
 use crate::app_settings::{js_string, js_truthy};
 use crate::node::Node;
 use crate::protocol::{MAX_TITLE, is_id, is_js_space, is_media_file, truncate_utf16};
 use crate::providers::staging::{
-    ALBUM_PIN, Cancelled, MIRRORED_LIST, Place, PlaceError, is_release_id,
+    ALBUM_PIN, Cancelled, LateFile, LateOp, MIRRORED_LIST, Place, PlaceError, Recorded, Scan,
+    is_release_id,
 };
 use crate::tags::{Tags, album_key, parse_tags};
 
@@ -532,6 +535,9 @@ pub struct WatchState {
     /// How long a provider's finished save waits for another import to finish before it gives up
     /// with nothing placed (`importWaitMs`).
     pub(super) import_wait_ms: u64,
+    /// Ledger keys of files whose channel write ran past its limit and still runs: no sweep puts
+    /// them a second time (`lateWrites`).
+    pub(super) late_writes: Mutex<HashSet<String>>,
     pub(super) watch_dir: Mutex<Option<String>>,
     /// `<storage>/staging`.
     pub(super) staging_dir: String,
@@ -550,7 +556,9 @@ impl WatchState {
             text.push('\n');
             text
         };
-        let _ = self.files.write_atomic(&self.state_file, &text);
+        if let Err(error) = self.files.write_state(&self.state_file, &text) {
+            eprintln!("mirror watch save failed: {error}");
+        }
     }
 
     pub(super) fn watch_dir(&self) -> Option<String> {
@@ -715,7 +723,12 @@ impl WatchState {
 
     /// `scanFolder`: one sweep of `dir`, whose ledger rows carry `prefix`. A sweep asked for while
     /// another runs answers `busy` at once.
-    pub(super) async fn scan<N>(&self, dir: Option<&str>, ctx: &Ctx<N>, prefix: &str) -> Value
+    pub(super) async fn scan<N>(
+        self: &Arc<Self>,
+        dir: Option<&str>,
+        ctx: &Ctx<N>,
+        prefix: &str,
+    ) -> Value
     where
         N: Node + 'static,
         N::Error: From<AcquireError>,
@@ -728,7 +741,7 @@ impl WatchState {
         }
         let result = self.scan_inner(dir, ctx, prefix).await;
         self.scanning.store(false, Ordering::SeqCst);
-        result
+        result.result
     }
 
     /// `placeAndScan`: a provider's finished files and their import as one step. `place` moves the
@@ -736,14 +749,21 @@ impl WatchState {
     /// the same step, so no other sweep sees a half-placed album. While it waits nothing is
     /// placed: a save that is cancelled, or that gives up after `import_wait_ms` (a first import
     /// of a large folder can run for hours), leaves nothing behind.
+    ///
+    /// `await_late`: wait for writes that ran past their limit (after the folder is free again),
+    /// so a slow write is reported as imported once it lands, not as failed. A write that never
+    /// lands must not hold this save, the saves queued behind it, or a stop: the wait ends after
+    /// `import_wait_ms` more, or at a cancel or a close. A write that still runs then stays in
+    /// `late`: no sweep puts its file again, and the ledger records it once it lands.
     pub(super) async fn place_and_scan<N>(
-        &self,
+        self: &Arc<Self>,
         dir: &str,
         ctx: &Ctx<N>,
         prefix: &str,
         place: Place,
         cancelled: Cancelled,
-    ) -> Result<Value, PlaceError>
+        await_late: bool,
+    ) -> Result<Scan, PlaceError>
     where
         N: Node + 'static,
         N::Error: From<AcquireError>,
@@ -774,14 +794,116 @@ impl WatchState {
             return Err(PlaceError::cancelled());
         }
         place()?;
-        Ok(if self.files.exists(dir) {
+        let mut scan = if self.files.exists(dir) {
             self.scan_inner(dir, ctx, prefix).await
         } else {
-            empty_scan()
-        })
+            Scan {
+                result: empty_scan(),
+                late: Vec::new(),
+                recorded: None,
+            }
+        };
+        drop(_held);
+        // The sha256 that the ledger records for `rel` (in `dir`) when the record matches the file
+        // as it now is. A sweep also skips a file whose write still runs: that file is not
+        // recorded.
+        let recorded: Recorded = Arc::new({
+            let (state, dir, prefix) = (self.clone(), dir.to_owned(), prefix.to_owned());
+            move |rel: &str| {
+                let ledger = state.ledger.lock().expect("mirror ledger");
+                let row = ledger.get(&format!("{prefix}{rel}"))?;
+                let stat = state.files.stat(&join(&dir, rel))?;
+                let same = row.get("size").and_then(Value::as_u64) == Some(stat.size)
+                    && row.get("mtimeMs").and_then(Value::as_f64) == Some(stat.mtime_ms.trunc());
+                same.then(|| row.get("sha256").and_then(Value::as_str).map(str::to_owned))
+                    .flatten()
+            }
+        });
+        scan.recorded = Some(recorded);
+        if !await_late || scan.late.is_empty() {
+            return Ok(scan);
+        }
+        let landed =
+            futures_util::future::join_all(scan.late.iter().map(|late| late.written.clone()));
+        let late_end = (self.now_ms)().saturating_add(self.import_wait_ms);
+        let bound = async {
+            while !self.closed.load(Ordering::SeqCst) && !cancelled() && (self.now_ms)() < late_end
+            {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        };
+        tokio::select! {
+            _ = landed => {}
+            () = bound => {}
+        }
+        let mut items = scan.rows("items").to_vec();
+        let mut failed = scan.rows("failed").to_vec();
+        let mut late = Vec::new();
+        for it in std::mem::take(&mut scan.late) {
+            match it.written.clone().now_or_never() {
+                Some(Some(op)) => items.push(ingested_item(&it.file, &it.rel, &op)),
+                Some(None) => failed.push(
+                    json!({ "file": it.file, "rel": it.rel, "error": "Adding to the library failed." }),
+                ),
+                None => late.push(it),
+            }
+        }
+        if let Value::Object(result) = &mut scan.result {
+            result.insert("ingested".into(), json!(items.len()));
+            result.insert("failed".into(), Value::Array(failed));
+            result.insert("items".into(), Value::Array(items));
+        }
+        scan.late = late;
+        Ok(scan)
     }
 
-    async fn scan_inner<N>(&self, dir: &str, ctx: &Ctx<N>, prefix: &str) -> Value
+    /// Records in the ledger that the file under `key`, as `stat` saw it, was imported as `op`.
+    fn record_ingest(&self, key: &str, stat: FileStat, op: &Value) {
+        let field = |key: &str| op.get(key).cloned().unwrap_or(Value::Null);
+        let mut row = Map::new();
+        row.insert("size".into(), json!(stat.size));
+        row.insert("mtimeMs".into(), json!(stat.mtime_ms.trunc() as i64));
+        row.insert("id".into(), field("id"));
+        row.insert("blobs".into(), field("blobs"));
+        row.insert("sha256".into(), field("sha256"));
+        row.insert("ingestedAt".into(), json!((self.now_ms)()));
+        self.ledger
+            .lock()
+            .expect("mirror ledger")
+            .insert(key.to_owned(), Value::Object(row));
+        self.save();
+    }
+
+    /// A write of `key`'s file that ran past its limit: once it lands, the ledger records the file
+    /// while the file still holds the bytes that landed (`landedFile`). A file put under the name
+    /// meanwhile is not recorded, so the next sweep adds it; a file whose mtime alone changed is
+    /// not written again. Settles with the op once the ledger is up to date, or `None`.
+    fn track_late(self: &Arc<Self>, key: String, full: String, late: LateOp) -> LateOp {
+        self.late_writes
+            .lock()
+            .expect("late writes")
+            .insert(key.clone());
+        let state = self.clone();
+        let task = tokio::spawn(async move {
+            let op = late.await;
+            if let Some(op) = &op {
+                let sha256 = js_string(op.get("sha256").unwrap_or(&Value::Null));
+                let files = state.files.clone();
+                let read = tokio::task::spawn_blocking(move || files.landed_file(&full, &sha256))
+                    .await
+                    .ok()
+                    .flatten();
+                if let Some(stat) = read {
+                    state.record_ingest(&key, stat, op);
+                }
+            }
+            state.late_writes.lock().expect("late writes").remove(&key);
+            op
+        });
+        async move { task.await.ok().flatten() }.boxed().shared()
+    }
+
+    async fn scan_inner<N>(self: &Arc<Self>, dir: &str, ctx: &Ctx<N>, prefix: &str) -> Scan
     where
         N: Node + 'static,
         N::Error: From<AcquireError>,
@@ -801,14 +923,16 @@ impl WatchState {
             }
         }
         let unchanged = |file: &Found| {
+            let key = format!("{prefix}{}", file.rel);
+            if self.late_writes.lock().expect("late writes").contains(&key) {
+                return true;
+            }
             let ledger = self.ledger.lock().expect("mirror ledger");
-            ledger
-                .get(&format!("{prefix}{}", file.rel))
-                .is_some_and(|row| {
-                    row.get("size").and_then(Value::as_u64) == Some(file.stat.size)
-                        && row.get("mtimeMs").and_then(Value::as_f64)
-                            == Some(file.stat.mtime_ms.trunc())
-                })
+            ledger.get(&key).is_some_and(|row| {
+                row.get("size").and_then(Value::as_u64) == Some(file.stat.size)
+                    && row.get("mtimeMs").and_then(Value::as_f64)
+                        == Some(file.stat.mtime_ms.trunc())
+            })
         };
         // An album is identified only when it has a file to import: reading every imported album's
         // tags on each poll would read a megabyte per file for nothing.
@@ -820,6 +944,7 @@ impl WatchState {
         let mut scanned = 0u64;
         let mut ingested = Vec::new();
         let mut failed = Vec::new();
+        let mut late = Vec::new();
         for file in &files {
             if self.closed.load(Ordering::SeqCst) {
                 break;
@@ -854,43 +979,44 @@ impl WatchState {
                     ctx.ingest_stream(&meta.id, &meta.title, reader, false, meta.music)
                         .await
                 }
-                Err(message) => Err(MirrorError::plain(message)),
+                Err(message) => Err(MirrorError::plain(message).into()),
             };
+            let key = format!("{prefix}{}", file.rel);
             let op = match op {
                 Ok(op) => op,
-                Err(error) => {
+                // A write past its limit is recorded once it lands; one that fails leaves the file
+                // for the next sweep.
+                Err(IngestError {
+                    error,
+                    late: Some(written),
+                }) => {
+                    let written = self.track_late(key, file.full.clone(), written);
+                    late.push(LateFile {
+                        file: name,
+                        rel: file.rel.clone(),
+                        error: error.message,
+                        written,
+                    });
+                    continue;
+                }
+                Err(IngestError { error, late: None }) => {
                     failed.push(json!({ "file": name, "rel": file.rel, "error": error.message }));
                     continue;
                 }
             };
-            let field = |key: &str| op.get(key).cloned().unwrap_or(Value::Null);
-            let mut row = Map::new();
-            row.insert("size".into(), json!(file.stat.size));
-            row.insert("mtimeMs".into(), json!(file.stat.mtime_ms.trunc() as i64));
-            row.insert("id".into(), field("id"));
-            row.insert("blobs".into(), field("blobs"));
-            row.insert("sha256".into(), field("sha256"));
-            row.insert("ingestedAt".into(), json!((self.now_ms)()));
-            self.ledger
-                .lock()
-                .expect("mirror ledger")
-                .insert(format!("{prefix}{}", file.rel), Value::Object(row));
-            self.save();
-            ingested.push(json!({
-                "file": name,
-                "rel": file.rel,
-                "id": field("id"),
-                "title": field("title"),
-                "size": field("size"),
-                "sha256": field("sha256"),
-            }));
+            self.record_ingest(&key, file.stat, &op);
+            ingested.push(ingested_item(&name, &file.rel, &op));
         }
-        json!({
-            "scanned": scanned,
-            "ingested": ingested.len(),
-            "failed": failed,
-            "items": ingested,
-        })
+        Scan {
+            result: json!({
+                "scanned": scanned,
+                "ingested": ingested.len(),
+                "failed": failed,
+                "items": ingested,
+            }),
+            late,
+            recorded: None,
+        }
     }
 
     /// Whether this relay mirrored `full`: its album folder's list names it, or that folder carries
@@ -902,22 +1028,27 @@ impl WatchState {
             return false;
         }
         let name = basename(full);
-        // The app reads the list through `readJsonState(..., { validate: Array.isArray })`: a
-        // non-array list is invalid and falls through to the pin check, so only an array names a
-        // mirror.
-        let listed = self
-            .files
-            .read(&join(&folder, MIRRORED_LIST))
-            .and_then(|text| serde_json::from_str::<Value>(&crate::ipc::well_formed(&text)).ok())
-            .and_then(|list| match list {
-                Value::Array(names) => names
-                    .iter()
-                    .any(|item| item.as_str() == Some(&name))
-                    .then_some(true),
-                _ => None,
-            })
-            .unwrap_or(false);
-        listed || self.files.exists(&join(&folder, ALBUM_PIN))
+        // The app reads the list through `readJsonState(..., { validate: Array.isArray })`: a list
+        // that is there decides, also when it does not name the file; one that cannot be read
+        // keeps the file. Only a folder with no list falls back to its pin (mirrors made before
+        // the list existed).
+        let list = join(&folder, MIRRORED_LIST);
+        if self.files.exists(&list) {
+            return self
+                .files
+                .read(&list)
+                .and_then(|text| {
+                    serde_json::from_str::<Value>(&crate::ipc::well_formed(&text)).ok()
+                })
+                .and_then(|list| match list {
+                    Value::Array(names) => {
+                        Some(names.iter().any(|item| item.as_str() == Some(&name)))
+                    }
+                    _ => None,
+                })
+                .unwrap_or(false);
+        }
+        self.files.exists(&join(&folder, ALBUM_PIN))
     }
 
     /// Removes an album folder that has no files left, with its pin; a folder that still has some
@@ -1241,6 +1372,19 @@ fn empty_scan() -> Value {
     json!({"scanned": 0, "ingested": 0, "items": []})
 }
 
+/// One file an import added, as its answer lists it.
+fn ingested_item(file: &str, rel: &str, op: &Value) -> Value {
+    let field = |key: &str| op.get(key).cloned().unwrap_or(Value::Null);
+    json!({
+        "file": file,
+        "rel": rel,
+        "id": field("id"),
+        "title": field("title"),
+        "size": field("size"),
+        "sha256": field("sha256"),
+    })
+}
+
 pub(super) struct WatchDirPlugin {
     pub(super) state: Arc<WatchState>,
 }
@@ -1360,7 +1504,7 @@ where
 pub(super) fn load_ledger(files: &dyn MirrorFiles, storage: &str) -> Map<String, Value> {
     let path = format!("{storage}/mirror-watch.json");
     files
-        .read(&path)
+        .read_state(&path)
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
         .and_then(|value| value.as_object().cloned())
         .unwrap_or_default()

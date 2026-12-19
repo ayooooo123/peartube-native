@@ -125,6 +125,20 @@ pub trait Node: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Announce, Self::Error>> + Send;
     fn drop_store(&self, name: &str) -> impl Future<Output = Result<(), Self::Error>> + Send;
     fn append(&self, op: Value) -> impl Future<Output = Result<(), Self::Error>> + Send;
+    /// `append(op, { unadmittedWaitMs })`: [`Node::append`], except that a write this device
+    /// cannot get admitted ends after `unadmitted_wait` with
+    /// [`admission::AppendError::NotWritable`], which carries the still-running write.
+    fn append_within(
+        &self,
+        op: Value,
+        _unadmitted_wait: std::time::Duration,
+    ) -> impl Future<Output = Result<(), admission::AppendError>> + Send {
+        async move {
+            self.append(op)
+                .await
+                .map_err(|error| admission::AppendError::Failed(error.to_string()))
+        }
+    }
     fn publish(
         &self,
         meta: PutMeta,
@@ -398,10 +412,12 @@ pub trait Node: Send + Sync + 'static {
     ) -> impl Future<Output = Value> + Send {
         async { Value::Null }
     }
+    /// `reclaimLegacyStorage({ legacyDirs, protectDirs, importDiscoverFollows })`.
     fn reclaim_legacy_storage(
         &self,
         _legacy_dirs: Vec<String>,
         _protect_dirs: Vec<String>,
+        _import_follows: Option<migrate::FollowsImporter>,
     ) -> impl Future<Output = Result<ReclaimLegacyStorageResult, String>> + Send {
         async { Ok(ReclaimLegacyStorageResult::default()) }
     }
@@ -455,6 +471,7 @@ pub trait Node: Send + Sync + 'static {
 }
 
 pub mod account;
+pub mod admission;
 pub mod blobs;
 pub mod catalog;
 pub mod channel;

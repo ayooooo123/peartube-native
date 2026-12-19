@@ -2560,6 +2560,67 @@ async fn unrelated_account_start_does_not_migrate_prior_receiver_media() {
     backend.shutdown();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reclaim_rescans_old_markers_and_keeps_incomplete_blobs_and_their_source() {
+    let offline = json!([OFFLINE]);
+    let owner_dir = tempfile::tempdir().expect("owner");
+    let owner = seeded(owner_dir.path(), PHRASE_PHONE, &offline).await;
+    let primary = owner.status().await.channel;
+    let marker = format!(".migrated-to-{}", primary.get(..16).expect("prefix"));
+    let full = tempfile::tempdir().expect("complete");
+    let partial = tempfile::tempdir().expect("partial");
+    let good = guest(full.path(), &offline).await;
+    publish(&good, "imdb:tt0000911", "Complete", b"complete clip").await;
+    good.close().await.expect("close complete");
+    std::fs::write(full.path().join(&marker), "{}").expect("old marker");
+    // Reclaim deletes only folders of the active account: the old install held the same phrase.
+    std::fs::write(
+        full.path().join("identity.json"),
+        json!({ "mnemonic": PHRASE_PHONE }).to_string(),
+    )
+    .expect("legacy identity");
+
+    let missing = guest(partial.path(), &offline).await;
+    let key = missing.channel().primary_key();
+    missing
+        .channel()
+        .append(json!({
+            "type":"announce","id":"imdb:tt0000912","title":"Incomplete","size":10,
+            "sha256":"aa".repeat(32),"blobs":"bb".repeat(32),
+            "blob":{"blockOffset":0,"blockLength":1,"byteOffset":0,"byteLength":10}
+        }))
+        .await
+        .expect("announce without local blocks");
+    missing.close().await.expect("close partial");
+    owner
+        .add_source(SourceSpec::Uri(key.clone()), false)
+        .await
+        .expect("follow");
+    let invalid = json!({"version":2,"to":primary,"locked":"0","holdsActive":false});
+    let path = partial.path().join(&marker);
+    std::fs::write(&path, invalid.to_string()).expect("ill-typed marker");
+
+    let result = within(
+        "reclaim",
+        owner.reclaim_legacy_storage(
+            vec![storage(full.path()), storage(partial.path())],
+            vec![],
+            None,
+        ),
+    )
+    .await
+    .expect("rescan");
+    assert_eq!(result.migrated, 1);
+    assert_eq!(result.removed, 1);
+    assert!(!full.path().exists());
+    assert_eq!(
+        std::fs::read_to_string(path).expect("not certified"),
+        invalid.to_string()
+    );
+    assert!(owner.list_sources().await.iter().any(|src| src.key == key));
+    owner.close().await.expect("close owner");
+}
+
 /// Failed legacy-store migration (locked store open error or SHA-256 hash mismatch) must return an
 /// error, keep failed channels followed, and leave the legacy directory unmarked for retry.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

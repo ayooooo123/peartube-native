@@ -2103,6 +2103,52 @@
       }
     },
     {
+      "name": "JSON that is not an object",
+      "url": "https://vid.example/list",
+      "plan": {
+        "stdout": [
+          "[]"
+        ],
+        "exit": 0
+      },
+      "error": {
+        "message": "ubit returned invalid metadata",
+        "status": null,
+        "code": null
+      },
+      "observed": {
+        "argv": [
+          "info",
+          "https://vid.example/list",
+          "--json"
+        ],
+        "configDir": null
+      }
+    },
+    {
+      "name": "a JSON null",
+      "url": "https://vid.example/null",
+      "plan": {
+        "stdout": [
+          "null"
+        ],
+        "exit": 0
+      },
+      "error": {
+        "message": "ubit returned invalid metadata",
+        "status": null,
+        "code": null
+      },
+      "observed": {
+        "argv": [
+          "info",
+          "https://vid.example/null",
+          "--json"
+        ],
+        "configDir": null
+      }
+    },
+    {
       "name": "stderr carries the status",
       "url": "https://vid.example/gone",
       "plan": {

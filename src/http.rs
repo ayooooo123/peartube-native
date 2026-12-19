@@ -283,7 +283,7 @@ pub trait CastBridge: Send + Sync {
 pub trait DiscoverBridge: Send + Sync {
     fn list_creators(&self) -> Value;
     fn follow_creator<'a>(&'a self, payload: Value) -> BoxFuture<'a, Result<Value, HttpError>>;
-    fn unfollow_creator(&self, id: &str) -> Value;
+    fn unfollow_creator(&self, id: &str) -> Result<Value, HttpError>;
     fn feed<'a>(
         &'a self,
         source: String,
@@ -675,6 +675,34 @@ impl<N: Node> Api<N> {
             node.as_ref().and_then(|n| n.meta()).as_deref(),
             self.fallback_p2p_only(),
         )
+    }
+
+    /// `acquirer.list()` (or the fallback list) plus the providers' jobs: `GET /v1/jobs`.
+    fn jobs(&self) -> Value {
+        let mut jobs = match &self.options.acquirer {
+            Some(acquirer) => acquirer.list(),
+            None => self
+                .options
+                .fallback_jobs
+                .as_ref()
+                .map(|jobs| jobs())
+                .unwrap_or_else(|| Value::Array(Vec::new())),
+        };
+        if let (Some(mirror), Value::Array(jobs)) = (&self.options.mirror, &mut jobs) {
+            jobs.extend(mirror.provider_jobs());
+        }
+        jobs
+    }
+
+    /// `diagnosticsReport(state, extra)` over this API's node, acquirer and providers: the
+    /// `GET /v1/diagnostics` reply, and the worker's `diagnostics` reply while the API runs.
+    pub async fn diagnostics_report(&self, extra: Value) -> Value {
+        let channel = match self.node() {
+            Some(node) => Some(crate::diagnostics::channel(&node.status().await)),
+            None => None,
+        };
+        let jobs = self.jobs();
+        crate::diagnostics::report(channel, jobs.as_array().map_or(&[], Vec::as_slice), extra)
     }
 
     pub(crate) fn segments_coordinator(&self) -> &Arc<crate::meta_segments::SegmentsCoordinator> {
@@ -1238,6 +1266,9 @@ impl<N: Node> Api<N> {
             status.insert("settingsOpen".to_owned(), Value::Bool(settings_open));
             return Ok(Some(Value::Object(status)));
         }
+        if *method == Method::GET && path == "/v1/diagnostics" {
+            return Ok(Some(self.diagnostics_report(json!({})).await));
+        }
         if (path == "/v1/settings" || path == "/v1/restart")
             && let Some(settings) = self.settings.as_ref()
         {
@@ -1598,7 +1629,7 @@ impl<N: Node> Api<N> {
                 && let Some(id) = path.strip_prefix("/v1/discover/creators/")
                 && !id.is_empty()
             {
-                let res = discover.unfollow_creator(id);
+                let res = discover.unfollow_creator(id)?;
                 broadcast(&self.sse, "update");
                 return Ok(Some(res));
             }
@@ -2010,19 +2041,7 @@ impl<N: Node> Api<N> {
             return acquirer.add(request).await.map(Some);
         }
         if *method == Method::GET && path == "/v1/jobs" {
-            let mut jobs = match &self.options.acquirer {
-                Some(acquirer) => acquirer.list(),
-                None => self
-                    .options
-                    .fallback_jobs
-                    .as_ref()
-                    .map(|jobs| jobs())
-                    .unwrap_or_else(|| Value::Array(Vec::new())),
-            };
-            if let (Some(mirror), Value::Array(jobs)) = (&self.options.mirror, &mut jobs) {
-                jobs.extend(mirror.provider_jobs());
-            }
-            return Ok(Some(json!({ "jobs": jobs })));
+            return Ok(Some(json!({ "jobs": self.jobs() })));
         }
         if let Some(id) = job_id(path)
             && matches!(*method, Method::GET | Method::DELETE)
@@ -3444,6 +3463,7 @@ fn cors(headers: &mut HeaderMap) {
 
 fn is_owner_path(path: &str) -> bool {
     path == "/v1/settings"
+        || path == "/v1/diagnostics"
         || path == "/v1/restart"
         || path.starts_with("/v1/identity")
         || path.starts_with("/v1/vault")

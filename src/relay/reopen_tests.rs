@@ -208,3 +208,90 @@ async fn identity_reopens_after_client_disconnect() {
 async fn identity_saves_the_channel_after_client_disconnect() {
     identity_disconnect(true).await;
 }
+
+/// A recovery whose first claim needs a reopen, then whose retry claim fails, must surface that
+/// failure as 400 instead of returning identity data as success.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn recovery_reopen_with_a_failed_claim_returns_the_error() {
+    for use_seed in [false, true] {
+        tokio::time::timeout(Duration::from_secs(30), failed_claim_after_reopen(use_seed))
+            .await
+            .expect("recovery timeout");
+    }
+}
+
+async fn failed_claim_after_reopen(use_seed: bool) {
+    use crate::node::core::FAIL_CLAIM_APPEND;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let env = [
+        (
+            "PEARTUBE_STORAGE",
+            dir.path().to_str().expect("storage path"),
+        ),
+        ("PEARTUBE_API_HOST", "127.0.0.1"),
+        ("PEARTUBE_API_PORT", "0"),
+        ("PEARTUBE_HTTPS_PORT", "0"),
+        ("PEARTUBE_BOOTSTRAP", "127.0.0.1:9"),
+        ("PEARTUBE_LAN", "0"),
+    ]
+    .map(|(k, v)| (k.to_owned(), v.to_owned()))
+    .into_iter()
+    .collect();
+    let relay = Relay::listen(env).await.expect("relay listen");
+    relay.start().await.expect("relay start");
+    let addr = relay.addresses()[0];
+
+    let mnemonic = generate_mnemonic(12);
+    let identity = derive_identity(&mnemonic).expect("derive");
+    let target = identity.channel_key.clone();
+    assert_ne!(
+        relay.0.api.node().expect("initial").status().await.channel,
+        target
+    );
+    FAIL_CLAIM_APPEND
+        .lock()
+        .expect("hook")
+        .insert(target.clone());
+
+    let body = if use_seed {
+        json!({"masterSeed": identity.master_seed_hex()})
+    } else {
+        json!({"mnemonic": mnemonic})
+    }
+    .to_string();
+    let mut client = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(addr))
+        .await
+        .expect("connect timeout")
+        .expect("connect");
+    let request = format!(
+        "POST /v1/identity/recover HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    tokio::time::timeout(Duration::from_secs(5), client.write_all(request.as_bytes()))
+        .await
+        .expect("write timeout")
+        .expect("send recover request");
+    let mut response = String::new();
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        client.read_to_string(&mut response),
+    )
+    .await
+    .expect("recover did not answer")
+    .expect("recover read");
+
+    let (head, body) = response.split_once("\r\n\r\n").expect("http response");
+    assert!(head.starts_with("HTTP/1.1 400"), "{response}");
+    assert!(
+        body.contains("injected claim failure"),
+        "the reopened claim's error must surface: {response}"
+    );
+    assert_eq!(
+        relay.0.api.node().expect("reopened").status().await.channel,
+        target
+    );
+    assert!(!FAIL_CLAIM_APPEND.lock().expect("hook").contains(&target));
+
+    relay.shutdown().await;
+}
