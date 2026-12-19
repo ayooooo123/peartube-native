@@ -32,7 +32,7 @@ use super::pairing::{random_hex, safe_equal};
 type BoxBody = UnsyncBoxBody<Bytes, io::Error>;
 
 #[derive(Clone)]
-struct ActiveRoute {
+pub(super) struct ActiveRoute {
     token: String,
     target_url: String,
 }
@@ -62,12 +62,12 @@ impl CastStreamRelay {
         }
     }
 
-    /// Exposes a sender loopback URL (`http://127.0.0.1:<port>/...`) on `http://<lan_host>:<port>/cast-relay/<token>`.
-    pub(crate) async fn expose(
+    /// Start the listener without changing the route until the controller commits the Play.
+    pub(super) async fn prepare(
         &self,
         target_url: &str,
         lan_host: &str,
-    ) -> Result<String, CastError> {
+    ) -> Result<(String, ActiveRoute), CastError> {
         if !is_http_stream_url(target_url) || !url_is_loopback(target_url) {
             return Err(CastError::new(
                 "Only local loopback stream URLs can be relayed.".to_owned(),
@@ -83,16 +83,23 @@ impl CastStreamRelay {
         }
         let port = self.ensure_listening().await?;
         let token = random_hex(16);
-        *self.route.lock().unwrap_or_else(|error| error.into_inner()) = Some(ActiveRoute {
-            token: token.clone(),
-            target_url: target_url.to_owned(),
-        });
-        Ok(format!("http://{host}:{port}/cast-relay/{token}"))
+        let url = format!("http://{host}:{port}/cast-relay/{token}");
+        Ok((
+            url,
+            ActiveRoute {
+                token,
+                target_url: target_url.to_owned(),
+            },
+        ))
+    }
+
+    pub(super) fn replace(&self, route: Option<ActiveRoute>) {
+        *self.route.lock().unwrap_or_else(|error| error.into_inner()) = route;
     }
 
     /// Revokes any active cast relay token (listener stays ready until `close`).
     pub(crate) fn clear(&self) {
-        *self.route.lock().unwrap_or_else(|error| error.into_inner()) = None;
+        self.replace(None);
     }
 
     /// Ends the stream `url` names, unless a newer expose already replaced it.
@@ -366,13 +373,14 @@ mod tests {
         });
 
         let relay = CastStreamRelay::new();
-        let exposed = relay
-            .expose(
+        let (exposed, route) = relay
+            .prepare(
                 &format!("http://127.0.0.1:{port}/v1/discover/stream/abc"),
                 "192.168.1.25",
             )
             .await
             .expect("expose");
+        relay.replace(Some(route));
         assert!(exposed.starts_with("http://192.168.1.25:"));
         // Connect to the bound relay port via loopback for local test verification.
         let test_url = exposed.replacen("192.168.1.25", "127.0.0.1", 1);
