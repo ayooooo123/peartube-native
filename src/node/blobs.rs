@@ -1251,6 +1251,9 @@ where
         spans: &[[u64; 2]],
     ) -> Result<(), BlobsError> {
         self.update_released_slot(core.key(), start, end, spans)?;
+        if let Some(media) = lock(&self.inner.media_streams).clone() {
+            media.abort_span(*core.key(), start, end);
+        }
         let cleared = self.free_blocks(core, start, end).await;
         *lock(&self.inner.owned_frees)
             .entry(*core.key())
@@ -4253,6 +4256,19 @@ where
             });
         }
         if self.inner.slot_set.contains(&blobs) {
+            // The slot stays open. Cancel only this entry's preview, after
+            // any earlier warm has registered its requests under this gate.
+            let tag = format!("{}:{}", entry.blobs, entry.blob.block_offset);
+            let canceled = {
+                let mut warm = lock(&self.inner.warm);
+                warm.ranges
+                    .iter()
+                    .position(|(t, _)| *t == tag)
+                    .map(|index| warm.ranges.remove(index).1)
+            };
+            if let Some(bags) = canceled {
+                destroy_bags(&bags)
+            }
             return Ok(CacheCleared {
                 cleared_bytes: self
                     .slot_replay_bytes(&blobs, true, Some(&entry.blob))
@@ -5050,10 +5066,19 @@ where
         if entry.blob.block_length == 0 && entry.blob.byte_length == 0 {
             return Ok(());
         }
+        let slot = self.inner.slot_set.contains(&key);
+        let _gate = if slot {
+            let Some(gate) = self.cleanup_gate(key).await else {
+                return Ok(());
+            };
+            Some(gate)
+        } else {
+            None
+        };
         let owned = self.owned(&key).is_some();
         let holds_all = self.holds_all(&key);
         let core = self.blob_core(&key).await?;
-        if self.inner.slot_set.contains(&key) && slot_has_blocks(&core, entry) {
+        if slot && slot_has_blocks(&core, entry) {
             return Ok(());
         }
         self.want_blob(key);
@@ -5061,24 +5086,21 @@ where
             self.inner.swarm.refresh_overlay(None);
         }
         let tag = format!("{}:{}", entry.blobs, entry.blob.block_offset);
-        {
-            let mut warm = lock(&self.inner.warm);
-            if warm.ranges.iter().any(|(t, _)| t == &tag) {
-                return Ok(());
-            }
-            if warm.ranges.len() >= MAX_WARM_RANGES {
-                let (_, dropped) = warm.ranges.remove(0);
-                drop(warm);
-                destroy_bags(&dropped);
-                warm = lock(&self.inner.warm);
-            }
-            warm.ranges.push((tag.clone(), Vec::new()));
+        let mut warm = lock(&self.inner.warm);
+        if warm.ranges.iter().any(|(t, _)| t == &tag) {
+            return Ok(());
         }
-        self.spawn_warm_ranges(&core, entry, tag);
+        if warm.ranges.len() >= MAX_WARM_RANGES {
+            destroy_bags(&warm.ranges.remove(0).1);
+        }
+        // Register the bags in the same critical section as the tag. A
+        // canceled preview cannot later overwrite a fresh warm of this span.
+        warm.ranges
+            .push((tag, Self::spawn_warm_ranges(&core, entry)));
         Ok(())
     }
 
-    fn spawn_warm_ranges(&self, core: &Session, entry: &Announce, tag: String) {
+    fn spawn_warm_ranges(core: &Session, entry: &Announce) -> Vec<RequestBag> {
         let block_offset = entry.blob.block_offset;
         let block_length = entry.blob.block_length;
         let byte_length = entry.blob.byte_length;
@@ -5112,13 +5134,7 @@ where
                 let _ = download.await;
             });
         }
-        let mut warm = lock(&self.inner.warm);
-        if let Some((_, entry)) = warm.ranges.iter_mut().find(|(t, _)| t == &tag) {
-            *entry = bags;
-        } else {
-            // Cleanup won the race with registration.
-            destroy_bags(&bags);
-        }
+        bags
     }
 
     /// Drops every warm range (playback started: the player must not wait behind read-ahead).

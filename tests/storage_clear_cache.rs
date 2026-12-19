@@ -2288,6 +2288,77 @@ async fn late_slot_watch_survives_unpin_restart_and_explicit_remove() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn late_slot_clear_cancels_only_one_preview_and_allows_a_new_one() {
+    let root = tempfile::tempdir().unwrap();
+    let node = removal_node(&root.path().join("node")).await;
+    let data = payload_block(91, 3 * 65536);
+    let other = payload_block(92, 2 * 65536);
+    let film = legacy_film(&node, "blobs", "imdb:tt0088763", &data).await;
+    let cut = legacy_film(&node, "blobs", "imdb:tt0133093", &other).await;
+    let slot = node.blob_core(&film.announce.blobs).await.unwrap();
+    let peer = Corestore::open(&root.path().join("peer")).unwrap();
+    let copy = peer.get(StoreGetOptions::key(*slot.key())).await.unwrap();
+    let pipe = link(node.store(), &peer);
+    copy.update(Some(Duration::from_secs(5))).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(8), copy.download(0, Some(5), true))
+        .await
+        .unwrap()
+        .unwrap();
+    node.remove_saved_media(vec![film.key.clone(), cut.key.clone()])
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(8), slot.download(1, Some(2), true))
+        .await
+        .unwrap()
+        .unwrap();
+    unlink(pipe);
+    assert_eq!(slot.count_local(0, 5), 1);
+    let op = serde_json::to_value(&film.announce).unwrap();
+    node.warm(&op).await.unwrap();
+    node.warm(&serde_json::to_value(&cut.announce).unwrap())
+        .await
+        .unwrap();
+    node.clear_cache(Some(&film.key), None).await.unwrap();
+    assert_eq!(slot.count_local(0, 5), 0);
+    let pipe = link(node.store(), &peer);
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while slot.count_local(3, 5) != 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("Cut on the same slot still has its independent warm request");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        slot.count_local(0, 3),
+        0,
+        "cleared Film must not reappear on reconnect"
+    );
+    node.warm(&op).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while slot.count_local(0, 3) != 3 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("new Film preview must not be suppressed by a stale tag");
+    unlink(pipe);
+    for (start, bytes) in [(0, &data), (3, &other)] {
+        for (offset, chunk) in bytes.chunks(65536).enumerate() {
+            assert_eq!(
+                slot.core()
+                    .get_local(start + offset as u64)
+                    .unwrap()
+                    .unwrap()
+                    .as_ref(),
+                chunk
+            );
+        }
+    }
+    node.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn late_slot_skipped_post_is_not_consent() {
     late_slot_post("skip").await
 }
@@ -2358,6 +2429,48 @@ async fn late_slot_post(action: &str) {
             &data[65536..131072]
         );
     }
+    node.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn late_slot_remove_cancels_only_the_selected_reader() {
+    use peartube_native::ipc_schema::peartube_ipc::MediaOpenReq;
+    let dir = tempfile::tempdir().unwrap();
+    let node = removal_node(dir.path()).await;
+    let a = legacy_film(
+        &node,
+        "blobs",
+        "imdb:tt0088763",
+        &payload_block(41, 3 * 65536),
+    )
+    .await;
+    let data = payload_block(42, 65536);
+    let b = legacy_film(&node, "blobs", "imdb:tt0133093", &data).await;
+    let slot = node.blob_core(&a.announce.blobs).await.unwrap();
+    let media = Arc::new(peartube_native::media_session::MediaSessionManager::new());
+    media.set_node(Some(node.clone()));
+    let req = |key| MediaOpenReq {
+        key,
+        kind: "p2p".into(),
+        purpose: "play".into(),
+        blobs: String::new(),
+        blob_spec: bytes::Bytes::new(),
+    };
+    let removed = media.open(req(a.key.clone())).await.unwrap();
+    let retained = media.open(req(b.key)).await.unwrap();
+    assert_eq!(media.active_count(), 2);
+    node.remove_saved_media(vec![a.key]).await.unwrap();
+    assert_eq!(slot.count_local(0, 3), 0);
+    assert!(
+        !media.close(removed.handle),
+        "removed film cannot leave an offline reader waiting for deleted blocks"
+    );
+    assert!(
+        media.close(retained.handle),
+        "unrelated reader on the same slot is still open"
+    );
+    assert_eq!(slot.core().get_local(3).unwrap().unwrap().as_ref(), &data);
+    media.set_node(None);
     node.close().await.unwrap();
 }
 
