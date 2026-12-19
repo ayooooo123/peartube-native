@@ -1,7 +1,7 @@
 # Jobs across an engine restart (app #936): port notes
 
-`JS_REF` `0f6879533` pairs app #919's `1bec41660` with app #936. Its nine jobs contract files
-match #936 at `fa080be74`; its cast and Soulseek files match `1bec41660`.
+`JS_REF` `2a7efcb70` pairs app #919's `9bb058abb` with app #936. Its nine jobs contract files
+match #936 at `fa080be74`; its cast and Soulseek files match `9bb058abb`.
 
 ## What the port does
 
