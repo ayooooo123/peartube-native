@@ -130,9 +130,9 @@ impl Inner {
         (self.get_node)()
     }
 
-    fn persist_saved(&self) {
+    fn persist_saved(&self) -> Result<(), super::pairing::PairingError> {
         let saved = lock(&self.saved).clone();
-        let _ = saved.save(&self.storage);
+        saved.save(&self.storage)
     }
 
     fn discovered(&self) -> Vec<DiscoveredReceiver> {
@@ -767,7 +767,8 @@ impl Inner {
             };
         }
         lock(&self.saved).set(record.clone());
-        self.persist_saved();
+        self.persist_saved()
+            .map_err(|error| CastError::new(error.to_string(), 500))?;
         self.emit_change();
         Ok(record_json(&record))
     }
@@ -852,7 +853,9 @@ impl CastController {
     pub fn remove_receiver(&self, id: &str) -> Value {
         let removed = lock(&self.inner.saved).remove(id);
         if removed {
-            self.inner.persist_saved();
+            if let Err(error) = self.inner.persist_saved() {
+                eprintln!("failed to persist cast-receivers.json: {error}");
+            }
             self.inner.emit_change();
         }
         json!({ "removed": removed })

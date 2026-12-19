@@ -103,6 +103,11 @@ impl From<String> for NodeError {
     }
 }
 
+/// Only the test's freshly derived channel can consume this one-shot append failure.
+#[cfg(test)]
+pub(crate) static FAIL_CLAIM_APPEND: std::sync::LazyLock<Mutex<HashSet<String>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashSet::new()));
+
 impl From<corestore::Error> for NodeError {
     fn from(error: corestore::Error) -> Self {
         Self(error.to_string())
@@ -307,6 +312,10 @@ impl IdentityChannel for ChannelHandle {
     }
 
     async fn append(&mut self, op: Value) -> Result<(), String> {
+        #[cfg(test)]
+        if op["type"] == "claim" && lock(&FAIL_CLAIM_APPEND).remove(&self.require().primary_key()) {
+            return Err("injected claim failure".to_owned());
+        }
         self.require()
             .append(op)
             .await
@@ -2022,6 +2031,29 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
                     future
                 })
             },
+            add_access_key: {
+                let weak = weak.clone();
+                Arc::new(move |channel: String, epoch: u64, key: String| {
+                    let weak = weak.clone();
+                    let future: Pin<Box<dyn Future<Output = Result<(), String>> + Send>> =
+                        Box::pin(async move {
+                            let shared = weak.upgrade().ok_or_else(|| "Node closed".to_owned())?;
+                            let mut guard = shared.identity.lock().await;
+                            let identity = guard
+                                .as_mut()
+                                .ok_or_else(|| "Identity unavailable".to_owned())?;
+                            identity
+                                .add_access_key(
+                                    &json!({ "channel": channel, "epoch": epoch, "key": key }),
+                                )
+                                .await
+                                .map_err(|e| e.to_string())?;
+                            shared.refresh_from(identity);
+                            Ok(())
+                        });
+                    future
+                })
+            },
             cache_file: PathBuf::from(&storage_path).join("catalog-cache.json"),
             local_db: Some(shared.local_db.clone()),
             worklet,
@@ -2978,9 +3010,12 @@ impl CatalogBlobs for BlobOps {
         })
     }
 
-    fn resolve_video_key(&self, entry: &Announce) -> bool {
+    fn resolve_video_key(&self, source: &str, entry: &Announce) -> bool {
+        let Some(source) = parse_hex32(source) else {
+            return false;
+        };
         self.blobs()
-            .is_some_and(|blobs| blobs.resolve_video_key(entry).is_some())
+            .is_some_and(|blobs| blobs.resolve_video_key_from(source, entry).is_some())
     }
 
     fn offer_copy(&self, blob: &[u8; 32]) {
