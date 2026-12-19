@@ -10,13 +10,15 @@ use serde_json::{Map, Value, json};
 
 use crate::app_settings::{js_string, js_truthy};
 use crate::mnemonic::format_access_uri;
-use crate::protocol::{MAX_TITLE, is_hex64, js_number, js_trim, truncate_utf16, utf16_len};
+use crate::protocol::{
+    MAX_TITLE, is_hex64, is_js_space, js_number, js_trim, truncate_utf16, utf16_len,
+};
 use crate::settings::is_bootstrap_node;
 
 const MAX_KEY_LEN: usize = 512;
 const MAX_QUEUE_KEYS: usize = 500;
 const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
-const UNKNOWN_ACCOUNT_KEY: &str = "Unknown account key: use source:, watch:, discover:, access:, shelf:, device:, art:, meta:, music:state, soulseek:config, prefs:network or external:config";
+const UNKNOWN_ACCOUNT_KEY: &str = "Unknown account key: use source:, watch:, discover:, access:, shelf:, like:, artist:, device:, art:, meta:, music:state, soulseek:config, prefs:network or external:config";
 
 /// `canonicalizeAccountKey`: the one spelling of a logical account key, or why it is refused.
 pub fn canonicalize_account_key(logical_key: &str) -> Result<String, String> {
@@ -78,6 +80,9 @@ pub fn canonicalize_account_key(logical_key: &str) -> Result<String, String> {
         }
         return Ok(format!("shelf:{peer}"));
     }
+    if let Some(key) = library_key(&lower, after) {
+        return key;
+    }
     if let Some(rest) = lower.strip_prefix("device:") {
         let writer = js_trim(rest);
         if !is_hex64(writer) {
@@ -131,6 +136,10 @@ pub fn canonicalize_account_write(
         device_value(writer, obj, now)
     } else if key == "prefs:network" {
         network_prefs_value(obj, now)
+    } else if let Some(id) = key.strip_prefix("like:") {
+        like_value(id, obj, now)
+    } else if let Some(id) = key.strip_prefix("artist:") {
+        followed_artist_value(id, obj, now)
     } else if let Some(map) = value.as_object() {
         let mut map = map.clone();
         let updated_at = num_value(normalize_ts_ms(map.get("updatedAt"), now));
@@ -495,6 +504,104 @@ fn network_prefs_value(obj: &Map<String, Value>, now: f64) -> Value {
         "relayThrough": unique_strings(obj.get("relayThrough"), |s| js_trim(s).to_lowercase(), is_hex64),
         "bootstrap": unique_strings(obj.get("bootstrap"), |s| js_trim(s).to_owned(), is_bootstrap_node),
         "updatedAt": num_value(normalize_ts_ms(obj.get("updatedAt"), now)),
+    })
+}
+
+/// `canonicalizeLibraryKey` (`src/account-library.js`): one record per Liked Songs item (`like:<song id>`, the id
+/// as given) and per followed artist (`artist:<id>`, the id lowercased with its whitespace runs folded).
+fn library_key<'a>(
+    lower: &str,
+    after: impl Fn(usize) -> &'a str,
+) -> Option<Result<String, String>> {
+    for (prefix, name) in [("like:", "like"), ("artist:", "artist")] {
+        if !lower.starts_with(prefix) {
+            continue;
+        }
+        let id = js_trim(after(prefix.len()));
+        let id = if name == "artist" {
+            fold_whitespace(&id.to_lowercase())
+        } else {
+            id.to_owned()
+        };
+        if id.is_empty() {
+            return Some(Err(format!("Account {name} key requires an id")));
+        }
+        return Some(Ok(format!("{prefix}{id}")));
+    }
+    None
+}
+
+/// `s.replace(/\s+/g, ' ').trim()`.
+pub(crate) fn fold_whitespace(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut space = false;
+    for c in s.chars() {
+        if is_js_space(c) {
+            space = true;
+        } else {
+            if space && !out.is_empty() {
+                out.push(' ');
+            }
+            space = false;
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// `cleanField`: a string's first 300 UTF-16 units, trimmed; anything else is empty.
+fn clean_field(value: Option<&Value>) -> String {
+    match value {
+        Some(v @ Value::String(_)) => js_trim(&clean(Some(v), "")).to_owned(),
+        _ => String::new(),
+    }
+}
+
+/// `httpUrl`: a trimmed `http(s)://` URL, else empty.
+pub(crate) fn http_url(value: Option<&Value>) -> &str {
+    let url = trimmed_str(value);
+    let scheme = url.get(..8).unwrap_or(url).to_ascii_lowercase();
+    if scheme.starts_with("http://") || scheme.starts_with("https://") {
+        url
+    } else {
+        ""
+    }
+}
+
+/// `normalizeLikeValue`: a liked song's metadata, enough for every device to list it and find or stream a copy.
+fn like_value(id: &str, obj: &Map<String, Value>, now: f64) -> Value {
+    let mut out = Map::new();
+    out.insert("id".to_owned(), json!(id));
+    for field in ["title", "artist", "album", "albumKey", "entryKey"] {
+        out.insert(field.to_owned(), json!(clean_field(obj.get(field))));
+    }
+    out.insert("artUrl".to_owned(), json!(http_url(obj.get("artUrl"))));
+    for field in ["albumBrowseId", "externalVideoId"] {
+        out.insert(field.to_owned(), json!(clean_field(obj.get(field))));
+    }
+    let stream_source = clean_field(obj.get("externalStreamSource"));
+    if !stream_source.is_empty() {
+        out.insert("externalStreamSource".to_owned(), json!(stream_source));
+    }
+    let at = coalesce(
+        coalesce(obj.get("likedAt"), obj.get("timestampMs")),
+        obj.get("addedAt"),
+    );
+    out.insert("likedAt".to_owned(), num_value(normalize_ts_ms(at, now)));
+    Value::Object(out)
+}
+
+/// `normalizeFollowedArtistValue`: its song list is a cache each device fetches again, so it never syncs.
+fn followed_artist_value(id: &str, obj: &Map<String, Value>, now: f64) -> Value {
+    json!({
+        "id": id,
+        "browseId": clean_field(obj.get("browseId")),
+        "name": clean_field(obj.get("name")),
+        "artUrl": http_url(obj.get("artUrl")),
+        "followedAt": num_value(normalize_ts_ms(
+            coalesce(obj.get("followedAt"), obj.get("favoritedAtMs")),
+            now,
+        )),
     })
 }
 
