@@ -165,6 +165,9 @@ struct Tv {
     stop_requested: tokio::sync::Notify,
     stop_gate: tokio::sync::Notify,
     recovery_gate: Option<tokio::sync::Notify>,
+    lookup_gate: Option<tokio::sync::Notify>,
+    load_gate: Option<tokio::sync::Notify>,
+    loaded: tokio::sync::Notify,
     refuse_stop: bool,
     served: Mutex<Vec<(Mux, ServeHandle)>>,
     cast: OnceLock<Weak<CastController>>,
@@ -233,6 +236,15 @@ impl Tv {
                             }
                         } else {
                             tv.loads.lock().expect("loads").push(command.magnet_url);
+                            if n == 1
+                                && command.action == "load"
+                                && let Some(gate) = &tv.load_gate
+                            {
+                                tv.loaded.notify_one();
+                                tokio::time::timeout(Duration::from_secs(5), gate.notified())
+                                    .await
+                                    .expect("Load reply was not released");
+                            }
                         }
                     }
                 }
@@ -385,6 +397,11 @@ impl CastPeer for FakeNode {
         let found = key == "film-key";
         Box::pin(async move {
             self.tv.at(Point::Resolve, self.tv.faulted).await;
+            if let Some(gate) = &self.tv.lookup_gate {
+                tokio::time::timeout(Duration::from_secs(5), gate.notified())
+                    .await
+                    .expect("lookup was not released");
+            }
             found.then(film)
         })
     }
@@ -466,6 +483,9 @@ fn tv(site: Site, fault: Option<Fault>, stop_at: Option<Point>) -> Tv {
         stop_requested: tokio::sync::Notify::new(),
         stop_gate: tokio::sync::Notify::new(),
         recovery_gate: None,
+        lookup_gate: None,
+        load_gate: None,
+        loaded: tokio::sync::Notify::new(),
         refuse_stop: false,
         served: Mutex::new(Vec::new()),
         cast: OnceLock::new(),
@@ -744,6 +764,176 @@ async fn failed_lookup_preserves_recovery_until_stop_or_new_play() {
     }
 }
 
+#[tokio::test]
+async fn dispatched_load_survives_failed_lookup_in_either_order() {
+    for reply_first in [false, true] {
+        for outcome in ["missing", "stop", "play"] {
+            pending_load(reply_first, outcome).await;
+        }
+    }
+}
+
+async fn pending_load(reply_first: bool, outcome: &str) {
+    let dir = tempfile::tempdir().expect("storage");
+    let mut receiver = tv(Site::Cast, None, None);
+    receiver.lookup_gate = Some(tokio::sync::Notify::new());
+    receiver.load_gate = Some(tokio::sync::Notify::new());
+    let (node, cast) = setup(&dir, receiver).await;
+    let source = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("source");
+    let url = format!("http://{}/film", source.local_addr().expect("address"));
+    let sender = cast.clone();
+    let first = tokio::spawn(async move {
+        sender
+            .cast_play(&json!({"receiverId":"tv","streamUrl":url}))
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), node.tv.loaded.notified())
+        .await
+        .expect("A received Load");
+    let relay = node.tv.loads.lock().expect("loads")[0].replacen("192.168.1.25", "127.0.0.1", 1);
+    let params =
+        json!({"receiverId":"second","key":if outcome == "missing" {"missing"} else {"film-key"}});
+    let mut second = Box::pin(cast.cast_play(&params));
+    assert!(futures_util::poll!(&mut second).is_pending());
+    let reply = async {
+        node.tv.load_gate.as_ref().expect("load gate").notify_one();
+        tokio::time::timeout(Duration::from_secs(5), first)
+            .await
+            .expect("A settled")
+            .expect("task")
+    };
+    let finish = async {
+        if outcome == "stop" {
+            cast.cast_stop(false).await.expect("stop");
+        }
+        node.tv
+            .lookup_gate
+            .as_ref()
+            .expect("lookup gate")
+            .notify_one();
+        let result = second.await;
+        assert_eq!(result.is_ok(), outcome == "play");
+    };
+    if reply_first {
+        reply.await.expect("A claims during lookup");
+        assert_eq!(cast.status()["session"]["receiverId"], "tv");
+        finish.await;
+    } else {
+        finish.await;
+        assert_eq!(reply.await.is_ok(), outcome == "missing");
+    }
+    let expected = match outcome {
+        "missing" => json!("tv"),
+        "play" => json!("second"),
+        _ => Value::Null,
+    };
+    assert_eq!(cast.status()["session"]["receiverId"], expected);
+    if outcome != "stop" {
+        cast.cast_control(&json!({"action":"pause"}))
+            .await
+            .expect("remote works");
+        assert_eq!(
+            node.tv.commands.lock().expect("commands").last(),
+            Some(if outcome == "missing" { &1 } else { &2 })
+        );
+    }
+    assert_relay(source, relay, if outcome == "missing" { 200 } else { 404 }).await;
+    cast.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn recovery_and_replacement_can_finish_in_either_order() {
+    for drop_first in [true, false] {
+        for recover_first in [false, true] {
+            for outcome in ["missing", "play", "stop"] {
+                recovery_race(drop_first, recover_first, outcome).await;
+            }
+        }
+    }
+}
+
+async fn recovery_race(drop_first: bool, recover_first: bool, outcome: &str) {
+    let dir = tempfile::tempdir().expect("storage");
+    let mut receiver = tv(Site::Cast, None, None);
+    receiver.recovery_gate = Some(tokio::sync::Notify::new());
+    receiver.lookup_gate = Some(tokio::sync::Notify::new());
+    let (node, cast) = setup(&dir, receiver).await;
+    run(Site::Cast, &node, &cast).await.expect("play A");
+    let first = node.conns.lock().expect("conns")[0].clone();
+    let disconnect = async {
+        first.close();
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert_eq!(node.dials(), 2, "A started recovery");
+    };
+    let key = if outcome == "missing" {
+        "missing"
+    } else {
+        "film-key"
+    };
+    let params = json!({"receiverId":"second","key":key});
+    let mut play = Box::pin(cast.cast_play(&params));
+    if drop_first {
+        disconnect.await;
+        assert!(futures_util::poll!(&mut play).is_pending());
+    } else {
+        assert!(futures_util::poll!(&mut play).is_pending());
+        disconnect.await;
+    }
+    let recover = || async {
+        node.tv
+            .recovery_gate
+            .as_ref()
+            .expect("subscribe gate")
+            .notify_one();
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    };
+    if recover_first {
+        recover().await;
+        assert_eq!(cast.status()["session"]["receiverId"], "tv");
+    }
+    if outcome == "stop" {
+        cast.cast_stop(false).await.expect("stop");
+    }
+    node.tv
+        .lookup_gate
+        .as_ref()
+        .expect("lookup gate")
+        .notify_one();
+    let result = play.await;
+    if !recover_first {
+        recover().await;
+    }
+    let expected = match outcome {
+        "missing" => {
+            assert_eq!(
+                result.expect_err("missing").message,
+                "Entry not found: missing"
+            );
+            json!("tv")
+        }
+        "play" => {
+            result.expect("play B");
+            json!("second")
+        }
+        _ => {
+            assert!(result.is_err());
+            Value::Null
+        }
+    };
+    assert_eq!(
+        cast.status()["session"]["receiverId"],
+        expected,
+        "drop_first={drop_first} recover_first={recover_first} outcome={outcome}"
+    );
+    assert_eq!(node.joined(), usize::from(outcome != "stop"));
+    let commands = node.tv.commands.lock().expect("commands").clone();
+    assert_eq!(commands.contains(&2), recover_first || outcome == "missing");
+    assert_eq!(commands.contains(&3), outcome == "play");
+    cast.close().await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn dropped_tv_cannot_replace_a_warming_play() {
     let dir = tempfile::tempdir().expect("storage");
@@ -764,9 +954,9 @@ async fn dropped_tv_cannot_replace_a_warming_play() {
     assert_eq!(cast.status()["session"]["receiverId"], "second");
     assert_eq!(
         node.tv.commands.lock().expect("commands").as_slice(),
-        &[1, 2]
+        &[1, 2, 3]
     );
-    assert!(!node.tv.loads.lock().expect("loads")[1].is_empty());
+    assert!(!node.tv.loads.lock().expect("loads")[2].is_empty());
     cast.close().await;
 }
 

@@ -213,22 +213,12 @@ struct Active {
     link: ReceiverLink,
 }
 
-/// If Play exits before replacing the current TV, give that TV recovery rights
-/// under the new generation. Never roll the counter back: older opens stay stale.
-struct PlayReservation<'a> {
-    inner: &'a Inner,
-    mine: u64,
-}
-
-impl Drop for PlayReservation<'_> {
-    fn drop(&mut self) {
-        let mut active = lock(&self.inner.active);
-        if self.mine == self.inner.attempt.load(Ordering::Acquire)
-            && let Some(session) = active.as_mut()
-        {
-            session.recovery = self.mine;
-        }
-    }
+/// A pending lookup supersedes an unsent Load, but not a recovery or a Load
+/// the TV has already received. Only Stop or a committed replacement ends those.
+#[derive(Clone, Copy)]
+struct OpenAttempt {
+    generation: u64,
+    intent: Option<u64>,
 }
 
 /// A refused or cancelled control Stop leaves the live TV usable. If its link
@@ -274,6 +264,7 @@ struct Inner {
     local_receiver: Mutex<Option<Arc<Receiver>>>,
     active: Mutex<Option<Active>>,
     stream_relay: super::stream_relay::CastStreamRelay,
+    play_intent: AtomicU64,
     attempt: AtomicU64,
     /// Per TV, the newest cast or attach until it settles. A connection carries one cast channel,
     /// so a newer one to the same TV waits for it before it opens its own, and an attach to that
@@ -463,26 +454,36 @@ impl Inner {
     }
 
     /// Reserve the Play before any wait. Route changes and claim use the same lock.
-    fn begin_play(&self) -> PlayReservation<'_> {
+    fn begin_play(&self) -> u64 {
         let _active = lock(&self.active);
-        PlayReservation {
-            inner: self,
-            mine: self.attempt.fetch_add(1, Ordering::AcqRel) + 1,
-        }
+        self.play_intent.fetch_add(1, Ordering::AcqRel) + 1
     }
 
     fn retire(&self) -> Option<Active> {
         let mut active = lock(&self.active);
+        self.play_intent.fetch_add(1, Ordering::AcqRel);
         self.attempt.fetch_add(1, Ordering::AcqRel);
         self.stream_relay.clear();
         active.take()
     }
 
     /// `stillCurrent`: whether no newer cast, attach or stop came after `mine`.
-    fn still_current(&self, mine: u64) -> Result<(), CastError> {
+    fn check_play(&self, mine: u64) -> Result<(), CastError> {
         if crate::backend::cast_replaced()
             || self.closing.load(Ordering::Acquire)
-            || mine != self.attempt.load(Ordering::Acquire)
+            || mine != self.play_intent.load(Ordering::Acquire)
+        {
+            return Err(cast_error("A newer cast or stop replaced this one"));
+        }
+        Ok(())
+    }
+
+    fn still_current(&self, mine: OpenAttempt) -> Result<(), CastError> {
+        if let Some(intent) = mine.intent {
+            self.check_play(intent)?;
+        }
+        if self.closing.load(Ordering::Acquire)
+            || mine.generation != self.attempt.load(Ordering::Acquire)
         {
             return Err(cast_error("A newer cast or stop replaced this one"));
         }
@@ -497,7 +498,7 @@ impl Inner {
         target: &ReceiverTarget,
         command: Value,
         timeout: Duration,
-        mine: u64,
+        mine: OpenAttempt,
     ) -> Result<Active, CastError> {
         let serial = self.serial.fetch_add(1, Ordering::AcqRel) + 1;
         let event_inner = self.clone();
@@ -596,7 +597,7 @@ impl Inner {
         };
         Ok(Active {
             serial,
-            recovery: mine,
+            recovery: mine.generation,
             pending_stops: 0,
             receiver_id: receiver_id.to_owned(),
             receiver_name,
@@ -608,13 +609,16 @@ impl Inner {
 
     /// Makes `session` the active one unless a newer cast, attach or stop came after `mine`;
     /// a refused session ends its channel and join.
-    fn claim(&self, mine: u64, session: Active) -> Result<(), CastError> {
+    fn claim(&self, mine: OpenAttempt, session: Active) -> Result<(), CastError> {
         // Stop and replacement use the same lock as this check and installation.
         let mut active = lock(&self.active);
-        if let Err(error) = self.still_current(mine) {
+        if crate::backend::cast_stopped()
+            || self.closing.load(Ordering::Acquire)
+            || mine.generation != self.attempt.load(Ordering::Acquire)
+        {
             drop(active);
             drop(session);
-            return Err(error);
+            return Err(cast_error("A newer cast or stop replaced this one"));
         }
         let replaced = active.replace(session);
         drop(active);
@@ -642,17 +646,29 @@ impl Inner {
         }
         let mut active = lock(&self.active);
         let mine = match start {
-            SessionStart::Attach => self.attempt.fetch_add(1, Ordering::AcqRel) + 1,
-            // Recovery belongs to the dropped session. Never grant a queued callback a
-            // fresh attempt over a Play still warming its film, or over a Stop.
-            SessionStart::Recover(mine) | SessionStart::Play(mine, _) => {
-                if let Err(error) = self.still_current(mine) {
+            SessionStart::Recover(generation) => {
+                let recovery = OpenAttempt {
+                    generation,
+                    intent: None,
+                };
+                if let Err(error) = self.still_current(recovery) {
                     return futures_util::future::ready(Err(error)).boxed().shared();
                 }
-                if let SessionStart::Play(_, route) = start {
-                    self.stream_relay.replace(route);
+                recovery
+            }
+            SessionStart::Attach => OpenAttempt {
+                generation: self.attempt.fetch_add(1, Ordering::AcqRel) + 1,
+                intent: Some(self.play_intent.fetch_add(1, Ordering::AcqRel) + 1),
+            },
+            SessionStart::Play(intent, route) => {
+                if let Err(error) = self.check_play(intent) {
+                    return futures_util::future::ready(Err(error)).boxed().shared();
                 }
-                mine
+                self.stream_relay.replace(route);
+                OpenAttempt {
+                    generation: self.attempt.fetch_add(1, Ordering::AcqRel) + 1,
+                    intent: Some(intent),
+                }
             }
         };
         let previous = active.take();
@@ -676,7 +692,7 @@ impl Inner {
             receiver_id.to_owned(),
             Opening {
                 serial,
-                attempt: mine,
+                attempt: mine.generation,
                 done: done.clone(),
             },
         );
@@ -705,7 +721,7 @@ impl Inner {
         target: ReceiverTarget,
         command: Value,
         timeout: Duration,
-        mine: u64,
+        mine: OpenAttempt,
         older: Option<Shared<BoxFuture<'static, SessionResult>>>,
     ) -> SessionResult {
         // The older one has lost to this one: it closes its channel once its open or command
@@ -807,9 +823,8 @@ impl Inner {
     }
 
     async fn cast_play(self: &Arc<Self>, params: &Value) -> Result<Value, CastError> {
-        let reservation = self.begin_play();
-        let mine = reservation.mine;
-        self.still_current(mine)?;
+        let mine = self.begin_play();
+        self.check_play(mine)?;
         let Some(node) = self.node() else {
             return Err(cast_error("P2P node is not started"));
         };
@@ -869,7 +884,7 @@ impl Inner {
         let key = text(params, "key");
         let uri = text(params, "uri");
         let (item, raw) = self.resolve_entry_to_cast(&node, &key, &uri).await?;
-        self.still_current(mine)?;
+        self.check_play(mine)?;
         // A sender that holds the film opens it, so the TV fetches it from this device over their
         // connection. One that does not leaves the download to the TV: no second 4K stream onto a
         // phone's Wi-Fi.
@@ -877,7 +892,7 @@ impl Inner {
         let cached = item.get("cachedBytes").map(state::num).unwrap_or(0.0) > 0.0;
         if local || cached {
             node.warm(&raw).await;
-            self.still_current(mine)?;
+            self.check_play(mine)?;
         }
         let source = item
             .get("source")
@@ -939,7 +954,11 @@ impl Inner {
         let (control, pair_token, serial) = {
             let mut active = lock(&self.active);
             if stop {
+                self.play_intent.fetch_add(1, Ordering::AcqRel);
                 let mine = self.attempt.fetch_add(1, Ordering::AcqRel) + 1;
+                if active.is_none() {
+                    self.stream_relay.clear();
+                }
                 if let Some(session) = active.as_mut() {
                     session.recovery = mine;
                     session.pending_stops += 1;
@@ -1182,6 +1201,7 @@ impl CastController {
                 local_receiver: Mutex::new(None),
                 active: Mutex::new(None),
                 stream_relay: super::stream_relay::CastStreamRelay::new(),
+                play_intent: AtomicU64::new(0),
                 attempt: AtomicU64::new(0),
                 opening: Mutex::new(HashMap::new()),
                 serial: AtomicU64::new(0),
