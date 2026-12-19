@@ -157,16 +157,21 @@ impl Replicator {
             .unwrap_or_else(|error| error.into_inner())
             .mbps;
         let mut charge = None;
-        if mbps > 0.0 && plan.missing > 0 {
+        if mbps > 0.0 {
             let mut at = self.0.pace_at.lock().unwrap_or_else(|e| e.into_inner());
             let now = Instant::now();
             if *at > now {
                 return None;
             }
+            // Playback can fill a queued range on the same live session. Count once, when
+            // the slot is available, so only bytes still needed by backfill cost time.
+            let missing =
+                (plan.stop - plan.start).saturating_sub(core.count_local(plan.start, plan.stop));
             let block_secs = plan.avg as f64 / (mbps * 125_000.0);
-            if let Some(until) = Duration::try_from_secs_f64(plan.missing as f64 * block_secs)
-                .ok()
-                .and_then(|span| now.checked_add(span))
+            if missing > 0
+                && let Some(until) = Duration::try_from_secs_f64(missing as f64 * block_secs)
+                    .ok()
+                    .and_then(|span| now.checked_add(span))
             {
                 *at = until;
                 charge = Some(Charge {
@@ -174,7 +179,7 @@ impl Replicator {
                     core: core.clone(),
                     until,
                     block_secs,
-                    missing: plan.missing,
+                    missing,
                 });
             }
         }
@@ -471,7 +476,7 @@ impl Replicator {
         // pacer never keeps the current window from being checked.
         let mut planned = cur
             .as_ref()
-            .and_then(|w| self.plan_window(core, w.end, end, window, avg));
+            .and_then(|w| self.plan_window(w.end, end, window, avg));
         let mut next: Option<Window> = None;
         let mut lookup = None;
         let mut progress_at = Instant::now();
@@ -504,7 +509,7 @@ impl Replicator {
                     };
                     progress_at = progress_at.max(again.opened);
                     window_now = again;
-                    planned = self.plan_window(core, window_now.end, end, window, avg);
+                    planned = self.plan_window(window_now.end, end, window, avg);
                     continue;
                 }
                 if let Some(plan) = &planned {
@@ -555,7 +560,7 @@ impl Replicator {
             }
             planned = cur
                 .as_ref()
-                .and_then(|w| self.plan_window(core, w.end, end, window, avg));
+                .and_then(|w| self.plan_window(w.end, end, window, avg));
         }
         if slice.held(core) >= slice.length {
             Outcome::Done
@@ -567,32 +572,19 @@ impl Replicator {
     }
 
     /// Plan the next range without debiting other workers.
-    fn plan_window(
-        &self,
-        core: &Arc<Session>,
-        start: u64,
-        end: u64,
-        window: u64,
-        avg: u64,
-    ) -> Option<Planned> {
+    fn plan_window(&self, start: u64, end: u64, window: u64, avg: u64) -> Option<Planned> {
         if start >= end {
             return None;
         }
         let stop = end.min(start + window);
-        let missing = (stop - start).saturating_sub(core.count_local(start, stop));
-        Some(Planned {
-            start,
-            stop,
-            missing,
-            avg,
-        })
+        Some(Planned { start, stop, avg })
     }
 
     async fn open_planned(
         &self,
         core: &mut Arc<Session>,
         blobs: &str,
-        mut planned: Planned,
+        planned: Planned,
     ) -> Option<Window> {
         while self.running() {
             // Viewer and pacing waits outlive idle blob sessions. Refresh the caller's
@@ -600,8 +592,6 @@ impl Replicator {
             let busy = self.viewers_busy();
             if !busy && core.is_closed() {
                 *core = self.0.node.blob_core(blobs).await.ok()?;
-                planned.missing = (planned.stop - planned.start)
-                    .saturating_sub(core.count_local(planned.start, planned.stop));
                 continue;
             }
             if !busy && let Some(window) = self.try_open(core, &planned) {
@@ -621,7 +611,7 @@ impl Replicator {
         window: u64,
         avg: u64,
     ) -> Option<Window> {
-        let planned = self.plan_window(core, start, end, window, avg)?;
+        let planned = self.plan_window(start, end, window, avg)?;
         self.open_planned(core, blobs, planned).await
     }
 
@@ -724,7 +714,6 @@ struct Window {
 struct Planned {
     start: u64,
     stop: u64,
-    missing: u64,
     avg: u64,
 }
 
