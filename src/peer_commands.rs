@@ -402,7 +402,9 @@ impl PeerCommands {
                     .discover
                     .as_ref()
                     .ok_or_else(|| "Discover unavailable on this peer".to_owned())?;
-                let res = disc.unfollow_creator(str_field(&params, "id"));
+                let res = disc
+                    .unfollow_creator(str_field(&params, "id"))
+                    .map_err(|e| e.message().to_owned())?;
                 api.notify_update();
                 Ok(res)
             }

@@ -258,13 +258,20 @@ impl Catalog {
         }
         if force {
             self.channel.auto().wakeup.request_lookup();
-            let _ = tokio::time::timeout(
+            // A timeout is a benign budget expiry; a rejection means the update failed and must
+            // surface instead of silently trusting a stale primary set.
+            match tokio::time::timeout(
                 std::time::Duration::from_secs(2),
                 self.channel.auto().update(),
             )
-            .await;
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => return Err(error.to_string()),
+                Err(_elapsed) => {}
+            }
         } else {
-            self.channel.applied().await;
+            self.channel.try_applied().await?;
         }
         let head = self.channel.view().head();
         if head.is_some() && lock(&self.primary).head == head {

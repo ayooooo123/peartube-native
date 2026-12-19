@@ -2244,8 +2244,11 @@ impl Provider {
             version: 1,
             jobs: snapshot,
         };
-        if let Ok(bytes) = serde_json::to_vec(&payload) {
-            let _ = write_private_atomic(&path, &bytes);
+        if let Ok(mut bytes) = serde_json::to_vec(&payload) {
+            bytes.push(b'\n');
+            if let Err(error) = crate::external::store::write_json_state(&path, &bytes) {
+                eprintln!("soulseek jobs save failed: {}", error.message());
+            }
         }
     }
 
@@ -2630,26 +2633,6 @@ fn make_private_dir(dir: &Path) -> std::io::Result<()> {
     builder.create(dir)
 }
 
-fn write_private_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let tmp = path.with_extension("json.tmp");
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut file = opts.open(&tmp)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    drop(file);
-    std::fs::rename(&tmp, path)
-}
-
 fn part_len(dest: &Path) -> u64 {
     let mut os = dest.as_os_str().to_os_string();
     os.push(".part");
@@ -2677,14 +2660,29 @@ fn is_transient_error(error: &SoulseekError) -> bool {
 
 fn load_persisted_jobs(storage: &str, now: u64) -> Vec<Arc<Job>> {
     let path = Path::new(storage).join(JOBS_FILENAME);
-    let Ok(bytes) = std::fs::read(&path) else {
-        return Vec::new();
-    };
-    let Ok(persisted) = serde_json::from_slice::<PersistedJobs>(&bytes) else {
-        return Vec::new();
+    // A corrupt snapshot is moved aside and later saves refuse, so a bad file never costs the
+    // durable jobs it held. One bad entry is skipped; the others load.
+    let entries = match crate::external::store::load_json_state(&path, Vec::new, |bytes| {
+        match serde_json::from_slice::<Value>(bytes) {
+            Ok(Value::Object(mut snapshot)) => match snapshot.remove("jobs") {
+                Some(Value::Array(entries)) => Ok(entries),
+                _ => Err("State file failed schema validation".to_owned()),
+            },
+            Ok(_) => Err("State file failed schema validation".to_owned()),
+            Err(err) => Err(err.to_string()),
+        }
+    }) {
+        Ok(entries) => entries,
+        Err(error) => {
+            eprintln!("soulseek jobs load failed: {}", error.message());
+            return Vec::new();
+        }
     };
     let mut jobs = Vec::new();
-    for entry in persisted.jobs {
+    for entry in entries {
+        let Ok(entry) = serde_json::from_value::<PersistedJob>(entry) else {
+            continue;
+        };
         if entry.items.is_empty() {
             continue;
         }
@@ -2845,6 +2843,75 @@ fn natural_order(a: &str, b: &str) -> std::cmp::Ordering {
         }
     }
     a.len().cmp(&b.len())
+}
+
+#[cfg(test)]
+mod persisted_jobs_tests {
+    use super::*;
+
+    const NOW: u64 = 1_700_000_000_000;
+
+    fn entry(id: &str, items: Value) -> Value {
+        json!({
+            "id": id,
+            "request": { "username": "peer1", "caller_id": "", "release": null, "title": "T", "track": null },
+            "items": items,
+            "completed_files": [],
+            "status": "failed",
+            "created": NOW,
+            "updated": NOW,
+            "bytes": 0,
+            "total": null,
+            "file": "",
+            "file_index": 0,
+            "error": null,
+            "note": null
+        })
+    }
+
+    #[test]
+    fn a_corrupt_jobs_file_is_moved_aside_and_later_saves_refuse() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(JOBS_FILENAME);
+        std::fs::write(&path, b"{\"jobs\":[").expect("corrupt");
+        let storage = dir.path().to_string_lossy().into_owned();
+        assert!(load_persisted_jobs(&storage, NOW).is_empty());
+        assert!(!path.exists(), "the corrupt snapshot is moved aside");
+        let backup = crate::external::store::find_quarantine_backup(&path)
+            .expect("scan")
+            .expect("backup");
+        assert_eq!(std::fs::read(backup).expect("backup bytes"), b"{\"jobs\":[");
+        assert!(
+            crate::external::store::write_json_state(&path, b"{\"version\":1,\"jobs\":[]}\n")
+                .is_err(),
+            "a save must not replace the quarantined snapshot"
+        );
+    }
+
+    #[test]
+    fn one_bad_entry_is_skipped_and_the_others_load() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let good = entry(
+            "a1",
+            json!([{ "filename": "Music\\01 - A.flac", "base": "01 - A.flac", "size": 1 }]),
+        );
+        let bad = entry(
+            "b2",
+            json!([{ "filename": 5, "base": "02 - B.flac", "size": 1 }]),
+        );
+        std::fs::write(
+            dir.path().join(JOBS_FILENAME),
+            json!({ "version": 1, "jobs": [bad, good] }).to_string(),
+        )
+        .expect("snapshot");
+        let storage = dir.path().to_string_lossy().into_owned();
+        let jobs = load_persisted_jobs(&storage, NOW);
+        assert_eq!(jobs.len(), 1);
+        assert!(
+            dir.path().join(JOBS_FILENAME).exists(),
+            "a valid snapshot stays in place"
+        );
+    }
 }
 
 #[cfg(test)]

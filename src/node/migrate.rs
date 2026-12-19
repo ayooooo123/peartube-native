@@ -27,7 +27,7 @@ use super::channel::{Channel, read_channel_announces};
 use super::core::Shared;
 use super::meta_helpers::parse_hex32;
 use crate::app_settings::js_truthy;
-use crate::external::store::find_quarantine_backup;
+use crate::external::store::{find_quarantine_backup, write_json_state};
 use crate::protocol::{hex_encode, is_hex64, js_trim};
 
 /// `migrateLocalLibrary(opts)`: `legacyDirs` are storage folders of older installs.
@@ -200,15 +200,18 @@ async fn run_migration(shared: &Shared, opts: MigrateOptions) -> Result<MigrateR
             }
         }
     }
-    let clean_migrated: Vec<[u8; 32]> = if any_store_unreadable {
-        Vec::new()
-    } else {
-        let mut seen = HashSet::new();
-        migrated
-            .into_iter()
-            .filter(|key| !failed_channels.contains(key) && seen.insert(*key))
-            .collect()
-    };
+    // Ghost sources must survive any run that did not finish clean: an unreadable store, an
+    // unread channel, a copy failure, or a closing node all leave their sources in place.
+    let clean_migrated: Vec<[u8; 32]> =
+        if any_store_unreadable || closing(shared) || !unread.is_empty() || !failures.is_empty() {
+            Vec::new()
+        } else {
+            let mut seen = HashSet::new();
+            migrated
+                .into_iter()
+                .filter(|key| !failed_channels.contains(key) && seen.insert(*key))
+                .collect()
+        };
     let cleaned_sources = if opts.cleanup_ghosts && !clean_migrated.is_empty() {
         cleanup_ghost_sources(shared, &primary, &clean_migrated).await
     } else {
@@ -481,7 +484,10 @@ fn read_founded_from_dir(dir: &Path) -> Result<String, String> {
                         "missing, but quarantined earlier as {}",
                         backup.display()
                     )),
-                    Err(err) => Err(format!("missing, and its backups cannot be checked: {err}")),
+                    Err(err) => Err(format!(
+                        "missing, and its backups cannot be checked: {}",
+                        err.message()
+                    )),
                 };
             }
             Err(err) => return Err(err.to_string()),
@@ -608,7 +614,9 @@ impl PutSource for LegacyCoreSource {
 
 enum CopyOutcome {
     Copied,
-    Skipped,
+    /// The announce's blob core does not hold every block locally, so nothing was copied; the
+    /// dir must not be certified complete (or reclaimed) on the strength of this entry.
+    Incomplete,
 }
 
 #[derive(Default)]
@@ -632,10 +640,10 @@ async fn copy_entry_from_legacy_store(
         return Err("Node is not open".to_owned());
     };
     let Some(entry) = announce_from_op(op) else {
-        return Ok(CopyOutcome::Skipped);
+        return Ok(CopyOutcome::Incomplete);
     };
     let Some(blob_key) = parse_hex32(&entry.blobs) else {
-        return Ok(CopyOutcome::Skipped);
+        return Ok(CopyOutcome::Incomplete);
     };
     let mut opts = StoreGetOptions::key(blob_key);
     opts.inactive = true;
@@ -647,7 +655,7 @@ async fn copy_entry_from_legacy_store(
     );
     if !has_whole_blob(&core, &entry.blob) {
         core.close();
-        return Ok(CopyOutcome::Skipped);
+        return Ok(CopyOutcome::Incomplete);
     }
     let mut extra = Map::new();
     if let Some(music) = op.get("music").filter(|music| js_truthy(music)) {
@@ -708,10 +716,11 @@ async fn copy_channel_ops(
     old_store: &Corestore,
     ops: &[Value],
     existing: &mut HashSet<String>,
-) -> (u64, u64, u64, Vec<String>) {
+) -> (u64, u64, u64, u64, Vec<String>) {
     let mut copied = 0u64;
     let mut skipped = 0u64;
     let mut locked = 0u64;
+    let mut incomplete = 0u64;
     let mut failures = Vec::new();
     for op in ops {
         if closing(shared) {
@@ -732,11 +741,14 @@ async fn copy_channel_ops(
                 existing.insert(fingerprint);
                 copied += 1;
             }
-            Ok(CopyOutcome::Skipped) => skipped += 1,
+            Ok(CopyOutcome::Incomplete) => {
+                skipped += 1;
+                incomplete += 1;
+            }
             Err(reason) => failures.push(reason),
         }
     }
-    (copied, skipped, locked, failures)
+    (copied, skipped, locked, incomplete, failures)
 }
 
 /// `migrateLegacyDir`: copies locally held public videos from a distinct legacy storage folder
@@ -782,28 +794,45 @@ async fn migrate_legacy_dir(
     )
     .map_err(|error| error.to_string())?;
 
-    let holds_active = parse_hex32(&primary).is_some_and(|key| {
-        let disc = hypercore::crypto::discovery_key(&key);
-        old_store
-            .store()
-            .get_infos(
+    let mut probe_error: Option<String> = None;
+    let holds_active = match parse_hex32(&primary) {
+        Some(key) => {
+            let disc = hypercore::crypto::discovery_key(&key);
+            match old_store.store().get_infos(
                 &[disc],
                 hypercore::storage::InfoOptions {
                     auth: false,
                     head: true,
                     hints: false,
                 },
-            )
-            .ok()
-            .and_then(|v| v.into_iter().next().flatten())
-            .and_then(|info| info.head)
-            .is_some_and(|head| head.length > 0)
-    });
+            ) {
+                Ok(infos) => infos
+                    .into_iter()
+                    .next()
+                    .flatten()
+                    .and_then(|info| info.head)
+                    .is_some_and(|head| head.length > 0),
+                // Fail closed: a probe we could not read must not certify the dir reclaimable.
+                Err(error) => {
+                    probe_error = Some(format!(
+                        "inspecting active-channel metadata in {} failed: {error}",
+                        legacy_dir.display()
+                    ));
+                    true
+                }
+            }
+        }
+        None => false,
+    };
 
     let mut copied = 0u64;
     let mut skipped = 0u64;
     let mut locked = 0u64;
+    let mut incomplete = 0u64;
     let mut failures = Vec::new();
+    if let Some(error) = probe_error {
+        failures.push(error);
+    }
     let mut failed_channels = HashSet::new();
     let mut store_unreadable = false;
     match discover_candidate_channels(&old_store, &founded, &primary).await {
@@ -821,12 +850,13 @@ async fn migrate_legacy_dir(
                     ));
                     continue;
                 };
-                let (c, s, l, channel_failures) =
+                let (c, s, l, inc, channel_failures) =
                     copy_channel_ops(shared, channel, &old_store, &ops, existing).await;
                 copied += c;
                 skipped += s;
                 locked += l;
-                if channel_failures.is_empty() {
+                incomplete += inc;
+                if channel_failures.is_empty() && inc == 0 && l == 0 {
                     if !closing(shared) {
                         migrated.push(key);
                     }
@@ -847,7 +877,9 @@ async fn migrate_legacy_dir(
     old_store.close().await;
 
     let mut complete = false;
-    if !closing(shared) && failures.is_empty() {
+    // Certify a dir only when every entry was copied or a benign skip: locked (private) entries,
+    // incomplete local blobs and errors all leave the dir unmarked so the next run rescans it.
+    if !closing(shared) && failures.is_empty() && incomplete == 0 && locked == 0 {
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
@@ -860,33 +892,16 @@ async fn migrate_legacy_dir(
             "locked": locked,
             "holdsActive": holds_active,
         });
-        match serde_json::to_vec(&payload) {
-            Ok(bytes) => {
-                if let Err(error) = std::fs::write(&marker, &bytes) {
-                    failures.push(format!(
-                        "writing migration marker {} failed: {error}",
-                        marker.display()
-                    ));
-                }
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    if let Err(error) =
-                        std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(0o600))
-                    {
-                        failures.push(format!(
-                            "setting permissions on {} failed: {error}",
-                            marker.display()
-                        ));
-                    }
-                }
-            }
+        let mut bytes = payload.to_string();
+        bytes.push('\n');
+        match write_json_state(&marker, bytes.as_bytes()) {
+            Ok(()) => complete = !holds_active,
             Err(error) => failures.push(format!(
-                "serializing migration marker {} failed: {error}",
-                marker.display()
+                "writing migration marker {} failed: {}",
+                marker.display(),
+                error.message()
             )),
         }
-        complete = !holds_active && failures.is_empty();
     }
     Ok(LegacyDirReport {
         copied,
