@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use corestore::{Corestore, GetOptions as StoreGetOptions};
+use hypercore::GetOptions;
 use hypercore::storage::StoreOptions;
 use peartube_native::app_settings::{MIN_CACHE_GB, normalize_app_settings};
 use peartube_native::node::Node;
@@ -18,6 +19,7 @@ use peartube_native::node::blobs::{
 };
 use peartube_native::node::core::create_node;
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 use tokio::io::AsyncRead;
 
 const BLOCK: usize = 512 * 1024;
@@ -62,6 +64,19 @@ fn payload_block(seed: u8, len: usize) -> Vec<u8> {
 /// Replicates a writable core from `writer_store` into `reader_store` over an in-memory duplex
 /// stream so `reader_store` holds a genuine read-only remote core on disk (no key_pair in auth).
 async fn replicate_readonly_core(
+    writer_store: &Corestore,
+    reader_store: &Corestore,
+    name: &str,
+    blocks: &[Vec<u8>],
+) -> [u8; 32] {
+    let key = replicate_unflushed(writer_store, reader_store, name, blocks).await;
+    reader_store.store().flush().expect("flush reader");
+    key
+}
+
+/// [`replicate_readonly_core`] without the flush, so the next core's blocks land in the same
+/// `.blob` file.
+async fn replicate_unflushed(
     writer_store: &Corestore,
     reader_store: &Corestore,
     name: &str,
@@ -115,7 +130,6 @@ async fn replicate_readonly_core(
     assert_eq!(r.count_local(0, blocks.len() as u64), blocks.len() as u64);
     r.close();
     w.close();
-    reader_store.store().flush().expect("flush reader");
     key
 }
 
@@ -1383,4 +1397,112 @@ async fn clear_cache_deletes_rotated_info_logs_of_both_stores() {
     assert!(keep.exists(), "a file that only looks like a log stays");
 
     node.close().await.expect("close node");
+}
+
+fn blob_file_bytes(storage_dir: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(storage_dir.join("corestore").join("db")) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".blob"))
+        .filter_map(|e| e.metadata().ok())
+        .map(|m| m.len())
+        .sum()
+}
+
+fn blocks_sha256(blocks: &[Vec<u8>]) -> Vec<u8> {
+    let mut hasher = Sha256::new();
+    for block in blocks {
+        hasher.update(block);
+    }
+    hasher.finalize().to_vec()
+}
+
+// A Pixel 5a kept 213 MB of dead space in a 268 MB `.blob` file after Clear Cache: the file also held saved
+// media, and with kept media on the device the clear's compaction did not copy live blobs out. Routine
+// compaction here already copies out a file at least half dead, or all files once a quarter of all blob bytes
+// is dead, so the film shares a file it leaves under half dead, next to older kept media.
+#[tokio::test]
+async fn clear_cache_frees_dead_blob_space_in_a_file_that_also_holds_kept_media() {
+    let root = tempfile::tempdir().expect("root");
+    let storage = root.path().join("node");
+    let writer_dir = tempfile::tempdir().expect("writer dir");
+    let writer_store = Corestore::open(writer_dir.path()).expect("writer store");
+    let store = open_disk_store(&storage);
+
+    // Older kept media in its own wholly live `.blob` file. It keeps the dead share of all blob bytes under
+    // the engine's 25% garbage trigger, as a phone full of saved media does.
+    let kept_old: Vec<Vec<u8>> = (0..32u8).map(|i| payload_block(i + 100, BLOCK)).collect();
+    let kept_old_key = replicate_readonly_core(&writer_store, &store, "kept-old", &kept_old).await;
+    writer_store.store().flush().expect("flush writer");
+    // One flush: the cached film's blocks and a kept film's blocks share one `.blob` file, 3 of 7 MiB dead
+    // after the clear.
+    let cached: Vec<Vec<u8>> = (0..6u8).map(|i| payload_block(i + 40, BLOCK)).collect();
+    let kept_new: Vec<Vec<u8>> = (0..8u8).map(|i| payload_block(i + 200, BLOCK)).collect();
+    let cached_key = replicate_unflushed(&writer_store, &store, "cached-film", &cached).await;
+    let kept_new_key = replicate_unflushed(&writer_store, &store, "kept-new", &kept_new).await;
+    store.store().flush().expect("flush store");
+    writer_store.close().await;
+    store.close().await;
+    std::fs::write(
+        storage.join("cache-lru.json"),
+        json!({ hex_encode(&cached_key): 1_000_000u64 }).to_string(),
+    )
+    .expect("write cache-lru.json");
+    std::fs::write(
+        storage.join("kept-copies.json"),
+        json!([hex_encode(&kept_old_key), hex_encode(&kept_new_key)]).to_string(),
+    )
+    .expect("write kept-copies.json");
+    let kept_bytes = ((kept_old.len() + kept_new.len()) * BLOCK) as u64;
+    let dead_bytes = (cached.len() * BLOCK) as u64;
+    let before = blob_file_bytes(&storage);
+    assert!(
+        before >= kept_bytes + dead_bytes,
+        "all three films on disk ({before})"
+    );
+
+    let node = create_node(json!({
+        "storage": storage,
+        "bootstrap": ["127.0.0.1:9"],
+        "worklet": true,
+        "streamServer": false
+    }))
+    .await
+    .expect("create_node");
+    node.clear_cache(None, None).await.expect("clear_cache");
+    node.close().await.expect("close node");
+
+    let left = blob_file_bytes(&storage);
+    assert!(
+        left < kept_bytes + dead_bytes / 4,
+        "Clear Cache freed the dead blob space ({left} of {before} left)"
+    );
+
+    let store = open_disk_store(&storage);
+    for (key, blocks) in [(kept_old_key, &kept_old), (kept_new_key, &kept_new)] {
+        let session = store
+            .get(StoreGetOptions::key(key))
+            .await
+            .expect("open kept film");
+        assert_eq!(session.length(), blocks.len() as u64, "kept film length");
+        let mut read = Sha256::new();
+        for index in 0..session.length() {
+            let block = session
+                .get(index, GetOptions::default())
+                .await
+                .expect("read kept block")
+                .expect("kept block on disk");
+            read.update(&block);
+        }
+        session.close();
+        assert_eq!(
+            read.finalize().to_vec(),
+            blocks_sha256(blocks),
+            "kept film {} reads back whole",
+            hex_encode(&key)
+        );
+    }
+    store.close().await;
 }
