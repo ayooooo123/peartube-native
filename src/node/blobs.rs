@@ -167,6 +167,9 @@ pub enum BlobsError {
         id: String,
     },
     InvalidAnnounce,
+    /// An announce queued for its file's gate while this device freed the file (rule 3 in
+    /// `core.rs`, above `REMOVE_GATE_WAIT`).
+    FreedBeforeAnnounce,
     Sha256Mismatch {
         id: String,
         expected: String,
@@ -208,6 +211,9 @@ impl std::fmt::Display for BlobsError {
                 write!(f, "Cannot resume private {id} without its key")
             }
             Self::InvalidAnnounce => write!(f, "Invalid channel announce payload"),
+            Self::FreedBeforeAnnounce => {
+                write!(f, "Blob core was freed on this device before announcement")
+            }
             Self::Sha256Mismatch { id, expected, got } => {
                 write!(
                     f,
@@ -400,14 +406,18 @@ impl PinState {
     }
 }
 
-/// How the storage engine should compact. The engine maps this to RocksDB exactly as the JS
-/// describes: forced relocation (`exclusive`, blob GC policy 1, age cutoff 1.0) only for a full
-/// wipe with no local blobs left, non-exclusive SST compaction (policy 2, bottommost 0) otherwise.
+/// Only an explicit full clear may relocate live blocks out of partly dead files.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Compact {
     pub full: bool,
     pub streaming: bool,
     pub has_local_blobs: bool,
+}
+
+impl Compact {
+    pub fn relocate_blobs(self) -> bool {
+        self.full && !self.streaming
+    }
 }
 
 /// The channel the announce ops land in, as far as blobs are concerned.
@@ -437,6 +447,8 @@ pub trait ContentSwarm: Send + Sync {
     fn want(&self, key: [u8; 32], owned: bool, holds_all: bool);
     /// `leaveContent`: forget both the announcement and the lookup.
     fn leave(&self, key: [u8; 32]);
+    /// `stopAnnouncing`: blocks of the title were freed here; forget the announcement only.
+    fn stop_announcing(&self, key: [u8; 32]);
     fn down_bps(&self) -> f64;
     fn up_bps(&self) -> f64;
     fn inflight_range(&self) -> Option<(u32, u32)>;
@@ -694,8 +706,18 @@ struct Inner<C: ChannelView, S: ContentSwarm, H: BlobHost> {
     /// last connection. Only their `peartube/bulk-busy` claims count.
     source_peers: Mutex<HashSet<[u8; 32]>>,
     kept: Mutex<Vec<[u8; 32]>>,
+    /// `releasedOwned`: files this channel published that Remove all saved media freed here. A
+    /// released core stays writable and keeps its length; blocks a replay fetches again are cache,
+    /// and the file is this device's own again only once it is whole.
+    released: Mutex<HashSet<[u8; 32]>>,
     pins: Mutex<PinState>,
     hex_gates: Mutex<HashMap<[u8; 32], Weak<tokio::sync::Mutex<()>>>>,
+    /// Announces not in the channel yet, by file: waiting for the file's gate, or written but not
+    /// landed. Whoever holds that gate cannot see them, and Remove all saved media keeps a file
+    /// one of them plays from.
+    queued_announces: Arc<Mutex<HashMap<[u8; 32], usize>>>,
+    /// Times this device freed a file it published, by file, counted when the free ends.
+    owned_frees: Mutex<HashMap<[u8; 32], u64>>,
     clearing_hex: Mutex<HashSet<[u8; 32]>>,
     pending_keep: Mutex<HashSet<[u8; 32]>>,
     meters: Mutex<Vec<([u8; 32], Meter)>>,
@@ -789,8 +811,11 @@ where
             block_counts: Mutex::new(HashMap::new()),
             source_peers: Mutex::new(HashSet::new()),
             kept: Mutex::new(Vec::new()),
+            released: Mutex::new(HashSet::new()),
             pins: Mutex::new(PinState::default()),
             hex_gates: Mutex::new(HashMap::new()),
+            queued_announces: Arc::new(Mutex::new(HashMap::new())),
+            owned_frees: Mutex::new(HashMap::new()),
             clearing_hex: Mutex::new(HashSet::new()),
             pending_keep: Mutex::new(HashSet::new()),
             meters: Mutex::new(Vec::new()),
@@ -831,6 +856,7 @@ where
         }
         blobs.load_lru();
         blobs.load_kept();
+        blobs.load_released();
         blobs.load_pins();
         blobs.hydrate_owned().await?;
         let _ = blobs.hydrate_cached_lru().await;
@@ -863,6 +889,172 @@ where
 
     pub fn is_kept(&self, key: &[u8; 32]) -> bool {
         lock(&self.inner.kept).contains(key)
+    }
+
+    /// A file this channel published that this device can free: owned, and not a shared slot.
+    pub fn is_releasable(&self, key: &[u8; 32]) -> bool {
+        !self.inner.slot_set.contains(key) && lock(&self.inner.ledger).owned.contains_key(key)
+    }
+
+    fn is_released(&self, key: &[u8; 32]) -> bool {
+        lock(&self.inner.released).contains(key)
+    }
+
+    /// A writable core this device holds as its own: one it wrote and never released.
+    fn own_writable(&self, session: &Session, key: &[u8; 32]) -> bool {
+        session.writable() && !self.is_released(key)
+    }
+
+    /// A released core is owned again only when every block is back on this device.
+    fn owns_writable(&self, session: &Session, key: &[u8; 32]) -> bool {
+        let length = session.length();
+        if !session.writable() || length == 0 {
+            return false;
+        }
+        if !self.is_released(key) {
+            return true;
+        }
+        session.count_local(0, length) >= length && self.set_released(key, false).is_ok()
+    }
+
+    /// Persists the released set before memory changes: a failed write leaves both as they were.
+    fn set_released(&self, key: &[u8; 32], on: bool) -> std::io::Result<()> {
+        let mut released = lock(&self.inner.released);
+        if released.contains(key) == on {
+            return Ok(());
+        }
+        let mut next = released.clone();
+        if on {
+            next.insert(*key);
+        } else {
+            next.remove(key);
+        }
+        let mut list: Vec<String> = next.iter().map(|k| hex(k)).collect();
+        list.sort();
+        let payload = serde_json::to_vec(&list).map_err(std::io::Error::other)?;
+        write_private_atomic(&self.inner.storage.join("released-owned.json"), &payload)?;
+        *released = next;
+        Ok(())
+    }
+
+    fn load_released(&self) {
+        let path = self.inner.storage.join("released-owned.json");
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return;
+        };
+        let Ok(list) = serde_json::from_str::<Vec<String>>(&text) else {
+            return;
+        };
+        lock(&self.inner.released).extend(
+            list.iter()
+                .filter(|item| is_hex64(item))
+                .filter_map(|item| parse_hex32(item)),
+        );
+    }
+
+    /// `releaseOwned`: Remove all saved media frees this device's blocks of a file it published
+    /// and stops holding it here; it leaves the file's topic, so a play finds the peers that hold
+    /// it. The core keeps its length and key, so peers' copies still verify. Released is recorded
+    /// before the blocks go, so a crash between the two never makes an empty core owned.
+    /// The caller holds the file's gate (`blob_gate`).
+    pub async fn release_owned_locked(&self, key: &[u8; 32]) -> Result<u64, BlobsError> {
+        let byte_length = lock(&self.inner.ledger)
+            .owned
+            .get(key)
+            .map_or(0, |meta| meta.byte_length);
+        self.set_released(key, true)?;
+        self.drop_owned(key);
+        let session = self.open_key(*key, true).await?;
+        let cleared = self.free_blocks(&session, 0, session.length()).await;
+        *lock(&self.inner.owned_frees).entry(*key).or_insert(0) += 1;
+        session.close();
+        cleared?;
+        self.inner.host.update();
+        Ok(byte_length)
+    }
+
+    /// The gate of one blob core: every local write of a reference to it (an announce, an opened
+    /// watch link) and every decision that frees it runs under it.
+    pub async fn blob_gate(&self, key: [u8; 32]) -> tokio::sync::OwnedMutexGuard<()> {
+        self.hex_gate(key).lock_owned().await
+    }
+
+    /// The gate an announce of `key` takes: counted as queued for the file while it waits, so
+    /// the holder of the gate knows a reference it cannot see yet is coming. Refused when this
+    /// device freed the file while the announce waited.
+    pub async fn announce_gate(
+        &self,
+        key: [u8; 32],
+    ) -> Result<tokio::sync::OwnedMutexGuard<()>, BlobsError> {
+        let frees = self.owned_frees(&key);
+        let _queued = self.announce_pending(key);
+        let gate = self.blob_gate(key).await;
+        if self.owned_frees(&key) != frees {
+            return Err(BlobsError::FreedBeforeAnnounce);
+        }
+        Ok(gate)
+    }
+
+    fn owned_frees(&self, key: &[u8; 32]) -> u64 {
+        lock(&self.inner.owned_frees)
+            .get(key)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// Counts an announce of `key` as not in the channel yet until the guard drops: a write that
+    /// outlives its caller's wait (one this device is not admitted for yet) holds it until it
+    /// lands or fails.
+    pub fn announce_pending(&self, key: [u8; 32]) -> PendingAnnounce {
+        *lock(&self.inner.queued_announces).entry(key).or_insert(0) += 1;
+        PendingAnnounce {
+            queued: self.inner.queued_announces.clone(),
+            key,
+        }
+    }
+
+    /// Whether an announce of `key` is not in the channel yet (`announce_pending`).
+    pub fn announce_queued(&self, key: &[u8; 32]) -> bool {
+        lock(&self.inner.queued_announces).contains_key(key)
+    }
+
+    /// The one place blocks of a blob core are freed. Freed blocks mean this device no longer
+    /// holds the whole file, so it stops announcing it as a holder unless the file is its own (a
+    /// published slot's span). Remove, Clear Cache, eviction, slot GC, migration and replica
+    /// pruning all clear through here.
+    ///
+    /// The count every advertiser reads (catalog refresh, relay rotation, seed lists, the ledger)
+    /// is recounted here from what is left on disk. The session freed may be a short-lived one
+    /// while an open session of the same core still counts the freed blocks, and would offer the
+    /// file as whole here again.
+    pub async fn free_blocks(
+        &self,
+        session: &Session,
+        start: u64,
+        end: u64,
+    ) -> Result<(), CoreError> {
+        if end <= start {
+            return Ok(());
+        }
+        session.clear(start, end).await?;
+        let key = *session.key();
+        if !self.is_owned_blob(&key) {
+            self.inner.swarm.stop_announcing(key);
+        }
+        let counted = lock(&self.inner.block_counts).contains_key(&key);
+        if counted {
+            self.sync_block_counter(session).await;
+            let cached = lock(&self.inner.ledger).cached.contains_key(&key);
+            if cached {
+                self.record_cached(
+                    key,
+                    session.length(),
+                    session.byte_length(),
+                    self.local_blocks(&key),
+                );
+            }
+        }
+        Ok(())
     }
 
     pub fn is_pinned_key(&self, key: &str) -> bool {
@@ -1615,7 +1807,7 @@ where
             };
             let length = core.length();
             let byte_length = core.byte_length();
-            if !core.writable()
+            if !self.own_writable(&core, &key)
                 && length > 0
                 && byte_length > 0
                 && byte_length / length >= ORPHAN_MIN_AVG_BLOCK
@@ -1685,7 +1877,7 @@ where
                 stats.scoped += 1;
                 continue;
             }
-            if info.writable {
+            if info.writable && !self.is_released(&key) {
                 stats.authored += 1;
                 continue;
             }
@@ -2505,7 +2697,7 @@ where
                 Ok(session) => session,
                 Err(_) => continue,
             };
-            if session.writable() && session.length() > 0 {
+            if self.owns_writable(&session, &key) {
                 self.register_owned(
                     key,
                     OwnedMeta {
@@ -2536,7 +2728,7 @@ where
             return Ok(true);
         }
         let session = self.open_key(key, true).await?;
-        let owned = session.writable() && session.length() > 0;
+        let owned = self.owns_writable(&session, &key);
         if owned {
             self.register_owned(
                 key,
@@ -2950,7 +3142,8 @@ where
             .min(entry.blob.block_offset + entry.blob.block_length);
         if end > entry.blob.block_offset {
             let dp = slot.core().storage().data_pointer();
-            slot.clear(entry.blob.block_offset, end).await?;
+            self.free_blocks(&slot, entry.blob.block_offset, end)
+                .await?;
             self.gc_storage_ranges(&[(dp, entry.blob.block_offset, end)], false, false)
                 .await;
         }
@@ -2966,7 +3159,7 @@ where
         let Some(session) = self.open_core(key).filter(|s| !s.is_closed()) else {
             return 0;
         };
-        if self.is_owned_blob(key) || self.is_held(key) || session.writable() {
+        if self.is_owned_blob(key) || self.is_held(key) || self.own_writable(&session, key) {
             return 0;
         }
         let bs = 4096.max(
@@ -2995,7 +3188,7 @@ where
             let end = tail_guard.min(session.length());
             if start < end {
                 let blocks = session.count_local(start, end);
-                if blocks > 0 && session.clear(start, end).await.is_ok() {
+                if blocks > 0 && self.free_blocks(&session, start, end).await.is_ok() {
                     cleared += blocks;
                     cleared_ranges.push((data_pointer, start, end));
                 }
@@ -3023,7 +3216,7 @@ where
             let end = clear_to.min(start + max_blocks);
             let blocks = session.count_local(start, end);
             if blocks > 0 {
-                if session.clear(start, end).await.is_err() {
+                if self.free_blocks(&session, start, end).await.is_err() {
                     break;
                 }
                 behind_range = Some(match behind_range {
@@ -3041,7 +3234,6 @@ where
         if cleared == 0 {
             return 0;
         }
-        self.sync_block_counter(&session).await;
         self.record_cached(
             *key,
             session.length(),
@@ -3210,7 +3402,7 @@ where
     }
 
     async fn clear_open_core(&self, key: &[u8; 32], core: &Arc<Session>, is_slot: bool) -> u64 {
-        if core.writable() || self.is_owned_blob(key) || self.is_held(key) {
+        if self.own_writable(core, key) || self.is_owned_blob(key) || self.is_held(key) {
             return 0;
         }
         if core.length() == 0 {
@@ -3230,11 +3422,8 @@ where
                 .byte_length()
                 .min(scaled(blocks, core.length(), core.byte_length()));
             lock(&self.inner.clearing_hex).insert(*key);
-            let _ = core.clear(0, core.length()).await;
+            let _ = self.free_blocks(core, 0, core.length()).await;
             lock(&self.inner.clearing_hex).remove(key);
-            if is_slot {
-                self.sync_block_counter(core).await;
-            }
         }
         if let Some(counter) = lock(&self.inner.block_counts).get(key).cloned() {
             counter.blocks.store(0, Ordering::Relaxed);
@@ -3611,6 +3800,7 @@ where
         let all: Vec<[u8; 32]> = {
             let cores = lock(&self.inner.cores);
             let ledger = lock(&self.inner.ledger);
+            let released = lock(&self.inner.released);
             let mut seen = HashSet::new();
             let mut keys: Vec<[u8; 32]> = Vec::new();
             for &key in cores
@@ -3618,6 +3808,7 @@ where
                 .keys()
                 .chain(ledger.cached.keys())
                 .chain(ledger.last_used.keys())
+                .chain(released.iter())
             {
                 if seen.insert(key) {
                     keys.push(key);
@@ -3634,7 +3825,10 @@ where
         self.write_lru();
         // Always compact on full Clear Cache even when `cleared == 0`, so dead `.blob` files from
         // earlier evictions or tombstoned cores leave the disk immediately.
-        let reclaimed = self.gc_storage(true, false).await.reclaimed_bytes;
+        let reclaimed = self
+            .gc_storage(true, keep_blobs_hex.is_some())
+            .await
+            .reclaimed_bytes;
         self.inner.host.update();
         Ok(CacheCleared {
             cleared_bytes: cleared,
@@ -3723,7 +3917,7 @@ where
         };
         let mut cleared = 0u64;
         let mut reclaimed = 0u64;
-        if !core.is_closed() && !core.writable() {
+        if !core.is_closed() && !self.own_writable(&core, &blobs) {
             cleared = self.entry_cached_bytes(Some(&core), &entry).await;
             if cleared > 0 && entry.blob.block_length > 0 && core.length() > entry.blob.block_offset
             {
@@ -3733,12 +3927,9 @@ where
                     .length()
                     .min(entry.blob.block_offset + entry.blob.block_length);
                 lock(&self.inner.clearing_hex).insert(blobs);
-                let clear_res = core.clear(clear_start, clear_end).await;
+                let clear_res = self.free_blocks(&core, clear_start, clear_end).await;
                 lock(&self.inner.clearing_hex).remove(&blobs);
                 clear_res?;
-                if is_slot {
-                    self.sync_block_counter(&core).await;
-                }
                 let remaining = if core.length() > 0 {
                     core.count_local(0, core.length())
                 } else {
@@ -4439,8 +4630,8 @@ where
                 .length()
                 .min(group.blob.block_offset + group.blob.block_length);
             if clear_end > group.blob.block_offset {
-                slot.clear(group.blob.block_offset, clear_end).await?;
-                self.sync_block_counter(&slot).await;
+                self.free_blocks(&slot, group.blob.block_offset, clear_end)
+                    .await?;
             }
             migrated += 1;
             migrated_bytes += group.size;
@@ -5027,6 +5218,16 @@ pub(super) fn announce_from_op(op: &Value) -> Option<Announce> {
     serde_json::from_value(op.clone()).ok()
 }
 
+/// `hasWholeBlob`: every block of the blob is on this device. The one test of local versus
+/// remote for a read; a writable core says who wrote the file, not where its blocks are.
+pub fn has_whole_blob(core: &hypercore::Core, blob: &BlobId) -> bool {
+    blob.block_length > 0
+        && blob
+            .block_offset
+            .checked_add(blob.block_length)
+            .is_some_and(|end| end <= core.length() && core.has_range(blob.block_offset, end))
+}
+
 fn blob_id(blob: &Blob) -> BlobId {
     BlobId {
         block_offset: blob.block_offset,
@@ -5059,6 +5260,24 @@ fn watch_entry(entry: &Announce) -> crate::protocol::WatchEntry {
             byte_length: entry.blob.byte_length,
         }),
         synthetic: entry.extra.get("synthetic") == Some(&serde_json::Value::Bool(true)),
+    }
+}
+
+/// One announce of a file counted as not in the channel yet (`Blobs::announce_pending`).
+pub struct PendingAnnounce {
+    queued: Arc<Mutex<HashMap<[u8; 32], usize>>>,
+    key: [u8; 32],
+}
+
+impl Drop for PendingAnnounce {
+    fn drop(&mut self) {
+        let mut queued = lock(&self.queued);
+        let left = queued.get(&self.key).map_or(0, |n| n.saturating_sub(1));
+        if left == 0 {
+            queued.remove(&self.key);
+        } else {
+            queued.insert(self.key, left);
+        }
     }
 }
 

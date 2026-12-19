@@ -116,6 +116,11 @@ pub trait CatalogBlobs: Send + Sync {
         self.join_source_swarm(source);
     }
     fn register_blob_scope(&self, _blob: [u8; 32], _scope: &str) {}
+    /// `withBlobGate(hex)`: the file's gate (`Blobs::blob_gate`); `None` before blobs open.
+    fn blob_gate(
+        &self,
+        blob: [u8; 32],
+    ) -> Pin<Box<dyn Future<Output = Option<tokio::sync::OwnedMutexGuard<()>>> + Send + '_>>;
     fn stream_url(&self, entry: &Announce) -> String;
     fn warm<'a>(&'a self, entry: &'a Announce) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
 }
@@ -140,6 +145,18 @@ struct Raw {
 /// Opened watch links kept at once (`MAX_WATCHES`).
 const MAX_WATCHES: usize = 32;
 const LOCAL_ANNOUNCES_FILE: &str = "local-announces.json";
+
+/// How a scan of the primary view went (`Catalog::primary_scan`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrimaryScan {
+    /// Every entry the view holds as far as this device has it, and nothing landed since.
+    Complete,
+    /// The walk failed, at its read timeout for blocks nobody serves; the last complete scan
+    /// stands and may miss newer entries.
+    TimedOut,
+    /// The walk read a view that was not caught up, or that moved while it ran.
+    Partial,
+}
 
 /// `createCatalog(ctx)`.
 pub struct Catalog {
@@ -298,6 +315,27 @@ impl Catalog {
         };
         if let Some(path) = &self.local_announces_path {
             save_local_announces(path, &primary_key, &snapshot);
+        }
+    }
+
+    /// How a scan of the primary view went, for a decision that must see every entry: complete
+    /// only when the update before it finished, the walk ran to its end, and an update after it
+    /// finished with the view where the walk read it.
+    pub async fn primary_scan(&self) -> PrimaryScan {
+        if !self.channel.applied_in_time().await {
+            return PrimaryScan::Partial;
+        }
+        if self.refresh_primary(false).await.is_err() {
+            return PrimaryScan::TimedOut;
+        }
+        let head = lock(&self.primary).head;
+        if head.is_some()
+            && self.channel.applied_in_time().await
+            && self.channel.view().head() == head
+        {
+            PrimaryScan::Complete
+        } else {
+            PrimaryScan::Partial
         }
     }
 
@@ -957,6 +995,12 @@ impl Catalog {
                 };
                 let key = format!("watch/{}:{}", announce.blobs, announce.blob.block_offset);
                 let source = source_key.clone().unwrap_or_else(|| "direct".to_owned());
+                // The opened link references the file: it lands under the file's gate, so a
+                // removal deciding under it sees the link or frees the file before it.
+                let gate = self
+                    .blobs
+                    .blob_gate(parse_hex32(&announce.blobs).unwrap_or_default())
+                    .await;
                 // Newest last; an opened link that nothing plays any more leaves once 32 are held.
                 {
                     let mut ephemeral = lock(&self.ephemeral);
@@ -987,6 +1031,7 @@ impl Catalog {
                         }
                     }
                 }
+                drop(gate);
                 self.blobs.warm(&announce).await;
                 self.channel.changed();
                 let blob = parse_hex32(&announce.blobs).unwrap_or_default();

@@ -167,9 +167,35 @@ impl Storage {
 
     /// `coreStorage.compact(options)`: rewrite the SSTs and `.blob` files now, so bytes
     /// tombstoned by a cache clear leave the disk. Blocks; `relocate_blobs` is JS
-    /// `blobGarbageCollectionPolicy: 1` (a full wipe with no live blobs left), else policy 2.
+    /// `blobGarbageCollectionPolicy: 1` (explicit full clear), else policy 2.
     pub fn compact(&self, relocate_blobs: bool) {
-        let _ = self.store.store().compact(relocate_blobs);
+        if let Err(err) = self.store.store().compact(relocate_blobs) {
+            eprintln!("storage: compact failed: {err}");
+        }
+        if relocate_blobs {
+            for store in ["corestore", "account-store"] {
+                let dir = self.path.join(store).join("db");
+                if dir.is_symlink() || self.path.join(store).is_symlink() {
+                    continue;
+                }
+                if let Ok(entries) = std::fs::read_dir(dir) {
+                    for entry in entries.flatten() {
+                        let name = entry.file_name();
+                        if name
+                            .to_str()
+                            .and_then(|s| s.strip_prefix("LOG.old."))
+                            .is_some_and(|suffix| {
+                                !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())
+                            })
+                            && entry.file_type().is_ok_and(|kind| kind.is_file())
+                            && let Err(err) = std::fs::remove_file(entry.path())
+                        {
+                            eprintln!("storage: removing old info log failed: {err}");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Targeted range compaction for a single core's cleared half-open block span

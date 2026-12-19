@@ -370,6 +370,10 @@ where
             method,
             request(params, app, |app, request| app.clear_cache(request)),
         ),
+        "removeSavedMedia" => beside(
+            method,
+            request(params, app, |app, request| app.remove_saved_media(request)),
+        ),
         "pin" => beside(
             method,
             request(params, app, |app, request| app.pin(request)),

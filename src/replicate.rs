@@ -574,12 +574,17 @@ impl Replicator {
             for (s, e) in merged {
                 let gap_end = s.min(length);
                 if gap_end > cursor && core.count_local(cursor, gap_end) > 0 {
-                    cleared |= core.clear(cursor, gap_end).await.is_ok();
+                    cleared |= self
+                        .0
+                        .node
+                        .free_blocks(&core, cursor, gap_end)
+                        .await
+                        .is_ok();
                 }
                 cursor = cursor.max(e);
             }
             if cursor < length && core.count_local(cursor, length) > 0 {
-                cleared |= core.clear(cursor, length).await.is_ok();
+                cleared |= self.0.node.free_blocks(&core, cursor, length).await.is_ok();
             }
             if cleared {
                 cleared_any = true;

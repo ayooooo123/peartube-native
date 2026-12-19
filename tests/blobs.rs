@@ -86,6 +86,7 @@ impl ContentSwarm for TestSwarm {
     fn leave(&self, key: [u8; 32]) {
         lock(&self.0.left).push(key);
     }
+    fn stop_announcing(&self, _key: [u8; 32]) {}
     fn down_bps(&self) -> f64 {
         0.0
     }
@@ -1691,6 +1692,12 @@ async fn clear_cache_wipes_cached_cores_but_keeps_owned_ones() {
         !h.host.compactions().is_empty(),
         "a clear asks the engine to compact"
     );
+    assert!(h.host.compactions().last().expect("clear").relocate_blobs());
+    h.blobs
+        .clear_cache(None, Some(owned_key))
+        .await
+        .expect("cast");
+    assert!(!h.host.compactions().last().expect("cast").relocate_blobs());
     // The ledger forgets the cleared core and keeps reporting the owned one.
     assert_eq!(h.blobs.owned(&owned_key).map(|m| m.length), Some(1));
 }
