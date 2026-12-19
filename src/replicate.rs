@@ -480,20 +480,34 @@ impl Replicator {
         let mut next: Option<Window> = None;
         let mut lookup = None;
         let mut progress_at = Instant::now();
+        let mut interrupted = None;
         while let Some(mut window_now) = cur.take() {
             if !self.running() {
                 return Outcome::Closed;
             }
             loop {
-                if window_now.task.is_finished() {
-                    break;
-                }
-                tokio::time::sleep(POLL).await;
+                let failed = if window_now.task.is_finished() {
+                    if matches!((&mut window_now.task).await, Ok(true)) {
+                        break;
+                    }
+                    true
+                } else {
+                    tokio::time::sleep(POLL).await;
+                    false
+                };
                 if !self.running() {
                     return Outcome::Closed;
                 }
-                if self.viewers_busy() {
-                    // Drop the windows at once so no requests sit queued at the seeder, then resume here.
+                if failed || core.is_closed() || self.viewers_busy() {
+                    // Retry an evicted range, not the next one. Repeated failure without
+                    // progress ends this pass rather than spinning or blaming a peer.
+                    if failed || core.is_closed() {
+                        let position = (window_now.start, slice.held(core));
+                        if interrupted == Some(position) {
+                            return Outcome::Closed;
+                        }
+                        interrupted = Some(position);
+                    }
                     let resume = window_now.start;
                     drop(next.take());
                     drop(window_now);
@@ -547,6 +561,8 @@ impl Replicator {
                 last = have;
                 progress_at = Instant::now();
             }
+            // Settle the old window before the next one can wait for its slot.
+            drop(window_now);
             cur = match (next.take(), planned.take()) {
                 (Some(open), _) => Some(open),
                 (None, Some(due)) => match self.open_planned(core, &slice.blobs, due).await {
