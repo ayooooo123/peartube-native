@@ -111,6 +111,11 @@ the controller leaves that session's join and re-attaches to the TV on the link 
 Recovery keeps the dropped session's attempt. If Play or Stop has already replaced it, the
 controller skips the old TV's status request. The app can still request that status during
 warm-up, but the newer Play wins on both sides.
+If lookup or preparation fails before replacing the old TV, the surviving session can
+reconnect again. A Stop or another Play during that reconnect prevents stale status commands.
+During either Stop, losing the link releases the old stream without reconnecting. A TV that
+refuses a control Stop on a live link stays connected and can recover again (app #919
+`728cd90af`). Native warm returns no error; the test cancels the request during warm instead.
 App #919 `155523e95` (2026-12-19): `tests/cast_peer_release.rs` delays both kinds of Stop
 reply until the next film is warming or playing. A refusal or a successful reply leaves the
 new film alone. For a live relay the test reads the film bytes through the replacement URL.

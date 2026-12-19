@@ -203,11 +203,51 @@ impl Drop for ReceiverLink {
 struct Active {
     /// Distinguishes two sessions of the same receiver in the event and close callbacks.
     serial: u64,
+    /// A failed Play can leave this session in charge. A pending Stop cannot.
+    recovery: u64,
+    pending_stops: usize,
     receiver_id: String,
     receiver_name: String,
     pair_token: String,
     state: CastState,
     link: ReceiverLink,
+}
+
+/// If Play exits before replacing the current TV, give that TV recovery rights
+/// under the new generation. Never roll the counter back: older opens stay stale.
+struct PlayReservation<'a> {
+    inner: &'a Inner,
+    mine: u64,
+}
+
+impl Drop for PlayReservation<'_> {
+    fn drop(&mut self) {
+        let mut active = lock(&self.inner.active);
+        if self.mine == self.inner.attempt.load(Ordering::Acquire)
+            && let Some(session) = active.as_mut()
+        {
+            session.recovery = self.mine;
+        }
+    }
+}
+
+/// A refused or cancelled control Stop leaves the live TV usable. If its link
+/// closed, on_close owns cleanup even when the pending call wakes first.
+struct PendingStop<'a> {
+    inner: &'a Inner,
+    serial: u64,
+}
+
+impl Drop for PendingStop<'_> {
+    fn drop(&mut self) {
+        let mut active = lock(&self.inner.active);
+        if let Some(session) = active.as_mut()
+            && session.serial == self.serial
+            && !session.link.control.is_closed()
+        {
+            session.pending_stops -= 1;
+        }
+    }
 }
 
 impl Active {
@@ -423,9 +463,12 @@ impl Inner {
     }
 
     /// Reserve the Play before any wait. Route changes and claim use the same lock.
-    fn begin_play(&self) -> u64 {
+    fn begin_play(&self) -> PlayReservation<'_> {
         let _active = lock(&self.active);
-        self.attempt.fetch_add(1, Ordering::AcqRel) + 1
+        PlayReservation {
+            inner: self,
+            mine: self.attempt.fetch_add(1, Ordering::AcqRel) + 1,
+        }
     }
 
     fn retire(&self) -> Option<Active> {
@@ -480,7 +523,12 @@ impl Inner {
             let taken = {
                 let mut active = lock(&close_inner.active);
                 match active.as_ref() {
-                    Some(session) if session.serial == serial => active.take(),
+                    Some(session) if session.serial == serial => {
+                        if session.pending_stops != 0 {
+                            close_inner.stream_relay.clear();
+                        }
+                        active.take()
+                    }
                     _ => None,
                 }
             };
@@ -488,9 +536,10 @@ impl Inner {
                 return;
             };
             // Its join goes before the re-attach joins the peer under an owner of its own.
+            let recovery = (session.pending_stops == 0).then_some(session.recovery);
             drop(session);
             close_inner.emit_change();
-            if !close_inner.closing.load(Ordering::Acquire) {
+            if let Some(attempt) = recovery {
                 // The channel closes with its connection, and a LAN link can replace a DHT link
                 // under a session. Take the remote back on the link that is left; if the TV is
                 // gone, the session ends.
@@ -499,7 +548,7 @@ impl Inner {
                     &receiver_for_attach,
                     json!({ "action": "status" }),
                     Duration::from_secs(10),
-                    SessionStart::Recover(mine),
+                    SessionStart::Recover(attempt),
                 ));
             }
         });
@@ -547,6 +596,8 @@ impl Inner {
         };
         Ok(Active {
             serial,
+            recovery: mine,
+            pending_stops: 0,
             receiver_id: receiver_id.to_owned(),
             receiver_name,
             pair_token: target.token.clone(),
@@ -756,7 +807,8 @@ impl Inner {
     }
 
     async fn cast_play(self: &Arc<Self>, params: &Value) -> Result<Value, CastError> {
-        let mine = self.begin_play();
+        let reservation = self.begin_play();
+        let mine = reservation.mine;
         self.still_current(mine)?;
         let Some(node) = self.node() else {
             return Err(cast_error("P2P node is not started"));
@@ -885,9 +937,13 @@ impl Inner {
     async fn cast_control(self: &Arc<Self>, cmd: &Value) -> Result<Value, CastError> {
         let stop = cmd.get("action").and_then(Value::as_str) == Some("stop");
         let (control, pair_token, serial) = {
-            let active = lock(&self.active);
+            let mut active = lock(&self.active);
             if stop {
-                self.attempt.fetch_add(1, Ordering::AcqRel);
+                let mine = self.attempt.fetch_add(1, Ordering::AcqRel) + 1;
+                if let Some(session) = active.as_mut() {
+                    session.recovery = mine;
+                    session.pending_stops += 1;
+                }
             }
             let Some(session) = active.as_ref() else {
                 return Err(cast_error("No active cast session"));
@@ -897,6 +953,14 @@ impl Inner {
                 session.pair_token.clone(),
                 session.serial,
             )
+        };
+        let _pending_stop = if stop {
+            Some(PendingStop {
+                inner: self,
+                serial,
+            })
+        } else {
+            None
         };
         let Body::CastState(reply) = control
             .call(2, command_to_wire(cmd, pair_token).into(), DEFAULT_TIMEOUT)
