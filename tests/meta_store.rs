@@ -14,6 +14,7 @@ use peartube_native::meta_wire::{
 use peartube_native::node::Node;
 use peartube_native::node::api::{PutMeta, SearchOptions, SourceSpec};
 use peartube_native::node::core::{NodeSource, create_node};
+use peartube_native::node::meta::MetaStore;
 use peartube_native::node::meta_helpers::ArtDiskCache;
 use protomux::{ChannelOptions, Mux};
 use serde_json::{Value, json};
@@ -148,6 +149,15 @@ async fn remote_accepts_alpha(mux: &Mux, disc: [u8; 32], wait: Duration) -> bool
     accepted
 }
 
+// get_card can answer from the peer mesh before the writer's batch has replicated.
+// Only the subscribed view can establish readiness for dedup, snapshots and provenance.
+async fn has_replicated_card(meta: &MetaStore, id: &str) -> bool {
+    meta.list_cards(Some(id), 1)
+        .await
+        .first()
+        .is_some_and(|entry| entry.card.id == id)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn multi_writer_dedup_snapshot_search_and_sparse_follower() {
     let testnet = LocalTestnet::start().await;
@@ -244,7 +254,7 @@ async fn multi_writer_dedup_snapshot_search_and_sparse_follower() {
                 .list_sources()
                 .into_iter()
                 .find(|s| s.key == channel.key)?;
-            let has_card = writer2.meta().get_card("imdb:tt0133093").await.is_some();
+            let has_card = has_replicated_card(writer2.meta(), "imdb:tt0133093").await;
             (info.writable && has_card).then_some(())
         },
     )
@@ -281,7 +291,11 @@ async fn multi_writer_dedup_snapshot_search_and_sparse_follower() {
     until(
         Duration::from_secs(30),
         "owner sees writer2 card",
-        || async { owner.meta().get_card("imdb:tt0816692").await.map(|_| ()) },
+        || async {
+            has_replicated_card(owner.meta(), "imdb:tt0816692")
+                .await
+                .then_some(())
+        },
     )
     .await;
     owner
@@ -313,6 +327,9 @@ async fn multi_writer_dedup_snapshot_search_and_sparse_follower() {
         .await
         .expect("follower add_source");
     let f_card = until(Duration::from_secs(30), "follower gets card", || async {
+        if !has_replicated_card(follower.meta(), "imdb:tt0816692").await {
+            return None;
+        }
         follower.meta().get_card("imdb:tt0816692").await
     })
     .await;

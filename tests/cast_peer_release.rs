@@ -160,6 +160,8 @@ struct Tv {
     stopped: AtomicBool,
     /// The connection number of each command the TV got.
     commands: Mutex<Vec<u64>>,
+    loads: Mutex<Vec<String>>,
+    warm_gate: Option<tokio::sync::Notify>,
     served: Mutex<Vec<(Mux, ServeHandle)>>,
     cast: OnceLock<Weak<CastController>>,
 }
@@ -199,7 +201,7 @@ impl Tv {
     /// the sender before it answers.
     fn answers(self: &Arc<Self>, n: u64) -> RequestHandler {
         let tv = self.clone();
-        Arc::new(move |op, _, _| {
+        Arc::new(move |op, body, _| {
             let tv = tv.clone();
             Box::pin(async move {
                 let idle: Body = state_to_wire(&state::idle(0)).into();
@@ -209,6 +211,9 @@ impl Tv {
                 }
                 if op == 2 {
                     tv.commands.lock().expect("commands").push(n);
+                    if let Body::CastCommand(command) = body {
+                        tv.loads.lock().expect("loads").push(command.magnet_url);
+                    }
                 }
                 let faulty = if n == tv.faulted { tv.fault } else { None };
                 match (faulty, tv.controller()) {
@@ -373,6 +378,9 @@ impl CastPeer for FakeNode {
     fn warm(&self, _raw: &Value) -> BoxFuture<'_, ()> {
         Box::pin(async {
             self.tv.at(Point::Warm, self.tv.faulted).await;
+            if let Some(gate) = &self.tv.warm_gate {
+                gate.notified().await;
+            }
         })
     }
     fn close(&self) -> BoxFuture<'_, ()> {
@@ -402,7 +410,7 @@ async fn setup(dir: &tempfile::TempDir, tv: Tv) -> (Arc<FakeNode>, Arc<CastContr
         CastController::start(ControllerOptions {
             storage: dir.path().to_path_buf(),
             get_node: Arc::new(move || Some(get.clone() as Arc<dyn CastPeer>)),
-            get_lan_host: Arc::new(|| None),
+            get_lan_host: Arc::new(|| Some("192.168.1.25".into())),
             mdns: false,
             on_change: None,
         })
@@ -423,6 +431,8 @@ fn tv(site: Site, fault: Option<Fault>, stop_at: Option<Point>) -> Tv {
         faulted: site.faulted(),
         stopped: AtomicBool::new(false),
         commands: Mutex::new(Vec::new()),
+        loads: Mutex::new(Vec::new()),
+        warm_gate: None,
         served: Mutex::new(Vec::new()),
         cast: OnceLock::new(),
     }
@@ -500,6 +510,70 @@ async fn a_cast_channel_that_never_becomes_a_session_leaves_its_peer() {
         failed.len(),
         failed.join("\n")
     );
+}
+
+#[tokio::test]
+async fn stale_warm_cannot_revoke_a_newer_relay() {
+    use peartube_native::external::http_client::{HttpFetchOptions, RequestBody, http_fetch_bytes};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    for stop in [true, false] {
+        let dir = tempfile::tempdir().expect("storage");
+        let mut receiver = tv(Site::Cast, None, None);
+        receiver.warm_gate = Some(tokio::sync::Notify::new());
+        let (node, cast) = setup(&dir, receiver).await;
+        let film = json!({"receiverId":"tv","key":"film-key"});
+        let mut older = Box::pin(cast.cast_play(&film));
+        // Lookup and search return synchronously. The first pending poll is warm.
+        assert!(futures_util::poll!(&mut older).is_pending());
+        if stop {
+            cast.cast_stop(false).await.expect("stop");
+        }
+        let source = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("source");
+        let url = format!("http://{}/film", source.local_addr().expect("address"));
+        cast.cast_play(&json!({"receiverId":"tv","streamUrl":url}))
+            .await
+            .expect("new play");
+        let relay =
+            node.tv.loads.lock().expect("loads")[0].replacen("192.168.1.25", "127.0.0.1", 1);
+        node.tv.warm_gate.as_ref().expect("gate").notify_one();
+        let stale = older.await;
+        let server = tokio::spawn(async move {
+            let (mut client, _) = source.accept().await.expect("accept");
+            let mut request = [0; 4096];
+            assert!(client.read(&mut request).await.expect("request") > 0);
+            client
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfilm")
+                .await
+                .expect("response");
+        });
+        let reply = http_fetch_bytes(
+            &relay,
+            HttpFetchOptions {
+                method: hyper::Method::GET,
+                headers: Vec::new(),
+                body: RequestBody::None,
+                timeout_ms: 5000,
+                max_bytes: 1024,
+                allow_private: true,
+                allow_lan: false,
+            },
+        )
+        .await
+        .expect("fetch through relay");
+        server.abort();
+        assert_eq!(
+            reply.status, 200,
+            "stale warm revoked the newer relay (stop={stop})"
+        );
+        assert_eq!(reply.body, b"film");
+        assert!(stale.is_err());
+        assert_eq!(node.tv.commands.lock().expect("commands").as_slice(), &[1]);
+        assert!(!cast.status()["session"].is_null());
+        cast.close().await;
+    }
 }
 
 /// Runs one stop row; returns what is wrong with it, if anything.

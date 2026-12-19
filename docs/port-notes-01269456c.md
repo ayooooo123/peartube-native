@@ -420,3 +420,5 @@ start, the fallback folder when the drive is offline: it names no other folder.
   that counts only a path that is not found as missing, so an IO error keeps the note (`4764b3918`,
   `src/providers/soulseek.js`), and a stop during any wait of a cast open that keeps the TV from getting a command
   (`1bec41660`, `src/cast.js`). The port has both. `check.mjs` at `1bec41660`: 15 of 15 match.
+- 2026-12-19: App `9bb058abb` (`src/cast.js`, `src/cast-relay.js`): a stop cancels a queued open before
+  playback starts, and cleanup of an older open leaves the replacement relay running. See `port-notes-cast.md`.

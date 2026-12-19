@@ -1,6 +1,7 @@
 //! Thread-owned runtime and host-facing transport.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::Poll;
 use std::{
     fmt,
@@ -98,12 +99,12 @@ fn forward_lifecycle(ingress: tokio_mpsc::UnboundedSender<Ingress>) -> impl Fn(L
 }
 
 enum Command {
-    /// One framed request or event line from the host.
-    Line(String),
+    Malformed,
     AppCall {
         method: String,
         params: Value,
-        reply: oneshot::Sender<Result<Value, String>>,
+        reply: Answer,
+        intent: Option<CastIntent>,
     },
     HostEvent(Value),
     /// The linger and the suspension thread's number for this suspend.
@@ -113,6 +114,62 @@ enum Command {
     /// Answered when the loop reaches it: every earlier command is done.
     Barrier(mpsc::SyncSender<()>),
     Shutdown,
+}
+
+/// LAN setup runs inside the app loop. Record replacements at ingress, where Stop can
+/// still arrive while that loop is waiting, and check before polling the controller call.
+#[derive(Clone)]
+pub(crate) struct CastIntent {
+    latest: Arc<AtomicU64>,
+    mine: u64,
+}
+
+tokio::task_local! {
+    pub(crate) static CAST_INTENT: CastIntent;
+}
+
+pub(crate) fn cast_replaced() -> bool {
+    CAST_INTENT
+        .try_with(|intent| intent.latest.load(Ordering::Acquire) != intent.mine)
+        .unwrap_or(false)
+}
+
+fn app_call(latest: &Arc<AtomicU64>, method: String, params: Value, reply: Answer) -> Command {
+    let intent = match method.as_str() {
+        "castPlay" | "castAttach" => Some(CastIntent {
+            latest: latest.clone(),
+            mine: if method == "castPlay" {
+                latest.fetch_add(1, Ordering::AcqRel) + 1
+            } else {
+                latest.load(Ordering::Acquire)
+            },
+        }),
+        "castStop" | "castControl" if method == "castStop" || params["action"] == "stop" => {
+            latest.fetch_add(1, Ordering::AcqRel);
+            None
+        }
+        _ => None,
+    };
+    Command::AppCall {
+        method,
+        params,
+        reply,
+        intent,
+    }
+}
+
+fn after_lan(intent: Option<CastIntent>, reply: Reply) -> Reply {
+    match (intent, reply) {
+        (Some(intent), Reply::Pending(call)) => {
+            Reply::Pending(Box::pin(CAST_INTENT.scope(intent, async move {
+                if cast_replaced() {
+                    return Err("A newer cast or stop replaced this one".into());
+                }
+                call.await
+            })))
+        }
+        (_, reply) => reply,
+    }
 }
 
 /// Who a reply goes to: a line's id, or an HRPC call's waiter.
@@ -379,8 +436,10 @@ impl Backend {
                         App::new(factory, clock.clone(), lan, api, cast, events, changes, parker);
                     app.set_stream_server(stream_server);
                     let answer_sink = Arc::clone(&sink);
+                    let latest = Arc::new(AtomicU64::new(0));
                     tokio::spawn(frontdoor(
                         ingress_rx,
+                        latest.clone(),
                         loop_commands.clone(),
                         app.diagnostics_reporter(),
                         app.node_closer(),
@@ -390,6 +449,7 @@ impl Backend {
                     let reporter = app.diagnostics_reporter();
                     let app_call = Arc::new(move |method: String, params: Value| {
                         let tx = call_tx.clone();
+                        let latest = latest.clone();
                         let reporter = reporter.clone();
                         Box::pin(async move {
                             // Never queued behind the loop: it answers while a call hangs there.
@@ -397,11 +457,7 @@ impl Backend {
                                 return Ok(reporter.report().await);
                             }
                             let (reply_tx, reply_rx) = oneshot::channel();
-                            tx.send(Command::AppCall {
-                                method,
-                                params,
-                                reply: reply_tx,
-                            })
+                            tx.send(app_call(&latest, method, params, Answer::Call(reply_tx)))
                             .map_err(|_| "backend is shut down".to_owned())?;
                             reply_rx
                                 .await
@@ -447,22 +503,10 @@ impl Backend {
                         tokio::select! {
                             command = incoming.recv() => match command {
                                 None => break,
-                                Some(Command::Line(line)) => {
-                                    let request = lifecycle::input(&mut app, &line).await;
-                                    if let Some((id, reply)) = request
-                                        && let Some((to, res)) = answer_or_start(&mut writes, &ended, Answer::Line(id), reply).await
-                                    {
-                                        // A call asks for its `update` before its reply.
-                                        if changed(&mut change_rx) {
-                                            app.changed();
-                                        }
-                                        drain_bytes_events(&mut event_rx, &emit, &sink);
-                                        to.send(res, line_out);
-                                    }
-                                }
-                                Some(Command::AppCall { method, params, reply }) => {
+                                Some(Command::Malformed) => app.fatal("Malformed message from app"),
+                                Some(Command::AppCall { method, params, reply, intent }) => {
                                     let res = lifecycle::begin(&mut app, &method, params).await;
-                                    if let Some((to, res)) = answer_or_start(&mut writes, &ended, Answer::Call(reply), res).await {
+                                    if let Some((to, res)) = answer_or_start(&mut writes, &ended, reply, after_lan(intent, res)).await {
                                         // A call asks for its `update` before its reply.
                                         if changed(&mut change_rx) {
                                             app.changed();
@@ -578,6 +622,7 @@ impl Backend {
                     let answer_sink = Arc::clone(&sink);
                     tokio::spawn(frontdoor(
                         ingress_rx,
+                        Arc::new(AtomicU64::new(0)),
                         commands,
                         app.diagnostics_reporter(),
                         app.node_closer(),
@@ -601,22 +646,10 @@ impl Backend {
                         tokio::select! {
                             command = incoming.recv() => match command {
                                 None => break,
-                                Some(Command::Line(line)) => {
-                                    let request = lifecycle::input(&mut app, &line).await;
-                                    if let Some((id, reply)) = request
-                                        && let Some((to, res)) = answer_or_start(&mut writes, &ended, Answer::Line(id), reply).await
-                                    {
-                                        // A call asks for its `update` before its reply.
-                                        if changed(&mut change_rx) {
-                                            app.changed();
-                                        }
-                                        write_events(&mut event_rx, &write);
-                                        to.send(res, write);
-                                    }
-                                }
-                                Some(Command::AppCall { method, params, reply }) => {
+                                Some(Command::Malformed) => app.fatal("Malformed message from app"),
+                                Some(Command::AppCall { method, params, reply, intent }) => {
                                     let res = lifecycle::begin(&mut app, &method, params).await;
-                                    if let Some((to, res)) = answer_or_start(&mut writes, &ended, Answer::Call(reply), res).await {
+                                    if let Some((to, res)) = answer_or_start(&mut writes, &ended, reply, after_lan(intent, res)).await {
                                         // A call asks for its `update` before its reply.
                                         if changed(&mut change_rx) {
                                             app.changed();
@@ -774,6 +807,7 @@ fn adapters<L>(
 /// waits for it, finishes.
 async fn frontdoor<N, A>(
     mut ingress: tokio_mpsc::UnboundedReceiver<Ingress>,
+    latest: Arc<AtomicU64>,
     to_loop: tokio_mpsc::UnboundedSender<Command>,
     reporter: DiagnosticsReporter<N, A>,
     closer: NodeCloser<N, A>,
@@ -814,13 +848,28 @@ async fn frontdoor<N, A>(
         };
         framing.push(&bytes, |line| lines.push(line.to_owned()));
         for line in lines.drain(..) {
-            if let Some(id) = lifecycle::diagnostics_request(&line) {
-                let reporter = reporter.clone();
-                let answer = answer.clone();
-                tokio::spawn(async move {
-                    answer(crate::ipc::response(id, Ok(reporter.report().await)));
-                });
-            } else if to_loop.send(Command::Line(line)).is_err() {
+            use crate::ipc::Incoming;
+            let command = match crate::ipc::decode(&line) {
+                Incoming::Malformed => Command::Malformed,
+                Incoming::Event(event) => Command::HostEvent(event),
+                Incoming::Request { id, method, params } => {
+                    if method == "diagnostics" {
+                        let reporter = reporter.clone();
+                        let answer = answer.clone();
+                        tokio::spawn(async move {
+                            answer(crate::ipc::response(id, Ok(reporter.report().await)));
+                        });
+                        continue;
+                    }
+                    app_call(
+                        &latest,
+                        lifecycle::method_name(&method),
+                        params,
+                        Answer::Line(id),
+                    )
+                }
+            };
+            if to_loop.send(command).is_err() {
                 return;
             }
         }
