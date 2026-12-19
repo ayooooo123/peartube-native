@@ -49,8 +49,8 @@ fn metahub(kind: &str, size: &str) -> ArtLookup {
 fn extra_status(
     url: Arc<Mutex<Option<String>>>,
     network: Arc<crate::node::network::Network>,
-) -> Arc<dyn Fn() -> Value + Send + Sync> {
-    Arc::new(move || {
+) -> Arc<dyn Fn(bool) -> Value + Send + Sync> {
+    Arc::new(move |_owner| {
         let url = url
             .lock()
             .unwrap_or_else(|error| error.into_inner())

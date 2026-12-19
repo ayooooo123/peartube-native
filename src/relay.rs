@@ -66,8 +66,19 @@ struct Open {
     /// The files global search may offer.
     media_check: Arc<crate::media_check::MediaCheck>,
     /// Background auto-mirror metadata task, aborted in `close_locked`.
-    auto_mirror: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    auto_mirror: AutoMirror,
 }
+
+/// The auto-mirror's task: one run at a time, and a trigger during a run asks for one more after
+/// it (`autoMirror.trigger`).
+#[derive(Default)]
+struct AutoMirrorSlot {
+    handle: Option<tokio::task::JoinHandle<()>>,
+    running: bool,
+    again: bool,
+}
+
+type AutoMirror = Arc<Mutex<AutoMirrorSlot>>;
 
 /// `p2p-replicate` and the traffic gate whose `peersBusy` it waits on.
 struct Replication {
@@ -281,17 +292,17 @@ impl Relay {
                 extra_status: Some({
                     let (extra, guard, meta_channel) =
                         (extra.clone(), guard.clone(), meta_channel.clone());
-                    Arc::new(move || {
+                    Arc::new(move |owner| {
                         let mut status = extra.lock().unwrap_or_else(|e| e.into_inner()).clone();
                         status["privateGuard"] = guard
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .as_ref()
                             .map_or(Value::Null, |(_, guard)| guard_status(guard));
-                        status["metaChannel"] = meta_channel
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .clone();
+                        status["metaChannel"] = meta_channel_view(
+                            &meta_channel.lock().unwrap_or_else(|e| e.into_inner()),
+                            owner,
+                        );
                         status
                     })
                 }),
@@ -376,12 +387,16 @@ impl Relay {
                 on_meta_sources_changed: Some({
                     let storage = storage.clone();
                     let settings = settings.clone();
+                    let meta_channel = meta_channel.clone();
+                    let weak = weak.clone();
                     Arc::new(move |list| {
                         let storage = storage.clone();
                         let settings = settings.clone();
+                        let meta_channel = meta_channel.clone();
+                        let weak = weak.clone();
                         Box::pin(async move {
-                            // Unfollowing the relay's own channel pauses its mirroring and following
-                            // it again resumes it; the saved key is never forgotten.
+                            // Unfollowing the relay's own channel pauses it and following it again
+                            // resumes it at once; the saved key is never forgotten.
                             if let Some(mut saved) =
                                 crate::node::meta_helpers::load_meta_channel(&storage)
                             {
@@ -395,6 +410,17 @@ impl Relay {
                                             "meta-channel pause update failed",
                                             json!({ "error": error }),
                                         );
+                                    }
+                                    *meta_channel.lock().unwrap_or_else(|e| e.into_inner()) =
+                                        if followed {
+                                            Value::Null
+                                        } else {
+                                            json!({ "key": saved.key, "state": "paused", "error": "" })
+                                        };
+                                    if let Some(inner) = followed.then(|| weak.upgrade()).flatten()
+                                    {
+                                        // Its own task: the open lock may be held by the caller.
+                                        tokio::spawn(Relay(inner).retrigger_auto_mirror());
                                     }
                                 }
                             }
@@ -706,7 +732,7 @@ impl Relay {
             "shareMagnetIndex": self.0.external.capabilities().p2p_magnet_index
                 && !js_truthy(&cfg("privateRouting")),
             "relayThrough": list("relayThrough"),
-            "metaSources": cfg("metaSources"),
+            "metaSources": node_meta_sources(&self.0.storage, strings(&cfg("metaSources"))),
             "p2pOnlyMetadata": p2p_only_meta,
             "seedFullMetadata": js_truthy(&cfg("seedFullMetadata")),
             // A relay's job: announce the complete copies it caches, not only what it published.
@@ -784,11 +810,6 @@ impl Relay {
             "privateRouting": node.private_routing(),
         });
         self.0.api.set_node(node.clone());
-        if let Some(saved_local) = crate::node::meta_helpers::load_meta_channel(&self.0.storage)
-            && !saved_local.paused
-        {
-            let _ = node.meta().add_source(&saved_local.key, None).await;
-        }
         let sources = node.list_sources().await;
         if self.running().is_ok()
             && let Err(error) = self.sync_directory(&node, &sources).await
@@ -999,8 +1020,7 @@ impl Relay {
                 relay_sync.sync_sources_with_account(&node_sync).await;
             }
         });
-        let auto_mirror: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>> =
-            Arc::new(Mutex::new(None));
+        let auto_mirror = AutoMirror::default();
         self.trigger_auto_mirror_metadata(&node, &auto_mirror).await;
         *open = Some(Open {
             node,
@@ -1091,8 +1111,12 @@ impl Relay {
         else {
             return;
         };
-        if let Some(handle) = auto_mirror.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            handle.abort();
+        {
+            let mut slot = auto_mirror.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(handle) = slot.handle.take() {
+                handle.abort();
+            }
+            slot.running = false;
         }
         if !stopped_host.is_some_and(|host| Arc::ptr_eq(host, &mirror)) {
             mirror.close().await;
@@ -1621,14 +1645,15 @@ impl Relay {
         &self,
         node: &Arc<CoreNode>,
         changed: &[String],
-        auto_mirror: &Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
+        auto_mirror: &AutoMirror,
     ) {
         let has = |keys: &[&str]| changed.iter().any(|key| keys.contains(&key.as_str()));
         if has(&["metaSources"]) {
             let meta = node.meta();
-            let want: std::collections::HashSet<String> = strings(&self.cfg("metaSources").await)
-                .into_iter()
-                .collect();
+            let want: std::collections::HashSet<String> =
+                node_meta_sources(&self.0.storage, strings(&self.cfg("metaSources").await))
+                    .into_iter()
+                    .collect();
             for src in meta.list_sources() {
                 if !want.contains(&src.key) && !src.writable {
                     let _ = meta.remove_source(&src.key).await;
@@ -1654,50 +1679,87 @@ impl Relay {
         }
     }
 
-    async fn trigger_auto_mirror_metadata(
-        &self,
-        node: &Arc<CoreNode>,
-        slot: &Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
-    ) {
+    /// Opens the relay's own metadata channel and, when the auto-mirror is on, mirrors into it.
+    /// A trigger during a run runs once more after it.
+    async fn trigger_auto_mirror_metadata(&self, node: &Arc<CoreNode>, slot: &AutoMirror) {
         if self.running().is_err() {
             return;
         }
-        if !js_truthy(&self.cfg("autoMirrorMetadata").await)
-            || js_truthy(&self.cfg("privateRouting").await)
-            || js_truthy(&self.cfg("p2pOnlyMetadata").await)
-        {
-            return;
-        }
-        let cinemeta_url = text(&self.cfg("cinemetaUrl").await);
-        let allow_private = matches!(
-            self.0
-                .env
-                .get("PEARTUBE_ALLOW_PRIVATE_URLS")
-                .map(String::as_str),
-            Some("1" | "true")
-        );
         let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.as_ref().is_some_and(|handle| !handle.is_finished()) {
+        if guard.running {
+            guard.again = true;
             return;
         }
-        let relay = self.clone();
-        let node = node.clone();
-        *guard = Some(tokio::spawn(async move {
-            if let Err(error) =
-                run_auto_mirror_metadata(&relay, &node, cinemeta_url, allow_private).await
-            {
-                log("auto-mirror metadata failed", json!({ "error": error }));
+        guard.running = true;
+        let (relay, node, task_slot) = (self.clone(), node.clone(), slot.clone());
+        guard.handle = Some(tokio::spawn(async move {
+            loop {
+                if let Err(error) = run_auto_mirror_metadata(&relay, &node).await {
+                    log("auto-mirror metadata failed", json!({ "error": error }));
+                }
+                let mut slot = task_slot.lock().unwrap_or_else(|e| e.into_inner());
+                if !slot.again || relay.running().is_err() {
+                    slot.running = false;
+                    slot.again = false;
+                    break;
+                }
+                slot.again = false;
             }
         }));
     }
+
+    /// Following the relay's own channel again: starts it and its mirroring on the open node.
+    async fn retrigger_auto_mirror(self) {
+        let current = self
+            .0
+            .open
+            .lock()
+            .await
+            .as_ref()
+            .map(|open| (open.node.clone(), open.auto_mirror.clone()));
+        if let Some((node, slot)) = current {
+            self.trigger_auto_mirror_metadata(&node, &slot).await;
+        }
+    }
 }
 
-async fn run_auto_mirror_metadata(
-    relay: &Relay,
-    node: &Arc<CoreNode>,
-    cinemeta_url: String,
-    allow_private: bool,
-) -> Result<(), String> {
+/// `nodeMetaSources`: the followed metadata sources the node opens itself, every one but the
+/// relay's own channel, which opens only through `run_auto_mirror_metadata`. A channel whose
+/// corestore is gone is then reported as lost instead of stopping the open.
+fn node_meta_sources(storage: &Path, keys: Vec<String>) -> Vec<String> {
+    let own = crate::node::meta_helpers::load_meta_channel(storage).map(|saved| saved.key);
+    keys.into_iter()
+        .filter(|key| own.as_ref() != Some(key))
+        .collect()
+}
+
+/// `autoMirror.status({ owner })`: the public sees the state and a fixed code; the key, the saved
+/// file's path and the open error are the owner's.
+fn meta_channel_view(status: &Value, owner: bool) -> Value {
+    if owner || status.is_null() {
+        return status.clone();
+    }
+    let state = status.get("state").cloned().unwrap_or(Value::Null);
+    match state.as_str() {
+        Some("lost") => json!({ "state": state, "code": "meta_channel_lost" }),
+        Some("paused") => json!({ "state": state, "code": "meta_channel_paused" }),
+        _ => json!({ "state": state }),
+    }
+}
+
+async fn run_auto_mirror_metadata(relay: &Relay, node: &Arc<CoreNode>) -> Result<(), String> {
+    let mirroring = js_truthy(&relay.cfg("autoMirrorMetadata").await)
+        && !js_truthy(&relay.cfg("privateRouting").await)
+        && !js_truthy(&relay.cfg("p2pOnlyMetadata").await);
+    let cinemeta_url = text(&relay.cfg("cinemetaUrl").await);
+    let allow_private = matches!(
+        relay
+            .0
+            .env
+            .get("PEARTUBE_ALLOW_PRIVATE_URLS")
+            .map(String::as_str),
+        Some("1" | "true")
+    );
     let meta = node.meta().clone();
     // A channel is founded only on first setup, when none is saved; the operator asks for a new one
     // by deleting the saved record. A saved channel that is lost (its corestore gone) or paused is
@@ -1732,6 +1794,7 @@ async fn run_auto_mirror_metadata(
             }
             saved.key
         }
+        None if !mirroring => return Ok(()),
         None => {
             let ch = meta.create_channel(Some("Local Relay")).await?;
             let persisted = crate::node::meta_helpers::PersistedMetaChannel {
@@ -1745,7 +1808,8 @@ async fn run_auto_mirror_metadata(
         }
     };
     set_status(&meta_key, "ok", "");
-    if relay.running().is_err()
+    if !mirroring
+        || relay.running().is_err()
         || !relay
             .0
             .api

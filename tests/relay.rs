@@ -113,75 +113,207 @@ async fn a_relay_founds_its_channel_and_keeps_it_across_restarts() {
     again.shutdown().await;
 }
 
-/// The relay founds its own metadata channel only on first setup. A saved channel that cannot be
-/// written here (its corestore is gone) is reported as lost and never replaced, since subscribers
-/// follow its key; one the operator unfollowed stays paused.
+/// `GET /v1/status`'s `metaChannel`, with the owner's bearer token or as the public.
+fn meta_status(addr: SocketAddr, token: Option<&str>) -> Value {
+    let mut stream = TcpStream::connect(addr).expect("api listens");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(40)))
+        .unwrap();
+    let auth = token.map_or(String::new(), |t| format!("Authorization: Bearer {t}\r\n"));
+    write!(
+        stream,
+        "GET /v1/status HTTP/1.1\r\nHost: {addr}\r\n{auth}Connection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).expect("a response");
+    let (_, body) = raw.split_once("\r\n\r\n").expect("headers end");
+    serde_json::from_str::<Value>(body).expect("JSON body")["metaChannel"].clone()
+}
+
+/// Polls the owner's `metaChannel` until `done` holds, up to a minute.
+async fn wait_meta(addr: SocketAddr, done: impl Fn(&Value) -> bool) -> Value {
+    let mut status = Value::Null;
+    for _ in 0..600 {
+        status = tokio::task::spawn_blocking(move || meta_status(addr, Some(TOKEN)))
+            .await
+            .unwrap();
+        if done(&status) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    status
+}
+
+const TOKEN: &str = "owner-token";
+
+#[derive(Clone, Copy)]
+enum Saved {
+    /// Nothing saved: first setup.
+    Nothing,
+    /// A channel founded by an earlier start of the same relay.
+    Founded,
+    /// A saved key whose corestore is gone: it opens read-only.
+    Lost,
+    /// A saved key the operator unfollowed.
+    Paused,
+}
+
+/// The relay's own metadata channel over its lifecycle. It is founded only on first setup; a saved
+/// one opens through the one recovery path whatever list names it, so one that cannot be written
+/// here is reported as lost (and never replaced, since subscribers follow its key) instead of
+/// stopping startup; unfollowing pauses it and following it again resumes it at once.
 #[tokio::test(flavor = "multi_thread")]
-async fn the_auto_mirror_founds_a_metadata_channel_only_on_first_setup() {
+async fn the_relays_own_metadata_channel_over_its_lifecycle() {
     let lost = "ab".repeat(32);
+    // (name, saved, auto-mirror, saved key also in metaSources, unfollow then re-follow, state)
     let cases = [
-        ("first setup", None, "ok"),
+        ("first setup", Saved::Nothing, true, false, false, "ok"),
+        ("saved and ok", Saved::Founded, true, false, false, "ok"),
         (
-            "saved channel without its corestore",
-            Some(json!({ "key": lost })),
+            "saved, opened at startup from metaSources",
+            Saved::Lost,
+            false,
+            true,
+            false,
             "lost",
         ),
         (
-            "unfollowed saved channel",
-            Some(json!({ "key": lost, "paused": true })),
-            "paused",
+            "saved and read-only",
+            Saved::Lost,
+            true,
+            false,
+            false,
+            "lost",
         ),
+        ("unfollowed", Saved::Paused, true, false, false, "paused"),
+        ("followed again", Saved::Founded, true, false, true, "ok"),
     ];
-    for (name, saved, want) in cases {
+    for (name, saved, mirror, in_sources, refollow, want) in cases {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("meta-channel.json");
-        if let Some(saved) = &saved {
-            std::fs::write(&file, saved.to_string()).unwrap();
-        }
         let mut env = env(dir.path());
-        env.insert("PEARTUBE_AUTO_MIRROR_METADATA".into(), "1".into());
         env.insert("PEARTUBE_CINEMETA_URL".into(), "http://127.0.0.1:9".into());
-        let relay = Relay::listen(env).await.expect("relay listens");
-        relay.start().await.expect("node opens");
-        let addr = relay.addresses()[0];
-        let mut status = Value::Null;
-        for _ in 0..600 {
-            status = tokio::task::spawn_blocking(move || get_json(addr, "/v1/status"))
-                .await
-                .unwrap()["metaChannel"]
-                .clone();
-            if !status.is_null() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+        env.insert("PEARTUBE_API_TOKEN".into(), TOKEN.into());
+        if mirror {
+            env.insert("PEARTUBE_AUTO_MIRROR_METADATA".into(), "1".into());
         }
+        if in_sources {
+            env.insert("PEARTUBE_META_SOURCES".into(), lost.clone());
+        }
+        match saved {
+            Saved::Nothing => {}
+            Saved::Founded => {
+                let mut first = env.clone();
+                first.insert("PEARTUBE_AUTO_MIRROR_METADATA".into(), "1".into());
+                let relay = Relay::listen(first).await.expect("relay listens");
+                relay.start().await.expect("node opens");
+                let founded = wait_meta(relay.addresses()[0], |s| !s.is_null()).await;
+                relay.shutdown().await;
+                assert_eq!(founded["state"], "ok", "{name}: founded first");
+            }
+            Saved::Lost => std::fs::write(&file, json!({ "key": lost }).to_string()).unwrap(),
+            Saved::Paused => {
+                std::fs::write(&file, json!({ "key": lost, "paused": true }).to_string()).unwrap()
+            }
+        }
+        let before = std::fs::read_to_string(&file).ok();
+        let relay = Relay::listen(env).await.expect("relay listens");
+        relay
+            .start()
+            .await
+            .unwrap_or_else(|error| panic!("{name}: startup goes on: {error}"));
+        let addr = relay.addresses()[0];
+        let mut status = wait_meta(addr, |s| !s.is_null()).await;
+        if refollow {
+            let key = status["key"].as_str().unwrap_or_default().to_owned();
+            let path = format!("/v1/meta/sources/{key}");
+            tokio::task::spawn_blocking(move || {
+                try_request_json_as(addr, "DELETE", &path, "", TOKEN)
+            })
+            .await
+            .unwrap();
+            let paused = wait_meta(addr, |s| s["state"] == "paused").await;
+            assert_eq!(paused["state"], "paused", "{name}: unfollowing pauses");
+            let body = json!({ "key": key }).to_string();
+            tokio::task::spawn_blocking(move || {
+                try_request_json_as(addr, "POST", "/v1/meta/sources", &body, TOKEN)
+            })
+            .await
+            .unwrap();
+            status = wait_meta(addr, |s| s["state"] == "ok").await;
+        }
+        let public = tokio::task::spawn_blocking(move || meta_status(addr, None))
+            .await
+            .unwrap();
         relay.shutdown().await;
         assert_eq!(status["state"], want, "{name}: {status}");
-        let on_disk: Value =
-            serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
-        match &saved {
-            Some(saved) => {
-                assert_eq!(
-                    &on_disk, saved,
-                    "{name}: the saved channel is kept as it was"
-                );
-                assert_eq!(status["key"], lost.as_str(), "{name}");
+        let after = std::fs::read_to_string(&file).ok();
+        let on_disk: Value = serde_json::from_str(after.as_deref().unwrap_or("null")).unwrap();
+        assert_eq!(
+            on_disk["key"], status["key"],
+            "{name}: the saved key is the channel"
+        );
+        match saved {
+            Saved::Nothing => assert!(before.is_none(), "{name}: founded only now"),
+            Saved::Founded if refollow => {
+                let before: Value = serde_json::from_str(before.as_deref().unwrap()).unwrap();
+                assert_eq!(on_disk["key"], before["key"], "{name}: the key is kept");
             }
-            None => assert_eq!(
-                on_disk["key"], status["key"],
-                "{name}: the founded channel is saved"
-            ),
+            _ => assert_eq!(after, before, "{name}: the saved channel is kept as it was"),
         }
         if want == "lost" {
             let error = status["error"].as_str().unwrap_or_default();
             assert!(
                 error.contains("not writable here") && error.contains(&file.display().to_string()),
-                "{name}: {error}"
+                "{name}: the owner sees why: {error}"
             );
         } else {
             assert_eq!(status["error"], "", "{name}");
         }
+        let code = match want {
+            "lost" => json!({ "state": "lost", "code": "meta_channel_lost" }),
+            "paused" => json!({ "state": "paused", "code": "meta_channel_paused" }),
+            _ => json!({ "state": want }),
+        };
+        assert_eq!(
+            public, code,
+            "{name}: the public sees no key, path or error"
+        );
     }
+}
+
+/// One request with the owner's bearer token; its status and parsed body.
+fn try_request_json_as(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    body: &str,
+    token: &str,
+) -> (u16, Value) {
+    let mut stream = TcpStream::connect(addr).expect("api listens");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(40)))
+        .unwrap();
+    write!(
+        stream,
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).expect("a response");
+    let (head, body) = raw.split_once("\r\n\r\n").expect("headers end");
+    let status = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse().ok())
+        .expect("status");
+    let answer = serde_json::from_str(body).unwrap_or(Value::Null);
+    assert_eq!(status, 200, "{method} {path}: {answer}");
+    (status, answer)
 }
 
 /// A live setting applies in place and the request returns: applying reads the settings the

@@ -1067,7 +1067,7 @@ fn full_options(token: Option<&str>) -> Options {
     options.poster = Some(poster());
     options.backdrop = Some(backdrop());
     options.extra_status = Some(Arc::new(
-        || json!({ "lan": null, "apiUrl": "http://relay.local:8174" }),
+        |_owner| json!({ "lan": null, "apiUrl": "http://relay.local:8174" }),
     ));
     options.acquirer = Some(Arc::new(FakeAcquirer { known_only: false }));
     options.mirror = Some(Arc::new(FakeMirror {

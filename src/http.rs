@@ -371,7 +371,9 @@ pub struct Options {
     /// `state.fallbackStatus`: the status answered with before a node exists.
     pub fallback_status: Option<Value>,
     /// `state.extraStatus`: fields merged over the node status (`lan`, `apiUrl`, `lanStats`).
-    pub extra_status: Option<Arc<dyn Fn() -> Value + Send + Sync>>,
+    /// The argument is whether the request is the owner's (`isOwner`): owner-only details go
+    /// only to the owner.
+    pub extra_status: Option<Arc<dyn Fn(bool) -> Value + Send + Sync>>,
     /// `state.fallbackJobs`: jobs answered with when no acquirer is attached.
     pub fallback_jobs: Option<Arc<dyn Fn() -> Value + Send + Sync>>,
     /// `state.settings`: the relay settings the `/v1/settings` routes read and write, shared
@@ -1386,7 +1388,7 @@ impl<N: Node> Api<N> {
                 None => object(self.options.fallback_status.clone().unwrap_or(Value::Null)),
             };
             if let Some(extra) = &self.options.extra_status {
-                for (key, value) in object(extra()) {
+                for (key, value) in object(extra(self.is_owner(req))) {
                     status.insert(key, value);
                 }
             }
