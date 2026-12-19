@@ -62,6 +62,27 @@ fn availability(entry: &Entry, health: &EntryHealth) -> Availability {
     }
 }
 
+/// A shared slot's contribution to status uses the core's average block size.
+#[derive(Clone, Copy, Default)]
+pub struct EntryUsage {
+    pub bytes: u64,
+    pub blocks: u64,
+    pub length: u64,
+    pub byte_length: u64,
+}
+
+impl EntryUsage {
+    fn contribution(self, covered: &mut u64) -> u64 {
+        if self.length == 0 {
+            return self.bytes;
+        }
+        let estimate = |n| super::blobs::scaled(n, self.length, self.byte_length);
+        let before = estimate(*covered);
+        *covered += self.blocks;
+        estimate(*covered) - before
+    }
+}
+
 /// What the catalog asks of the blob store.
 pub trait CatalogBlobs: Send + Sync {
     fn owned(&self, blob: &[u8; 32]) -> bool;
@@ -106,6 +127,18 @@ pub trait CatalogBlobs: Send + Sync {
         entry: &'a Announce,
     ) -> Pin<Box<dyn Future<Output = u64> + Send + 'a>>;
     fn resolve_video_key(&self, source: &str, entry: &Announce) -> bool;
+    fn entry_usage<'a>(
+        &'a self,
+        blob: &'a [u8; 32],
+        entry: &'a Announce,
+    ) -> Pin<Box<dyn Future<Output = EntryUsage> + Send + 'a>> {
+        Box::pin(async move {
+            EntryUsage {
+                bytes: self.entry_cached_bytes(blob, entry).await,
+                ..Default::default()
+            }
+        })
+    }
     /// `offerCopy`: a complete cached copy a relay may announce when a slot is free.
     fn offer_copy(&self, blob: &[u8; 32]);
     /// `ctx.net.dht`: private routing reaches only followed channels.
@@ -652,6 +685,15 @@ impl Catalog {
         let mut files: Vec<(Entry, Announce)> = Vec::new();
         let mut positions: HashMap<String, usize> = HashMap::new();
         let mut copies: Vec<(String, Vec<super::blobs::CopyMember>)> = Vec::new();
+        // Per title (id/sha256), the bytes held here of each copy: core and offset, bytes.
+        let mut held_copies: HashMap<usize, HashMap<_, EntryUsage>> = HashMap::new();
+        let range = |a: &Announce| {
+            (
+                parse_hex32(&a.blobs).unwrap_or_default(),
+                a.blob.block_offset,
+                a.blob.block_length,
+            )
+        };
         for item in raw {
             let Some(announce) = announce_from(&item.entry) else {
                 continue;
@@ -660,11 +702,15 @@ impl Catalog {
             let locked = private_entry && !self.blobs.resolve_video_key(&item.source, &announce);
             let blob = parse_hex32(&announce.blobs).unwrap_or_default();
             let owned = self.blobs.owned(&blob);
-            let cached = if owned {
-                announce.size
+            let usage = if owned {
+                EntryUsage {
+                    bytes: announce.size,
+                    ..Default::default()
+                }
             } else {
-                self.blobs.entry_cached_bytes(&blob, &announce).await
+                self.blobs.entry_usage(&blob, &announce).await
             };
+            let cached = usage.bytes;
             if !owned && announce.size > 0 && cached > 0 && cached >= announce.size {
                 self.blobs.offer_copy(&blob);
             }
@@ -686,6 +732,8 @@ impl Catalog {
                 local,
                 pinned: Some(pinned),
                 cached_bytes: cached,
+                copy_bytes: 0,
+                listed_bytes: None,
                 private_entry,
                 epoch: announce.epoch.unwrap_or(0),
                 locked,
@@ -704,6 +752,16 @@ impl Catalog {
                 availability: None,
             };
             let dedupe = format!("{}/{}", entry.id, entry.sha256);
+            // Every copy of a title held here is the title's: after a failover the node holds
+            // bytes of both copies, and the listing keeps one of them.
+            if cached > 0 {
+                let index = positions.get(&dedupe).copied().unwrap_or(files.len());
+                let held = held_copies.entry(index).or_default();
+                let existing = held.entry(range(&announce)).or_default();
+                if existing.bytes < cached {
+                    *existing = usage;
+                }
+            }
             if !private_entry && announce.epoch.unwrap_or(0) == 0 && is_hex64(&announce.sha256) {
                 let ck = format!("{}:{}", announce.sha256, announce.size);
                 let member = super::blobs::CopyMember {
@@ -738,6 +796,30 @@ impl Catalog {
         for (_, group) in copies {
             if group.len() > 1 {
                 self.blobs.set_alternates(group);
+            }
+        }
+        let mut counted = HashSet::new();
+        let mut covered = HashMap::new();
+        for (index, (entry, announce)) in files.iter_mut().enumerate() {
+            let Some(group) = held_copies.get(&index) else {
+                continue;
+            };
+            let own = range(announce);
+            let mut listed = 0;
+            for (&copy, &usage) in group {
+                if copy != own {
+                    entry.copy_bytes += usage.bytes;
+                }
+                if counted.insert(copy) {
+                    listed += if usage.length == 0 || (copy.1 == 0 && copy.2 == usage.length) {
+                        usage.bytes
+                    } else {
+                        usage.contribution(covered.entry(copy.0).or_default())
+                    };
+                }
+            }
+            if listed != entry.cached_bytes.min(entry.size) + entry.copy_bytes {
+                entry.listed_bytes = Some(listed);
             }
         }
         files
@@ -1006,6 +1088,8 @@ impl Catalog {
                     local: self.blobs.owned(&blob),
                     pinned: Some(pinned),
                     cached_bytes: cached,
+                    copy_bytes: 0,
+                    listed_bytes: None,
                     private_entry: false,
                     epoch: 0,
                     locked: false,
@@ -1239,6 +1323,30 @@ fn load_primary_projection(local_db: &LocalDb, expected_channel: &str) -> Option
 #[cfg(test)]
 mod tests {
     use super::{announce_from, is_streamable_announce};
+
+    #[test]
+    fn shared_slot_contributions_round_like_status() {
+        let byte_length = 1450 * 1024 + 18;
+        for (first, second, expected) in [
+            (7, 0, 1039373),
+            (0, 3, 445445),
+            (4, 1, 742409),
+            (7, 3, 1484818),
+        ] {
+            let mut covered = 0;
+            let mut total = 0;
+            for (blocks, bytes) in [(first, 400 * 1024 + 11), (second, 1050 * 1024 + 7)] {
+                total += super::EntryUsage {
+                    bytes,
+                    blocks,
+                    length: 10,
+                    byte_length,
+                }
+                .contribution(&mut covered);
+            }
+            assert_eq!(total, expected);
+        }
+    }
     use crate::protocol::decode_op;
     use serde_json::json;
 

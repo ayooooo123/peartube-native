@@ -339,6 +339,8 @@ fn movie(stream: &str) -> Entry {
         local: false,
         pinned: None,
         cached_bytes: 0,
+        copy_bytes: 0,
+        listed_bytes: None,
         private_entry: false,
         epoch: 0,
         locked: false,

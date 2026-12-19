@@ -125,6 +125,9 @@ pub struct PublishedSource {
     pub kind: String,
     pub title: String,
 }
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Blob {
@@ -173,6 +176,13 @@ pub struct Entry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pinned: Option<bool>,
     pub cached_bytes: u64,
+    /// Bytes held here of the other copies of this title's file (same id and sha256, another
+    /// core) that the listing folds into this entry: after a failover the node holds both.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub copy_bytes: u64,
+    /// Contribution to library storage when another title already counts a shared range.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listed_bytes: Option<u64>,
     #[serde(rename = "private")]
     pub private_entry: bool,
     pub epoch: u64,
