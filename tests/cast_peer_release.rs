@@ -151,6 +151,13 @@ impl PeerConnection for MemConn {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Disconnect {
+    WithReply,
+    OnClaim,
+    AfterClaim,
+}
+
 /// The TV and the sender's controller as one row drives them. The `faulted`-th connection
 /// (1-based) meets `fault`, and a stop comes at `stop_at` on it.
 struct Tv {
@@ -169,6 +176,8 @@ struct Tv {
     load_gate: Option<tokio::sync::Notify>,
     loaded: tokio::sync::Notify,
     refuse_stop: bool,
+    disconnect: Option<Disconnect>,
+    receiver: Option<Arc<peartube_native::cast::Receiver>>,
     served: Mutex<Vec<(Mux, ServeHandle)>>,
     cast: OnceLock<Weak<CastController>>,
 }
@@ -208,7 +217,7 @@ impl Tv {
     /// the sender before it answers.
     fn answers(self: &Arc<Self>, n: u64) -> RequestHandler {
         let tv = self.clone();
-        Arc::new(move |op, body, _| {
+        Arc::new(move |op, body, control| {
             let tv = tv.clone();
             Box::pin(async move {
                 let idle: Body = state_to_wire(&state::idle(0)).into();
@@ -225,7 +234,34 @@ impl Tv {
                 }
                 if op == 2 {
                     tv.commands.lock().expect("commands").push(n);
+                    if n == 1 && tv.disconnect == Some(Disconnect::WithReply) {
+                        // The handler answers inline. Batch its answer and the close so
+                        // the reader sees both before the command waiter can resume.
+                        control.mux().cork();
+                        tokio::spawn(async move {
+                            control.close();
+                            control.mux().uncork();
+                        });
+                    }
                     if let Body::CastCommand(command) = body {
+                        if let Some(receiver) = &tv.receiver {
+                            let request =
+                                peartube_native::cast::control::command_from_wire(command);
+                            let state = receiver
+                                .command(&request)
+                                .await
+                                .map_err(|err| err.message)?;
+                            if n == 1 && request["action"] == "load" {
+                                tv.loaded.notify_one();
+                                tokio::time::timeout(
+                                    Duration::from_secs(5),
+                                    tv.load_gate.as_ref().expect("gate").notified(),
+                                )
+                                .await
+                                .expect("Load reply was not released");
+                            }
+                            return Ok(state_to_wire(&state).into());
+                        }
                         if command.action == "stop" {
                             tv.stop_requested.notify_one();
                             tokio::time::timeout(Duration::from_secs(5), tv.stop_gate.notified())
@@ -453,13 +489,26 @@ async fn setup(dir: &tempfile::TempDir, tv: Tv) -> (Arc<FakeNode>, Arc<CastContr
         silent: Mutex::new(Vec::new()),
     });
     let get = node.clone();
+    let observer = Arc::downgrade(&node);
     let cast = Arc::new(
         CastController::start(ControllerOptions {
             storage: dir.path().to_path_buf(),
             get_node: Arc::new(move || Some(get.clone() as Arc<dyn CastPeer>)),
             get_lan_host: Arc::new(|| Some("192.168.1.25".into())),
             mdns: false,
-            on_change: None,
+            on_change: Some(Arc::new(move || {
+                if let Some(node) = observer.upgrade()
+                    && node.tv.disconnect == Some(Disconnect::OnClaim)
+                    && node.dials() == 1
+                    && node
+                        .tv
+                        .controller()
+                        .is_some_and(|cast| !cast.status()["session"].is_null())
+                {
+                    let first = node.conns.lock().expect("conns")[0].clone();
+                    first.close();
+                }
+            })),
         })
         .await
         .expect("controller starts"),
@@ -487,6 +536,8 @@ fn tv(site: Site, fault: Option<Fault>, stop_at: Option<Point>) -> Tv {
         load_gate: None,
         loaded: tokio::sync::Notify::new(),
         refuse_stop: false,
+        disconnect: None,
+        receiver: None,
         served: Mutex::new(Vec::new()),
         cast: OnceLock::new(),
     }
@@ -762,6 +813,164 @@ async fn failed_lookup_preserves_recovery_until_stop_or_new_play() {
         assert_eq!(node.joined(), usize::from(interrupt != "stop"));
         cast.close().await;
     }
+}
+
+#[tokio::test]
+async fn stop_reaches_the_playing_tv_before_its_load_reply() {
+    use peartube_native::cast::{Receiver, ReceiverOptions};
+    for method in ["stop", "control", "detach", "close"] {
+        let dir = tempfile::tempdir().expect("storage");
+        let receiver_dir = tempfile::tempdir().expect("receiver storage");
+        let (peer, _remote) = setup(&receiver_dir, tv(Site::Cast, None, None)).await;
+        let receiver = Arc::new(
+            Receiver::start(ReceiverOptions {
+                storage: receiver_dir.path().to_owned(),
+                peer: Some(peer),
+                port: 0,
+                ..Default::default()
+            })
+            .await
+            .expect("receiver"),
+        );
+        let mut tv = tv(Site::Cast, None, None);
+        tv.receiver = Some(receiver.clone());
+        tv.load_gate = Some(tokio::sync::Notify::new());
+        let (node, cast) = setup(&dir, tv).await;
+        let sender = cast.clone();
+        let first = tokio::spawn(async move {
+            sender
+                .cast_play(&json!({"receiverId":"tv","streamUrl":"https://media.example/A"}))
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(3), node.tv.loaded.notified())
+            .await
+            .expect("TV accepted A");
+        assert_eq!(receiver.state()["playing"], true);
+        match method {
+            "control" => {
+                cast.cast_control(&json!({"action":"stop"}))
+                    .await
+                    .expect("control Stop");
+            }
+            "close" => cast.close().await,
+            _ => {
+                cast.cast_stop(method == "stop").await.expect("Stop");
+            }
+        }
+        assert_eq!(
+            receiver.state()["playing"],
+            matches!(method, "detach" | "close"),
+            "{method}: TV playback before Load reply"
+        );
+        assert!(cast.status()["session"].is_null());
+        if method != "close" {
+            tokio::time::timeout(
+                Duration::from_secs(3),
+                cast.cast_play(&json!({"receiverId":"tv","streamUrl":"https://media.example/B"})),
+            )
+            .await
+            .expect("B must not wait for A")
+            .expect("play B");
+        }
+        node.tv.load_gate.as_ref().expect("gate").notify_one();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(3), first)
+                .await
+                .expect("A settled")
+                .expect("task")
+                .is_err()
+        );
+        assert_eq!(receiver.state()["playing"], true);
+        assert_eq!(node.joined(), usize::from(method != "close"));
+        cast.close().await;
+        receiver.close().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn accepted_load_disconnect_at_claim_recovers_without_replay() {
+    for timing in [
+        Disconnect::WithReply,
+        Disconnect::OnClaim,
+        Disconnect::AfterClaim,
+    ] {
+        for interrupt in ["none", "play", "stop"] {
+            disconnect_at_claim(timing, interrupt).await;
+        }
+    }
+}
+
+async fn disconnect_at_claim(timing: Disconnect, interrupt: &str) {
+    let dir = tempfile::tempdir().expect("storage");
+    let mut receiver = tv(Site::Cast, None, None);
+    receiver.disconnect = Some(timing);
+    receiver.recovery_gate = Some(tokio::sync::Notify::new());
+    let (node, cast) = setup(&dir, receiver).await;
+    let sender = cast.clone();
+    let peer = node.clone();
+    let playing = tokio::spawn(async move { run(Site::Cast, &peer, &sender).await });
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    if timing == Disconnect::AfterClaim {
+        let first = node.conns.lock().expect("conns")[0].clone();
+        first.close();
+    }
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    assert!(
+        cast.status()["session"].is_null(),
+        "{timing:?}: dead session retained"
+    );
+    assert_eq!(node.dials(), 2, "{timing:?}: no recovery");
+    assert_eq!(node.joined(), 1, "only recovery owns the peer");
+    match interrupt {
+        "play" => {
+            cast.cast_play(&json!({"receiverId":"second","streamUrl":"https://media.example/B"}))
+                .await
+                .expect("replacement");
+        }
+        "stop" => {
+            cast.cast_stop(false).await.expect("stop");
+        }
+        _ => {}
+    }
+    node.tv.recovery_gate.as_ref().expect("gate").notify_one();
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    let result = playing.await.expect("play task");
+    assert_eq!(
+        result.is_ok(),
+        timing != Disconnect::WithReply || interrupt == "none"
+    );
+    let expected = match interrupt {
+        "play" => json!("second"),
+        "stop" => Value::Null,
+        _ => json!("tv"),
+    };
+    assert_eq!(cast.status()["session"]["receiverId"], expected);
+    if interrupt != "stop" {
+        cast.cast_control(&json!({"action":"pause"}))
+            .await
+            .expect("live remote");
+    }
+    let expected_commands: &[u64] = match interrupt {
+        "play" => &[1, 3, 3],
+        "stop" => &[1],
+        _ => &[1, 2, 2],
+    };
+    assert_eq!(
+        node.tv.commands.lock().expect("commands").as_slice(),
+        expected_commands
+    );
+    assert_eq!(
+        node.tv
+            .loads
+            .lock()
+            .expect("loads")
+            .iter()
+            .filter(|url| !url.is_empty())
+            .count(),
+        if interrupt == "play" { 2 } else { 1 }
+    );
+    cast.close().await;
+    assert_eq!(node.joined(), 0);
 }
 
 #[tokio::test]
