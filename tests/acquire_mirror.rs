@@ -533,6 +533,7 @@ struct FakeRechunkOptions {
 
 struct FakeNode {
     calls: Arc<Mutex<Vec<Value>>>,
+    account: Mutex<String>,
     put_plan: Mutex<VecDeque<PutPlan>>,
     /// Held after the source's first response (where the job's validators are saved) so a test can read
     /// `jobs.json` mid-transfer.
@@ -561,6 +562,9 @@ struct FakeNode {
     kept: Mutex<Vec<String>>,
     /// While set, `append` and the next `put` behave as its mode says (library-write-stall.test.js `stallingNode`).
     stall: Mutex<Option<Arc<Stall>>>,
+    /// While true, the channel backfill (`syncLocalChannel`) waits (jobs-across-restart.test.js
+    /// `slowBackfill`).
+    backfill_held: tokio::sync::watch::Sender<bool>,
 }
 
 /// What a stalled `append` does (library-write-stall.test.js `ctl.mode`).
@@ -751,6 +755,7 @@ impl FakeNode {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             calls: Arc::new(Mutex::new(Vec::new())),
+            account: Mutex::default(),
             put_plan: Mutex::new(VecDeque::new()),
             put_gate: Mutex::new(None),
             entries: Mutex::new(Vec::new()),
@@ -773,6 +778,7 @@ impl FakeNode {
             refuse_writes: std::sync::atomic::AtomicBool::new(false),
             kept: Mutex::new(Vec::new()),
             stall: Mutex::new(None),
+            backfill_held: tokio::sync::watch::channel(false).0,
         })
     }
 
@@ -857,6 +863,9 @@ impl Node for FakeNode {
     }
     fn peer_key(&self) -> String {
         String::new()
+    }
+    fn account_key(&self) -> String {
+        self.account.lock().unwrap().clone()
     }
     fn closing(&self) -> bool {
         false
@@ -1096,6 +1105,10 @@ impl Node for FakeNode {
 
     async fn sync_local_channel(&self) -> Result<SyncResult, Self::Error> {
         self.push(json!({"method": "syncLocalChannel"}));
+        let mut held = self.backfill_held.subscribe();
+        held.wait_for(|held| !*held)
+            .await
+            .expect("the node keeps the backfill hold");
         Ok(self.backfill.lock().unwrap().clone())
     }
 
@@ -3160,6 +3173,7 @@ mod library {
                     return Err(MirrorError {
                         message: error.repeat(plan["repeat"].as_u64().unwrap_or(1) as usize),
                         status: plan["status"].as_u64().map(|s| s as u16),
+                        job: None,
                     });
                 }
                 Ok(if plan["args"] == true {
@@ -3181,8 +3195,8 @@ mod library {
         fn get_job(&self, _: &str) -> Option<Value> {
             None
         }
-        fn cancel_job(&self, _: &str) -> Option<Value> {
-            None
+        fn cancel_job(&self, _: &str) -> Result<Option<Value>, MirrorError> {
+            Ok(None)
         }
     }
 
@@ -3871,7 +3885,10 @@ mod library {
             } else if let Some(n) = step.get("job").and_then(Value::as_u64) {
                 json!(host.get_provider_job(&format!("job-{n}")))
             } else if let Some(n) = step.get("cancel").and_then(Value::as_u64) {
-                json!(host.cancel_provider_job(&format!("job-{n}")))
+                json!(
+                    host.cancel_provider_job(&format!("job-{n}"))
+                        .expect("the list is written")
+                )
             } else if let Some(wanted) = step.get("forget").and_then(Value::as_array) {
                 // An announce is named by its ledger key, by its place in the ledger, or outright.
                 let rows: Map<String, Value> = ledger()
@@ -3981,7 +3998,7 @@ mod library {
 mod write_stall {
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, UNIX_EPOCH};
 
@@ -4001,7 +4018,7 @@ mod write_stall {
     use sha2::{Digest, Sha256};
 
     use super::network::flac;
-    use super::{Factory, FakeNode, Feeds, Held, RechunkFactory, Stall, StallMode};
+    use super::{Factory, FakeNode, Feeds, Gate, Held, RechunkFactory, Settle, Stall, StallMode};
 
     type Host = Arc<MirrorHost<FakeNode>>;
     type Downloads = Arc<Mutex<HashMap<String, u32>>>;
@@ -4227,6 +4244,108 @@ mod write_stall {
         import_wait_ms: Option<u64>,
         announce_timeout_ms: Option<u64>,
         youtube_at: Option<u64>,
+        /// Every download (Soulseek's and the save providers') runs until the save ends and counts
+        /// itself here (jobs-across-restart.test.js `stallingDownload`).
+        stalling: Option<Arc<AtomicUsize>>,
+        /// The startup backfills the channel (`mirrorChannel`).
+        mirror_channel: bool,
+        /// The save providers' downloads, in place of [`Synthetic`] and [`Stalling`].
+        youtube: Option<Arc<dyn youtube::Backend>>,
+    }
+
+    /// A download that never finishes: it ends when its save is aborted.
+    struct Stalling(Arc<AtomicUsize>);
+
+    impl youtube::Backend for Stalling {
+        fn info(&self, _query: &str, _timeout_ms: f64) -> youtube::BackendFuture<Value> {
+            Box::pin(async { Ok(json!({ "entries": [] })) })
+        }
+
+        fn download(
+            &self,
+            _url: &str,
+            _out_dir: &Path,
+            controller: Controller,
+            _on_progress: youtube::ProgressFn,
+        ) -> youtube::BackendFuture<PathBuf> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                controller.aborted().await;
+                Err(youtube::BackendError {
+                    message: "aborted".to_owned(),
+                    status: None,
+                })
+            })
+        }
+    }
+
+    impl SlskBackend for Stalling {
+        fn client(&self, _setup: ClientSetup) -> Arc<dyn Client> {
+            Arc::new(StallingClient {
+                downloads: self.0.clone(),
+                closed: Arc::default(),
+            })
+        }
+    }
+
+    /// The Soulseek client of [`Stalling`]: a download ends only when it is cancelled or the
+    /// client closes.
+    struct StallingClient {
+        downloads: Arc<AtomicUsize>,
+        closed: Arc<AtomicBool>,
+    }
+
+    impl Client for StallingClient {
+        fn state(&self) -> ClientState {
+            ClientState {
+                connected: true,
+                logged_in: true,
+                listen_port: 50300,
+            }
+        }
+
+        fn login<'a>(
+            &'a self,
+            _host: &'a str,
+            _port: u16,
+            _user: &'a str,
+            _pass: &'a str,
+        ) -> ClientFuture<'a, bool> {
+            Box::pin(async { Ok(true) })
+        }
+
+        fn search<'a>(&'a self, _query: &'a str, _wait_ms: u64) -> ClientFuture<'a, Vec<PeerFile>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn browse<'a>(
+            &'a self,
+            _user: &'a str,
+            _timeout_ms: u64,
+        ) -> ClientFuture<'a, Vec<PeerFile>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn download<'a>(
+            &'a self,
+            _user: &'a str,
+            _filename: &'a str,
+            _dest: &'a Path,
+            cancel: Arc<AtomicBool>,
+            _progress: SlskProgress,
+        ) -> ClientFuture<'a, u64> {
+            self.downloads.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                while !cancel.load(Ordering::SeqCst) && !self.closed.load(Ordering::SeqCst) {
+                    sleep(10).await;
+                }
+                Err("client closed".to_owned())
+            })
+        }
+
+        fn close(&self) {
+            self.closed.store(true, Ordering::SeqCst);
+        }
     }
 
     /// One test's folders, node and clients (`setup`).
@@ -4260,21 +4379,40 @@ mod write_stall {
         }
 
         async fn host(&self, opts: HostOpts) -> Host {
+            let host = self.opened(opts);
+            host.startup().await;
+            host
+        }
+
+        /// The host as `createMirrorHost` has it before its startup (the backfill, the import)
+        /// runs: [`MirrorHost::startup`] is the caller's.
+        fn opened(&self, opts: HostOpts) -> Host {
             let defaults = MirrorOptions::default();
             let soulseek = if opts.soulseek {
                 let defaults = SoulseekSettings::default();
+                let backend: Arc<dyn SlskBackend> = match &opts.stalling {
+                    Some(downloads) => Arc::new(Stalling(downloads.clone())),
+                    None => Arc::new(Tagged(self.downloads.clone())),
+                };
                 SoulseekSettings {
                     user: "alice".to_owned(),
                     pass: "secret".to_owned(),
                     durable: true,
-                    backend: Some(Arc::new(Tagged(self.downloads.clone()))),
+                    backend: Some(backend),
                     move_file: opts.move_file.unwrap_or(defaults.move_file.clone()),
                     ..defaults
                 }
             } else {
                 SoulseekSettings::default()
             };
-            let host = MirrorHost::start(
+            let backend: Arc<dyn youtube::Backend> = match (opts.youtube, &opts.stalling) {
+                (Some(backend), _) => backend,
+                (None, Some(downloads)) => Arc::new(Stalling(downloads.clone())),
+                (None, None) => Arc::new(Synthetic {
+                    at: opts.youtube_at,
+                }),
+            };
+            Arc::new(MirrorHost::open(
                 self.node.clone(),
                 None,
                 Arc::new(LocalMirrorFiles),
@@ -4284,14 +4422,12 @@ mod write_stall {
                 Vec::new(),
                 MirrorOptions {
                     storage: self.storage.to_string_lossy().into_owned(),
-                    mirror_channel: false,
+                    mirror_channel: opts.mirror_channel,
                     rechunk: false,
                     watch_dir: Some(self.watch.to_string_lossy().into_owned()),
                     soulseek,
                     youtube: YoutubeSettings {
-                        backend: Some(Arc::new(Synthetic {
-                            at: opts.youtube_at,
-                        })),
+                        backend: Some(backend),
                         fetch: Arc::new(NoPictures),
                         ..YoutubeSettings::default()
                     },
@@ -4300,9 +4436,7 @@ mod write_stall {
                     announce_timeout_ms: opts.announce_timeout_ms.unwrap_or(200),
                     ..defaults
                 },
-            )
-            .await;
-            Arc::new(host)
+            ))
         }
 
         async fn slsk(&self, move_file: Option<MoveFile>) -> Host {
@@ -5772,7 +5906,9 @@ mod write_stall {
                 "and its download, which it did not move"
             );
             set_stop(false);
-            let dismissed = second.cancel_provider_job(&id);
+            let dismissed = second
+                .cancel_provider_job(&id)
+                .expect("the dismiss is kept");
             assert_eq!(
                 dismissed.map(|job| job["status"].clone()),
                 Some(json!("removed")),
@@ -5931,6 +6067,1162 @@ mod write_stall {
         for path in &ours {
             assert!(!path.exists(), "{} is removed", path.display());
         }
+        host.close().await;
+    }
+
+    // jobs-across-restart.test.js (app #936): a save that an engine restart interrupted is listed
+    // during the backfill and runs after the startup scans. One row per job kind and case.
+
+    /// One save of `kind`: one track.
+    fn restart_payload(kind: &str) -> Value {
+        match kind {
+            "soulseek" => {
+                json!({ "username": "bob", "files": slsk_files("Restart", &["01 - One"]) })
+            }
+            _ => late_save(kind, "Restart", 1, 'r'),
+        }
+    }
+
+    fn ended(job: &Value) -> bool {
+        matches!(
+            job["status"].as_str(),
+            Some("done" | "failed" | "cancelled")
+        )
+    }
+
+    fn stalling(kind: &str, downloads: &Arc<AtomicUsize>, mirror_channel: bool) -> HostOpts {
+        HostOpts {
+            soulseek: kind == "soulseek",
+            stalling: Some(downloads.clone()),
+            mirror_channel,
+            ..HostOpts::default()
+        }
+    }
+
+    /// The first engine runs a save of `kind` until its download starts, then closes: the id of
+    /// the save that the close interrupted.
+    async fn interrupted_save(bench: &Bench, kind: &str, downloads: &Arc<AtomicUsize>) -> String {
+        let host = bench.host(stalling(kind, downloads, false)).await;
+        let started = host
+            .mirror_provider(kind, restart_payload(kind))
+            .await
+            .expect("the save starts");
+        let id = started["job"]["jobId"]
+            .as_str()
+            .or_else(|| started["jobId"].as_str())
+            .unwrap_or_else(|| panic!("{kind}: no job id in {started}"))
+            .to_owned();
+        until!(
+            format!("{kind}: the save downloads"),
+            downloads.load(Ordering::SeqCst) >= 1
+        );
+        assert!(!ended(&job(&host, &id)), "{kind}: the save runs");
+        host.close().await;
+        id
+    }
+
+    /// The next engine lists the interrupted save, not ended, and downloads it again.
+    async fn listed_and_run_again_after_a_restart(kind: &str) {
+        let bench = Bench::new();
+        let downloads = Arc::new(AtomicUsize::new(0));
+        let id = interrupted_save(&bench, kind, &downloads).await;
+        let before = downloads.load(Ordering::SeqCst);
+        let host = bench.host(stalling(kind, &downloads, false)).await;
+        let listed = host.get_provider_job(&id);
+        assert!(
+            listed.as_ref().is_some_and(|job| !ended(job)),
+            "{kind}: the interrupted save is listed again, not ended: {listed:?}"
+        );
+        until!(
+            format!("{kind}: the save downloads again"),
+            downloads.load(Ordering::SeqCst) > before
+        );
+        assert!(!ended(&job(&host, &id)), "{kind}: the save runs again");
+        host.close().await;
+    }
+
+    /// The interrupted job is visible while startup runs, but it does not compete with the
+    /// startup scans for the import folder.
+    async fn listed_during_backfill_and_run_afterwards(kind: &str) {
+        let bench = Bench::new();
+        let downloads = Arc::new(AtomicUsize::new(0));
+        let id = interrupted_save(&bench, kind, &downloads).await;
+        let before = downloads.load(Ordering::SeqCst);
+        bench.node.backfill_held.send_replace(true);
+        let host = bench.opened(stalling(kind, &downloads, true));
+        let starting = tokio::spawn({
+            let host = host.clone();
+            async move { host.startup().await }
+        });
+        until!(
+            "the startup backfill runs",
+            bench
+                .node
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|call| call["method"] == "syncLocalChannel")
+        );
+        let listed = host.get_provider_job(&id);
+        assert!(
+            listed.as_ref().is_some_and(|job| !ended(job)),
+            "{kind}: the interrupted save is listed during the backfill, not ended: {listed:?}"
+        );
+        assert_eq!(host.wake_provider_jobs(), 0, "{kind}: startup still runs");
+        assert_eq!(downloads.load(Ordering::SeqCst), before, "{kind}");
+        assert!(
+            !starting.is_finished(),
+            "the backfill still holds the startup"
+        );
+        bench.node.backfill_held.send_replace(false);
+        tokio::time::timeout(Duration::from_secs(10), starting)
+            .await
+            .expect("the backfill finishes")
+            .expect("the startup ends");
+        until!(
+            format!("{kind}: the save downloads again after startup"),
+            downloads.load(Ordering::SeqCst) > before
+        );
+        host.close().await;
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_soulseek_save_is_listed_and_runs_again_after_a_restart() {
+        listed_and_run_again_after_a_restart("soulseek").await;
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_youtube_save_is_listed_and_runs_again_after_a_restart() {
+        listed_and_run_again_after_a_restart("youtube").await;
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_soundcloud_save_is_listed_and_runs_again_after_a_restart() {
+        listed_and_run_again_after_a_restart("soundcloud").await;
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_rumble_save_is_listed_and_runs_again_after_a_restart() {
+        listed_and_run_again_after_a_restart("rumble").await;
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_soulseek_save_is_listed_during_backfill_and_runs_afterwards() {
+        listed_during_backfill_and_run_afterwards("soulseek").await;
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_youtube_save_is_listed_during_backfill_and_runs_afterwards() {
+        listed_during_backfill_and_run_afterwards("youtube").await;
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_soundcloud_save_is_listed_during_backfill_and_runs_afterwards() {
+        listed_during_backfill_and_run_afterwards("soundcloud").await;
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_rumble_save_is_listed_during_backfill_and_runs_afterwards() {
+        listed_during_backfill_and_run_afterwards("rumble").await;
+    }
+
+    #[tokio::test]
+    async fn a_resumed_soulseek_job_does_not_time_out_behind_the_startup_scan() {
+        soulseek_behind_scan(false).await;
+    }
+
+    #[tokio::test]
+    async fn a_manual_retry_queues_behind_startup_and_dispatches_once() {
+        soulseek_behind_scan(true).await;
+    }
+
+    async fn soulseek_behind_scan(manual: bool) {
+        let bench = Bench::new();
+        let downloads = Arc::new(AtomicUsize::new(0));
+        let id = interrupted_save(&bench, "soulseek", &downloads).await;
+        if manual {
+            let path = bench.jobs_file();
+            let mut list: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            list["jobs"][0]["status"] = json!("failed");
+            list["jobs"][0]["phase"] = json!("failed");
+            std::fs::write(path, list.to_string()).unwrap();
+        }
+        std::fs::write(bench.watch.join("First.m4a"), m4a(b"first")).unwrap();
+        let gate = Arc::new(Gate::default());
+        *bench.node.gate.lock().unwrap() = Some(gate.clone());
+        let host = bench.opened(HostOpts {
+            soulseek: true,
+            import_wait_ms: Some(0),
+            announce_timeout_ms: Some(10_000),
+            ..HostOpts::default()
+        });
+        let starting = tokio::spawn({
+            let host = host.clone();
+            async move { host.startup().await }
+        });
+        until!("startup holds the folder", !gate.calls().is_empty());
+        if manual {
+            assert_eq!(job(&host, &id)["status"], "failed");
+            for _ in 0..2 {
+                assert_eq!(host.retry_provider_job(&id).unwrap()["status"], "queued");
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(job(&host, &id)["status"], "queued");
+        assert_eq!(host.wake_provider_jobs(), 0);
+        assert_eq!(bench.downloads("Restart"), 0);
+        *bench.node.gate.lock().unwrap() = None;
+        gate.settle(&gate.calls()[0], Settle::Land);
+        within(5_000, starting).await.expect("startup").unwrap();
+        until!("the interrupted album finishes", ended(&job(&host, &id)));
+        assert_eq!(job(&host, &id)["status"], "done");
+        assert_eq!(bench.downloads("Restart"), 1);
+        host.close().await;
+    }
+
+    const SAVERS: [&str; 3] = ["youtube", "soundcloud", "rumble"];
+
+    /// A save that may have placed files when the engine closed never runs again (it would place
+    /// a second copy): it ends failed, with the reason, and the next start lists it so.
+    #[tokio::test]
+    async fn a_save_that_was_importing_at_the_restart_ends_failed_with_the_reason_and_does_not_run_again()
+     {
+        let created = u64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_millis(),
+        )
+        .unwrap();
+        for kind in SAVERS {
+            let bench = Bench::new();
+            let entry = json!({
+                "jobId": format!("{kind}-importing"),
+                "plugin": kind,
+                "status": "announcing",
+                "phase": "importing",
+                "title": "Restart",
+                "created": created,
+                "request": restart_payload(kind),
+            });
+            std::fs::write(
+                bench.storage.join(format!("{kind}-jobs.json")),
+                json!({ "version": 1, "jobs": [entry] }).to_string(),
+            )
+            .unwrap();
+            let downloads = Arc::new(AtomicUsize::new(0));
+            let host = bench.host(stalling(kind, &downloads, false)).await;
+            let failed = job(&host, &format!("{kind}-importing"));
+            assert_eq!(failed["status"], "failed", "{kind}: {failed}");
+            assert!(
+                error(&failed).contains("The app closed while this album was being added"),
+                "{kind}: the reason: {failed}"
+            );
+            sleep(200).await;
+            assert_eq!(
+                downloads.load(Ordering::SeqCst),
+                0,
+                "{kind}: the save does not run again"
+            );
+            host.close().await;
+        }
+    }
+
+    /// Synthetic downloads; from the second on, a folder holds the job list's path, so every
+    /// write of the list fails. `held` keeps the list as it was before.
+    struct BlocksList {
+        list: PathBuf,
+        downloads: AtomicUsize,
+        held: Mutex<Option<Vec<u8>>>,
+    }
+
+    impl youtube::Backend for BlocksList {
+        fn info(&self, _query: &str, _timeout_ms: f64) -> youtube::BackendFuture<Value> {
+            Box::pin(async { Ok(json!({ "entries": [] })) })
+        }
+
+        fn download(
+            &self,
+            url: &str,
+            out_dir: &Path,
+            controller: Controller,
+            on_progress: youtube::ProgressFn,
+        ) -> youtube::BackendFuture<PathBuf> {
+            if self.downloads.fetch_add(1, Ordering::SeqCst) + 1 == 2 {
+                let held = std::fs::read(&self.list).ok();
+                if held.is_some() {
+                    std::fs::remove_file(&self.list).unwrap();
+                }
+                *self.held.lock().unwrap() = held;
+                std::fs::create_dir_all(self.list.join("blocked")).unwrap();
+            }
+            youtube::Backend::download(
+                &Synthetic { at: None },
+                url,
+                out_dir,
+                controller,
+                on_progress,
+            )
+        }
+    }
+
+    /// The job list cannot be saved just before the import: the save fails with the reason and
+    /// moves nothing. The next start finds the list as it was before the failed writes, runs the
+    /// save again, and places the album once.
+    #[tokio::test]
+    async fn a_failed_save_of_the_job_list_before_the_import_moves_no_file_and_the_restart_places_the_album_once()
+     {
+        for kind in SAVERS {
+            let bench = Bench::new();
+            let list = bench.storage.join(format!("{kind}-jobs.json"));
+            let blocks = Arc::new(BlocksList {
+                list: list.clone(),
+                downloads: AtomicUsize::new(0),
+                held: Mutex::new(None),
+            });
+            let host = bench
+                .host(HostOpts {
+                    youtube: Some(blocks.clone()),
+                    ..HostOpts::default()
+                })
+                .await;
+            let outcome = save_wait(&host, kind, late_save(kind, "Unsaved", 2, 'u')).await;
+            let id = host
+                .list_provider_jobs()
+                .into_iter()
+                .find(|job| job["plugin"] == kind)
+                .and_then(|job| job["jobId"].as_str().map(str::to_owned))
+                .unwrap_or_else(|| panic!("{kind}: the save is listed"));
+            let failed = job(&host, &id);
+            host.close().await;
+            let held = blocks.held.lock().unwrap().take();
+            assert!(
+                held.is_some(),
+                "{kind}: the job list was saved before its writes failed"
+            );
+            assert_eq!(
+                bench.media("Unsaved"),
+                Vec::<String>::new(),
+                "{kind}: no file moved after the failed save"
+            );
+            assert_eq!(failed["status"], "failed", "{kind}: {failed}");
+            assert!(
+                outcome["error"]
+                    .as_str()
+                    .is_some_and(|error| error.contains("could not be saved")),
+                "{kind}: the save fails with the reason: {outcome}"
+            );
+
+            std::fs::remove_dir_all(&list).unwrap();
+            std::fs::write(&list, held.unwrap_or_default()).unwrap();
+            let host = bench.host(HostOpts::default()).await;
+            until!(
+                format!("{kind}: the save ends after the restart"),
+                ended(&job(&host, &id))
+            );
+            assert_eq!(
+                job(&host, &id)["status"],
+                "done",
+                "{kind}: the restart runs the save again"
+            );
+            assert_eq!(
+                bench.media("Unsaved").len(),
+                2,
+                "{kind}: the album was placed once"
+            );
+            host.close().await;
+        }
+    }
+
+    // jobs-across-restart.test.js (app #936): a job change that the job list cannot record is an
+    // error, not a silent success, and the next start agrees with what this engine showed.
+
+    /// From now on every write of the job list `list` fails (a folder holds its path). Answers the
+    /// list as it was, empty when there is none, so a row fails on what it checks
+    /// (`saveEnv.block`).
+    fn block_list(list: &Path) -> Vec<u8> {
+        let held = match std::fs::read(list) {
+            Ok(held) => {
+                std::fs::remove_file(list).unwrap();
+                held
+            }
+            Err(_) => Vec::new(),
+        };
+        std::fs::create_dir_all(list.join("blocked")).unwrap();
+        held
+    }
+
+    /// The engine stopped without another write: the next start finds the list as it was before
+    /// the failed writes (`saveEnv.crash`).
+    fn crash_list(list: &Path, held: &[u8]) {
+        std::fs::remove_dir_all(list).unwrap();
+        std::fs::write(list, held).unwrap();
+    }
+
+    /// `cancelProviderJob`: an error when the provider could not keep the change.
+    fn cancel(host: &Host, id: &str) -> Result<Option<Value>, MirrorError> {
+        host.cancel_provider_job(id)
+    }
+
+    fn refused(answer: &Result<Option<Value>, MirrorError>, what: &str) -> bool {
+        matches!(answer, Err(error) if error.status == Some(503) && error.message.contains(what))
+    }
+
+    /// Synthetic downloads that count themselves; `before` runs ahead of each one and fails it
+    /// with the error it answers.
+    struct Hooked {
+        downloads: AtomicUsize,
+        before: Box<dyn Fn() -> Option<String> + Send + Sync>,
+    }
+
+    fn hooked(before: impl Fn() -> Option<String> + Send + Sync + 'static) -> Arc<Hooked> {
+        Arc::new(Hooked {
+            downloads: AtomicUsize::new(0),
+            before: Box::new(before),
+        })
+    }
+
+    impl youtube::Backend for Hooked {
+        fn info(&self, _query: &str, _timeout_ms: f64) -> youtube::BackendFuture<Value> {
+            Box::pin(async { Ok(json!({ "entries": [] })) })
+        }
+
+        fn download(
+            &self,
+            url: &str,
+            out_dir: &Path,
+            controller: Controller,
+            on_progress: youtube::ProgressFn,
+        ) -> youtube::BackendFuture<PathBuf> {
+            self.downloads.fetch_add(1, Ordering::SeqCst);
+            if let Some(message) = (self.before)() {
+                return Box::pin(async move {
+                    Err(youtube::BackendError {
+                        message,
+                        status: None,
+                    })
+                });
+            }
+            youtube::Backend::download(
+                &Synthetic { at: None },
+                url,
+                out_dir,
+                controller,
+                on_progress,
+            )
+        }
+    }
+
+    /// A Cancel whose write fails is an error and the job runs on, as the file still has it; a
+    /// restart then runs it again. A Cancel that is written ends the job for good.
+    #[tokio::test]
+    async fn a_cancel_fails_when_the_job_list_cannot_be_saved_and_a_restart_agrees_with_it() {
+        for kind in SAVERS {
+            let bench = Bench::new();
+            let list = bench.storage.join(format!("{kind}-jobs.json"));
+            let downloads = Arc::new(AtomicUsize::new(0));
+            let host = bench.host(stalling(kind, &downloads, false)).await;
+            let started = host
+                .mirror_provider(kind, restart_payload(kind))
+                .await
+                .expect("the save starts");
+            let id = started["job"]["jobId"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{kind}: no job id in {started}"))
+                .to_owned();
+            until!(
+                format!("{kind}: the save downloads"),
+                downloads.load(Ordering::SeqCst) >= 1
+            );
+            let held = block_list(&list);
+            let answer = cancel(&host, &id);
+            assert!(
+                refused(&answer, "not cancelled"),
+                "{kind}: Cancel fails when its write fails: {answer:?}"
+            );
+            assert_eq!(
+                job(&host, &id)["status"],
+                "transferring",
+                "{kind}: the job runs on"
+            );
+            host.close().await;
+
+            crash_list(&list, &held);
+            let host = bench.host(stalling(kind, &downloads, false)).await;
+            assert!(
+                !ended(&job(&host, &id)),
+                "{kind}: the restart lists the job to run again"
+            );
+            let answer = cancel(&host, &id);
+            assert_eq!(
+                answer
+                    .clone()
+                    .ok()
+                    .flatten()
+                    .map(|job| job["status"].clone()),
+                Some(json!("cancelled")),
+                "{kind}: a Cancel that is written works: {answer:?}"
+            );
+            host.close().await;
+            let host = bench.host(stalling(kind, &downloads, false)).await;
+            assert_eq!(
+                host.get_provider_job(&id),
+                None,
+                "{kind}: a written Cancel ends the job across a restart"
+            );
+            host.close().await;
+        }
+    }
+
+    /// The engine closes while a save waits behind another: the file keeps it queued, to run at
+    /// the next start. A Cancel during the close fails and changes nothing, so it never reports a
+    /// cancel that the file does not hold.
+    #[tokio::test]
+    async fn a_cancel_during_the_close_fails_and_the_file_still_has_the_save_queued() {
+        for kind in SAVERS {
+            let bench = Bench::new();
+            let list = bench.storage.join(format!("{kind}-jobs.json"));
+            let downloads = Arc::new(AtomicUsize::new(0));
+            let host = bench.host(stalling(kind, &downloads, false)).await;
+            let first = host
+                .mirror_provider(kind, restart_payload(kind))
+                .await
+                .expect("the first save starts");
+            let first = first["job"]["jobId"].as_str().unwrap().to_owned();
+            let second = host
+                .mirror_provider(kind, late_save(kind, "Second", 1, 's'))
+                .await
+                .expect("the second save starts");
+            let id = second["job"]["jobId"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{kind}: no job id in {second}"))
+                .to_owned();
+            until!(
+                format!("{kind}: the first save downloads"),
+                downloads.load(Ordering::SeqCst) >= 1
+            );
+            assert_eq!(
+                job(&host, &id)["status"],
+                "queued",
+                "{kind}: the second save waits"
+            );
+            // Stop freezes the list and then waits for the download. Cancel before the
+            // download task runs again, while the second job is still queued.
+            let closing = host.close();
+            tokio::pin!(closing);
+            assert!(futures_util::poll!(&mut closing).is_pending());
+            let answer = cancel(&host, &id);
+            assert!(
+                refused(&answer, "closing"),
+                "{kind}: Cancel fails while the engine closes: {answer:?}"
+            );
+            assert!(refused(&answer, "not cancelled"), "{kind}: {answer:?}");
+            tokio::time::timeout(Duration::from_secs(10), closing)
+                .await
+                .expect("the close finishes");
+            assert!(ended(&job(&host, &first)), "{kind}: the first save stops");
+            let saved: Value = serde_json::from_slice(&std::fs::read(&list).unwrap()).unwrap();
+            let entry = saved["jobs"]
+                .as_array()
+                .and_then(|jobs| jobs.iter().find(|entry| entry["jobId"] == id.as_str()));
+            assert_eq!(
+                entry.map(|entry| entry["status"].clone()),
+                Some(json!("queued")),
+                "{kind}: the file still has it queued: {saved}"
+            );
+
+            let restarted = bench.host(HostOpts::default()).await;
+            until!(
+                format!("{kind}: both interrupted saves finish after the restart"),
+                job(&restarted, &first)["status"] == "done"
+                    && job(&restarted, &id)["status"] == "done"
+            );
+            assert_eq!(job(&restarted, &id)["created"], second["job"]["created"]);
+            restarted.close().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_frozen_list_refuses_new_saves_and_removals_across_a_restart() {
+        for kind in SAVERS {
+            let bench = Bench::new();
+            let host = bench.host(HostOpts::default()).await;
+            let done = save_wait(&host, kind, restart_payload(kind)).await;
+            let id = done["jobId"].as_str().expect("the save ends");
+            host.close().await;
+
+            let removal = cancel(&host, id);
+            assert!(refused(&removal, "closing"), "{kind}: {removal:?}");
+            assert!(refused(&removal, "not removed"), "{kind}: {removal:?}");
+            let save = host
+                .mirror_provider(kind, late_save(kind, "Other", 1, 'o'))
+                .await;
+            assert!(
+                matches!(&save, Err(error) if error.status == Some(503)
+                    && error.message.contains("closing") && error.message.contains("not started")),
+                "{kind}: {save:?}"
+            );
+            assert_eq!(host.list_provider_jobs().len(), 1);
+            assert_eq!(job(&host, id)["status"], "done");
+
+            let restarted = bench.host(HostOpts::default()).await;
+            assert_eq!(restarted.list_provider_jobs().len(), 1);
+            assert_eq!(job(&restarted, id)["status"], "done");
+            restarted.close().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_host_shutdown_before_provider_stop_preserves_waiting_saves() {
+        use peartube_native::mirror::{Ctx, MirrorPlugin, ProviderFuture};
+        use std::pin::Pin;
+
+        // A synchronous stop between the host's close signal and the providers' stops.
+        // Run close off the executor so the waiting workers can observe the signal.
+        struct Gap(Mutex<std::sync::mpsc::Receiver<()>>);
+        impl MirrorPlugin<FakeNode> for Gap {
+            fn name(&self) -> &str {
+                "channel-backfill"
+            }
+
+            fn run<'a>(&'a self, _: Value, _: &'a Ctx<FakeNode>) -> ProviderFuture<'a> {
+                unreachable!()
+            }
+
+            fn stop<'a>(&'a self) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(15))
+                    .expect("release the providers' stops");
+                Box::pin(async {})
+            }
+        }
+
+        let bench = Bench::new();
+        let host = bench
+            .host(HostOpts {
+                announce_timeout_ms: Some(20_000),
+                ..HostOpts::default()
+            })
+            .await;
+        let (release, gap) = std::sync::mpsc::channel();
+        host.register(Arc::new(Gap(Mutex::new(gap))));
+        std::fs::write(bench.watch.join("First.m4a"), m4a(b"first")).unwrap();
+        let gate = Arc::new(Gate::default());
+        *bench.node.gate.lock().unwrap() = Some(gate.clone());
+        let scanning = tokio::spawn({
+            let host = host.clone();
+            async move { scan(&host).await }
+        });
+        until!("another import holds the folder", !gate.calls().is_empty());
+        let mut ids = Vec::new();
+        for kind in SAVERS {
+            let save = host
+                .mirror_provider(kind, restart_payload(kind))
+                .await
+                .expect("the save queues");
+            ids.push(save["job"]["jobId"].as_str().unwrap().to_owned());
+        }
+        until!(
+            "all three saves wait without placing",
+            ids.iter().all(|id| job(&host, id)["phase"] == "waiting")
+        );
+        let runtime = tokio::runtime::Handle::current();
+        let closing = tokio::task::spawn_blocking({
+            let host = host.clone();
+            move || runtime.block_on(host.close())
+        });
+        until!(
+            "workers observe host shutdown before their provider stops",
+            host.is_closed() && ids.iter().all(|id| ended(&job(&host, id)))
+        );
+        release.send(()).unwrap();
+        *bench.node.gate.lock().unwrap() = None;
+        gate.settle(&gate.calls()[0], Settle::Land);
+        within(5_000, scanning)
+            .await
+            .expect("the scan ends")
+            .unwrap();
+        within(5_000, closing)
+            .await
+            .expect("the host closes")
+            .unwrap();
+
+        let downloads = Arc::new(AtomicUsize::new(0));
+        let next = bench.opened(stalling("youtube", &downloads, false));
+        for id in &ids {
+            assert_eq!(job(&next, id)["status"], "queued", "{id}");
+        }
+        next.startup().await;
+        until!("all three resume", downloads.load(Ordering::SeqCst) == 3);
+        next.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_matching_request_does_not_join_another_account() {
+        let bench = Bench::new();
+        let downloads = Arc::new(AtomicUsize::new(0));
+        let host = bench.host(stalling("youtube", &downloads, false)).await;
+        let mut request = restart_payload("youtube");
+        *bench.node.account.lock().unwrap() = "first".into();
+        let first = host
+            .mirror_provider("youtube", request.clone())
+            .await
+            .unwrap();
+        let id = first["job"]["jobId"].as_str().unwrap();
+        *bench.node.account.lock().unwrap() = "second".into();
+        let other = host
+            .mirror_provider("youtube", request.clone())
+            .await
+            .unwrap();
+        assert_ne!(other["job"]["jobId"], id);
+        request["jobId"] = json!(id);
+        let foreign = host.mirror_provider("youtube", request).await.unwrap_err();
+        assert_eq!(foreign.status, Some(404));
+        assert_eq!(foreign.job, Some(("JOB_NOT_FOUND", id.to_owned())));
+        assert_eq!(host.list_provider_jobs().len(), 2);
+        host.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_matching_wait_retry_joins_the_running_save() {
+        for kind in SAVERS {
+            let bench = Bench::new();
+            bench.stall.set(StallMode::Hold);
+            let host = bench
+                .host(HostOpts {
+                    announce_timeout_ms: Some(10_000),
+                    ..HostOpts::default()
+                })
+                .await;
+            let mut payload = restart_payload(kind);
+            let queued = host.mirror_provider(kind, payload.clone()).await.unwrap();
+            let id = queued["job"]["jobId"].as_str().unwrap();
+            until!("the save is importing", bench.stall.held().len() == 1);
+            let fields = payload.as_object_mut().unwrap();
+            let (key, value) = fields.shift_remove_entry("artist").unwrap();
+            fields.insert(key, value);
+            let duplicate = host.mirror_provider(kind, payload.clone()).await.unwrap();
+            assert_eq!(duplicate["job"]["jobId"], id, "{kind}");
+            payload["wait"] = json!(true);
+            payload["jobId"] = json!(id);
+            let mut reply = std::pin::pin!(host.mirror_provider(kind, payload));
+            assert!(futures_util::poll!(&mut reply).is_pending());
+            bench.stall.release_all();
+            let result = within(5_000, reply).await.unwrap().unwrap();
+            assert_eq!(result["jobId"], id, "{kind}: {result}");
+            assert_eq!(result["ingested"], 1, "{kind}: {result}");
+            assert_eq!(bench.stall.appends().len(), 1);
+            assert_eq!(host.list_provider_jobs().len(), 1);
+            host.close().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_partial_job_list_keeps_other_jobs_and_recovers_on_reopen() {
+        for kind in ["soulseek", "youtube", "soundcloud", "rumble"] {
+            let bench = Bench::new();
+            let other = if kind == "youtube" {
+                "rumble"
+            } else {
+                "youtube"
+            };
+            let options = || HostOpts {
+                soulseek: true,
+                ..HostOpts::default()
+            };
+            let first = bench.host(options()).await;
+            assert_eq!(first.provider_jobs(), (Vec::new(), true));
+            let saved = save_wait(&first, other, restart_payload(other)).await;
+            let id = saved["jobId"].as_str().expect("completed");
+            first.close().await;
+            let path = bench.storage.join(format!("{kind}-jobs.json"));
+            block_list(&path);
+            let host = bench.opened(options());
+            let (list, complete) = host.provider_jobs();
+            assert!(!complete, "{kind}");
+            assert_eq!(list[0]["jobId"], id);
+            host.close().await;
+            crash_list(&path, br#"{"version":1,"jobs":[]}"#);
+            let recovered = bench.opened(options());
+            let (list, complete) = recovered.provider_jobs();
+            assert!(complete, "{kind}");
+            assert_eq!(list[0]["jobId"], id);
+            recovered.close().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn an_explicit_save_retry_cannot_duplicate_finished_or_removed_jobs() {
+        for kind in SAVERS {
+            let bench = Bench::new();
+            *bench.node.account.lock().unwrap() = "first".into();
+            let first = bench.host(HostOpts::default()).await;
+            let mut payload = restart_payload(kind);
+            let saved = save_wait(&first, kind, payload.clone()).await;
+            let id = saved["jobId"].as_str().expect("save finishes");
+            first.close().await;
+            let downloads = Arc::new(AtomicUsize::new(0));
+            let next = bench.host(stalling(kind, &downloads, false)).await;
+            payload["jobId"] = json!(id);
+            let retry = next.mirror_provider(kind, payload.clone()).await.unwrap();
+            assert_eq!(retry["queued"], false, "{kind}: {retry}");
+            assert_eq!(retry["job"]["jobId"], id);
+            assert_eq!(retry["job"]["status"], "done");
+            assert!(retry["job"].get("accountKey").is_none());
+            let mut waiting = payload.clone();
+            waiting["wait"] = json!(true);
+            let ended = next.mirror_provider(kind, waiting).await.unwrap_err();
+            assert_eq!(ended.status, Some(409));
+            assert_eq!(ended.job, Some(("JOB_FINISHED", id.to_owned())));
+            *bench.node.account.lock().unwrap() = "other".into();
+            let foreign = next
+                .mirror_provider(kind, payload.clone())
+                .await
+                .unwrap_err();
+            assert_eq!(foreign.status, Some(404));
+            assert_eq!(foreign.job, Some(("JOB_NOT_FOUND", id.to_owned())));
+            *bench.node.account.lock().unwrap() = "first".into();
+            let mut wrong = payload.clone();
+            wrong["album"] = json!("Another");
+            let conflict = next.mirror_provider(kind, wrong).await.unwrap_err();
+            assert_eq!(conflict.status, Some(409), "{kind}");
+            assert_eq!(conflict.job, Some(("JOB_CONFLICT", id.to_owned())));
+            assert_eq!(cancel(&next, id).unwrap().unwrap()["status"], "removed");
+            let missing = next.mirror_provider(kind, payload).await.unwrap_err();
+            assert_eq!(missing.status, Some(404), "{kind}");
+            assert_eq!(missing.job, Some(("JOB_NOT_FOUND", id.to_owned())));
+            assert!(next.list_provider_jobs().is_empty());
+            assert_eq!(downloads.load(Ordering::SeqCst), 0);
+            let fresh = next
+                .mirror_provider(kind, restart_payload(kind))
+                .await
+                .expect("an intentional new save");
+            assert_ne!(fresh["job"]["jobId"], id);
+            until!("one new dispatch", downloads.load(Ordering::SeqCst) == 1);
+            next.close().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cancel_between_resume_selection_and_admission_is_durable() {
+        use peartube_native::providers::{rumble, soundcloud};
+
+        macro_rules! check {
+            ($provider:ident $(, $fetch:expr)?) => {{
+                let kind = $provider::NAME;
+                let bench = Bench::new();
+                let downloads = Arc::new(AtomicUsize::new(0));
+                let id = interrupted_save(&bench, kind, &downloads).await;
+                // start() reads the time after selecting a queued job, before taking the list.
+                type Hook = Box<dyn FnOnce() + Send>;
+                let before_lock: Arc<Mutex<Option<Hook>>> = Arc::default();
+                let clock = before_lock.clone();
+                let provider = $provider::Provider::new($provider::Options::new(
+                    bench.storage.to_string_lossy(),
+                    Some(Arc::new(Stalling(downloads.clone()))),
+                    $($fetch,)?
+                    super::Random::new(),
+                    Arc::new(move || {
+                        let hook = clock.lock().unwrap().take();
+                        if let Some(hook) = hook {
+                            hook();
+                        }
+                        1234
+                    }),
+                ));
+                let (sent, received) = tokio::sync::oneshot::channel();
+                *before_lock.lock().unwrap() = Some(Box::new({
+                    let (provider, id) = (provider.clone(), id.clone());
+                    move || {
+                        let answer = provider.cancel_job(&id).unwrap().unwrap();
+                        sent.send(answer).expect("waiting for Cancel");
+                    }
+                }));
+                provider.resume_persisted(None);
+                let answer = within(5_000, received).await.expect("Cancel runs").unwrap();
+                assert_eq!(answer["status"], "cancelled", "{kind}");
+                assert_eq!(provider.get_job(&id).unwrap()["status"], "cancelled", "{kind}");
+                provider.stop().await;
+                let next = bench.opened(HostOpts::default());
+                assert_eq!(next.get_provider_job(&id), None, "{kind}: not resurrected");
+                assert_eq!(downloads.load(Ordering::SeqCst), 1, "{kind}");
+                next.close().await;
+            }};
+        }
+
+        check!(youtube);
+        check!(soundcloud, None);
+        check!(rumble, None);
+    }
+
+    #[tokio::test]
+    async fn a_late_import_cannot_replace_the_next_hosts_job_list() {
+        for kind in SAVERS {
+            let bench = Bench::new();
+            let first = bench.youtube(Some(1), None).await;
+            bench.stall.set(StallMode::Hold);
+            let pending = save_wait(&first, kind, restart_payload(kind)).await;
+            assert_eq!(pending["pending"], 1, "{kind}: {pending}");
+            let id = pending["jobId"].as_str().unwrap();
+            let held = bench.stall.held()[0].clone();
+            first.close().await;
+            assert_eq!(job(&first, id)["phase"], "importing", "{kind}");
+
+            let downloads = Arc::new(AtomicUsize::new(0));
+            let next = bench.opened(stalling(kind, &downloads, false));
+            assert_eq!(job(&next, id)["status"], "failed");
+            let started = next
+                .mirror_provider(kind, late_save(kind, "New", 1, 'n'))
+                .await
+                .expect("a save on the new host");
+            let new_id = started["job"]["jobId"].as_str().unwrap();
+            until!("new host downloads", downloads.load(Ordering::SeqCst) == 1);
+            held.release();
+            until!("old write finishes", job(&first, id)["status"] == "done");
+            let disk = bench.opened(HostOpts::default());
+            assert_eq!(
+                disk.get_provider_job(new_id)
+                    .map(|job| job["status"].clone()),
+                Some(json!("queued")),
+                "{kind}: the old receipt cannot erase the new save"
+            );
+            assert_eq!(job(&disk, id)["status"], "failed", "{kind}");
+            next.close().await;
+            disk.close().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn an_import_finishing_during_stop_only_updates_its_own_list() {
+        use peartube_native::providers::staging::{PlaceAndScan, Scan};
+
+        for replacement in ["none", "opened", "restored", "different"] {
+            let bench = Bench::new();
+            let provider = youtube::Provider::new(youtube::Options::new(
+                bench.storage.to_string_lossy(),
+                Some(Arc::new(Synthetic { at: None })),
+                super::Random::new(),
+                MirrorOptions::default().now_ms,
+            ));
+            let placed = Arc::new(tokio::sync::Notify::new());
+            let finish = Arc::new(tokio::sync::Notify::new());
+            let import: PlaceAndScan = Arc::new({
+                let (placed, finish) = (placed.clone(), finish.clone());
+                move |place, _, _| {
+                    let (placed, finish) = (placed.clone(), finish.clone());
+                    Box::pin(async move {
+                        place()?;
+                        placed.notify_one();
+                        within(5_000, finish.notified())
+                            .await
+                            .expect("release import");
+                        Ok(Scan::empty())
+                    })
+                }
+            });
+            let started = provider
+                .mirror(&restart_payload("youtube"), Some(import))
+                .await
+                .expect("save starts");
+            let id = started["job"]["jobId"].as_str().unwrap();
+            within(5_000, placed.notified()).await.expect("placed");
+            let closing = provider.stop();
+            tokio::pin!(closing);
+            assert!(futures_util::poll!(&mut closing).is_pending());
+            let next = (replacement == "opened").then(|| bench.opened(HostOpts::default()));
+            if let Some(host) = &next {
+                assert_eq!(cancel(host, id).unwrap().unwrap()["status"], "removed");
+            } else if replacement != "none" {
+                // A failed open of this list and a successful open of a separate list
+                // must both let the original writer finish its import.
+                let list = bench.storage.join("youtube-jobs.json");
+                let held = block_list(&list);
+                let failed = bench.opened(HostOpts::default());
+                if replacement == "restored" {
+                    crash_list(&list, &held);
+                } else {
+                    crash_list(&list, br#"{"version":1,"jobs":[]}"#);
+                }
+                let separate = Bench::new();
+                separate.opened(HostOpts::default()).close().await;
+                failed.close().await;
+            }
+            finish.notify_one();
+            within(5_000, closing).await.expect("the save drains");
+            let disk = bench.opened(HostOpts::default());
+            if matches!(replacement, "opened" | "different") {
+                assert_eq!(disk.get_provider_job(id), None, "the newer removal holds");
+            } else {
+                assert_eq!(job(&disk, id)["status"], "done", "normal drain persists");
+            }
+            if let Some(host) = next {
+                host.close().await;
+            }
+            disk.close().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_removal_of_a_finished_save_fails_when_the_job_list_cannot_be_saved() {
+        let bench = Bench::new();
+        let list = bench.storage.join("youtube-jobs.json");
+        let host = bench.host(HostOpts::default()).await;
+        let done = save_wait(&host, "youtube", late_save("youtube", "Done", 1, 'd')).await;
+        let id = done["jobId"]
+            .as_str()
+            .unwrap_or_else(|| panic!("the save ends: {done}"))
+            .to_owned();
+        until!("the save is done", job(&host, &id)["status"] == "done");
+        block_list(&list);
+        let answer = cancel(&host, &id);
+        assert!(
+            refused(&answer, "not removed"),
+            "the removal fails when its write fails: {answer:?}"
+        );
+        assert_eq!(
+            job(&host, &id)["status"],
+            "done",
+            "the job stays listed, as the file has it"
+        );
+        host.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_new_save_fails_when_the_job_list_cannot_be_saved_and_nothing_starts() {
+        let bench = Bench::new();
+        let list = bench.storage.join("youtube-jobs.json");
+        let counted = hooked(|| None);
+        let host = bench
+            .host(HostOpts {
+                youtube: Some(counted.clone()),
+                ..HostOpts::default()
+            })
+            .await;
+        save_wait(&host, "youtube", late_save("youtube", "Done", 1, 'd')).await;
+        let before = counted.downloads.load(Ordering::SeqCst);
+        block_list(&list);
+        let answer = host
+            .mirror_provider("youtube", late_save("youtube", "Other", 1, 'o'))
+            .await;
+        assert!(
+            matches!(&answer, Err(error) if error.status == Some(503) && error.message.contains("not started")),
+            "the request fails when its job is not written: {answer:?}"
+        );
+        assert_eq!(
+            host.list_provider_jobs().len(),
+            1,
+            "only the written job is listed"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            counted.downloads.load(Ordering::SeqCst),
+            before,
+            "no download started"
+        );
+        host.close().await;
+    }
+
+    /// A failure that the list cannot record: the file still lists the save to run, so its error
+    /// says that the next start runs it again, and the next start does.
+    #[tokio::test]
+    async fn a_failed_save_whose_failure_cannot_be_saved_says_that_the_next_start_runs_it_again() {
+        let bench = Bench::new();
+        let list = bench.storage.join("youtube-jobs.json");
+        let held: Arc<Mutex<Option<Vec<u8>>>> = Arc::default();
+        let failing = hooked({
+            let (list, held) = (list.clone(), held.clone());
+            move || {
+                held.lock()
+                    .unwrap()
+                    .get_or_insert_with(|| block_list(&list));
+                Some("gone".to_owned())
+            }
+        });
+        let host = bench
+            .host(HostOpts {
+                youtube: Some(failing),
+                ..HostOpts::default()
+            })
+            .await;
+        let started = host
+            .mirror_provider("youtube", restart_payload("youtube"))
+            .await
+            .expect("the save starts");
+        let id = started["job"]["jobId"]
+            .as_str()
+            .unwrap_or_else(|| panic!("no job id in {started}"))
+            .to_owned();
+        until!("the save ends", ended(&job(&host, &id)));
+        let failed = job(&host, &id);
+        assert_eq!(failed["status"], "failed", "{failed}");
+        assert!(
+            error(&failed).contains("next start runs the save again"),
+            "the error says what a restart does: {failed}"
+        );
+        host.close().await;
+
+        let held = held.lock().unwrap().take().expect("the list was blocked");
+        crash_list(&list, &held);
+        let downloads = Arc::new(AtomicUsize::new(0));
+        let host = bench.host(stalling("youtube", &downloads, false)).await;
+        assert!(
+            !ended(&job(&host, &id)),
+            "the next start runs it again, as the error said"
+        );
+        host.close().await;
+    }
+
+    /// A save that placed its files but whose end cannot be recorded: the file has it importing,
+    /// which the next start ends as failed. It fails now with the reason, and the next start
+    /// lists it failed too.
+    #[tokio::test]
+    async fn a_done_save_whose_end_cannot_be_saved_fails_as_the_next_start_shows_it() {
+        let bench = Bench::new();
+        let list = bench.storage.join("youtube-jobs.json");
+        let host = bench.host(HostOpts::default()).await;
+        let gate = Arc::new(Gate::default());
+        *bench.node.gate.lock().unwrap() = Some(gate.clone());
+        let save = tokio::spawn({
+            let host = host.clone();
+            async move { save_wait(&host, "youtube", late_save("youtube", "Placed", 1, 'p')).await }
+        });
+        until!("the import writes", !gate.calls().is_empty());
+        // The files are placed and their import runs: the list's writes fail from here on.
+        let held = block_list(&list);
+        let mut settled = 0;
+        while !save.is_finished() {
+            let calls = gate.calls();
+            for key in &calls[settled..] {
+                gate.settle(key, Settle::Land);
+            }
+            settled = calls.len();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        *bench.node.gate.lock().unwrap() = None;
+        let outcome = save.await.unwrap();
+        let jobs = host.list_provider_jobs();
+        assert_eq!(jobs.len(), 1, "{jobs:?}");
+        assert!(
+            outcome["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("files were placed")),
+            "the save does not report done: {outcome}"
+        );
+        assert_eq!(jobs[0]["status"], "failed", "{}", jobs[0]);
+        let id = jobs[0]["jobId"].as_str().unwrap().to_owned();
+        host.close().await;
+
+        crash_list(&list, &held);
+        let downloads = Arc::new(AtomicUsize::new(0));
+        let host = bench.host(stalling("youtube", &downloads, false)).await;
+        assert_eq!(
+            job(&host, &id)["status"],
+            "failed",
+            "the next start shows it as this engine did"
+        );
         host.close().await;
     }
 }

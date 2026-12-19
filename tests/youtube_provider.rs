@@ -378,7 +378,11 @@ async fn run_session(scenario: &Arc<Value>, session: &Value) -> Value {
         } else if let Some(n) = step.get("cancel").and_then(Value::as_u64) {
             // What a cancel sets off (the save ends, the next one starts) happens now, before the clock
             // moves again.
-            let answer = json!(provider.cancel_job(&format!("job-{n}")));
+            let answer = json!(
+                provider
+                    .cancel_job(&format!("job-{n}"))
+                    .expect("the list is written")
+            );
             flush().await;
             put(i, answer);
         } else if step.get("info").is_some() {

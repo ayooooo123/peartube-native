@@ -273,17 +273,8 @@ impl PeerCommands {
                 acq.add(params).await.map_err(|e| e.message().to_owned())
             }
             "jobs.list" => {
-                let jobs = opts
-                    .acquirer
-                    .as_ref()
-                    .map(|a| a.list())
-                    .unwrap_or_else(|| json!([]));
-                let provider_jobs = opts
-                    .mirror
-                    .as_ref()
-                    .map(|m| Value::Array(m.provider_jobs()))
-                    .unwrap_or_else(|| json!([]));
-                Ok(json!({ "jobs": jobs, "providerJobs": provider_jobs }))
+                let (jobs, complete) = api.jobs();
+                Ok(json!({ "jobs": jobs, "complete": complete }))
             }
             "jobs.get" => {
                 let id = str_field(&params, "id");
@@ -309,7 +300,10 @@ impl PeerCommands {
                     }
                 }
                 if let Some(mirror) = opts.mirror.as_ref()
-                    && mirror.cancel_provider_job(id).is_some()
+                    && mirror
+                        .cancel_provider_job(id)
+                        .map_err(|error| error.message().to_owned())?
+                        .is_some()
                 {
                     return Ok(json!({ "removed": true, "id": id }));
                 }

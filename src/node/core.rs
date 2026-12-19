@@ -3271,6 +3271,19 @@ impl Node for CoreNode {
         hex(&self.net().peer_key())
     }
 
+    fn account_key(&self) -> String {
+        if let Some(key) = self.inner.opts["accountKey"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+        {
+            return key.to_owned();
+        }
+        lock(&self.inner.vault)
+            .as_ref()
+            .map(|vault| vault.account_key.clone())
+            .unwrap_or_default()
+    }
+
     fn closing(&self) -> bool {
         self.inner.closing.load(Ordering::Acquire)
     }

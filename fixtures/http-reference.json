@@ -301,7 +301,7 @@
             "access-control-expose-headers": "content-length, content-range, accept-ranges, content-disposition",
             "cross-origin-resource-policy": "cross-origin"
           },
-          "body": "{\"jobs\":[{\"jobId\":\"job-1\",\"state\":\"queued\"}]}"
+          "body": "{\"jobs\":[{\"jobId\":\"job-1\",\"state\":\"queued\"}],\"complete\":true}"
         },
         {
           "method": "GET",
@@ -1136,7 +1136,7 @@
             "access-control-expose-headers": "content-length, content-range, accept-ranges, content-disposition",
             "cross-origin-resource-policy": "cross-origin"
           },
-          "body": "{\"jobs\":[{\"jobId\":\"job-1\",\"state\":\"queued\"},{\"jobId\":\"11111111-1111-1111-1111-111111111111\",\"plugin\":\"soulseek\",\"status\":\"transferring\"}]}"
+          "body": "{\"jobs\":[{\"jobId\":\"job-1\",\"state\":\"queued\"},{\"jobId\":\"11111111-1111-1111-1111-111111111111\",\"plugin\":\"soulseek\",\"status\":\"transferring\"}],\"complete\":true}"
         },
         {
           "method": "GET",
@@ -1766,7 +1766,7 @@
             "access-control-expose-headers": "content-length, content-range, accept-ranges, content-disposition",
             "cross-origin-resource-policy": "cross-origin"
           },
-          "body": "{\"jobs\":[{\"jobId\":\"fallback\"},{\"jobId\":\"33333333-3333-3333-3333-333333333333\",\"state\":\"queued\"}]}"
+          "body": "{\"jobs\":[{\"jobId\":\"fallback\"},{\"jobId\":\"33333333-3333-3333-3333-333333333333\",\"state\":\"queued\"}],\"complete\":false}"
         },
         {
           "method": "GET",

@@ -556,7 +556,7 @@ async fn an_album_is_imported_listed_and_removed_and_soulseek_follows_its_settin
     );
     assert_eq!(
         call("GET", "/v1/jobs", Value::Null).await.1,
-        json!({ "jobs": [] })
+        json!({ "jobs": [], "complete": true })
     );
 
     // The owner removes the album and the mirrored track. The owner's files stay; the mirror's go.
@@ -789,7 +789,8 @@ async fn a_restart_during_the_startup_import_waits_for_one_film_and_imports_each
         "the restart waited for the whole import: {at_the_answer:?}"
     );
 
-    // The plugins are listed once they have started, which is after the import.
+    // The plugins are listed from `onstarting` on (app #936); the import's result comes once the
+    // startup import ends.
     let asked = std::time::Instant::now();
     let import = loop {
         let plugins = tokio::task::spawn_blocking(move || get_json(addr, "/v1/plugins"))
@@ -798,13 +799,14 @@ async fn a_restart_during_the_startup_import_waits_for_one_film_and_imports_each
         let import = plugins["plugins"]
             .as_array()
             .and_then(|plugins| plugins.iter().find(|plugin| plugin["name"] == "watch-dir"))
+            .filter(|import| !import["lastResult"].is_null())
             .cloned();
         if let Some(import) = import {
             break import;
         }
         assert!(
             asked.elapsed() < Duration::from_secs(60),
-            "the plugins never started after the restart"
+            "the startup import never ended after the restart"
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     };

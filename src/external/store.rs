@@ -1568,6 +1568,18 @@ pub(crate) fn write_json_state(path: &Path, bytes: &[u8]) -> Result<(), StateRea
     write_json_state_mode(path, bytes, Some(0o600))
 }
 
+#[cfg(test)]
+static FAIL_NEXT_PARENT_SYNC: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Mutex::default);
+
+/// Inject a directory-sync failure after a real rename, scoped to one test's temporary file.
+#[cfg(test)]
+pub(crate) fn fail_next_parent_sync(path: &Path) {
+    FAIL_NEXT_PARENT_SYNC
+        .lock()
+        .expect("sync faults")
+        .insert(path.to_owned());
+}
+
 /// `writeJsonState` with the app's `mode` option: `None` creates the file with mode 0666 less the
 /// umask, as the app does when it passes no mode.
 pub(crate) fn write_json_state_mode(
@@ -1575,6 +1587,24 @@ pub(crate) fn write_json_state_mode(
     bytes: &[u8],
     mode: Option<u32>,
 ) -> Result<(), StateReadError> {
+    match replace_json_state(path, bytes, mode)? {
+        Replacement::Durable => Ok(()),
+        Replacement::Unsynced(error) => Err(StateReadError::unreadable(error)),
+    }
+}
+
+/// A failed parent sync cannot undo a rename. A caller that publishes in-memory state for
+/// the same file needs to distinguish this from a failed replacement.
+pub(crate) enum Replacement {
+    Durable,
+    Unsynced(std::io::Error),
+}
+
+pub(crate) fn replace_json_state(
+    path: &Path,
+    bytes: &[u8],
+    mode: Option<u32>,
+) -> Result<Replacement, StateReadError> {
     #[cfg(not(unix))]
     let _ = mode;
     guard_state_write(path)?;
@@ -1608,16 +1638,30 @@ pub(crate) fn write_json_state_mode(
                 fs::Permissions::from_mode(mode),
             ))?;
         }
-        fs::rename(&tmp, path)?;
-        sync_parent_dir(parent)
+        fs::rename(&tmp, path)
     })();
 
     if let Err(e) = write {
         fs::remove_file(&tmp).ok();
         return Err(StateReadError::unreadable(e));
     }
-    recover_path(path);
-    Ok(())
+    #[cfg(test)]
+    if FAIL_NEXT_PARENT_SYNC
+        .lock()
+        .expect("sync faults")
+        .remove(path)
+    {
+        return Ok(Replacement::Unsynced(std::io::Error::other(
+            "parent sync failed",
+        )));
+    }
+    Ok(match sync_parent_dir(parent) {
+        Ok(()) => {
+            recover_path(path);
+            Replacement::Durable
+        }
+        Err(error) => Replacement::Unsynced(error),
+    })
 }
 
 fn serialize_config(cfg: &ExternalConfig) -> Result<String, ExternalError> {

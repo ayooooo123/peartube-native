@@ -921,8 +921,11 @@ impl Relay {
                 ..MirrorOptions::default()
             },
         ));
-        // `onstarting`: from here on a stop can close the host, also while it starts.
+        // `onstarting`: from here on a stop can close the host, also while it starts, and
+        // (`state.mirror = mirrorHost = host`) the API reaches the plugins and lists every
+        // provider's jobs, not only after the startup backfill.
         *self.0.host.lock().unwrap() = Some(mirror.clone());
+        *self.0.mirror.lock().expect("the mirror slot") = Some(mirror.clone());
         node.serve_search(search_serve(&media_check, global_search));
         let (done, started) = tokio::sync::watch::channel(false);
         let replication = self
@@ -938,11 +941,9 @@ impl Relay {
         // Plugins start after the node answers: the channel backfill and the folder import can
         // take a while on a large library.
         tokio::spawn({
-            let (host, slot, notify) = (mirror.clone(), self.0.mirror.clone(), notify.clone());
+            let (host, notify) = (mirror.clone(), notify.clone());
             async move {
                 host.startup().await;
-                // `state.mirror = mirror`: the API reaches the plugins from here on.
-                *slot.lock().unwrap() = Some(host.clone());
                 if global_search && !host.is_closed() {
                     let host = host.clone();
                     tokio::spawn(async move {
@@ -1910,10 +1911,6 @@ impl MirrorBridge {
     }
 }
 
-fn mirror_error(error: crate::mirror::MirrorError) -> HttpError {
-    HttpError::new(error.status.unwrap_or(500), error.message)
-}
-
 impl http::SourceSearch for MirrorHost<CoreNode> {
     fn search<'a>(
         &'a self,
@@ -1923,7 +1920,7 @@ impl http::SourceSearch for MirrorHost<CoreNode> {
         Box::pin(async move {
             self.search_sources(query, on_source)
                 .await
-                .map_err(mirror_error)
+                .map_err(HttpError::from)
         })
     }
 }
@@ -1940,7 +1937,7 @@ impl http::Mirror for MirrorBridge {
     ) -> BoxFuture<'a, Result<Value, HttpError>> {
         Box::pin(async move {
             let mirror = self.open()?;
-            mirror.run(plugin, payload).await.map_err(mirror_error)
+            mirror.run(plugin, payload).await.map_err(HttpError::from)
         })
     }
 
@@ -1961,13 +1958,13 @@ impl http::Mirror for MirrorBridge {
                 http::ProviderCall::Browse => mirror.browse_provider(name, payload).await,
                 http::ProviderCall::Mirror => mirror.mirror_provider(name, payload).await,
             }
-            .map_err(mirror_error)
+            .map_err(HttpError::from)
         })
     }
 
-    fn provider_jobs(&self) -> Vec<Value> {
+    fn provider_jobs(&self) -> (Vec<Value>, bool) {
         self.current()
-            .map(|mirror| mirror.list_provider_jobs())
+            .map(|mirror| mirror.provider_jobs())
             .unwrap_or_default()
     }
 
@@ -1975,8 +1972,11 @@ impl http::Mirror for MirrorBridge {
         self.current()?.get_provider_job(id)
     }
 
-    fn cancel_provider_job(&self, id: &str) -> Option<Value> {
-        self.current()?.cancel_provider_job(id)
+    fn cancel_provider_job(&self, id: &str) -> Result<Option<Value>, HttpError> {
+        let Some(mirror) = self.current() else {
+            return Ok(None);
+        };
+        mirror.cancel_provider_job(id).map_err(HttpError::from)
     }
 
     fn retry_provider_job(&self, id: &str) -> Option<Value> {
@@ -2682,6 +2682,221 @@ mod tests {
             );
         }
         tokio::time::timeout(std::time::Duration::from_secs(5), shutdown.as_mut())
+            .await
+            .expect("the shutdown completes");
+    }
+
+    /// App #936: from `onstarting` on, `GET /v1/jobs` lists every provider's jobs and says the
+    /// list is `complete`, also while the plugin host's startup (its backfill) still runs.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_job_list_is_complete_while_the_plugin_host_starts() {
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn request(addr: SocketAddr, route: &str, status: u16) -> Value {
+            send(addr, route, "", status).await
+        }
+
+        async fn send(addr: SocketAddr, route: &str, body: &str, status: u16) -> Value {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                let mut stream = tokio::net::TcpStream::connect(addr)
+                    .await
+                    .expect("loopback");
+                let message = format!(
+                    "{route} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(message.as_bytes()).await.expect("request");
+                let mut raw = String::new();
+                stream.read_to_string(&mut raw).await.expect("response");
+                let (headers, body) = raw.split_once("\r\n\r\n").expect("headers end");
+                assert!(headers.starts_with(&format!("HTTP/1.1 {status} ")), "{raw}");
+                serde_json::from_str(body).expect("a JSON body")
+            })
+            .await
+            .expect("the API answers")
+        }
+
+        const ID: &str = "11111111-2222-4333-8444-555555555555";
+        const REMOVED: &str = "11111111-2222-4333-8444-555555555556";
+
+        let storage = tempfile::tempdir().expect("a temporary storage folder");
+        let created = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("a clock after 1970")
+            .as_millis();
+        let kept = json!({ "jobId": ID, "status": "done", "phase": "done",
+            "title": "Kept", "created": u64::try_from(created).expect("a millisecond clock") });
+        std::fs::write(
+            storage.path().join("youtube-jobs.json"),
+            json!({ "version": 1, "jobs": [kept, {
+                "jobId": REMOVED, "created": kept["created"], "status": "done"
+            }] })
+            .to_string(),
+        )
+        .expect("write the job list");
+        let env: HashMap<String, String> = [
+            ("PEARTUBE_STORAGE", storage.path().display().to_string()),
+            ("PEARTUBE_API_HOST", "127.0.0.1".into()),
+            ("PEARTUBE_API_PORT", "0".into()),
+            ("PEARTUBE_STREAM_HOST", "127.0.0.1".into()),
+            ("PEARTUBE_STREAM_PORT", "0".into()),
+            ("PEARTUBE_HTTPS_PORT", "0".into()),
+            ("PEARTUBE_BOOTSTRAP", "127.0.0.1:9".into()),
+            ("PEARTUBE_LAN", "0".into()),
+        ]
+        .into_iter()
+        .map(|(name, value)| (name.to_owned(), value))
+        .collect();
+        let relay = Relay::listen(env)
+            .await
+            .expect("the API listens on loopback");
+        let release = crate::mirror::startup_hold::hold(&relay.0.storage.display().to_string());
+        // `start` returns once the plugins have started: the held startup keeps it waiting.
+        let starting = tokio::spawn({
+            let relay = relay.clone();
+            async move { relay.start().await }
+        });
+        // `onstarting`: the relay holds the opened plugin host.
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while relay.0.host.lock().expect("the host slot").is_none() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the plugin host opens");
+
+        let addr = relay.addresses()[0];
+        let jobs = request(addr, "GET /v1/jobs", 200).await;
+        assert_eq!(jobs["complete"], true, "{jobs}");
+        assert!(
+            jobs["jobs"]
+                .as_array()
+                .is_some_and(|jobs| jobs.iter().any(|job| job["jobId"] == ID)),
+            "the provider's job is listed while the startup is held: {jobs}"
+        );
+
+        let downloads = {
+            let host = relay.0.host.lock().expect("the host slot");
+            crate::mirror::startup_hold::hold_download(host.as_deref().expect("host"))
+        };
+        let file = storage.path().join("youtube-jobs.json");
+        // Remove before any transfer can finish and consume the next injected sync fault.
+        crate::external::store::fail_next_parent_sync(&file);
+        let error = request(addr, &format!("DELETE /v1/jobs/{REMOVED}"), 503).await;
+        assert_eq!(error["code"], "JOB_DURABILITY_UNCERTAIN", "{error}");
+        assert_eq!(error["jobId"], REMOVED, "{error}");
+        assert_eq!(
+            error["error"],
+            format!("Job {REMOVED}: the change may have applied; check status before retrying.")
+        );
+        let save = "POST /v1/providers/youtube/mirror";
+        let payload = json!({
+            "artist": "An artist", "album": "A record",
+            "tracks": [{ "videoId": "abcdefghij1", "title": "Song" }]
+        });
+        crate::external::store::fail_next_parent_sync(&file);
+        let admission = send(addr, save, &payload.to_string(), 503).await;
+        let id = admission["jobId"].as_str().expect("uncertain admission id");
+        assert_eq!(admission["code"], "JOB_DURABILITY_UNCERTAIN");
+        assert_eq!(
+            admission["error"],
+            format!("Job {id}: the change may have applied; check status before retrying.")
+        );
+        let mut retry = payload;
+        retry["jobId"] = json!(id);
+        let same = send(addr, save, &retry.to_string(), 200).await;
+        assert_eq!(same["queued"], true);
+        assert_eq!(same["job"]["jobId"], id);
+        let run = "POST /v1/plugins/youtube/run";
+        let mut mismatch = retry.clone();
+        mismatch["album"] = json!("Another");
+        let conflict = send(addr, run, &mismatch.to_string(), 409).await;
+        assert_eq!(conflict["code"], "JOB_CONFLICT");
+        assert_eq!(conflict["jobId"], id);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while downloads.0.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the download starts");
+        crate::external::store::fail_next_parent_sync(&file);
+        let cancel = request(addr, &format!("DELETE /v1/jobs/{id}"), 503).await;
+        assert_eq!(cancel, admission);
+        assert_eq!(downloads.0.load(Ordering::SeqCst), 1);
+
+        let remaining = request(addr, "GET /v1/jobs", 200).await;
+        assert!(
+            remaining["jobs"]
+                .as_array()
+                .expect("jobs")
+                .iter()
+                .all(|job| job["jobId"] != REMOVED),
+            "{remaining}"
+        );
+
+        release.notify_one();
+        tokio::time::timeout(std::time::Duration::from_secs(30), starting)
+            .await
+            .expect("the start ends once the plugins have started")
+            .expect("the start ran")
+            .expect("the relay starts");
+
+        // During a restart close_locked stops the plugins before it detaches the API.
+        let host = relay
+            .0
+            .host
+            .lock()
+            .expect("the host slot")
+            .clone()
+            .expect("the host");
+        tokio::time::timeout(Duration::from_secs(10), host.close())
+            .await
+            .expect("the plugins stop");
+        let error = request(addr, &format!("DELETE /v1/jobs/{ID}"), 503).await;
+        assert!(
+            error["error"]
+                .as_str()
+                .is_some_and(|message| message.contains("not removed")),
+            "{error}"
+        );
+        assert_eq!(host.get_provider_job(ID).expect("listed")["status"], "done");
+        drop(host);
+
+        // Reopening with one unreadable provider must not hide another provider's jobs.
+        let blocked = storage.path().join("soundcloud-jobs.json");
+        if blocked.exists() {
+            std::fs::remove_file(&blocked).expect("empty test store");
+        }
+        std::fs::create_dir(&blocked).expect("unreadable store");
+        let peer = crate::peer_commands::PeerCommands::new();
+        peer.set_api(Some(relay.0.api.clone()));
+        for complete in [false, true] {
+            if complete {
+                std::fs::remove_dir(&blocked).expect("restore store");
+                std::fs::write(&blocked, br#"{"version":1,"jobs":[]}"#).expect("empty store");
+            }
+            tokio::time::timeout(Duration::from_secs(30), relay.reopen())
+                .await
+                .expect("reopen ends")
+                .expect("reopen relay");
+            let response = request(addr, "GET /v1/jobs", 200).await;
+            assert_eq!(response["complete"], complete, "{response}");
+            let jobs = response["jobs"].as_array().expect("jobs");
+            assert!(jobs.iter().any(|j| j["jobId"] == ID), "{response}");
+            assert!(jobs.iter().all(|j| j["jobId"] != REMOVED), "{response}");
+            assert!(jobs.iter().all(|j| j["jobId"] != id), "{response}");
+            let remote = peer
+                .dispatch_control("jobs.list", Value::Null)
+                .await
+                .expect("jobs.list");
+            assert_eq!(remote, response);
+        }
+        let missing = send(addr, run, &retry.to_string(), 404).await;
+        assert_eq!(missing["code"], "JOB_NOT_FOUND");
+        assert_eq!(missing["jobId"], id);
+        tokio::time::timeout(std::time::Duration::from_secs(10), relay.shutdown())
             .await
             .expect("the shutdown completes");
     }

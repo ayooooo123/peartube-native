@@ -79,6 +79,7 @@ const acquirer = {
 }
 
 const mirror = {
+  jobsReady: true,
   list: () => [{ name: 'http-acquire' }],
   run: async (plugin, payload) => ({ plugin, payload })
 }

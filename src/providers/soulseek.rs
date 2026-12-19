@@ -43,7 +43,7 @@ use self::place::{LoneTrack, peer_folder_hint, place_single_track};
 use self::rank::{Candidate, PeerFile, ShareList, rank, share_list};
 use super::staging::{
     ALBUM_PIN, Cancelled, Place, PlaceAndScan, PlaceError, Scan, format_album_dir, free_path,
-    free_paths, is_release_id, note_mirrored, placed_here, safe_segment, split_ext,
+    free_paths, is_release_id, note_mirrored, placed_here, resolve, safe_segment, split_ext,
 };
 use crate::acquire::{OsRandom, RandomSource};
 use crate::app_settings::{js_string, js_string_or_empty, js_truthy};
@@ -306,22 +306,6 @@ fn identity_at(_path: &Path) -> std::io::Result<Option<String>> {
 struct PartDir {
     dir: String,
     token: String,
-}
-
-/// `path` made absolute, with `.` and `..` taken out (`path.resolve`).
-fn resolve(path: &Path) -> PathBuf {
-    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
-    let mut out = PathBuf::new();
-    for part in absolute.components() {
-        match part {
-            std::path::Component::ParentDir => {
-                out.pop();
-            }
-            std::path::Component::CurDir => {}
-            other => out.push(other),
-        }
-    }
-    out
 }
 
 /// What placements in the import folder `root` use.
@@ -1083,6 +1067,7 @@ struct Inner {
     no_answer_ms: u64,
     no_connect_ms: u64,
     durable: bool,
+    jobs_loaded: bool,
     onchange: Option<Arc<dyn Fn() + Send + Sync>>,
     backend: Option<Arc<dyn Backend>>,
     random: Arc<dyn RandomSource>,
@@ -1130,7 +1115,7 @@ impl Provider {
             };
             load_persisted_jobs(&options.storage, &placer, (options.now_ms)())
         } else {
-            Vec::new()
+            Some(Vec::new())
         };
         let provider = Self(Arc::new(Inner {
             staging_root,
@@ -1144,6 +1129,7 @@ impl Provider {
             no_answer_ms: options.no_answer_ms,
             no_connect_ms: options.no_connect_ms,
             durable,
+            jobs_loaded: restored.is_some(),
             onchange: options.onchange,
             backend: options.backend,
             random: options.random,
@@ -1159,7 +1145,7 @@ impl Provider {
                 client_key: String::new(),
                 login: None,
                 closed: false,
-                jobs: restored,
+                jobs: restored.unwrap_or_default(),
                 browse_cache: Vec::new(),
                 browse_seq: 0,
                 seen_files: HashMap::new(),
@@ -3180,6 +3166,19 @@ impl Provider {
 
     /// Manually retries a failed durable job, reusing its completed tracks and `.part` files.
     pub fn retry_job(&self, job_id: &str, place_and_scan: Option<PlaceAndScan>) -> Option<Value> {
+        self.retry_job_when(job_id, place_and_scan, || true)
+    }
+
+    pub(crate) fn jobs_loaded(&self) -> bool {
+        self.0.jobs_loaded
+    }
+
+    pub(crate) fn retry_job_when(
+        &self,
+        job_id: &str,
+        place_and_scan: Option<PlaceAndScan>,
+        ready: impl FnOnce() -> bool,
+    ) -> Option<Value> {
         if !self.0.durable {
             return None;
         }
@@ -3187,7 +3186,7 @@ impl Provider {
             *self.0.place_and_scan.lock().expect("soulseek host") = Some(host.clone());
         }
         let job = self.job(job_id)?;
-        let (should_spawn, should_wake) = {
+        let (queued, should_spawn, should_wake) = {
             let state = self.state();
             if state.closed {
                 return Some(Value::Object(job.view(self.now())));
@@ -3195,9 +3194,9 @@ impl Provider {
             let mut record = job.record.lock().expect("soulseek job");
             if record.active_runner {
                 let can_kick = matches!(record.status, "queued" | "transferring");
-                (false, can_kick)
+                (false, false, can_kick && ready())
             } else if record.status != "failed" || record.saved {
-                (false, false)
+                (false, false, false)
             } else {
                 record.status = "queued";
                 record.phase = Phase::Queued.as_str();
@@ -3209,18 +3208,22 @@ impl Provider {
                 record.speed = 0;
                 record.queue_place = None;
                 record.progress_at = self.now();
-                record.active_runner = true;
-                (true, false)
+                // Check under the same lock as resume_persisted. Either startup claims
+                // the queued job, or it has passed and Retry claims it, never both.
+                record.active_runner = ready();
+                (true, record.active_runner, false)
             }
         };
         if should_wake {
             self.0.wake.notify_waiters();
         }
+        if queued {
+            self.save_jobs();
+            self.changed();
+        }
         if should_spawn {
             let host = place_and_scan
                 .or_else(|| self.0.place_and_scan.lock().expect("soulseek host").clone());
-            self.save_jobs();
-            self.changed();
             tokio::spawn(self.clone().run_download(None, job.clone(), host));
         }
         Some(Value::Object(job.view(self.now())))
@@ -3899,7 +3902,7 @@ fn is_transient_error(error: &SoulseekError) -> bool {
         || contains_ignore_case(&error.message, "upload denied"))
 }
 
-fn load_persisted_jobs(storage: &str, placer: &Placer<'_>, now: u64) -> Vec<Arc<Job>> {
+fn load_persisted_jobs(storage: &str, placer: &Placer<'_>, now: u64) -> Option<Vec<Arc<Job>>> {
     let path = Path::new(storage).join(JOBS_FILENAME);
     // A corrupt snapshot is moved aside and later saves refuse, so a bad file never costs the
     // durable jobs it held. One bad entry is skipped; the others load.
@@ -3916,7 +3919,7 @@ fn load_persisted_jobs(storage: &str, placer: &Placer<'_>, now: u64) -> Vec<Arc<
         Ok(entries) => entries,
         Err(error) => {
             eprintln!("soulseek jobs load failed: {}", error.message());
-            return Vec::new();
+            return None;
         }
     };
     let mut jobs = Vec::new();
@@ -4064,7 +4067,7 @@ fn load_persisted_jobs(storage: &str, placer: &Placer<'_>, now: u64) -> Vec<Arc<
             }),
         }));
     }
-    jobs
+    Some(jobs)
 }
 
 /// The tags in the first megabyte of a file, when it has any.
@@ -4172,7 +4175,7 @@ mod persisted_jobs_tests {
             move_file: &move_file,
             storage,
         };
-        load_persisted_jobs(storage, &placer, NOW)
+        load_persisted_jobs(storage, &placer, NOW).unwrap_or_default()
     }
 
     fn entry(id: &str, items: Value) -> Value {

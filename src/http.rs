@@ -223,12 +223,12 @@ pub trait Mirror: Send + Sync {
         name: &'a str,
         payload: Value,
     ) -> BoxFuture<'a, Result<Value, HttpError>>;
-    /// `listProviderJobs()`.
-    fn provider_jobs(&self) -> Vec<Value>;
+    /// The available jobs and whether all provider job stores have opened successfully.
+    fn provider_jobs(&self) -> (Vec<Value>, bool);
     /// `getProviderJob(id)`.
     fn provider_job(&self, id: &str) -> Option<Value>;
-    /// `cancelProviderJob(id)`.
-    fn cancel_provider_job(&self, id: &str) -> Option<Value>;
+    /// `cancelProviderJob(id)`: fails when the provider cannot keep the change.
+    fn cancel_provider_job(&self, id: &str) -> Result<Option<Value>, HttpError>;
     /// `retryProviderJob(id)`: restart a failed durable provider job keeping partial progress.
     fn retry_provider_job(&self, _id: &str) -> Option<Value> {
         None
@@ -677,8 +677,9 @@ impl<N: Node> Api<N> {
         )
     }
 
-    /// `acquirer.list()` (or the fallback list) plus the providers' jobs: `GET /v1/jobs`.
-    fn jobs(&self) -> Value {
+    /// `acquirer.list()` (or the fallback list) plus the providers' jobs: `GET /v1/jobs`. With
+    /// it, whether every job store is available. Clients keep missing jobs on a partial list.
+    pub(crate) fn jobs(&self) -> (Value, bool) {
         let mut jobs = match &self.options.acquirer {
             Some(acquirer) => acquirer.list(),
             None => self
@@ -688,10 +689,16 @@ impl<N: Node> Api<N> {
                 .map(|jobs| jobs())
                 .unwrap_or_else(|| Value::Array(Vec::new())),
         };
-        if let (Some(mirror), Value::Array(jobs)) = (&self.options.mirror, &mut jobs) {
-            jobs.extend(mirror.provider_jobs());
+        let (provider_jobs, complete) = self
+            .options
+            .mirror
+            .as_ref()
+            .map(|mirror| mirror.provider_jobs())
+            .unwrap_or_default();
+        if let Value::Array(jobs) = &mut jobs {
+            jobs.extend(provider_jobs);
         }
-        jobs
+        (jobs, complete)
     }
 
     /// `diagnosticsReport(state, extra)` over this API's node, acquirer and providers: the
@@ -701,7 +708,7 @@ impl<N: Node> Api<N> {
             Some(node) => Some(crate::diagnostics::channel(&node.status().await)),
             None => None,
         };
-        let jobs = self.jobs();
+        let (jobs, _) = self.jobs();
         crate::diagnostics::report(channel, jobs.as_array().map_or(&[], Vec::as_slice), extra)
     }
 
@@ -2194,7 +2201,8 @@ impl<N: Node> Api<N> {
             return acquirer.add(request).await.map(Some);
         }
         if *method == Method::GET && path == "/v1/jobs" {
-            return Ok(Some(json!({ "jobs": self.jobs() })));
+            let (jobs, complete) = self.jobs();
+            return Ok(Some(json!({ "jobs": jobs, "complete": complete })));
         }
         if let Some(id) = job_id(path)
             && matches!(*method, Method::GET | Method::DELETE)
@@ -2218,10 +2226,13 @@ impl<N: Node> Api<N> {
                 return Ok(Some(job));
             }
             // A job that is not the acquirer's is a provider's mirror.
-            return Ok(self.options.mirror.as_ref().and_then(|mirror| match get {
-                true => mirror.provider_job(&id),
+            let Some(mirror) = &self.options.mirror else {
+                return Ok(None);
+            };
+            return match get {
+                true => Ok(mirror.provider_job(&id)),
                 false => mirror.cancel_provider_job(&id),
-            }));
+            };
         }
         if *method == Method::POST && path == "/v1/jobs/resume" {
             if let Some(acquirer) = &self.options.acquirer {

@@ -21,8 +21,8 @@ use sha2::{Digest, Sha256};
 use url::Url;
 
 use super::staging::save_jobs::{
-    Counted, JOBS_KEPT, JOBS_MOST, Job, JobRecord, NoteKey, PlaceFile, SavedFile, fail_save,
-    finish_save, place_files, remove_scratch, skipped_note,
+    Cancel, Counted, Job, JobRecord, JobStore, NoteKey, PlaceFile, SavedFile, fail_save,
+    finish_save, place_files, remove_scratch, resume_saves, skipped_note,
 };
 use super::staging::{Cancelled, Place, PlaceAndScan, Scan, safe_segment, split_ext};
 use super::youtube::{Backend, Fetch, Picture, ProgressFn, YoutubeError};
@@ -45,6 +45,7 @@ const THUMBS_KEPT: usize = 64;
 
 pub struct Options {
     pub storage: String,
+    pub account_key: Arc<dyn Fn() -> String + Send + Sync>,
     pub staging_root: Option<String>,
     pub staging_label: String,
     pub backend: Option<Arc<dyn Backend>>,
@@ -67,6 +68,7 @@ impl Options {
     ) -> Self {
         Self {
             storage: storage.into(),
+            account_key: Arc::new(String::new),
             staging_root: None,
             staging_label: "storage".to_owned(),
             backend,
@@ -384,6 +386,9 @@ struct Inner {
     onchange: Option<Arc<dyn Fn() + Send + Sync>>,
     random: Arc<dyn RandomSource>,
     now_ms: Arc<dyn Fn() -> u64 + Send + Sync>,
+    /// `<storage>/soundcloud-jobs.json`.
+    store: JobStore,
+    account_key: Arc<dyn Fn() -> String + Send + Sync>,
     state: Mutex<State>,
 }
 
@@ -406,6 +411,7 @@ impl Provider {
                 .to_string_lossy()
                 .into_owned()
         });
+        let (store, jobs) = JobStore::open(&options.storage, NAME, (options.now_ms)());
         let provider = Self(Arc::new(Inner {
             storage: options.storage,
             staging_root,
@@ -417,9 +423,11 @@ impl Provider {
             search_timeout_ms: options.search_timeout_ms,
             onchange: options.onchange,
             random: options.random,
+            account_key: options.account_key,
             now_ms: options.now_ms,
+            store,
             state: Mutex::new(State {
-                jobs: Vec::new(),
+                jobs,
                 closed: false,
                 chain: futures_util::future::ready(()).boxed().shared(),
                 client_id: None,
@@ -445,7 +453,14 @@ impl Provider {
         (self.0.now_ms)()
     }
 
-    fn changed(&self) {
+    /// A job changed: the list on disk follows, then `onchange`.
+    fn changed(&self) -> bool {
+        let saved = self.0.store.save(|| self.state().jobs.clone(), self.now());
+        self.notify();
+        saved
+    }
+
+    fn notify(&self) {
         if let Some(onchange) = &self.0.onchange {
             onchange();
         }
@@ -456,10 +471,7 @@ impl Provider {
     }
 
     fn err(status: u16, message: impl Into<String>) -> YoutubeError {
-        YoutubeError {
-            message: message.into(),
-            status: Some(status),
-        }
+        YoutubeError::status(status, message)
     }
 
     fn backend(&self) -> Result<Arc<dyn Backend>, YoutubeError> {
@@ -622,24 +634,47 @@ impl Provider {
         Ok(json!({ "candidates": shown, "cap": SOUNDCLOUD_SEARCH_CAP, "truncated": truncated }))
     }
 
-    fn trim_jobs(state: &mut State) {
-        if state.jobs.len() <= JOBS_MOST {
-            return;
-        }
-        let mut left = state.jobs.len();
-        state.jobs.retain(|job| {
-            let over = left > JOBS_KEPT && matches!(job.status(), "done" | "failed" | "cancelled");
-            if over {
-                left -= 1;
-            }
-            !over
-        });
-    }
-
     pub async fn mirror(
         &self,
         payload: &Value,
         place_and_scan: Option<PlaceAndScan>,
+    ) -> Result<Value, YoutubeError> {
+        self.start(payload, place_and_scan, None).await
+    }
+
+    fn job(&self, job_id: &str) -> Option<Arc<Job>> {
+        self.state().jobs.iter().find(|j| j.id == job_id).cloned()
+    }
+
+    /// Runs again the saves that the last close interrupted ([`resume_saves`]).
+    pub fn resume_persisted(&self, place_and_scan: Option<PlaceAndScan>) {
+        let (provider, finder, changed) = (self.clone(), self.clone(), self.clone());
+        resume_saves(
+            &self.0.store,
+            move |id| finder.job(id),
+            move |request, resumed| {
+                let (provider, host) = (provider.clone(), place_and_scan.clone());
+                async move {
+                    provider
+                        .start(&request, host, Some(resumed))
+                        .await
+                        .map(drop)
+                        .map_err(|error| error.message)
+                }
+                .boxed()
+            },
+            move || {
+                changed.changed();
+            },
+        );
+    }
+
+    /// `mirror`; `resumed`: a job that a restart runs again.
+    async fn start(
+        &self,
+        payload: &Value,
+        place_and_scan: Option<PlaceAndScan>,
+        resumed: Option<Arc<Job>>,
     ) -> Result<Value, YoutubeError> {
         let backend = self.backend()?;
         let named = |value: Option<&Value>, fallback: &str| {
@@ -741,17 +776,25 @@ impl Provider {
             tracks,
         };
         let now = self.now();
+        let (id, created) = match &resumed {
+            Some(queued) => (queued.id.clone(), queued.record().created),
+            None => (self.0.random.uuid_v4(), now),
+        };
         let job = Arc::new(Job {
-            id: self.0.random.uuid_v4(),
+            id,
+            account_key: resumed
+                .as_ref()
+                .map_or_else(|| (self.0.account_key)(), |old| old.account_key.clone()),
             plugin: NAME,
             controller: Controller::new(),
+            waiters: Mutex::new(Some(Vec::new())),
             record: Mutex::new(JobRecord {
                 release: plan.release.clone(),
                 title: plan.album_title.clone(),
                 audio: None,
                 status: "queued",
                 phase: "queued",
-                created: now,
+                created,
                 file: file_of(&plan.tracks[0], ".mp3"),
                 file_index: 1,
                 file_count: plan.tracks.len(),
@@ -766,34 +809,30 @@ impl Provider {
                 done: None,
             }),
         });
-        let (turn_over, over) = tokio::sync::oneshot::channel::<()>();
-        let before = {
-            let mut state = self.state();
-            Self::trim_jobs(&mut state);
-            state.jobs.push(job.clone());
-            let this = async move {
-                let _ = over.await;
-            };
-            std::mem::replace(&mut state.chain, this.boxed().shared())
+        let admission = {
+            let mut held = self.0.store.hold();
+            let jobs = self.state().jobs.clone();
+            held.admit(jobs, &job, resumed.as_ref(), payload, now, |jobs, turn| {
+                let mut state = self.state();
+                state.jobs = jobs;
+                std::mem::replace(&mut state.chain, turn)
+            })?
         };
-        self.changed();
-        let save = tokio::spawn({
-            let (provider, job) = (self.clone(), job.clone());
-            async move {
-                let _turn_over = turn_over;
-                before.await;
-                provider.save(&backend, &job, &plan, place_and_scan).await
-            }
-        });
-        if payload.get("wait") == Some(&Value::Bool(true)) {
-            return save.await.unwrap_or_else(|e| {
-                Err(YoutubeError {
-                    message: e.to_string(),
-                    status: None,
-                })
-            });
-        }
-        Ok(json!({ "queued": true, "job": job.view(self.now()) }))
+        let (provider, running) = (self.clone(), job.clone());
+        admission
+            .run(
+                &job,
+                payload["wait"] == true,
+                now,
+                || self.notify(),
+                async move {
+                    let receipt = provider
+                        .save(&backend, &running, &plan, place_and_scan)
+                        .await?;
+                    provider.0.store.confirmed(&running, receipt)
+                },
+            )
+            .await
     }
 
     fn stopped(&self, job: &Job) -> bool {
@@ -831,15 +870,9 @@ impl Provider {
         place_and_scan: Option<PlaceAndScan>,
         work_dir: &mut Option<PathBuf>,
     ) -> Result<Value, YoutubeError> {
-        let io = |e: std::io::Error| YoutubeError {
-            message: e.to_string(),
-            status: None,
-        };
+        let io = |e: std::io::Error| YoutubeError::plain(e.to_string());
         if self.stopped(job) {
-            return Err(YoutubeError {
-                message: "Cancelled".to_owned(),
-                status: None,
-            });
+            return Err(YoutubeError::cancelled());
         }
         let work_root = self.work_root();
         std::fs::create_dir_all(&work_root).map_err(io)?;
@@ -850,10 +883,7 @@ impl Provider {
         let mut done_bytes = 0u64;
         for (i, track) in plan.tracks.iter().enumerate() {
             if self.stopped(job) {
-                return Err(YoutubeError {
-                    message: "Cancelled".to_owned(),
-                    status: None,
-                });
+                return Err(YoutubeError::cancelled());
             }
             let started = self.now();
             {
@@ -935,10 +965,7 @@ impl Provider {
                 }
                 Err(message) => {
                     if self.stopped(job) {
-                        return Err(YoutubeError {
-                            message: "Cancelled".to_owned(),
-                            status: None,
-                        });
+                        return Err(YoutubeError::cancelled());
                     }
                     let reason = truncate_utf16(&message, 200);
                     job.record().skipped.push(json!({
@@ -991,12 +1018,17 @@ impl Provider {
                 .collect();
             let folder_name = folder_name.clone();
             move || {
-                let mut names = placed.lock().expect("placed names");
-                place_files(&final_dir, &folder_name, Some(&pin), &files, &mut names)?;
-                drop(names);
-                job.record().phase = "importing";
+                // Saved before the first file moves: a restart never runs a job again that may
+                // have placed files.
+                // A failed write fails the job here, before any move.
+                provider.0.store.before_placing(
+                    &job,
+                    || provider.state().jobs.clone(),
+                    provider.now(),
+                )?;
                 provider.changed();
-                Ok(())
+                let mut names = placed.lock().expect("placed names");
+                place_files(&final_dir, &folder_name, Some(&pin), &files, &mut names)
             }
         });
         {
@@ -1020,6 +1052,7 @@ impl Provider {
         .map_err(|e| YoutubeError {
             message: e.message,
             status: e.status,
+            job: None,
         })?;
         let placed = std::mem::take(&mut *placed.lock().expect("placed names"));
         let got: Vec<SavedFile> = got
@@ -1035,7 +1068,7 @@ impl Provider {
             noun: "tracks",
             saved: "tracks",
         };
-        let changed: Arc<dyn Fn() + Send + Sync> = Arc::new({
+        let changed: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new({
             let provider = self.clone();
             move || provider.changed()
         });
@@ -1052,6 +1085,7 @@ impl Provider {
         .map_err(|e| YoutubeError {
             message: e.message,
             status: e.status,
+            job: None,
         })
     }
 
@@ -1070,32 +1104,36 @@ impl Provider {
         Some(Value::Object(job.view(now)))
     }
 
-    pub fn cancel_job(&self, job_id: &str) -> Option<Value> {
+    /// A Cancel or a removal that the list cannot record fails (503) and the job stays as it was.
+    pub fn cancel_job(&self, job_id: &str) -> Result<Option<Value>, YoutubeError> {
         let now = self.now();
-        let job = self.state().jobs.iter().find(|j| j.id == job_id).cloned()?;
-        let cancellable = {
-            let record = job.record();
-            matches!(record.status, "queued" | "transferring")
-                || (record.status == "announcing" && record.phase == "waiting")
+        let cancel = self
+            .0
+            .store
+            .cancel(
+                job_id,
+                || self.state().jobs.clone(),
+                || self.state().jobs.retain(|other| other.id != job_id),
+                now,
+            )
+            .map_err(|message| Self::err(503, message))?;
+        let Some((job, cancel)) = cancel else {
+            return Ok(None);
         };
-        if cancellable {
-            job.controller.abort();
-            {
-                let mut record = job.record();
-                record.status = "cancelled";
-                record.phase = "cancelled";
+        let mut view = job.view(now);
+        match cancel {
+            Cancel::Cancelled => self.notify(),
+            Cancel::Removed => {
+                self.notify();
+                view.insert("status".into(), json!("removed"));
             }
-            self.changed();
-            return Some(Value::Object(job.view(now)));
+            Cancel::Left => {}
+            Cancel::Uncertain => {
+                self.notify();
+                return Err(YoutubeError::uncertain(job_id));
+            }
         }
-        if job.status() != "announcing" {
-            self.state().jobs.retain(|other| other.id != job_id);
-            self.changed();
-            let mut view = job.view(now);
-            view.insert("status".into(), json!("removed"));
-            return Some(Value::Object(view));
-        }
-        Some(Value::Object(job.view(now)))
+        Ok(Some(Value::Object(view)))
     }
 
     pub fn info(&self) -> Value {
@@ -1216,24 +1254,25 @@ impl Provider {
         Ok(Value::Object(out))
     }
 
+    pub(crate) fn jobs_loaded(&self) -> bool {
+        self.0.store.loaded
+    }
+
+    pub(crate) fn freeze_jobs(&self) {
+        self.0
+            .store
+            .freeze(|| self.state().jobs.clone(), self.now());
+    }
+
     pub async fn stop(&self) {
-        let (jobs, chain) = {
+        self.freeze_jobs();
+        let chain = {
             let mut state = self.state();
             state.closed = true;
-            (state.jobs.clone(), state.chain.clone())
+            state.chain.clone()
         };
-        for job in jobs {
-            let mut record = job.record();
-            let waiting = record.status == "announcing" && record.phase == "waiting";
-            if matches!(record.status, "queued" | "transferring") || waiting {
-                job.controller.abort();
-                if waiting {
-                    record.status = "cancelled";
-                    record.phase = "cancelled";
-                }
-            }
-        }
         chain.await;
+        self.0.store.retire();
     }
 }
 
