@@ -207,7 +207,8 @@ struct Active {
     recovery: u64,
     pending_stops: usize,
     receiver_id: String,
-    target: ReceiverTarget,
+    receiver_name: String,
+    stop_target: Option<ReceiverTarget>,
     state: CastState,
     remote: Arc<Remote>,
 }
@@ -301,7 +302,7 @@ impl Active {
     fn to_json(&self) -> Value {
         json!({
             "receiverId": self.receiver_id,
-            "receiverName": self.target.name,
+            "receiverName": self.receiver_name,
             "transport": self.remote.link.transport,
             "state": state::to_json(&self.state)
         })
@@ -636,16 +637,13 @@ impl Inner {
         let on_close: OpenHandler = Arc::new(move |_: Control| {
             let taken = {
                 let mut active = lock(&close_inner.active);
-                match active.as_ref() {
+                match active.as_mut() {
                     Some(session) if session.serial == serial => {
                         if session.pending_stops != 0 {
                             close_inner.stream_relay.clear();
-                        } else {
-                            // Hand off Stop before making the disconnected session invisible.
-                            *lock(&close_inner.pending_load) = PendingLoad {
-                                target: Some(session.target.clone()),
-                                ..PendingLoad::default()
-                            };
+                        } else if let Some(target) = session.stop_target.take() {
+                            // Only a Load, not a status-only attach, owns Stop across reconnect.
+                            lock(&close_inner.pending_load).target = Some(target);
                         }
                         active.take()
                     }
@@ -745,7 +743,8 @@ impl Inner {
             recovery: mine.generation,
             pending_stops: 0,
             receiver_id: receiver_id.to_owned(),
-            target: target.clone(),
+            receiver_name: target.name.clone(),
+            stop_target: None,
             state,
             remote,
         })
@@ -770,7 +769,7 @@ impl Inner {
 
     /// Makes `session` the active one unless a newer cast, attach or stop came after `mine`;
     /// a refused session ends its channel and join.
-    fn claim(&self, mine: OpenAttempt, session: Active) -> Result<bool, CastError> {
+    fn claim(&self, mine: OpenAttempt, mut session: Active) -> Result<bool, CastError> {
         // Stop and replacement use the same lock as this check and installation.
         let mut active = lock(&self.active);
         // A queued worker Stop still needs this channel when it dispatches.
@@ -788,7 +787,10 @@ impl Inner {
             drop(session);
             return Ok(false);
         }
-        *lock(&self.pending_load) = PendingLoad::default();
+        let pending = std::mem::take(&mut *lock(&self.pending_load));
+        if pending.live.ptr_eq(&Arc::downgrade(&session.remote)) {
+            session.stop_target = pending.target;
+        }
         let replaced = active.replace(session);
         drop(active);
         drop(replaced);
