@@ -94,10 +94,17 @@ the session `claim` makes active keeps it, until a stop, a newer session or its 
 takes it out. As the app's `stillCurrent` (app #919 `1bec41660`), an open checks that its attempt
 is still current after each wait (the dial and the channel open, the subscribe, the command), so a
 stop or a newer cast during any of them sends the TV no load or status command; `claim` checks and
-installs the session under the `active` lock that `close_active_transport` bumps the attempt
-under. A stop also counts against a cast still resolving, warming or exposing its film (the
-controller's stop count, read when the cast is asked for), and `cast_stop` retires an open in
-progress before it waits for the TV's stop. A `stop` resets the receiver's state as
+installs the session under the same lock used to retire it. Play takes its attempt before resolving
+or warming a film. Starting a relay listener does not publish the route: the controller checks
+the attempt and switches or clears the route together. Stop retires the session before awaiting
+the TV, so its reply cannot clear a later stream.
+
+App #919 `9bb058abb` (2026-12-19): the worker records Play and Stop before LAN setup. A Stop
+queued during setup prevents dispatch (`tests/ipc.rs`). The cast test holds a film in warm,
+starts a replacement with and without an intervening Stop, then fetches the replacement's bytes
+through its relay after the film resumes (`tests/cast_peer_release.rs`).
+
+A `stop` resets the receiver's state as
 `updateState(idleCastState())` does, spreading the idle fields over the old state (the player's
 `videoDecoder` and `droppedFrames` survive it). When the channel closes under the active session,
 the controller leaves that session's join and re-attaches to the TV on the link that is left.

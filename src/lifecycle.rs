@@ -15,7 +15,6 @@ use serde_json::{Value, json};
 
 use crate::app::{self, App, AppEvent};
 use crate::diagnostics::{self, Level};
-use crate::ipc::{self, Incoming};
 use crate::node::Node;
 use crate::node::api::{
     ApiServer, Cast, CastFactory, Clock, LanFactory, NodeFactory, PairAcceptOptions, SourceSpec,
@@ -34,36 +33,6 @@ pub(crate) enum Reply {
     Pending(Pending),
 }
 
-/// Handle one input line; answers with the request's id and reply when the input was a request.
-///
-/// The host writes the events the app emitted, in order, ahead of a ready reply.
-pub(crate) async fn input<N, F, C, L, A, K>(
-    app: &mut App<N, F, C, L, A, K>,
-    line: &str,
-) -> Option<(Option<Value>, Reply)>
-where
-    N: Node + 'static,
-    F: NodeFactory<Node = N> + 'static,
-    C: Clock + 'static,
-    L: LanFactory<N> + 'static,
-    A: ApiServer<N> + 'static,
-    K: CastFactory<N> + 'static,
-{
-    match ipc::decode(line) {
-        Incoming::Malformed => {
-            app.fatal("Malformed message from app");
-            None
-        }
-        Incoming::Event(event) => {
-            app.host_event(event).await;
-            None
-        }
-        Incoming::Request { id, method, params } => {
-            Some((id, begin(app, &method_name(&method), params).await))
-        }
-    }
-}
-
 /// One event as the line a JSON host reads.
 pub(crate) fn event_line(event: &AppEvent) -> Option<String> {
     serde_json::to_string(event).ok().map(|line| line + "\n")
@@ -71,19 +40,6 @@ pub(crate) fn event_line(event: &AppEvent) -> Option<String> {
 
 /// A call still running after this long is named in the diagnostics log (`SLOW_CALL_MS`).
 const SLOW_CALL: Duration = Duration::from_secs(15);
-
-/// The id of a `diagnostics` request line: hosts answer it beside the app loop, as `worker.js`
-/// answers it outside `serial`.
-pub(crate) fn diagnostics_request(line: &str) -> Option<Option<Value>> {
-    // Every other line is parsed once, by the loop.
-    if !line.contains("diagnostics") {
-        return None;
-    }
-    match ipc::decode(line) {
-        Incoming::Request { id, method, .. } if method == "diagnostics" => Some(id),
-        _ => None,
-    }
-}
 
 /// One call, to its end: a call beside the loop is awaited here, as a test drives an app.
 #[cfg(test)]
@@ -516,7 +472,7 @@ fn value<T: Serialize>(reply: Result<T, String>) -> Result<Value, String> {
 }
 
 /// The method name as the app sent it, as `String(msg.method)` would print it.
-fn method_name(method: &Value) -> String {
+pub(crate) fn method_name(method: &Value) -> String {
     match method {
         Value::String(name) => name.clone(),
         Value::Null => "undefined".to_owned(),
