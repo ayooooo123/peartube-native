@@ -242,6 +242,9 @@ struct Inner {
     serial: AtomicU64,
     /// Numbers each channel's peer join owner (`cast:<n>`).
     holds: AtomicU64,
+    /// Stops so far: a cast still resolving, warming or exposing its film when one comes opens
+    /// nothing.
+    stops: AtomicU64,
     closing: AtomicBool,
     get_node: Arc<dyn Fn() -> Option<Arc<dyn CastPeer>> + Send + Sync>,
     get_lan_host: Arc<dyn Fn() -> Option<String> + Send + Sync>,
@@ -418,20 +421,36 @@ impl Inner {
 
     /// Retires the session and any cast still negotiating; returns the new `attempt`.
     fn close_active_transport(&self) -> u64 {
-        let attempt = self.attempt.fetch_add(1, Ordering::AcqRel) + 1;
-        // Not active by the time its channel closes: that close must not take the remote back.
-        let session = lock(&self.active).take();
+        // Under the lock `claim` checks and installs under. Not active by the time its channel
+        // closes: that close must not take the remote back.
+        let (attempt, session) = {
+            let mut active = lock(&self.active);
+            (
+                self.attempt.fetch_add(1, Ordering::AcqRel) + 1,
+                active.take(),
+            )
+        };
         drop(session);
         attempt
     }
 
-    /// One setup attempt: open the channel, subscribe, send the command.
+    /// `stillCurrent`: whether no newer cast, attach or stop came after `mine`.
+    fn still_current(&self, mine: u64) -> Result<(), CastError> {
+        if mine != self.attempt.load(Ordering::Acquire) {
+            return Err(cast_error("A newer cast or stop replaced this one"));
+        }
+        Ok(())
+    }
+
+    /// One setup attempt: open the channel, subscribe, send the command. Each wait can outlast a
+    /// stop or a newer cast: after each, a replaced attempt sends the TV nothing more.
     async fn attempt_session(
         self: &Arc<Self>,
         receiver_id: &str,
         target: &ReceiverTarget,
         command: Value,
         timeout: Duration,
+        mine: u64,
     ) -> Result<Active, CastError> {
         let serial = self.serial.fetch_add(1, Ordering::AcqRel) + 1;
         let event_inner = self.clone();
@@ -493,44 +512,41 @@ impl Inner {
                 handlers,
             )
             .await?;
-        let session_result = async {
-            link.control
-                .call(
-                    1,
-                    CastSubscribe {
-                        token: target.token.clone(),
-                    }
-                    .into(),
-                    DEFAULT_TIMEOUT,
-                )
-                .await?;
-            link.control
-                .call(
-                    2,
-                    command_to_wire(&command, target.token.clone()).into(),
-                    timeout,
-                )
-                .await
-        }
-        .await;
-        match session_result {
-            Ok(Body::CastState(reply)) => {
-                let Value::Object(state) = state_from_wire(reply) else {
-                    unreachable!()
-                };
-                Ok(Active {
-                    serial,
-                    receiver_id: receiver_id.to_owned(),
-                    receiver_name,
-                    pair_token: target.token.clone(),
-                    state,
-                    link,
-                })
-            }
-            Ok(_) => unreachable!("response type checked by the control channel"),
-            // Dropping `link` closes the channel and leaves the peer.
-            Err(error) => Err(error.into()),
-        }
+        // Every `?` below drops `link`, which closes the channel and leaves the peer.
+        self.still_current(mine)?;
+        link.control
+            .call(
+                1,
+                CastSubscribe {
+                    token: target.token.clone(),
+                }
+                .into(),
+                DEFAULT_TIMEOUT,
+            )
+            .await?;
+        self.still_current(mine)?;
+        let reply = link
+            .control
+            .call(
+                2,
+                command_to_wire(&command, target.token.clone()).into(),
+                timeout,
+            )
+            .await?;
+        let Body::CastState(reply) = reply else {
+            unreachable!("response type checked by the control channel")
+        };
+        let Value::Object(state) = state_from_wire(reply) else {
+            unreachable!()
+        };
+        Ok(Active {
+            serial,
+            receiver_id: receiver_id.to_owned(),
+            receiver_name,
+            pair_token: target.token.clone(),
+            state,
+            link,
+        })
     }
 
     /// Makes `session` the active one unless a newer cast, attach or stop came after `mine`;
@@ -539,10 +555,10 @@ impl Inner {
         // Checked under the lock `close_active_transport` takes the session with, so a stop after
         // this check retires this session.
         let mut active = lock(&self.active);
-        if mine != self.attempt.load(Ordering::Acquire) {
+        if let Err(error) = self.still_current(mine) {
             drop(active);
             drop(session);
-            return Err(cast_error("A newer cast or stop replaced this one"));
+            return Err(error);
         }
         let replaced = active.replace(session);
         drop(active);
@@ -552,18 +568,23 @@ impl Inner {
     }
 
     /// `startSession`: runs at once, like the app's promise, whether or not its caller waits.
+    /// `asked` is the stop count when the cast was asked for: a stop since then ends it before it
+    /// opens anything.
     fn start_session(
         self: &Arc<Self>,
         receiver_id: &str,
         command: Value,
         timeout: Duration,
+        asked: u64,
     ) -> Shared<BoxFuture<'static, SessionResult>> {
         let older = lock(&self.opening)
             .get(receiver_id)
             .map(|opening| opening.done.clone());
         // `openAndSend`'s part before its first wait: a newer cast retires the older one now.
         let target = receiver_target(receiver_id, &self.discovered(), &lock(&self.saved).clone());
-        let begun = if target.token.is_empty() && target.auth != "open" {
+        let begun = if asked != self.stops.load(Ordering::Acquire) {
+            Err(cast_error("A newer cast or stop replaced this one"))
+        } else if target.token.is_empty() && target.auth != "open" {
             Err(cast_error(format!(
                 "Pair with {} using its 6-character TV code before casting",
                 target.name
@@ -621,9 +642,7 @@ impl Inner {
             // The older attempt's caller reads its outcome; it only has to settle first.
             older.map(drop).await;
         }
-        if mine != self.attempt.load(Ordering::Acquire) {
-            return Err(cast_error("A newer cast or stop replaced this one"));
-        }
+        self.still_current(mine)?;
         // The link as the wire carries it: a link longer than the wire's limit loses its tail,
         // parameters included.
         if command.get("action").and_then(Value::as_str) == Some("load") {
@@ -640,7 +659,7 @@ impl Inner {
             );
         }
         let first = self
-            .attempt_session(receiver_id, &target, command.clone(), timeout)
+            .attempt_session(receiver_id, &target, command.clone(), timeout, mine)
             .await;
         match first {
             Ok(session) => {
@@ -655,7 +674,7 @@ impl Inner {
                 // The retry keeps the outer `mine`: `attempt` only moves for a newer cast or a
                 // stop, and one of those must win over this session (`claim` refuses it).
                 let session = self
-                    .attempt_session(receiver_id, &target, command, timeout)
+                    .attempt_session(receiver_id, &target, command, timeout, mine)
                     .await?;
                 self.claim(mine, session)?;
                 Ok(self.status())
@@ -716,6 +735,8 @@ impl Inner {
     }
 
     async fn cast_play(self: &Arc<Self>, params: &Value) -> Result<Value, CastError> {
+        // A stop while the film is resolved, warmed or exposed ends this cast (`start_session`).
+        let asked = self.stops.load(Ordering::Acquire);
         let Some(node) = self.node() else {
             return Err(cast_error("P2P node is not started"));
         };
@@ -757,7 +778,7 @@ impl Inner {
                 "startPositionMs": start_position_ms
             });
             let result = self
-                .start_session(&receiver_id, command, Duration::from_secs(20))
+                .start_session(&receiver_id, command, Duration::from_secs(20), asked)
                 .await;
             if result.is_err() {
                 // Only this cast's stream: a newer cast that replaced this one may already have
@@ -804,7 +825,7 @@ impl Inner {
             "magnetUrl": cast_watch_link(&watch, &source, &peers),
             "startPositionMs": start_position_ms
         });
-        self.start_session(&receiver_id, command, Duration::from_secs(20))
+        self.start_session(&receiver_id, command, Duration::from_secs(20), asked)
             .await
     }
 
@@ -834,6 +855,7 @@ impl Inner {
             &receiver_id,
             json!({ "action": "status" }),
             Duration::from_secs(10),
+            self.stops.load(Ordering::Acquire),
         )
         .await
     }
@@ -871,6 +893,7 @@ impl Inner {
                 .as_ref()
                 .is_some_and(|session| session.serial == serial)
         {
+            self.stops.fetch_add(1, Ordering::AcqRel);
             self.stream_relay.clear();
             self.close_active_transport();
         }
@@ -879,6 +902,9 @@ impl Inner {
     }
 
     async fn cast_stop(self: &Arc<Self>, stop_playback: bool) -> Result<Value, CastError> {
+        // Retires a cast still negotiating at once: it sends the TV nothing after this stop.
+        self.stops.fetch_add(1, Ordering::AcqRel);
+        self.attempt.fetch_add(1, Ordering::AcqRel);
         if stop_playback && lock(&self.active).is_some() {
             let _ = self.cast_control(&json!({ "action": "stop" })).await;
         }
@@ -1065,6 +1091,7 @@ impl CastController {
                 opening: Mutex::new(HashMap::new()),
                 serial: AtomicU64::new(0),
                 holds: AtomicU64::new(0),
+                stops: AtomicU64::new(0),
                 closing: AtomicBool::new(false),
                 get_node: options.get_node,
                 get_lan_host: options.get_lan_host,
@@ -1158,6 +1185,7 @@ impl CastController {
         if self.inner.closing.swap(true, Ordering::AcqRel) {
             return;
         }
+        self.inner.stops.fetch_add(1, Ordering::AcqRel);
         self.inner.stream_relay.close().await;
         self.inner.close_active_transport();
         if let Some(previous) = lock(&self.inner.browse).take() {

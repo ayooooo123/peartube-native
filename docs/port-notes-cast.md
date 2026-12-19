@@ -91,10 +91,16 @@ the join of a live session to the same TV. The channel and its join live in one 
 (`ReceiverLink`) that closes the channel and leaves the peer when dropped: an open that fails,
 times out, is replaced by a newer cast or a stop, or is closed with the controller drops it; only
 the session `claim` makes active keeps it, until a stop, a newer session or its channel's close
-takes it out. A `stop` resets the receiver's state as `updateState(idleCastState())` does,
-spreading the idle fields over the old state (the player's `videoDecoder` and `droppedFrames`
-survive it). When the channel closes under the active session, the controller leaves that
-session's join and re-attaches to the TV on the link that is left.
+takes it out. As the app's `stillCurrent` (app #919 `1bec41660`), an open checks that its attempt
+is still current after each wait (the dial and the channel open, the subscribe, the command), so a
+stop or a newer cast during any of them sends the TV no load or status command; `claim` checks and
+installs the session under the `active` lock that `close_active_transport` bumps the attempt
+under. A stop also counts against a cast still resolving, warming or exposing its film (the
+controller's stop count, read when the cast is asked for), and `cast_stop` retires an open in
+progress before it waits for the TV's stop. A `stop` resets the receiver's state as
+`updateState(idleCastState())` does, spreading the idle fields over the old state (the player's
+`videoDecoder` and `droppedFrames` survive it). When the channel closes under the active session,
+the controller leaves that session's join and re-attaches to the TV on the link that is left.
 
 Pairing: by a `peartube://receiver/<64-hex key>?token=…` link (the token is trusted as given), or
 by the 64-hex key plus the code. A discovered receiver contributes its LAN address, display name
@@ -157,6 +163,7 @@ Node hooks added for this port:
 | `loadIdleMs` is a receiver option | `LOAD_IDLE` is fixed at 120 s, the app's default | the app sets the option only in tests, and a new field would change every `ReceiverOptions` literal |
 | the idle load check compares `servedBytes` | it reads the stream's `last_reader_at` (moved by every HTTP read) and `stream_progress` | `Media` keeps its served bytes private |
 | the left-holder watch belongs to the node | it belongs to the `NodePeer` that ran the casts (one per receiver or controller) and unregisters its connection listener when that peer drops | `cast/holders.rs` is reached only through `CastPeer::join_holder` |
+| `castPlay`/`castAttach` await `ensureNode()` when the node is not up yet | `get_node` is synchronous, and with no node the cast fails at once (`P2P node is not started`) | no wait there, so the app's two `stop during ensure node` rows have no Rust row (`tests/cast_peer_release.rs` ports the other 11) |
 | `startSession` returns a promise that runs whether or not the caller waits | `start_session` spawns its open; its settle removes the `opening` entry only while that entry is still its own | the same behavior without a caller-held future |
 | Receiver-only cache writes | only `App::open_receiver_node` passes `storageWal: false`; ordinary app and writer nodes retain the WAL | re-fetchable verified blocks need one flash write rather than WAL plus blob writes |
 
