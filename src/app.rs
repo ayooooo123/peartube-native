@@ -1394,8 +1394,8 @@ where
             .ok_or_else(|| "The app must send init with its cast storage first".to_owned())?;
         let peer_dir = factory
             .peer_storage(self.cast_peer_storage.as_deref(), &storage)
-            .await;
-        factory.reclaim(&peer_dir);
+            .await?;
+        factory.open_storage(&peer_dir)?;
         let budget =
             receiver_memory_bytes(&std::fs::read_to_string("/proc/meminfo").unwrap_or_default());
         let live_bytes = budget * 2 / 5;
@@ -1745,9 +1745,9 @@ where
         options.join = !found
             && (master_seed.is_some() || options.mnemonic.is_some())
             && options.tracker.is_none();
-        if !request.keep_current_storage && !guest {
-            crate::node::migrate::adopt_legacy_node_store(
-                std::path::Path::new(&options.storage),
+        // A guest start stays a guest: the host chose it because node/ held no account.
+        let names = (!request.keep_current_storage && !guest).then(|| {
+            (
                 options.tracker.as_deref().unwrap_or_default(),
                 request
                     .master_seed
@@ -1756,8 +1756,9 @@ where
                     .or_else(|| request.settings.get("masterSeed").and_then(Value::as_str))
                     .unwrap_or_default(),
                 options.mnemonic.as_deref().unwrap_or_default(),
-            );
-        }
+            )
+        });
+        crate::node::migrate::open_start_storage(std::path::Path::new(&options.storage), names)?;
         let use_receiver_key = request
             .use_receiver_key
             .as_ref()

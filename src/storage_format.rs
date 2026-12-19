@@ -4,7 +4,7 @@
 use std::fmt;
 use std::path::Path;
 
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::external::store::{load_json_state_in_place, write_json_state};
 
@@ -83,6 +83,43 @@ pub fn assert_storage_format(storage: &Path) -> Result<u64, StorageError> {
         ));
     }
     Ok(folder_format)
+}
+
+/// `openStorageFolder`: the one way into a storage folder, and the first step of every open (a
+/// start, the TV receiver's node, the cast controller and the relay). A folder a newer engine wrote
+/// is refused before anything writes in it. Only then does `prepare` run (a start moving an old
+/// store in, a TV freeing disk), and the folder is created (0700) when missing.
+pub fn open_storage_folder(
+    storage: &Path,
+    prepare: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    assert_storage_format(storage).map_err(|err| err.to_string())?;
+    prepare()?;
+    create_private_dir(storage).map_err(|err| format!("storage {}: {err}", storage.display()))
+}
+
+/// `mkdirSync(storage, { recursive: true, mode: 0o700 })`: the mode applies to what it creates.
+fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(dir)
+}
+
+/// `VAULT_PAYLOAD_FIELDS`: the `vault.enc` payload fields this engine reads.
+pub const VAULT_PAYLOAD_FIELDS: [&str; 3] = ["masterSeed", "mnemonic", "accessKeys"];
+
+/// `unknownFields`: the fields of a saved record that this engine does not read, a newer engine's,
+/// to write back as found.
+pub fn unknown_fields(record: &Value, known: &[&str]) -> Map<String, Value> {
+    record
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(key, _)| !known.contains(&key.as_str()))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect()
 }
 
 /// `markStorageFormat`: records this engine's format once the folder opened; the marker only ever

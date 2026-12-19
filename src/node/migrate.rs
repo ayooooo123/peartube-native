@@ -681,18 +681,25 @@ fn channel_key_of(seed: &str) -> Option<String> {
 /// that upgrade this moves the old folder into `node/` whole: a fresh seed cannot write to the
 /// channel the settings name, a granted writer's access lives in its writer core, and a founder
 /// appending from an empty genesis core forks the core its peers hold. Returns the folder it moved,
-/// or `None` when `storage_dir` is in use or no old folder clearly belongs to this account.
+/// or `None` when `storage_dir` is in use or no old folder clearly belongs to this account. Refuses,
+/// moving nothing, an old folder a newer engine wrote: it would become the node's folder.
 pub fn adopt_legacy_node_store(
     storage_dir: &Path,
     tracker: &str,
     master_seed: &str,
     mnemonic: &str,
-) -> Option<PathBuf> {
-    if storage_dir.file_name()? != "node" || !is_unused_dir(storage_dir) {
-        return None;
+) -> Result<Option<PathBuf>, String> {
+    if storage_dir.file_name().is_none_or(|name| name != "node") || !is_unused_dir(storage_dir) {
+        return Ok(None);
     }
-    let trackers = storage_dir.parent()?.join("trackers");
-    let dir = pick_legacy_store(&trackers, tracker, master_seed, mnemonic)?;
+    let Some(parent) = storage_dir.parent() else {
+        return Ok(None);
+    };
+    let Some(dir) = pick_legacy_store(&parent.join("trackers"), tracker, master_seed, mnemonic)
+    else {
+        return Ok(None);
+    };
+    crate::storage_format::assert_storage_format(&dir).map_err(|err| err.to_string())?;
     let moved = match std::fs::remove_dir(storage_dir) {
         Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(err),
         _ => std::fs::rename(&dir, storage_dir),
@@ -704,13 +711,28 @@ pub fn adopt_legacy_node_store(
                 dir.display(),
                 storage_dir.display()
             );
-            Some(dir)
+            Ok(Some(dir))
         }
         Err(err) => {
             eprintln!("moving the old node store {} failed: {err}", dir.display());
-            None
+            Ok(None)
         }
     }
+}
+
+/// `openStartStorage(storageDir, names)`: a start's node folder, through the one storage gate. A
+/// folder a newer engine wrote is refused before anything writes in it. Only then, for a start given
+/// `names` (its settings' account, if any: tracker, master seed, phrase), does an old store move in.
+pub fn open_start_storage(
+    storage_dir: &Path,
+    names: Option<(&str, &str, &str)>,
+) -> Result<(), String> {
+    crate::storage_format::open_storage_folder(storage_dir, || match names {
+        Some((tracker, master_seed, mnemonic)) => {
+            adopt_legacy_node_store(storage_dir, tracker, master_seed, mnemonic).map(drop)
+        }
+        None => Ok(()),
+    })
 }
 
 /// A missing folder, or an empty directory that is not a link.
@@ -1515,7 +1537,7 @@ mod tests {
         let seeded = |seed: &str| serde_json::json!({ "masterSeed": seed, "founded": "" });
         let node_dir = root.path().join("node");
         let adopt = |tracker: &str, seed: &str, phrase: &str| {
-            adopt_legacy_node_store(&node_dir, tracker, seed, phrase)
+            adopt_legacy_node_store(&node_dir, tracker, seed, phrase).expect("no newer folder")
         };
         let clear_node = || std::fs::remove_dir_all(&node_dir).expect("remove node/");
 
@@ -1527,7 +1549,7 @@ mod tests {
         // A store that is not node/ never takes an old folder.
         assert_eq!(
             adopt_legacy_node_store(&root.path().join("peer"), "", "", ""),
-            None
+            Ok(None)
         );
         assert!(a.exists());
 

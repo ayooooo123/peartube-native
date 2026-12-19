@@ -787,14 +787,15 @@ pub trait CastFactory<N: crate::node::Node>: Send + Sync {
         &self,
         options: CastOptions<N>,
     ) -> impl Future<Output = Result<std::sync::Arc<dyn Cast>, String>> + Send;
-    /// `resolvePeerStorage`: the receiver's own node folder, probed and created if missing.
+    /// `resolvePeerStorage`: the receiver's own node folder, probed and created if missing. A
+    /// folder a newer engine wrote is refused before the probe writes in it.
     fn peer_storage(
         &self,
         candidate: Option<&str>,
         fallback: &str,
-    ) -> impl Future<Output = String> + Send;
-    /// `reclaimLowDiskReceiverStorage`: purges stale Corestores when the disk is nearly full.
-    fn reclaim(&self, storage: &str);
+    ) -> impl Future<Output = Result<String, String>> + Send;
+    /// `openReceiverStorage`: the storage gate, then the low-disk purge of stale Corestores.
+    fn open_storage(&self, storage: &str) -> Result<(), String>;
     /// `receiverKeyPair(castStorage)` as a `createNode({ keyPair })` option: the receiver's node
     /// runs under the key saved in its `receiver.json`, so senders find it after a restart.
     fn receiver_key_pair(&self, storage: &str) -> Option<Value>;

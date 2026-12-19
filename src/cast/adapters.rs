@@ -505,15 +505,17 @@ impl CastFactory<CoreNode> for Factory {
         }))
     }
 
-    async fn peer_storage(&self, candidate: Option<&str>, fallback: &str) -> String {
-        disk::resolve_peer_storage(candidate.map(Path::new), Path::new(fallback))
-            .await
-            .to_string_lossy()
-            .into_owned()
+    async fn peer_storage(
+        &self,
+        candidate: Option<&str>,
+        fallback: &str,
+    ) -> Result<String, String> {
+        let dir = disk::resolve_peer_storage(candidate.map(Path::new), Path::new(fallback)).await?;
+        Ok(dir.to_string_lossy().into_owned())
     }
 
-    fn reclaim(&self, storage: &str) {
-        disk::reclaim_low_disk_receiver_storage(Path::new(storage));
+    fn open_storage(&self, storage: &str) -> Result<(), String> {
+        disk::open_receiver_storage(Path::new(storage))
     }
 
     fn receiver_key_pair(&self, storage: &str) -> Option<Value> {
