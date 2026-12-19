@@ -149,19 +149,17 @@ impl Replicator {
     }
 
     /// One pacer for all of replication: greedy backfill leaves seeders and this disk room for viewers.
-    async fn pace(&self, bytes: u64) {
+    /// Books `bytes` and returns when they may start.
+    fn pace_slot(&self, bytes: u64) -> Instant {
         let mbps = self.0.config.lock().unwrap().mbps;
+        let now = Instant::now();
         if mbps <= 0.0 || bytes == 0 {
-            return;
+            return now;
         }
-        let wait = {
-            let mut at = self.0.pace_at.lock().unwrap();
-            let now = Instant::now();
-            let start = (*at).max(now);
-            *at = start + Duration::from_secs_f64(bytes as f64 / (mbps * 125_000.0));
-            start - now
-        };
-        tokio::time::sleep(wait).await;
+        let mut at = self.0.pace_at.lock().unwrap();
+        let start = (*at).max(now);
+        *at = start + Duration::from_secs_f64(bytes as f64 / (mbps * 125_000.0));
+        start
     }
 
     /// Backfill stands down while this relay serves viewers (its disk and uplink are theirs) or a
@@ -170,8 +168,9 @@ impl Replicator {
         self.0.traffic.serving_viewers() || self.0.traffic.peers_busy()
     }
 
+    /// Switching replication off ends the wait too, so a paused slice never starts again.
     async fn wait_while_viewers_busy(&self) {
-        while !self.0.closed.load(Ordering::SeqCst) && self.viewers_busy() {
+        while self.running() && self.viewers_busy() {
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
     }
@@ -440,10 +439,12 @@ impl Replicator {
         let window = (16 * 1024 * 1024 / avg).clamp(16, 256);
         self.wait_while_viewers_busy().await;
         let mut cur = self.open_window(core, slice.offset, end, window, avg).await;
-        let mut next = match &cur {
-            Some(w) if w.end < end => self.open_window(core, w.end, end, window, avg).await,
-            _ => None,
-        };
+        // The next window opens from the loop below once its pacer slot comes, so waiting on the
+        // pacer never keeps the current window from being checked.
+        let mut planned = cur
+            .as_ref()
+            .and_then(|w| self.plan_window(core, w.end, end, window, avg));
+        let mut next: Option<Window> = None;
         let mut lookup = None;
         let mut progress_at = Instant::now();
         while let Some(mut window_now) = cur.take() {
@@ -459,7 +460,7 @@ impl Replicator {
                     return Outcome::Closed;
                 }
                 if self.viewers_busy() {
-                    // Drop the windows so no requests sit queued at the seeder, then resume here.
+                    // Drop the windows at once so no requests sit queued at the seeder, then resume here.
                     let resume = window_now.start;
                     drop(next.take());
                     drop(window_now);
@@ -472,14 +473,11 @@ impl Replicator {
                         return Outcome::Closed;
                     };
                     window_now = again;
-                    next = match window_now.end < end {
-                        true => {
-                            self.open_window(core, window_now.end, end, window, avg)
-                                .await
-                        }
-                        false => None,
-                    };
+                    planned = self.plan_window(core, window_now.end, end, window, avg);
                     continue;
+                }
+                if let Some(due) = planned.take_if(|p| p.at <= Instant::now()) {
+                    next = Some(start_window(core, due));
                 }
                 let have = slice.held(core);
                 if have > last {
@@ -510,17 +508,53 @@ impl Replicator {
                 last = have;
                 progress_at = Instant::now();
             }
-            cur = next.take();
-            next = match &cur {
-                Some(w) if w.end < end => self.open_window(core, w.end, end, window, avg).await,
-                _ => None,
+            cur = match (next.take(), planned.take()) {
+                (Some(open), _) => Some(open),
+                (None, Some(due)) => match self.open_planned(core, due).await {
+                    Some(open) => Some(open),
+                    None => return Outcome::Closed,
+                },
+                (None, None) => None,
             };
+            planned = cur
+                .as_ref()
+                .and_then(|w| self.plan_window(core, w.end, end, window, avg));
         }
         if slice.held(core) >= slice.length {
             Outcome::Done
+        } else if !self.running() {
+            Outcome::Closed
         } else {
             Outcome::Stalled
         }
+    }
+
+    /// Books the window `[start, start + window)` of a slice with the pacer.
+    fn plan_window(
+        &self,
+        core: &Arc<Session>,
+        start: u64,
+        end: u64,
+        window: u64,
+        avg: u64,
+    ) -> Option<Planned> {
+        if start >= end {
+            return None;
+        }
+        let stop = end.min(start + window);
+        let missing = (stop - start).saturating_sub(core.count_local(start, stop));
+        Some(Planned {
+            start,
+            stop,
+            at: self.pace_slot(missing * avg),
+        })
+    }
+
+    /// Opens a booked window once its pacer slot comes, unless replication was switched off first.
+    async fn open_planned(&self, core: &Arc<Session>, planned: Planned) -> Option<Window> {
+        tokio::time::sleep_until(planned.at.into()).await;
+        self.wait_while_viewers_busy().await;
+        self.running().then(|| start_window(core, planned))
     }
 
     async fn open_window(
@@ -531,22 +565,8 @@ impl Replicator {
         window: u64,
         avg: u64,
     ) -> Option<Window> {
-        if start >= end {
-            return None;
-        }
-        let stop = end.min(start + window);
-        let missing = (stop - start).saturating_sub(core.count_local(start, stop));
-        self.pace(missing * avg).await;
-        self.wait_while_viewers_busy().await;
-        if !self.running() {
-            return None;
-        }
-        let download = core.download(start, Some(stop), true);
-        Some(Window {
-            start,
-            end: stop,
-            task: tokio::spawn(async move { download.await.unwrap_or(false) }),
-        })
+        let planned = self.plan_window(core, start, end, window, avg)?;
+        self.open_planned(core, planned).await
     }
 
     /// Clears cached spans of replica cores that no live catalog entry points at, so fresh
@@ -640,6 +660,22 @@ struct Window {
     start: u64,
     end: u64,
     task: tokio::task::JoinHandle<bool>,
+}
+
+/// A window booked with the pacer that has not opened yet.
+struct Planned {
+    start: u64,
+    stop: u64,
+    at: Instant,
+}
+
+fn start_window(core: &Arc<Session>, planned: Planned) -> Window {
+    let download = core.download(planned.start, Some(planned.stop), true);
+    Window {
+        start: planned.start,
+        end: planned.stop,
+        task: tokio::spawn(async move { download.await.unwrap_or(false) }),
+    }
 }
 
 impl Drop for Window {
