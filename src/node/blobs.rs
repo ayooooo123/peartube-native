@@ -1022,9 +1022,11 @@ where
     }
 
     fn cache_candidate(&self, key: &[u8; 32]) -> bool {
-        !self.is_owned_blob(key)
-            || (self.inner.slot_set.contains(key)
-                && lock(&self.inner.released_slots).contains_key(&hex(key)))
+        if self.inner.slot_set.contains(key) {
+            !self.is_kept(key) && lock(&self.inner.released_slots).contains_key(&hex(key))
+        } else {
+            !self.is_owned_blob(key) && !self.is_held(key)
+        }
     }
 
     // Only intervals explicitly released by the owner are replay cache. Never infer consent
@@ -1034,11 +1036,11 @@ where
         key: &[u8; 32],
         start: u64,
         end: u64,
-        release: bool,
+        release: &[[u64; 2]],
     ) -> std::io::Result<()> {
         let mut current = lock(&self.inner.released_slots);
         let id = hex(key);
-        if !release
+        if release.is_empty()
             && !current
                 .get(&id)
                 .is_some_and(|ranges| ranges.iter().any(|[a, b]| *a < end && start < *b))
@@ -1048,9 +1050,9 @@ where
         let mut next = current.clone();
         let ranges = next.entry(id.clone()).or_default();
         ranges.retain(|[a, b]| *a >= end || start >= *b);
-        if release {
-            ranges.push([start, end]);
-        } else if ranges.is_empty() {
+        // Keep individual boundaries even where the physical free covered one union.
+        ranges.extend_from_slice(release);
+        if ranges.is_empty() {
             next.remove(&id);
         }
         let payload = serde_json::to_vec(&next).map_err(std::io::Error::other)?;
@@ -1066,39 +1068,77 @@ where
         let Some(spans) = lock(&self.inner.released_slots).get(&hex(key)).cloned() else {
             return 0;
         };
-        let mut bytes = 0;
-        for [mut start, mut end] in spans {
-            if start >= end || end > core.length() {
+        // Sweep every boundary once. A block is cache only inside a partial replay
+        // and outside every complete film, restored cut and current pin.
+        let mut edges = Vec::with_capacity(spans.len() * 2);
+        for [a, b] in spans {
+            if a >= b || b > core.length() {
                 continue;
             }
-            let present = core.count_local(start, end);
-            // A completely restored film is owned again, even after unpinning.
-            if present == 0 || present == end - start {
+            let present = core.count_local(a, b);
+            if present == 0 {
+                continue;
+            }
+            let held = i64::from(present == b - a);
+            edges.push((a, 1 - held, held));
+            edges.push((b, held - 1, -held));
+        }
+        if edges.is_empty() {
+            return 0;
+        }
+        {
+            let pins = lock(&self.inner.pins);
+            if let Some(keys) = pins.by_blob.get(key) {
+                for k in keys {
+                    let p = &pins.by_key[k].blob;
+                    edges.push((p.block_offset, 0, 1));
+                    edges.push((p.block_offset.saturating_add(p.block_length), 0, -1));
+                }
+            }
+        }
+        edges.sort_unstable();
+        let mut bytes = 0;
+        let (mut cursor, mut replay, mut held) = (0, 0, 0);
+        for (at, d_replay, d_held) in edges {
+            let (mut start, mut end) = (cursor, at);
+            cursor = at;
+            let eligible = replay > 0 && held == 0;
+            replay += d_replay;
+            held += d_held;
+            if !eligible || start >= end {
                 continue;
             }
             if let Some(b) = entry {
                 start = start.max(b.block_offset);
                 end = end.min(b.block_offset.saturating_add(b.block_length));
             }
-            if start >= end || end > core.length() {
+            if start >= end {
                 continue;
             }
-            let blocks = if entry.is_some() {
-                core.count_local(start, end)
-            } else {
-                present
-            };
+            let blocks = core.count_local(start, end);
             if blocks == 0 {
                 continue;
             }
-            if clear
-                && (self.is_held(key)
+            if clear {
+                let pinned = {
+                    let pins = lock(&self.inner.pins);
+                    pins.by_blob.get(key).is_some_and(|keys| {
+                        keys.iter().any(|k| {
+                            let p = &pins.by_key[k].blob;
+                            p.block_offset < end
+                                && p.block_offset.saturating_add(p.block_length) > start
+                        })
+                    })
+                };
+                if pinned
+                    || self.is_kept(key)
                     || self.announce_queued(key)
                     || self.inner.host.closing()
                     || lock(&self.inner.pending_keep).contains(key)
-                    || self.free_blocks(&core, start, end).await.is_err())
-            {
-                break;
+                    || self.free_blocks(&core, start, end).await.is_err()
+                {
+                    break;
+                }
             }
             bytes += scaled(blocks, core.length(), core.byte_length());
         }
@@ -1111,8 +1151,9 @@ where
         core: &Session,
         start: u64,
         end: u64,
+        spans: &[[u64; 2]],
     ) -> Result<(), BlobsError> {
-        self.update_released_slot(core.key(), start, end, true)?;
+        self.update_released_slot(core.key(), start, end, spans)?;
         let cleared = self.free_blocks(core, start, end).await;
         *lock(&self.inner.owned_frees)
             .entry(*core.key())
@@ -1164,7 +1205,7 @@ where
                 &key,
                 start,
                 start.saturating_add(entry.blob.block_length),
-                false,
+                &[],
             )?;
         }
         Ok(pending)
@@ -3473,7 +3514,7 @@ where
                 .collect()
         };
         for (key, session) in open {
-            if self.inner.slot_set.contains(&key) && !self.is_held(&key) {
+            if self.inner.slot_set.contains(&key) && !self.is_kept(&key) {
                 total += self.slot_replay_bytes(&key, false, None).await;
                 continue;
             }
@@ -3534,7 +3575,6 @@ where
     ) -> (u64, Option<(u64, u64, u64)>) {
         if self.inner.host.closing()
             || !self.cache_candidate(key)
-            || self.is_held(key)
             || Some(*key) == keep_blobs_hex
             || lock(&self.inner.pending_keep).contains(key)
         {
@@ -3546,7 +3586,6 @@ where
         if self.inner.host.closing()
             || self.inner.store.store().is_closed()
             || !self.cache_candidate(key)
-            || self.is_held(key)
             || Some(*key) == keep_blobs_hex
             || lock(&self.inner.pending_keep).contains(key)
         {
@@ -3812,7 +3851,7 @@ where
         }
         let mut victims: Vec<([u8; 32], u64, u64)> = keys
             .into_iter()
-            .filter(|key| self.cache_candidate(key) && !self.is_held(key))
+            .filter(|key| self.cache_candidate(key))
             .filter(|key| Some(*key) != playing && !streaming.contains(key))
             .filter(|key| !self.is_warming(key))
             .map(|key| {
@@ -4023,10 +4062,7 @@ where
             keys
         };
         for blobs in all {
-            if Some(blobs) == keep_blobs_hex
-                || !self.cache_candidate(&blobs)
-                || self.is_held(&blobs)
-            {
+            if Some(blobs) == keep_blobs_hex || !self.cache_candidate(&blobs) {
                 continue;
             }
             cleared += self.clear_blob_hex(&blobs).await;
@@ -4055,7 +4091,7 @@ where
                 reclaimed_bytes: 0,
             });
         };
-        if !self.cache_candidate(&blobs) || self.is_held(&blobs) {
+        if !self.cache_candidate(&blobs) {
             return Ok(CacheCleared {
                 cleared_bytes: 0,
                 reclaimed_bytes: 0,
@@ -4072,7 +4108,6 @@ where
         if self.inner.host.closing()
             || self.inner.store.store().is_closed()
             || !self.cache_candidate(&blobs)
-            || self.is_held(&blobs)
             || lock(&self.inner.pending_keep).contains(&blobs)
         {
             return Ok(CacheCleared {

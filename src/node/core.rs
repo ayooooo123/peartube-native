@@ -4428,7 +4428,9 @@ impl Node for CoreNode {
                 let mut end = start + b.block_length;
                 let mut byte_end = b.byte_offset + b.byte_length;
                 let mut group = vec![row];
+                let mut spans = vec![[start, end]];
                 while let Some((row, next)) = ranges.next_if(|(_, next)| next.block_offset < end) {
+                    spans.push([next.block_offset, next.block_offset + next.block_length]);
                     end = end.max(next.block_offset + next.block_length);
                     byte_end = byte_end.max(next.byte_offset + next.byte_length);
                     group.push(row);
@@ -4466,7 +4468,7 @@ impl Node for CoreNode {
                     bytes
                 };
                 blobs
-                    .release_slot_locked(&core, start, end)
+                    .release_slot_locked(&core, start, end, &spans)
                     .await
                     .map_err(|error| CodedError::new(error.to_string()))?;
                 released += bytes;
@@ -5516,7 +5518,26 @@ mod tests {
             "overlapping unticked cut is reported"
         );
         assert_eq!(session.count_local(0, session.length()), 5);
-        let selected = vec![film.key, alias.key];
+        // Keep only Cut on a peer so a new pin cannot accidentally restore the whole film.
+        let peer_dir = tempfile::tempdir().unwrap();
+        let peer = Corestore::open(peer_dir.path()).unwrap();
+        let copy = peer.get(corestore::GetOptions::key(slot)).await.unwrap();
+        let ((ar, aw), (br, bw)) = protomux::memory::duplex(256);
+        let info = |is_initiator| protomux::StreamInfo {
+            is_initiator,
+            handshake_hash: Some([9; 64]),
+            remote_public_key: None,
+        };
+        let left = protomux::Mux::new(ar, aw, info(true));
+        let right = protomux::Mux::new(br, bw, info(false));
+        node.store().replicate(&left);
+        peer.replicate(&right);
+        copy.update(Some(Duration::from_secs(5))).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(8), copy.download(1, Some(3), true))
+            .await
+            .unwrap()
+            .unwrap();
+        let selected = vec![film.key, alias.key.clone()];
         let one = node.remove_saved_media(selected.clone()).await.unwrap();
         assert_eq!(one.cleared_bytes, a.len() as u64);
         assert_eq!(session.count_local(0, 3), 0);
@@ -5525,11 +5546,35 @@ mod tests {
             played.extend_from_slice(&session.core().get_local(n).unwrap().unwrap());
         }
         assert_eq!(played, b, "unticked film plays offline");
+        node.pin(&alias.key, true).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(8), async {
+            while session.count_local(1, 3) != 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("pin restores just Cut");
+        left.destroy();
+        right.destroy();
+        peer.close().await;
+        assert_eq!(session.count_local(0, 1), 0);
+        node.remove_saved_media(vec![]).await.unwrap();
+        assert_eq!(
+            session.count_local(1, 3),
+            2,
+            "Remove without selections protects the fully restored Cut"
+        );
+        for i in 1..3 {
+            assert_eq!(
+                session.core().get_local(i).unwrap().unwrap().as_ref(),
+                &a[i as usize * 65536..(i as usize + 1) * 65536]
+            );
+        }
         let all = node
             .remove_saved_media(selected.into_iter().chain([other.key]).collect())
             .await
             .unwrap();
-        assert_eq!(all.cleared_bytes, b.len() as u64);
+        assert_eq!(all.cleared_bytes, (b.len() + 2 * 65536) as u64);
         assert_eq!(session.count_local(0, session.length()), 0);
         assert!(!node.net().content_topics().contains(&slot));
         node.close().await.unwrap();

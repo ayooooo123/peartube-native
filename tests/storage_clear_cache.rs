@@ -2083,6 +2083,107 @@ async fn legacy_recovery_duplicate_checks_the_alternate_before_offering() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn slot_ranges_protect_restored_cut_even_after_unpin() {
+    check_slot_ranges(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn slot_ranges_unrelated_pin_does_not_hold_replay() {
+    check_slot_ranges(false).await;
+}
+
+async fn check_slot_ranges(cut: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let node = removal_node(&dir.path().join("node")).await;
+    let data = payload_block(13, 3 * 65536);
+    let retained = payload_block(57, 65536);
+    let a = legacy_film(&node, "blobs", "imdb:tt0088763", &data).await;
+    let b = legacy_film(&node, "blobs", "imdb:tt0133093", &retained).await;
+    let mut selected = vec![a.key.clone()];
+    let excerpt = node
+        .publish_channel(
+            json!({"type":"announce","id":"imdb:tt7654444","title":"Cut","blobs":a.announce.blobs,
+    "blob":{"blockOffset":1,"blockLength":2,"byteOffset":65536,"byteLength":131072},"size":131072,
+    "sha256":hex_encode(&Sha256::digest(&data[65536..]))}),
+            None,
+        )
+        .await
+        .unwrap();
+    selected.push(excerpt.key.clone());
+    let slot = node.blob_core(&a.announce.blobs).await.unwrap();
+    let peer = Corestore::open(&dir.path().join("peer")).unwrap();
+    let copy = peer.get(StoreGetOptions::key(*slot.key())).await.unwrap();
+    let pipe = link(node.store(), &peer);
+    copy.update(Some(Duration::from_secs(5))).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(8), copy.download(0, Some(3), true))
+        .await
+        .unwrap()
+        .unwrap();
+    unlink(pipe);
+    node.remove_saved_media(selected).await.unwrap();
+    assert_eq!(slot.count_local(0, 3), 0);
+    if cut {
+        node.pin(&excerpt.key, true).await.unwrap();
+        let pipe = link(node.store(), &peer);
+        tokio::time::timeout(Duration::from_secs(8), async {
+            while slot.count_local(1, 3) != 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        unlink(pipe);
+        node.pin(&excerpt.key, false).await.unwrap();
+    } else {
+        node.pin(&b.key, true).await.unwrap();
+    }
+    for mode in ["global", "entry", "automatic"] {
+        if !cut {
+            let pipe = link(node.store(), &peer);
+            tokio::time::timeout(Duration::from_secs(8), slot.download(0, Some(1), true))
+                .await
+                .unwrap()
+                .unwrap();
+            unlink(pipe);
+            assert_eq!(slot.count_local(0, 3), 1);
+        }
+        match mode {
+            "global" => {
+                node.clear_cache(None, None).await.unwrap();
+            }
+            "entry" => {
+                node.clear_cache(Some(&a.key), None).await.unwrap();
+            }
+            _ => {
+                node.set_cache_max_bytes(1.0).await;
+                node.enforce_cache_ceiling(Some(&"ff".repeat(32)))
+                    .await
+                    .unwrap();
+            }
+        }
+        assert_eq!(
+            slot.count_local(0, 3),
+            if cut { 2 } else { 0 },
+            "{mode} clears only unprotected replay blocks"
+        );
+        assert_eq!(
+            slot.core().get_local(3).unwrap().unwrap().as_ref(),
+            retained.as_slice()
+        );
+        if cut {
+            for i in 1..3 {
+                assert_eq!(
+                    slot.core().get_local(i).unwrap().unwrap().as_ref(),
+                    &data[i as usize * 65536..(i as usize + 1) * 65536]
+                );
+            }
+        }
+    }
+    node.close().await.unwrap();
+    peer.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn legacy_recovery_partial_replay_obeys_clear_restart_and_ceiling() {
     let root = tempfile::tempdir().unwrap();
     let dir = root.path().join("node");
