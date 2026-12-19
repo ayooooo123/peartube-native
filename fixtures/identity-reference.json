@@ -334,7 +334,7 @@
       "finalFile": null,
       "finalMode": null,
       "reloadedView": null,
-      "createErr": "corrupt identity.json quarantined (see .corrupt-* backup); never silently regenerates keys"
+      "createErr": "IDENTITY_UNREADABLE"
     },
     {
       "name": "saved phrase short",
@@ -348,7 +348,7 @@
       "finalFile": null,
       "finalMode": null,
       "reloadedView": null,
-      "createErr": "corrupt identity.json quarantined (see .corrupt-* backup); never silently regenerates keys"
+      "createErr": "IDENTITY_UNREADABLE"
     },
     {
       "name": "saved phrase is a number",
@@ -362,7 +362,7 @@
       "finalFile": null,
       "finalMode": null,
       "reloadedView": null,
-      "createErr": "corrupt identity.json quarantined (see .corrupt-* backup); never silently regenerates keys"
+      "createErr": "IDENTITY_UNREADABLE"
     },
     {
       "name": "saved phrase is a boolean",
@@ -376,7 +376,7 @@
       "finalFile": null,
       "finalMode": null,
       "reloadedView": null,
-      "createErr": "corrupt identity.json quarantined (see .corrupt-* backup); never silently regenerates keys"
+      "createErr": "IDENTITY_UNREADABLE"
     },
     {
       "name": "corrupt file",
@@ -390,7 +390,7 @@
       "finalFile": null,
       "finalMode": null,
       "reloadedView": null,
-      "createErr": "corrupt identity.json quarantined (see .corrupt-* backup); never silently regenerates keys"
+      "createErr": "IDENTITY_UNREADABLE"
     },
     {
       "name": "truncated file",
@@ -404,7 +404,7 @@
       "finalFile": null,
       "finalMode": null,
       "reloadedView": null,
-      "createErr": "corrupt identity.json quarantined (see .corrupt-* backup); never silently regenerates keys"
+      "createErr": "IDENTITY_UNREADABLE"
     },
     {
       "name": "file is json null",
@@ -418,7 +418,7 @@
       "finalFile": null,
       "finalMode": null,
       "reloadedView": null,
-      "createErr": "corrupt identity.json quarantined (see .corrupt-* backup); never silently regenerates keys"
+      "createErr": "IDENTITY_UNREADABLE"
     },
     {
       "name": "file is an array",
@@ -432,7 +432,7 @@
       "finalFile": null,
       "finalMode": null,
       "reloadedView": null,
-      "createErr": "corrupt identity.json quarantined (see .corrupt-* backup); never silently regenerates keys"
+      "createErr": "IDENTITY_UNREADABLE"
     },
     {
       "name": "empty object",
@@ -495,7 +495,7 @@
       "finalFile": null,
       "finalMode": null,
       "reloadedView": null,
-      "createErr": "corrupt identity.json quarantined (see .corrupt-* backup); never silently regenerates keys"
+      "createErr": "IDENTITY_UNREADABLE"
     },
     {
       "name": "access keys keep insertion order",
@@ -552,7 +552,7 @@
       "finalFile": null,
       "finalMode": null,
       "reloadedView": null,
-      "createErr": "corrupt identity.json quarantined (see .corrupt-* backup); never silently regenerates keys"
+      "createErr": "IDENTITY_UNREADABLE"
     },
     {
       "name": "access keys is a number",
@@ -566,7 +566,7 @@
       "finalFile": null,
       "finalMode": null,
       "reloadedView": null,
-      "createErr": "corrupt identity.json quarantined (see .corrupt-* backup); never silently regenerates keys"
+      "createErr": "IDENTITY_UNREADABLE"
     },
     {
       "name": "founded uppercase is ignored",

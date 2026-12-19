@@ -1579,10 +1579,31 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
         .get("storageWal")
         .and_then(Value::as_bool)
         .unwrap_or(true);
+    let handle = ChannelHandle::default();
+    let guest_opt = options.get("guest").is_some_and(js_truthy);
+    // First: an identity this engine cannot read, or a folder a newer engine wrote, fails the open
+    // before any store is created or opened in the folder.
+    let identity = IdentityStore::new(IdentityContext {
+        storage: PathBuf::from(&storage_path),
+        mnemonic: options
+            .get("mnemonic")
+            .and_then(Value::as_str)
+            .map(|text| text.to_owned()),
+        master_seed: options
+            .get("masterSeed")
+            .and_then(Value::as_str)
+            .map(|text| text.to_owned()),
+        vault_key: options
+            .get("vaultKey")
+            .and_then(Value::as_str)
+            .map(|text| text.to_owned()),
+        best_effort_vault_key: options.get("bestEffortVaultKey").is_some_and(js_truthy),
+        guest: guest_opt,
+        channel: handle.clone(),
+    })?;
     let storage = Storage::open(&storage_path, worklet, wal)?;
     let local_db = Arc::new(LocalDb::new(storage.store().store().clone()));
     let closing = Arc::new(AtomicBool::new(false));
-    let handle = ChannelHandle::default();
     let replication = ScopedReplication::new(storage.store().clone(), closing.clone());
 
     let stream_host = options
@@ -1664,25 +1685,6 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
         *lock(&shared.changes) = Some(sender);
     }
 
-    let guest_opt = options.get("guest").is_some_and(js_truthy);
-    let identity = IdentityStore::new(IdentityContext {
-        storage: PathBuf::from(&storage_path),
-        mnemonic: options
-            .get("mnemonic")
-            .and_then(Value::as_str)
-            .map(|text| text.to_owned()),
-        master_seed: options
-            .get("masterSeed")
-            .and_then(Value::as_str)
-            .map(|text| text.to_owned()),
-        vault_key: options
-            .get("vaultKey")
-            .and_then(Value::as_str)
-            .map(|text| text.to_owned()),
-        best_effort_vault_key: options.get("bestEffortVaultKey").is_some_and(js_truthy),
-        guest: guest_opt,
-        channel: handle.clone(),
-    })?;
     {
         let mut slot = shared.identity.lock().await;
         *slot = Some(identity);
@@ -4672,6 +4674,30 @@ mod tests {
             .map(|_| ());
         assert_eq!(put, Err("Node closing".to_owned()));
         assert!(node.vault_status().await.locked, "the vault stays locked");
+    }
+
+    #[tokio::test]
+    async fn a_node_refuses_a_folder_a_newer_engine_wrote_before_it_opens_a_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("storage-format.json");
+        let newer = "{\"format\":2}\n";
+        std::fs::write(&marker, newer).unwrap();
+        let error = create_node(json!({
+            "storage": dir.path(), "bootstrap": ["127.0.0.1:9"], "worklet": true
+        }))
+        .await
+        .err()
+        .expect("the node opened a folder a newer engine wrote");
+        assert!(
+            error.to_string().starts_with("STORAGE_FORMAT_TOO_NEW: "),
+            "{error}"
+        );
+        let names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["storage-format.json"]);
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), newer);
     }
 
     #[tokio::test]

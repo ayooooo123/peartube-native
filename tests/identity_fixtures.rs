@@ -170,7 +170,11 @@ fn open(
         guest: false,
         channel,
     })
-    .map_err(|error| error.message().to_owned());
+    .map_err(|error| {
+        error
+            .code()
+            .map_or_else(|| error.message().to_owned(), str::to_owned)
+    });
     (opened, state)
 }
 

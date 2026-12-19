@@ -1201,7 +1201,7 @@ impl StateReadError {
                     )
                 }
                 None => {
-                    format!("Corrupt state file (quarantine failed; file kept in place): {message}")
+                    format!("Corrupt state file (file kept in place): {message}")
                 }
             },
             Self::Quarantined { backup } => {
@@ -1346,6 +1346,28 @@ pub(crate) fn load_json_state<T>(
                     }
                 };
                 Err(StateReadError::corrupt(path, backup, message))
+            }
+        },
+    }
+}
+
+/// `readJsonState(path, { quarantine: false })`: like [`load_json_state`], but a file that fails
+/// to parse stays in place, byte for byte, and writes to it refuse until it is recovered.
+pub(crate) fn load_json_state_in_place<T>(
+    path: &Path,
+    on_missing: impl FnOnce() -> T,
+    parse: impl FnOnce(&[u8]) -> Result<T, String>,
+) -> Result<T, StateReadError> {
+    match read_state_bytes(path)? {
+        StateRead::Missing => Ok(on_missing()),
+        StateRead::Loaded { bytes, .. } => match parse(&bytes) {
+            Ok(value) => {
+                recover_path(path);
+                Ok(value)
+            }
+            Err(message) => {
+                fail_path(path);
+                Err(StateReadError::corrupt(path, None, message))
             }
         },
     }

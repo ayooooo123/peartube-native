@@ -53,6 +53,7 @@ const ALLOWED_STORAGE_ENTRIES: &[&str] = &[
     "kept-copies.json",
     "pins.json",
     "identity.json",
+    "storage-format.json",
     "settings.json",
     "jobs.json",
     "sources.json",

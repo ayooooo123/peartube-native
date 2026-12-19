@@ -145,13 +145,10 @@ async function runStep (id, mock, step) {
   }
 }
 
-// `StateFileError` messages embed the temp dir and a `Date.now()` quarantine suffix, so they are
-// never reproducible between runs. The Rust `Identity::new` fails those cases with one stable
-// message; normalize to it so the committed fixture is deterministic and matches the port.
+// A refused folder is compared by its code (`IDENTITY_UNREADABLE`): the message names the temp
+// folder, so it is never reproducible between runs.
 function normalizeCreateErr (e) {
-  if (e && e.code === 'STATE_FILE_CORRUPT') {
-    return 'corrupt identity.json quarantined (see .corrupt-* backup); never silently regenerates keys'
-  }
+  if (e?.code && e.message.startsWith(`${e.code}: `)) return e.code
   return e.message
 }
 
