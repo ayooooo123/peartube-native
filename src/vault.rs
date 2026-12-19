@@ -911,26 +911,41 @@ impl VaultManager {
         })
     }
 
+    /// `drainSealedPending(sealKeyPair)`: takes the records that this key opens and removes
+    /// exactly their lines. A line that another identity on this node sealed, or one that does
+    /// not open to a record, stays queued.
     pub fn drain_sealed_pending(&self, seal_pub: &[u8; 32], seal_sec: &[u8; 32]) -> Vec<Value> {
         let Ok(raw) = fs::read_to_string(&self.pending_file) else {
             return Vec::new();
         };
         let mut out = Vec::new();
+        let mut kept = String::new();
         for line in raw.lines() {
             let hex = line.trim();
             if hex.is_empty() {
                 continue;
             }
-            let Some(mut buf) = unseal_with_keypair(hex, seal_pub, seal_sec) else {
-                continue;
-            };
-            if let Ok(parsed) = serde_json::from_slice::<Value>(&buf) {
-                out.push(parsed);
+            let record = unseal_with_keypair(hex, seal_pub, seal_sec).and_then(|mut buf| {
+                let parsed = serde_json::from_slice::<Value>(&buf)
+                    .ok()
+                    .filter(Value::is_object);
+                buf.zeroize();
+                parsed
+            });
+            match record {
+                Some(record) => out.push(record),
+                None => {
+                    kept.push_str(hex);
+                    kept.push('\n');
+                }
             }
-            buf.zeroize();
         }
-        if self.pending_file.exists() {
-            let _ = fs::remove_file(&self.pending_file);
+        if !out.is_empty() {
+            let _cleared = if kept.is_empty() {
+                fs::remove_file(&self.pending_file).map_err(|e| VaultError::new(e.to_string()))
+            } else {
+                write_atomic_0600(&self.pending_file, &kept)
+            };
         }
         out
     }
@@ -969,6 +984,67 @@ mod tests {
     use crate::mnemonic::derive_identity;
 
     const PHRASE: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+
+    /// App #832 (`test/vault-drain-owner.test.js`): B's drain keeps A's sealed records, and A
+    /// drains them once after a restart.
+    #[test]
+    fn a_drain_keeps_the_records_another_identity_sealed() {
+        let a = derive_identity(PHRASE).expect("derive A");
+        let b = derive_identity(
+            "legal winner thank year wave sausage worth useful legal winner thank yellow",
+        )
+        .expect("derive B");
+        let dir = tempfile::tempdir().expect("tempdir");
+        // No vault seal key: each record names the key that seals it.
+        let queue = VaultManager::new(dir.path());
+        let a_pub = hex_encode(&a.seal_public_key);
+        let b_pub = hex_encode(&b.seal_public_key);
+        for (id, position_ms, key) in [
+            ("imdb:tt0832001", 42_000, &a_pub),
+            ("imdb:tt0832002", 7_000, &b_pub),
+            ("imdb:tt0832003", 9_000, &a_pub),
+        ] {
+            queue
+                .seal_pending(
+                    &json!({ "type": "watchProgress", "id": id, "positionMs": position_ms }),
+                    key,
+                )
+                .expect("seal");
+        }
+        assert_eq!(queue.pending_count(), 3);
+        let ids = |items: Vec<Value>| -> Vec<String> {
+            items
+                .iter()
+                .map(|item| item["record"]["id"].as_str().unwrap_or_default().to_owned())
+                .collect()
+        };
+
+        let drained = queue.drain_sealed_pending(&b.seal_public_key, &b.seal_secret_key);
+        assert_eq!(ids(drained), ["imdb:tt0832002"]);
+        assert_eq!(
+            queue.pending_count(),
+            2,
+            "A's sealed records stay after B's drain"
+        );
+        assert!(
+            queue
+                .drain_sealed_pending(&b.seal_public_key, &b.seal_secret_key)
+                .is_empty(),
+            "a second drain by B returns nothing"
+        );
+        assert_eq!(queue.pending_count(), 2);
+
+        let restarted = VaultManager::new(dir.path());
+        let drained = restarted.drain_sealed_pending(&a.seal_public_key, &a.seal_secret_key);
+        assert_eq!(ids(drained), ["imdb:tt0832001", "imdb:tt0832003"]);
+        assert_eq!(restarted.pending_count(), 0);
+        assert!(
+            restarted
+                .drain_sealed_pending(&a.seal_public_key, &a.seal_secret_key)
+                .is_empty(),
+            "A drains its records only once"
+        );
+    }
 
     #[test]
     fn primitives_match_rfc6070_and_js_vectors() {
