@@ -18,9 +18,8 @@ use sha2::{Digest, Sha256};
 use url::Url;
 
 use super::staging::save_jobs::{
-    Cancel, Counted, JOBS_KEPT, JOBS_MOST, Job, JobRecord, JobStore, NOT_STARTED, NoteKey,
-    PlaceFile, Resumed, SavedFile, fail_save, finish_save, place_files, remove_scratch,
-    resume_saves, skipped_note,
+    Cancel, Counted, JOBS_KEPT, JOBS_MOST, Job, JobRecord, JobStore, NoteKey, PlaceFile, SavedFile,
+    fail_save, finish_save, place_files, remove_scratch, resume_saves, skipped_note,
 };
 use super::staging::{Cancelled, Place, PlaceAndScan, Scan, safe_segment, split_ext};
 use super::youtube::{Backend, Fetch, Picture, ProgressFn, YoutubeError};
@@ -795,7 +794,7 @@ impl Provider {
     pub fn resume_persisted(&self, place_and_scan: Option<PlaceAndScan>) {
         let (provider, finder, changed) = (self.clone(), self.clone(), self.clone());
         resume_saves(
-            self.0.store.take_restored(),
+            &self.0.store,
             move |id| finder.job(id),
             move |request, resumed| {
                 let (provider, host) = (provider.clone(), place_and_scan.clone());
@@ -819,7 +818,7 @@ impl Provider {
         &self,
         payload: &Value,
         place_and_scan: Option<PlaceAndScan>,
-        resumed: Option<Resumed>,
+        resumed: Option<Arc<Job>>,
     ) -> Result<Value, YoutubeError> {
         let backend = self.backend()?;
         let audio = payload.get("audio").is_some_and(js_truthy);
@@ -990,8 +989,8 @@ impl Provider {
             items,
         };
         let now = self.now();
-        let (id, created) = match resumed {
-            Some(resumed) => (resumed.id, resumed.created),
+        let (id, created) = match &resumed {
+            Some(queued) => (queued.id.clone(), queued.record().created),
             None => (self.0.random.uuid_v4(), now),
         };
         let job = Arc::new(Job {
@@ -1025,16 +1024,8 @@ impl Provider {
             let mut held = self.0.store.hold();
             let mut jobs = self.state().jobs.clone();
             Self::trim_jobs(&mut jobs);
-            // A job that a restart runs again takes the place of its queued one.
-            match jobs.iter_mut().find(|other| other.id == job.id) {
-                Some(queued) => *queued = job.clone(),
-                None => jobs.push(job.clone()),
-            }
-            let asked = held.keep(&job.id, payload);
-            if let Err(message) = held.commit(&jobs, now, NOT_STARTED) {
-                held.forget(&job.id, asked);
-                return Err(Self::err(503, message));
-            }
+            held.admit(&mut jobs, &job, resumed.as_ref(), payload, now)
+                .map_err(|message| Self::err(503, message))?;
             let mut state = self.state();
             state.jobs = jobs;
             let this = async move {
@@ -1517,6 +1508,7 @@ impl Provider {
             }
         }
         chain.await;
+        self.0.store.retire();
     }
 }
 

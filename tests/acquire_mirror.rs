@@ -6065,7 +6065,7 @@ mod write_stall {
     }
 
     // jobs-across-restart.test.js (app #936): a save that an engine restart interrupted is listed
-    // again and runs again, also while the startup backfill is slow. One row per job kind and case.
+    // during the backfill and runs after the startup scans. One row per job kind and case.
 
     /// One save of `kind`: one track.
     fn restart_payload(kind: &str) -> Value {
@@ -6135,9 +6135,9 @@ mod write_stall {
         host.close().await;
     }
 
-    /// While the startup backfill of the channel is held, the interrupted save is listed, not
-    /// ended, and already downloads again: it does not wait for the backfill.
-    async fn listed_and_run_again_during_a_slow_backfill(kind: &str) {
+    /// The interrupted job is visible while startup runs, but it does not compete with the
+    /// startup scans for the import folder.
+    async fn listed_during_backfill_and_run_afterwards(kind: &str) {
         let bench = Bench::new();
         let downloads = Arc::new(AtomicUsize::new(0));
         let id = interrupted_save(&bench, kind, &downloads).await;
@@ -6163,10 +6163,8 @@ mod write_stall {
             listed.as_ref().is_some_and(|job| !ended(job)),
             "{kind}: the interrupted save is listed during the backfill, not ended: {listed:?}"
         );
-        until!(
-            format!("{kind}: the save downloads again during the backfill"),
-            downloads.load(Ordering::SeqCst) > before
-        );
+        assert_eq!(host.wake_provider_jobs(), 0, "{kind}: startup still runs");
+        assert_eq!(downloads.load(Ordering::SeqCst), before, "{kind}");
         assert!(
             !starting.is_finished(),
             "the backfill still holds the startup"
@@ -6176,6 +6174,10 @@ mod write_stall {
             .await
             .expect("the backfill finishes")
             .expect("the startup ends");
+        until!(
+            format!("{kind}: the save downloads again after startup"),
+            downloads.load(Ordering::SeqCst) > before
+        );
         host.close().await;
     }
 
@@ -6200,23 +6202,54 @@ mod write_stall {
     }
 
     #[tokio::test]
-    async fn an_interrupted_soulseek_save_is_listed_and_runs_again_during_a_slow_backfill() {
-        listed_and_run_again_during_a_slow_backfill("soulseek").await;
+    async fn an_interrupted_soulseek_save_is_listed_during_backfill_and_runs_afterwards() {
+        listed_during_backfill_and_run_afterwards("soulseek").await;
     }
 
     #[tokio::test]
-    async fn an_interrupted_youtube_save_is_listed_and_runs_again_during_a_slow_backfill() {
-        listed_and_run_again_during_a_slow_backfill("youtube").await;
+    async fn an_interrupted_youtube_save_is_listed_during_backfill_and_runs_afterwards() {
+        listed_during_backfill_and_run_afterwards("youtube").await;
     }
 
     #[tokio::test]
-    async fn an_interrupted_soundcloud_save_is_listed_and_runs_again_during_a_slow_backfill() {
-        listed_and_run_again_during_a_slow_backfill("soundcloud").await;
+    async fn an_interrupted_soundcloud_save_is_listed_during_backfill_and_runs_afterwards() {
+        listed_during_backfill_and_run_afterwards("soundcloud").await;
     }
 
     #[tokio::test]
-    async fn an_interrupted_rumble_save_is_listed_and_runs_again_during_a_slow_backfill() {
-        listed_and_run_again_during_a_slow_backfill("rumble").await;
+    async fn an_interrupted_rumble_save_is_listed_during_backfill_and_runs_afterwards() {
+        listed_during_backfill_and_run_afterwards("rumble").await;
+    }
+
+    #[tokio::test]
+    async fn a_resumed_soulseek_job_does_not_time_out_behind_the_startup_scan() {
+        let bench = Bench::new();
+        let downloads = Arc::new(AtomicUsize::new(0));
+        let id = interrupted_save(&bench, "soulseek", &downloads).await;
+        std::fs::write(bench.watch.join("First.m4a"), m4a(b"first")).unwrap();
+        let gate = Arc::new(Gate::default());
+        *bench.node.gate.lock().unwrap() = Some(gate.clone());
+        let host = bench.opened(HostOpts {
+            soulseek: true,
+            import_wait_ms: Some(0),
+            announce_timeout_ms: Some(10_000),
+            ..HostOpts::default()
+        });
+        let starting = tokio::spawn({
+            let host = host.clone();
+            async move { host.startup().await }
+        });
+        until!("startup holds the folder", !gate.calls().is_empty());
+        assert_eq!(job(&host, &id)["status"], "queued");
+        assert_eq!(host.wake_provider_jobs(), 0);
+        assert_eq!(bench.downloads("Restart"), 0);
+        *bench.node.gate.lock().unwrap() = None;
+        gate.settle(&gate.calls()[0], Settle::Land);
+        within(5_000, starting).await.expect("startup").unwrap();
+        until!("the interrupted album finishes", ended(&job(&host, &id)));
+        assert_eq!(job(&host, &id)["status"], "done");
+        assert_eq!(bench.downloads("Restart"), 1);
+        host.close().await;
     }
 
     const SAVERS: [&str; 3] = ["youtube", "soundcloud", "rumble"];
@@ -6608,6 +6641,165 @@ mod write_stall {
             assert_eq!(restarted.list_provider_jobs().len(), 1);
             assert_eq!(job(&restarted, id)["status"], "done");
             restarted.close().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cancel_between_resume_selection_and_admission_is_durable() {
+        use peartube_native::providers::{rumble, soundcloud};
+
+        macro_rules! check {
+            ($provider:ident $(, $fetch:expr)?) => {{
+                let kind = $provider::NAME;
+                let bench = Bench::new();
+                let downloads = Arc::new(AtomicUsize::new(0));
+                let id = interrupted_save(&bench, kind, &downloads).await;
+                // start() reads the time after selecting a queued job, before taking the list.
+                type Hook = Box<dyn FnOnce() + Send>;
+                let before_lock: Arc<Mutex<Option<Hook>>> = Arc::default();
+                let clock = before_lock.clone();
+                let provider = $provider::Provider::new($provider::Options::new(
+                    bench.storage.to_string_lossy(),
+                    Some(Arc::new(Stalling(downloads.clone()))),
+                    $($fetch,)?
+                    super::Random::new(),
+                    Arc::new(move || {
+                        let hook = clock.lock().unwrap().take();
+                        if let Some(hook) = hook {
+                            hook();
+                        }
+                        1234
+                    }),
+                ));
+                let (sent, received) = tokio::sync::oneshot::channel();
+                *before_lock.lock().unwrap() = Some(Box::new({
+                    let (provider, id) = (provider.clone(), id.clone());
+                    move || {
+                        let answer = provider.cancel_job(&id).unwrap().unwrap();
+                        sent.send(answer).expect("waiting for Cancel");
+                    }
+                }));
+                provider.resume_persisted(None);
+                let answer = within(5_000, received).await.expect("Cancel runs").unwrap();
+                assert_eq!(answer["status"], "cancelled", "{kind}");
+                assert_eq!(provider.get_job(&id).unwrap()["status"], "cancelled", "{kind}");
+                provider.stop().await;
+                let next = bench.opened(HostOpts::default());
+                assert_eq!(next.get_provider_job(&id), None, "{kind}: not resurrected");
+                assert_eq!(downloads.load(Ordering::SeqCst), 1, "{kind}");
+                next.close().await;
+            }};
+        }
+
+        check!(youtube);
+        check!(soundcloud, None);
+        check!(rumble, None);
+    }
+
+    #[tokio::test]
+    async fn a_late_import_cannot_replace_the_next_hosts_job_list() {
+        for kind in SAVERS {
+            let bench = Bench::new();
+            let first = bench.youtube(Some(1), None).await;
+            bench.stall.set(StallMode::Hold);
+            let pending = save_wait(&first, kind, restart_payload(kind)).await;
+            assert_eq!(pending["pending"], 1, "{kind}: {pending}");
+            let id = pending["jobId"].as_str().unwrap();
+            let held = bench.stall.held()[0].clone();
+            first.close().await;
+            assert_eq!(job(&first, id)["phase"], "importing", "{kind}");
+
+            let downloads = Arc::new(AtomicUsize::new(0));
+            let next = bench.opened(stalling(kind, &downloads, false));
+            assert_eq!(job(&next, id)["status"], "failed");
+            let started = next
+                .mirror_provider(kind, late_save(kind, "New", 1, 'n'))
+                .await
+                .expect("a save on the new host");
+            let new_id = started["job"]["jobId"].as_str().unwrap();
+            until!("new host downloads", downloads.load(Ordering::SeqCst) == 1);
+            held.release();
+            until!("old write finishes", job(&first, id)["status"] == "done");
+            let disk = bench.opened(HostOpts::default());
+            assert_eq!(
+                disk.get_provider_job(new_id)
+                    .map(|job| job["status"].clone()),
+                Some(json!("queued")),
+                "{kind}: the old receipt cannot erase the new save"
+            );
+            assert_eq!(job(&disk, id)["status"], "failed", "{kind}");
+            next.close().await;
+            disk.close().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn an_import_finishing_during_stop_only_updates_its_own_list() {
+        use peartube_native::providers::staging::{PlaceAndScan, Scan};
+
+        for replacement in ["none", "opened", "restored", "different"] {
+            let bench = Bench::new();
+            let provider = youtube::Provider::new(youtube::Options::new(
+                bench.storage.to_string_lossy(),
+                Some(Arc::new(Synthetic { at: None })),
+                super::Random::new(),
+                MirrorOptions::default().now_ms,
+            ));
+            let placed = Arc::new(tokio::sync::Notify::new());
+            let finish = Arc::new(tokio::sync::Notify::new());
+            let import: PlaceAndScan = Arc::new({
+                let (placed, finish) = (placed.clone(), finish.clone());
+                move |place, _, _| {
+                    let (placed, finish) = (placed.clone(), finish.clone());
+                    Box::pin(async move {
+                        place()?;
+                        placed.notify_one();
+                        within(5_000, finish.notified())
+                            .await
+                            .expect("release import");
+                        Ok(Scan::empty())
+                    })
+                }
+            });
+            let started = provider
+                .mirror(&restart_payload("youtube"), Some(import))
+                .await
+                .expect("save starts");
+            let id = started["job"]["jobId"].as_str().unwrap();
+            within(5_000, placed.notified()).await.expect("placed");
+            let closing = provider.stop();
+            tokio::pin!(closing);
+            assert!(futures_util::poll!(&mut closing).is_pending());
+            let next = (replacement == "opened").then(|| bench.opened(HostOpts::default()));
+            if let Some(host) = &next {
+                assert_eq!(cancel(host, id).unwrap().unwrap()["status"], "removed");
+            } else if replacement != "none" {
+                // A failed open of this list and a successful open of a separate list
+                // must both let the original writer finish its import.
+                let list = bench.storage.join("youtube-jobs.json");
+                let held = block_list(&list);
+                let failed = bench.opened(HostOpts::default());
+                if replacement == "restored" {
+                    crash_list(&list, &held);
+                } else {
+                    crash_list(&list, br#"{"version":1,"jobs":[]}"#);
+                }
+                let separate = Bench::new();
+                separate.opened(HostOpts::default()).close().await;
+                failed.close().await;
+            }
+            finish.notify_one();
+            within(5_000, closing).await.expect("the save drains");
+            let disk = bench.opened(HostOpts::default());
+            if matches!(replacement, "opened" | "different") {
+                assert_eq!(disk.get_provider_job(id), None, "the newer removal holds");
+            } else {
+                assert_eq!(job(&disk, id)["status"], "done", "normal drain persists");
+            }
+            if let Some(host) = next {
+                host.close().await;
+            }
+            disk.close().await;
         }
     }
 

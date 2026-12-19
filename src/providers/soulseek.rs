@@ -43,7 +43,7 @@ use self::place::{LoneTrack, peer_folder_hint, place_single_track};
 use self::rank::{Candidate, PeerFile, ShareList, rank, share_list};
 use super::staging::{
     ALBUM_PIN, Cancelled, Place, PlaceAndScan, PlaceError, Scan, format_album_dir, free_path,
-    free_paths, is_release_id, note_mirrored, placed_here, safe_segment, split_ext,
+    free_paths, is_release_id, note_mirrored, placed_here, resolve, safe_segment, split_ext,
 };
 use crate::acquire::{OsRandom, RandomSource};
 use crate::app_settings::{js_string, js_string_or_empty, js_truthy};
@@ -306,22 +306,6 @@ fn identity_at(_path: &Path) -> std::io::Result<Option<String>> {
 struct PartDir {
     dir: String,
     token: String,
-}
-
-/// `path` made absolute, with `.` and `..` taken out (`path.resolve`).
-fn resolve(path: &Path) -> PathBuf {
-    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
-    let mut out = PathBuf::new();
-    for part in absolute.components() {
-        match part {
-            std::path::Component::ParentDir => {
-                out.pop();
-            }
-            std::path::Component::CurDir => {}
-            other => out.push(other),
-        }
-    }
-    out
 }
 
 /// What placements in the import folder `root` use.

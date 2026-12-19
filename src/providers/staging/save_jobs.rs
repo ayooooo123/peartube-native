@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, Weak};
 
 use futures_util::future::BoxFuture;
 use serde_json::{Map, Value, json};
@@ -32,8 +32,8 @@ const FINISHED_JOB_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 const CLOSED_WHILE_IMPORTING: &str = "The app closed while this album was being added to the library. The next import adds the files it placed.";
 /// A save whose job list could not be written before its first file moved.
 const LIST_NOT_SAVED: &str = "The job list could not be saved, so no file was moved.";
-/// What did not happen when a request's change does not hold ([`HeldList::commit`]).
-pub(crate) const NOT_STARTED: &str = "the save was not started";
+/// What did not happen when a request's change does not hold.
+const NOT_STARTED: &str = "the save was not started";
 const NOT_CANCELLED: &str = "the job was not cancelled";
 const NOT_REMOVED: &str = "the job was not removed";
 /// A save that placed its files while the list on disk still has it importing.
@@ -497,49 +497,48 @@ pub(crate) fn fail_save(record: &mut JobRecord, message: &str, cancelled: bool) 
         .unwrap_or_else(|| "Cancelled".to_owned())
 }
 
-/// A save that a restart runs again (`resumed`): it replaces the queued job of the same id and
-/// keeps when that job was first asked for.
-pub(crate) struct Resumed {
-    pub id: String,
-    pub created: u64,
-}
-
 /// Starts each save that a restart brought back queued (`resume`): `start(request, resumed)` is
 /// the provider's `mirror`, which replaces the queued job with a running one under the same id. A
 /// job the provider can no longer run (the source is unavailable now, or the request is refused)
 /// ends failed, with the reason. `job` finds a job of the provider by id.
 pub(crate) fn resume_saves(
-    restored: Vec<(String, Value)>,
+    store: &JobStore,
     job: impl Fn(&str) -> Option<Arc<Job>> + Send + 'static,
-    start: impl Fn(Value, Resumed) -> BoxFuture<'static, Result<(), String>> + Send + 'static,
+    start: impl Fn(Value, Arc<Job>) -> BoxFuture<'static, Result<(), String>> + Send + 'static,
     changed: impl Fn() + Send + 'static,
 ) {
+    let restored = store.take_restored();
     if restored.is_empty() {
         return;
     }
+    let list = store.kept.clone();
     // One after another, so the saves queue in the order they were asked for.
     tokio::spawn(async move {
-        for (id, request) in restored {
-            let Some(queued) = job(&id) else {
-                continue;
-            };
+        for (queued, request) in restored {
             if queued.status() != "queued" || queued.controller.is_aborted() {
                 continue;
             }
-            let created = queued.record().created;
-            let resumed = Resumed {
-                id: id.clone(),
-                created,
-            };
-            if let Err(message) = start(request, resumed).await
-                && job(&id).is_some_and(|current| Arc::ptr_eq(&current, &queued))
-                && queued.status() == "queued"
-            {
+            if let Err(message) = start(request, queued.clone()).await {
+                // A failed admission cannot turn a shutdown or a concurrent Cancel into
+                // a permanent failure. Check the same identity under the same lock here.
+                let kept = list.lock().unwrap_or_else(|error| error.into_inner());
+                if kept.retired
+                    || kept.frozen.is_some()
+                    || !job(&queued.id).is_some_and(|current| Arc::ptr_eq(&current, &queued))
+                {
+                    continue;
+                }
+                let mut record = queued.record();
+                if record.status != "queued" || queued.controller.is_aborted() {
+                    continue;
+                }
                 fail_save(
-                    &mut queued.record(),
+                    &mut record,
                     &format!("Could not start again after the app restarted: {message}"),
                     false,
                 );
+                drop(record);
+                drop(kept);
                 changed();
             }
         }
@@ -580,17 +579,22 @@ pub(crate) struct JobStore {
     /// `None` without a storage folder: nothing is kept.
     file: Option<PathBuf>,
     name: &'static str,
-    kept: Mutex<Kept>,
+    kept: Arc<Mutex<Kept>>,
 }
 
 #[derive(Default)]
 struct Kept {
+    /// The save chain drained, or a new provider successfully opened this list.
+    retired: bool,
     /// The request each job was made with, by job id: what a restart runs again.
     requests: HashMap<String, Value>,
     /// Jobs that a restart brought back queued, waiting to run again.
-    restored: Vec<String>,
+    restored: Vec<Arc<Job>>,
     /// The jobs' states as last written, not their byte progress.
     written: Option<String>,
+    /// Reuse the serialized buffer to recognize our own file after a failed replacement open.
+    written_bytes: Vec<u8>,
+    revalidate: bool,
     /// The list as it was when the engine began to close, by job id. The close ends running jobs
     /// as cancelled; the file keeps them as they were before it, so the next start runs them again.
     frozen: Option<HashMap<String, Value>>,
@@ -613,68 +617,101 @@ fn state_of(entry: &Map<String, Value>) -> Option<(&'static str, &'static str)> 
 impl JobStore {
     /// Opens the list of the provider `name` and answers the jobs it restores, in their order.
     pub fn open(storage: &str, name: &'static str, now: u64) -> (Self, Vec<Arc<Job>>) {
-        let file =
-            (!storage.is_empty()).then(|| Path::new(storage).join(format!("{name}-jobs.json")));
+        let file = (!storage.is_empty())
+            .then(|| super::resolve(Path::new(storage)).join(format!("{name}-jobs.json")));
         let store = Self {
             file,
             name,
-            kept: Mutex::default(),
+            kept: Arc::default(),
         };
         let Some(file) = &store.file else {
             return (store, Vec::new());
         };
-        let entries = match load_json_state(
-            file,
-            || None,
-            |bytes| match serde_json::from_slice::<Value>(bytes) {
-                Ok(Value::Object(mut list)) => match list.remove("jobs") {
-                    Some(Value::Array(entries)) => Ok(Some(entries)),
-                    _ => Err("State file failed schema validation".to_owned()),
-                },
-                Ok(_) => Err("State file failed schema validation".to_owned()),
-                Err(error) => Err(error.to_string()),
-            },
-        ) {
+
+        // Hold the old writer through load and normalization. A failed open cannot take its
+        // place, and an import finishing on it cannot slip in between the read and takeover.
+        type Writer = Weak<Mutex<Kept>>;
+        static WRITERS: LazyLock<Mutex<HashMap<PathBuf, Writer>>> = LazyLock::new(Mutex::default);
+        let mut writers = WRITERS.lock().unwrap_or_else(|error| error.into_inner());
+        writers.retain(|_, writer| writer.strong_count() != 0);
+        let old = writers.get(file).and_then(Weak::upgrade);
+        let mut old = old
+            .as_ref()
+            .map(|kept| kept.lock().unwrap_or_else(|error| error.into_inner()));
+        let (jobs, opened) = store.load(file, now);
+        if opened {
+            if let Some(old) = &mut old {
+                old.retired = true;
+            }
+            writers.insert(file.clone(), Arc::downgrade(&store.kept));
+        } else {
+            // A failed read blocks future writes even by the current owner. It must see its
+            // exact list restored before a normal drain may save a completed import.
+            if let Some(old) = &mut old {
+                old.revalidate = true;
+            }
+            store.retire();
+        }
+        (store, jobs)
+    }
+
+    fn entries(bytes: &[u8]) -> Result<Vec<Value>, String> {
+        let mut list = serde_json::from_slice::<Value>(bytes).map_err(|error| error.to_string())?;
+        match list.as_object_mut().and_then(|list| list.remove("jobs")) {
+            Some(Value::Array(entries)) => Ok(entries),
+            _ => Err("State file failed schema validation".to_owned()),
+        }
+    }
+
+    fn load(&self, file: &Path, now: u64) -> (Vec<Arc<Job>>, bool) {
+        let name = self.name;
+        let loaded = load_json_state(file, || None, |bytes| Self::entries(bytes).map(Some));
+        let entries = match loaded {
             Ok(entries) => entries,
             Err(error) => {
                 eprintln!("{name}: could not load the job list: {}", error.message());
-                return (store, Vec::new());
+                return (Vec::new(), false);
             }
         };
         let Some(entries) = entries else {
-            return (store, Vec::new());
+            return (Vec::new(), true);
         };
         let mut jobs: Vec<Arc<Job>> = Vec::new();
-        {
-            let mut kept = store.kept();
-            for entry in entries {
-                let Value::Object(mut entry) = entry else {
-                    continue;
-                };
-                if let (Some(id), Some(state)) =
-                    (entry.get("jobId").and_then(Value::as_str), state_of(&entry))
-                    && !kept.disk.contains_key(id)
-                {
-                    kept.disk.insert(id.to_owned(), state);
-                }
-                let request = entry.remove("request").filter(Value::is_object);
-                let Some((job, restored)) = restore(&entry, name, request.is_some(), now) else {
-                    continue;
-                };
-                if jobs.iter().any(|other| other.id == job.id) {
-                    continue;
-                }
-                if restored {
-                    kept.restored.push(job.id.clone());
-                }
-                if let Some(request) = request {
-                    kept.requests.insert(job.id.clone(), request);
-                }
-                jobs.push(Arc::new(job));
+        let mut kept = self.kept();
+        for entry in entries {
+            let Value::Object(mut entry) = entry else {
+                continue;
+            };
+            if let (Some(id), Some(state)) =
+                (entry.get("jobId").and_then(Value::as_str), state_of(&entry))
+                && !kept.disk.contains_key(id)
+            {
+                kept.disk.insert(id.to_owned(), state);
             }
-            store.write(&mut kept, &jobs, now);
+            let request = entry.remove("request").filter(Value::is_object);
+            let Some((job, restored)) = restore(&entry, name, request.is_some(), now) else {
+                continue;
+            };
+            if jobs.iter().any(|other| other.id == job.id) {
+                continue;
+            }
+            let job = Arc::new(job);
+            if restored {
+                kept.restored.push(job.clone());
+            }
+            if let Some(request) = request {
+                kept.requests.insert(job.id.clone(), request);
+            }
+            jobs.push(job);
         }
-        (store, jobs)
+        let opened = self.write(&mut kept, &jobs, now);
+        (jobs, opened)
+    }
+
+    /// The chain has drained. A late import receipt can still update the old in-memory view,
+    /// but it no longer owns the file, even if the next host has not started yet.
+    pub fn retire(&self) {
+        self.kept().retired = true;
     }
 
     fn kept(&self) -> MutexGuard<'_, Kept> {
@@ -702,6 +739,10 @@ impl JobStore {
             return true;
         }
         let mut kept = self.kept();
+        if kept.retired {
+            // A notification on a retired host is not a failed save on the current host.
+            return true;
+        }
         let jobs = jobs();
         if self.write(&mut kept, &jobs, now) {
             return true;
@@ -721,8 +762,18 @@ impl JobStore {
         jobs: impl FnOnce() -> Vec<Arc<Job>>,
         now: u64,
     ) -> Result<(), PlaceError> {
-        job.record().phase = "importing";
         let mut kept = self.kept();
+        {
+            // The folder wait's cancellation check can precede a concurrent Cancel's write.
+            let mut record = job.record();
+            if kept.frozen.is_some()
+                || job.controller.is_aborted()
+                || (record.status, record.phase) != ("announcing", "waiting")
+            {
+                return Err(PlaceError::cancelled());
+            }
+            record.phase = "importing";
+        }
         let jobs = jobs();
         match self.write(&mut kept, &jobs, now) {
             true => Ok(()),
@@ -754,14 +805,14 @@ impl JobStore {
 
     /// The jobs that a restart brought back queued, each with its request, once: the provider runs
     /// them again.
-    pub fn take_restored(&self) -> Vec<(String, Value)> {
+    fn take_restored(&self) -> Vec<(Arc<Job>, Value)> {
         let mut kept = self.kept();
         let restored = std::mem::take(&mut kept.restored);
         restored
             .into_iter()
-            .filter_map(|id| {
-                let request = kept.requests.get(&id)?.clone();
-                Some((id, request))
+            .filter_map(|job| {
+                let request = kept.requests.get(&job.id)?.clone();
+                Some((job, request))
             })
             .collect()
     }
@@ -789,36 +840,34 @@ impl JobStore {
             let record = job.record();
             (record.status, record.phase)
         };
-        if cancellable(status, phase) {
-            closing(&kept, NOT_CANCELLED)?;
-            {
-                let mut record = job.record();
-                (record.status, record.phase) = ("cancelled", "cancelled");
-            }
-            if !self.write(&mut kept, &jobs, now) {
-                let mut record = job.record();
-                if record.status == "cancelled" {
-                    (record.status, record.phase) = (status, phase);
-                }
-                return Err(unsaved(NOT_CANCELLED));
-            }
-            drop(kept);
-            job.controller.abort();
-            return Ok(Some((job, Cancel::Cancelled)));
-        }
-        if status == "announcing" {
+        let cancel = cancellable(status, phase);
+        if !cancel && status == "announcing" {
             return Ok(Some((job, Cancel::Left)));
         }
-        closing(&kept, NOT_REMOVED)?;
+        let what = if cancel { NOT_CANCELLED } else { NOT_REMOVED };
+        closing(&kept, what)?;
+        // Cancelled jobs are absent from disk. Stage that omission without exposing a
+        // provisional cancellation to a worker while the write can still fail.
         jobs.remove(at);
         if !self.write(&mut kept, &jobs, now) {
-            return Err(unsaved(NOT_REMOVED));
+            return Err(unsaved(what));
         }
-        remove();
-        Ok(Some((job, Cancel::Removed)))
+        if cancel {
+            job.controller.abort();
+            let mut record = job.record();
+            (record.status, record.phase) = ("cancelled", "cancelled");
+            drop(record);
+            Ok(Some((job, Cancel::Cancelled)))
+        } else {
+            remove();
+            Ok(Some((job, Cancel::Removed)))
+        }
     }
 
     fn write(&self, kept: &mut Kept, jobs: &[Arc<Job>], now: u64) -> bool {
+        if kept.retired {
+            return false;
+        }
         let Some(file) = &self.file else {
             return true;
         };
@@ -854,6 +903,17 @@ impl JobStore {
         if kept.written.as_deref() == Some(state.as_str()) {
             return true;
         }
+        if kept.revalidate {
+            let restored = load_json_state(
+                file,
+                || false,
+                |bytes| Self::entries(bytes).map(|_| bytes == kept.written_bytes),
+            );
+            if !matches!(restored, Ok(true)) {
+                return false;
+            }
+            kept.revalidate = false;
+        }
         let list: Vec<Value> = jobs
             .iter()
             .map(|job| frozen_of(job, kept).unwrap_or_else(|| entry_of(job, &kept.requests, now)))
@@ -866,6 +926,7 @@ impl JobStore {
         match write_json_state(file, &bytes) {
             Ok(()) => {
                 kept.written = Some(state);
+                kept.written_bytes = bytes;
                 kept.disk = list
                     .iter()
                     .filter_map(|entry| {
@@ -906,36 +967,45 @@ pub(crate) struct HeldList<'a> {
 }
 
 impl HeldList<'_> {
-    /// Keeps the request a new job was made with, without `wait`: what a restart runs again.
-    /// Answers the request it replaces, for [`HeldList::forget`].
-    pub fn keep(&mut self, job_id: &str, request: &Value) -> Option<Value> {
+    /// Replace only the exact queued job selected for replay. A Cancel, removal or competing
+    /// replacement may have won the list lock while the provider validated the request.
+    pub fn admit(
+        &mut self,
+        jobs: &mut Vec<Arc<Job>>,
+        job: &Arc<Job>,
+        resumed: Option<&Arc<Job>>,
+        request: &Value,
+        now: u64,
+    ) -> Result<(), String> {
+        closing(&self.kept, NOT_STARTED)?;
+        if let Some(original) = resumed {
+            let Some(slot) = jobs.iter_mut().find(|other| Arc::ptr_eq(other, original)) else {
+                return Err("Cancelled".to_owned());
+            };
+            if original.status() != "queued" || original.controller.is_aborted() {
+                return Err("Cancelled".to_owned());
+            }
+            *slot = job.clone();
+        } else {
+            jobs.push(job.clone());
+        }
         let mut request = request.clone();
         if let Value::Object(fields) = &mut request {
             fields.shift_remove("wait");
         }
-        self.kept.requests.insert(job_id.to_owned(), request)
-    }
-
-    /// Undoes [`HeldList::keep`] for a job that was not added.
-    pub fn forget(&mut self, job_id: &str, before: Option<Value>) {
-        match before {
-            Some(request) => self.kept.requests.insert(job_id.to_owned(), request),
-            None => self.kept.requests.remove(job_id),
-        };
-    }
-
-    /// Writes the changed `jobs`; the change holds once this answers `Ok`. While the engine closes
-    /// nothing is written, and the error says `what` did not happen.
-    pub fn commit(&mut self, jobs: &[Arc<Job>], now: u64, what: &str) -> Result<(), String> {
-        closing(&self.kept, what)?;
-        match self.store.write(&mut self.kept, jobs, now) {
-            true => Ok(()),
-            false => Err(unsaved(what)),
+        let before = self.kept.requests.insert(job.id.clone(), request);
+        if self.store.write(&mut self.kept, jobs, now) {
+            return Ok(());
         }
+        match before {
+            Some(request) => self.kept.requests.insert(job.id.clone(), request),
+            None => self.kept.requests.remove(&job.id),
+        };
+        Err(unsaved(NOT_STARTED))
     }
 }
 
-/// A change that a request makes is refused while the engine closes (`commit`): the file keeps
+/// A change that a request makes is refused while the engine closes: the file keeps
 /// each job as it was at the close.
 fn closing(kept: &Kept, what: &str) -> Result<(), String> {
     match kept.frozen {
@@ -1089,5 +1159,72 @@ pub(crate) fn remove_scratch(dir: &Path, source: &str) {
             "{source}: could not remove the scratch folder {}: {error}",
             dir.display()
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    #[tokio::test]
+    async fn a_delayed_cancel_write_decides_whether_a_waiting_import_can_place() {
+        let limit = Duration::from_secs(5);
+        for writable in [true, false] {
+            let dir = tempfile::tempdir().expect("storage");
+            let (store, _) = JobStore::open(&dir.path().to_string_lossy(), "youtube", 1);
+            let store = Arc::new(store);
+            let entry = json!({"jobId": "waiting", "status": "queued"});
+            let (job, _) = restore(entry.as_object().expect("entry"), "youtube", true, 1)
+                .expect("queued save");
+            let job = Arc::new(job);
+            {
+                let mut record = job.record();
+                (record.status, record.phase) = ("announcing", "waiting");
+            }
+            assert!(store.save(|| vec![job.clone()], 1));
+            let (writing, started) = tokio::sync::oneshot::channel();
+            let (release, proceed) = std::sync::mpsc::channel();
+            let cancel = tokio::task::spawn_blocking({
+                let (store, job) = (store.clone(), job.clone());
+                move || {
+                    store.cancel(
+                        "waiting",
+                        || {
+                            writing.send(()).expect("the importer is waiting");
+                            proceed.recv_timeout(limit).expect("release the write");
+                            vec![job]
+                        },
+                        || unreachable!("a waiting job can be cancelled"),
+                        2,
+                    )
+                }
+            });
+            timeout(limit, started)
+                .await
+                .expect("writer")
+                .expect("lock");
+            // The folder becomes available while Cancel owns the list, before it can abort.
+            assert!(!job.controller.is_aborted());
+            let file = dir.path().join("youtube-jobs.json");
+            if !writable {
+                std::fs::remove_file(&file).expect("move list aside");
+                std::fs::create_dir(&file).expect("block the write");
+            }
+            release.send(()).expect("writer still owns the list");
+            let placed = store.before_placing(&job, || vec![job.clone()], 3);
+            let result = timeout(limit, cancel).await.expect("cancel").expect("task");
+            if writable {
+                assert!(matches!(result, Ok(Some((_, Cancel::Cancelled)))));
+                assert_eq!(placed, Err(PlaceError::cancelled()));
+                assert_eq!(job.record().phase, "cancelled");
+            } else {
+                assert!(result.is_err());
+                assert_eq!(job.status(), "announcing");
+                assert!(!job.controller.is_aborted());
+                assert_eq!(placed.expect_err("blocked list").message, LIST_NOT_SAVED);
+            }
+        }
     }
 }

@@ -72,6 +72,22 @@ pub fn clip_bytes(text: &str, max: usize) -> &str {
     text
 }
 
+/// `path` made absolute, with `.` and `..` taken out (`path.resolve`).
+pub(super) fn resolve(path: &Path) -> PathBuf {
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+    let mut out = PathBuf::new();
+    for part in absolute.components() {
+        match part {
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            std::path::Component::CurDir => {}
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 /// Pin paths whose last read failed (`readJsonState` keeps such a path blocked): every later read
 /// fails too, also with the pin gone, until a read finds a valid pin.
 fn blocked_pins() -> MutexGuard<'static, HashSet<PathBuf>> {

@@ -1,7 +1,7 @@
 # Jobs across an engine restart (app #936): port notes
 
-`JS_REF` `631377a15` pairs app #919's `1bec41660` with app #936. Its nine jobs contract files
-match #936 at `98c65d344`; its cast and Soulseek files match `1bec41660`.
+`JS_REF` `0f6879533` pairs app #919's `1bec41660` with app #936. Its nine jobs contract files
+match #936 at `fa080be74`; its cast and Soulseek files match `1bec41660`.
 
 ## What the port does
 
@@ -29,9 +29,11 @@ match #936 at `98c65d344`; its cast and Soulseek files match `1bec41660`.
   still has runnable says that the next start runs it again.
 - `DELETE /v1/jobs/<id>` answers that 503 with the reason; the `jobs.delete` peer command fails with
   it.
-- `MirrorHost::startup` runs each provider's interrupted saves first, before the channel backfill
-  and the folder import. The relay sets its mirror slot at `onstarting`, so `GET /v1/jobs` lists every
-  provider's jobs while the startup runs.
+- The relay sets its mirror slot at `onstarting`, so `GET /v1/jobs` lists every provider's jobs
+  while startup runs. Interrupted saves resume and accept wakeups only after the initial scans
+  release the import folder. The scans cannot consume a resumed job's ordinary import timeout.
+- A save already importing can finish while the provider drains. Once another provider opens its
+  list or the old provider stops, late import receipts cannot overwrite the next host's list.
 - `GET /v1/jobs` and the `jobs.list` peer command answer `complete`: false while no plugin host is
   open.
 
@@ -40,7 +42,6 @@ match #936 at `98c65d344`; its cast and Soulseek files match `1bec41660`.
 | Area | App | Port | Why |
 | --- | --- | --- | --- |
 | `jobs.list` shape | `{ jobs, complete }`, provider jobs merged into `jobs` | `{ jobs, providerJobs, complete }` | The split shape predates #936; Android's loopback reads both lists. |
-| Slow-backfill rows | The interrupted save is listed and not ended while the backfill is held | The same, and the save also downloads again while the backfill is held | This shows that the saves resume before the backfill. Without it, the Soulseek row would pass on the old port, which already lists Soulseek jobs during the startup. |
 | `/v1/jobs` row | The test holds the fake node's `syncLocalChannel` | `relay::tests` holds the startup through a `#[cfg(test)]` seam (`mirror::startup_hold`) | The relay's own node has no backfill hold. |
 
 ## Evidence
@@ -53,5 +54,10 @@ match #936 at `98c65d344`; its cast and Soulseek files match `1bec41660`.
   new save whose write fails, a failed save and a done save whose end cannot be written, each
   checked against the next start. For every save provider, a Cancel during the close leaves both
   saves to finish after restart; a frozen list refuses a new save and keeps a finished one.
+- A Cancel during a delayed list write blocks placement only when the change holds. A Cancel
+  after replay selection prevents replacement on all three providers and survives a restart.
+- `write_stall` holds a startup scan past Soulseek's import budget and delivers a pending receipt
+  after host shutdown. The next list survives. A normal drain records completion unless another
+  host has successfully taken over that list.
 - `relay::tests::the_job_list_is_complete_while_the_plugin_host_starts`.
 - `fixtures/http-reference.json`: `GET /v1/jobs` answers with `complete`.

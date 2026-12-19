@@ -1801,6 +1801,7 @@ pub struct MirrorHost<N: Node> {
     poll_task: Mutex<Option<JoinHandle<()>>>,
     stop_traffic: Mutex<Option<Box<dyn FnOnce() + Send + Sync>>>,
     startup: Mutex<Option<Startup<N>>>,
+    startup_scans_done: AtomicBool,
     ctx: Ctx<N>,
 }
 
@@ -1960,6 +1961,7 @@ where
                 files,
                 rechunk_factory: rechunk_factory.clone(),
             })),
+            startup_scans_done: AtomicBool::new(false),
             ctx,
         };
         host.register(Arc::new(HttpAcquirePlugin {
@@ -2004,8 +2006,8 @@ where
         host
     }
 
-    /// The rest of `createMirrorHost`: the providers' interrupted jobs, the startup backfill, the
-    /// folder import, the feeds, the start runs and the poll timer. The host lists every job while
+    /// The rest of `createMirrorHost`: the startup backfill, the folder import, the providers'
+    /// interrupted jobs, the feeds, start runs and poll timer. The host lists every job while
     /// this runs. The backfill runs even when the host is already closed, as
     /// the app's does; the work after it starts only on a host that is not closed, and the folder
     /// import ends between files. Only the first call does the work.
@@ -2013,16 +2015,6 @@ where
         let Some(startup) = self.startup.lock().expect("mirror startup").take() else {
             return;
         };
-        // Jobs that the last close interrupted run again now, not after the backfill and the
-        // folder import, which can take minutes.
-        if !self.is_closed() {
-            let plugins = self.plugins.lock().expect("mirror plugins").clone();
-            for (_, plugin) in plugins {
-                if let Some(provider) = plugin.provider() {
-                    provider.resume_persisted(&self.ctx);
-                }
-            }
-        }
         #[cfg(test)]
         startup_hold::wait(&self.storage).await;
         let writable = self.node.status().await.writable;
@@ -2077,6 +2069,16 @@ where
             self.watch_state
                 .scan(Some(&startup.staging_dir), &self.ctx, "staging:")
                 .await;
+        }
+        // A resumed download must not spend its import timeout behind the first scan.
+        self.startup_scans_done.store(true, Ordering::SeqCst);
+        if !self.is_closed() {
+            let plugins = self.plugins.lock().expect("mirror plugins").clone();
+            for (_, plugin) in plugins {
+                if let Some(provider) = plugin.provider() {
+                    provider.resume_persisted(&self.ctx);
+                }
+            }
         }
         if !self.feeds.lock().expect("feeds").is_empty() && !self.is_closed() {
             self.spawn_run("feed-mirror", Value::Null);
@@ -2434,6 +2436,9 @@ where
 
     /// `wakeProviderJobs()`: interrupts retry backoff and resumes transient-failed durable jobs.
     pub fn wake_provider_jobs(&self) -> usize {
+        if !self.startup_scans_done.load(Ordering::SeqCst) || self.is_closed() {
+            return 0;
+        }
         let plugins = self.plugins.lock().expect("mirror plugins").clone();
         plugins
             .iter()
