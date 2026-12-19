@@ -422,3 +422,6 @@ start, the fallback folder when the drive is offline: it names no other folder.
   (`1bec41660`, `src/cast.js`). The port has both. `check.mjs` at `1bec41660`: 15 of 15 match.
 - 2026-12-19: App `9bb058abb` (`src/cast.js`, `src/cast-relay.js`): a stop cancels a queued open before
   playback starts, and cleanup of an older open leaves the replacement relay running. See `port-notes-cast.md`.
+- 2026-12-19: App `4bd1d88d5` combines the Stop and reconnect rules from `70af0c6a1` with the storage
+  guard from `d80b0d5fc` (#930). Refuse unsupported formats before modifying a folder or replacing an
+  identity. The shared `test/fixtures/storage-format.json` cases drive `storage-format-reference.json`.
