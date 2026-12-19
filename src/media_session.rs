@@ -943,7 +943,7 @@ mod tests {
         film.append(&blocks).await.expect("append the film");
         let rec = OpenSession {
             key: *film.key(),
-            session: film.clone(),
+            session: film,
             blob: BlobId {
                 block_offset: 0,
                 block_length: BLOCKS,
@@ -964,15 +964,15 @@ mod tests {
             "a blob whose blocks are all here reads locally"
         );
 
-        film.clear(0, BLOCKS).await.expect("free the blocks");
-        assert!(film.writable(), "the freed core keeps its key pair");
+        rec.session.clear(0, BLOCKS).await.expect("free the blocks");
+        assert!(rec.session.writable(), "the freed core keeps its key pair");
         let (replay, waits) = rec.read_options(0, length);
         assert_eq!(
             (replay.window_bytes, replay.active, waits),
             (1 << 20, true, true),
             "the replay prefetches its window and watches for stalls"
         );
-        film.close();
+        rec.session.close();
         store.close().await;
     }
 }

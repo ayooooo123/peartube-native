@@ -860,7 +860,9 @@ fn announced_blob(op: &Value) -> Option<[u8; 32]> {
     if op.get("type").and_then(Value::as_str) != Some("announce") {
         return None;
     }
-    op.get("blobs").and_then(Value::as_str).and_then(parse_hex32)
+    op.get("blobs")
+        .and_then(Value::as_str)
+        .and_then(parse_hex32)
 }
 
 /// `node.append(op)`: the channel write, then the local catalog and the app see it.
@@ -3003,9 +3005,8 @@ impl CatalogBlobs for BlobOps {
     fn blob_gate(
         &self,
         blob: [u8; 32],
-    ) -> std::pin::Pin<
-        Box<dyn Future<Output = Option<tokio::sync::OwnedMutexGuard<()>>> + Send + '_>,
-    > {
+    ) -> std::pin::Pin<Box<dyn Future<Output = Option<tokio::sync::OwnedMutexGuard<()>>> + Send + '_>>
+    {
         Box::pin(async move {
             match self.blobs() {
                 Some(blobs) => Some(blobs.blob_gate(blob).await),

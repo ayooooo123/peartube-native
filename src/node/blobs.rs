@@ -3859,9 +3859,7 @@ where
                     .length()
                     .min(entry.blob.block_offset + entry.blob.block_length);
                 lock(&self.inner.clearing_hex).insert(blobs);
-                let clear_res = self
-                    .free_blocks(&core, clear_start, clear_end)
-                    .await;
+                let clear_res = self.free_blocks(&core, clear_start, clear_end).await;
                 lock(&self.inner.clearing_hex).remove(&blobs);
                 clear_res?;
                 if is_slot {

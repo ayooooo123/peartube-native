@@ -1887,7 +1887,8 @@ async fn remove_saved_media_keeps_a_file_announced_while_it_runs() {
     });
 
     // Once the first file goes, every film gets a second entry that plays from it.
-    let whole = |core: &Arc<hypercore::Session>| core.count_local(0, core.length()) == core.length();
+    let whole =
+        |core: &Arc<hypercore::Session>| core.count_local(0, core.length()) == core.length();
     tokio::time::timeout(Duration::from_secs(30), async {
         while films.iter().all(|(_, core)| whole(core)) {
             tokio::time::sleep(Duration::from_millis(1)).await;
@@ -1965,6 +1966,11 @@ async fn remove_saved_media_stops_advertising_a_relay_copy_it_frees() {
     );
 
     relay.remove_saved_media(Vec::new()).await.expect("remove");
+    // Clear Cache closed the open session; a fresh one reads what is left.
+    let core = relay
+        .blob_core(&published.announce.blobs)
+        .await
+        .expect("core");
     assert_eq!(core.count_local(0, end), 0, "Clear Cache freed the copy");
     assert!(
         !relay.net().content_topics().contains(&key),
