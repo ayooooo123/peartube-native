@@ -148,24 +148,60 @@ impl Replicator {
         crate::cast::disk::free_disk_bytes_or_unbounded(&self.0.storage)
     }
 
-    /// One pacer for all of replication: greedy backfill leaves seeders and this disk room for viewers.
-    async fn pace(&self, bytes: u64) {
-        let mbps = self.0.config.lock().unwrap().mbps;
-        if mbps <= 0.0 || bytes == 0 {
-            return;
-        }
-        let wait = {
-            let mut at = self.0.pace_at.lock().unwrap();
+    /// Only an opening window charges the shared pacer. A plan waiting its turn owns no credit.
+    fn try_open(&self, core: &Arc<Session>, plan: &Planned) -> Option<Window> {
+        let mbps = self
+            .0
+            .config
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .mbps;
+        let mut charge = None;
+        if mbps > 0.0 {
+            let mut at = self.0.pace_at.lock().unwrap_or_else(|e| e.into_inner());
             let now = Instant::now();
-            let start = (*at).max(now);
-            *at = start + Duration::from_secs_f64(bytes as f64 / (mbps * 125_000.0));
-            start - now
-        };
-        tokio::time::sleep(wait).await;
+            if *at > now {
+                return None;
+            }
+            // Playback can fill a queued range on the same live session. Count once, when
+            // the slot is available, so only bytes still needed by backfill cost time.
+            let missing =
+                (plan.stop - plan.start).saturating_sub(core.count_local(plan.start, plan.stop));
+            let block_secs = plan.avg as f64 / (mbps * 125_000.0);
+            if missing > 0
+                && let Some(until) = Duration::try_from_secs_f64(missing as f64 * block_secs)
+                    .ok()
+                    .and_then(|span| now.checked_add(span))
+            {
+                *at = until;
+                charge = Some(Charge {
+                    owner: self.clone(),
+                    core: core.clone(),
+                    until,
+                    block_secs,
+                    missing,
+                });
+            }
+        }
+        let download = core.download(plan.start, Some(plan.stop), true);
+        Some(Window {
+            start: plan.start,
+            end: plan.stop,
+            opened: Instant::now(),
+            charge,
+            task: tokio::spawn(async move { download.await.unwrap_or(false) }),
+        })
     }
 
-    async fn wait_while_peers_busy(&self) {
-        while !self.0.closed.load(Ordering::SeqCst) && self.0.traffic.peers_busy() {
+    /// Backfill stands down while this relay serves viewers (its disk and uplink are theirs) or a
+    /// source relay reports viewers over `peartube/bulk-busy`.
+    fn viewers_busy(&self) -> bool {
+        self.0.traffic.serving_viewers() || self.0.traffic.peers_busy()
+    }
+
+    /// Switching replication off ends the wait too, so a paused slice never starts again.
+    async fn wait_while_viewers_busy(&self) {
+        while self.running() && self.viewers_busy() {
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
     }
@@ -366,7 +402,7 @@ impl Replicator {
                 "activeTitles",
                 json!([format!("{} · {}", slice.id, slice.title)]),
             );
-            let outcome = self.download_slice(&core, slice, min_free, stall).await;
+            let outcome = self.download_slice(&mut core, slice, min_free, stall).await;
             let after = partial(slice, slice.held(&core));
             done_bytes += after.saturating_sub(prior);
             self.set("replicatedBytes", json!(done_bytes));
@@ -417,7 +453,7 @@ impl Replicator {
     /// while the pacer spaces them out.
     async fn download_slice(
         &self,
-        core: &Arc<Session>,
+        core: &mut Arc<Session>,
         slice: &Slice,
         min_free: u64,
         stall: Duration,
@@ -432,48 +468,69 @@ impl Replicator {
             .checked_div(slice.length)
             .map_or(65_536, |avg| avg.max(4096));
         let window = (16 * 1024 * 1024 / avg).clamp(16, 256);
-        self.wait_while_peers_busy().await;
-        let mut cur = self.open_window(core, slice.offset, end, window, avg).await;
-        let mut next = match &cur {
-            Some(w) if w.end < end => self.open_window(core, w.end, end, window, avg).await,
-            _ => None,
-        };
+        self.wait_while_viewers_busy().await;
+        let mut cur = self
+            .open_window(core, &slice.blobs, slice.offset, end, window, avg)
+            .await;
+        // The next window opens from the loop below once its pacer slot comes, so waiting on the
+        // pacer never keeps the current window from being checked.
+        let mut planned = cur
+            .as_ref()
+            .and_then(|w| self.plan_window(w.end, end, window, avg));
+        let mut next: Option<Window> = None;
         let mut lookup = None;
         let mut progress_at = Instant::now();
+        let mut interrupted = None;
         while let Some(mut window_now) = cur.take() {
             if !self.running() {
                 return Outcome::Closed;
             }
             loop {
-                if window_now.task.is_finished() {
-                    break;
-                }
-                tokio::time::sleep(POLL).await;
+                let failed = if window_now.task.is_finished() {
+                    if matches!((&mut window_now.task).await, Ok(true)) {
+                        break;
+                    }
+                    true
+                } else {
+                    tokio::time::sleep(POLL).await;
+                    false
+                };
                 if !self.running() {
                     return Outcome::Closed;
                 }
-                if self.0.traffic.peers_busy() {
-                    // Drop the windows so no requests sit queued at the seeder, then resume here.
+                if failed || core.is_closed() || self.viewers_busy() {
+                    // Retry an evicted range, not the next one. Repeated failure without
+                    // progress ends this pass rather than spinning or blaming a peer.
+                    if failed || core.is_closed() {
+                        let position = (window_now.start, slice.held(core));
+                        if interrupted == Some(position) {
+                            return Outcome::Closed;
+                        }
+                        interrupted = Some(position);
+                    }
                     let resume = window_now.start;
                     drop(next.take());
                     drop(window_now);
-                    self.wait_while_peers_busy().await;
+                    self.wait_while_viewers_busy().await;
                     if !self.running() {
                         return Outcome::Closed;
                     }
-                    progress_at = Instant::now();
-                    let Some(again) = self.open_window(core, resume, end, window, avg).await else {
+                    let Some(again) = self
+                        .open_window(core, &slice.blobs, resume, end, window, avg)
+                        .await
+                    else {
                         return Outcome::Closed;
                     };
+                    progress_at = progress_at.max(again.opened);
                     window_now = again;
-                    next = match window_now.end < end {
-                        true => {
-                            self.open_window(core, window_now.end, end, window, avg)
-                                .await
-                        }
-                        false => None,
-                    };
+                    planned = self.plan_window(window_now.end, end, window, avg);
                     continue;
+                }
+                if let Some(plan) = &planned {
+                    next = self.try_open(core, plan);
+                    if next.is_some() {
+                        planned = None;
+                    }
                 }
                 let have = slice.held(core);
                 if have > last {
@@ -504,43 +561,74 @@ impl Replicator {
                 last = have;
                 progress_at = Instant::now();
             }
-            cur = next.take();
-            next = match &cur {
-                Some(w) if w.end < end => self.open_window(core, w.end, end, window, avg).await,
-                _ => None,
+            // Settle the old window before the next one can wait for its slot.
+            drop(window_now);
+            cur = match (next.take(), planned.take()) {
+                (Some(open), _) => Some(open),
+                (None, Some(due)) => match self.open_planned(core, &slice.blobs, due).await {
+                    Some(open) => Some(open),
+                    None => return Outcome::Closed,
+                },
+                (None, None) => None,
             };
+            if let Some(w) = &cur {
+                progress_at = progress_at.max(w.opened);
+            }
+            planned = cur
+                .as_ref()
+                .and_then(|w| self.plan_window(w.end, end, window, avg));
         }
         if slice.held(core) >= slice.length {
             Outcome::Done
+        } else if !self.running() {
+            Outcome::Closed
         } else {
             Outcome::Stalled
         }
     }
 
+    /// Plan the next range without debiting other workers.
+    fn plan_window(&self, start: u64, end: u64, window: u64, avg: u64) -> Option<Planned> {
+        if start >= end {
+            return None;
+        }
+        let stop = end.min(start + window);
+        Some(Planned { start, stop, avg })
+    }
+
+    async fn open_planned(
+        &self,
+        core: &mut Arc<Session>,
+        blobs: &str,
+        planned: Planned,
+    ) -> Option<Window> {
+        while self.running() {
+            // Viewer and pacing waits outlive idle blob sessions. Refresh the caller's
+            // session too, so progress and final byte accounting use the resumed core.
+            let busy = self.viewers_busy();
+            if !busy && core.is_closed() {
+                *core = self.0.node.blob_core(blobs).await.ok()?;
+                continue;
+            }
+            if !busy && let Some(window) = self.try_open(core, &planned) {
+                return Some(window);
+            }
+            tokio::time::sleep(POLL).await;
+        }
+        None
+    }
+
     async fn open_window(
         &self,
-        core: &Arc<Session>,
+        core: &mut Arc<Session>,
+        blobs: &str,
         start: u64,
         end: u64,
         window: u64,
         avg: u64,
     ) -> Option<Window> {
-        if start >= end {
-            return None;
-        }
-        let stop = end.min(start + window);
-        let missing = (stop - start).saturating_sub(core.count_local(start, stop));
-        self.pace(missing * avg).await;
-        self.wait_while_peers_busy().await;
-        if !self.running() {
-            return None;
-        }
-        let download = core.download(start, Some(stop), true);
-        Some(Window {
-            start,
-            end: stop,
-            task: tokio::spawn(async move { download.await.unwrap_or(false) }),
-        })
+        let planned = self.plan_window(start, end, window, avg)?;
+        self.open_planned(core, blobs, planned).await
     }
 
     /// Clears cached spans of replica cores that no live catalog entry points at, so fresh
@@ -633,13 +721,49 @@ impl Replicator {
 struct Window {
     start: u64,
     end: u64,
+    /// The stall clock starts here at the earliest: a pacer wait is not the source's silence.
+    opened: Instant,
+    charge: Option<Charge>,
     task: tokio::task::JoinHandle<bool>,
+}
+
+struct Planned {
+    start: u64,
+    stop: u64,
+    avg: u64,
+}
+
+struct Charge {
+    owner: Replicator,
+    core: Arc<Session>,
+    until: Instant,
+    block_secs: f64,
+    missing: u64,
 }
 
 impl Drop for Window {
     /// `range.destroy()`: an abandoned window stops requesting its blocks.
     fn drop(&mut self) {
         self.task.abort();
+        let Some(charge) = &self.charge else { return };
+        if charge.until <= Instant::now() {
+            return;
+        }
+        let left = (self.end - self.start)
+            .saturating_sub(charge.core.count_local(self.start, self.end))
+            .min(charge.missing);
+        let mut at = charge
+            .owner
+            .0
+            .pace_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // A later worker may already have spent the next slot. Never refund its charge.
+        if *at == charge.until
+            && let Ok(refund) = Duration::try_from_secs_f64(left as f64 * charge.block_secs)
+        {
+            *at -= refund;
+        }
     }
 }
 
@@ -703,10 +827,7 @@ impl MirrorPlugin<CoreNode> for Replicator {
             );
             map.insert("minFreeBytes".into(), json!(config.min_free_bytes));
             map.insert("freeDiskBytes".into(), json!(self.free_disk()));
-            map.insert(
-                "waitingForViewers".into(),
-                json!(self.0.traffic.peers_busy()),
-            );
+            map.insert("waitingForViewers".into(), json!(self.viewers_busy()));
         }
         info
     }

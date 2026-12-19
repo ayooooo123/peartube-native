@@ -109,7 +109,7 @@ impl MediaCheck {
             if lock(&self.verdicts).contains_key(&key) {
                 continue;
             }
-            let pace = if self.traffic.info().serving_viewers {
+            let pace = if self.traffic.serving_viewers() {
                 VIEWER_PACE
             } else {
                 IDLE_PACE
