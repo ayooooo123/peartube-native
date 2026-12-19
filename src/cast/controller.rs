@@ -251,6 +251,12 @@ struct Inner {
 
 type SessionResult = Result<Value, CastError>;
 
+enum SessionStart {
+    Play(u64, Option<super::stream_relay::ActiveRoute>),
+    Attach,
+    Recover(u64),
+}
+
 /// One cast or attach to a TV under way, as `opening` keeps it.
 struct Opening {
     /// Tells this one from a newer one that replaced it in the map.
@@ -488,11 +494,13 @@ impl Inner {
                 // The channel closes with its connection, and a LAN link can replace a DHT link
                 // under a session. Take the remote back on the link that is left; if the TV is
                 // gone, the session ends.
-                let inner = close_inner.clone();
-                let receiver_id = receiver_for_attach.clone();
-                tokio::spawn(async move {
-                    let _ = inner.reattach(receiver_id).await;
-                });
+                // start_session drives the open to completion even without a waiter.
+                drop(close_inner.start_session(
+                    &receiver_for_attach,
+                    json!({ "action": "status" }),
+                    Duration::from_secs(10),
+                    SessionStart::Recover(mine),
+                ));
             }
         });
         let handlers = ControlHandlers {
@@ -570,7 +578,7 @@ impl Inner {
         receiver_id: &str,
         command: Value,
         timeout: Duration,
-        play: Option<(u64, Option<super::stream_relay::ActiveRoute>)>,
+        start: SessionStart,
     ) -> Shared<BoxFuture<'static, SessionResult>> {
         let target = receiver_target(receiver_id, &self.discovered(), &lock(&self.saved).clone());
         if target.token.is_empty() && target.auth != "open" {
@@ -582,15 +590,19 @@ impl Inner {
             .shared();
         }
         let mut active = lock(&self.active);
-        let mine = if let Some((mine, route)) = play {
-            if let Err(error) = self.still_current(mine) {
-                return futures_util::future::ready(Err(error)).boxed().shared();
+        let mine = match start {
+            SessionStart::Attach => self.attempt.fetch_add(1, Ordering::AcqRel) + 1,
+            // Recovery belongs to the dropped session. Never grant a queued callback a
+            // fresh attempt over a Play still warming its film, or over a Stop.
+            SessionStart::Recover(mine) | SessionStart::Play(mine, _) => {
+                if let Err(error) = self.still_current(mine) {
+                    return futures_util::future::ready(Err(error)).boxed().shared();
+                }
+                if let SessionStart::Play(_, route) = start {
+                    self.stream_relay.replace(route);
+                }
+                mine
             }
-            // No newer Play or Stop can slip between this check and the route swap.
-            self.stream_relay.replace(route);
-            mine
-        } else {
-            self.attempt.fetch_add(1, Ordering::AcqRel) + 1
         };
         let previous = active.take();
         let mut opening = lock(&self.opening);
@@ -792,7 +804,7 @@ impl Inner {
                     &receiver_id,
                     command,
                     Duration::from_secs(20),
-                    Some((mine, route)),
+                    SessionStart::Play(mine, route),
                 )
                 .await;
             if relayed && result.is_err() {
@@ -845,20 +857,9 @@ impl Inner {
             &receiver_id,
             command,
             Duration::from_secs(20),
-            Some((mine, None)),
+            SessionStart::Play(mine, None),
         )
         .await
-    }
-
-    /// Reconnects as a remote control to a TV receiver that is already playing on its own.
-    /// The on-close re-attach, boxed so the async fn type does not recurse into itself.
-    fn reattach(self: &Arc<Self>, receiver_id: String) -> BoxFuture<'static, ()> {
-        let inner = self.clone();
-        Box::pin(async move {
-            let _ = inner
-                .cast_attach(&json!({ "receiverId": receiver_id }))
-                .await;
-        })
     }
 
     /// While a TV is slow to answer, the app may ask again from several places; those asks share
@@ -876,7 +877,7 @@ impl Inner {
             &receiver_id,
             json!({ "action": "status" }),
             Duration::from_secs(10),
-            None,
+            SessionStart::Attach,
         )
         .await
     }
