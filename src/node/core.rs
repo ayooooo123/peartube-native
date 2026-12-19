@@ -26,7 +26,7 @@ use super::api::PutMeta as BlobPutMeta;
 use super::api::*;
 use super::apply::{Apply, Mirror};
 use super::blobs::{BlobHost, Blobs, BlobsError, Compact, EvictOptions, RechunkOptions};
-use super::catalog::{Catalog, CatalogBlobs};
+use super::catalog::{Catalog, CatalogBlobs, EntryUsage};
 use super::channel::{AppendAuthority, Channel, ChannelError, Hooks};
 use super::local_db::LocalDb;
 use super::meta::{MetaDeps, MetaStore};
@@ -2976,6 +2976,20 @@ impl CatalogBlobs for BlobOps {
             };
             let core = blobs.open_core(blob);
             blobs.entry_cached_bytes(core.as_ref(), entry).await
+        })
+    }
+
+    fn entry_usage<'a>(
+        &'a self,
+        blob: &'a [u8; 32],
+        entry: &'a Announce,
+    ) -> Pin<Box<dyn Future<Output = EntryUsage> + Send + 'a>> {
+        Box::pin(async move {
+            let Some(blobs) = self.blobs() else {
+                return EntryUsage::default();
+            };
+            let core = blobs.open_core(blob);
+            blobs.entry_usage(core.as_ref(), entry).await
         })
     }
 

@@ -1662,6 +1662,47 @@ async fn store_wakeup_does_not_pin_an_owned_blob_session() {
 // Clearing
 
 #[tokio::test]
+async fn cold_clear_removes_only_the_selected_title() {
+    let primary = [0x93; 32];
+    let dir = tempfile::tempdir().unwrap();
+    let writer_dir = tempfile::tempdir().unwrap();
+    let writer = Corestore::open(writer_dir.path()).unwrap();
+    let store = Corestore::open_with_primary_key(dir.path(), primary).unwrap();
+    let selected = replicate_core(&writer, &store, "selected", &[data(4096)]).await;
+    let other = replicate_core(&writer, &store, "other", &[data(8192)]).await;
+    writer.close().await;
+    store.close().await;
+    drop(store);
+
+    let store = Corestore::open_with_primary_key(dir.path(), primary).unwrap();
+    let host = TestHost::new(1);
+    let entry = serde_json::from_value(json!({
+        "type": "announce", "id": "clip:selected", "title": "Selected",
+        "size": 4096, "sha256": hex(&[0; 32]), "blobs": hex(&selected),
+        "blob": { "blockOffset": 0, "blockLength": 1, "byteOffset": 0, "byteLength": 4096 }
+    }))
+    .unwrap();
+    lock(&host.0.announcements).insert("selected".into(), entry);
+    let blobs = Blobs::open(
+        dir.path().to_path_buf(),
+        store.clone(),
+        TestChannel::new(primary, [0x94; 32]),
+        TestSwarm::default(),
+        host,
+        false,
+    )
+    .await
+    .unwrap();
+    let result = blobs.clear_cache(Some("selected"), None).await.unwrap();
+    let first = store.get(StoreGetOptions::key(selected)).await.unwrap();
+    let second = store.get(StoreGetOptions::key(other)).await.unwrap();
+    assert_eq!(
+        (result.cleared_bytes, first.has(0), second.has(0)),
+        (4096, false, true)
+    );
+}
+
+#[tokio::test]
 async fn clear_cache_wipes_cached_cores_but_keeps_owned_ones() {
     let primary = [0x11; 32];
     let h = harness(primary, [0x22; 32], 1_000_000).await;
@@ -2282,6 +2323,48 @@ async fn concurrent_reopens_share_one_session_that_eviction_closes() {
         );
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
+}
+
+#[tokio::test]
+async fn failover_keeps_the_serving_counter_until_response_drop() {
+    use peartube_native::node::blobs::CopyMember;
+    let h = harness([0x95; 32], [0x96; 32], 1).await;
+    let (_da, _sa, a) = film_writer(4).await;
+    let (_db, _sb, b) = film_writer(4).await;
+    let listed = h.blobs.blob_core(a.key()).await.unwrap();
+    let serving = h.blobs.blob_core(b.key()).await.unwrap();
+    fetch(&a, &listed, &[3]).await;
+    fetch(&b, &serving, &[0, 1, 2, 3]).await;
+    counted(&h, b.key(), 4).await;
+    let member = |key: &[u8; 32]| CopyMember {
+        blobs: hex(key),
+        blob: serde_json::from_value(json!({
+            "blockOffset": 0, "blockLength": 4, "byteOffset": 0, "byteLength": 16384
+        }))
+        .unwrap(),
+    };
+    h.blobs
+        .set_alternates(vec![member(a.key()), member(b.key())]);
+    let response = h.blobs.resolve_media(*a.key()).await.unwrap();
+    assert_eq!(response.key(), b.key(), "failed over to B");
+    // ByteStream opens its own session before the resolver's session goes away.
+    let stream = response.core().session(true);
+    response.close();
+    stream.clear(0, 1).await.unwrap();
+    h.blobs.sync_block_counter(&serving).await;
+    assert_eq!(h.blobs.local_blocks(b.key()), 3);
+    for n in 0..24u8 {
+        h.blobs.blob_core(&[n; 32]).await.unwrap();
+    }
+    fetch(&b, &stream, &[0]).await;
+    counted(&h, b.key(), 4).await;
+    assert_eq!(h.blobs.cached_total_bytes().await, 5 * 4096);
+    drop(stream);
+    for n in 24..48u8 {
+        h.blobs.blob_core(&[n; 32]).await.unwrap();
+    }
+    assert!(serving.is_closed(), "response drop releases B for eviction");
+    assert_eq!(h.blobs.cached_total_bytes().await, 5 * 4096);
 }
 
 #[test]
