@@ -173,6 +173,8 @@ jobs:
         working-directory: peartube-native/tests/js
       # Fails when a committed reference is not what the app at JS_REF produces.
       - run: node fixtures/gen/check.mjs
+      # Fails when relay.Dockerfile's web stage misses a module src/ui.js imports at JS_REF.
+      - run: node fixtures/gen/relay-web-stage.mjs
       - run: cargo fmt --check -p peartube-native -p peartube-native-ffi
       - run: cargo fmt --manifest-path crates/peartube-bt/Cargo.toml --check
       - run: cargo fmt --manifest-path crates/peartube-torrent/Cargo.toml --check

@@ -1,0 +1,3208 @@
+{
+  "cases": [
+    {
+      "name": "nothing on either side",
+      "records": {},
+      "tombstones": {},
+      "local": {},
+      "state": {
+        "likedSongs": [],
+        "followedArtists": []
+      },
+      "plan": {
+        "sources": {
+          "add": [],
+          "updateAlias": [],
+          "remove": []
+        },
+        "metaSources": [],
+        "watchHistory": {
+          "put": [],
+          "remove": []
+        },
+        "musicState": {
+          "apply": null,
+          "deferred": false
+        },
+        "discoverCreators": {
+          "follow": [],
+          "remove": []
+        },
+        "accessKeys": {
+          "add": [],
+          "remove": []
+        },
+        "soulseek": {
+          "apply": null
+        },
+        "visitedShelves": {
+          "list": [],
+          "changed": false
+        },
+        "networkPrefs": {
+          "apply": null,
+          "restartNeeded": false
+        },
+        "externalConfig": null,
+        "albumArt": {},
+        "likedSongs": {
+          "put": [],
+          "remove": [],
+          "upload": []
+        },
+        "followedArtists": {
+          "put": [],
+          "remove": [],
+          "upload": []
+        }
+      }
+    },
+    {
+      "name": "a local snapshot that is not an object",
+      "records": {},
+      "tombstones": {},
+      "local": [
+        1,
+        2
+      ],
+      "state": {
+        "likedSongs": [],
+        "followedArtists": []
+      },
+      "plan": {
+        "sources": {
+          "add": [],
+          "updateAlias": [],
+          "remove": []
+        },
+        "metaSources": [],
+        "watchHistory": {
+          "put": [],
+          "remove": []
+        },
+        "musicState": {
+          "apply": null,
+          "deferred": false
+        },
+        "discoverCreators": {
+          "follow": [],
+          "remove": []
+        },
+        "accessKeys": {
+          "add": [],
+          "remove": []
+        },
+        "soulseek": {
+          "apply": null
+        },
+        "visitedShelves": {
+          "list": [],
+          "changed": false
+        },
+        "networkPrefs": {
+          "apply": null,
+          "restartNeeded": false
+        },
+        "externalConfig": null,
+        "albumArt": {},
+        "likedSongs": {
+          "put": [],
+          "remove": [],
+          "upload": []
+        },
+        "followedArtists": {
+          "put": [],
+          "remove": [],
+          "upload": []
+        }
+      }
+    },
+    {
+      "name": "follows: add, alias update, remove after a delete, own and tracker channels skipped",
+      "records": {
+        "source:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb": {
+          "value": {
+            "kind": "channel",
+            "alias": "Bee"
+          },
+          "ts": 1765000000000,
+          "rev": 1,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        },
+        "SOURCE: CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC": {
+          "value": {
+            "alias": "New name"
+          },
+          "ts": 1765000000000,
+          "rev": 1,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        },
+        "source:1111111111111111111111111111111111111111111111111111111111111111": {
+          "value": {
+            "alias": "Mine"
+          },
+          "ts": 1765000000000,
+          "rev": 1,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        },
+        "source:2222222222222222222222222222222222222222222222222222222222222222": {
+          "value": {
+            "alias": "Tracker"
+          },
+          "ts": 1765000000000,
+          "rev": 1,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        },
+        "source:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee": {
+          "value": {
+            "kind": "tracker",
+            "alias": ""
+          },
+          "ts": 1765000000000,
+          "rev": 1,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        }
+      },
+      "tombstones": {
+        "source:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd": {
+          "rev": 2,
+          "ts": 1765000000005,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        }
+      },
+      "local": {
+        "ownChannel": " 1111111111111111111111111111111111111111111111111111111111111111 ",
+        "trackerKey": "2222222222222222222222222222222222222222222222222222222222222222",
+        "sources": [
+          {
+            "key": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "alias": "Old name"
+          },
+          {
+            "key": "DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD",
+            "kind": "channel",
+            "alias": "Gone"
+          },
+          {
+            "key": "not-hex"
+          },
+          {
+            "key": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            "alias": "Kept"
+          },
+          null,
+          "text"
+        ]
+      },
+      "state": {
+        "likedSongs": [],
+        "followedArtists": []
+      },
+      "plan": {
+        "sources": {
+          "add": [
+            {
+              "key": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+              "kind": "channel",
+              "alias": "Bee"
+            }
+          ],
+          "updateAlias": [
+            {
+              "key": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+              "alias": "New name"
+            }
+          ],
+          "remove": [
+            "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+          ]
+        },
+        "metaSources": [],
+        "watchHistory": {
+          "put": [],
+          "remove": []
+        },
+        "musicState": {
+          "apply": null,
+          "deferred": false
+        },
+        "discoverCreators": {
+          "follow": [],
+          "remove": []
+        },
+        "accessKeys": {
+          "add": [],
+          "remove": []
+        },
+        "soulseek": {
+          "apply": null
+        },
+        "visitedShelves": {
+          "list": [],
+          "changed": false
+        },
+        "networkPrefs": {
+          "apply": null,
+          "restartNeeded": false
+        },
+        "externalConfig": null,
+        "albumArt": {},
+        "likedSongs": {
+          "put": [],
+          "remove": [],
+          "upload": []
+        },
+        "followedArtists": {
+          "put": [],
+          "remove": [],
+          "upload": []
+        }
+      }
+    },
+    {
+      "name": "watch history: newer and new puts, deletes, older account records",
+      "records": {
+        "watch:imdb:tt01": {
+          "value": {
+            "id": "imdb:tt01",
+            "positionMs": 5000,
+            "durationMs": 9000,
+            "updatedAt": 1765000000100
+          },
+          "ts": 1765000000000,
+          "rev": 1,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        },
+        "watch:imdb:tt02": {
+          "value": {
+            "positionMs": 10,
+            "updatedAt": 1764999999900
+          },
+          "ts": 1765000000000,
+          "rev": 1,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        },
+        "watch:imdb:tt03": {
+          "value": {
+            "positionMs": 99999,
+            "durationMs": 100,
+            "updatedAt": 1765000000000
+          },
+          "ts": 1765000000000,
+          "rev": 1,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        },
+        "watch:imdb:tt04": {
+          "value": {
+            "positionMs": 1,
+            "updatedAt": 1764999999950
+          },
+          "ts": 1765000000000,
+          "rev": 1,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        }
+      },
+      "tombstones": {
+        "watch:imdb:tt04": {
+          "rev": 2,
+          "ts": 1765000000000,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        },
+        "watch:imdb:tt05": {
+          "rev": 2,
+          "ts": 1765000000010,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        },
+        "watch:imdb:tt06": {
+          "rev": 2,
+          "ts": 1764999999990,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        },
+        "watch:imdb:tt07": {
+          "rev": 2,
+          "ts": 0,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        }
+      },
+      "local": {
+        "watchHistory": {
+          "imdb:tt01": {
+            "updatedAt": 1765000000000
+          },
+          "imdb:tt02": {
+            "updatedAt": 1765000000000
+          },
+          "x": {
+            "entryKey": "imdb:tt05",
+            "updatedAt": 1765000000000
+          },
+          "imdb:tt06": {
+            "updatedAt": 1765000000000
+          },
+          "imdb:tt07": {
+            "updatedAt": 1765000000000
+          }
+        }
+      },
+      "state": {
+        "likedSongs": [],
+        "followedArtists": []
+      },
+      "plan": {
+        "sources": {
+          "add": [],
+          "updateAlias": [],
+          "remove": []
+        },
+        "metaSources": [],
+        "watchHistory": {
+          "put": [
+            {
+              "entryKey": "imdb:tt01",
+              "key": "imdb:tt01",
+              "id": "imdb:tt01",
+              "positionMs": 5000,
+              "durationMs": 9000,
+              "updatedAt": 1765000000100
+            },
+            {
+              "entryKey": "imdb:tt03",
+              "key": "imdb:tt03",
+              "id": "imdb:tt03",
+              "positionMs": 100,
+              "durationMs": 100,
+              "updatedAt": 1765000000000
+            }
+          ],
+          "remove": [
+            "imdb:tt05",
+            "imdb:tt07"
+          ]
+        },
+        "musicState": {
+          "apply": null,
+          "deferred": false
+        },
+        "discoverCreators": {
+          "follow": [],
+          "remove": []
+        },
+        "accessKeys": {
+          "add": [],
+          "remove": []
+        },
+        "soulseek": {
+          "apply": null
+        },
+        "visitedShelves": {
+          "list": [],
+          "changed": false
+        },
+        "networkPrefs": {
+          "apply": null,
+          "restartNeeded": false
+        },
+        "externalConfig": null,
+        "albumArt": {},
+        "likedSongs": {
+          "put": [],
+          "remove": [],
+          "upload": []
+        },
+        "followedArtists": {
+          "put": [],
+          "remove": [],
+          "upload": []
+        }
+      }
+    },
+    {
+      "name": "watch history as a list, in seconds",
+      "records": {
+        "watch:imdb:tt09": {
+          "value": {
+            "updatedAt": 1765000001
+          },
+          "ts": 1765000000000,
+          "rev": 1,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        }
+      },
+      "tombstones": {
+        "watch:imdb:tt08": {
+          "rev": 2,
+          "ts": 1765000002,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        }
+      },
+      "local": {
+        "watchHistory": [
+          {
+            "key": "imdb:tt08",
+            "updatedAt": 1765000001
+          },
+          {
+            "id": "imdb:tt09",
+            "updatedAt": 1765000000
+          },
+          {
+            "entryKey": " ",
+            "updatedAt": 1
+          },
+          7
+        ]
+      },
+      "state": {
+        "likedSongs": [],
+        "followedArtists": []
+      },
+      "plan": {
+        "sources": {
+          "add": [],
+          "updateAlias": [],
+          "remove": []
+        },
+        "metaSources": [],
+        "watchHistory": {
+          "put": [
+            {
+              "entryKey": "imdb:tt09",
+              "key": "imdb:tt09",
+              "id": "imdb:tt09",
+              "positionMs": 0,
+              "durationMs": 0,
+              "updatedAt": 1765000001000
+            }
+          ],
+          "remove": [
+            "imdb:tt08"
+          ]
+        },
+        "musicState": {
+          "apply": null,
+          "deferred": false
+        },
+        "discoverCreators": {
+          "follow": [],
+          "remove": []
+        },
+        "accessKeys": {
+          "add": [],
+          "remove": []
+        },
+        "soulseek": {
+          "apply": null
+        },
+        "visitedShelves": {
+          "list": [],
+          "changed": false
+        },
+        "networkPrefs": {
+          "apply": null,
+          "restartNeeded": false
+        },
+        "externalConfig": null,
+        "albumArt": {},
+        "likedSongs": {
+          "put": [],
+          "remove": [],
+          "upload": []
+        },
+        "followedArtists": {
+          "put": [],
+          "remove": [],
+          "upload": []
+        }
+      }
+    },
+    {
+      "name": "music state newer than the device",
+      "records": {
+        "music:state": {
+          "value": {
+            "trackKey": "k1",
+            "queueKeys": [
+              "k1",
+              "k2"
+            ],
+            "index": 1,
+            "updatedAt": 1765000000001
+          },
+          "ts": 1765000000000,
+          "rev": 1,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        }
+      },
+      "tombstones": {},
+      "local": {
+        "musicState": {
+          "updatedAt": 1765000000000
+        }
+      },
+      "state": {
+        "likedSongs": [],
+        "followedArtists": []
+      },
+      "plan": {
+        "sources": {
+          "add": [],
+          "updateAlias": [],
+          "remove": []
+        },
+        "metaSources": [],
+        "watchHistory": {
+          "put": [],
+          "remove": []
+        },
+        "musicState": {
+          "apply": {
+            "trackKey": "k1",
+            "queueKeys": [
+              "k1",
+              "k2"
+            ],
+            "order": [
+              0,
+              1
+            ],
+            "index": 1,
+            "positionMs": 0,
+            "sourceLabel": "",
+            "shuffle": false,
+            "repeatMode": "off",
+            "pausedForVideo": false,
+            "finished": false,
+            "updatedAt": 1765000000001
+          },
+          "deferred": false
+        },
+        "discoverCreators": {
+          "follow": [],
+          "remove": []
+        },
+        "accessKeys": {
+          "add": [],
+          "remove": []
+        },
+        "soulseek": {
+          "apply": null
+        },
+        "visitedShelves": {
+          "list": [],
+          "changed": false
+        },
+        "networkPrefs": {
+          "apply": null,
+          "restartNeeded": false
+        },
+        "externalConfig": null,
+        "albumArt": {},
+        "likedSongs": {
+          "put": [],
+          "remove": [],
+          "upload": []
+        },
+        "followedArtists": {
+          "put": [],
+          "remove": [],
+          "upload": []
+        }
+      }
+    },
+    {
+      "name": "music state waits while the device plays",
+      "records": {
+        "music:state": {
+          "value": {
+            "trackKey": "k1",
+            "updatedAt": 1765000000001
+          },
+          "ts": 1765000000000,
+          "rev": 1,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        }
+      },
+      "tombstones": {},
+      "local": {
+        "musicUpdatedAt": 1765000000000,
+        "musicPlaying": true
+      },
+      "state": {
+        "likedSongs": [],
+        "followedArtists": []
+      },
+      "plan": {
+        "sources": {
+          "add": [],
+          "updateAlias": [],
+          "remove": []
+        },
+        "metaSources": [],
+        "watchHistory": {
+          "put": [],
+          "remove": []
+        },
+        "musicState": {
+          "apply": null,
+          "deferred": true
+        },
+        "discoverCreators": {
+          "follow": [],
+          "remove": []
+        },
+        "accessKeys": {
+          "add": [],
+          "remove": []
+        },
+        "soulseek": {
+          "apply": null
+        },
+        "visitedShelves": {
+          "list": [],
+          "changed": false
+        },
+        "networkPrefs": {
+          "apply": null,
+          "restartNeeded": false
+        },
+        "externalConfig": null,
+        "albumArt": {},
+        "likedSongs": {
+          "put": [],
+          "remove": [],
+          "upload": []
+        },
+        "followedArtists": {
+          "put": [],
+          "remove": [],
+          "upload": []
+        }
+      }
+    },
+    {
+      "name": "music state older than the device, deleted later, or absent",
+      "records": {
+        "music:state": {
+          "value": {
+            "trackKey": "k1",
+            "updatedAt": 1764999999999
+          },
+          "ts": 1765000000000,
+          "rev": 1,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        }
+      },
+      "tombstones": {
+        "music:state": {
+          "rev": 2,
+          "ts": 1764999999998,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        }
+      },
+      "local": {
+        "musicState": {
+          "updatedAt": 1765000000000
+        }
+      },
+      "state": {
+        "likedSongs": [],
+        "followedArtists": []
+      },
+      "plan": {
+        "sources": {
+          "add": [],
+          "updateAlias": [],
+          "remove": []
+        },
+        "metaSources": [],
+        "watchHistory": {
+          "put": [],
+          "remove": []
+        },
+        "musicState": {
+          "apply": null,
+          "deferred": false
+        },
+        "discoverCreators": {
+          "follow": [],
+          "remove": []
+        },
+        "accessKeys": {
+          "add": [],
+          "remove": []
+        },
+        "soulseek": {
+          "apply": null
+        },
+        "visitedShelves": {
+          "list": [],
+          "changed": false
+        },
+        "networkPrefs": {
+          "apply": null,
+          "restartNeeded": false
+        },
+        "externalConfig": null,
+        "albumArt": {},
+        "likedSongs": {
+          "put": [],
+          "remove": [],
+          "upload": []
+        },
+        "followedArtists": {
+          "put": [],
+          "remove": [],
+          "upload": []
+        }
+      }
+    },
+    {
+      "name": "discover: follow what the device lacks, remove what the account deleted",
+      "records": {
+        "discover:youtube:UC1": {
+          "value": {
+            "name": "One",
+            "url": "https://youtube.com/@one",
+            "avatarUrl": " https://img/1 ",
+            "updatedAt": 1765000000000
+          },
+          "ts": 1765000000000,
+          "rev": 1,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        },
+        "discover:youtube:youtube:UC2": {
+          "value": {
+            "name": "Two",
+            "channelId": "UC2",
+            "addedAt": 1765000000000
+          },
+          "ts": 1765000000000,
+          "rev": 1,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        },
+        "discover:rumble:three": {
+          "value": {
+            "name": "Three",
+            "url": "https://rumble.com/three",
+            "avatarUrl": "ftp://x"
+          },
+          "ts": 1765000000000,
+          "rev": 1,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        },
+        "discover:rumble:four": {
+          "value": {
+            "name": "Four",
+            "url": "https://rumble.com/FOUR"
+          },
+          "ts": 1765000000000,
+          "rev": 1,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        },
+        "discover:youtube:UC5": {
+          "value": {
+            "name": "Five",
+            "url": "https://youtube.com/@five"
+          },
+          "ts": 1765000000000,
+          "rev": 1,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        }
+      },
+      "tombstones": {
+        "discover:youtube:UC9": {
+          "rev": 2,
+          "ts": 1765000000000,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        },
+        "discover:youtube:youtube:UC8": {
+          "rev": 2,
+          "ts": 1765000000000,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        },
+        "discover:rumble:none": {
+          "rev": 2,
+          "ts": 1765000000000,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        },
+        "discover:youtube:UC1": {
+          "rev": 2,
+          "ts": 1765000000000,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        }
+      },
+      "local": {
+        "discoverCreators": [
+          {
+            "source": "YouTube",
+            "id": "UC9",
+            "name": "Nine",
+            "url": " https://youtube.com/@nine "
+          },
+          {
+            "source": "youtube",
+            "id": "UC8",
+            "name": "Eight"
+          },
+          {
+            "source": "rumble",
+            "id": "four-local",
+            "url": "https://rumble.com/four"
+          },
+          {
+            "source": "youtube",
+            "id": "other",
+            "channelId": "UC5"
+          }
+        ]
+      },
+      "state": {
+        "likedSongs": [],
+        "followedArtists": []
+      },
+      "plan": {
+        "sources": {
+          "add": [],
+          "updateAlias": [],
+          "remove": []
+        },
+        "metaSources": [],
+        "watchHistory": {
+          "put": [],
+          "remove": []
+        },
+        "musicState": {
+          "apply": null,
+          "deferred": false
+        },
+        "discoverCreators": {
+          "follow": [
+            {
+              "source": "youtube",
+              "id": "UC1",
+              "name": "One",
+              "url": "https://youtube.com/@one",
+              "handle": "",
+              "avatarUrl": "https://img/1",
+              "addedAt": 1765000000000
+            },
+            {
+              "source": "youtube",
+              "id": "youtube:UC2",
+              "name": "Two",
+              "url": "",
+              "handle": "",
+              "channelId": "UC2",
+              "addedAt": 1765000000000
+            },
+            {
+              "source": "rumble",
+              "id": "three",
+              "name": "Three",
+              "url": "https://rumble.com/three",
+              "handle": "",
+              "addedAt": 1765000000000
+            }
+          ],
+          "remove": [
+            {
+              "key": "discover:youtube:UC9",
+              "source": "youtube",
+              "id": "UC9",
+              "url": "https://youtube.com/@nine"
+            },
+            {
+              "key": "discover:youtube:youtube:UC8",
+              "source": "youtube",
+              "id": "UC8",
+              "url": ""
+            }
+          ]
+        },
+        "accessKeys": {
+          "add": [],
+          "remove": []
+        },
+        "soulseek": {
+          "apply": null
+        },
+        "visitedShelves": {
+          "list": [],
+          "changed": false
+        },
+        "networkPrefs": {
+          "apply": null,
+          "restartNeeded": false
+        },
+        "externalConfig": null,
+        "albumArt": {},
+        "likedSongs": {
+          "put": [],
+          "remove": [],
+          "upload": []
+        },
+        "followedArtists": {
+          "put": [],
+          "remove": [],
+          "upload": []
+        }
+      }
+    },
+    {
+      "name": "access passes: add the ones not applied, remove the deleted applied ones",
+      "records": {
+        "access:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1": {
+          "value": {
+            "key": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "updatedAt": 1765000000000
+          },
+          "ts": 1765000000000,
+          "rev": 1,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        },
+        "access:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:2": {
+          "value": {
+            "key": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "updatedAt": 1765000000000
+          },
+          "ts": 1765000000000,
+          "rev": 1,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        },
+        "access:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc:3": {
+          "value": {
+            "epochKey": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+            "updatedAt": 1765000000000
+          },
+          "ts": 1765000000000,
+          "rev": 1,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        }
+      },
+      "tombstones": {
+        "access:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd:4": {
+          "rev": 2,
+          "ts": 1765000000000,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        },
+        "access:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee:5": {
+          "rev": 2,
+          "ts": 1765000000000,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        }
+      },
+      "local": {
+        "appliedAccessKeyIds": [
+          " aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:2 ",
+          "DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD:4",
+          "",
+          null
+        ]
+      },
+      "state": {
+        "likedSongs": [],
+        "followedArtists": []
+      },
+      "plan": {
+        "sources": {
+          "add": [],
+          "updateAlias": [],
+          "remove": []
+        },
+        "metaSources": [],
+        "watchHistory": {
+          "put": [],
+          "remove": []
+        },
+        "musicState": {
+          "apply": null,
+          "deferred": false
+        },
+        "discoverCreators": {
+          "follow": [],
+          "remove": []
+        },
+        "accessKeys": {
+          "add": [
+            {
+              "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1",
+              "channel": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "epoch": 1,
+              "key": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+              "passUri": "peartube://access/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+              "updatedAt": 1765000000000
+            },
+            {
+              "id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc:3",
+              "channel": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+              "epoch": 3,
+              "key": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+              "passUri": "peartube://access/cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc:3:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+              "updatedAt": 1765000000000
+            }
+          ],
+          "remove": [
+            "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd:4"
+          ]
+        },
+        "soulseek": {
+          "apply": null
+        },
+        "visitedShelves": {
+          "list": [],
+          "changed": false
+        },
+        "networkPrefs": {
+          "apply": null,
+          "restartNeeded": false
+        },
+        "externalConfig": null,
+        "albumArt": {},
+        "likedSongs": {
+          "put": [],
+          "remove": [],
+          "upload": []
+        },
+        "followedArtists": {
+          "put": [],
+          "remove": [],
+          "upload": []
+        }
+      }
+    },
+    {
+      "name": "soulseek: a new account keeps the device password",
+      "records": {
+        "soulseek:config": {
+          "value": {
+            "username": "alice",
+            "server": "server.example:2242",
+            "share": 1,
+            "updatedAt": 1765000000000
+          },
+          "ts": 1765000000000,
+          "rev": 1,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        }
+      },
+      "tombstones": {},
+      "local": {
+        "soulseek": {
+          "username": "bob",
+          "password": "pw",
+          "updatedAt": 1764999999999
+        }
+      },
+      "state": {
+        "likedSongs": [],
+        "followedArtists": []
+      },
+      "plan": {
+        "sources": {
+          "add": [],
+          "updateAlias": [],
+          "remove": []
+        },
+        "metaSources": [],
+        "watchHistory": {
+          "put": [],
+          "remove": []
+        },
+        "musicState": {
+          "apply": null,
+          "deferred": false
+        },
+        "discoverCreators": {
+          "follow": [],
+          "remove": []
+        },
+        "accessKeys": {
+          "add": [],
+          "remove": []
+        },
+        "soulseek": {
+          "apply": {
+            "username": "alice",
+            "server": "server.example:2242",
+            "sharePublicMusic": true,
+            "updatedAt": 1765000000000,
+            "password": "pw"
+          }
+        },
+        "visitedShelves": {
+          "list": [],
+          "changed": false
+        },
+        "networkPrefs": {
+          "apply": null,
+          "restartNeeded": false
+        },
+        "externalConfig": null,
+        "albumArt": {},
+        "likedSongs": {
+          "put": [],
+          "remove": [],
+          "upload": []
+        },
+        "followedArtists": {
+          "put": [],
+          "remove": [],
+          "upload": []
+        }
+      }
+    },
+    {
+      "name": "soulseek: the same config and a password already set",
+      "records": {
+        "soulseek:config": {
+          "value": {
+            "username": "alice",
+            "updatedAt": 1765000000000
+          },
+          "ts": 1765000000000,
+          "rev": 1,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        }
+      },
+      "tombstones": {},
+      "local": {
+        "soulseek": {
+          "user": "alice",
+          "server": "",
+          "share": false,
+          "passwordSet": true
+        }
+      },
+      "state": {
+        "likedSongs": [],
+        "followedArtists": []
+      },
+      "plan": {
+        "sources": {
+          "add": [],
+          "updateAlias": [],
+          "remove": []
+        },
+        "metaSources": [],
+        "watchHistory": {
+          "put": [],
+          "remove": []
+        },
+        "musicState": {
+          "apply": null,
+          "deferred": false
+        },
+        "discoverCreators": {
+          "follow": [],
+          "remove": []
+        },
+        "accessKeys": {
+          "add": [],
+          "remove": []
+        },
+        "soulseek": {
+          "apply": null
+        },
+        "visitedShelves": {
+          "list": [],
+          "changed": false
+        },
+        "networkPrefs": {
+          "apply": null,
+          "restartNeeded": false
+        },
+        "externalConfig": null,
+        "albumArt": {},
+        "likedSongs": {
+          "put": [],
+          "remove": [],
+          "upload": []
+        },
+        "followedArtists": {
+          "put": [],
+          "remove": [],
+          "upload": []
+        }
+      }
+    },
+    {
+      "name": "soulseek: a changed password",
+      "records": {
+        "soulseek:config": {
+          "value": {
+            "username": "alice",
+            "password": "new",
+            "updatedAt": 1765000000000
+          },
+          "ts": 1765000000000,
+          "rev": 1,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        }
+      },
+      "tombstones": {},
+      "local": {
+        "soulseek": {
+          "username": "alice",
+          "password": "old"
+        }
+      },
+      "state": {
+        "likedSongs": [],
+        "followedArtists": []
+      },
+      "plan": {
+        "sources": {
+          "add": [],
+          "updateAlias": [],
+          "remove": []
+        },
+        "metaSources": [],
+        "watchHistory": {
+          "put": [],
+          "remove": []
+        },
+        "musicState": {
+          "apply": null,
+          "deferred": false
+        },
+        "discoverCreators": {
+          "follow": [],
+          "remove": []
+        },
+        "accessKeys": {
+          "add": [],
+          "remove": []
+        },
+        "soulseek": {
+          "apply": {
+            "username": "alice",
+            "password": "new",
+            "server": "",
+            "sharePublicMusic": false,
+            "updatedAt": 1765000000000
+          }
+        },
+        "visitedShelves": {
+          "list": [],
+          "changed": false
+        },
+        "networkPrefs": {
+          "apply": null,
+          "restartNeeded": false
+        },
+        "externalConfig": null,
+        "albumArt": {},
+        "likedSongs": {
+          "put": [],
+          "remove": [],
+          "upload": []
+        },
+        "followedArtists": {
+          "put": [],
+          "remove": [],
+          "upload": []
+        }
+      }
+    },
+    {
+      "name": "soulseek: older than the device",
+      "records": {
+        "soulseek:config": {
+          "value": {
+            "username": "carol",
+            "updatedAt": 1764999999995
+          },
+          "ts": 1765000000000,
+          "rev": 1,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        }
+      },
+      "tombstones": {},
+      "local": {
+        "soulseek": {
+          "username": "alice",
+          "updatedAt": 1765000000000
+        }
+      },
+      "state": {
+        "likedSongs": [],
+        "followedArtists": []
+      },
+      "plan": {
+        "sources": {
+          "add": [],
+          "updateAlias": [],
+          "remove": []
+        },
+        "metaSources": [],
+        "watchHistory": {
+          "put": [],
+          "remove": []
+        },
+        "musicState": {
+          "apply": null,
+          "deferred": false
+        },
+        "discoverCreators": {
+          "follow": [],
+          "remove": []
+        },
+        "accessKeys": {
+          "add": [],
+          "remove": []
+        },
+        "soulseek": {
+          "apply": null
+        },
+        "visitedShelves": {
+          "list": [],
+          "changed": false
+        },
+        "networkPrefs": {
+          "apply": null,
+          "restartNeeded": false
+        },
+        "externalConfig": null,
+        "albumArt": {},
+        "likedSongs": {
+          "put": [],
+          "remove": [],
+          "upload": []
+        },
+        "followedArtists": {
+          "put": [],
+          "remove": [],
+          "upload": []
+        }
+      }
+    },
+    {
+      "name": "visited shelves: merge, counts carried over, deleted ones dropped",
+      "records": {
+        "shelf:peer-a": {
+          "value": {
+            "label": "A newer",
+            "visitedAt": 1765000000010
+          },
+          "ts": 1765000000000,
+          "rev": 1,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        },
+        "shelf:peer-b": {
+          "value": {
+            "label": "B same",
+            "visitedAt": 1765000000000,
+            "trackCount": 3
+          },
+          "ts": 1765000000000,
+          "rev": 1,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        },
+        "shelf:peer-c": {
+          "value": {
+            "label": "C older",
+            "visitedAt": 1764999999990,
+            "folderCount": 2
+          },
+          "ts": 1765000000000,
+          "rev": 1,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        },
+        "shelf:peer-e": {
+          "value": {
+            "label": "E",
+            "visitedAt": 1765000000000
+          },
+          "ts": 1765000000000,
+          "rev": 1,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        }
+      },
+      "tombstones": {
+        "shelf:peer-d": {
+          "rev": 2,
+          "ts": 1765000000001,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        },
+        "shelf:Peer-F": {
+          "rev": 2,
+          "ts": 1764999999999,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        }
+      },
+      "local": {
+        "visitedShelves": [
+          {
+            "peer": "peer-a",
+            "label": "A",
+            "visitedAt": 1765000000000,
+            "trackCount": 7,
+            "folderCount": 1
+          },
+          {
+            "peer": "peer-b",
+            "label": "B",
+            "visitedAt": 1765000000000,
+            "folderCount": 4
+          },
+          {
+            "peer": "peer-c",
+            "label": "C",
+            "visitedAt": 1765000000000
+          },
+          {
+            "peer": "peer-d",
+            "visitedAt": 1765000000000
+          },
+          {
+            "peer": "peer-f",
+            "visitedAt": 1765000000000
+          },
+          {
+            "peer": " "
+          },
+          null
+        ]
+      },
+      "state": {
+        "likedSongs": [],
+        "followedArtists": []
+      },
+      "plan": {
+        "sources": {
+          "add": [],
+          "updateAlias": [],
+          "remove": []
+        },
+        "metaSources": [],
+        "watchHistory": {
+          "put": [],
+          "remove": []
+        },
+        "musicState": {
+          "apply": null,
+          "deferred": false
+        },
+        "discoverCreators": {
+          "follow": [],
+          "remove": []
+        },
+        "accessKeys": {
+          "add": [],
+          "remove": []
+        },
+        "soulseek": {
+          "apply": null
+        },
+        "visitedShelves": {
+          "list": [
+            {
+              "peer": "peer-a",
+              "label": "A newer",
+              "visitedAt": 1765000000010,
+              "trackCount": 7,
+              "folderCount": 1
+            },
+            {
+              "peer": "peer-b",
+              "label": "B",
+              "visitedAt": 1765000000000,
+              "folderCount": 4,
+              "trackCount": 3
+            },
+            {
+              "peer": "peer-c",
+              "label": "C",
+              "visitedAt": 1765000000000
+            },
+            {
+              "peer": "peer-e",
+              "label": "E",
+              "visitedAt": 1765000000000
+            },
+            {
+              "peer": "peer-f",
+              "label": "peer-f",
+              "visitedAt": 1765000000000
+            }
+          ],
+          "changed": true
+        },
+        "networkPrefs": {
+          "apply": null,
+          "restartNeeded": false
+        },
+        "externalConfig": null,
+        "albumArt": {},
+        "likedSongs": {
+          "put": [],
+          "remove": [],
+          "upload": []
+        },
+        "followedArtists": {
+          "put": [],
+          "remove": [],
+          "upload": []
+        }
+      }
+    },
+    {
+      "name": "visited shelves: unchanged",
+      "records": {
+        "shelf:peer-a": {
+          "value": {
+            "label": "A",
+            "visitedAt": 1765000000000
+          },
+          "ts": 1765000000000,
+          "rev": 1,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        }
+      },
+      "tombstones": {},
+      "local": {
+        "visitedShelves": [
+          {
+            "peer": "peer-a",
+            "label": "A",
+            "visitedAt": 1765000000000
+          }
+        ]
+      },
+      "state": {
+        "likedSongs": [],
+        "followedArtists": []
+      },
+      "plan": {
+        "sources": {
+          "add": [],
+          "updateAlias": [],
+          "remove": []
+        },
+        "metaSources": [],
+        "watchHistory": {
+          "put": [],
+          "remove": []
+        },
+        "musicState": {
+          "apply": null,
+          "deferred": false
+        },
+        "discoverCreators": {
+          "follow": [],
+          "remove": []
+        },
+        "accessKeys": {
+          "add": [],
+          "remove": []
+        },
+        "soulseek": {
+          "apply": null
+        },
+        "visitedShelves": {
+          "list": [
+            {
+              "peer": "peer-a",
+              "label": "A",
+              "visitedAt": 1765000000000
+            }
+          ],
+          "changed": false
+        },
+        "networkPrefs": {
+          "apply": null,
+          "restartNeeded": false
+        },
+        "externalConfig": null,
+        "albumArt": {},
+        "likedSongs": {
+          "put": [],
+          "remove": [],
+          "upload": []
+        },
+        "followedArtists": {
+          "put": [],
+          "remove": [],
+          "upload": []
+        }
+      }
+    },
+    {
+      "name": "visited shelves: the 30 most recent",
+      "records": {
+        "shelf:p00": {
+          "value": {
+            "visitedAt": 1765000000000
+          },
+          "ts": 1765000000000,
+          "rev": 1,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        },
+        "shelf:p01": {
+          "value": {
+            "visitedAt": 1765000000001
+          },
+          "ts": 1765000000000,
+          "rev": 1,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        },
+        "shelf:p02": {
+          "value": {
+            "visitedAt": 1765000000002
+          },
+          "ts": 1765000000000,
+          "rev": 1,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        },
+        "shelf:p03": {
+          "value": {
+            "visitedAt": 1765000000003
+          },
+          "ts": 1765000000000,
+          "rev": 1,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        },
+        "shelf:p04": {
+          "value": {
+            "visitedAt": 1765000000004
+          },
+          "ts": 1765000000000,
+          "rev": 1,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        },
+        "shelf:p05": {
+          "value": {
+            "visitedAt": 1765000000005
+          },
+          "ts": 1765000000000,
+          "rev": 1,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        },
+        "shelf:p06": {
+          "value": {
+            "visitedAt": 1765000000006
+          },
+          "ts": 1765000000000,
+          "rev": 1,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        },
+        "shelf:p07": {
+          "value": {
+            "visitedAt": 1765000000007
+          },
+          "ts": 1765000000000,
+          "rev": 1,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        },
+        "shelf:p08": {
+          "value": {
+            "visitedAt": 1765000000008
+          },
+          "ts": 1765000000000,
+          "rev": 1,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        },
+        "shelf:p09": {
+          "value": {
+            "visitedAt": 1765000000009
+          },
+          "ts": 1765000000000,
+          "rev": 1,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        },
+        "shelf:p10": {
+          "value": {
+            "visitedAt": 1765000000010
+          },
+          "ts": 1765000000000,
+          "rev": 1,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        },
+        "shelf:p11": {
+          "value": {
+            "visitedAt": 1765000000011
+          },
+          "ts": 1765000000000,
+          "rev": 1,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        },
+        "shelf:p12": {
+          "value": {
+            "visitedAt": 1765000000012
+          },
+          "ts": 1765000000000,
+          "rev": 1,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        },
+        "shelf:p13": {
+          "value": {
+            "visitedAt": 1765000000013
+          },
+          "ts": 1765000000000,
+          "rev": 1,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        },
+        "shelf:p14": {
+          "value": {
+            "visitedAt": 1765000000014
+          },
+          "ts": 1765000000000,
+          "rev": 1,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        },
+        "shelf:p15": {
+          "value": {
+            "visitedAt": 1765000000015
+          },
+          "ts": 1765000000000,
+          "rev": 1,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        },
+        "shelf:p16": {
+          "value": {
+            "visitedAt": 1765000000016
+          },
+          "ts": 1765000000000,
+          "rev": 1,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        },
+        "shelf:p17": {
+          "value": {
+            "visitedAt": 1765000000017
+          },
+          "ts": 1765000000000,
+          "rev": 1,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        },
+        "shelf:p18": {
+          "value": {
+            "visitedAt": 1765000000018
+          },
+          "ts": 1765000000000,
+          "rev": 1,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        },
+        "shelf:p19": {
+          "value": {
+            "visitedAt": 1765000000019
+          },
+          "ts": 1765000000000,
+          "rev": 1,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        },
+        "shelf:p20": {
+          "value": {
+            "visitedAt": 1765000000020
+          },
+          "ts": 1765000000000,
+          "rev": 1,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        },
+        "shelf:p21": {
+          "value": {
+            "visitedAt": 1765000000021
+          },
+          "ts": 1765000000000,
+          "rev": 1,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        },
+        "shelf:p22": {
+          "value": {
+            "visitedAt": 1765000000022
+          },
+          "ts": 1765000000000,
+          "rev": 1,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        },
+        "shelf:p23": {
+          "value": {
+            "visitedAt": 1765000000023
+          },
+          "ts": 1765000000000,
+          "rev": 1,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        },
+        "shelf:p24": {
+          "value": {
+            "visitedAt": 1765000000024
+          },
+          "ts": 1765000000000,
+          "rev": 1,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        },
+        "shelf:p25": {
+          "value": {
+            "visitedAt": 1765000000025
+          },
+          "ts": 1765000000000,
+          "rev": 1,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        },
+        "shelf:p26": {
+          "value": {
+            "visitedAt": 1765000000026
+          },
+          "ts": 1765000000000,
+          "rev": 1,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        },
+        "shelf:p27": {
+          "value": {
+            "visitedAt": 1765000000027
+          },
+          "ts": 1765000000000,
+          "rev": 1,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        },
+        "shelf:p28": {
+          "value": {
+            "visitedAt": 1765000000028
+          },
+          "ts": 1765000000000,
+          "rev": 1,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        },
+        "shelf:p29": {
+          "value": {
+            "visitedAt": 1765000000029
+          },
+          "ts": 1765000000000,
+          "rev": 1,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        },
+        "shelf:p30": {
+          "value": {
+            "visitedAt": 1765000000030
+          },
+          "ts": 1765000000000,
+          "rev": 1,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        },
+        "shelf:p31": {
+          "value": {
+            "visitedAt": 1765000000031
+          },
+          "ts": 1765000000000,
+          "rev": 1,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        }
+      },
+      "tombstones": {},
+      "local": {},
+      "state": {
+        "likedSongs": [],
+        "followedArtists": []
+      },
+      "plan": {
+        "sources": {
+          "add": [],
+          "updateAlias": [],
+          "remove": []
+        },
+        "metaSources": [],
+        "watchHistory": {
+          "put": [],
+          "remove": []
+        },
+        "musicState": {
+          "apply": null,
+          "deferred": false
+        },
+        "discoverCreators": {
+          "follow": [],
+          "remove": []
+        },
+        "accessKeys": {
+          "add": [],
+          "remove": []
+        },
+        "soulseek": {
+          "apply": null
+        },
+        "visitedShelves": {
+          "list": [
+            {
+              "peer": "p31",
+              "label": "p31",
+              "visitedAt": 1765000000031
+            },
+            {
+              "peer": "p30",
+              "label": "p30",
+              "visitedAt": 1765000000030
+            },
+            {
+              "peer": "p29",
+              "label": "p29",
+              "visitedAt": 1765000000029
+            },
+            {
+              "peer": "p28",
+              "label": "p28",
+              "visitedAt": 1765000000028
+            },
+            {
+              "peer": "p27",
+              "label": "p27",
+              "visitedAt": 1765000000027
+            },
+            {
+              "peer": "p26",
+              "label": "p26",
+              "visitedAt": 1765000000026
+            },
+            {
+              "peer": "p25",
+              "label": "p25",
+              "visitedAt": 1765000000025
+            },
+            {
+              "peer": "p24",
+              "label": "p24",
+              "visitedAt": 1765000000024
+            },
+            {
+              "peer": "p23",
+              "label": "p23",
+              "visitedAt": 1765000000023
+            },
+            {
+              "peer": "p22",
+              "label": "p22",
+              "visitedAt": 1765000000022
+            },
+            {
+              "peer": "p21",
+              "label": "p21",
+              "visitedAt": 1765000000021
+            },
+            {
+              "peer": "p20",
+              "label": "p20",
+              "visitedAt": 1765000000020
+            },
+            {
+              "peer": "p19",
+              "label": "p19",
+              "visitedAt": 1765000000019
+            },
+            {
+              "peer": "p18",
+              "label": "p18",
+              "visitedAt": 1765000000018
+            },
+            {
+              "peer": "p17",
+              "label": "p17",
+              "visitedAt": 1765000000017
+            },
+            {
+              "peer": "p16",
+              "label": "p16",
+              "visitedAt": 1765000000016
+            },
+            {
+              "peer": "p15",
+              "label": "p15",
+              "visitedAt": 1765000000015
+            },
+            {
+              "peer": "p14",
+              "label": "p14",
+              "visitedAt": 1765000000014
+            },
+            {
+              "peer": "p13",
+              "label": "p13",
+              "visitedAt": 1765000000013
+            },
+            {
+              "peer": "p12",
+              "label": "p12",
+              "visitedAt": 1765000000012
+            },
+            {
+              "peer": "p11",
+              "label": "p11",
+              "visitedAt": 1765000000011
+            },
+            {
+              "peer": "p10",
+              "label": "p10",
+              "visitedAt": 1765000000010
+            },
+            {
+              "peer": "p09",
+              "label": "p09",
+              "visitedAt": 1765000000009
+            },
+            {
+              "peer": "p08",
+              "label": "p08",
+              "visitedAt": 1765000000008
+            },
+            {
+              "peer": "p07",
+              "label": "p07",
+              "visitedAt": 1765000000007
+            },
+            {
+              "peer": "p06",
+              "label": "p06",
+              "visitedAt": 1765000000006
+            },
+            {
+              "peer": "p05",
+              "label": "p05",
+              "visitedAt": 1765000000005
+            },
+            {
+              "peer": "p04",
+              "label": "p04",
+              "visitedAt": 1765000000004
+            },
+            {
+              "peer": "p03",
+              "label": "p03",
+              "visitedAt": 1765000000003
+            },
+            {
+              "peer": "p02",
+              "label": "p02",
+              "visitedAt": 1765000000002
+            }
+          ],
+          "changed": true
+        },
+        "networkPrefs": {
+          "apply": null,
+          "restartNeeded": false
+        },
+        "externalConfig": null,
+        "albumArt": {},
+        "likedSongs": {
+          "put": [],
+          "remove": [],
+          "upload": []
+        },
+        "followedArtists": {
+          "put": [],
+          "remove": [],
+          "upload": []
+        }
+      }
+    },
+    {
+      "name": "network prefs: a change needs a restart",
+      "records": {
+        "prefs:network": {
+          "value": {
+            "privateRouting": true,
+            "relayThrough": [
+              "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+              "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+              "x"
+            ],
+            "updatedAt": 1765000000000
+          },
+          "ts": 1765000000000,
+          "rev": 1,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        }
+      },
+      "tombstones": {},
+      "local": {
+        "networkPrefs": {
+          "privateRouting": false,
+          "relayThrough": [],
+          "updatedAt": 1764999999999
+        }
+      },
+      "state": {
+        "likedSongs": [],
+        "followedArtists": []
+      },
+      "plan": {
+        "sources": {
+          "add": [],
+          "updateAlias": [],
+          "remove": []
+        },
+        "metaSources": [],
+        "watchHistory": {
+          "put": [],
+          "remove": []
+        },
+        "musicState": {
+          "apply": null,
+          "deferred": false
+        },
+        "discoverCreators": {
+          "follow": [],
+          "remove": []
+        },
+        "accessKeys": {
+          "add": [],
+          "remove": []
+        },
+        "soulseek": {
+          "apply": null
+        },
+        "visitedShelves": {
+          "list": [],
+          "changed": false
+        },
+        "networkPrefs": {
+          "apply": {
+            "privateRouting": true,
+            "relayThrough": [
+              "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            ],
+            "bootstrap": [],
+            "updatedAt": 1765000000000
+          },
+          "restartNeeded": true
+        },
+        "externalConfig": null,
+        "albumArt": {},
+        "likedSongs": {
+          "put": [],
+          "remove": [],
+          "upload": []
+        },
+        "followedArtists": {
+          "put": [],
+          "remove": [],
+          "upload": []
+        }
+      }
+    },
+    {
+      "name": "network prefs: the same, older, or deleted",
+      "records": {
+        "prefs:network": {
+          "value": {
+            "privateRouting": true,
+            "relayThrough": [
+              "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            ],
+            "updatedAt": 1765000000000
+          },
+          "ts": 1765000000000,
+          "rev": 1,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        }
+      },
+      "tombstones": {},
+      "local": {
+        "networkPrefs": {
+          "privateRouting": 1,
+          "relayThrough": [
+            " bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb "
+          ]
+        }
+      },
+      "state": {
+        "likedSongs": [],
+        "followedArtists": []
+      },
+      "plan": {
+        "sources": {
+          "add": [],
+          "updateAlias": [],
+          "remove": []
+        },
+        "metaSources": [],
+        "watchHistory": {
+          "put": [],
+          "remove": []
+        },
+        "musicState": {
+          "apply": null,
+          "deferred": false
+        },
+        "discoverCreators": {
+          "follow": [],
+          "remove": []
+        },
+        "accessKeys": {
+          "add": [],
+          "remove": []
+        },
+        "soulseek": {
+          "apply": null
+        },
+        "visitedShelves": {
+          "list": [],
+          "changed": false
+        },
+        "networkPrefs": {
+          "apply": null,
+          "restartNeeded": false
+        },
+        "externalConfig": null,
+        "albumArt": {},
+        "likedSongs": {
+          "put": [],
+          "remove": [],
+          "upload": []
+        },
+        "followedArtists": {
+          "put": [],
+          "remove": [],
+          "upload": []
+        }
+      }
+    },
+    {
+      "name": "network prefs: older than the device",
+      "records": {
+        "prefs:network": {
+          "value": {
+            "privateRouting": true,
+            "updatedAt": 1764999999999
+          },
+          "ts": 1765000000000,
+          "rev": 1,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        }
+      },
+      "tombstones": {},
+      "local": {
+        "networkPrefs": {
+          "updatedAt": 1765000000000
+        }
+      },
+      "state": {
+        "likedSongs": [],
+        "followedArtists": []
+      },
+      "plan": {
+        "sources": {
+          "add": [],
+          "updateAlias": [],
+          "remove": []
+        },
+        "metaSources": [],
+        "watchHistory": {
+          "put": [],
+          "remove": []
+        },
+        "musicState": {
+          "apply": null,
+          "deferred": false
+        },
+        "discoverCreators": {
+          "follow": [],
+          "remove": []
+        },
+        "accessKeys": {
+          "add": [],
+          "remove": []
+        },
+        "soulseek": {
+          "apply": null
+        },
+        "visitedShelves": {
+          "list": [],
+          "changed": false
+        },
+        "networkPrefs": {
+          "apply": null,
+          "restartNeeded": false
+        },
+        "externalConfig": null,
+        "albumArt": {},
+        "likedSongs": {
+          "put": [],
+          "remove": [],
+          "upload": []
+        },
+        "followedArtists": {
+          "put": [],
+          "remove": [],
+          "upload": []
+        }
+      }
+    },
+    {
+      "name": "external config, album art and metadata channels pass through",
+      "records": {
+        "external:config": {
+          "value": {
+            "providers": [
+              "a"
+            ],
+            "updatedAt": 1765000000000
+          },
+          "ts": 1765000000000,
+          "rev": 1,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        },
+        "art:discovery": {
+          "value": {
+            "url": "https://art/1",
+            "updatedAt": 1765000000000
+          },
+          "ts": 1765000000000,
+          "rev": 1,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        },
+        "meta:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc": {
+          "value": {
+            "alias": "Meta",
+            "updatedAt": 1765000000000
+          },
+          "ts": 1765000000000,
+          "rev": 1,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        }
+      },
+      "tombstones": {},
+      "local": {},
+      "state": {
+        "likedSongs": [],
+        "followedArtists": []
+      },
+      "plan": {
+        "sources": {
+          "add": [],
+          "updateAlias": [],
+          "remove": []
+        },
+        "metaSources": [
+          {
+            "alias": "Meta",
+            "updatedAt": 1765000000000
+          }
+        ],
+        "watchHistory": {
+          "put": [],
+          "remove": []
+        },
+        "musicState": {
+          "apply": null,
+          "deferred": false
+        },
+        "discoverCreators": {
+          "follow": [],
+          "remove": []
+        },
+        "accessKeys": {
+          "add": [],
+          "remove": []
+        },
+        "soulseek": {
+          "apply": null
+        },
+        "visitedShelves": {
+          "list": [],
+          "changed": false
+        },
+        "networkPrefs": {
+          "apply": null,
+          "restartNeeded": false
+        },
+        "externalConfig": {
+          "providers": [
+            "a"
+          ],
+          "updatedAt": 1765000000000
+        },
+        "albumArt": {
+          "discovery": {
+            "url": "https://art/1",
+            "updatedAt": 1765000000000
+          }
+        },
+        "likedSongs": {
+          "put": [],
+          "remove": [],
+          "upload": []
+        },
+        "followedArtists": {
+          "put": [],
+          "remove": [],
+          "upload": []
+        }
+      }
+    },
+    {
+      "name": "liked songs: put, upload, remove after a delete, re-add after a delete",
+      "records": {
+        "like:sig:a|new": {
+          "value": {
+            "title": "New",
+            "artist": "A",
+            "likedAt": 1765000000000
+          },
+          "ts": 1765000000000,
+          "rev": 1,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        },
+        "like:sig:a|newer": {
+          "value": {
+            "title": "Newer",
+            "likedAt": 1765000000010
+          },
+          "ts": 1765000000000,
+          "rev": 1,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        },
+        "like:sig:a|older": {
+          "value": {
+            "title": "Older",
+            "likedAt": 1764999999990
+          },
+          "ts": 1765000000000,
+          "rev": 1,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        },
+        " LIKE: vid:AbC ": {
+          "value": {
+            "title": "Case",
+            "timestampMs": 1765000000
+          },
+          "ts": 1765000000000,
+          "rev": 1,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        },
+        "like:vid:abc": {
+          "value": {
+            "title": "Lower",
+            "addedAt": 1765000000000
+          },
+          "ts": 1765000000000,
+          "rev": 1,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        }
+      },
+      "tombstones": {
+        "like:sig:a|gone": {
+          "rev": 2,
+          "ts": 1765000000000,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        },
+        "like:sig:a|readded": {
+          "rev": 2,
+          "ts": 1764999999999,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        },
+        "like:sig:a|same-ms": {
+          "rev": 2,
+          "ts": 1765000000000,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        }
+      },
+      "local": {
+        "likedSongs": [
+          {
+            "id": "sig:a|newer",
+            "likedAt": 1765000000000
+          },
+          {
+            "id": " sig:a|older ",
+            "likedAt": 1765000000000
+          },
+          {
+            "id": "sig:a|gone",
+            "likedAt": 1764999999995
+          },
+          {
+            "id": "sig:a|readded",
+            "likedAt": 1765000000000
+          },
+          {
+            "id": "sig:a|same-ms",
+            "likedAt": 1765000000000
+          },
+          {
+            "id": "sig:a|mine",
+            "likedAt": 0
+          },
+          {
+            "id": "sig:a|mine",
+            "likedAt": 1765000000003
+          },
+          {
+            "id": "   "
+          },
+          {
+            "title": "no id"
+          },
+          {
+            "id": 5
+          },
+          null
+        ]
+      },
+      "state": {
+        "likedSongs": [
+          {
+            "id": "sig:a|new",
+            "title": "New",
+            "artist": "A",
+            "album": "",
+            "albumKey": "",
+            "entryKey": "",
+            "artUrl": "",
+            "albumBrowseId": "",
+            "externalVideoId": "",
+            "likedAt": 1765000000000
+          },
+          {
+            "id": "sig:a|newer",
+            "title": "Newer",
+            "artist": "",
+            "album": "",
+            "albumKey": "",
+            "entryKey": "",
+            "artUrl": "",
+            "albumBrowseId": "",
+            "externalVideoId": "",
+            "likedAt": 1765000000010
+          },
+          {
+            "id": "sig:a|older",
+            "title": "Older",
+            "artist": "",
+            "album": "",
+            "albumKey": "",
+            "entryKey": "",
+            "artUrl": "",
+            "albumBrowseId": "",
+            "externalVideoId": "",
+            "likedAt": 1764999999990
+          },
+          {
+            "id": "vid:AbC",
+            "title": "Case",
+            "artist": "",
+            "album": "",
+            "albumKey": "",
+            "entryKey": "",
+            "artUrl": "",
+            "albumBrowseId": "",
+            "externalVideoId": "",
+            "likedAt": 1765000000000
+          },
+          {
+            "id": "vid:abc",
+            "title": "Lower",
+            "artist": "",
+            "album": "",
+            "albumKey": "",
+            "entryKey": "",
+            "artUrl": "",
+            "albumBrowseId": "",
+            "externalVideoId": "",
+            "likedAt": 1765000000000
+          }
+        ],
+        "followedArtists": []
+      },
+      "plan": {
+        "sources": {
+          "add": [],
+          "updateAlias": [],
+          "remove": []
+        },
+        "metaSources": [],
+        "watchHistory": {
+          "put": [],
+          "remove": []
+        },
+        "musicState": {
+          "apply": null,
+          "deferred": false
+        },
+        "discoverCreators": {
+          "follow": [],
+          "remove": []
+        },
+        "accessKeys": {
+          "add": [],
+          "remove": []
+        },
+        "soulseek": {
+          "apply": null
+        },
+        "visitedShelves": {
+          "list": [],
+          "changed": false
+        },
+        "networkPrefs": {
+          "apply": null,
+          "restartNeeded": false
+        },
+        "externalConfig": null,
+        "albumArt": {},
+        "likedSongs": {
+          "put": [
+            {
+              "id": "sig:a|new",
+              "title": "New",
+              "artist": "A",
+              "album": "",
+              "albumKey": "",
+              "entryKey": "",
+              "artUrl": "",
+              "albumBrowseId": "",
+              "externalVideoId": "",
+              "likedAt": 1765000000000
+            },
+            {
+              "id": "sig:a|newer",
+              "title": "Newer",
+              "artist": "",
+              "album": "",
+              "albumKey": "",
+              "entryKey": "",
+              "artUrl": "",
+              "albumBrowseId": "",
+              "externalVideoId": "",
+              "likedAt": 1765000000010
+            },
+            {
+              "id": "vid:AbC",
+              "title": "Case",
+              "artist": "",
+              "album": "",
+              "albumKey": "",
+              "entryKey": "",
+              "artUrl": "",
+              "albumBrowseId": "",
+              "externalVideoId": "",
+              "likedAt": 1765000000000
+            },
+            {
+              "id": "vid:abc",
+              "title": "Lower",
+              "artist": "",
+              "album": "",
+              "albumKey": "",
+              "entryKey": "",
+              "artUrl": "",
+              "albumBrowseId": "",
+              "externalVideoId": "",
+              "likedAt": 1765000000000
+            }
+          ],
+          "remove": [
+            "sig:a|gone",
+            "sig:a|same-ms"
+          ],
+          "upload": [
+            "sig:a|mine",
+            "sig:a|readded"
+          ]
+        },
+        "followedArtists": {
+          "put": [],
+          "remove": [],
+          "upload": []
+        }
+      }
+    },
+    {
+      "name": "liked songs: ids order by UTF-16 code unit",
+      "records": {
+        "like:～": {
+          "value": {
+            "likedAt": 1765000000000
+          },
+          "ts": 1765000000000,
+          "rev": 1,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        },
+        "like:😀": {
+          "value": {
+            "likedAt": 1765000000000
+          },
+          "ts": 1765000000000,
+          "rev": 1,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        },
+        "like:Z": {
+          "value": {
+            "likedAt": 1765000000000
+          },
+          "ts": 1765000000000,
+          "rev": 1,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        },
+        "like:a": {
+          "value": {
+            "likedAt": 1765000000000
+          },
+          "ts": 1765000000000,
+          "rev": 1,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        }
+      },
+      "tombstones": {},
+      "local": {
+        "likedSongs": [
+          {
+            "id": "�x"
+          },
+          {
+            "id": "😁"
+          },
+          {
+            "id": "B"
+          }
+        ]
+      },
+      "state": {
+        "likedSongs": [
+          {
+            "id": "～",
+            "title": "",
+            "artist": "",
+            "album": "",
+            "albumKey": "",
+            "entryKey": "",
+            "artUrl": "",
+            "albumBrowseId": "",
+            "externalVideoId": "",
+            "likedAt": 1765000000000
+          },
+          {
+            "id": "😀",
+            "title": "",
+            "artist": "",
+            "album": "",
+            "albumKey": "",
+            "entryKey": "",
+            "artUrl": "",
+            "albumBrowseId": "",
+            "externalVideoId": "",
+            "likedAt": 1765000000000
+          },
+          {
+            "id": "Z",
+            "title": "",
+            "artist": "",
+            "album": "",
+            "albumKey": "",
+            "entryKey": "",
+            "artUrl": "",
+            "albumBrowseId": "",
+            "externalVideoId": "",
+            "likedAt": 1765000000000
+          },
+          {
+            "id": "a",
+            "title": "",
+            "artist": "",
+            "album": "",
+            "albumKey": "",
+            "entryKey": "",
+            "artUrl": "",
+            "albumBrowseId": "",
+            "externalVideoId": "",
+            "likedAt": 1765000000000
+          }
+        ],
+        "followedArtists": []
+      },
+      "plan": {
+        "sources": {
+          "add": [],
+          "updateAlias": [],
+          "remove": []
+        },
+        "metaSources": [],
+        "watchHistory": {
+          "put": [],
+          "remove": []
+        },
+        "musicState": {
+          "apply": null,
+          "deferred": false
+        },
+        "discoverCreators": {
+          "follow": [],
+          "remove": []
+        },
+        "accessKeys": {
+          "add": [],
+          "remove": []
+        },
+        "soulseek": {
+          "apply": null
+        },
+        "visitedShelves": {
+          "list": [],
+          "changed": false
+        },
+        "networkPrefs": {
+          "apply": null,
+          "restartNeeded": false
+        },
+        "externalConfig": null,
+        "albumArt": {},
+        "likedSongs": {
+          "put": [
+            {
+              "id": "Z",
+              "title": "",
+              "artist": "",
+              "album": "",
+              "albumKey": "",
+              "entryKey": "",
+              "artUrl": "",
+              "albumBrowseId": "",
+              "externalVideoId": "",
+              "likedAt": 1765000000000
+            },
+            {
+              "id": "a",
+              "title": "",
+              "artist": "",
+              "album": "",
+              "albumKey": "",
+              "entryKey": "",
+              "artUrl": "",
+              "albumBrowseId": "",
+              "externalVideoId": "",
+              "likedAt": 1765000000000
+            },
+            {
+              "id": "😀",
+              "title": "",
+              "artist": "",
+              "album": "",
+              "albumKey": "",
+              "entryKey": "",
+              "artUrl": "",
+              "albumBrowseId": "",
+              "externalVideoId": "",
+              "likedAt": 1765000000000
+            },
+            {
+              "id": "～",
+              "title": "",
+              "artist": "",
+              "album": "",
+              "albumKey": "",
+              "entryKey": "",
+              "artUrl": "",
+              "albumBrowseId": "",
+              "externalVideoId": "",
+              "likedAt": 1765000000000
+            }
+          ],
+          "remove": [],
+          "upload": [
+            "B",
+            "😁",
+            "�x"
+          ]
+        },
+        "followedArtists": {
+          "put": [],
+          "remove": [],
+          "upload": []
+        }
+      }
+    },
+    {
+      "name": "liked songs: every field of a like",
+      "records": {
+        "like:sig:full": {
+          "value": {
+            "title": "  Full  ",
+            "artist": "Artist",
+            "album": "Album",
+            "albumKey": "artist|album",
+            "entryKey": "entry",
+            "artUrl": " HTTPS://art/full ",
+            "albumBrowseId": "MPRE1",
+            "externalVideoId": "vid1",
+            "externalStreamSource": " youtube ",
+            "likedAt": 1765000000000,
+            "extra": "dropped"
+          },
+          "ts": 1765000000000,
+          "rev": 1,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        },
+        "like:sig:none": {
+          "value": "not an object",
+          "ts": 1765000000001,
+          "rev": 1,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        }
+      },
+      "tombstones": {},
+      "local": {
+        "likedSongs": "not a list"
+      },
+      "state": {
+        "likedSongs": [
+          {
+            "id": "sig:full",
+            "title": "Full",
+            "artist": "Artist",
+            "album": "Album",
+            "albumKey": "artist|album",
+            "entryKey": "entry",
+            "artUrl": "HTTPS://art/full",
+            "albumBrowseId": "MPRE1",
+            "externalVideoId": "vid1",
+            "externalStreamSource": "youtube",
+            "likedAt": 1765000000000
+          },
+          {
+            "id": "sig:none",
+            "title": "",
+            "artist": "",
+            "album": "",
+            "albumKey": "",
+            "entryKey": "",
+            "artUrl": "",
+            "albumBrowseId": "",
+            "externalVideoId": "",
+            "likedAt": 1765000000001
+          }
+        ],
+        "followedArtists": []
+      },
+      "plan": {
+        "sources": {
+          "add": [],
+          "updateAlias": [],
+          "remove": []
+        },
+        "metaSources": [],
+        "watchHistory": {
+          "put": [],
+          "remove": []
+        },
+        "musicState": {
+          "apply": null,
+          "deferred": false
+        },
+        "discoverCreators": {
+          "follow": [],
+          "remove": []
+        },
+        "accessKeys": {
+          "add": [],
+          "remove": []
+        },
+        "soulseek": {
+          "apply": null
+        },
+        "visitedShelves": {
+          "list": [],
+          "changed": false
+        },
+        "networkPrefs": {
+          "apply": null,
+          "restartNeeded": false
+        },
+        "externalConfig": null,
+        "albumArt": {},
+        "likedSongs": {
+          "put": [
+            {
+              "id": "sig:full",
+              "title": "Full",
+              "artist": "Artist",
+              "album": "Album",
+              "albumKey": "artist|album",
+              "entryKey": "entry",
+              "artUrl": "HTTPS://art/full",
+              "albumBrowseId": "MPRE1",
+              "externalVideoId": "vid1",
+              "externalStreamSource": "youtube",
+              "likedAt": 1765000000000
+            },
+            {
+              "id": "sig:none",
+              "title": "",
+              "artist": "",
+              "album": "",
+              "albumKey": "",
+              "entryKey": "",
+              "artUrl": "",
+              "albumBrowseId": "",
+              "externalVideoId": "",
+              "likedAt": 1765000000001
+            }
+          ],
+          "remove": [],
+          "upload": []
+        },
+        "followedArtists": {
+          "put": [],
+          "remove": [],
+          "upload": []
+        }
+      }
+    },
+    {
+      "name": "followed artists: spellings fold, put, upload, remove",
+      "records": {
+        "artist:Daft Punk": {
+          "value": {
+            "name": "Daft Punk",
+            "browseId": "UC1",
+            "favoritedAtMs": 1765000000000
+          },
+          "ts": 1765000000000,
+          "rev": 1,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        },
+        " ARTIST:  Air  ": {
+          "value": {
+            "name": "Air",
+            "artUrl": "http://img/air",
+            "followedAt": 1765000000010
+          },
+          "ts": 1765000000000,
+          "rev": 1,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        },
+        "artist:justice": {
+          "value": {
+            "name": "Justice",
+            "followedAt": 1764999999990
+          },
+          "ts": 1765000000000,
+          "rev": 1,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        }
+      },
+      "tombstones": {
+        "artist:Phoenix": {
+          "rev": 2,
+          "ts": 1765000000000,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        },
+        "artist:m83": {
+          "rev": 2,
+          "ts": 1764999999999,
+          "writer": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        }
+      },
+      "local": {
+        "followedArtists": [
+          {
+            "id": "daft  PUNK",
+            "followedAt": 1765000000000
+          },
+          {
+            "id": "AIR",
+            "followedAt": 1765000000000
+          },
+          {
+            "id": "Justice",
+            "followedAt": 1765000000000
+          },
+          {
+            "id": " phoenix ",
+            "followedAt": 1765000000000
+          },
+          {
+            "id": "M83",
+            "followedAt": 1765000000000
+          },
+          {
+            "id": "Kavinsky",
+            "followedAt": 1765000000000
+          }
+        ]
+      },
+      "state": {
+        "likedSongs": [],
+        "followedArtists": [
+          {
+            "id": "daft punk",
+            "browseId": "UC1",
+            "name": "Daft Punk",
+            "artUrl": "",
+            "followedAt": 1765000000000
+          },
+          {
+            "id": "air",
+            "browseId": "",
+            "name": "Air",
+            "artUrl": "http://img/air",
+            "followedAt": 1765000000010
+          },
+          {
+            "id": "justice",
+            "browseId": "",
+            "name": "Justice",
+            "artUrl": "",
+            "followedAt": 1764999999990
+          }
+        ]
+      },
+      "plan": {
+        "sources": {
+          "add": [],
+          "updateAlias": [],
+          "remove": []
+        },
+        "metaSources": [],
+        "watchHistory": {
+          "put": [],
+          "remove": []
+        },
+        "musicState": {
+          "apply": null,
+          "deferred": false
+        },
+        "discoverCreators": {
+          "follow": [],
+          "remove": []
+        },
+        "accessKeys": {
+          "add": [],
+          "remove": []
+        },
+        "soulseek": {
+          "apply": null
+        },
+        "visitedShelves": {
+          "list": [],
+          "changed": false
+        },
+        "networkPrefs": {
+          "apply": null,
+          "restartNeeded": false
+        },
+        "externalConfig": null,
+        "albumArt": {},
+        "likedSongs": {
+          "put": [],
+          "remove": [],
+          "upload": []
+        },
+        "followedArtists": {
+          "put": [
+            {
+              "id": "air",
+              "browseId": "",
+              "name": "Air",
+              "artUrl": "http://img/air",
+              "followedAt": 1765000000010
+            }
+          ],
+          "remove": [
+            "phoenix"
+          ],
+          "upload": [
+            "kavinsky",
+            "m83"
+          ]
+        }
+      }
+    }
+  ]
+}

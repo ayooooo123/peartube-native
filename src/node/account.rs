@@ -26,9 +26,8 @@ use crate::account_apply::{
     AccountApply, SlotViewRecord, account_topic, compute_account_auth_mac, decrypt_account_value,
     derive_account_slot_key, encrypt_account_value,
 };
-use crate::account_sync::{
-    canonicalize_account_key, canonicalize_account_write, normalize_tombstone,
-};
+use crate::account_merge::normalize_tombstones;
+use crate::account_sync::{canonicalize_account_key, canonicalize_account_write};
 use crate::app_settings::js_number;
 use crate::control_channel::{
     Control, ControlHandlers, RequestHandler, ServeHandle, Spec, open_channel, serve_channel,
@@ -247,6 +246,12 @@ pub struct AccountState {
     pub album_art: Map<String, Value>,
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     pub devices: Map<String, Value>,
+    /// Liked Songs: one `like:<song id>` record each.
+    #[serde(default)]
+    pub liked_songs: Vec<Value>,
+    /// Followed artists: one `artist:<artist id>` record each.
+    #[serde(default)]
+    pub followed_artists: Vec<Value>,
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     pub tombstones: Map<String, Value>,
     pub raw: Map<String, Value>,
@@ -334,18 +339,16 @@ async fn applied(bee: &Autobee) {
     let _ = tokio::time::timeout(APPLIED_TIMEOUT, bee.update()).await;
 }
 
-fn group_account_records(
+/// `groupAccountRecords`: decrypted `(key, value, rev, ts, writer)` records and the account's tombstones,
+/// grouped by logical namespace.
+pub fn group_account_records(
     decrypted: Vec<(String, Value, u64, u64, String)>,
     tombstones: Map<String, Value>,
 ) -> AccountState {
     // `groupAccountRecords`: every record is read through the write canonicaliser, so a key or value a write
     // would refuse is skipped and older spellings land in their canonical slot.
-    let tombstones = tombstones
-        .into_iter()
-        .filter_map(|(k, t)| Some((canonicalize_account_key(&k).ok()?, normalize_tombstone(&t))))
-        .collect();
     let mut out = AccountState {
-        tombstones,
+        tombstones: normalize_tombstones(&tombstones),
         ..AccountState::default()
     };
     for (raw_key, raw_value, rev, ts, writer) in decrypted {
@@ -385,6 +388,10 @@ fn group_account_records(
             out.album_art.insert(rest.to_owned(), v);
         } else if let Some(rest) = k.strip_prefix("device:") {
             out.devices.insert(rest.to_owned(), v);
+        } else if k.starts_with("like:") {
+            out.liked_songs.push(v);
+        } else if k.starts_with("artist:") {
+            out.followed_artists.push(v);
         }
     }
     out
