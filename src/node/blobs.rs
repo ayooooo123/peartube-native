@@ -2676,6 +2676,12 @@ where
         Ok(session)
     }
 
+    // The stream registry names the requested key. On failover, the serving core
+    // instead has a resolver or ByteStream session in addition to our own.
+    fn has_reader(session: &Session) -> bool {
+        session.core().session_count() > 1
+    }
+
     fn evict_idle_blob_cores(&self, keep: Option<[u8; 32]>) {
         let cap = if self.inner.worklet {
             MAX_OPEN_CORES_WORKLET
@@ -2699,9 +2705,7 @@ where
                 if Some(*key) == keep
                     || self.inner.slot_set.contains(key)
                     || streaming.contains(key)
-                    // The HTTP server tracks the requested key. A failover's resolver
-                    // and ByteStream instead hold independent sessions on the serving core.
-                    || entry.session.core().session_count() > 1
+                    || Self::has_reader(&entry.session)
                 {
                     continue;
                 }
@@ -2727,7 +2731,7 @@ where
             let mut cores = lock(&self.inner.cores);
             if let Some(generation) = eviction
                 && !cores.map.get(key).is_some_and(|entry| {
-                    entry.generation == generation && entry.session.core().session_count() == 1
+                    entry.generation == generation && !Self::has_reader(&entry.session)
                 })
             {
                 return;
@@ -3282,7 +3286,11 @@ where
                 return (0, None);
             }
         }
-        if check_active && (self.combined_stream_state().1.contains(key) || self.is_warming(key)) {
+        if check_active
+            && (self.combined_stream_state().1.contains(key)
+                || self.is_warming(key)
+                || self.open_core(key).is_some_and(|s| Self::has_reader(&s)))
+        {
             return (0, None);
         }
         let is_slot = self.inner.slot_set.contains(key);
@@ -3315,6 +3323,12 @@ where
             self.open_key(*key, true).await.ok().map(Arc::new)
         };
         let Some(core) = core else { return (0, None) };
+        if check_active && Self::has_reader(&core) {
+            if !is_slot {
+                core.close();
+            }
+            return (0, None);
+        }
         let dp = core.core().storage().data_pointer();
         let len = core.length();
         let result = self.clear_open_core(key, &core, is_slot).await;
@@ -3545,6 +3559,7 @@ where
             .filter(|key| !self.is_owned_blob(key) && !self.is_held(key))
             .filter(|key| Some(*key) != playing && !streaming.contains(key))
             .filter(|key| !self.is_warming(key))
+            .filter(|key| !self.open_core(key).is_some_and(|s| Self::has_reader(&s)))
             .map(|key| {
                 let (at, seq) = last_used.get(&key).copied().unwrap_or((0, 0));
                 (key, at, seq)
@@ -4904,6 +4919,9 @@ where
             } else {
                 key
             };
+            // Serialize acquisition with the budget pass's final check and clear.
+            // After this gate drops the response's own session protects the core.
+            let _gate = self.hex_gate(serve_key).lock_owned().await;
             let session = self.open_key(serve_key, false).await.ok()?;
             // Selection can yield long enough for an LRU pass to have removed the
             // counter. Reattach while the response session now pins the core.

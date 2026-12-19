@@ -2281,6 +2281,24 @@ async fn failover_keeps_the_serving_counter_until_response_drop() {
     for n in 0..24u8 {
         h.blobs.blob_core(&[n; 32]).await.unwrap();
     }
+    let (_dc, _sc, unrelated) = film_writer(1).await;
+    let other = h.blobs.blob_core(unrelated.key()).await.unwrap();
+    fetch(&unrelated, &other, &[0]).await;
+    counted(&h, unrelated.key(), 1).await;
+    h.host.tick(10 * 60 * 1000);
+    h.host.set_free_bytes(Some(512 * 1024 * 1024));
+    let pressure = h.blobs.enforce_cache_ceiling(Some(*a.key())).await;
+    assert_eq!(
+        pressure.evicted, 4096,
+        "only the unrelated file was eligible"
+    );
+    assert_eq!(h.blobs.local_blocks(unrelated.key()), 0);
+    assert_eq!(
+        stream.count_local(0, 4),
+        3,
+        "serving copy survived pressure"
+    );
+    h.host.set_free_bytes(None);
     fetch(&b, &stream, &[0]).await;
     counted(&h, b.key(), 4).await;
     assert_eq!(h.blobs.cached_total_bytes().await, 5 * 4096);
@@ -2290,6 +2308,11 @@ async fn failover_keeps_the_serving_counter_until_response_drop() {
     }
     assert!(serving.is_closed(), "response drop releases B for eviction");
     assert_eq!(h.blobs.cached_total_bytes().await, 5 * 4096);
+    h.host.tick(10 * 60 * 1000);
+    h.host.set_free_bytes(Some(512 * 1024 * 1024));
+    let after = h.blobs.enforce_cache_ceiling(Some(*a.key())).await;
+    assert_eq!(after.evicted, 4 * 4096, "B is now eligible");
+    assert_eq!(h.blobs.cached_total_bytes().await, 4096);
 }
 
 #[test]
