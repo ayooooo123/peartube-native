@@ -113,6 +113,77 @@ async fn a_relay_founds_its_channel_and_keeps_it_across_restarts() {
     again.shutdown().await;
 }
 
+/// The relay founds its own metadata channel only on first setup. A saved channel that cannot be
+/// written here (its corestore is gone) is reported as lost and never replaced, since subscribers
+/// follow its key; one the operator unfollowed stays paused.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_auto_mirror_founds_a_metadata_channel_only_on_first_setup() {
+    let lost = "ab".repeat(32);
+    let cases = [
+        ("first setup", None, "ok"),
+        (
+            "saved channel without its corestore",
+            Some(json!({ "key": lost })),
+            "lost",
+        ),
+        (
+            "unfollowed saved channel",
+            Some(json!({ "key": lost, "paused": true })),
+            "paused",
+        ),
+    ];
+    for (name, saved, want) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("meta-channel.json");
+        if let Some(saved) = &saved {
+            std::fs::write(&file, saved.to_string()).unwrap();
+        }
+        let mut env = env(dir.path());
+        env.insert("PEARTUBE_AUTO_MIRROR_METADATA".into(), "1".into());
+        env.insert("PEARTUBE_CINEMETA_URL".into(), "http://127.0.0.1:9".into());
+        let relay = Relay::listen(env).await.expect("relay listens");
+        relay.start().await.expect("node opens");
+        let addr = relay.addresses()[0];
+        let mut status = Value::Null;
+        for _ in 0..600 {
+            status = tokio::task::spawn_blocking(move || get_json(addr, "/v1/status"))
+                .await
+                .unwrap()["metaChannel"]
+                .clone();
+            if !status.is_null() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        relay.shutdown().await;
+        assert_eq!(status["state"], want, "{name}: {status}");
+        let on_disk: Value =
+            serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        match &saved {
+            Some(saved) => {
+                assert_eq!(
+                    &on_disk, saved,
+                    "{name}: the saved channel is kept as it was"
+                );
+                assert_eq!(status["key"], lost.as_str(), "{name}");
+            }
+            None => assert_eq!(
+                on_disk["key"], status["key"],
+                "{name}: the founded channel is saved"
+            ),
+        }
+        if want == "lost" {
+            let error = status["error"].as_str().unwrap_or_default();
+            assert!(
+                error.contains("not writable here") && error.contains(&file.display().to_string()),
+                "{name}: {error}"
+            );
+        } else {
+            assert_eq!(status["error"], "", "{name}");
+        }
+    }
+}
+
 /// A live setting applies in place and the request returns: applying reads the settings the
 /// request just saved.
 #[tokio::test(flavor = "multi_thread")]

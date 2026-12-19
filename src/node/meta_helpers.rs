@@ -1438,7 +1438,8 @@ pub struct PersistedMetaSource {
     pub seed_full: bool,
 }
 
-/// Persisted owned metadata channel record in `<storage>/meta-channel.json`.
+/// Persisted owned metadata channel record in `<storage>/meta-channel.json`. It is never deleted by
+/// the node: its key names the Corestore namespace that holds the channel's only signing key.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PersistedMetaChannel {
@@ -1447,6 +1448,9 @@ pub struct PersistedMetaChannel {
     pub alias: String,
     #[serde(default)]
     pub writer_key: String,
+    /// The operator unfollowed the channel: its mirroring is paused until it is followed again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub paused: bool,
 }
 
 pub(crate) fn write_private_file(path: &Path, data: &[u8]) -> Result<(), String> {

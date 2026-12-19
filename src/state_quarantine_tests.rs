@@ -260,6 +260,7 @@ fn a_corrupt_meta_channel_file_keeps_the_owned_key() {
         key: "cc".repeat(32),
         alias: "Local Relay".to_owned(),
         writer_key: String::new(),
+        paused: false,
     };
     assert!(
         save_meta_channel(dir.path(), &replacement).is_err(),

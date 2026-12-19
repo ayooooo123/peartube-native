@@ -16,6 +16,7 @@ pub use mnemonic::{
     seal_for_public_key, unseal_with_keypair,
 };
 pub use protocol::{ParsedUri, UriError};
+pub mod account_sync;
 pub mod acquire;
 pub mod adapters;
 pub mod app;

@@ -1044,14 +1044,14 @@ fn is_host(text: &str) -> bool {
 }
 
 /// `isBootstrapNode` from the app: a host with no whitespace, `:`, `[` or `]`, then `:port` in 1..=65535.
-fn is_bootstrap_node(text: &str) -> bool {
+pub(crate) fn is_bootstrap_node(text: &str) -> bool {
     let Some((host, port)) = text.rsplit_once(':') else {
         return false;
     };
     !host.is_empty()
         && !host
             .chars()
-            .any(|c| c.is_whitespace() || c == ':' || c == '[' || c == ']')
+            .any(|c| crate::protocol::is_js_space(c) || c == ':' || c == '[' || c == ']')
         && (1..=5).contains(&port.len())
         && port.bytes().all(|byte| byte.is_ascii_digit())
         && port

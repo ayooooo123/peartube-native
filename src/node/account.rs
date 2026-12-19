@@ -26,6 +26,9 @@ use crate::account_apply::{
     AccountApply, SlotViewRecord, account_topic, compute_account_auth_mac, decrypt_account_value,
     derive_account_slot_key, encrypt_account_value,
 };
+use crate::account_sync::{
+    canonicalize_account_key, canonicalize_account_write, normalize_tombstone,
+};
 use crate::app_settings::js_number;
 use crate::control_channel::{
     Control, ControlHandlers, RequestHandler, ServeHandle, Spec, open_channel, serve_channel,
@@ -335,11 +338,20 @@ fn group_account_records(
     decrypted: Vec<(String, Value, u64, u64, String)>,
     tombstones: Map<String, Value>,
 ) -> AccountState {
+    // `groupAccountRecords`: every record is read through the write canonicaliser, so a key or value a write
+    // would refuse is skipped and older spellings land in their canonical slot.
+    let tombstones = tombstones
+        .into_iter()
+        .filter_map(|(k, t)| Some((canonicalize_account_key(&k).ok()?, normalize_tombstone(&t))))
+        .collect();
     let mut out = AccountState {
         tombstones,
         ..AccountState::default()
     };
-    for (k, v, rev, ts, writer) in decrypted {
+    for (raw_key, raw_value, rev, ts, writer) in decrypted {
+        let Ok((k, v)) = canonicalize_account_write(&raw_key, &raw_value, ts) else {
+            continue;
+        };
         out.raw.insert(
             k.clone(),
             json!({
@@ -1403,9 +1415,10 @@ impl AccountSync {
         value: Value,
         expected_gen: Option<u64>,
     ) -> Result<AccountPutResult, String> {
-        let written = self.write(logical_key, Some(&value), expected_gen).await?;
+        let (key, value) = canonicalize_account_write(logical_key, &value, now_ms())?;
+        let written = self.write(&key, Some(&value), expected_gen).await?;
         Ok(AccountPutResult {
-            key: logical_key.to_owned(),
+            key,
             slot_key: written.slot_key,
             rev: written.rev,
             ts: written.ts,
@@ -1414,9 +1427,10 @@ impl AccountSync {
 
     /// Encrypts and appends a deletion tombstone `set` op (`d: true`, `rev = cur + 1`).
     pub async fn del(&self, logical_key: &str) -> Result<AccountDeleteResult, String> {
-        let written = self.write(logical_key, None, None).await?;
+        let key = canonicalize_account_key(logical_key)?;
+        let written = self.write(&key, None, None).await?;
         Ok(AccountDeleteResult {
-            key: logical_key.to_owned(),
+            key,
             slot_key: written.slot_key,
             rev: written.rev,
             ts: written.ts,
@@ -1834,20 +1848,21 @@ mod tests {
 
     #[test]
     fn group_account_records_separates_meta_sources() {
+        let (aaa, bbb, ccc) = ("aa".repeat(32), "bb".repeat(32), "cc".repeat(32));
         let mut tombstones = Map::new();
-        tombstones.insert("source:ccc".to_owned(), json!({ "rev": 1, "ts": 200 }));
+        tombstones.insert(format!("source:{ccc}"), json!({ "rev": 1, "ts": 200 }));
         let state = group_account_records(
             vec![
                 (
-                    "source:aaa".to_owned(),
-                    json!({ "key": "aaa", "alias": "Movies" }),
+                    format!("source:{aaa}"),
+                    json!({ "key": aaa, "alias": "Movies" }),
                     1,
                     100,
                     "w1".to_owned(),
                 ),
                 (
-                    "meta:bbb".to_owned(),
-                    json!({ "key": "bbb", "title": "Meta" }),
+                    format!("meta:{bbb}"),
+                    json!({ "key": bbb, "title": "Meta" }),
                     2,
                     101,
                     "w1".to_owned(),
@@ -1863,12 +1878,63 @@ mod tests {
             tombstones,
         );
         assert_eq!(state.sources.len(), 1);
-        assert_eq!(state.sources[0]["key"], "aaa");
+        assert_eq!(state.sources[0]["key"], aaa.as_str());
         assert_eq!(state.meta_sources.len(), 1);
-        assert_eq!(state.meta_sources[0]["key"], "bbb");
-        assert_eq!(state.watch_history["tt1"]["posMs"], 5000);
-        assert!(state.raw.contains_key("meta:bbb"));
-        assert_eq!(state.tombstones["source:ccc"]["ts"], 200);
+        assert_eq!(state.meta_sources[0]["key"], bbb.as_str());
+        assert_eq!(state.watch_history["tt1"]["positionMs"], 5000);
+        assert!(state.raw.contains_key(&format!("meta:{bbb}")));
+        assert_eq!(state.tombstones[&format!("source:{ccc}")]["ts"], 200);
+    }
+
+    /// `fixtures/account-canon-vectors.json` is the app's `spec/account-canon-vectors.json`: a read
+    /// lands every record in the slot and shape the app gives it and skips what a write refuses.
+    #[test]
+    fn group_account_records_matches_the_shared_canon_vectors() {
+        let vectors: Value =
+            serde_json::from_str(include_str!("../../fixtures/account-canon-vectors.json"))
+                .expect("vectors");
+        let list = |name: &str| vectors[name].as_array().cloned().unwrap_or_default();
+        for case in list("writes") {
+            let key = case["key"].as_str().unwrap_or_default();
+            let now = case["now"].as_u64().unwrap_or_default();
+            let item = (
+                key.to_owned(),
+                case["value"].clone(),
+                1,
+                now,
+                "w".to_owned(),
+            );
+            let state = group_account_records(vec![item], Map::new());
+            let mut want = Map::new();
+            if case.get("error").is_none() {
+                let out_key = case["out"]["key"].as_str().unwrap_or_default();
+                let record =
+                    json!({ "value": case["out"]["value"], "rev": 1, "ts": now, "writer": "w" });
+                want.insert(out_key.to_owned(), record);
+            }
+            assert_eq!(state.raw, want, "{key}");
+        }
+        for case in list("keys").iter().filter(|c| c.get("error").is_some()) {
+            let key = case["input"].as_str().unwrap_or_default();
+            let state = group_account_records(
+                vec![(key.to_owned(), json!({}), 1, 1, "w".to_owned())],
+                Map::new(),
+            );
+            assert!(state.raw.is_empty(), "{key:?}");
+        }
+        for case in list("tombstones") {
+            let key = case["input"].as_str().unwrap_or_default();
+            let mut tombstones = Map::new();
+            tombstones.insert(key.to_owned(), case["tombstone"].clone());
+            let state = group_account_records(Vec::new(), tombstones);
+            let mut want = Map::new();
+            if let Some(out) = case["out"].as_object() {
+                let canonical = out["key"].as_str().unwrap_or_default();
+                let record = json!({ "rev": out["rev"], "ts": out["ts"], "writer": out["writer"] });
+                want.insert(canonical.to_owned(), record);
+            }
+            assert_eq!(state.tombstones, want, "{key}");
+        }
     }
 
     #[test]

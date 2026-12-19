@@ -104,6 +104,9 @@ struct Inner {
     cast_host: Arc<Mutex<Option<String>>>,
     /// `state.extraStatus`'s LAN endpoint and private-routing flag, refreshed on each open.
     extra: Arc<Mutex<Value>>,
+    /// `autoMirror.status()`: `{ key, state: "ok" | "paused" | "lost", error }` once an auto-mirror
+    /// run has looked at the relay's own metadata channel, else null.
+    meta_channel: Arc<Mutex<Value>>,
     /// `privateGuard`: the forwarder for other peers' private routing, with the settings it runs.
     guard: Arc<Mutex<Option<(String, PrivateGuard)>>>,
     p2p_only_metadata: Arc<AtomicBool>,
@@ -152,6 +155,7 @@ impl Relay {
         fallback_status["tracker"] = json!(channel);
         let tls = read_tls(&env, &storage);
         let extra = Arc::new(Mutex::new(json!({ "lan": null, "privateRouting": false })));
+        let meta_channel = Arc::new(Mutex::new(Value::Null));
         let guard: Arc<Mutex<Option<(String, PrivateGuard)>>> = Arc::new(Mutex::new(None));
         let cast_host: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
 
@@ -275,7 +279,8 @@ impl Relay {
                     .filter(|t| !t.is_empty()),
                 fallback_status: Some(fallback_status),
                 extra_status: Some({
-                    let (extra, guard) = (extra.clone(), guard.clone());
+                    let (extra, guard, meta_channel) =
+                        (extra.clone(), guard.clone(), meta_channel.clone());
                     Arc::new(move || {
                         let mut status = extra.lock().unwrap_or_else(|e| e.into_inner()).clone();
                         status["privateGuard"] = guard
@@ -283,6 +288,10 @@ impl Relay {
                             .unwrap_or_else(|e| e.into_inner())
                             .as_ref()
                             .map_or(Value::Null, |(_, guard)| guard_status(guard));
+                        status["metaChannel"] = meta_channel
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone();
                         status
                     })
                 }),
@@ -371,11 +380,23 @@ impl Relay {
                         let storage = storage.clone();
                         let settings = settings.clone();
                         Box::pin(async move {
-                            if let Some(saved) =
+                            // Unfollowing the relay's own channel pauses its mirroring and following
+                            // it again resumes it; the saved key is never forgotten.
+                            if let Some(mut saved) =
                                 crate::node::meta_helpers::load_meta_channel(&storage)
-                                && !list.iter().any(|s| s.key == saved.key)
                             {
-                                let _ = std::fs::remove_file(storage.join("meta-channel.json"));
+                                let followed = list.iter().any(|s| s.key == saved.key);
+                                if followed == saved.paused {
+                                    saved.paused = !followed;
+                                    if let Err(error) = crate::node::meta_helpers::save_meta_channel(
+                                        &storage, &saved,
+                                    ) {
+                                        log(
+                                            "meta-channel pause update failed",
+                                            json!({ "error": error }),
+                                        );
+                                    }
+                                }
                             }
                             let keys: Vec<String> = list.into_iter().map(|s| s.key).collect();
                             let _ = settings
@@ -430,6 +451,7 @@ impl Relay {
                 cast: Arc::new(Mutex::new(None)),
                 cast_host: cast_host.clone(),
                 extra: extra.clone(),
+                meta_channel: meta_channel.clone(),
                 guard: guard.clone(),
                 p2p_only_metadata: p2p_only_metadata.clone(),
                 external,
@@ -762,7 +784,9 @@ impl Relay {
             "privateRouting": node.private_routing(),
         });
         self.0.api.set_node(node.clone());
-        if let Some(saved_local) = crate::node::meta_helpers::load_meta_channel(&self.0.storage) {
+        if let Some(saved_local) = crate::node::meta_helpers::load_meta_channel(&self.0.storage)
+            && !saved_local.paused
+        {
             let _ = node.meta().add_source(&saved_local.key, None).await;
         }
         let sources = node.list_sources().await;
@@ -1675,25 +1699,52 @@ async fn run_auto_mirror_metadata(
     allow_private: bool,
 ) -> Result<(), String> {
     let meta = node.meta().clone();
-    let mut meta_key = crate::node::meta_helpers::load_meta_channel(&relay.0.storage)
-        .map(|saved| saved.key)
-        .unwrap_or_default();
-    let mut writable = false;
-    if !meta_key.is_empty()
-        && let Ok(src) = meta.add_source(&meta_key, None).await
-    {
-        writable = src.writable;
-    }
-    if !writable {
-        let ch = meta.create_channel(Some("Local Relay")).await?;
-        meta_key = ch.key.clone();
-        let persisted = crate::node::meta_helpers::PersistedMetaChannel {
-            key: ch.key,
-            alias: ch.alias,
-            writer_key: ch.writer_key,
-        };
-        crate::node::meta_helpers::save_meta_channel(&relay.0.storage, &persisted)?;
-    }
+    // A channel is founded only on first setup, when none is saved; the operator asks for a new one
+    // by deleting the saved record. A saved channel that is lost (its corestore gone) or paused is
+    // reported in `status.metaChannel`, never replaced: subscribers follow its key.
+    let set_status = |key: &str, state: &str, error: &str| {
+        *relay
+            .0
+            .meta_channel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) =
+            json!({ "key": key, "state": state, "error": error });
+    };
+    let meta_key = match crate::node::meta_helpers::load_meta_channel(&relay.0.storage) {
+        Some(saved) if saved.paused => {
+            set_status(&saved.key, "paused", "");
+            return Ok(());
+        }
+        Some(saved) => {
+            let reason = match meta.add_source(&saved.key, None).await {
+                Ok(src) if src.writable => None,
+                Ok(_) => Some("it opened read-only".to_owned()),
+                Err(error) => Some(error.to_string()),
+            };
+            if let Some(reason) = reason {
+                let error = lost_meta_channel_error(&relay.0.storage, &saved.key, &reason);
+                set_status(&saved.key, "lost", &error);
+                log(
+                    "meta-channel lost",
+                    json!({ "key": saved.key, "error": error }),
+                );
+                return Ok(());
+            }
+            saved.key
+        }
+        None => {
+            let ch = meta.create_channel(Some("Local Relay")).await?;
+            let persisted = crate::node::meta_helpers::PersistedMetaChannel {
+                key: ch.key,
+                alias: ch.alias,
+                writer_key: ch.writer_key,
+                paused: false,
+            };
+            crate::node::meta_helpers::save_meta_channel(&relay.0.storage, &persisted)?;
+            persisted.key
+        }
+    };
+    set_status(&meta_key, "ok", "");
     if relay.running().is_err()
         || !relay
             .0
@@ -1725,6 +1776,19 @@ async fn run_auto_mirror_metadata(
         let _ = mirror.rebuild_snapshot(Vec::new(), 0).await?;
     }
     Ok(())
+}
+
+/// `lostMetaChannelError`: why the saved own metadata channel cannot be used, and what the operator
+/// can do about it.
+fn lost_meta_channel_error(storage: &Path, key: &str, reason: &str) -> String {
+    let file = storage.join("meta-channel.json");
+    let file = file.display();
+    format!(
+        "The relay's metadata channel {key} is saved in {file} but is not writable here ({reason}). \
+         Its signing key lives only in this relay's corestore, so subscribers still follow it. Restore the corestore \
+         from a backup to keep it, or delete {file} to found a new channel (subscribers must then follow \
+         the new key). Mirroring is stopped until then."
+    )
 }
 
 /// Runs one lifecycle step on its own task and waits for it there. `bin/relay.js` gets this from
