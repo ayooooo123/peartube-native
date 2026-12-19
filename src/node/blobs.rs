@@ -2359,7 +2359,9 @@ where
                         continue;
                     }
                 };
-                if *counter.owner.borrow() != generation {
+                // Finish any in-flight ledger write before eviction revokes ownership.
+                let current = counter.owner.borrow();
+                if *current != generation {
                     break;
                 }
                 match event {
@@ -2380,6 +2382,7 @@ where
                             listener.byte_length(),
                             counter.blocks(),
                         );
+                        drop(current);
                         blobs.touch_cached(Some(key));
                         blobs.meter(key, byte_length, from);
                         blobs.grew(byte_length);
@@ -2706,25 +2709,26 @@ where
                 if self.is_warming(key) {
                     continue;
                 }
-                self.record_cached(
-                    *key,
-                    entry.session.length(),
-                    entry.session.byte_length(),
-                    self.local_blocks(key),
-                );
-                victims.push(*key);
+                victims.push((*key, entry.generation));
             }
         }
-        for key in victims {
-            self.close_open_core(&key);
+        for (key, generation) in victims {
+            self.close_core(&key, Some(generation));
         }
     }
 
     /// Takes a core out of the open-core map and closes its session. Its counter's listener stops
     /// now, unless a newer opening already owns the counter.
     fn close_open_core(&self, key: &[u8; 32]) {
+        self.close_core(key, None);
+    }
+
+    fn close_core(&self, key: &[u8; 32], eviction: Option<u64>) {
         let closed = {
             let mut cores = lock(&self.inner.cores);
+            if eviction.is_some() && cores.map.get(key).map(|e| e.generation) != eviction {
+                return;
+            }
             let closed = cores.map.remove(key);
             if let Some(entry) = &closed
                 && let Some(counter) = lock(&self.inner.block_counts).get(key)
@@ -2732,6 +2736,24 @@ where
                 counter
                     .owner
                     .send_if_modified(|g| std::mem::replace(g, 0) == entry.generation);
+            }
+            // Download events may still be queued. Replace the estimate with committed
+            // blocks, never add them to the listener count. Clear paths discard the data.
+            if eviction.is_some()
+                && let Some(entry) = &closed
+            {
+                let session = &entry.session;
+                session.close();
+                let length = session.length();
+                let blocks = session.count_local(0, length);
+                self.record_cached_with(
+                    *key,
+                    length,
+                    session.byte_length(),
+                    blocks,
+                    Some(HashMap::new()),
+                );
+                return;
             }
             closed
         };
@@ -3143,6 +3165,14 @@ where
                 continue;
             }
             self.ensure_block_counter(&session).await;
+            let cores = lock(&self.inner.cores);
+            if !cores
+                .map
+                .get(&key)
+                .is_some_and(|e| Arc::ptr_eq(&e.session, &session))
+            {
+                continue;
+            }
             let blocks = self.local_blocks(&key);
             self.record_cached(key, session.length(), session.byte_length(), blocks);
             if blocks > 0 {

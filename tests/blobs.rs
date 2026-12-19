@@ -2209,6 +2209,42 @@ async fn concurrent_reopens_share_one_session_that_eviction_closes() {
     }
 }
 
+#[test]
+fn eviction_counts_committed_downloads_before_the_listener_runs() {
+    let runtime = || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    };
+    let listener = runtime();
+    let io = runtime();
+    let _context = io.enter();
+    let h = io.block_on(harness([0x91; 32], [0x92; 32], 1));
+    let (_dir, _store, writer) = io.block_on(film_writer(4));
+    let key = *writer.key();
+    // Start the underlying core's I/O tasks independently of the accounting task.
+    let peer = io.block_on(h.store.get(StoreGetOptions::key(key))).unwrap();
+    let viewer = listener.block_on(h.blobs.blob_core(&key)).unwrap();
+    // Only the I/O runtime runs. The viewer's listener cannot drain its queued Download.
+    io.block_on(async {
+        fetch(&writer, &peer, &[0]).await;
+        peer.close();
+        assert_eq!(viewer.count_local(0, 4), 1);
+        assert_eq!(h.blobs.local_blocks(&key), 0);
+        for n in 0..24u8 {
+            h.blobs.blob_core(&[n; 32]).await.unwrap();
+        }
+        assert!(viewer.is_closed());
+        assert_eq!(h.blobs.cached_total_bytes().await, 4096, "closed ledger");
+        h.blobs.blob_core(&key).await.unwrap();
+    });
+    listener.block_on(async {
+        tokio::task::yield_now().await;
+        assert_eq!(h.blobs.cached_total_bytes().await, 4096, "counted once");
+    });
+}
+
 #[tokio::test]
 async fn a_stale_status_snapshot_does_not_stop_the_count() {
     let h = harness([0x89; 32], [0x8a; 32], 1).await;

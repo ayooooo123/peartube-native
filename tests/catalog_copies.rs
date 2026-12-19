@@ -165,12 +165,18 @@ async fn a_failed_over_film_owns_the_bytes_of_both_copies() {
         ([0xbb; 32], 1_000_000),
         ([0xdd; 32], 3_000_000),
     ])));
+    let mut alias = film(FIRST_COPY);
+    alias["id"] = json!("imdb:tt0133094");
+    let mut other = film(FIRST_COPY);
+    other["id"] = json!("imdb:tt0133095");
+    other["blob"]["blockOffset"] = json!(62);
     let cache = json!({
         "version": 1,
         "channels": {
             FOLLOWED: {
                 "syncedAt": 1_700_000_000_000u64,
-                "entries": [["first", film(FIRST_COPY)], ["second", film(SECOND_COPY)]],
+                "entries": [["first", film(FIRST_COPY)], ["second", film(SECOND_COPY)],
+                            ["alias", alias], ["other", other]],
                 "discovered": []
             }
         }
@@ -207,8 +213,17 @@ async fn a_failed_over_film_owns_the_bytes_of_both_copies() {
     let results = tokio::time::timeout(TIMEOUT, catalog.search(None, SearchOptions::default()))
         .await
         .expect("catalog search timeout");
-    assert_eq!(results.len(), 1, "one film, listed once: {results:?}");
-    let entry = &results[0];
+    assert_eq!(results.len(), 3, "three titles, one with failover");
+    let listed: u64 = results
+        .iter()
+        .map(|r| r.listed_bytes.unwrap_or(r.cached_bytes + r.copy_bytes))
+        .sum();
+    assert_eq!(
+        listed, 5_000_000,
+        "two distinct ranges plus the second copy"
+    );
+    assert!(results.iter().all(|r| r.cached_bytes > 0));
+    let entry = results.iter().find(|r| r.id == "imdb:tt0133093").unwrap();
     assert_eq!(
         (entry.cached_bytes, entry.copy_bytes),
         (3_000_000, 1_000_000),

@@ -180,6 +180,9 @@ pub struct Entry {
     /// core) that the listing folds into this entry: after a failover the node holds both.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub copy_bytes: u64,
+    /// Contribution to library storage when another title already counts a shared range.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listed_bytes: Option<u64>,
     #[serde(rename = "private")]
     pub private_entry: bool,
     pub epoch: u64,
