@@ -21,8 +21,9 @@ use sha2::{Digest, Sha256};
 use url::Url;
 
 use super::staging::save_jobs::{
-    Counted, JOBS_KEPT, JOBS_MOST, Job, JobRecord, NoteKey, PlaceFile, SavedFile, fail_save,
-    finish_save, place_files, remove_scratch, skipped_note,
+    Cancel, Counted, JOBS_KEPT, JOBS_MOST, Job, JobRecord, JobStore, NOT_STARTED, NoteKey,
+    PlaceFile, Resumed, SavedFile, fail_save, finish_save, place_files, remove_scratch,
+    resume_saves, skipped_note,
 };
 use super::staging::{Cancelled, Place, PlaceAndScan, Scan, safe_segment, split_ext};
 use super::youtube::{Backend, Fetch, Picture, ProgressFn, YoutubeError};
@@ -384,6 +385,8 @@ struct Inner {
     onchange: Option<Arc<dyn Fn() + Send + Sync>>,
     random: Arc<dyn RandomSource>,
     now_ms: Arc<dyn Fn() -> u64 + Send + Sync>,
+    /// `<storage>/soundcloud-jobs.json`.
+    store: JobStore,
     state: Mutex<State>,
 }
 
@@ -406,6 +409,7 @@ impl Provider {
                 .to_string_lossy()
                 .into_owned()
         });
+        let (store, jobs) = JobStore::open(&options.storage, NAME, (options.now_ms)());
         let provider = Self(Arc::new(Inner {
             storage: options.storage,
             staging_root,
@@ -418,8 +422,9 @@ impl Provider {
             onchange: options.onchange,
             random: options.random,
             now_ms: options.now_ms,
+            store,
             state: Mutex::new(State {
-                jobs: Vec::new(),
+                jobs,
                 closed: false,
                 chain: futures_util::future::ready(()).boxed().shared(),
                 client_id: None,
@@ -445,7 +450,14 @@ impl Provider {
         (self.0.now_ms)()
     }
 
-    fn changed(&self) {
+    /// A job changed: the list on disk follows, then `onchange`.
+    fn changed(&self) -> bool {
+        let saved = self.0.store.save(|| self.state().jobs.clone(), self.now());
+        self.notify();
+        saved
+    }
+
+    fn notify(&self) {
         if let Some(onchange) = &self.0.onchange {
             onchange();
         }
@@ -622,12 +634,12 @@ impl Provider {
         Ok(json!({ "candidates": shown, "cap": SOUNDCLOUD_SEARCH_CAP, "truncated": truncated }))
     }
 
-    fn trim_jobs(state: &mut State) {
-        if state.jobs.len() <= JOBS_MOST {
+    fn trim_jobs(jobs: &mut Vec<Arc<Job>>) {
+        if jobs.len() <= JOBS_MOST {
             return;
         }
-        let mut left = state.jobs.len();
-        state.jobs.retain(|job| {
+        let mut left = jobs.len();
+        jobs.retain(|job| {
             let over = left > JOBS_KEPT && matches!(job.status(), "done" | "failed" | "cancelled");
             if over {
                 left -= 1;
@@ -640,6 +652,43 @@ impl Provider {
         &self,
         payload: &Value,
         place_and_scan: Option<PlaceAndScan>,
+    ) -> Result<Value, YoutubeError> {
+        self.start(payload, place_and_scan, None).await
+    }
+
+    fn job(&self, job_id: &str) -> Option<Arc<Job>> {
+        self.state().jobs.iter().find(|j| j.id == job_id).cloned()
+    }
+
+    /// Runs again the saves that the last close interrupted ([`resume_saves`]).
+    pub fn resume_persisted(&self, place_and_scan: Option<PlaceAndScan>) {
+        let (provider, finder, changed) = (self.clone(), self.clone(), self.clone());
+        resume_saves(
+            self.0.store.take_restored(),
+            move |id| finder.job(id),
+            move |request, resumed| {
+                let (provider, host) = (provider.clone(), place_and_scan.clone());
+                async move {
+                    provider
+                        .start(&request, host, Some(resumed))
+                        .await
+                        .map(drop)
+                        .map_err(|error| error.message)
+                }
+                .boxed()
+            },
+            move || {
+                changed.changed();
+            },
+        );
+    }
+
+    /// `mirror`; `resumed`: a job that a restart runs again.
+    async fn start(
+        &self,
+        payload: &Value,
+        place_and_scan: Option<PlaceAndScan>,
+        resumed: Option<Resumed>,
     ) -> Result<Value, YoutubeError> {
         let backend = self.backend()?;
         let named = |value: Option<&Value>, fallback: &str| {
@@ -741,8 +790,12 @@ impl Provider {
             tracks,
         };
         let now = self.now();
+        let (id, created) = match resumed {
+            Some(resumed) => (resumed.id, resumed.created),
+            None => (self.0.random.uuid_v4(), now),
+        };
         let job = Arc::new(Job {
-            id: self.0.random.uuid_v4(),
+            id,
             plugin: NAME,
             controller: Controller::new(),
             record: Mutex::new(JobRecord {
@@ -751,7 +804,7 @@ impl Provider {
                 audio: None,
                 status: "queued",
                 phase: "queued",
-                created: now,
+                created,
                 file: file_of(&plan.tracks[0], ".mp3"),
                 file_index: 1,
                 file_count: plan.tracks.len(),
@@ -768,15 +821,28 @@ impl Provider {
         });
         let (turn_over, over) = tokio::sync::oneshot::channel::<()>();
         let before = {
+            // The job is added only once the list that has it is written.
+            let mut held = self.0.store.hold();
+            let mut jobs = self.state().jobs.clone();
+            Self::trim_jobs(&mut jobs);
+            // A job that a restart runs again takes the place of its queued one.
+            match jobs.iter_mut().find(|other| other.id == job.id) {
+                Some(queued) => *queued = job.clone(),
+                None => jobs.push(job.clone()),
+            }
+            let asked = held.keep(&job.id, payload);
+            if !held.write(&jobs, now) {
+                held.forget(&job.id, asked);
+                return Err(Self::err(503, NOT_STARTED));
+            }
             let mut state = self.state();
-            Self::trim_jobs(&mut state);
-            state.jobs.push(job.clone());
+            state.jobs = jobs;
             let this = async move {
                 let _ = over.await;
             };
             std::mem::replace(&mut state.chain, this.boxed().shared())
         };
-        self.changed();
+        self.notify();
         let save = tokio::spawn({
             let (provider, job) = (self.clone(), job.clone());
             async move {
@@ -991,12 +1057,17 @@ impl Provider {
                 .collect();
             let folder_name = folder_name.clone();
             move || {
-                let mut names = placed.lock().expect("placed names");
-                place_files(&final_dir, &folder_name, Some(&pin), &files, &mut names)?;
-                drop(names);
-                job.record().phase = "importing";
+                // Saved before the first file moves: a restart never runs a job again that may
+                // have placed files.
+                // A failed write fails the job here, before any move.
+                provider.0.store.before_placing(
+                    &job,
+                    || provider.state().jobs.clone(),
+                    provider.now(),
+                )?;
                 provider.changed();
-                Ok(())
+                let mut names = placed.lock().expect("placed names");
+                place_files(&final_dir, &folder_name, Some(&pin), &files, &mut names)
             }
         });
         {
@@ -1035,7 +1106,7 @@ impl Provider {
             noun: "tracks",
             saved: "tracks",
         };
-        let changed: Arc<dyn Fn() + Send + Sync> = Arc::new({
+        let changed: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new({
             let provider = self.clone();
             move || provider.changed()
         });
@@ -1070,32 +1141,32 @@ impl Provider {
         Some(Value::Object(job.view(now)))
     }
 
-    pub fn cancel_job(&self, job_id: &str) -> Option<Value> {
+    /// A Cancel or a removal that the list cannot record fails (503) and the job stays as it was.
+    pub fn cancel_job(&self, job_id: &str) -> Result<Option<Value>, YoutubeError> {
         let now = self.now();
-        let job = self.state().jobs.iter().find(|j| j.id == job_id).cloned()?;
-        let cancellable = {
-            let record = job.record();
-            matches!(record.status, "queued" | "transferring")
-                || (record.status == "announcing" && record.phase == "waiting")
+        let cancel = self
+            .0
+            .store
+            .cancel(
+                job_id,
+                || self.state().jobs.clone(),
+                || self.state().jobs.retain(|other| other.id != job_id),
+                now,
+            )
+            .map_err(|message| Self::err(503, message))?;
+        let Some((job, cancel)) = cancel else {
+            return Ok(None);
         };
-        if cancellable {
-            job.controller.abort();
-            {
-                let mut record = job.record();
-                record.status = "cancelled";
-                record.phase = "cancelled";
+        let mut view = job.view(now);
+        match cancel {
+            Cancel::Cancelled => self.notify(),
+            Cancel::Removed => {
+                self.notify();
+                view.insert("status".into(), json!("removed"));
             }
-            self.changed();
-            return Some(Value::Object(job.view(now)));
+            Cancel::Left => {}
         }
-        if job.status() != "announcing" {
-            self.state().jobs.retain(|other| other.id != job_id);
-            self.changed();
-            let mut view = job.view(now);
-            view.insert("status".into(), json!("removed"));
-            return Some(Value::Object(view));
-        }
-        Some(Value::Object(job.view(now)))
+        Ok(Some(Value::Object(view)))
     }
 
     pub fn info(&self) -> Value {
@@ -1217,6 +1288,11 @@ impl Provider {
     }
 
     pub async fn stop(&self) {
+        // The list on disk keeps each job as it is before the close ends it, so the next start
+        // runs it again.
+        self.0
+            .store
+            .freeze(|| self.state().jobs.clone(), self.now());
         let (jobs, chain) = {
             let mut state = self.state();
             state.closed = true;

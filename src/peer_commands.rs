@@ -278,12 +278,14 @@ impl PeerCommands {
                     .as_ref()
                     .map(|a| a.list())
                     .unwrap_or_else(|| json!([]));
-                let provider_jobs = opts
-                    .mirror
-                    .as_ref()
-                    .map(|m| Value::Array(m.provider_jobs()))
-                    .unwrap_or_else(|| json!([]));
-                Ok(json!({ "jobs": jobs, "providerJobs": provider_jobs }))
+                let provider_jobs = opts.mirror.as_ref().and_then(|m| m.provider_jobs());
+                // `complete`: as `GET /v1/jobs`.
+                let complete = provider_jobs.is_some();
+                Ok(json!({
+                    "jobs": jobs,
+                    "providerJobs": provider_jobs.unwrap_or_default(),
+                    "complete": complete,
+                }))
             }
             "jobs.get" => {
                 let id = str_field(&params, "id");
@@ -309,7 +311,10 @@ impl PeerCommands {
                     }
                 }
                 if let Some(mirror) = opts.mirror.as_ref()
-                    && mirror.cancel_provider_job(id).is_some()
+                    && mirror
+                        .cancel_provider_job(id)
+                        .map_err(|error| error.message().to_owned())?
+                        .is_some()
                 {
                     return Ok(json!({ "removed": true, "id": id }));
                 }

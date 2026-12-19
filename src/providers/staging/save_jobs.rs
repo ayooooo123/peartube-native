@@ -1,15 +1,18 @@
 //! The save jobs of the YouTube, SoundCloud, and Rumble providers (`src/providers/save-jobs.js`):
-//! one job as `/v1/jobs` lists it, the move of the saved files into the import folder, and the
-//! result of their import.
+//! one job as `/v1/jobs` lists it, the list kept in `<storage>/<name>-jobs.json` across restarts,
+//! the move of the saved files into the import folder, and the result of their import.
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use futures_util::future::BoxFuture;
 use serde_json::{Map, Value, json};
 
 use super::{ALBUM_PIN, PlaceError, Scan, free_paths, note_mirrored, pinned_release, placed_here};
 use crate::app_settings::{js_string, js_truthy};
+use crate::external::store::{load_json_state, write_json_state};
 use crate::identify::Controller;
 use crate::protocol::truncate_utf16;
 
@@ -23,6 +26,23 @@ pub(crate) const JOBS_KEPT: usize = 32;
 const NOT_REACHED: &str = "The import did not add this file. The next import adds it.";
 /// What a file whose late library write failed shows.
 const WRITE_FAILED: &str = "Adding to the library failed.";
+/// A finished job stays in the list across restarts for this long.
+const FINISHED_JOB_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+/// What a save shows that was placing or importing its files when the engine closed.
+const CLOSED_WHILE_IMPORTING: &str = "The app closed while this album was being added to the library. The next import adds the files it placed.";
+/// A save whose job list could not be written before its first file moved.
+const LIST_NOT_SAVED: &str = "The job list could not be saved, so no file was moved.";
+/// A request whose change the job list could not record: it does not hold.
+pub(crate) const NOT_STARTED: &str =
+    "The job list could not be saved, so the save was not started. Try again.";
+const NOT_CANCELLED: &str =
+    "The job list could not be saved, so the job was not cancelled. Try again.";
+const NOT_REMOVED: &str = "The job list could not be saved, so the job was not removed. Try again.";
+/// A save that placed its files while the list on disk still has it importing.
+const PLACED_UNSAVED: &str = "The files were placed, but the job list could not be saved. The next import adds any file this save did not.";
+/// The end of a failed save's error when the list on disk still has it runnable.
+const RUNS_AGAIN: &str =
+    "The job list could not record this, so the next start runs the save again.";
 
 /// One save, as `/v1/jobs` lists it.
 pub(crate) struct Job {
@@ -306,7 +326,7 @@ pub(crate) fn finish_save(
     got: &[SavedFile],
     done_bytes: u64,
     counted: Counted,
-    changed: Arc<dyn Fn() + Send + Sync>,
+    changed: Arc<dyn Fn() -> bool + Send + Sync>,
 ) -> Result<Value, PlaceError> {
     let rel_of = |name: &str| format!("{folder_name}/{name}");
     let mine = |row: &&Value| placed_here(row, placed, folder_name);
@@ -449,7 +469,16 @@ pub(crate) fn finish_save(
             });
         }
     }
-    changed();
+    // A done save that the list could not record fails, as the next start would show it.
+    if !changed() {
+        let record = job.record();
+        if record.status == "failed" {
+            return Err(PlaceError {
+                message: record.error.clone().unwrap_or_default(),
+                status: Some(503),
+            });
+        }
+    }
     Ok(result)
 }
 
@@ -468,6 +497,561 @@ pub(crate) fn fail_save(record: &mut JobRecord, message: &str, cancelled: bool) 
         .error
         .clone()
         .unwrap_or_else(|| "Cancelled".to_owned())
+}
+
+/// A save that a restart runs again (`resumed`): it replaces the queued job of the same id and
+/// keeps when that job was first asked for.
+pub(crate) struct Resumed {
+    pub id: String,
+    pub created: u64,
+}
+
+/// Starts each save that a restart brought back queued (`resume`): `start(request, resumed)` is
+/// the provider's `mirror`, which replaces the queued job with a running one under the same id. A
+/// job the provider can no longer run (the source is unavailable now, or the request is refused)
+/// ends failed, with the reason. `job` finds a job of the provider by id.
+pub(crate) fn resume_saves(
+    restored: Vec<(String, Value)>,
+    job: impl Fn(&str) -> Option<Arc<Job>> + Send + 'static,
+    start: impl Fn(Value, Resumed) -> BoxFuture<'static, Result<(), String>> + Send + 'static,
+    changed: impl Fn() + Send + 'static,
+) {
+    if restored.is_empty() {
+        return;
+    }
+    // One after another, so the saves queue in the order they were asked for.
+    tokio::spawn(async move {
+        for (id, request) in restored {
+            let Some(queued) = job(&id) else {
+                continue;
+            };
+            if queued.status() != "queued" || queued.controller.is_aborted() {
+                continue;
+            }
+            let created = queued.record().created;
+            let resumed = Resumed {
+                id: id.clone(),
+                created,
+            };
+            if let Err(message) = start(request, resumed).await
+                && job(&id).is_some_and(|current| Arc::ptr_eq(&current, &queued))
+                && queued.status() == "queued"
+            {
+                fail_save(
+                    &mut queued.record(),
+                    &format!("Could not start again after the app restarted: {message}"),
+                    false,
+                );
+                changed();
+            }
+        }
+    });
+}
+
+/// Whether a save has placed nothing yet: it waits, downloads, or waits for another import
+/// (`cancellable`).
+fn cancellable(status: &str, phase: &str) -> bool {
+    matches!(status, "queued" | "transferring") || (status == "announcing" && phase == "waiting")
+}
+
+/// A status or a phase that a saved list holds, as the provider's own word.
+fn known_word(text: &str) -> Option<&'static str> {
+    [
+        "queued",
+        "transferring",
+        "announcing",
+        "done",
+        "failed",
+        "cancelled",
+        "downloading",
+        "waiting",
+        "importing",
+    ]
+    .into_iter()
+    .find(|word| *word == text)
+}
+
+/// The save jobs' list on disk (`createSaveJobs({ storage, name })`): `<storage>/<name>-jobs.json`,
+/// written when a job's state changes (not on byte progress), so an engine restart lists the jobs at
+/// once. A job that had placed nothing (queued, downloading, or waiting for another import; its
+/// downloads were in a scratch folder that the restart removes) comes back queued and starts again
+/// from the request it was made with ([`JobStore::take_restored`]). A job that was placing or
+/// importing its files is not run again, which would place a second copy: it ends failed, with the
+/// reason. Finished jobs stay listed for [`FINISHED_JOB_TTL_MS`]; cancelled ones are not kept.
+pub(crate) struct JobStore {
+    /// `None` without a storage folder: nothing is kept.
+    file: Option<PathBuf>,
+    name: &'static str,
+    kept: Mutex<Kept>,
+}
+
+#[derive(Default)]
+struct Kept {
+    /// The request each job was made with, by job id: what a restart runs again.
+    requests: HashMap<String, Value>,
+    /// Jobs that a restart brought back queued, waiting to run again.
+    restored: Vec<String>,
+    /// The jobs' states as last written, not their byte progress.
+    written: Option<String>,
+    /// The list as it was when the engine began to close, by job id. The close ends running jobs
+    /// as cancelled; the file keeps them as they were before it, so the next start runs them again.
+    frozen: Option<HashMap<String, Value>>,
+    /// Each job's status and phase in the file, as last written or loaded: what the next start
+    /// reads.
+    disk: HashMap<String, (&'static str, &'static str)>,
+}
+
+/// An entry's status and phase, when both are words a job has.
+fn state_of(entry: &Map<String, Value>) -> Option<(&'static str, &'static str)> {
+    let status = known_word(entry.get("status")?.as_str()?)?;
+    let phase = entry
+        .get("phase")
+        .and_then(Value::as_str)
+        .and_then(known_word)
+        .unwrap_or(status);
+    Some((status, phase))
+}
+
+impl JobStore {
+    /// Opens the list of the provider `name` and answers the jobs it restores, in their order.
+    pub fn open(storage: &str, name: &'static str, now: u64) -> (Self, Vec<Arc<Job>>) {
+        let file =
+            (!storage.is_empty()).then(|| Path::new(storage).join(format!("{name}-jobs.json")));
+        let store = Self {
+            file,
+            name,
+            kept: Mutex::default(),
+        };
+        let Some(file) = &store.file else {
+            return (store, Vec::new());
+        };
+        let entries = match load_json_state(
+            file,
+            || None,
+            |bytes| match serde_json::from_slice::<Value>(bytes) {
+                Ok(Value::Object(mut list)) => match list.remove("jobs") {
+                    Some(Value::Array(entries)) => Ok(Some(entries)),
+                    _ => Err("State file failed schema validation".to_owned()),
+                },
+                Ok(_) => Err("State file failed schema validation".to_owned()),
+                Err(error) => Err(error.to_string()),
+            },
+        ) {
+            Ok(entries) => entries,
+            Err(error) => {
+                eprintln!("{name}: could not load the job list: {}", error.message());
+                return (store, Vec::new());
+            }
+        };
+        let Some(entries) = entries else {
+            return (store, Vec::new());
+        };
+        let mut jobs: Vec<Arc<Job>> = Vec::new();
+        {
+            let mut kept = store.kept();
+            for entry in entries {
+                let Value::Object(mut entry) = entry else {
+                    continue;
+                };
+                if let (Some(id), Some(state)) =
+                    (entry.get("jobId").and_then(Value::as_str), state_of(&entry))
+                    && !kept.disk.contains_key(id)
+                {
+                    kept.disk.insert(id.to_owned(), state);
+                }
+                let request = entry.remove("request").filter(Value::is_object);
+                let Some((job, restored)) = restore(&entry, name, request.is_some(), now) else {
+                    continue;
+                };
+                if jobs.iter().any(|other| other.id == job.id) {
+                    continue;
+                }
+                if restored {
+                    kept.restored.push(job.id.clone());
+                }
+                if let Some(request) = request {
+                    kept.requests.insert(job.id.clone(), request);
+                }
+                jobs.push(Arc::new(job));
+            }
+            store.write(&mut kept, &jobs, now);
+        }
+        (store, jobs)
+    }
+
+    fn kept(&self) -> MutexGuard<'_, Kept> {
+        self.kept
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Holds the list for a change that a request makes (a new job, a Cancel, a removal): no other
+    /// write runs until the holder writes the changed jobs. The change holds only once that write
+    /// works; when it fails, the holder undoes the change, so the jobs stay as the file has them.
+    pub fn hold(&self) -> HeldList<'_> {
+        HeldList {
+            store: self,
+            kept: self.kept(),
+        }
+    }
+
+    /// Writes the list after a running job changed, when a job's state changed since the last
+    /// write. `jobs` answers the provider's jobs; it is read while no other write runs, so an older
+    /// list never replaces a newer one. When the write fails (it logs why), each job that ended
+    /// shows what the next start makes of the file (`settleUnsaved`), and this answers false.
+    pub fn save(&self, jobs: impl FnOnce() -> Vec<Arc<Job>>, now: u64) -> bool {
+        if self.file.is_none() {
+            return true;
+        }
+        let mut kept = self.kept();
+        let jobs = jobs();
+        if self.write(&mut kept, &jobs, now) {
+            return true;
+        }
+        for job in &jobs {
+            settle_unsaved(job, kept.disk.get(&job.id).copied());
+        }
+        false
+    }
+
+    /// Before a job's first file moves: the job enters `importing` and the list is written. A
+    /// list that is not written would bring the job back from its last written step after a
+    /// restart and place its files a second time, so the job fails instead and nothing moves.
+    pub fn before_placing(
+        &self,
+        job: &Job,
+        jobs: impl FnOnce() -> Vec<Arc<Job>>,
+        now: u64,
+    ) -> Result<(), PlaceError> {
+        job.record().phase = "importing";
+        let mut kept = self.kept();
+        let jobs = jobs();
+        match self.write(&mut kept, &jobs, now) {
+            true => Ok(()),
+            false => Err(PlaceError {
+                message: LIST_NOT_SAVED.to_owned(),
+                status: None,
+            }),
+        }
+    }
+
+    /// At the engine's close, before it ends the running jobs: the list is written as it is now,
+    /// and from here on keeps each job as it is now, unless it ends done or failed. The next start
+    /// runs again what the close cancels.
+    pub fn freeze(&self, jobs: impl FnOnce() -> Vec<Arc<Job>>, now: u64) {
+        let mut kept = self.kept();
+        kept.restored.clear();
+        if self.file.is_none() {
+            return;
+        }
+        let jobs = jobs();
+        self.write(&mut kept, &jobs, now);
+        let frozen = jobs
+            .iter()
+            .map(|job| (job.id.clone(), entry_of(job, &kept.requests, now)))
+            .collect();
+        kept.frozen = Some(frozen);
+    }
+
+    /// The jobs that a restart brought back queued, each with its request, once: the provider runs
+    /// them again.
+    pub fn take_restored(&self) -> Vec<(String, Value)> {
+        let mut kept = self.kept();
+        let restored = std::mem::take(&mut kept.restored);
+        restored
+            .into_iter()
+            .filter_map(|id| {
+                let request = kept.requests.get(&id)?.clone();
+                Some((id, request))
+            })
+            .collect()
+    }
+
+    /// `cancelJob`: cancels a save that has placed nothing yet, removes one that is over from the
+    /// list, and leaves alone one whose own import has started. `jobs` answers the provider's jobs
+    /// and `remove` takes the job out of them. A Cancel or a removal holds only once the list is
+    /// written: when the write fails, the job stays as the file has it (and runs on), and this
+    /// answers the error the request fails with (503). `None` for a job the provider does not have.
+    pub fn cancel(
+        &self,
+        job_id: &str,
+        jobs: impl FnOnce() -> Vec<Arc<Job>>,
+        remove: impl FnOnce(),
+        now: u64,
+    ) -> Result<Option<(Arc<Job>, Cancel)>, &'static str> {
+        let mut kept = self.kept();
+        let mut jobs = jobs();
+        let Some(at) = jobs.iter().position(|job| job.id == job_id) else {
+            return Ok(None);
+        };
+        let job = jobs[at].clone();
+        let (status, phase) = {
+            let record = job.record();
+            (record.status, record.phase)
+        };
+        if cancellable(status, phase) {
+            {
+                let mut record = job.record();
+                (record.status, record.phase) = ("cancelled", "cancelled");
+            }
+            if !self.write(&mut kept, &jobs, now) {
+                let mut record = job.record();
+                if record.status == "cancelled" {
+                    (record.status, record.phase) = (status, phase);
+                }
+                return Err(NOT_CANCELLED);
+            }
+            drop(kept);
+            job.controller.abort();
+            return Ok(Some((job, Cancel::Cancelled)));
+        }
+        if status == "announcing" {
+            return Ok(Some((job, Cancel::Left)));
+        }
+        jobs.remove(at);
+        if !self.write(&mut kept, &jobs, now) {
+            return Err(NOT_REMOVED);
+        }
+        remove();
+        Ok(Some((job, Cancel::Removed)))
+    }
+
+    fn write(&self, kept: &mut Kept, jobs: &[Arc<Job>], now: u64) -> bool {
+        let Some(file) = &self.file else {
+            return true;
+        };
+        // A job ended done or failed after the close is kept as it ended.
+        let frozen_of = |job: &Job, kept: &Kept| -> Option<Value> {
+            let frozen = kept.frozen.as_ref()?.get(&job.id)?;
+            (!matches!(job.status(), "done" | "failed")).then(|| frozen.clone())
+        };
+        let mut state = String::new();
+        for job in jobs {
+            let (status, phase, note, skipped) = match frozen_of(job, kept) {
+                Some(entry) => (
+                    entry["status"].as_str().unwrap_or_default().to_owned(),
+                    entry["phase"].as_str().unwrap_or_default().to_owned(),
+                    entry["note"].as_str().map_or(0, str::len),
+                    entry["skipped"].as_array().map_or(0, Vec::len),
+                ),
+                None => {
+                    let record = job.record();
+                    (
+                        record.status.to_owned(),
+                        record.phase.to_owned(),
+                        record.note.as_deref().map_or(0, str::len),
+                        record.skipped.len(),
+                    )
+                }
+            };
+            if status != "cancelled" {
+                let _ = write!(state, "{}:{status}:{phase}:{note}:{skipped}|", job.id);
+            }
+        }
+        if kept.written.as_deref() == Some(state.as_str()) {
+            return true;
+        }
+        let list: Vec<Value> = jobs
+            .iter()
+            .map(|job| frozen_of(job, kept).unwrap_or_else(|| entry_of(job, &kept.requests, now)))
+            .filter(|entry| entry["status"] != "cancelled")
+            .collect();
+        let mut bytes = json!({ "version": 1, "jobs": list })
+            .to_string()
+            .into_bytes();
+        bytes.push(b'\n');
+        match write_json_state(file, &bytes) {
+            Ok(()) => {
+                kept.written = Some(state);
+                kept.disk = list
+                    .iter()
+                    .filter_map(|entry| {
+                        let entry = entry.as_object()?;
+                        Some((entry.get("jobId")?.as_str()?.to_owned(), state_of(entry)?))
+                    })
+                    .collect();
+                kept.requests
+                    .retain(|id, _| jobs.iter().any(|job| &job.id == id));
+                true
+            }
+            Err(error) => {
+                eprintln!(
+                    "{}: could not save the job list: {}",
+                    self.name,
+                    error.message()
+                );
+                false
+            }
+        }
+    }
+}
+
+/// What [`JobStore::cancel`] did to a job.
+pub(crate) enum Cancel {
+    /// It had placed nothing yet: it ends cancelled.
+    Cancelled,
+    /// It was over: it left the list.
+    Removed,
+    /// Its own import has started: it runs on.
+    Left,
+}
+
+/// The list held for a request's change ([`JobStore::hold`]).
+pub(crate) struct HeldList<'a> {
+    store: &'a JobStore,
+    kept: MutexGuard<'a, Kept>,
+}
+
+impl HeldList<'_> {
+    /// Keeps the request a new job was made with, without `wait`: what a restart runs again.
+    /// Answers the request it replaces, for [`HeldList::forget`].
+    pub fn keep(&mut self, job_id: &str, request: &Value) -> Option<Value> {
+        let mut request = request.clone();
+        if let Value::Object(fields) = &mut request {
+            fields.remove("wait");
+        }
+        self.kept.requests.insert(job_id.to_owned(), request)
+    }
+
+    /// Undoes [`HeldList::keep`] for a job that was not added.
+    pub fn forget(&mut self, job_id: &str, before: Option<Value>) {
+        match before {
+            Some(request) => self.kept.requests.insert(job_id.to_owned(), request),
+            None => self.kept.requests.remove(job_id),
+        };
+    }
+
+    /// Writes the changed `jobs`: whether the change holds.
+    pub fn write(&mut self, jobs: &[Arc<Job>], now: u64) -> bool {
+        self.store.write(&mut self.kept, jobs, now)
+    }
+}
+
+/// A job that ended (done or failed) while the list could not be written, against its entry in the
+/// file (`disk`): it shows what the next start makes of the file. One that was placing its files
+/// there comes back failed, so it is failed now; one that had placed nothing there runs again, and
+/// its error says so.
+fn settle_unsaved(job: &Job, disk: Option<(&'static str, &'static str)>) {
+    let Some((was, was_phase)) = disk else {
+        return;
+    };
+    let mut record = job.record();
+    if !matches!(record.status, "done" | "failed") || was == record.status {
+        return;
+    }
+    if was == "announcing" && was_phase != "waiting" {
+        if record.status == "done" {
+            (record.status, record.phase) = ("failed", "failed");
+            record.error = Some(PLACED_UNSAVED.to_owned());
+        }
+    } else if record.status == "failed"
+        && cancellable(was, was_phase)
+        && !record
+            .error
+            .as_deref()
+            .is_some_and(|error| error.ends_with(RUNS_AGAIN))
+    {
+        let error = record.error.as_deref().unwrap_or("Failed.");
+        record.error = Some(format!("{error} {RUNS_AGAIN}"));
+    }
+}
+
+/// A job as the list on disk keeps it: as `/v1/jobs` lists it, without its speed and idle time, with
+/// the request it was made with (`entryOf`).
+fn entry_of(job: &Job, requests: &HashMap<String, Value>, now: u64) -> Value {
+    let mut entry = job.view(now);
+    entry.remove("speed");
+    entry.remove("idleMs");
+    entry.insert(
+        "request".into(),
+        requests.get(&job.id).cloned().unwrap_or(Value::Null),
+    );
+    Value::Object(entry)
+}
+
+/// A job of the list on disk as the restarted engine lists it, and whether it runs again; `None`
+/// for one that is not kept: a cancelled job, a finished one past its time, or a running one that
+/// has no request to run again.
+fn restore(
+    entry: &Map<String, Value>,
+    plugin: &'static str,
+    has_request: bool,
+    now: u64,
+) -> Option<(Job, bool)> {
+    let id = entry.get("jobId")?.as_str().filter(|id| !id.is_empty())?;
+    let status = known_word(entry.get("status")?.as_str()?)?;
+    let phase = entry
+        .get("phase")
+        .and_then(Value::as_str)
+        .and_then(known_word)
+        .unwrap_or(status);
+    let text = |key: &str| entry.get(key).and_then(Value::as_str).map(str::to_owned);
+    let count = |key: &str| entry.get(key).and_then(Value::as_u64).unwrap_or(0);
+    let created = count("created");
+    let done = match (
+        entry.get("size").and_then(Value::as_u64),
+        entry.get("sha256s"),
+    ) {
+        (Some(size), Some(Value::Array(sha256s))) => Some((size, sha256s.clone())),
+        _ => None,
+    };
+    let position = |key: &str| entry.keys().position(|other| other == key);
+    let note_key = match (position("note"), position("sha256s")) {
+        (None, _) => NoteKey::Deleted,
+        (Some(note), Some(sha256s)) if note > sha256s => NoteKey::Readded,
+        _ => NoteKey::Initial,
+    };
+    let mut record = JobRecord {
+        release: text("id").unwrap_or_default(),
+        title: text("title").unwrap_or_default(),
+        audio: entry.get("audio").and_then(Value::as_bool),
+        status,
+        phase,
+        created,
+        file: text("file").unwrap_or_default(),
+        file_index: count("fileIndex") as usize,
+        file_count: count("fileCount") as usize,
+        speed: 0,
+        bytes: count("bytes"),
+        total: entry.get("total").and_then(Value::as_u64),
+        error: text("error"),
+        skipped: entry
+            .get("skipped")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default(),
+        note: text("note"),
+        note_key,
+        progress_at: now,
+        done,
+    };
+    let restored = match status {
+        "done" | "failed" => {
+            if now.saturating_sub(created) > FINISHED_JOB_TTL_MS {
+                return None;
+            }
+            false
+        }
+        "announcing" if phase != "waiting" => {
+            (record.status, record.phase) = ("failed", "failed");
+            record.error = Some(CLOSED_WHILE_IMPORTING.to_owned());
+            false
+        }
+        _ if cancellable(status, phase) && has_request => {
+            (record.status, record.phase) = ("queued", "queued");
+            record.bytes = 0;
+            record.error = None;
+            true
+        }
+        _ => return None,
+    };
+    let job = Job {
+        id: id.to_owned(),
+        plugin,
+        controller: Controller::new(),
+        record: Mutex::new(record),
+    };
+    Some((job, restored))
 }
 
 /// Removes a scratch folder of downloads (`removeScratch`). A folder that stays is removed at the

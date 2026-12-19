@@ -174,16 +174,16 @@ impl http::Mirror for PeerMirror {
         })
     }
 
-    fn provider_jobs(&self) -> Vec<Value> {
-        self.0.list_provider_jobs()
+    fn provider_jobs(&self) -> Option<Vec<Value>> {
+        Some(self.0.list_provider_jobs())
     }
 
     fn provider_job(&self, id: &str) -> Option<Value> {
         self.0.get_provider_job(id)
     }
 
-    fn cancel_provider_job(&self, id: &str) -> Option<Value> {
-        self.0.cancel_provider_job(id)
+    fn cancel_provider_job(&self, id: &str) -> Result<Option<Value>, HttpError> {
+        self.0.cancel_provider_job(id).map_err(mirror_err)
     }
 
     fn retry_provider_job(&self, id: &str) -> Option<Value> {

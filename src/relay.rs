@@ -921,8 +921,11 @@ impl Relay {
                 ..MirrorOptions::default()
             },
         ));
-        // `onstarting`: from here on a stop can close the host, also while it starts.
+        // `onstarting`: from here on a stop can close the host, also while it starts, and
+        // (`state.mirror = mirrorHost = host`) the API reaches the plugins and lists every
+        // provider's jobs, not only after the startup backfill.
         *self.0.host.lock().unwrap() = Some(mirror.clone());
+        *self.0.mirror.lock().unwrap() = Some(mirror.clone());
         node.serve_search(search_serve(&media_check, global_search));
         let (done, started) = tokio::sync::watch::channel(false);
         let replication = self
@@ -938,11 +941,9 @@ impl Relay {
         // Plugins start after the node answers: the channel backfill and the folder import can
         // take a while on a large library.
         tokio::spawn({
-            let (host, slot, notify) = (mirror.clone(), self.0.mirror.clone(), notify.clone());
+            let (host, notify) = (mirror.clone(), notify.clone());
             async move {
                 host.startup().await;
-                // `state.mirror = mirror`: the API reaches the plugins from here on.
-                *slot.lock().unwrap() = Some(host.clone());
                 if global_search && !host.is_closed() {
                     let host = host.clone();
                     tokio::spawn(async move {
@@ -1965,18 +1966,19 @@ impl http::Mirror for MirrorBridge {
         })
     }
 
-    fn provider_jobs(&self) -> Vec<Value> {
-        self.current()
-            .map(|mirror| mirror.list_provider_jobs())
-            .unwrap_or_default()
+    fn provider_jobs(&self) -> Option<Vec<Value>> {
+        self.current().map(|mirror| mirror.list_provider_jobs())
     }
 
     fn provider_job(&self, id: &str) -> Option<Value> {
         self.current()?.get_provider_job(id)
     }
 
-    fn cancel_provider_job(&self, id: &str) -> Option<Value> {
-        self.current()?.cancel_provider_job(id)
+    fn cancel_provider_job(&self, id: &str) -> Result<Option<Value>, HttpError> {
+        let Some(mirror) = self.current() else {
+            return Ok(None);
+        };
+        mirror.cancel_provider_job(id).map_err(mirror_error)
     }
 
     fn retry_provider_job(&self, id: &str) -> Option<Value> {
@@ -2682,6 +2684,89 @@ mod tests {
             );
         }
         tokio::time::timeout(std::time::Duration::from_secs(5), shutdown.as_mut())
+            .await
+            .expect("the shutdown completes");
+    }
+
+    /// App #936: from `onstarting` on, `GET /v1/jobs` lists every provider's jobs and says the
+    /// list is `complete`, also while the plugin host's startup (its backfill) still runs.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_job_list_is_complete_while_the_plugin_host_starts() {
+        use std::io::{Read, Write};
+
+        let storage = tempfile::tempdir().expect("a temporary storage folder");
+        let created = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("a clock after 1970")
+            .as_millis();
+        let kept = json!({ "jobId": "kept-1", "status": "done", "phase": "done",
+            "title": "Kept", "created": u64::try_from(created).expect("a millisecond clock") });
+        std::fs::write(
+            storage.path().join("youtube-jobs.json"),
+            json!({ "version": 1, "jobs": [kept] }).to_string(),
+        )
+        .expect("write the job list");
+        let env: HashMap<String, String> = [
+            ("PEARTUBE_STORAGE", storage.path().display().to_string()),
+            ("PEARTUBE_API_HOST", "127.0.0.1".into()),
+            ("PEARTUBE_API_PORT", "0".into()),
+            ("PEARTUBE_STREAM_HOST", "127.0.0.1".into()),
+            ("PEARTUBE_STREAM_PORT", "0".into()),
+            ("PEARTUBE_HTTPS_PORT", "0".into()),
+            ("PEARTUBE_BOOTSTRAP", "127.0.0.1:9".into()),
+            ("PEARTUBE_LAN", "0".into()),
+        ]
+        .into_iter()
+        .map(|(name, value)| (name.to_owned(), value))
+        .collect();
+        let relay = Relay::listen(env)
+            .await
+            .expect("the API listens on loopback");
+        let release = crate::mirror::startup_hold::hold(&relay.0.storage.display().to_string());
+        // `start` returns once the plugins have started: the held startup keeps it waiting.
+        let starting = tokio::spawn({
+            let relay = relay.clone();
+            async move { relay.start().await }
+        });
+        // `onstarting`: the relay holds the opened plugin host.
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while relay.0.host.lock().unwrap().is_none() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the plugin host opens");
+
+        let addr = relay.addresses()[0];
+        let jobs = tokio::task::spawn_blocking(move || {
+            let mut stream = std::net::TcpStream::connect(addr).expect("the API listens");
+            write!(
+                stream,
+                "GET /v1/jobs HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+            )
+            .expect("send the request");
+            let mut raw = String::new();
+            stream.read_to_string(&mut raw).expect("a response");
+            let (_, body) = raw.split_once("\r\n\r\n").expect("headers end");
+            serde_json::from_str::<Value>(body).expect("a JSON body")
+        })
+        .await
+        .expect("the request ran");
+        assert_eq!(jobs["complete"], true, "{jobs}");
+        assert!(
+            jobs["jobs"]
+                .as_array()
+                .is_some_and(|jobs| jobs.iter().any(|job| job["jobId"] == "kept-1")),
+            "the provider's job is listed while the startup is held: {jobs}"
+        );
+
+        release.notify_one();
+        tokio::time::timeout(std::time::Duration::from_secs(30), starting)
+            .await
+            .expect("the start ends once the plugins have started")
+            .expect("the start ran")
+            .expect("the relay starts");
+        tokio::time::timeout(std::time::Duration::from_secs(10), relay.shutdown())
             .await
             .expect("the shutdown completes");
     }

@@ -556,7 +556,7 @@ async fn an_album_is_imported_listed_and_removed_and_soulseek_follows_its_settin
     );
     assert_eq!(
         call("GET", "/v1/jobs", Value::Null).await.1,
-        json!({ "jobs": [] })
+        json!({ "jobs": [], "complete": true })
     );
 
     // The owner removes the album and the mirrored track. The owner's files stay; the mirror's go.

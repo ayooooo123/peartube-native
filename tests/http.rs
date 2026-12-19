@@ -938,19 +938,19 @@ impl Mirror for FakeMirror {
         })
     }
 
-    fn provider_jobs(&self) -> Vec<Value> {
-        match self.library {
+    fn provider_jobs(&self) -> Option<Vec<Value>> {
+        Some(match self.library {
             true => vec![provider_job("transferring")],
             false => Vec::new(),
-        }
+        })
     }
 
     fn provider_job(&self, id: &str) -> Option<Value> {
         (self.library && id == PROVIDER_JOB).then(|| provider_job("transferring"))
     }
 
-    fn cancel_provider_job(&self, id: &str) -> Option<Value> {
-        (self.library && id == PROVIDER_JOB).then(|| provider_job("removed"))
+    fn cancel_provider_job(&self, id: &str) -> Result<Option<Value>, HttpError> {
+        Ok((self.library && id == PROVIDER_JOB).then(|| provider_job("removed")))
     }
 
     fn forget_imported<'a>(

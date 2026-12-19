@@ -348,7 +348,8 @@ pub trait MirrorProvider<N: Node>: Send + Sync {
     fn mirror<'a>(&'a self, payload: Value, ctx: &'a Ctx<N>) -> ProviderFuture<'a>;
     fn list_jobs(&self) -> Vec<Value>;
     fn get_job(&self, job_id: &str) -> Option<Value>;
-    fn cancel_job(&self, job_id: &str) -> Option<Value>;
+    /// Fails when the change cannot be kept (the job list cannot be written): nothing changed.
+    fn cancel_job(&self, job_id: &str) -> Result<Option<Value>, MirrorError>;
     fn retry_job(&self, _job_id: &str, _ctx: &Ctx<N>) -> Option<Value> {
         None
     }
@@ -1449,8 +1450,8 @@ where
         self.provider.get_job(job_id)
     }
 
-    fn cancel_job(&self, job_id: &str) -> Option<Value> {
-        self.provider.cancel_job(job_id)
+    fn cancel_job(&self, job_id: &str) -> Result<Option<Value>, MirrorError> {
+        Ok(self.provider.cancel_job(job_id))
     }
 
     fn retry_job(&self, job_id: &str, ctx: &Ctx<N>) -> Option<Value> {
@@ -1555,8 +1556,13 @@ where
         self.provider.get_job(job_id)
     }
 
-    fn cancel_job(&self, job_id: &str) -> Option<Value> {
-        self.provider.cancel_job(job_id)
+    fn cancel_job(&self, job_id: &str) -> Result<Option<Value>, MirrorError> {
+        self.provider.cancel_job(job_id).map_err(youtube_error)
+    }
+
+    fn resume_persisted(&self, ctx: &Ctx<N>) {
+        let host = place_and_scan(&self.watch, ctx, &self.staging_root);
+        self.provider.resume_persisted(Some(host));
     }
 
     fn thumbnail<'a>(
@@ -1643,8 +1649,13 @@ where
         self.provider.get_job(job_id)
     }
 
-    fn cancel_job(&self, job_id: &str) -> Option<Value> {
-        self.provider.cancel_job(job_id)
+    fn cancel_job(&self, job_id: &str) -> Result<Option<Value>, MirrorError> {
+        self.provider.cancel_job(job_id).map_err(youtube_error)
+    }
+
+    fn resume_persisted(&self, ctx: &Ctx<N>) {
+        let host = place_and_scan(&self.watch, ctx, &self.staging_root);
+        self.provider.resume_persisted(Some(host));
     }
 
     fn thumbnail<'a>(
@@ -1731,8 +1742,13 @@ where
         self.provider.get_job(job_id)
     }
 
-    fn cancel_job(&self, job_id: &str) -> Option<Value> {
-        self.provider.cancel_job(job_id)
+    fn cancel_job(&self, job_id: &str) -> Result<Option<Value>, MirrorError> {
+        self.provider.cancel_job(job_id).map_err(youtube_error)
+    }
+
+    fn resume_persisted(&self, ctx: &Ctx<N>) {
+        let host = place_and_scan(&self.watch, ctx, &self.staging_root);
+        self.provider.resume_persisted(Some(host));
     }
 
     fn thumbnail<'a>(
@@ -1988,14 +2004,27 @@ where
         host
     }
 
-    /// The rest of `createMirrorHost`: the startup backfill, the folder import, the feeds, the
-    /// start runs and the poll timer. The backfill runs even when the host is already closed, as
+    /// The rest of `createMirrorHost`: the providers' interrupted jobs, the startup backfill, the
+    /// folder import, the feeds, the start runs and the poll timer. The host lists every job while
+    /// this runs. The backfill runs even when the host is already closed, as
     /// the app's does; the work after it starts only on a host that is not closed, and the folder
     /// import ends between files. Only the first call does the work.
     pub async fn startup(&self) {
         let Some(startup) = self.startup.lock().expect("mirror startup").take() else {
             return;
         };
+        // Jobs that the last close interrupted run again now, not after the backfill and the
+        // folder import, which can take minutes.
+        if !self.is_closed() {
+            let plugins = self.plugins.lock().expect("mirror plugins").clone();
+            for (_, plugin) in plugins {
+                if let Some(provider) = plugin.provider() {
+                    provider.resume_persisted(&self.ctx);
+                }
+            }
+        }
+        #[cfg(test)]
+        startup_hold::wait(&self.storage).await;
         let writable = self.node.status().await.writable;
         if startup.mirror_channel && writable {
             let _ = self.run("channel-backfill", Value::Null).await;
@@ -2055,14 +2084,6 @@ where
         for name in &startup.start_runs {
             if !self.is_closed() {
                 self.spawn_run(name, Value::Null);
-            }
-        }
-        if !self.is_closed() {
-            let plugins = self.plugins.lock().expect("mirror plugins").clone();
-            for (_, plugin) in plugins {
-                if let Some(provider) = plugin.provider() {
-                    provider.resume_persisted(&self.ctx);
-                }
             }
         }
         self.start_poll_timer(startup.poll_interval_ms);
@@ -2392,12 +2413,14 @@ where
     }
 
     /// `cancelProviderJob(jobId)`.
-    pub fn cancel_provider_job(&self, job_id: &str) -> Option<Value> {
+    pub fn cancel_provider_job(&self, job_id: &str) -> Result<Option<Value>, MirrorError> {
         let plugins = self.plugins.lock().expect("mirror plugins").clone();
-        plugins
-            .iter()
-            .filter_map(|(_, plugin)| plugin.provider())
-            .find_map(|provider| provider.cancel_job(job_id))
+        for provider in plugins.iter().filter_map(|(_, plugin)| plugin.provider()) {
+            if let Some(job) = provider.cancel_job(job_id)? {
+                return Ok(Some(job));
+            }
+        }
+        Ok(None)
     }
 
     /// `retryProviderJob(jobId)`: restarts a failed durable provider job from its saved work dir.
@@ -2560,5 +2583,39 @@ mod tests {
             LocalMirrorFiles.read_state(key).as_deref(),
             Some("{\"a\":1}\n")
         );
+    }
+}
+
+/// Test seam: a startup on a storage folder named here waits before its backfill until the test
+/// lets it go. The app's tests hold their fake node's `syncLocalChannel`; a relay's own node has
+/// no such hold.
+#[cfg(test)]
+pub(crate) mod startup_hold {
+    use std::sync::{Arc, Mutex};
+
+    use tokio::sync::Notify;
+
+    static HOLDS: Mutex<Vec<(String, Arc<Notify>)>> = Mutex::new(Vec::new());
+
+    /// Holds the startups on `storage` until the returned notify is notified once.
+    pub(crate) fn hold(storage: &str) -> Arc<Notify> {
+        let release = Arc::new(Notify::new());
+        HOLDS
+            .lock()
+            .expect("startup holds")
+            .push((storage.to_owned(), release.clone()));
+        release
+    }
+
+    pub(super) async fn wait(storage: &str) {
+        let held = HOLDS
+            .lock()
+            .expect("startup holds")
+            .iter()
+            .find(|(held, _)| held == storage)
+            .map(|(_, release)| release.clone());
+        if let Some(release) = held {
+            release.notified().await;
+        }
     }
 }
