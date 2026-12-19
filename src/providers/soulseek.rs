@@ -198,6 +198,23 @@ pub fn move_into_place(
     remove_if_there(from)
 }
 
+/// `writeSidecar`: writes `text`, the sidecar of the placed file `file` (`<file>.json`: the id and title of a clip
+/// or film), unless one is there. The write is durable and whole (a temp file, its sync, a
+/// rename, the folder's sync): the note of a move goes only after it, and a sidecar that a stop
+/// cut would never be written again.
+fn write_sidecar(file: &Path, text: &str) -> std::io::Result<()> {
+    let mut path = file.as_os_str().to_owned();
+    path.push(".json");
+    let path = PathBuf::from(path);
+    if !path.exists() {
+        crate::external::store::write_json_state_mode(&path, format!("{text}\n").as_bytes(), None)
+            .map_err(|err| std::io::Error::other(err.message()))?;
+    }
+    #[cfg(test)]
+    placement_step("after the sidecar");
+    Ok(())
+}
+
 /// `listPlaced`: puts `name`, a file that a placement moved into `dir`, on the list of mirrored
 /// files, which removal reads, then lets the note of its move in `part_dir` go
 /// ([`move_into_place`]): a stop before the list holds the file finds the note.
@@ -485,11 +502,9 @@ impl Placer<'_> {
         }
         p.to = rel.to_string_lossy().into_owned();
         p.identity = file_identity(&to);
-        let mut sidecar = to.clone().into_os_string();
-        sidecar.push(".json");
         let followed = match &p.sidecar {
-            Some(text) if !Path::new(&sidecar).exists() => std::fs::write(&sidecar, text),
-            _ => Ok(()),
+            Some(text) => write_sidecar(&to, text),
+            None => Ok(()),
         }
         .and_then(|()| {
             let name = to.file_name().unwrap_or_default().to_string_lossy();
@@ -588,12 +603,8 @@ impl Placer<'_> {
                         }
                         None => return Ok(()),
                     };
-                    let mut sidecar = dst.clone().into_os_string();
-                    sidecar.push(".json");
-                    if let Some(text) = &p.sidecar
-                        && !Path::new(&sidecar).exists()
-                    {
-                        std::fs::write(&sidecar, text)?;
+                    if let Some(text) = &p.sidecar {
+                        write_sidecar(&dst, text)?;
                     }
                     let name = dst.file_name().unwrap_or_default().to_string_lossy();
                     list_placed(
@@ -2352,16 +2363,15 @@ impl Provider {
                         {
                             planned.identity = file_identity(dest);
                         }
-                        // Each file goes on the list once it is in the folder: when a later move
-                        // fails, the recovery skips this file (its download is gone), so only the
-                        // list, or the identity in the plan, shows that removal may delete it.
-                        // The note of a copy goes only then.
-                        list_placed(&album_dir, dest_name.clone(), Path::new(&part_dir.dir))?;
+                        // The sidecar, then the list, before the note of a copy goes: once the
+                        // note is gone, a recovery that finds this file's download gone skips
+                        // it, so what it would write must be on the disk already. Each file goes
+                        // on the list once it is in the folder, so only the list, or the
+                        // identity in the plan, shows that removal may delete it.
                         if let Some(sidecar) = &sidecar {
-                            let mut path = dest.clone().into_os_string();
-                            path.push(".json");
-                            std::fs::write(path, sidecar)?;
+                            write_sidecar(dest, sidecar)?;
                         }
+                        list_placed(&album_dir, dest_name.clone(), Path::new(&part_dir.dir))?;
                         Ok(())
                     },
                 );
@@ -5339,7 +5349,8 @@ mod placing_retention_tests {
     /// or a move across file systems ([`move_into_place`]: a copy into the temp folder, a rename
     /// onto the album folder, then the source goes). A source that does not go (`EACCES`) fails
     /// that placement, which then ends; one that keeps failing (`EBUSY`) fails the next start's
-    /// placement too, until the drive is back.
+    /// placement too, until the drive is back. Only a clip has a sidecar: "after the sidecar" is a
+    /// step of a clip's placement.
     const STOPS: [(&str, &[&str]); 2] = [
         (
             "rename",
@@ -5349,6 +5360,7 @@ mod placing_retention_tests {
                 "before the copy",
                 "mid-copy",
                 "after the move",
+                "after the sidecar",
                 "after the list",
                 "after the note removal",
                 "before the last save",
@@ -5366,6 +5378,7 @@ mod placing_retention_tests {
                 "source removal fails",
                 "source removal keeps failing",
                 "after the move",
+                "after the sidecar",
                 "after the list",
                 "after the note removal",
                 "before the last save",
@@ -5373,6 +5386,20 @@ mod placing_retention_tests {
             ],
         ),
     ];
+
+    /// The sidecar of a clip: its id and title, which the import reads.
+    const CLIP_SIDECAR: &str = r#"{"id":"yt:clip1","title":"Artist - Clip"}"#;
+
+    /// Whether `file` has the sidecar `CLIP_SIDECAR`, with its id and title.
+    fn has_clip_sidecar(file: &Path) -> bool {
+        let mut path = file.as_os_str().to_owned();
+        path.push(".json");
+        std::fs::read(path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .zip(serde_json::from_str::<Value>(CLIP_SIDECAR).ok())
+            .is_some_and(|(found, clip)| found == clip)
+    }
 
     /// Copies the files and folders of `from` into `to`.
     fn copy_tree(from: &Path, to: &Path) {
@@ -5504,6 +5531,8 @@ mod placing_retention_tests {
         /// The move and the stop of the stopping placement.
         mode: &'static str,
         stop_at: &'static str,
+        /// The plan places a clip, with its sidecar.
+        clip: bool,
     }
 
     macro_rules! rule {
@@ -5726,8 +5755,11 @@ mod placing_retention_tests {
                 // the plan's identity (`dev:ino`) proves which file at the planned name is the
                 // download, and that proof cannot hold across the snapshot.
                 // `a_restart_that_stops_after_a_rename_lists_the_file_that_it_moved` covers that
-                // stop.
-                if self.mode == "copy" || self.stop_at != "after the move" {
+                // stop; `a_clip_whose_first_placement_stops_at_any_step_keeps_its_id_and_title_after_a_restart`
+                // stops after a rename and its sidecar with the inodes kept.
+                if self.mode == "copy"
+                    || (self.stop_at != "after the move" && self.stop_at != "after the sidecar")
+                {
                     let listed = std::fs::read(home.join("Artist/Album").join(MIRRORED_LIST))
                         .ok()
                         .and_then(|bytes| serde_json::from_slice::<Vec<String>>(&bytes).ok())
@@ -5735,6 +5767,10 @@ mod placing_retention_tests {
                     rule!(
                         listed == ["01 - One.flac"],
                         "{phase}: I4 the track is on the list of mirrored files: {listed:?}"
+                    );
+                    rule!(
+                        !self.clip || has_clip_sidecar(&home.join("Artist/Album/01 - One.flac")),
+                        "{phase}: I4 the clip keeps its id and title"
                     );
                 }
                 rule!(
@@ -5758,6 +5794,7 @@ mod placing_retention_tests {
         mode: &str,
         stop_at: &'static str,
         drive: &'static str,
+        clip: bool,
     ) -> Result<(), String> {
         let root = tempfile::tempdir().expect("tempdir");
         let storage = root.path();
@@ -5780,6 +5817,9 @@ mod placing_retention_tests {
         );
         if !legacy {
             entry["placing"][0]["root"] = json!(resolve(&watch).to_string_lossy());
+        }
+        if clip {
+            entry["placing"][0]["sidecar"] = json!(CLIP_SIDECAR);
         }
         write_jobs(storage, &[&entry]);
 
@@ -5934,6 +5974,7 @@ mod placing_retention_tests {
             move_file: later,
             mode: if mode == "copy" { "copy" } else { "rename" },
             stop_at,
+            clip,
         };
         let kept = cell.follow(kind, storage);
         allow_removals(&cell.download);
@@ -5953,7 +5994,8 @@ mod placing_retention_tests {
     /// in an empty mount, and no folder made where an offline drive was;
     /// (I3) until the track is placed, the job, its plan and its download stay;
     /// (I4) once the drive is back, the track is placed once, its download folder is gone and no
-    /// part copy is left.
+    /// part copy is left; a clip keeps the id and title of its sidecar.
+    /// Each row places an album track, and a clip.
     /// A plan saved before plans named their import folder (`legacy`) places into the folder of
     /// the start that recovers it. If the stop came before that folder was saved, the next start,
     /// with the drive offline, falls back and places there.
@@ -5967,27 +6009,33 @@ mod placing_retention_tests {
         }
         drives.push("legacy");
         let mut failed = Vec::new();
-        let mut table = format!("{:<10}{:<8}{:<26}", "placement", "move", "stop");
+        let mut table = format!(
+            "{:<10}{:<7}{:<8}{:<26}",
+            "placement", "item", "move", "stop"
+        );
         for drive in &drives {
             table += &format!("{drive:<12}");
         }
         for kind in ["restart", "dismissal"] {
-            for (mode, stops) in STOPS {
-                // A source that cannot be removed is a read-only download folder: Unix, not as
-                // root.
-                for &stop_at in stops
-                    .iter()
-                    .filter(|stop| locks || !stop.starts_with("source removal"))
-                {
-                    table += &format!("\n{kind:<10}{mode:<8}{stop_at:<26}");
-                    for drive in &drives {
-                        match placement_cell(kind, mode, stop_at, drive) {
-                            Ok(()) => table += &format!("{:<12}", "pass"),
-                            Err(broken) => {
-                                table += &format!("{:<12}", "FAIL");
-                                failed.push(format!(
-                                    "{kind} / {mode} / {stop_at} / {drive}: {broken}"
-                                ));
+            for item in ["track", "clip"] {
+                let clip = item == "clip";
+                for (mode, stops) in STOPS {
+                    // A source that cannot be removed is a read-only download folder: Unix, not
+                    // as root.
+                    for &stop_at in stops.iter().filter(|stop| {
+                        (locks || !stop.starts_with("source removal"))
+                            && (clip || **stop != "after the sidecar")
+                    }) {
+                        table += &format!("\n{kind:<10}{item:<7}{mode:<8}{stop_at:<26}");
+                        for drive in &drives {
+                            match placement_cell(kind, mode, stop_at, drive, clip) {
+                                Ok(()) => table += &format!("{:<12}", "pass"),
+                                Err(broken) => {
+                                    table += &format!("{:<12}", "FAIL");
+                                    failed.push(format!(
+                                        "{kind} / {item} / {mode} / {stop_at} / {drive}: {broken}"
+                                    ));
+                                }
                             }
                         }
                     }
@@ -6815,6 +6863,197 @@ mod placing_retention_tests {
             [saved.get("placing"), saved.get("partDir")],
             [None, None],
             "the plan and the temp folder record are done"
+        );
+    }
+
+    /// Links every file of `from` into `to`, in the same folders: each file keeps its inode, so
+    /// the identity in a plan (`dev:ino`) holds in the copy as it does after a real stop. Every
+    /// later write replaces a file by a rename or adds one, so the files in `to` keep the bytes
+    /// of the moment they were linked.
+    fn link_tree(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).expect("folder");
+        for entry in std::fs::read_dir(from).expect("read") {
+            let entry = entry.expect("entry");
+            let target = to.join(entry.file_name());
+            if entry.file_type().expect("type").is_dir() {
+                link_tree(&entry.path(), &target);
+            } else {
+                std::fs::hard_link(entry.path(), &target).expect("link");
+            }
+        }
+    }
+
+    /// The first placement of a clip (`mode`: a rename or a move across file systems) stops at
+    /// `stop_at`; a restart finishes it. Answers the first rule it breaks.
+    async fn clip_cell(mode: &str, stop_at: &'static str) -> Result<(), String> {
+        let root = tempfile::tempdir().expect("tempdir");
+        let storage = root.path().join("storage");
+        let stopped = root.path().join("stopped");
+        let staging = storage.join("staging");
+        std::fs::create_dir(&storage).expect("storage");
+        let clip = track(67);
+        let served = served(&[("Clip.flac", &[&clip])]);
+        let moving: MoveFile = if mode == "copy" {
+            Arc::new(|from, to, part_dir| move_into_place(from, to, part_dir, &cross_device_rename))
+        } else {
+            rename_move()
+        };
+        // The process stops at `stop_at`: the files stay as they are at that moment.
+        let taken = Arc::new(AtomicBool::new(false));
+        let take: Arc<dyn Fn(&str) + Send + Sync> = Arc::new({
+            let (storage, stopped, taken) = (storage.clone(), stopped.clone(), taken.clone());
+            move |at: &str| {
+                if at == stop_at && !taken.swap(true, Ordering::SeqCst) {
+                    link_tree(&storage, &stopped);
+                }
+            }
+        });
+        let moved = Arc::new(AtomicBool::new(false));
+        let stopping: MoveFile = Arc::new({
+            let (take, moved, moving) = (take.clone(), moved.clone(), moving.clone());
+            move |from, to, part_dir| {
+                moving(from, to, part_dir)?;
+                moved.store(true, Ordering::SeqCst);
+                take("after the move");
+                Ok(())
+            }
+        });
+        PLACE_STEPS.set(Some(Box::new({
+            let take = take.clone();
+            move |at: &str| take(at)
+        })));
+        WATCH_SAVES.set(Some(Box::new({
+            let (take, moved) = (take.clone(), moved.clone());
+            let mut recorded = false;
+            move |bytes: &[u8], written: bool| {
+                if !written {
+                    return;
+                }
+                let job = serde_json::from_slice::<Value>(bytes)
+                    .ok()
+                    .and_then(|list| list["jobs"].get(0).cloned());
+                let has = |name: &str| {
+                    job.as_ref()
+                        .and_then(|job| job.get(name))
+                        .is_some_and(|value| !value.is_null())
+                };
+                if !recorded && has("partDir") {
+                    recorded = true;
+                    take("after the record");
+                } else if moved.load(Ordering::SeqCst) && !has("placing") {
+                    take("after the last save");
+                }
+            }
+        })));
+        let first = plugin(&storage, &Arc::default(), &served, stopping);
+        let mirrored = first
+            .mirror(
+                &json!({
+                    "username": "peer", "title": "Artist - Clip", "id": "yt:clip1", "wait": true,
+                    "files": album_files(&["Clip.flac"])
+                }),
+                None,
+            )
+            .await;
+        first.stop();
+        WATCH_SAVES.set(None);
+        PLACE_STEPS.set(None);
+        rule!(
+            mirrored.is_ok(),
+            "the first mirror places the clip: {mirrored:?}"
+        );
+        rule!(
+            taken.load(Ordering::SeqCst),
+            "the placement reached \"{stop_at}\""
+        );
+        std::fs::remove_dir_all(&storage).expect("clear");
+        std::fs::rename(&stopped, &storage).expect("the stopped files");
+
+        plugin(&storage, &Arc::default(), &served, moving).stop();
+        let albums: Vec<String> = names(&staging)
+            .into_iter()
+            .filter(|name| !name.starts_with('.'))
+            .collect();
+        rule!(albums.len() == 1, "one album folder: {albums:?}");
+        let album = staging.join(&albums[0]);
+        let flacs: Vec<String> = names(&album)
+            .into_iter()
+            .filter(|name| name.ends_with(".flac"))
+            .collect();
+        rule!(flacs == ["Clip.flac"], "the clip is placed once: {flacs:?}");
+        rule!(
+            sha_at(&album.join("Clip.flac")) == sha(&clip),
+            "the clip is placed whole"
+        );
+        let sidecar = std::fs::read(album.join("Clip.flac.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+        rule!(
+            sidecar == Some(json!({ "id": "yt:clip1", "title": "Artist - Clip" })),
+            "the clip keeps its id and title: {sidecar:?}"
+        );
+        let listed = std::fs::read(album.join(MIRRORED_LIST))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Vec<String>>(&bytes).ok())
+            .unwrap_or_default();
+        rule!(
+            listed == ["Clip.flac"],
+            "the clip is on the list of mirrored files: {listed:?}"
+        );
+        rule!(part_dirs(&staging).is_empty(), "no temp folder is left");
+        let saved = &saved_jobs(&storage)[0];
+        rule!(
+            saved.get("placing").is_none() && saved.get("partDir").is_none(),
+            "the plan and the temp folder record are done"
+        );
+        Ok(())
+    }
+
+    /// A clip's first placement stops at each of its steps, with a rename and with a move across
+    /// file systems: the restart places the clip once, on the list of mirrored files, with the id
+    /// and title of its sidecar. A stop after the note of a copy went, before its sidecar was
+    /// written, left a clip that the restart could not find (the download gone, a new inode), and
+    /// the import named it by its file name.
+    #[tokio::test]
+    async fn a_clip_whose_first_placement_stops_at_any_step_keeps_its_id_and_title_after_a_restart()
+    {
+        const CLIP_STOPS: [(&str, &[&str]); 2] = [
+            (
+                "rename",
+                &[
+                    "after the record",
+                    "after the move",
+                    "after the sidecar",
+                    "after the list",
+                    "after the note removal",
+                    "after the last save",
+                ],
+            ),
+            (
+                "copy",
+                &[
+                    "after the record",
+                    "after the fsync",
+                    "after the move",
+                    "after the sidecar",
+                    "after the list",
+                    "after the note removal",
+                    "after the last save",
+                ],
+            ),
+        ];
+        let mut failed = Vec::new();
+        for (mode, stops) in CLIP_STOPS {
+            for &stop_at in stops {
+                if let Err(broken) = clip_cell(mode, stop_at).await {
+                    failed.push(format!("{mode} / {stop_at}: {broken}"));
+                }
+            }
+        }
+        assert!(
+            failed.is_empty(),
+            "every stop keeps the clip:\n{}",
+            failed.join("\n")
         );
     }
 
