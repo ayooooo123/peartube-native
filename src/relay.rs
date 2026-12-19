@@ -2692,14 +2692,35 @@ mod tests {
     /// list is `complete`, also while the plugin host's startup (its backfill) still runs.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_job_list_is_complete_while_the_plugin_host_starts() {
-        use std::io::{Read, Write};
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn request(addr: SocketAddr, route: &str, status: u16) -> Value {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                let mut stream = tokio::net::TcpStream::connect(addr)
+                    .await
+                    .expect("loopback");
+                let message =
+                    format!("{route} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+                stream.write_all(message.as_bytes()).await.expect("request");
+                let mut raw = String::new();
+                stream.read_to_string(&mut raw).await.expect("response");
+                let (headers, body) = raw.split_once("\r\n\r\n").expect("headers end");
+                assert!(headers.starts_with(&format!("HTTP/1.1 {status} ")), "{raw}");
+                serde_json::from_str(body).expect("a JSON body")
+            })
+            .await
+            .expect("the API answers")
+        }
+
+        const ID: &str = "11111111-2222-4333-8444-555555555555";
 
         let storage = tempfile::tempdir().expect("a temporary storage folder");
         let created = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .expect("a clock after 1970")
             .as_millis();
-        let kept = json!({ "jobId": "kept-1", "status": "done", "phase": "done",
+        let kept = json!({ "jobId": ID, "status": "done", "phase": "done",
             "title": "Kept", "created": u64::try_from(created).expect("a millisecond clock") });
         std::fs::write(
             storage.path().join("youtube-jobs.json"),
@@ -2738,25 +2759,12 @@ mod tests {
         .expect("the plugin host opens");
 
         let addr = relay.addresses()[0];
-        let jobs = tokio::task::spawn_blocking(move || {
-            let mut stream = std::net::TcpStream::connect(addr).expect("the API listens");
-            write!(
-                stream,
-                "GET /v1/jobs HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
-            )
-            .expect("send the request");
-            let mut raw = String::new();
-            stream.read_to_string(&mut raw).expect("a response");
-            let (_, body) = raw.split_once("\r\n\r\n").expect("headers end");
-            serde_json::from_str::<Value>(body).expect("a JSON body")
-        })
-        .await
-        .expect("the request ran");
+        let jobs = request(addr, "GET /v1/jobs", 200).await;
         assert_eq!(jobs["complete"], true, "{jobs}");
         assert!(
             jobs["jobs"]
                 .as_array()
-                .is_some_and(|jobs| jobs.iter().any(|job| job["jobId"] == "kept-1")),
+                .is_some_and(|jobs| jobs.iter().any(|job| job["jobId"] == ID)),
             "the provider's job is listed while the startup is held: {jobs}"
         );
 
@@ -2766,6 +2774,27 @@ mod tests {
             .expect("the start ends once the plugins have started")
             .expect("the start ran")
             .expect("the relay starts");
+
+        // During a restart close_locked stops the plugins before it detaches the API.
+        let host = relay
+            .0
+            .host
+            .lock()
+            .expect("the host slot")
+            .clone()
+            .expect("the host");
+        tokio::time::timeout(Duration::from_secs(10), host.close())
+            .await
+            .expect("the plugins stop");
+        let error = request(addr, &format!("DELETE /v1/jobs/{ID}"), 503).await;
+        assert!(
+            error["error"]
+                .as_str()
+                .is_some_and(|message| message.contains("not removed")),
+            "{error}"
+        );
+        assert_eq!(host.get_provider_job(ID).expect("listed")["status"], "done");
+        drop(host);
         tokio::time::timeout(std::time::Duration::from_secs(10), relay.shutdown())
             .await
             .expect("the shutdown completes");

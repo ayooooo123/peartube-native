@@ -6172,10 +6172,10 @@ mod write_stall {
             "the backfill still holds the startup"
         );
         bench.node.backfill_held.send_replace(false);
-         tokio::time::timeout(Duration::from_secs(10), starting)
-             .await
-             .expect("the backfill finishes")
-             .expect("the startup ends");
+        tokio::time::timeout(Duration::from_secs(10), starting)
+            .await
+            .expect("the backfill finishes")
+            .expect("the startup ends");
         host.close().await;
     }
 
@@ -6545,22 +6545,22 @@ mod write_stall {
                 "queued",
                 "{kind}: the second save waits"
             );
-             // Stop freezes the list and then waits for the download. Cancel before the
-             // download task runs again, while the second job is still queued.
-             let closing = host.close();
-             tokio::pin!(closing);
-             assert!(futures_util::poll!(&mut closing).is_pending());
+            // Stop freezes the list and then waits for the download. Cancel before the
+            // download task runs again, while the second job is still queued.
+            let closing = host.close();
+            tokio::pin!(closing);
+            assert!(futures_util::poll!(&mut closing).is_pending());
             let answer = cancel(&host, &id);
             assert!(
                 refused(&answer, "closing"),
                 "{kind}: Cancel fails while the engine closes: {answer:?}"
             );
-             assert!(refused(&answer, "not cancelled"), "{kind}: {answer:?}");
-             tokio::time::timeout(Duration::from_secs(10), closing)
-                 .await
-                 .expect("the close finishes");
-             assert!(ended(&job(&host, &first)), "{kind}: the first save stops");
-             let saved: Value = serde_json::from_slice(&std::fs::read(&list).unwrap()).unwrap();
+            assert!(refused(&answer, "not cancelled"), "{kind}: {answer:?}");
+            tokio::time::timeout(Duration::from_secs(10), closing)
+                .await
+                .expect("the close finishes");
+            assert!(ended(&job(&host, &first)), "{kind}: the first save stops");
+            let saved: Value = serde_json::from_slice(&std::fs::read(&list).unwrap()).unwrap();
             let entry = saved["jobs"]
                 .as_array()
                 .and_then(|jobs| jobs.iter().find(|entry| entry["jobId"] == id.as_str()));
@@ -6570,44 +6570,44 @@ mod write_stall {
                 "{kind}: the file still has it queued: {saved}"
             );
 
-             let restarted = bench.host(HostOpts::default()).await;
-             until!(
-                 format!("{kind}: both interrupted saves finish after the restart"),
-                 job(&restarted, &first)["status"] == "done"
-                     && job(&restarted, &id)["status"] == "done"
-             );
-             assert_eq!(job(&restarted, &id)["created"], second["job"]["created"]);
-             restarted.close().await;
-         }
-     }
+            let restarted = bench.host(HostOpts::default()).await;
+            until!(
+                format!("{kind}: both interrupted saves finish after the restart"),
+                job(&restarted, &first)["status"] == "done"
+                    && job(&restarted, &id)["status"] == "done"
+            );
+            assert_eq!(job(&restarted, &id)["created"], second["job"]["created"]);
+            restarted.close().await;
+        }
+    }
 
-     #[tokio::test]
-     async fn a_frozen_list_refuses_new_saves_and_removals_across_a_restart() {
-         for kind in SAVERS {
-             let bench = Bench::new();
-             let host = bench.host(HostOpts::default()).await;
-             let done = save_wait(&host, kind, restart_payload(kind)).await;
-             let id = done["jobId"].as_str().expect("the save ends");
-             host.close().await;
+    #[tokio::test]
+    async fn a_frozen_list_refuses_new_saves_and_removals_across_a_restart() {
+        for kind in SAVERS {
+            let bench = Bench::new();
+            let host = bench.host(HostOpts::default()).await;
+            let done = save_wait(&host, kind, restart_payload(kind)).await;
+            let id = done["jobId"].as_str().expect("the save ends");
+            host.close().await;
 
-             let removal = cancel(&host, id);
-             assert!(refused(&removal, "closing"), "{kind}: {removal:?}");
-             assert!(refused(&removal, "not removed"), "{kind}: {removal:?}");
-             let save = host
-                 .mirror_provider(kind, late_save(kind, "Other", 1, 'o'))
-                 .await;
-             assert!(
-                 matches!(&save, Err(error) if error.status == Some(503)
-                     && error.message.contains("closing") && error.message.contains("not started")),
-                 "{kind}: {save:?}"
-             );
-             assert_eq!(host.list_provider_jobs().len(), 1);
-             assert_eq!(job(&host, id)["status"], "done");
+            let removal = cancel(&host, id);
+            assert!(refused(&removal, "closing"), "{kind}: {removal:?}");
+            assert!(refused(&removal, "not removed"), "{kind}: {removal:?}");
+            let save = host
+                .mirror_provider(kind, late_save(kind, "Other", 1, 'o'))
+                .await;
+            assert!(
+                matches!(&save, Err(error) if error.status == Some(503)
+                    && error.message.contains("closing") && error.message.contains("not started")),
+                "{kind}: {save:?}"
+            );
+            assert_eq!(host.list_provider_jobs().len(), 1);
+            assert_eq!(job(&host, id)["status"], "done");
 
-             let restarted = bench.host(HostOpts::default()).await;
-             assert_eq!(restarted.list_provider_jobs().len(), 1);
-             assert_eq!(job(&restarted, id)["status"], "done");
-             restarted.close().await;
+            let restarted = bench.host(HostOpts::default()).await;
+            assert_eq!(restarted.list_provider_jobs().len(), 1);
+            assert_eq!(job(&restarted, id)["status"], "done");
+            restarted.close().await;
         }
     }
 
