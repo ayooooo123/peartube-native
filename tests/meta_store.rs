@@ -2,7 +2,7 @@
 //! and `MetaMirror` (`src/meta_mirror.rs`).
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use peartube_native::meta_mirror::{IngestRecord, MetaMirror, MetaMirrorOptions};
@@ -643,6 +643,7 @@ async fn meta_mirror_p2p_only_fail_closed_ingest_records_and_imdb_tsv() {
             transcode: false,
             ffmpeg_bin: None,
             private_routing: false,
+            stop: None,
         },
     )
     .expect("MetaMirror");
@@ -749,4 +750,102 @@ async fn meta_mirror_p2p_only_fail_closed_ingest_records_and_imdb_tsv() {
 
     srv.abort();
     node.close().await.expect("close node");
+}
+
+/// A catalog scan costs a bounded number of outside requests: records that fail count toward its
+/// limit, and a stop (the relay's unfollow of its own channel) ends it before its next request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_catalog_scan_is_bounded_by_its_limit_and_its_stop() {
+    // (name, catalog records, stop at this request, requests made). Cinemeta answers 404, so each
+    // record costs two requests (movie, then series) and fails.
+    let cases = [
+        ("records that all fail stop at the limit", 40u8, None, 50),
+        (
+            "a stop ends the scan before its next request",
+            5,
+            Some(3),
+            3,
+        ),
+    ];
+    for (name, records, stop_at, want) in cases {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let node = create_node(json!({
+            "storage": dir.path(),
+            "bootstrap": ["127.0.0.1:9"],
+            "worklet": false,
+        }))
+        .await
+        .expect("node");
+        for n in 1..=records {
+            let id = format!("imdb:tt{n:07}");
+            node.publish(
+                PutMeta {
+                    id: id.clone(),
+                    title: id,
+                    private_entry: None,
+                    epoch: None,
+                    store: None,
+                    expected_size: None,
+                    extra: serde_json::Map::new(),
+                },
+                NodeSource::bytes(vec![n; 16]),
+            )
+            .await
+            .expect("publish");
+        }
+        let listed = node
+            .search(None, SearchOptions::default())
+            .await
+            .expect("search");
+        assert_eq!(listed.len(), usize::from(records), "{name}: the catalog");
+        let ch = node
+            .meta()
+            .create_channel(Some("Scan Test"))
+            .await
+            .expect("create meta channel");
+        let stop = Arc::new(AtomicBool::new(false));
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let base_url = format!("http://{}", listener.local_addr().expect("addr"));
+        let hits = Arc::new(AtomicUsize::new(0));
+        let (hits_srv, stop_srv) = (Arc::clone(&hits), Arc::clone(&stop));
+        let srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let hit = hits_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                if Some(hit) == stop_at {
+                    stop_srv.store(true, Ordering::Release);
+                }
+                let mut req_buf = [0u8; 2048];
+                if sock.read(&mut req_buf).await.unwrap_or(0) == 0 {
+                    continue;
+                }
+                sock.write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap_or(());
+            }
+        });
+        let mirror = MetaMirror::new(
+            Arc::clone(node.meta()),
+            &ch.key,
+            MetaMirrorOptions {
+                cinemeta_url: Some(base_url),
+                allow_private: true,
+                stop: Some(stop),
+                ..Default::default()
+            },
+        )
+        .expect("MetaMirror");
+        let res = mirror
+            .mirror_node_catalog(node.as_ref(), 25)
+            .await
+            .expect("scan");
+        srv.abort();
+        assert_eq!(res.mirrored, 0, "{name}: nothing mirrored");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            want,
+            "{name}: outside requests"
+        );
+    }
 }

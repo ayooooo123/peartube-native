@@ -12,6 +12,7 @@
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -49,7 +50,12 @@ pub struct MetaMirrorOptions {
     pub transcode: bool,
     pub ffmpeg_bin: Option<String>,
     pub private_routing: bool,
+    /// `signal`: once set, the mirror starts no more outside requests and a catalog scan stops
+    /// before its next record.
+    pub stop: Option<Arc<AtomicBool>>,
 }
+
+const MIRROR_STOPPED_ERR: &str = "Metadata mirror stopped";
 
 /// Stored artwork with dimensions, MIME, and optional ThumbHash.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -572,6 +578,7 @@ pub struct MetaMirror {
     transcode: bool,
     ffmpeg_bin: Option<String>,
     private_routing: bool,
+    stop: Option<Arc<AtomicBool>>,
 }
 
 impl MetaMirror {
@@ -594,7 +601,14 @@ impl MetaMirror {
             transcode: opts.transcode,
             ffmpeg_bin: opts.ffmpeg_bin,
             private_routing: opts.private_routing,
+            stop: opts.stop,
         })
+    }
+
+    fn stopped(&self) -> bool {
+        self.stop
+            .as_ref()
+            .is_some_and(|stop| stop.load(Ordering::Acquire))
     }
 
     pub fn meta_key(&self) -> &str {
@@ -619,6 +633,9 @@ impl MetaMirror {
         max_bytes: u64,
         headers: Vec<(String, String)>,
     ) -> Result<Vec<u8>, String> {
+        if self.stopped() {
+            return Err(MIRROR_STOPPED_ERR.to_owned());
+        }
         self.require_clearnet()?;
         let res = send_bytes(
             url,
@@ -644,10 +661,11 @@ impl MetaMirror {
         headers: Vec<(String, String)>,
     ) -> Result<Option<Value>, String> {
         self.require_clearnet()?;
-        let Ok(buf) = self.request_bytes(url, MAX_JSON_BYTES, headers).await else {
-            return Ok(None);
-        };
-        Ok(serde_json::from_slice::<Value>(&buf).ok())
+        match self.request_bytes(url, MAX_JSON_BYTES, headers).await {
+            Ok(buf) => Ok(serde_json::from_slice::<Value>(&buf).ok()),
+            Err(error) if error == MIRROR_STOPPED_ERR => Err(error),
+            Err(_) => Ok(None),
+        }
     }
 
     async fn store_art_bytes(
@@ -726,6 +744,7 @@ impl MetaMirror {
                 }
                 Ok((art.hash, art.thumb_hash))
             }
+            Err(error) if error == MIRROR_STOPPED_ERR => Err(error),
             Err(_) => Ok((String::new(), Vec::new())),
         }
     }
@@ -881,12 +900,18 @@ impl MetaMirror {
         let mut art_deduped = 0usize;
         let mut errors = Vec::new();
 
+        // A failed record counts toward the limit too, so a channel that refuses every write (or a
+        // source that answers nothing) costs at most `limit` records of outside requests. A stop
+        // ends the scan before the next request.
         for id in unique_ids {
-            if mirrored >= limit {
+            if mirrored + errors.len() >= limit || self.stopped() {
                 break;
             }
             if self.meta.get_card(&id).await.is_some() {
                 continue;
+            }
+            if self.stopped() {
+                break;
             }
             let res = if id.starts_with("imdb:") {
                 self.mirror_cinemeta_title(&id).await
@@ -899,6 +924,7 @@ impl MetaMirror {
                     art_added += out.art_added;
                     art_deduped += out.art_deduped;
                 }
+                Err(error) if error == MIRROR_STOPPED_ERR => break,
                 Err(error) => errors.push(MirrorErrorItem { id, error }),
             }
         }

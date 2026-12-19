@@ -118,6 +118,9 @@ struct Inner {
     /// `autoMirror.status()`: `{ key, state: "ok" | "paused" | "lost", error }` once an auto-mirror
     /// run has looked at the relay's own metadata channel, else null.
     meta_channel: Arc<Mutex<Value>>,
+    /// The running auto-mirror run's stop flag: an unfollow of the own channel sets it before it
+    /// reports paused, so the scan starts no more outside requests.
+    mirror_stop: Arc<Mutex<Arc<AtomicBool>>>,
     /// `privateGuard`: the forwarder for other peers' private routing, with the settings it runs.
     guard: Arc<Mutex<Option<(String, PrivateGuard)>>>,
     p2p_only_metadata: Arc<AtomicBool>,
@@ -167,6 +170,7 @@ impl Relay {
         let tls = read_tls(&env, &storage);
         let extra = Arc::new(Mutex::new(json!({ "lan": null, "privateRouting": false })));
         let meta_channel = Arc::new(Mutex::new(Value::Null));
+        let mirror_stop = Arc::new(Mutex::new(Arc::new(AtomicBool::new(false))));
         let guard: Arc<Mutex<Option<(String, PrivateGuard)>>> = Arc::new(Mutex::new(None));
         let cast_host: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
 
@@ -388,10 +392,12 @@ impl Relay {
                     let storage = storage.clone();
                     let settings = settings.clone();
                     let meta_channel = meta_channel.clone();
+                    let mirror_stop = mirror_stop.clone();
                     let weak = weak.clone();
                     Arc::new(move |list, change| {
                         let storage = storage.clone();
                         let settings = settings.clone();
+                        let mirror_stop = mirror_stop.clone();
                         let meta_channel = meta_channel.clone();
                         let weak = weak.clone();
                         Box::pin(async move {
@@ -424,6 +430,12 @@ impl Relay {
                                             "meta-channel pause update failed",
                                             json!({ "error": error }),
                                         );
+                                    }
+                                    if !followed {
+                                        mirror_stop
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .store(true, Ordering::Release);
                                     }
                                     *meta_channel.lock().unwrap_or_else(|e| e.into_inner()) =
                                         if followed {
@@ -492,6 +504,7 @@ impl Relay {
                 cast_host: cast_host.clone(),
                 extra: extra.clone(),
                 meta_channel: meta_channel.clone(),
+                mirror_stop,
                 guard: guard.clone(),
                 p2p_only_metadata: p2p_only_metadata.clone(),
                 external,
@@ -1786,6 +1799,12 @@ async fn run_auto_mirror_metadata(relay: &Relay, node: &Arc<CoreNode>) -> Result
         Some("1" | "true")
     );
     let meta = node.meta().clone();
+    let stop = Arc::new(AtomicBool::new(false));
+    *relay
+        .0
+        .mirror_stop
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = stop.clone();
     // A channel is founded only on first setup, when none is saved; the operator asks for a new one
     // by deleting the saved record. A saved channel that is lost (its corestore gone) or paused is
     // reported in `status.metaChannel`, never replaced: subscribers follow its key.
@@ -1832,6 +1851,10 @@ async fn run_auto_mirror_metadata(relay: &Relay, node: &Arc<CoreNode>) -> Result
             persisted.key
         }
     };
+    // Paused while it opened: the pause already reported it.
+    if stop.load(Ordering::Acquire) {
+        return Ok(());
+    }
     set_status(&meta_key, "ok", "");
     if !mirroring
         || relay.running().is_err()
@@ -1850,11 +1873,13 @@ async fn run_auto_mirror_metadata(relay: &Relay, node: &Arc<CoreNode>) -> Result
             cinemeta_url: non_empty(cinemeta_url),
             allow_private,
             private_routing: node.private_routing(),
+            stop: Some(stop.clone()),
             ..Default::default()
         },
     )?;
     let res = mirror.mirror_node_catalog(node.as_ref(), 25).await?;
     if res.mirrored > 0
+        && !stop.load(Ordering::Acquire)
         && relay.running().is_ok()
         && relay
             .0
