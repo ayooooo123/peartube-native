@@ -86,7 +86,7 @@ the loop ran on another thread with no order against the next line.
 | `addSource` and `removeSource` of the same channel | The channel's record, topic, wakeup and landing | Each other | App `25fc5ca27` runs them in request order per channel (`inKeyOrder`, `src/node/sources.js`). Before it, a follow made a new record during the unfollow's `hibernateSource` and `leaveOverlayTopic`, and the cleanup left the topic the follow joined. With only a wait for the cleanup, an unfollow sent after that follow found no record, answered `removed: false`, and the follow then followed the channel again | `Sources::order` (`KeyOrder`): each call takes its turn on the key at its first poll and holds it to its end, topic leave included (`a_refollow_waits_for_the_unfollow_in_flight`, `an_unfollow_sent_after_a_waiting_refollow_runs_after_it`) |
 | Two opens (`addSource`, `focusSource`, `search`, startup wakes) | The awake channels under the cap | The cap check | `withPoolLock`: one open at a time | `Sources::pool` (this round; both opens found room and the pool went over the cap: `channels_open_one_at_a_time_under_the_cap`) |
 | An open against the same channel going to sleep (a pool victim) | The channel's bee | The caller of the open | `wakeSource` awaits `src.closing` | The record's `closing` lock (this round; the open handed out the bee the sleep then closed: `a_wake_waits_for_the_sleep_in_flight`) |
-| `grantWriter`, `revokeWriter`, `renameWriter`, the grant of `pairApprove` | The writer roles | Each other | `inWriterOrder` (`createWriterChanges`, `src/node/devices.js`). Before app `6de3668a1`, `grantWriter` and the pairing grant ran outside it, so a rename could read the owner role before a downgrade landed and grant it back after | `WriterOrder`: the HTTP grant and `PairHost::grant_writer` take a turn too (`a_rename_sent_after_a_grant_keeps_the_role_it_granted`) |
+| `grantWriter`, `revokeWriter`, `renameWriter`, the grant of `pairApprove` | The writer roles | Each other | `inWriterOrder` (`createWriterChanges`, `src/node/devices.js`). Before app `6de3668a1`, `grantWriter` and the pairing grant ran outside it, so a rename could read the owner role before a downgrade landed and grant it back after | `WriterOrder`: the HTTP grant and `PairHost::grant_writer` take a turn too (`a_rename_sent_after_a_grant_keeps_the_role_it_granted`). A change dropped before its turn came hands its wait on, so the next one still waits for every change before it (`a_change_dropped_before_its_turn_keeps_the_next_one_waiting`) |
 | `rotateEpoch`, `claimDevice` against writer calls | Roles, epoch, owner record | | Both side by side | Both side by side |
 | `pairStart`, `pairCancel`, `pairDeny`, then pairing calls | The pairing session | `pairStatus`, `pairApprove`, `pairJoin` | Synchronous after `current()` (`src/node/pairing.js:252,358,394`) | Synchronous in the first part |
 | `pairJoin`, `pairAccept`, `pairApprove` against `pairCancel` | The pairing session | | A cancel ends the inviter session; a `join` in flight runs on | The same |
@@ -179,7 +179,8 @@ was saved before any byte lands.
 | Temp folder of a restart recovery | `loadPersistedJobs` → `finishPlacing` → `recordPartDir` | The same | Yes, since app PR #919 r10 (before, its record was never saved). A plan without `root` (made before plans named their import folder) gets the folder it places into in the same save, so a later start that falls back to another folder still finds the temp folder (r11) |
 | Temp folder of a dismissal that finishes a plan | `cancelJob` / `cancel_job` → `finishPlacing` → `recordPartDir` | The same | Yes, since app PR #919 r10 |
 | `part` file, the copy of a move across file systems | `moveFile` / `move_file` inside the recorded temp folder, renamed to its name once whole | The temp folder's record | Yes: it is only written inside a recorded folder |
-| `into` note of a move across file systems (`{from, to, size}`) | `moveIntoPlace` / `move_into_place`, written in the temp folder after the copy and before its rename, removed after the source | The temp folder's record | Yes, since app `51fb2cae9` (PR #919 r12): a stop after the rename and before the source goes left both files, and the next placement copied the source again to a numbered name. Now a restart or dismissal that finds the note, no `part` file and a file of the noted size at `to` removes the source and points the plan entry at `to` (`landStoppedMove` / `land_stopped_move`) |
+| `into` note of a move across file systems (`{from, to, size}`) | `moveIntoPlace` / `move_into_place`, written in the temp folder after the copy and before its rename, removed after the source | The temp folder's record | Yes, since app `51fb2cae9` (PR #919 r12): a stop after the rename and before the source goes left both files, and the next placement copied the source again to a numbered name. Now a restart or dismissal that finds the note, no `part` file and a file of the noted size at `to` removes the source and points the plan entry at `to` (`landStoppedMove` / `land_stopped_move`). Since app `6a9b84b81` (PR #919 r13) the note and the temp folder record also stay while a landed copy's source is still there (the source removal failed: `EACCES`, `EBUSY`), where the placement's cleanup removed both and the next placement copied again; the landing waits until the source goes, then writes the sidecar and the list of mirrored files itself, and a temp folder that holds a note takes no other move of the plan |
+| `identity` of a plan entry that has none (a plan from an earlier version) | `finishPlacing` / `finish_job_placing`, from the download in the download folder | Saved with the temp folder's record | Yes, since app PR #919 r13: a stop after a rename and before the next save left no proof of which file at `to` was the download, so it never reached the list of mirrored files |
 | Album folder, album pin, mirrored list, `.json` sidecar | First placement, before and with the moves | Not temp: album data, removed with the album by the mirrored list | Not applicable |
 | Download folder `.slsk-job-<id>` and its `.part` files | The download | The job itself | Under `<storage>`, not an import folder |
 
@@ -191,12 +192,19 @@ The placement matrix test (`a placement that stops at any step keeps the placeme
 in `test/soulseek-placing-retention.test.js`, `a_placement_that_stops_at_any_step_keeps_the_placement_rules_in_every_state_of_the_drive`
 in `src/providers/soulseek.rs`) stops a restart's recovery and a dismissal at each step (before and after the record
 save, before the copy, in the middle of the copy, after the move, before and after the last save), and a move across
-file systems in the middle of its copy, after the copy, after the rename onto the album folder and after the source
-removal (before the record clear). The next start meets
+file systems in the middle of its copy, after the copy, after the rename onto the album folder, after the source
+removal (before the record clear), and with a source removal that fails once (`EACCES`) or until the drive is back
+(`EBUSY`). JS makes `rmSync` of the source fail. Rust makes the download folder read-only (Unix, not as root), so
+the job's cleanup of that folder fails too, as it does for a real source that cannot be removed. Rust before r13
+ignored a failed removal, finished the job and dropped the note; with only the removal failing, the job's cleanup
+then removed the source and hid that. The next start meets
 the drive up, offline with the fallback folder, as an empty mount, unreadable (Unix, not as root), or the plan without
 `root`; later the drive is back. Every cell checks the same rules: a temp folder has its record, nothing lands outside
-the plan's folder, the job, plan and download stay until the track is placed, and the track ends placed once with no
-part copy left. A plan without `root` whose stop came before that folder was saved places into the folder of the next
+the plan's folder, the job, plan and download stay until the track is placed, and the track ends placed once, on the
+list of mirrored files, with no part copy left (Rust also checks that the download folder is gone). The snapshot that
+the test restores copies every file, so a rename's
+identity cannot hold across it: for a stop right after a rename, the list rule is in its own test (`a restart that
+stops after a rename lists the file that it moved`). A plan without `root` whose stop came before that folder was saved places into the folder of the next
 start, the fallback folder when the drive is offline: it names no other folder.
 
 ## Not ported
@@ -337,6 +345,13 @@ start, the fallback folder when the drive is offline: it names no other folder.
   the app's check order (`servePairOnConn`). A `pairJoin` cut off by the HTTP suspend dropped its LAN hold, topic
   session and listener; it now runs on a task of its own once it holds them and releases them when it ends, as the
   app's promise does. Both engines run the same matrix (`test/pair-attempts.test.js`, `src/node/pair_matrix.rs`).
+- 2026-12-18: a writer change waited only for the change requested just before it. When that one was dropped
+  before its turn came (its client left while it was queued), the next change started while an earlier one still ran:
+  a rename could read the role a running revoke was taking away and grant it back (r15 #1). A dropped turn now hands
+  its own wait on to the next turn. JS chains each change on the one before (`createWriterOrder`,
+  `src/node/devices.js`) and drops none, so it has no such gap. `KeyOrder` waits on a fair `tokio::sync::Mutex`,
+  which takes a dropped waiter out of its queue, and the cast and acquire chains wait on the earlier call's shared
+  future; neither had the gap. Rust only.
 - 2026-12-18: a suspend dropped an HTTP handler in flight. An unfollow that had removed its record stopped before
   closing and purging the channel, and its retry answered `removed: false` (r14 #3; r13 #4 was the same class for
   `pairJoin`). JS never aborts a running handler. Each request now runs on a task of its own, and every write runs
@@ -357,3 +372,15 @@ start, the fallback folder when the drive is offline: it names no other folder.
 - 2026-12-18: `JS_REF` is app `30a8c5bff` (app PR #919 head). Its contract changes after `62c8dffbf` are a move
   across file systems that a stop after its rename no longer duplicates (`51fb2cae9`) and a superseded TV accept and
   an ended dial that let go (`30a8c5bff`); the port has both. `check.mjs` at `30a8c5bff`: 15 of 15 match.
+- 2026-12-18: two more pairing holes, in both engines. A cancel, a vault lock (a suspend locks the vault before it
+  drops peers) or the node's close ended only a session that had shown its code; an accept still in its handshake
+  kept its number, so it showed its code afterwards. App `a9d57a528` ends the live accept's number on each, and the
+  handshake tells its TV the reason and fails with it. And a pairing dial that named its peer first left the peer
+  when it ended even when cast had joined the same TV since, which cancelled cast's LAN-first fallback; under private
+  routing pairing could not see cast's join at all, since the overlay keeps its peers apart from `swarm.peers`.
+  Every direct peer join now has an owner and the swarm leaves the peer with its last owner, in both routing modes.
+  The matrix gains `CancelWhileConnecting`, `VaultLockWhileConnecting` and `CloseWhileConnecting`.
+- 2026-12-18: `JS_REF` is app `a9d57a528` (app PR #919 head). Its contract changes after `30a8c5bff` are the move
+  note kept until the source is gone (`6a9b84b81`) and pairing accepts that end on cancel, vault lock or close, with
+  an owner for each direct peer join (`a9d57a528`, `src/node/peer-refs.js`); the port has both. `check.mjs` at
+  `a9d57a528`: 15 of 15 match.

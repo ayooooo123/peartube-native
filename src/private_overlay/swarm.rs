@@ -1729,6 +1729,15 @@ impl PrivateSwarm {
         });
     }
 
+    /// Whether `join_peer` named this peer and no `leave_peer` came since.
+    pub fn names_peer(&self, public_key: [u8; 32]) -> bool {
+        self.inner
+            .explicit_peers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&public_key)
+    }
+
     /// `swarm.leavePeer(publicKey)`.
     pub fn leave_peer(&self, public_key: [u8; 32]) {
         self.inner

@@ -121,7 +121,7 @@ impl Holder {
             return;
         }
         self.joined.store(true, Ordering::Release);
-        net.join_peer(&self.key_hex, false);
+        net.join_peer("cast:holder", &self.key_hex, false);
     }
 
     fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) {
@@ -249,7 +249,7 @@ pub(crate) fn join_holder(
         if !holder.joined.load(Ordering::Acquire) {
             return;
         }
-        node.net().leave_peer(&holder.key_hex);
+        node.net().leave_peer("cast:holder", &holder.key_hex);
         // A dial still under way or queued opens a connection with no scope after this.
         left.add(&holder.key_hex);
     })

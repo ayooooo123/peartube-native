@@ -987,7 +987,7 @@ impl AccountSync {
             }
             return Ok(());
         }
-        let account_wakeup = Arc::new(WakeupSwarm::new(|_, _| {}));
+        let account_wakeup = self.host.network().replication().routed_wakeup_swarm();
 
         let vault_channel_key = id_vault.as_ref().map(|v| v.channel_key.clone());
         let (ns, local_hex, has_local) = match select_namespace(

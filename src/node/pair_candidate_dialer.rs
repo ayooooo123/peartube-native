@@ -92,6 +92,9 @@ impl Accepting {
 struct DialerState {
     accepting: Option<Accepting>,
     next_generation: u64,
+    /// Why the last generation ended: `replaced` by a newer accept, a cancel's reason,
+    /// `vault_locked` or `node_closed`.
+    ended_by: String,
     /// The last dial's number, which names its LAN topic hold.
     dials: u64,
 }
@@ -155,15 +158,16 @@ impl CandidateDialer {
             );
         }
         acc.ctrl.close();
-        self.leave(acc.join.take(), &acc.lan_topic_id);
+        self.leave(acc.join.take(), &acc.lan_topic_id, &acc.peer_key);
     }
 
-    /// Ends a dial's holds on its pair topic. Each dial holds the LAN topic under its own id: two
-    /// accepts run side by side, and the first one's end released the other's hold.
-    fn leave(&self, join: Option<TopicJoin>, lan_topic_id: &str) {
+    /// Ends a dial's holds on its pair topic and its TV. Each dial holds the LAN topic and joins
+    /// the TV under its own id: two accepts run side by side, and the first one's end released
+    /// the other's hold.
+    fn leave(&self, join: Option<TopicJoin>, lan_topic_id: &str, peer_key: &str) {
         if let Some(net) = self.ctx.network() {
             net.release_lan_topic(lan_topic_id);
-            net.release_peer(lan_topic_id);
+            net.leave_peer(lan_topic_id, peer_key);
         }
         if let Some(join) = join
             && !self.ctx.closing()
@@ -241,8 +245,17 @@ impl CandidateDialer {
         self.hooks.notify();
     }
 
+    /// Ends the accept that runs now: its session, or a handshake still under way, which then
+    /// tells its TV `reason` and fails with it.
+    fn end_current(&self, reason: &str) -> Option<Accepting> {
+        let mut st = lock(&self.state);
+        st.next_generation += 1;
+        st.ended_by = reason.to_owned();
+        st.accepting.take()
+    }
+
     pub(super) fn on_vault_lock(&self) {
-        let Some(acc) = lock(&self.state).accepting.take() else {
+        let Some(acc) = self.end_current("vault_locked") else {
             return;
         };
         let session_id = acc.session_id_hex.clone();
@@ -258,10 +271,10 @@ impl CandidateDialer {
     }
 
     pub(super) fn cancel(&self, reason: &str) {
-        let Some(acc) = lock(&self.state).accepting.take() else {
+        let reason = cap_pair_candidate_reason(reason);
+        let Some(acc) = self.end_current(&reason) else {
             return;
         };
-        let reason = cap_pair_candidate_reason(reason);
         let session_id = acc.session_id_hex.clone();
         self.teardown(acc, &reason);
         self.emit_failed(&session_id, "cancelled", &reason, false);
@@ -269,7 +282,7 @@ impl CandidateDialer {
     }
 
     pub(super) fn close(&self) {
-        let taken = lock(&self.state).accepting.take();
+        let taken = self.end_current("node_closed");
         if let Some(acc) = taken {
             self.teardown(acc, "node_closed");
         }
@@ -336,11 +349,12 @@ impl CandidateDialer {
             keys.zeroize();
             return Err(CodedError::new("Node closed"));
         };
-        // The generation is this accept's before it dials: one that started later supersedes it,
-        // whichever finishes first.
+        // The generation is this accept's before it dials: one that started later, a cancel, a
+        // vault lock or the node's close supersedes it, whichever finishes first.
         let (generation, replaced) = {
             let mut st = lock(&self.state);
             st.next_generation += 1;
+            st.ended_by = "replaced".to_owned();
             (st.next_generation, st.accepting.take())
         };
         if let Some(prev) = replaced {
@@ -382,7 +396,7 @@ impl CandidateDialer {
                 if let Some(ctrl) = opened {
                     ctrl.close();
                 }
-                self.leave(join, &dial.lan_topic_id);
+                self.leave(join, &dial.lan_topic_id, &hex_encode(&tv_pub));
                 invite.zeroize();
                 keys.zeroize();
                 return Err(error);
@@ -421,7 +435,8 @@ impl CandidateDialer {
             state: "sas",
         };
         invite.zeroize();
-        // A later accept supersedes this one: its TV hears `replaced`, and the newer session stays.
+        // A later accept, a cancel, a vault lock or the close supersedes this one: its TV hears
+        // why, the accept fails with it, and a newer session stays.
         let superseded = {
             let mut st = lock(&self.state);
             if st.next_generation == generation {
@@ -429,12 +444,16 @@ impl CandidateDialer {
                 st.accepting = Some(acc);
                 None
             } else {
-                Some(acc)
+                Some((acc, st.ended_by.clone()))
             }
         };
-        if let Some(acc) = superseded {
-            self.teardown(acc, "replaced");
-            return Err(CodedError::coded("replaced"));
+        if let Some((acc, reason)) = superseded {
+            self.teardown(acc, &reason);
+            return Err(if reason == "vault_locked" {
+                CodedError::vault_locked()
+            } else {
+                CodedError::coded(&reason)
+            });
         }
         self.hooks.emit(json!({
             "type": "sas",
