@@ -467,6 +467,111 @@ async fn a_viewer_closes_the_open_window_while_the_next_waits_on_the_pacer() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn active_eviction_without_progress_retries_without_pacing_debt() {
+    active_eviction(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn active_eviction_with_progress_paces_only_received_blocks() {
+    active_eviction(true).await;
+}
+
+async fn active_eviction(partial: bool) {
+    use peartube_native::traffic::{Connection, Options as TrafficOptions, TrafficGate};
+
+    let udx = libudx::UdxRuntime::new().expect("udx");
+    let bootstrap = testnet(&udx).await;
+    let (seed_dir, replica_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let seeder = node(seed_dir.path(), &bootstrap, None).await;
+    let bytes = vec![55; 16 * 1024 * 1024];
+    let published = publish_bytes(&seeder, "imdb:tt0000016", &bytes).await;
+    let replica = node(replica_dir.path(), &bootstrap, Some(&published.channel)).await;
+    wait_listed(&replica, &["imdb:tt0000016".to_owned()]).await;
+    let key = &published.announce.blobs;
+    let first = published.announce.blob.block_offset;
+    let original = replica.blob_core(key).await.unwrap();
+    let conns = seeder.net().connections();
+    let pause = || {
+        for conn in &conns {
+            conn.pause();
+        }
+    };
+    if !partial {
+        pause();
+        // Consume the read already parked before the gate was paused.
+        for conn in replica.net().connections() {
+            let _flush = conn
+                .mux()
+                .open_channel(protomux::ChannelOptions::new("peartube-test/flush"));
+        }
+    }
+    let gate = TrafficGate::new(TrafficOptions {
+        auto_tick: false,
+        ..TrafficOptions::default()
+    });
+    let replicator = Replicator::new(
+        replica.clone(),
+        replica_dir.path().to_owned(),
+        gate.clone(),
+        ReplicateConfig::new(true, &[], 0.0, 2.0),
+        None,
+    );
+    let started = Instant::now();
+    let pass = tokio::spawn(async move { replicator.replicate(json!({"once":true})).await });
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while original.core().pending_requests().await == 0
+            || (partial && original.count_local(first, first + 32) == 0)
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("active range");
+    pause();
+    for n in 0..32u8 {
+        replica
+            .blob_core(&format!("{n:02x}").repeat(32))
+            .await
+            .unwrap();
+        if original.is_closed() {
+            break;
+        }
+    }
+    assert!(original.is_closed(), "the active session was evicted");
+    let fresh = replica.blob_core(key).await.unwrap();
+    let held = fresh.count_local(first, first + 32);
+    assert_eq!(held > 0, partial, "progress at eviction: {held}");
+    assert!(held < 32);
+    let paid = Duration::from_millis(held * 2097);
+    let retry = tokio::time::timeout(paid + Duration::from_secs(5), async {
+        while fresh.core().pending_requests().await == 0 && !pass.is_finished() {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await;
+    let elapsed = started.elapsed();
+    let requested = fresh.core().pending_requests().await;
+    for conn in &conns {
+        conn.resume();
+    }
+    assert!(
+        retry.is_ok() && requested > 0,
+        "retry the interrupted range without a full-window charge"
+    );
+    assert!(elapsed >= paid, "received blocks still cost bandwidth");
+    let result = tokio::time::timeout(Duration::from_secs(30), pass)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(result["skippedUnavailable"], 0);
+    assert_eq!(result["replicatedEntries"], 1);
+    assert_eq!(fresh.count_local(first, first + 32), 32);
+    gate.stop();
+    replica.close().await.expect("replica closes");
+    seeder.close().await.expect("seeder closes");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn playback_fills_a_queued_window_without_backfill_debt() {
     queued_playback(0).await;
 }
