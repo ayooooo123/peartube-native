@@ -518,6 +518,7 @@ struct CachedMedia {
 /// The API server and its request state.
 pub struct Api<N: Node> {
     node: Mutex<Option<Arc<N>>>,
+    library: Arc<tokio::sync::Mutex<()>>,
     options: Options,
     settings: Option<Arc<tokio::sync::Mutex<Settings>>>,
     media_infos: Mutex<Vec<(String, CachedMedia)>>,
@@ -545,6 +546,7 @@ impl<N: Node> Api<N> {
         let chromecast = Mutex::new(options.chromecast.take());
         Self {
             node: Mutex::new(None),
+            library: Arc::new(tokio::sync::Mutex::new(())),
             options,
             settings,
             blob,
@@ -563,6 +565,29 @@ impl<N: Node> Api<N> {
         let api = Self::new(options);
         api.set_node(node);
         api
+    }
+
+    /// Serialize guarded library operations with identity changes, including a detached reopen.
+    pub(crate) async fn library_turn(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        self.library.clone().lock_owned().await
+    }
+
+    async fn library_guard(
+        &self,
+        url: &Url,
+        node: &Arc<N>,
+    ) -> Result<Option<tokio::sync::OwnedMutexGuard<()>>, HttpError> {
+        let Some(channel) = query(url, "libraryChannel") else {
+            return Ok(None);
+        };
+        let turn = self.library_turn().await;
+        if channel.is_empty()
+            || !self.node().is_some_and(|active| Arc::ptr_eq(&active, node))
+            || channel != node.status().await.channel
+        {
+            return Err(HttpError::new(409, "Library channel changed"));
+        }
+        Ok(Some(turn))
     }
 
     /// The node once it is open; `None` answers the pre-start status and empty reads.
@@ -1623,6 +1648,7 @@ impl<N: Node> Api<N> {
             if *method == Method::POST && path == "/v1/account/merge-plan" {
                 let body = self.read_body(req.body).await?;
                 let local = body.get("localSnapshot").cloned().unwrap_or(Value::Null);
+                let _turn = self.library_guard(url, &node).await?;
                 return Ok(Some(value(
                     node.account_merge_plan(local).await.map_err(node_error)?,
                 )?));
@@ -1631,6 +1657,7 @@ impl<N: Node> Api<N> {
                 let body = self.read_body(req.body).await?;
                 let key = text(&body, "key");
                 let val = body.get("value").cloned().unwrap_or(Value::Null);
+                let _turn = self.library_guard(url, &node).await?;
                 let res = value(node.account_put(&key, val).await.map_err(node_error)?)?;
                 broadcast(&self.sse, "update");
                 return Ok(Some(res));
@@ -1643,6 +1670,7 @@ impl<N: Node> Api<N> {
                         text(&body, "key")
                     }
                 };
+                let _turn = self.library_guard(url, &node).await?;
                 let res = value(node.account_delete(&key).await.map_err(node_error)?)?;
                 broadcast(&self.sse, "update");
                 return Ok(Some(res));

@@ -261,6 +261,65 @@ async fn converge(
     assert_eq!(seen[1], want, "{}: {row}: device B", c.name);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stale_library_page_cannot_read_or_change_a_replacement_account() {
+    let first = tempfile::tempdir().expect("first store");
+    let second = tempfile::tempdir().expect("second store");
+    let open = |dir: &Path, seed: &str| {
+        create_node(json!({
+            "storage": storage(dir), "masterSeed": seed.repeat(32), "bootstrap": ["127.0.0.1:9"]
+        }))
+    };
+    let old = open(first.path(), "11").await.expect("first account");
+    let new = open(second.path(), "22").await.expect("second account");
+    let stale = old.status().await.channel;
+    let current = new.status().await.channel;
+    assert_ne!(stale, current);
+    let api = Arc::new(Api::with_node(
+        Options {
+            api_token: Some(TOKEN.to_owned()),
+            ..Options::default()
+        },
+        Arc::clone(&old),
+    ));
+    let server = Arc::clone(&api)
+        .serve(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .expect("owner API");
+    api.set_node(Arc::clone(&new));
+    let addr = server.addr();
+    let item = json!({"key":"like:x", "value":{"title":"Private", "likedAt":now_ms()}});
+    let snapshot = json!({"localSnapshot":{}});
+    let put = format!("/v1/account/item?libraryChannel={current}");
+    let plan = format!("/v1/account/merge-plan?libraryChannel={current}");
+    assert_eq!(call(addr, Method::PUT, &put, &item).await.0, 200);
+    for channel in [stale.as_str(), ""] {
+        let path = format!("/v1/account/item?libraryChannel={channel}");
+        let read = format!("/v1/account/merge-plan?libraryChannel={channel}");
+        let overwrite = json!({"key":"like:x", "value":{"title":"Wrong account"}});
+        for (method, url, body) in [
+            (Method::POST, &read, &snapshot),
+            (Method::PUT, &path, &overwrite),
+            (Method::DELETE, &path, &item),
+        ] {
+            assert_eq!(
+                call(addr, method, url, body).await,
+                (409, json!({"error":"Library channel changed"}))
+            );
+        }
+    }
+    let (status, before) = call(addr, Method::POST, &plan, &snapshot).await;
+    assert_eq!(status, 200);
+    assert_eq!(before["likedSongs"]["put"][0]["title"], "Private");
+    assert_eq!(call(addr, Method::DELETE, &put, &item).await.0, 200);
+    let (status, after) = call(addr, Method::POST, &plan, &snapshot).await;
+    assert_eq!(status, 200);
+    assert_eq!(after["likedSongs"]["put"], json!([]));
+    server.close().await;
+    new.close().await.expect("close second account");
+    old.close().await.expect("close first account");
+}
+
 fn storage(dir: &Path) -> String {
     dir.display().to_string()
 }

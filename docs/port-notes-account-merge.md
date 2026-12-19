@@ -14,6 +14,11 @@ asking for the merge plan of its own store against the account's state and apply
 | `http.js` `POST /v1/account/merge-plan` | `http::Api` | owner route, body `{localSnapshot}` |
 | `node-methods.js` `accountMergePlan` | `lifecycle` `accountMergePlan` | `localSnapshot`, or `local` from older hosts |
 
+A browser can bind a library request to the account that opened the page. On `POST /v1/account/merge-plan`
+and `PUT` or `DELETE /v1/account/item`, a supplied `libraryChannel` query value must be nonempty and match
+the request node's current channel exactly. Otherwise the server returns 409 `Library channel changed`
+before reading or writing account records. Older clients may omit the parameter.
+
 Proof: `fixtures/gen/account-merge.mjs` runs the app's `groupAccountRecords` and `accountMergePlan` over the
 cases in `fixtures/account-merge-reference.json`, and `tests/account_merge_fixtures.rs` replays them, comparing
 serialized output so field order counts. `tests/library_account_sync.rs` runs the app's

@@ -1184,6 +1184,7 @@ impl Relay {
     /// `state.restart()`: reopens the node, then runs the guard step, which brings back a guard
     /// that is wanted and does not run. The client gets the reason when one of them fails.
     async fn restart(&self) -> Result<(), String> {
+        let _library = self.0.api.library_turn().await;
         let mut open = self.turn().await?;
         self.reopen_locked(&mut open).await?;
         self.apply_guard().await?;
@@ -1194,6 +1195,7 @@ impl Relay {
     /// `state.applySettings(changed)`: live settings apply in place; any other change reopens
     /// the node.
     async fn apply_settings(&self, changed: Vec<String>) -> Result<(), String> {
+        let _library = self.0.api.library_turn().await;
         let mut open = self.turn().await?;
         let live = {
             let settings = self.0.settings.lock().await;
@@ -1337,13 +1339,14 @@ impl Relay {
             }
             .map_err(|error| HttpError::new(400, error.to_string()))
         };
+        let mut library = self.0.api.library_turn().await;
         let claim = claim_current().await?;
         if claim.reopen_needed {
             // Finish reopening if the client leaves. The later claim may need a peer;
             // leave that wait with the request so it can release the identity lock.
             let patch = json!({ "channel": claim.channel });
             let relay = self.clone();
-            http::finish_node_change(async move {
+            library = http::finish_node_change(async move {
                 relay
                     .0
                     .settings
@@ -1351,7 +1354,8 @@ impl Relay {
                     .await
                     .update(&patch)
                     .map_err(|error| error.to_string())?;
-                relay.reopen().await
+                relay.reopen().await?;
+                Ok::<_, String>(library)
             })
             .await?
             .map_err(|error| HttpError::new(500, error))?;
@@ -1362,6 +1366,7 @@ impl Relay {
                 ));
             }
         }
+        let _library = library;
         drop(trimmed);
         drop(secret);
         self.notify("update");
