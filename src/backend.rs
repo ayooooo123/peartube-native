@@ -118,10 +118,17 @@ enum Command {
 
 /// LAN setup runs inside the app loop. Record replacements at ingress, where Stop can
 /// still arrive while that loop is waiting, and check before polling the controller call.
+#[derive(Default)]
+struct CastIngress {
+    revision: AtomicU64,
+    stops: AtomicU64,
+}
+
 #[derive(Clone)]
 pub(crate) struct CastIntent {
-    latest: Arc<AtomicU64>,
+    ingress: Arc<CastIngress>,
     mine: u64,
+    stops: u64,
 }
 
 tokio::task_local! {
@@ -130,22 +137,30 @@ tokio::task_local! {
 
 pub(crate) fn cast_replaced() -> bool {
     CAST_INTENT
-        .try_with(|intent| intent.latest.load(Ordering::Acquire) != intent.mine)
+        .try_with(|intent| intent.ingress.revision.load(Ordering::Acquire) != intent.mine)
         .unwrap_or(false)
 }
 
-fn app_call(latest: &Arc<AtomicU64>, method: String, params: Value, reply: Answer) -> Command {
+pub(crate) fn cast_stopped() -> bool {
+    CAST_INTENT
+        .try_with(|intent| intent.ingress.stops.load(Ordering::Acquire) != intent.stops)
+        .unwrap_or(false)
+}
+
+fn app_call(latest: &Arc<CastIngress>, method: String, params: Value, reply: Answer) -> Command {
     let intent = match method.as_str() {
         "castPlay" | "castAttach" => Some(CastIntent {
-            latest: latest.clone(),
+            ingress: latest.clone(),
+            stops: latest.stops.load(Ordering::Acquire),
             mine: if method == "castPlay" {
-                latest.fetch_add(1, Ordering::AcqRel) + 1
+                latest.revision.fetch_add(1, Ordering::AcqRel) + 1
             } else {
-                latest.load(Ordering::Acquire)
+                latest.revision.load(Ordering::Acquire)
             },
         }),
         "castStop" | "castControl" if method == "castStop" || params["action"] == "stop" => {
-            latest.fetch_add(1, Ordering::AcqRel);
+            latest.stops.fetch_add(1, Ordering::AcqRel);
+            latest.revision.fetch_add(1, Ordering::AcqRel);
             None
         }
         _ => None,
@@ -436,7 +451,7 @@ impl Backend {
                         App::new(factory, clock.clone(), lan, api, cast, events, changes, parker);
                     app.set_stream_server(stream_server);
                     let answer_sink = Arc::clone(&sink);
-                    let latest = Arc::new(AtomicU64::new(0));
+                    let latest = Arc::new(CastIngress::default());
                     tokio::spawn(frontdoor(
                         ingress_rx,
                         latest.clone(),
@@ -622,7 +637,7 @@ impl Backend {
                     let answer_sink = Arc::clone(&sink);
                     tokio::spawn(frontdoor(
                         ingress_rx,
-                        Arc::new(AtomicU64::new(0)),
+                        Arc::new(CastIngress::default()),
                         commands,
                         app.diagnostics_reporter(),
                         app.node_closer(),
@@ -807,7 +822,7 @@ fn adapters<L>(
 /// waits for it, finishes.
 async fn frontdoor<N, A>(
     mut ingress: tokio_mpsc::UnboundedReceiver<Ingress>,
-    latest: Arc<AtomicU64>,
+    latest: Arc<CastIngress>,
     to_loop: tokio_mpsc::UnboundedSender<Command>,
     reporter: DiagnosticsReporter<N, A>,
     closer: NodeCloser<N, A>,

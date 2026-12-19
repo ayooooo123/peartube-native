@@ -94,9 +94,9 @@ the session `claim` makes active keeps it, until a stop, a newer session or its 
 takes it out. As the app's `stillCurrent` (app #919 `1bec41660`), an open checks that its attempt
 is still current after each wait (the dial and the channel open, the subscribe, the command), so a
 stop or a newer cast during any of them sends the TV no load or status command; `claim` checks and
-installs the session under the same lock used to retire it. Play takes its attempt before resolving
+installs the session under the same lock used to retire it. Play records intent before resolving
 or warming a film. Starting a relay listener does not publish the route: the controller checks
-the attempt and switches or clears the route together. Stop retires the session before awaiting
+intent and switches or clears the route together. Stop retires the session before awaiting
 the TV, so its reply cannot clear a later stream.
 
 App #919 `9bb058abb` (2026-12-19): the worker records Play and Stop before LAN setup. A Stop
@@ -108,11 +108,12 @@ A `stop` resets the receiver's state as
 `updateState(idleCastState())` does, spreading the idle fields over the old state (the player's
 `videoDecoder` and `droppedFrames` survive it). When the channel closes under the active session,
 the controller leaves that session's join and re-attaches to the TV on the link that is left.
-Recovery keeps the dropped session's attempt. If Play or Stop has already replaced it, the
-controller skips the old TV's status request. The app can still request that status during
-warm-up, but the newer Play wins on both sides.
-If lookup or preparation fails before replacing the old TV, the surviving session can
-reconnect again. A Stop or another Play during that reconnect prevents stale status commands.
+Recovery keeps the dropped session's attempt. It can finish while the next film is being
+looked up or warmed, but a Stop or replacement opening a new channel cancels it. A new Play
+prevents an older Play from sending Load. Once the TV has received Load, a pending lookup
+cannot take its controls or relay away (app #919 `863c72577`). `tests/cast_peer_release.rs`
+covers both completion orders for lookup and recovery or Load reply, including a failed
+lookup, replacement and Stop.
 During either Stop, losing the link releases the old stream without reconnecting. A TV that
 refuses a control Stop on a live link stays connected and can recover again (app #919
 `728cd90af`). Native warm returns no error; the test cancels the request during warm instead.
