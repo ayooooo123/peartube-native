@@ -262,36 +262,39 @@ fn publish_part(
         Err(_) => {}
     }
     let name = to.file_name().unwrap_or_default().to_string_lossy();
-    match std::fs::File::create_new(to) {
-        Ok(_) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-            // The note goes first: a note without its part copy says that the copy landed.
-            if let Some(dir) = part.parent() {
-                remove_if_there(&dir.join(PART_INTO))?;
-            }
-            remove_if_there(part)?;
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::AlreadyExists,
-                format!("{name} is already in the folder"),
-            ));
-        }
-        Err(err) => return Err(err),
-    }
     let into = part.parent().unwrap_or(Path::new("")).join(PART_INTO);
-    let mut note: MoveNote =
-        serde_json::from_slice(&std::fs::read(&into)?).map_err(std::io::Error::other)?;
-    note.reserved = true;
-    note.reserved_identity = file_identity(to);
-    std::fs::write(
-        &into,
-        serde_json::to_vec(&note).map_err(std::io::Error::other)?,
-    )?;
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(&into)?
-        .sync_all()?;
-    #[cfg(test)]
-    placement_step("after the note sync");
+    let mut ours = match std::fs::File::create_new(to) {
+        Ok(_) => true,
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => false,
+        Err(err) => return Err(err),
+    };
+    if ours {
+        let mut note: MoveNote =
+            serde_json::from_slice(&std::fs::read(&into)?).map_err(std::io::Error::other)?;
+        note.reserved = true;
+        note.reserved_identity = file_identity(to);
+        std::fs::write(
+            &into,
+            serde_json::to_vec(&note).map_err(std::io::Error::other)?,
+        )?;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&into)?
+            .sync_all()?;
+        #[cfg(test)]
+        placement_step("after the note sync");
+        // The name may have changed hands while the note synced.
+        ours = holds_reservation(&note)?;
+    }
+    if !ours {
+        // The note goes first: a note without its part copy says that the copy landed.
+        remove_if_there(&into)?;
+        remove_if_there(part)?;
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!("{name} is already in the folder"),
+        ));
+    }
     let dir = to.parent().unwrap_or(Path::new(""));
     if let Err(err) = rename(part, to) {
         if err.kind() != std::io::ErrorKind::CrossesDevices {
@@ -593,6 +596,14 @@ impl Placer<'_> {
     ) -> std::io::Result<Option<PathBuf>> {
         if !src.try_exists()? {
             return Ok(None);
+        }
+        // A link that landed before its source could go (`move_with_publish`): the planned name is
+        // this download.
+        if let Some(identity) = identity_at(src)?
+            && identity_at(planned)? == Some(identity)
+        {
+            std::fs::remove_file(src)?;
+            return Ok(Some(planned.to_path_buf()));
         }
         let dir = planned.parent().unwrap_or(self.root);
         let name = planned.file_name().unwrap_or_default().to_string_lossy();

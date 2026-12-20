@@ -433,6 +433,9 @@ start, the fallback folder when the drive is offline: it names no other folder.
 - 2026-12-19: App `4cf3d8b4d` (#933) includes other copies in Saved here. The native port
   keeps source-aware access checks and counts shared ranges once. App `841b1891e` moves on
   one volume by link, then removes the source; a file that appears at the name keeps its bytes.
+  App `0e2375857`: a retry whose source and planned name are one file (the link landed, the
+  source did not go) removes the source and keeps the planned name, and a move without links
+  checks right after syncing its note that the name is still its empty reserved file.
   It publishes a finished cross-volume copy by hard link. On volumes without links (EXDEV, ENOTSUP,
   EOPNOTSUPP, EPERM) it holds the name with an exclusively created empty file, marks the note
   `reserved` with its identity (synced), and renames the synced temp copy over it; a file already
