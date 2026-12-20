@@ -1610,7 +1610,7 @@ mod tests {
 
     use serde_json::{Map, json};
 
-    use super::{ALBUM_PIN, MIRRORED_LIST, WatchState, join, staging_dir};
+    use super::{ALBUM_PIN, MIRRORED_LIST, STAGED, WatchState, join, sha256_file, staging_dir};
     use crate::mirror::LocalMirrorFiles;
     use crate::providers::staging::note_mirrored;
 
@@ -1678,5 +1678,68 @@ mod tests {
             watch_state.ledger.lock().expect("ledger").contains_key(key),
             "and its row"
         );
+    }
+
+    /// A file that replaced a staged copy at its path, and whose own import failed, leaves the old
+    /// ledger row. Removing the old entry keeps the replacement and its sidecar, and says so; an
+    /// unchanged staged copy still goes.
+    #[tokio::test]
+    async fn a_removal_keeps_a_different_file_that_replaced_the_staged_copy() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let storage = root.path().join("storage");
+        let staging = storage.join("staging");
+        std::fs::create_dir_all(&staging).expect("staging");
+        let storage = storage.to_str().expect("utf8");
+        let watch_state = state(storage, storage, &[]);
+        let mut gone = Vec::new();
+        for (i, name) in ["resized.mp4", "rewritten.mp4", "same.mp4"]
+            .iter()
+            .enumerate()
+        {
+            let path = staging.join(name);
+            std::fs::write(&path, vec![i as u8; 4096]).expect("staged copy");
+            let full = path.to_str().expect("utf8");
+            let stat = super::super::file_stat(&std::fs::symlink_metadata(full).expect("stat"));
+            let (id, sha256) = (format!("{i}").repeat(64), sha256_file(full).expect("hash"));
+            watch_state.ledger.lock().expect("ledger").insert(
+                format!("{STAGED}{name}"),
+                json!({ "id": id, "sha256": sha256, "size": stat.size, "mtimeMs": stat.mtime_ms.trunc() as i64 }),
+            );
+            gone.push((id, sha256));
+        }
+        // A different file now sits at each path, with its sidecar.
+        let resized = staging.join("resized.mp4");
+        std::fs::write(&resized, vec![9; 4097]).expect("replacement");
+        let rewritten = staging.join("rewritten.mp4");
+        let modified = std::fs::metadata(&rewritten)
+            .and_then(|meta| meta.modified())
+            .expect("mtime");
+        std::fs::write(&rewritten, vec![9; 4096]).expect("replacement");
+        // Same size and mtime, different bytes: only the hash tells them apart.
+        std::fs::File::options()
+            .write(true)
+            .open(&rewritten)
+            .and_then(|file| file.set_modified(modified))
+            .expect("set mtime");
+        for path in [&resized, &rewritten] {
+            std::fs::write(path.with_extension("mp4.json"), "{}").expect("sidecar");
+        }
+
+        let out = watch_state.forget_imported(&gone).await;
+
+        let fate = |i: usize| {
+            let key = format!("{}/{}", gone[i].0, gone[i].1);
+            out.iter()
+                .find(|(seen, _)| *seen == key)
+                .map(|(_, fate)| *fate)
+        };
+        assert_eq!(fate(0), Some("kept"), "a replacement of another size stays");
+        assert_eq!(fate(1), Some("kept"), "a same-size replacement stays");
+        assert_eq!(fate(2), Some("deleted"), "the unchanged copy goes");
+        for path in [&resized, &rewritten] {
+            assert_eq!(std::fs::read(path).expect("replacement")[0], 9);
+            assert!(path.with_extension("mp4.json").exists(), "with its sidecar");
+        }
+        assert!(!staging.join("same.mp4").exists());
     }
 }
