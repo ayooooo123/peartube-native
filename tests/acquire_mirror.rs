@@ -4004,7 +4004,8 @@ mod write_stall {
 
     use peartube_native::identify::Controller;
     use peartube_native::mirror::{
-        LocalMirrorFiles, MirrorError, MirrorHost, MirrorOptions, SoulseekSettings, YoutubeSettings,
+        LocalMirrorFiles, MirrorConfig, MirrorError, MirrorHost, MirrorOptions, SoulseekSettings,
+        YoutubeSettings,
     };
     use peartube_native::providers::soulseek::MoveFile;
     use peartube_native::providers::soulseek::client::{
@@ -6229,15 +6230,24 @@ mod write_stall {
 
     #[tokio::test]
     async fn a_resumed_soulseek_job_does_not_time_out_behind_the_startup_scan() {
-        soulseek_behind_scan(false).await;
+        soulseek_behind_scan(false, None).await;
     }
 
     #[tokio::test]
     async fn a_manual_retry_queues_behind_startup_and_dispatches_once() {
-        soulseek_behind_scan(true).await;
+        soulseek_behind_scan(true, None).await;
     }
 
-    async fn soulseek_behind_scan(manual: bool) {
+    #[tokio::test]
+    async fn changed_credentials_wait_for_the_startup_scan_before_resuming_soulseek() {
+        let config = MirrorConfig {
+            slsk_pass: Some("changed".into()),
+            ..MirrorConfig::default()
+        };
+        soulseek_behind_scan(false, Some(config)).await;
+    }
+
+    async fn soulseek_behind_scan(manual: bool, config: Option<MirrorConfig>) {
         let bench = Bench::new();
         let downloads = Arc::new(AtomicUsize::new(0));
         let id = interrupted_save(&bench, "soulseek", &downloads).await;
@@ -6262,6 +6272,10 @@ mod write_stall {
             async move { host.startup().await }
         });
         until!("startup holds the folder", !gate.calls().is_empty());
+        if let Some(config) = config {
+            host.configure(config);
+            tokio::task::yield_now().await;
+        }
         if manual {
             assert_eq!(job(&host, &id)["status"], "failed");
             for _ in 0..2 {
@@ -6784,6 +6798,32 @@ mod write_stall {
         assert_eq!(foreign.job, Some(("JOB_NOT_FOUND", id.to_owned())));
         assert_eq!(host.list_provider_jobs().len(), 2);
         host.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_matching_retry_after_cancel_returns_the_cancelled_job() {
+        for kind in SAVERS {
+            let bench = Bench::new();
+            let downloads = Arc::new(AtomicUsize::new(0));
+            let host = bench.host(stalling(kind, &downloads, false)).await;
+            let mut payload = restart_payload(kind);
+            let started = host.mirror_provider(kind, payload.clone()).await.unwrap();
+            let id = started["job"]["jobId"].as_str().unwrap();
+            until!("download starts", downloads.load(Ordering::SeqCst) == 1);
+            assert_eq!(cancel(&host, id).unwrap().unwrap()["status"], "cancelled");
+            payload["jobId"] = json!(id);
+            let retry = host.mirror_provider(kind, payload).await;
+            assert!(
+                retry.is_ok(),
+                "{kind}: matching retry was rejected: {retry:?}"
+            );
+            let retry = retry.unwrap();
+            assert_eq!(retry["queued"], false, "{kind}: {retry}");
+            assert_eq!(retry["job"]["jobId"], id);
+            assert_eq!(retry["job"]["status"], "cancelled");
+            assert_eq!(downloads.load(Ordering::SeqCst), 1);
+            host.close().await;
+        }
     }
 
     #[tokio::test]
