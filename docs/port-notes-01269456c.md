@@ -445,7 +445,9 @@ start, the fallback folder when the drive is offline: it names no other folder.
   name drops the move note, so Retry and Dismiss remove the temp folder and the download takes a
   free name. App `52bf1279f`: dropping the note also drops the identity in the plan, so the edited
   file is never claimed; the app's part removal after a link left the fallback, which
-  `publish_part` already kept apart.
+  `publish_part` already kept apart. App `903becd92`: a published copy (no part left) whose file at
+  the name is missing, not a file or another size drops the plan's identity before the note goes
+  with the temp folder, so an edit that changes the length is never claimed.
   It publishes a finished cross-volume copy by hard link. On volumes without links (EXDEV, ENOTSUP,
   EOPNOTSUPP, EPERM) it holds the name with an exclusively created empty file, marks the note
   `reserved` with its identity (synced), and renames the synced temp copy over it; a file already

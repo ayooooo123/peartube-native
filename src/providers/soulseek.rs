@@ -154,6 +154,14 @@ fn placing_error(failure: &str) -> String {
 /// stop cut: the copy did not land. A lookup that fails other than by a missing path ([`found`])
 /// is an error, never a copy that did not land: the note stays.
 fn landed_note(record: &PartDir) -> std::io::Result<Option<MoveNote>> {
+    let Some(note) = move_note(record)? else {
+        return Ok(None);
+    };
+    Ok(note_landed(record, &note)?.then_some(note))
+}
+
+/// The note of a move in the placement's temp folder `record`, or `None`.
+fn move_note(record: &PartDir) -> std::io::Result<Option<MoveNote>> {
     let dir = Path::new(&record.dir);
     let Some(owner) = found(std::fs::read_to_string(dir.join(PART_OWNER)))? else {
         return Ok(None);
@@ -164,27 +172,27 @@ fn landed_note(record: &PartDir) -> std::io::Result<Option<MoveNote>> {
     let Some(bytes) = found(std::fs::read(dir.join(PART_INTO)))? else {
         return Ok(None);
     };
-    let Ok(note) = serde_json::from_slice::<MoveNote>(&bytes) else {
-        return Ok(None);
-    };
-    let part = dir.join(PART_FILE);
+    Ok(serde_json::from_slice::<MoveNote>(&bytes).ok())
+}
+
+/// Whether the copy of `note` landed ([`landed_note`]).
+fn note_landed(record: &PartDir, note: &MoveNote) -> std::io::Result<bool> {
+    let part = Path::new(&record.dir).join(PART_FILE);
     let stat = found(std::fs::symlink_metadata(&note.to))?;
     if part.try_exists()? {
         // A stop before the rename over the empty file that the move reserved ([`publish_part`]):
         // the copy is the part.
         if note.reserved {
-            let held = holds_reservation(&note)?;
-            return Ok(held.then_some(note));
+            return holds_reservation(note);
         }
         let Some(identity) = identity_at(&part)? else {
-            return Ok(None);
+            return Ok(false);
         };
         if identity_at(Path::new(&note.to))? != Some(identity) {
-            return Ok(None);
+            return Ok(false);
         }
     }
-    let landed = stat.is_some_and(|meta| meta.is_file() && meta.len() == note.size);
-    Ok(landed.then_some(note))
+    Ok(stat.is_some_and(|meta| meta.is_file() && meta.len() == note.size))
 }
 
 /// `PART_DIR_NAME`: `.slsk-part-` and six letters or digits.
@@ -662,8 +670,13 @@ impl Placer<'_> {
         if !self.part_dir_in(record) {
             return;
         }
-        let note = match landed_note(record) {
-            Ok(Some(note)) => note,
+        let found_note = move_note(record).and_then(|note| {
+            let Some(note) = note else { return Ok(None) };
+            let published = !Path::new(&record.dir).join(PART_FILE).try_exists()?;
+            Ok(Some((note_landed(record, &note)?, published, note)))
+        });
+        let (landed, published, note) = match found_note {
+            Ok(Some(found)) => found,
             Ok(None) => return,
             Err(error) => {
                 eprintln!("soulseek finding a stopped move failed: {error}");
@@ -688,6 +701,14 @@ impl Placer<'_> {
         else {
             return;
         };
+        // A published copy that is no longer whole at the name is not this download: the plan
+        // forgets its identity, and the note goes with the temp folder (`remove_part_dir`).
+        if !landed {
+            if published {
+                p.identity = None;
+            }
+            return;
+        }
         // Old notes need the original download as proof. Never unlink a replacement source.
         let Ok(source) = found(copy_digest(Path::new(&note.from))) else {
             return;
