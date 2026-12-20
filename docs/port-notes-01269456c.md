@@ -431,12 +431,14 @@ start, the fallback folder when the drive is offline: it names no other folder.
   App `9b76bfb34` retires only the refused Load's Stop target. A lost reply or a disconnect during
   playback keeps the target available to Stop while the controller reconnects.
 - 2026-12-19: App `4cf3d8b4d` (#933) includes other copies in Saved here. The native port
-  keeps source-aware access checks and counts shared ranges once. App `83c513e69` publishes
+  keeps source-aware access checks and counts shared ranges once. App `fc43a0ce1` publishes
   a finished cross-volume copy by hard link. On volumes without links (EXDEV, ENOTSUP,
-  EOPNOTSUPP, EPERM) it renames the synced temp copy onto the name once no file holds it; a
-  file there keeps its bytes, and a rename across volumes leaves the placement pending. Manual
-  retry finishes the moves of a saved job. On Unix a restart between link and unlink
-  recognizes the two names for one file and checks the content before finishing the move.
-  Removing a library entry deletes its staged or mirrored file only while that file still has
-  the ledger row's size, mtime and SHA-256; a replacement keeps its bytes and sidecar (`kept`).
+  EOPNOTSUPP, EPERM) it holds the name with an exclusively created empty file and renames the
+  synced temp copy over it; a file already there keeps its bytes, a restart fills an empty
+  holder left by a stop, and a rename across volumes removes the holder and leaves the
+  placement pending. Manual retry finishes the moves of a saved job. On Unix a restart between
+  link and unlink recognizes the two names for one file and checks the content before finishing
+  the move. Removing a library entry deletes its staged or mirrored file only while that file
+  still has the ledger row's size, mtime and SHA-256, and is the same file (dev, inode, size,
+  mtime, ctime) after the hash; a replacement keeps its bytes and sidecar (`kept`).
   Stop still reaches the playing TV while the next Play dials it.

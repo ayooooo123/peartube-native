@@ -151,11 +151,18 @@ fn landed_note(record: &PartDir) -> std::io::Result<Option<MoveNote>> {
     };
     let part = dir.join(PART_FILE);
     if part.try_exists()? {
-        let Some(identity) = identity_at(&part)? else {
-            return Ok(None);
-        };
-        if identity_at(Path::new(&note.to))? != Some(identity) {
-            return Ok(None);
+        if found(std::fs::symlink_metadata(&note.to))?.is_some_and(|meta| meta.len() == 0) {
+            // The empty file that held the name for a rename without links (`publish_part`).
+            std::fs::rename(&part, &note.to)?;
+            let to = Path::new(&note.to);
+            crate::external::store::sync_parent_dir(to.parent().unwrap_or(Path::new("")))?;
+        } else {
+            let Some(identity) = identity_at(&part)? else {
+                return Ok(None);
+            };
+            if identity_at(Path::new(&note.to))? != Some(identity) {
+                return Ok(None);
+            }
         }
     }
     let landed = found(std::fs::symlink_metadata(&note.to))?
@@ -221,9 +228,10 @@ fn link_unsupported(err: &std::io::Error) -> bool {
 
 /// `publishPart`: publishes the whole, synced copy `part` at `to`; a direct copy would expose
 /// unfinished media to the scanner. A link fails on a file at `to`. A volume without links takes a
-/// rename of the temp file on the same volume: a file at `to` keeps its bytes (`AlreadyExists`)
-/// and the note and the copy go; a rename across volumes is never replaced by a copy at `to`, and
-/// the job waits.
+/// rename of the temp file on the same volume, over an empty file that holds the name for it: a
+/// file at `to` keeps its bytes (`AlreadyExists`) and the note and the copy go; a stop before the
+/// rename leaves the empty file, which the next start fills ([`landed_note`]). A rename across
+/// volumes is never replaced by a copy at `to`, and the job waits.
 fn publish_part(
     part: &Path,
     to: &Path,
@@ -236,25 +244,32 @@ fn publish_part(
         Err(_) => {}
     }
     let name = to.file_name().unwrap_or_default().to_string_lossy();
-    if found(std::fs::symlink_metadata(to))?.is_some() {
-        // The note goes first: a note without its part copy says that the copy landed.
-        if let Some(dir) = part.parent() {
-            remove_if_there(&dir.join(PART_INTO))?;
+    match std::fs::File::create_new(to) {
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            // The note goes first: a note without its part copy says that the copy landed.
+            if let Some(dir) = part.parent() {
+                remove_if_there(&dir.join(PART_INTO))?;
+            }
+            remove_if_there(part)?;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!("{name} is already in the folder"),
+            ));
         }
-        remove_if_there(part)?;
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::AlreadyExists,
-            format!("{name} is already in the folder"),
-        ));
+        Err(err) => return Err(err),
     }
     let dir = to.parent().unwrap_or(Path::new(""));
-    rename(part, to).map_err(|err| match err.kind() {
-        std::io::ErrorKind::CrossesDevices => std::io::Error::new(
+    if let Err(err) = rename(part, to) {
+        if err.kind() != std::io::ErrorKind::CrossesDevices {
+            return Err(err);
+        }
+        std::fs::remove_file(to)?;
+        return Err(std::io::Error::new(
             err.kind(),
             format!("the temp folder is on another drive than {}", dir.display()),
-        ),
-        _ => err,
-    })?;
+        ));
+    }
     crate::external::store::sync_parent_dir(dir)
 }
 

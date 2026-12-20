@@ -1535,7 +1535,8 @@ pub(super) fn writable_dir(files: &dyn MirrorFiles, dir: &str, now_ms: u64) -> b
 }
 
 /// `isRecordedFile`: the metadata of `full` while it is still the file a ledger `row` recorded, a
-/// plain file of its size, mtime and sha256 (`hash`, [`sha256_file`] but in tests).
+/// plain file of its size, mtime and sha256 (`hash`, [`sha256_file`] but in tests), and the same
+/// file after the hash as before it.
 fn recorded_file(
     full: &str,
     row: &Value,
@@ -1546,7 +1547,8 @@ fn recorded_file(
     let same = stat.is_file
         && row.get("size").and_then(Value::as_u64) == Some(stat.size)
         && row.get("mtimeMs").and_then(Value::as_f64) == Some(stat.mtime_ms.trunc())
-        && row.get("sha256").and_then(Value::as_str) == Some(hash(full)?.as_str());
+        && row.get("sha256").and_then(Value::as_str) == Some(hash(full)?.as_str())
+        && same_file(&std::fs::symlink_metadata(full)?, &meta);
     Ok(same.then_some(meta))
 }
 
@@ -1586,13 +1588,12 @@ fn verify_unchanged_staged_file(
     let Ok(cur) = std::fs::symlink_metadata(&file.full) else {
         return false;
     };
-    if !cur.is_file() || cur.len() != file.stat.size {
-        return false;
-    }
-    let Some(pre) = pre else {
-        return false;
-    };
-    if cur.len() != pre.len() || cur.modified().ok() != pre.modified().ok() {
+    cur.len() == file.stat.size && pre.is_some_and(|pre| same_file(&cur, pre))
+}
+
+/// `sameFile`: whether `cur` is the file of the earlier `pre`, unchanged.
+fn same_file(cur: &std::fs::Metadata, pre: &std::fs::Metadata) -> bool {
+    if !cur.is_file() || cur.len() != pre.len() || cur.modified().ok() != pre.modified().ok() {
         return false;
     }
     #[cfg(unix)]
