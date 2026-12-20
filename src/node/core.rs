@@ -2022,6 +2022,29 @@ pub async fn create_node(options: Value) -> Result<Arc<CoreNode>, NodeError> {
                     future
                 })
             },
+            add_access_key: {
+                let weak = weak.clone();
+                Arc::new(move |channel: String, epoch: u64, key: String| {
+                    let weak = weak.clone();
+                    let future: Pin<Box<dyn Future<Output = Result<(), String>> + Send>> =
+                        Box::pin(async move {
+                            let shared = weak.upgrade().ok_or_else(|| "Node closed".to_owned())?;
+                            let mut guard = shared.identity.lock().await;
+                            let identity = guard
+                                .as_mut()
+                                .ok_or_else(|| "Identity unavailable".to_owned())?;
+                            identity
+                                .add_access_key(
+                                    &json!({ "channel": channel, "epoch": epoch, "key": key }),
+                                )
+                                .await
+                                .map_err(|e| e.to_string())?;
+                            shared.refresh_from(identity);
+                            Ok(())
+                        });
+                    future
+                })
+            },
             cache_file: PathBuf::from(&storage_path).join("catalog-cache.json"),
             local_db: Some(shared.local_db.clone()),
             worklet,
