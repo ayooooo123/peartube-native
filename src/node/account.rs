@@ -293,11 +293,14 @@ struct State {
     current_topic: Option<[u8; 32]>,
     writer_cores: HashMap<String, Session>,
     auth_peers: HashSet<u64>,
-    pending_nonces: HashMap<u64, ([u8; 32], [u8; 32])>,
+    pending_nonces: HashMap<u64, PendingAuth>,
     served: HashMap<u64, ServeHandle>,
 }
 
 type ChangeListener = Box<dyn Fn() + Send + Sync>;
+
+/// The nonces of an auth that a peer began, and the session (bee) it began in.
+type PendingAuth = ([u8; 32], [u8; 32], Arc<Autobee>);
 
 /// Private Account Sync Autobee subsystem.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -509,20 +512,31 @@ impl AccountSync {
         None
     }
 
-    fn attach_replicated_conn(&self, conn: &ConnectionHandle) {
+    /// Lists `conn_id` among the authenticated peers of the open session, unless it is not
+    /// `session`, the one its auth began in: an auth that a close or a rollback outlived never
+    /// joins the session after it.
+    fn join_session(
+        &self,
+        conn_id: u64,
+        _session: &Arc<Autobee>,
+    ) -> Option<(Corestore, Arc<Autobee>, Arc<WakeupSwarm>, bool)> {
+        let mut st = lock(&self.state);
+        let (Some(store), Some(bee), Some(wakeup)) =
+            (st.store.clone(), st.bee.clone(), st.wakeup.clone())
+        else {
+            return None;
+        };
+        let inserted = st.auth_peers.insert(conn_id);
+        Some((store, bee, wakeup, inserted))
+    }
+
+    fn attach_replicated_conn(&self, conn: &ConnectionHandle, session: &Arc<Autobee>) -> bool {
         if conn.destroyed() {
-            return;
+            return false;
         }
         let conn_id = conn.id();
-        let (store, bee, wakeup, inserted) = {
-            let mut st = lock(&self.state);
-            let (Some(store), Some(bee), Some(wakeup)) =
-                (st.store.clone(), st.bee.clone(), st.wakeup.clone())
-            else {
-                return;
-            };
-            let inserted = st.auth_peers.insert(conn_id);
-            (store, bee, wakeup, inserted)
+        let Some((store, bee, wakeup, inserted)) = self.join_session(conn_id, session) else {
+            return false;
         };
         if inserted {
             self.host.network().replication().attach_secondary_store(
@@ -549,6 +563,7 @@ impl AccountSync {
             let _ = bee_update.update().await;
         });
         self.notify_change();
+        true
     }
 
     fn serve_auth_on_conn(&self, conn: &ConnectionHandle) {
@@ -576,18 +591,20 @@ impl AccountSync {
                         let Some(mut auth_key) = acc.auth_key_for_session() else {
                             return Err("Account sync unavailable".to_owned());
                         };
-                        let has_store = lock(&acc.state).store.is_some();
+                        let session = {
+                            let st = lock(&acc.state);
+                            st.bee.clone().filter(|_| st.store.is_some())
+                        };
                         let remote_pub = crate::traffic::Connection::remote_public_key(&conn);
-                        if !has_store || remote_pub.is_none() {
+                        let (Some(session), Some(remote_pub)) = (session, remote_pub) else {
                             auth_key.zeroize();
                             return Err("Account sync unavailable".to_owned());
-                        }
-                        let remote_pub = remote_pub.expect("checked above");
+                        };
                         let local_pub = acc.host.network().peer_key();
                         let nonce_b: [u8; 32] = rand::random();
                         lock(&acc.state)
                             .pending_nonces
-                            .insert(conn.id(), (nonce_a, nonce_b));
+                            .insert(conn.id(), (nonce_a, nonce_b, session));
                         let mac = compute_account_auth_mac(
                             &auth_key,
                             "resp",
@@ -616,7 +633,7 @@ impl AccountSync {
                         let Some(mut auth_key) = acc.auth_key_for_session() else {
                             return Ok(AccountAuthAck { ok: false }.into());
                         };
-                        let (Some((saved_a, saved_b)), Some(remote_pub)) =
+                        let (Some((saved_a, saved_b, session)), Some(remote_pub)) =
                             (saved, crate::traffic::Connection::remote_public_key(&conn))
                         else {
                             auth_key.zeroize();
@@ -642,8 +659,8 @@ impl AccountSync {
                         if !ct_eq_32(&expected, &mac) {
                             return Ok(AccountAuthAck { ok: false }.into());
                         }
-                        acc.attach_replicated_conn(&conn);
-                        Ok(AccountAuthAck { ok: true }.into())
+                        let ok = acc.attach_replicated_conn(&conn, &session);
+                        Ok(AccountAuthAck { ok }.into())
                     }
                     _ => Err("Unknown account auth op".to_owned()),
                 }
@@ -689,18 +706,19 @@ impl AccountSync {
         let Some(mut auth_key) = self.auth_key_for_session() else {
             return;
         };
-        let ready = {
+        let session = {
             let st = lock(&self.state);
-            st.store.is_some() && !st.auth_peers.contains(&conn.id())
+            st.bee
+                .clone()
+                .filter(|_| st.store.is_some() && !st.auth_peers.contains(&conn.id()))
         };
-        let Some(remote_pub) = crate::traffic::Connection::remote_public_key(&conn) else {
+        let (Some(session), Some(remote_pub)) = (
+            session,
+            crate::traffic::Connection::remote_public_key(&conn),
+        ) else {
             auth_key.zeroize();
             return;
         };
-        if !ready {
-            auth_key.zeroize();
-            return;
-        }
         let local_pub = self.host.network().peer_key();
         if !force && local_pub <= remote_pub {
             auth_key.zeroize();
@@ -771,7 +789,7 @@ impl AccountSync {
             Ok(Body::AccountAuthAck(AccountAuthAck { ok: true }))
         );
         if ok {
-            self.attach_replicated_conn(&conn);
+            self.attach_replicated_conn(&conn, &session);
         }
         ctrl.close();
     }
@@ -1830,6 +1848,83 @@ mod tests {
             local, own_local,
             "another founder's legacy namespace is left alone"
         );
+    }
+
+    /// A host with no vault, for a blind mirror of one account.
+    struct BlindHost(Arc<Network>);
+
+    impl AccountHost for BlindHost {
+        fn closing(&self) -> bool {
+            false
+        }
+        fn vault(&self) -> Option<VaultIdentity> {
+            None
+        }
+        fn is_vault_locked(&self) -> bool {
+            false
+        }
+        fn founded_key(&self) -> String {
+            String::new()
+        }
+        fn network(&self) -> Arc<Network> {
+            self.0.clone()
+        }
+        fn update(&self) {}
+    }
+
+    /// An auth that began before a pairing rollback reopened the account never joins the session
+    /// after it.
+    #[tokio::test]
+    async fn an_auth_from_a_rolled_back_session_never_joins_the_next() {
+        let dir = tempfile::tempdir().expect("dir");
+        let blackhole = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("blackhole");
+        let network = Network::open(
+            Corestore::open(&dir.path().join("network")).expect("store"),
+            vec![blackhole.local_addr().expect("address").to_string()],
+            None,
+            0,
+            None,
+            None,
+            false,
+            false,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+        .await
+        .expect("network");
+        let acc = AccountSync::create(
+            AccountOptions {
+                storage: dir.path().join("account"),
+                wal: false,
+                join: false,
+                tracker: String::new(),
+                found: false,
+                blind_mirror_account: true,
+                account_key: "ab".repeat(32),
+                account_auth_key: Some([7; 32]),
+            },
+            Arc::new(BlindHost(network.clone())),
+        )
+        .await
+        .expect("account");
+        let before = lock(&acc.state).bee.clone().expect("open");
+        acc.enter_provisional(1);
+        acc.reconcile_after_rollback(1, true, false)
+            .await
+            .expect("rollback");
+        assert!(
+            acc.join_session(9, &before).is_none(),
+            "an auth of the rolled back session does not join"
+        );
+        assert!(lock(&acc.state).auth_peers.is_empty());
+        let after = lock(&acc.state).bee.clone().expect("reopened");
+        assert!(
+            acc.join_session(9, &after).is_some(),
+            "an auth of the open session joins it"
+        );
+        acc.close().await;
+        network.close().await;
     }
 
     #[test]

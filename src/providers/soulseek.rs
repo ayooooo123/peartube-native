@@ -306,6 +306,8 @@ fn move_with_publish(
         Ok(())
     };
     free()?;
+    #[cfg(test)]
+    placement_step("after the check");
     if rename(from, to).is_ok() {
         return Ok(());
     }
@@ -667,6 +669,8 @@ impl Placer<'_> {
         {
             return;
         }
+        #[cfg(test)]
+        placement_step("after the hash");
         if held
             && let Err(error) = std::fs::rename(&part, &to).and_then(|()| {
                 crate::external::store::sync_parent_dir(to.parent().unwrap_or(Path::new("")))
@@ -7167,6 +7171,90 @@ mod placing_retention_tests {
         assert!(!from.try_exists()?);
         assert!(part_dirs(&root).is_empty(), "the stale temp folder went");
         assert!(saved_jobs(storage.path())[0]["placing"].is_null());
+        Ok(())
+    }
+
+    #[test]
+    fn a_move_on_one_volume_never_replaces_a_file_that_appears_after_the_check()
+    -> std::io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let from = root.path().join("One.flac");
+        let to = root.path().join("Album").join("One.flac");
+        std::fs::create_dir_all(root.path().join("Album"))?;
+        std::fs::write(&from, track(1))?;
+        let part_dir = root.path().join(format!("{PART_DIR_PREFIX}Ab12Cd"));
+        std::fs::create_dir(&part_dir)?;
+        PLACE_STEPS.set(Some(Box::new({
+            let to = to.clone();
+            // Another program makes the file just after the check.
+            move |at: &str| {
+                if at == "after the check" {
+                    std::fs::write(&to, b"theirs").expect("theirs");
+                }
+            }
+        })));
+        let moved = default_move_file()(&from, &to, &part_dir);
+        PLACE_STEPS.set(None);
+        assert_eq!(
+            moved.expect_err("taken").kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(
+            std::fs::read(&to)?,
+            b"theirs",
+            "the file of the other program keeps its bytes"
+        );
+        assert_eq!(
+            std::fs::read(&from)?,
+            track(1),
+            "the download keeps its bytes"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_restart_never_renames_the_copy_over_a_file_that_took_the_reserved_name()
+    -> std::io::Result<()> {
+        let storage = tempfile::tempdir()?;
+        let root = storage.path().join("staging");
+        let dir = root.join(format!("{PART_DIR_PREFIX}Ab12Cd"));
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(dir.join(PART_OWNER), "token")?;
+        let name = "01 - One.flac";
+        let work = one_track_job(storage.path(), "copy", Some((&dir, "token")));
+        let (from, to) = (work.join(name), root.join(name));
+        move_with_publish(&from, &to, &dir, &cross_device_rename, &|part, dest| {
+            publish_part(
+                part,
+                dest,
+                |_, _| Err(std::io::ErrorKind::CrossesDevices.into()),
+                |_, _| Err(std::io::Error::other("the process stopped")),
+            )
+        })
+        .expect_err("stopped");
+        // While the restart reads the copy, another program puts its file at the name.
+        PLACE_STEPS.set(Some(Box::new({
+            let to = to.clone();
+            move |at: &str| {
+                if at == "after the hash" {
+                    std::fs::remove_file(&to).expect("holder");
+                    std::fs::write(&to, b"theirs").expect("theirs");
+                }
+            }
+        })));
+        let moves = move_without_links(std::io::ErrorKind::CrossesDevices, rename_part);
+        plugin(storage.path(), &Arc::default(), &served(&[]), moves).stop();
+        PLACE_STEPS.set(None);
+        assert_eq!(
+            std::fs::read(&to)?,
+            b"theirs",
+            "the file that took the name keeps its bytes"
+        );
+        assert_eq!(
+            std::fs::read(root.join("01 - One (2).flac"))?,
+            track(1),
+            "the download takes a free name"
+        );
         Ok(())
     }
 
