@@ -429,6 +429,58 @@ struct Placing {
     /// is this download, so a recovery can still put it on the list of mirrored files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     identity: Option<String>,
+    /// The download's SHA-256: a recovery claims a file at `to` as this download only while it
+    /// holds these bytes ([`held_by_plan`]), since an edit in place keeps the identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sha256: Option<String>,
+}
+
+/// The file at a path as it is read: identity, size, modification and change time. A new file or
+/// an edit in place changes it.
+type Stamp = (
+    Option<String>,
+    u64,
+    std::time::SystemTime,
+    Option<(i64, i64)>,
+);
+
+/// [`Stamp`] of the file at `path`.
+fn stamp_at(path: &Path) -> std::io::Result<Stamp> {
+    let meta = std::fs::symlink_metadata(path)?;
+    #[cfg(unix)]
+    let changed = {
+        use std::os::unix::fs::MetadataExt;
+        Some((meta.ctime(), meta.ctime_nsec()))
+    };
+    #[cfg(not(unix))]
+    let changed: Option<(i64, i64)> = None;
+    Ok((identity_at(path)?, meta.len(), meta.modified()?, changed))
+}
+
+/// `holdsCopy`: whether the file at `path` holds the bytes whose SHA-256 is `sha256`, unchanged
+/// while they were read. An edit in place keeps a file's identity, so only its bytes show that it
+/// is still the download. No `sha256` (a plan of an earlier version) proves nothing.
+fn holds_copy(path: &Path, sha256: Option<&str>) -> std::io::Result<bool> {
+    let Some(sha256) = sha256 else {
+        return Ok(false);
+    };
+    let before = stamp_at(path)?;
+    Ok(copy_digest(path)? == sha256 && stamp_at(path)? == before)
+}
+
+/// `heldByPlan`: whether the file at `planned` is the download of the plan entry `p`: it has the
+/// identity in the plan and still the download's bytes ([`holds_copy`]). A file with the identity
+/// and other bytes was edited in place: the plan forgets it.
+fn held_by_plan(p: &mut Placing, planned: &Path) -> std::io::Result<bool> {
+    if p.identity.is_none() || identity_at(planned)? != p.identity {
+        return Ok(false);
+    }
+    if holds_copy(planned, p.sha256.as_deref())? {
+        return Ok(true);
+    }
+    p.identity = None;
+    p.sha256 = None;
+    Ok(false)
 }
 
 /// A file's identity on disk (`dev:ino`), `None` for anything but a plain file. A rename keeps it:
@@ -636,13 +688,15 @@ impl Placer<'_> {
     /// `removeStalePartDir`: removes the temp folder that a stopped placement of `placing` left,
     /// before the placement is tried again: its part copy can take the room that the new copy
     /// needs. The folder is in the import folder of the plan. A move across file systems that
-    /// stopped after its copy landed is finished first ([`Self::land_stopped_move`]). Answers
-    /// whether the record can go.
+    /// stopped after its copy landed is finished first ([`Self::land_stopped_move`]); a plan that
+    /// forgot the file at the note's name is `save`d before the note goes. Answers whether the
+    /// record can go.
     fn remove_stale_part_dir(
         &self,
         record: Option<&PartDir>,
         placing: Option<&mut [Placing]>,
         work_dir: &Path,
+        save: &dyn Fn(&[Placing]) -> bool,
     ) -> bool {
         let root = placing
             .as_deref()
@@ -653,8 +707,18 @@ impl Placer<'_> {
             move_file: self.move_file,
             storage: self.storage,
         };
-        if let (Some(record), Some(placing)) = (record, placing) {
-            placer.land_stopped_move(record, placing, work_dir);
+        if let (Some(record), Some(placing)) = (record, placing)
+            && placer.land_stopped_move(record, placing, work_dir)
+        {
+            // The note proves that the saved identity is wrong: it stays while the plan that
+            // forgot it is not saved.
+            if !save(placing) {
+                return false;
+            }
+            if let Err(error) = remove_if_there(&Path::new(&record.dir).join(PART_INTO)) {
+                eprintln!("soulseek source removal failed: {error}");
+                return false;
+            }
         }
         placer.remove_part_dir(record)
     }
@@ -666,9 +730,16 @@ impl Placer<'_> {
     /// then the steps that follow a move: the sidecar and the list, which lets the note go. The
     /// plan entry names where the file is, so the placement does not copy it again. A source that
     /// does not go, or a list that is not written, keeps the note, and the placement waits.
-    fn land_stopped_move(&self, record: &PartDir, placing: &mut [Placing], work_dir: &Path) {
+    /// Answers whether the plan forgot which file at the note's name is this download: then the
+    /// note may go once the plan is saved.
+    fn land_stopped_move(
+        &self,
+        record: &PartDir,
+        placing: &mut [Placing],
+        work_dir: &Path,
+    ) -> bool {
         if !self.part_dir_in(record) {
-            return;
+            return false;
         }
         let found_note = move_note(record).and_then(|note| {
             let Some(note) = note else { return Ok(None) };
@@ -677,10 +748,10 @@ impl Placer<'_> {
         });
         let (landed, published, note) = match found_note {
             Ok(Some(found)) => found,
-            Ok(None) => return,
+            Ok(None) => return false,
             Err(error) => {
                 eprintln!("soulseek finding a stopped move failed: {error}");
-                return;
+                return false;
             }
         };
         let root = resolve(self.root);
@@ -692,68 +763,53 @@ impl Placer<'_> {
                 == Some(p.from.as_str())
                 && resolve(&work_dir.join(&p.from)) == Path::new(&note.from)
         }) else {
-            return;
+            return false;
         };
         let Some(rel) = to
             .strip_prefix(&root)
             .ok()
             .filter(|rel| !rel.as_os_str().is_empty())
         else {
-            return;
+            return false;
         };
-        // A published copy that is no longer whole at the name is not this download: the plan
-        // forgets its identity, and the note goes with the temp folder (`remove_part_dir`).
+        // The file at the name is not this download: the plan forgets it, and once the plan is
+        // saved the note goes, so the temp folder can go and the download takes a free name. The
+        // download stays.
+        let not_ours = |p: &mut Placing| {
+            p.identity = None;
+            p.sha256 = None;
+            true
+        };
+        // A published copy that is no longer whole at the name is not this download.
         if !landed {
-            if published {
-                p.identity = None;
-            }
-            return;
+            return published && not_ours(p);
         }
         // Old notes need the original download as proof. Never unlink a replacement source.
         let Ok(source) = found(copy_digest(Path::new(&note.from))) else {
-            return;
+            return false;
         };
         let Some(expected) = note.sha256.as_ref().or(source.as_ref()) else {
-            return;
+            return false;
         };
         let part = Path::new(&record.dir).join(PART_FILE);
         let held = note.reserved && part.try_exists().unwrap_or(false);
-        // The file at the name as it is read: a new file or an edit in place changes it.
-        let stamp = || -> std::io::Result<_> {
-            let meta = std::fs::symlink_metadata(&to)?;
-            #[cfg(unix)]
-            let changed = {
-                use std::os::unix::fs::MetadataExt;
-                Some((meta.ctime(), meta.ctime_nsec()))
-            };
-            #[cfg(not(unix))]
-            let changed: Option<(i64, i64)> = None;
-            Ok((identity_at(&to)?, meta.len(), meta.modified()?, changed))
-        };
-        // The file at the name is not this copy: the note goes, so the temp folder can go and the
-        // download takes a free name. The download stays, and the plan forgets the identity.
-        let not_ours = |p: &mut Placing| {
-            p.identity = None;
-            if let Err(error) = std::fs::remove_file(Path::new(&record.dir).join(PART_INTO)) {
-                eprintln!("soulseek source removal failed: {error}");
-            }
-        };
+        let stamp = || stamp_at(&to);
         let Ok(before) = (if held { Ok(None) } else { stamp().map(Some) }) else {
-            return;
+            return false;
         };
         if source.as_ref().is_some_and(|hash| hash != expected) {
-            return;
+            return false;
         }
         match copy_digest(if held { &part } else { &to }) {
             Ok(hash) if &hash == expected => {}
             Ok(_) if !held => return not_ours(p),
-            _ => return,
+            _ => return false,
         }
         #[cfg(test)]
         placement_step("after the hash");
         // The name may have changed hands while the files were read.
         if held && !holds_reservation(&note).unwrap_or(false) {
-            return;
+            return false;
         }
         if !held && stamp().ok() != before {
             return not_ours(p);
@@ -764,14 +820,15 @@ impl Placer<'_> {
             })
         {
             eprintln!("soulseek finishing a stopped move failed: {error}");
-            return;
+            return false;
         }
         if let Err(error) = remove_if_there(Path::new(&note.from)) {
             eprintln!("soulseek source removal failed: {error}");
-            return;
+            return false;
         }
         p.to = rel.to_string_lossy().into_owned();
         p.identity = file_identity(&to);
+        p.sha256 = Some(expected.clone());
         let followed = match &p.sidecar {
             Some(text) => write_sidecar(&to, text),
             None => Ok(()),
@@ -787,6 +844,7 @@ impl Placer<'_> {
         if let Err(error) = followed {
             eprintln!("soulseek finishing a stopped move failed: {error}");
         }
+        false
     }
 
     /// `importFolderUp`: whether the import folder `root` is there. Only the storage's own
@@ -887,11 +945,10 @@ impl Placer<'_> {
                         dst
                     }
                     // The download moved before the stop, and the list write after it may not
-                    // have landed: the file at the planned name is this download only when it
-                    // has the identity in the plan. A lookup that fails (an album folder that
+                    // have landed ([`held_by_plan`]). A lookup that fails (an album folder that
                     // denies access) keeps the plan for the next start.
                     None => {
-                        if p.identity.is_none() || identity_at(&planned)? != p.identity {
+                        if !held_by_plan(p, &planned)? {
                             return Ok(());
                         }
                         planned
@@ -1364,12 +1421,7 @@ impl Provider {
             .staging_root
             .unwrap_or_else(|| join(&options.storage, "staging"));
         let restored = if durable {
-            let placer = Placer {
-                root: Path::new(&staging_root),
-                move_file: &options.move_file,
-                storage: &options.storage,
-            };
-            load_persisted_jobs(&options.storage, &placer, (options.now_ms)())
+            load_persisted_jobs(&options.storage, (options.now_ms)())
         } else {
             Vec::new()
         };
@@ -1414,6 +1466,10 @@ impl Provider {
             // list first.
             let restored = provider.state().jobs.clone();
             for job in restored {
+                // The temp folder that a stopped placement left goes before the placement is tried
+                // again. Its record stays while the folder does not go (the drive is offline or
+                // read-only): it is the only way to find the copy that a stopped move left there.
+                provider.remove_job_part_dir(&job);
                 if let Some(failure) = provider.finish_job_placing(&job) {
                     job.record.lock().expect("soulseek job").error = Some(placing_error(&failure));
                 }
@@ -1433,6 +1489,31 @@ impl Provider {
 
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
         self.0.state.lock().expect("soulseek state")
+    }
+
+    /// `removeStalePartDir` for `job`, outside its lock: a plan that forgot the file at a stopped
+    /// move's name is saved on the job list before the note goes. Drops the record of a temp
+    /// folder that went. The caller keeps other placements of `job` out (`dismissing`, or a start).
+    fn remove_job_part_dir(&self, job: &Job) {
+        let (record, mut placing) = {
+            let record = job.record.lock().expect("soulseek job");
+            (record.part_dir.clone(), record.placing.clone())
+        };
+        let save = |plan: &[Placing]| {
+            job.record.lock().expect("soulseek job").placing = Some(plan.to_vec());
+            self.save_jobs()
+        };
+        let removed = self.placer().remove_stale_part_dir(
+            record.as_ref(),
+            placing.as_deref_mut(),
+            &job.work_dir,
+            &save,
+        );
+        let mut record = job.record.lock().expect("soulseek job");
+        record.placing = placing;
+        if removed {
+            record.part_dir = None;
+        }
     }
 
     fn placer(&self) -> Placer<'_> {
@@ -1528,9 +1609,9 @@ impl Provider {
         // A plan from before plans named their import folder takes the one it places into, in the
         // same save as the record of the temp folder: a later start that falls back to another
         // folder (the drive is offline) still looks for the temp folder, and places, there.
-        // A plan entry without an identity (an earlier version wrote none) takes its download's in
-        // the same save: a rename keeps it, so a stop after the move and before the next save
-        // still finds which file at `to` is this download, and lists it as mirrored.
+        // A plan entry without an identity or a SHA-256 (an earlier version wrote none) takes its
+        // download's in the same save: a rename keeps both, so a stop after the move and before
+        // the next save still finds which file at `to` is this download, and lists it as mirrored.
         let named = plan_root(&placing).is_some();
         let saved_root = root.to_string_lossy().into_owned();
         for p in &mut placing {
@@ -1541,8 +1622,18 @@ impl Provider {
                 .file_name()
                 .and_then(|name| name.to_str())
                 == Some(p.from.as_str());
-            if p.identity.is_none() && plain {
-                p.identity = file_identity(&job.work_dir.join(&p.from));
+            if !plain {
+                continue;
+            }
+            let src = job.work_dir.join(&p.from);
+            if p.identity.is_none() {
+                p.identity = file_identity(&src);
+            }
+            if p.sha256.is_none() {
+                match found(copy_digest(&src)) {
+                    Ok(digest) => p.sha256 = digest,
+                    Err(error) => return Some(error.to_string()),
+                }
             }
         }
         let part_dir = match self.record_part_dir(job, &root, Some(placing.clone())) {
@@ -2614,25 +2705,29 @@ impl Provider {
                 // The plan is saved before the first file moves: a process that stops between two
                 // moves, or before the next save, comes back with `placing` and finishes the moves
                 // (`finish_job_placing`). It must not download again: the next import adds the files.
-                let plan: Vec<Placing> = downloaded
+                let plan = downloaded
                     .iter()
                     .zip(&dests)
-                    .map(|((_, tmp_path, _), dest)| Placing {
-                        from: tmp_path
-                            .file_name()
-                            .unwrap_or_default()
-                            .to_string_lossy()
-                            .into_owned(),
-                        to: dest
-                            .strip_prefix(root)
-                            .unwrap_or(dest)
-                            .to_string_lossy()
-                            .into_owned(),
-                        root: Some(resolve(root).to_string_lossy().into_owned()),
-                        sidecar: sidecar.clone(),
-                        identity: file_identity(tmp_path),
+                    .map(|((_, tmp_path, _), dest)| {
+                        Ok(Placing {
+                            from: tmp_path
+                                .file_name()
+                                .unwrap_or_default()
+                                .to_string_lossy()
+                                .into_owned(),
+                            to: dest
+                                .strip_prefix(root)
+                                .unwrap_or(dest)
+                                .to_string_lossy()
+                                .into_owned(),
+                            root: Some(resolve(root).to_string_lossy().into_owned()),
+                            sidecar: sidecar.clone(),
+                            identity: file_identity(tmp_path),
+                            sha256: Some(copy_digest(tmp_path)?),
+                        })
                     })
-                    .collect();
+                    .collect::<std::io::Result<Vec<Placing>>>()
+                    .map_err(io)?;
                 // The plan, its temp folder and `saved` are saved in one step: a job with a plan is
                 // saved, so it is never downloaded again (`retry_job`). A plan that is not saved
                 // cannot finish after a stop between two moves: no file moves, the job keeps no
@@ -3385,17 +3480,7 @@ impl Provider {
                 if placing.is_some() {
                     // A temp folder that a restart could not remove goes first: its part copy can
                     // take the room that the moves need.
-                    {
-                        let mut guard = job.record.lock().expect("soulseek job");
-                        let record = &mut *guard;
-                        if self.placer().remove_stale_part_dir(
-                            record.part_dir.as_ref(),
-                            record.placing.as_deref_mut(),
-                            &job.work_dir,
-                        ) {
-                            record.part_dir = None;
-                        }
-                    }
+                    self.remove_job_part_dir(&job);
                     if let Some(failure) = self.finish_job_placing(&job) {
                         let mut record = job.record.lock().expect("soulseek job");
                         record.error = Some(placing_error(&failure));
@@ -3449,16 +3534,10 @@ impl Provider {
                     return Some(Value::Object(job.view(self.now())));
                 }
                 record.dismissing = true;
+                drop(guard);
                 // A temp folder that a restart could not remove goes first: its part copy can take
                 // the room that the moves need.
-                if self.placer().remove_stale_part_dir(
-                    record.part_dir.as_ref(),
-                    record.placing.as_deref_mut(),
-                    &job.work_dir,
-                ) {
-                    record.part_dir = None;
-                }
-                drop(guard);
+                self.remove_job_part_dir(&job);
                 let failure = self.finish_job_placing(&job);
                 {
                     let mut record = job.record.lock().expect("soulseek job");
@@ -4174,7 +4253,7 @@ fn is_transient_error(error: &SoulseekError) -> bool {
         || contains_ignore_case(&error.message, "upload denied"))
 }
 
-fn load_persisted_jobs(storage: &str, placer: &Placer<'_>, now: u64) -> Vec<Arc<Job>> {
+fn load_persisted_jobs(storage: &str, now: u64) -> Vec<Arc<Job>> {
     let path = Path::new(storage).join(JOBS_FILENAME);
     // A corrupt snapshot is moved aside and later saves refuse, so a bad file never costs the
     // durable jobs it held. One bad entry is skipped; the others load.
@@ -4196,7 +4275,7 @@ fn load_persisted_jobs(storage: &str, placer: &Placer<'_>, now: u64) -> Vec<Arc<
     };
     let mut jobs = Vec::new();
     for entry in entries {
-        let Ok(mut entry) = serde_json::from_value::<PersistedJob>(entry) else {
+        let Ok(entry) = serde_json::from_value::<PersistedJob>(entry) else {
             continue;
         };
         if entry.id.is_empty() || entry.request.username.is_empty() || entry.items.is_empty() {
@@ -4225,12 +4304,9 @@ fn load_persisted_jobs(storage: &str, placer: &Placer<'_>, now: u64) -> Vec<Arc<
         if closed_while_saving {
             status = "failed";
         }
-        // The temp folder that a stopped placement left goes before the placement is tried again.
-        // Its record stays while the folder does not go (the drive is offline or read-only): it is
-        // the only way to find the copy that a stopped move left there.
-        let part_dir = entry.part_dir.filter(|record| {
-            !placer.remove_stale_part_dir(Some(record), entry.placing.as_deref_mut(), &work_dir)
-        });
+        // The temp folder that a stopped placement left goes once every job is loaded
+        // (`Provider::new`).
+        let part_dir = entry.part_dir;
         // A plan is finished once every job is loaded (`Provider::new`): its temp folder goes on
         // the saved job list first.
         let placing = entry.placing;
@@ -4441,13 +4517,7 @@ mod persisted_jobs_tests {
 
     /// The saved jobs of `storage`, restored with the default mover and the storage dir as import root.
     fn load_jobs(storage: &str) -> Vec<Arc<Job>> {
-        let move_file = default_move_file();
-        let placer = Placer {
-            root: Path::new(storage),
-            move_file: &move_file,
-            storage,
-        };
-        load_persisted_jobs(storage, &placer, NOW)
+        load_persisted_jobs(storage, NOW)
     }
 
     fn entry(id: &str, items: Value) -> Value {
@@ -5137,6 +5207,7 @@ mod placing_retention_tests {
             root: None,
             sidecar: None,
             identity: None,
+            sha256: None,
         }]);
         let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
         let newer = std::thread::spawn({

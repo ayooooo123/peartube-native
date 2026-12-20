@@ -447,7 +447,13 @@ start, the fallback folder when the drive is offline: it names no other folder.
   file is never claimed; the app's part removal after a link left the fallback, which
   `publish_part` already kept apart. App `903becd92`: a published copy (no part left) whose file at
   the name is missing, not a file or another size drops the plan's identity before the note goes
-  with the temp folder, so an edit that changes the length is never claimed.
+  with the temp folder, so an edit that changes the length is never claimed. App `5e8508c97`: each
+  plan entry records the download's SHA-256 before the first move (`finish_job_placing` takes it
+  for an older plan); `held_by_plan` claims a file at the planned name only while it has the
+  identity and those bytes, unchanged while read, so a same-volume link edited in place is not
+  listed. A recovery that forgets the identity saves the job list before the note goes
+  (`remove_job_part_dir`), and stale temp folders are removed in `Provider::new`, once every job
+  is loaded, so that save holds every job.
   It publishes a finished cross-volume copy by hard link. On volumes without links (EXDEV, ENOTSUP,
   EOPNOTSUPP, EPERM) it holds the name with an exclusively created empty file, marks the note
   `reserved` with its identity (synced), and renames the synced temp copy over it; a file already
