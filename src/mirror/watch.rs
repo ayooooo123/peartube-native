@@ -1217,18 +1217,9 @@ impl WatchState {
             return;
         }
         let pre_meta = if drop {
-            let Ok(meta) = std::fs::symlink_metadata(&file.full) else {
+            let Ok(Some(meta)) = recorded_file(&file.full, &row) else {
                 return;
             };
-            if !meta.is_file() {
-                return;
-            }
-            let Ok(digest) = sha256_file(&file.full) else {
-                return;
-            };
-            if digest != row_sha256 {
-                return;
-            }
             Some(meta)
         } else {
             None
@@ -1313,6 +1304,16 @@ impl WatchState {
                 keep(&mut out);
                 continue;
             };
+            // Another file may have replaced the recorded one at this path; delete only the
+            // recorded bytes.
+            match recorded_file(&full, &row) {
+                Ok(Some(_)) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                _ => {
+                    keep(&mut out);
+                    continue;
+                }
+            }
             if self.files.remove_file(&full).is_err() {
                 keep(&mut out);
                 continue;
@@ -1531,6 +1532,18 @@ pub(super) fn writable_dir(files: &dyn MirrorFiles, dir: &str, now_ms: u64) -> b
     );
     files.mkdirs(dir);
     files.write(&probe, "").is_ok() && files.remove_file(&probe) == Ok(true)
+}
+
+/// `isRecordedFile`: the metadata of `full` while it is still the file a ledger `row` recorded, a
+/// plain file of its size, mtime and sha256.
+fn recorded_file(full: &str, row: &Value) -> std::io::Result<Option<std::fs::Metadata>> {
+    let meta = std::fs::symlink_metadata(full)?;
+    let stat = super::file_stat(&meta);
+    let same = stat.is_file
+        && row.get("size").and_then(Value::as_u64) == Some(stat.size)
+        && row.get("mtimeMs").and_then(Value::as_f64) == Some(stat.mtime_ms.trunc())
+        && row.get("sha256").and_then(Value::as_str) == Some(sha256_file(full)?.as_str());
+    Ok(same.then_some(meta))
 }
 
 fn sha256_file(path: &str) -> std::io::Result<String> {

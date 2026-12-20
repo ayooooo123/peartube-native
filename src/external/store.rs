@@ -1435,7 +1435,7 @@ fn sync_dir_with_quarantine(dir: &Path, quarantine_path: &Path) -> Result<(), St
 
 /// `syncParentDir`: a directory fsync is required for the rename to survive a crash; it fails
 /// closed. The app tolerates filesystems that cannot fsync a directory; those errnos are ignored.
-fn sync_parent_dir(dir: &Path) -> std::io::Result<()> {
+pub(crate) fn sync_parent_dir(dir: &Path) -> std::io::Result<()> {
     let file = fs::File::open(dir)?;
     match file.sync_all() {
         Ok(()) => Ok(()),

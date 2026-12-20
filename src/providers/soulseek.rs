@@ -192,17 +192,70 @@ pub fn move_into_place(
 }
 
 fn publish_copy(part: &Path, to: &Path) -> std::io::Result<()> {
-    publish_with_link(part, to, |src, dst| std::fs::hard_link(src, dst))
+    publish_part(
+        part,
+        to,
+        |src, dst| std::fs::hard_link(src, dst),
+        |src, dst| std::fs::rename(src, dst),
+    )
 }
 
-fn publish_with_link(
+/// `LINK_UNSUPPORTED`: a link that the volume does not support (exFAT, FAT, some network shares):
+/// EXDEV, ENOTSUP, EOPNOTSUPP or EPERM.
+fn link_unsupported(err: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const CODES: &[i32] = &[1, 18, 95];
+    #[cfg(target_vendor = "apple")]
+    const CODES: &[i32] = &[1, 18, 45, 102];
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+    const CODES: &[i32] = &[];
+    match err.raw_os_error() {
+        Some(code) => CODES.contains(&code) || err.kind() == ErrorKind::CrossesDevices,
+        None => matches!(
+            err.kind(),
+            ErrorKind::CrossesDevices | ErrorKind::Unsupported | ErrorKind::PermissionDenied
+        ),
+    }
+}
+
+/// `publishPart`: publishes the whole, synced copy `part` at `to`; a direct copy would expose
+/// unfinished media to the scanner. A link fails on a file at `to`. A volume without links takes a
+/// rename of the temp file on the same volume: a file at `to` keeps its bytes (`AlreadyExists`)
+/// and the note and the copy go; a rename across volumes is never replaced by a copy at `to`, and
+/// the job waits.
+fn publish_part(
     part: &Path,
     to: &Path,
     link: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+    rename: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
-    // A direct copy exposes unfinished media. Leave the job pending if links are unavailable.
-    link(part, to)?;
-    std::fs::remove_file(part)
+    match link(part, to) {
+        Ok(()) => return std::fs::remove_file(part),
+        Err(err) if !link_unsupported(&err) => return Err(err),
+        Err(_) => {}
+    }
+    let name = to.file_name().unwrap_or_default().to_string_lossy();
+    if found(std::fs::symlink_metadata(to))?.is_some() {
+        // The note goes first: a note without its part copy says that the copy landed.
+        if let Some(dir) = part.parent() {
+            remove_if_there(&dir.join(PART_INTO))?;
+        }
+        remove_if_there(part)?;
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!("{name} is already in the folder"),
+        ));
+    }
+    let dir = to.parent().unwrap_or(Path::new(""));
+    rename(part, to).map_err(|err| match err.kind() {
+        std::io::ErrorKind::CrossesDevices => std::io::Error::new(
+            err.kind(),
+            format!("the temp folder is on another drive than {}", dir.display()),
+        ),
+        _ => err,
+    })?;
+    crate::external::store::sync_parent_dir(dir)
 }
 
 fn move_with_publish(
@@ -970,7 +1023,7 @@ struct JobRecord {
     placing: Option<Vec<Placing>>,
     /// The temp folder of the placement that runs.
     part_dir: Option<PartDir>,
-    /// True while a dismissal of this job runs: another one leaves the job to it.
+    /// True while a dismissal or a retry of this job's moves runs: another one leaves the job to it.
     dismissing: bool,
 }
 
@@ -1010,7 +1063,10 @@ impl Job {
             out.insert("size".into(), json!(size));
             out.insert("sha256s".into(), json!(sha256s));
         }
-        if record.durable && record.status == "failed" && !record.saved {
+        if record.durable
+            && record.status == "failed"
+            && (!record.saved || record.placing.is_some())
+        {
             out.insert("retryable".into(), json!(true));
         }
         let waiting = record.status == "queued" || record.status == "transferring";
@@ -3245,12 +3301,46 @@ impl Provider {
             if state.closed {
                 return Some(Value::Object(job.view(self.now())));
             }
-            let mut record = job.record.lock().expect("soulseek job");
+            let mut guard = job.record.lock().expect("soulseek job");
+            let record = &mut *guard;
             if record.active_runner {
                 let can_kick = matches!(record.status, "queued" | "transferring");
                 (false, can_kick)
-            } else if record.status != "failed" || record.saved {
+            } else if record.status != "failed" {
                 (false, false)
+            } else if record.saved {
+                // A saved job holds its downloads: a retry finishes their moves into the import
+                // folder and never downloads again.
+                drop(state);
+                if record.dismissing || record.placing.is_none() {
+                    drop(guard);
+                    return Some(Value::Object(job.view(self.now())));
+                }
+                record.dismissing = true;
+                // A temp folder that a restart could not remove goes first: its part copy can take
+                // the room that the moves need.
+                if self.placer().remove_stale_part_dir(
+                    record.part_dir.as_ref(),
+                    record.placing.as_deref_mut(),
+                    &job.work_dir,
+                ) {
+                    record.part_dir = None;
+                }
+                drop(guard);
+                let failure = self.finish_job_placing(&job);
+                {
+                    let mut record = job.record.lock().expect("soulseek job");
+                    record.dismissing = false;
+                    record.error = Some(match failure {
+                        Some(failure) => placing_error(&failure),
+                        None => {
+                            "The files are in the import folder. The next import adds them.".into()
+                        }
+                    });
+                }
+                self.save_jobs();
+                self.changed();
+                return Some(Value::Object(job.view(self.now())));
             } else {
                 record.status = "queued";
                 record.phase = Phase::Queued.as_str();
@@ -6948,16 +7038,6 @@ mod placing_retention_tests {
 
     fn rename_part(from: &Path, to: &Path) -> std::io::Result<()> {
         std::fs::rename(from, to)
-    }
-
-    // Red proof only: the base publishes through a link alone.
-    fn publish_part(
-        part: &Path,
-        to: &Path,
-        link: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
-        _rename: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
-    ) -> std::io::Result<()> {
-        publish_with_link(part, to, link)
     }
 
     /// A job that moves `01 - One.flac` from its download folder into `staging`.
