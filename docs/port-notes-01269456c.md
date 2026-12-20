@@ -441,6 +441,9 @@ start, the fallback folder when the drive is offline: it names no other folder.
   an album folder moved out of staging with a link left behind keeps its files. App `1ccd77bc4`:
   the folder is checked before the file, so a missing file there keeps its sidecar, and the
   stopped move compares device, inode, size and mtime, so an edit in place keeps the download.
+  App `171fc70f4`: ctime joins the comparison (Unix only in the port), and another file at the
+  name drops the move note, so Retry and Dismiss remove the temp folder and the download takes a
+  free name.
   It publishes a finished cross-volume copy by hard link. On volumes without links (EXDEV, ENOTSUP,
   EOPNOTSUPP, EPERM) it holds the name with an exclusively created empty file, marks the note
   `reserved` with its identity (synced), and renames the synced temp copy over it; a file already

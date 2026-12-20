@@ -700,15 +700,32 @@ impl Placer<'_> {
         // The file at the name as it is read: a new file or an edit in place changes it.
         let stamp = || -> std::io::Result<_> {
             let meta = std::fs::symlink_metadata(&to)?;
-            Ok((identity_at(&to)?, meta.len(), meta.modified()?))
+            #[cfg(unix)]
+            let changed = {
+                use std::os::unix::fs::MetadataExt;
+                Some((meta.ctime(), meta.ctime_nsec()))
+            };
+            #[cfg(not(unix))]
+            let changed: Option<(i64, i64)> = None;
+            Ok((identity_at(&to)?, meta.len(), meta.modified()?, changed))
+        };
+        // The file at the name is not this copy: the note goes, so the temp folder can go and the
+        // download takes a free name. The download stays.
+        let not_ours = || {
+            if let Err(error) = std::fs::remove_file(Path::new(&record.dir).join(PART_INTO)) {
+                eprintln!("soulseek source removal failed: {error}");
+            }
         };
         let Ok(before) = (if held { Ok(None) } else { stamp().map(Some) }) else {
             return;
         };
-        if source.as_ref().is_some_and(|hash| hash != expected)
-            || copy_digest(if held { &part } else { &to }).as_ref().ok() != Some(expected)
-        {
+        if source.as_ref().is_some_and(|hash| hash != expected) {
             return;
+        }
+        match copy_digest(if held { &part } else { &to }) {
+            Ok(hash) if &hash == expected => {}
+            Ok(_) if !held => return not_ours(),
+            _ => return,
         }
         #[cfg(test)]
         placement_step("after the hash");
@@ -717,7 +734,7 @@ impl Placer<'_> {
             return;
         }
         if !held && stamp().ok() != before {
-            return;
+            return not_ours();
         }
         if held
             && let Err(error) = std::fs::rename(&part, &to).and_then(|()| {
