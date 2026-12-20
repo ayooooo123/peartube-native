@@ -651,6 +651,7 @@ impl Placer<'_> {
         &self,
         src: &Path,
         planned: &Path,
+        sha256: Option<&str>,
         reserved: &[PathBuf],
         part_dir: &Path,
         renamed: &mut dyn FnMut(&Path) -> std::io::Result<()>,
@@ -659,10 +660,14 @@ impl Placer<'_> {
             return Ok(None);
         }
         // A link that landed before its source could go (`move_with_publish`): the planned name is
-        // this download.
+        // this download while it holds the download's bytes. An edit in place changes both names:
+        // `None` leaves the claim to [`held_by_plan`].
         if let Some(identity) = identity_at(src)?
             && identity_at(planned)? == Some(identity)
         {
+            if !holds_copy(planned, sha256)? {
+                return Ok(None);
+            }
             std::fs::remove_file(src)?;
             return Ok(Some(planned.to_path_buf()));
         }
@@ -906,6 +911,7 @@ impl Placer<'_> {
                 .filter(|(j, _)| *j != i)
                 .map(|(_, path)| path.clone())
                 .collect();
+            let sha256 = placing[i].sha256.clone();
             let moved = {
                 // A new name goes into the plan before the move: after a stop past the rename,
                 // the file at that name is this download by the identity in the plan, and the
@@ -927,6 +933,7 @@ impl Placer<'_> {
                 self.place_saved(
                     &work_dir.join(&from),
                     &planned,
+                    sha256.as_deref(),
                     &others,
                     Path::new(&part_dir.dir),
                     &mut renamed,
