@@ -97,6 +97,9 @@ struct MoveNote {
     to: String,
     size: u64,
     sha256: Option<String>,
+    /// The empty file at `to` is the move's own ([`publish_part`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    reserved: bool,
 }
 
 fn copy_digest(path: &Path) -> std::io::Result<String> {
@@ -150,23 +153,22 @@ fn landed_note(record: &PartDir) -> std::io::Result<Option<MoveNote>> {
         return Ok(None);
     };
     let part = dir.join(PART_FILE);
+    let stat = found(std::fs::symlink_metadata(&note.to))?;
     if part.try_exists()? {
-        if found(std::fs::symlink_metadata(&note.to))?.is_some_and(|meta| meta.len() == 0) {
-            // The empty file that held the name for a rename without links (`publish_part`).
-            std::fs::rename(&part, &note.to)?;
-            let to = Path::new(&note.to);
-            crate::external::store::sync_parent_dir(to.parent().unwrap_or(Path::new("")))?;
-        } else {
-            let Some(identity) = identity_at(&part)? else {
-                return Ok(None);
-            };
-            if identity_at(Path::new(&note.to))? != Some(identity) {
-                return Ok(None);
-            }
+        // A stop before the rename over the empty file that the move reserved ([`publish_part`]):
+        // the copy is the part.
+        if note.reserved {
+            let held = stat.is_some_and(|meta| meta.is_file() && meta.len() == 0);
+            return Ok(held.then_some(note));
+        }
+        let Some(identity) = identity_at(&part)? else {
+            return Ok(None);
+        };
+        if identity_at(Path::new(&note.to))? != Some(identity) {
+            return Ok(None);
         }
     }
-    let landed = found(std::fs::symlink_metadata(&note.to))?
-        .is_some_and(|meta| meta.is_file() && meta.len() == note.size);
+    let landed = stat.is_some_and(|meta| meta.is_file() && meta.len() == note.size);
     Ok(landed.then_some(note))
 }
 
@@ -229,9 +231,10 @@ fn link_unsupported(err: &std::io::Error) -> bool {
 /// `publishPart`: publishes the whole, synced copy `part` at `to`; a direct copy would expose
 /// unfinished media to the scanner. A link fails on a file at `to`. A volume without links takes a
 /// rename of the temp file on the same volume, over an empty file that holds the name for it: a
-/// file at `to` keeps its bytes (`AlreadyExists`) and the note and the copy go; a stop before the
-/// rename leaves the empty file, which the next start fills ([`landed_note`]). A rename across
-/// volumes is never replaced by a copy at `to`, and the job waits.
+/// file at `to` keeps its bytes (`AlreadyExists`) and the note and the copy go. The note says
+/// `reserved` once the empty file is ours, so a stop before the rename leaves an empty file that
+/// the next start fills ([`Placer::land_stopped_move`]). A rename across volumes is never
+/// replaced by a copy at `to`, and the job waits.
 fn publish_part(
     part: &Path,
     to: &Path,
@@ -259,6 +262,18 @@ fn publish_part(
         }
         Err(err) => return Err(err),
     }
+    let into = part.parent().unwrap_or(Path::new("")).join(PART_INTO);
+    let mut note: MoveNote =
+        serde_json::from_slice(&std::fs::read(&into)?).map_err(std::io::Error::other)?;
+    note.reserved = true;
+    std::fs::write(
+        &into,
+        serde_json::to_vec(&note).map_err(std::io::Error::other)?,
+    )?;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&into)?
+        .sync_all()?;
     let dir = to.parent().unwrap_or(Path::new(""));
     if let Err(err) = rename(part, to) {
         if err.kind() != std::io::ErrorKind::CrossesDevices {
@@ -316,6 +331,7 @@ fn move_with_publish(
         to: resolve(to).to_string_lossy().into_owned(),
         size,
         sha256: Some(copy_digest(&part)?),
+        reserved: false,
     };
     std::fs::write(
         &into,
@@ -644,9 +660,19 @@ impl Placer<'_> {
         let Some(expected) = note.sha256.as_ref().or(source.as_ref()) else {
             return;
         };
+        let part = Path::new(&record.dir).join(PART_FILE);
+        let held = note.reserved && part.try_exists().unwrap_or(false);
         if source.as_ref().is_some_and(|hash| hash != expected)
-            || copy_digest(&to).as_ref().ok() != Some(expected)
+            || copy_digest(if held { &part } else { &to }).as_ref().ok() != Some(expected)
         {
+            return;
+        }
+        if held
+            && let Err(error) = std::fs::rename(&part, &to).and_then(|()| {
+                crate::external::store::sync_parent_dir(to.parent().unwrap_or(Path::new("")))
+            })
+        {
+            eprintln!("soulseek finishing a stopped move failed: {error}");
             return;
         }
         if let Err(error) = remove_if_there(Path::new(&note.from)) {
