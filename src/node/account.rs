@@ -2080,8 +2080,9 @@ mod tests {
                     {
                         hellos.fetch_add(1, Ordering::SeqCst);
                         let nonce = [2; 32];
-                        let mac =
-                            compute_account_auth_mac(&[7; 32], "resp", &local, &HAND, &nonce_a, &nonce);
+                        let mac = compute_account_auth_mac(
+                            &[7; 32], "resp", &local, &HAND, &nonce_a, &nonce,
+                        );
                         return Ok(AccountAuthChallenge { nonce, mac }.into());
                     }
                     confirmed.notify_one();
