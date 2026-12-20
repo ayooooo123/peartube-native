@@ -4808,7 +4808,10 @@ mod write_stall {
                 .contains("Moving the saved files into the import folder failed: disk is full"),
             "{failed}"
         );
-        assert!(no_retry(&failed));
+        assert_eq!(
+            failed["retryable"], true,
+            "a Retry finishes the moves and downloads nothing"
+        );
         assert_eq!(
             names(&work_dir),
             [left.as_str()],
