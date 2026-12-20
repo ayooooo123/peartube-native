@@ -7401,18 +7401,21 @@ mod placing_retention_tests {
         })
         .expect_err("stopped");
         // Another program edits the copy in place once the restart has read it: same size, same
-        // file, a later mtime.
+        // file, and the times put back as a tag editor does, so only the change time tells.
         PLACE_STEPS.set(Some(Box::new({
             let to = to.clone();
             move |at: &str| {
                 if at == "after the hash" {
+                    let meta = std::fs::metadata(&to).expect("copy");
+                    let times = std::fs::FileTimes::new()
+                        .set_accessed(meta.accessed().expect("atime"))
+                        .set_modified(meta.modified().expect("mtime"));
                     std::fs::write(&to, track(2)).expect("edit");
-                    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
                     std::fs::File::options()
                         .write(true)
                         .open(&to)
-                        .and_then(|file| file.set_modified(later))
-                        .expect("later mtime");
+                        .and_then(|file| file.set_times(times))
+                        .expect("times put back");
                 }
             }
         })));
@@ -7430,10 +7433,11 @@ mod placing_retention_tests {
             "the other file keeps its bytes"
         );
         assert_eq!(
-            std::fs::read(&from).ok(),
+            std::fs::read(root.join("01 - One (2).flac")).ok(),
             Some(track(1)),
-            "the download stays"
+            "the download takes a free name"
         );
+        assert!(!dir.try_exists()?, "the temp folder goes");
         Ok(())
     }
 
@@ -7690,11 +7694,13 @@ mod placing_retention_tests {
                 Vec::new()
             };
             assert_eq!(names.iter().any(|n| n == name), !replaced);
+            // The download is not the file at the name: it takes a free name, and the temp folder
+            // goes.
             if replaced {
-                assert_eq!(sha_at(&from), sha(&track(1)));
-            } else {
-                assert!(!from.try_exists()?);
+                assert_eq!(sha_at(&root.join("01 - One (2).flac")), sha(&track(1)));
             }
+            assert!(!from.try_exists()?);
+            assert!(!dir.try_exists()?, "the temp folder goes");
         }
         Ok(())
     }
