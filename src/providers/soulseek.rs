@@ -7144,6 +7144,44 @@ mod placing_retention_tests {
         Ok(())
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_restart_keeps_an_empty_file_that_the_move_never_reserved() -> std::io::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let storage = tempfile::tempdir()?;
+        let root = storage.path().join("staging");
+        let dir = root.join(format!("{PART_DIR_PREFIX}Ab12Cd"));
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(dir.join(PART_OWNER), "token")?;
+        let name = "01 - One.flac";
+        let work = one_track_job(storage.path(), "copy", Some((&dir, "token")));
+        let (from, to) = (work.join(name), root.join(name));
+        // A stop after the note and before the move holds the name; then another program makes
+        // an empty file there.
+        move_with_publish(&from, &to, &dir, &cross_device_rename, &|part, dest| {
+            publish_part(
+                part,
+                dest,
+                |_, _| Err(std::io::Error::other("the process stopped")),
+                rename_part,
+            )
+        })
+        .expect_err("stopped");
+        std::fs::write(&to, b"")?;
+        let ino = std::fs::metadata(&to)?.ino();
+        let moves = move_without_links(std::io::ErrorKind::CrossesDevices, rename_part);
+        plugin(storage.path(), &Arc::default(), &served(&[]), moves).stop();
+        let after = std::fs::metadata(&to)?;
+        assert_eq!(after.ino(), ino, "the empty file is the same file");
+        assert_eq!(after.len(), 0, "and keeps its bytes");
+        assert_eq!(
+            std::fs::read(root.join("01 - One (2).flac"))?,
+            track(1),
+            "the download takes a free name, as for any file at its name"
+        );
+        Ok(())
+    }
+
     #[test]
     fn a_file_that_appears_before_the_rename_keeps_its_bytes_and_the_temp_copy_goes()
     -> std::io::Result<()> {
