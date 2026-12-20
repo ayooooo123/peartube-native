@@ -670,9 +670,7 @@ async fn a_play_sent_while_a_stop_only_dial_waits_on_the_tv_plays_once_that_stop
     // The TV takes the Load, but its reply comes with the close and the reconnect fails: the Play
     // ends without a session while Stop is still owed to the TV.
     drop(run(Site::Cast, &node, &cast).await);
-    tokio::time::timeout(Duration::from_secs(1), node.tv.loaded.notified())
-        .await
-        .expect("the TV took the Load");
+    assert_eq!(node.tv.loads.lock().expect("loads").len(), 1, "the TV took the Load");
     for _ in 0..250 {
         if node.dials() == 2 && node.joined() == 0 {
             break;
