@@ -431,12 +431,16 @@ start, the fallback folder when the drive is offline: it names no other folder.
   App `9b76bfb34` retires only the refused Load's Stop target. A lost reply or a disconnect during
   playback keeps the target available to Stop while the controller reconnects.
 - 2026-12-19: App `4cf3d8b4d` (#933) includes other copies in Saved here. The native port
-  keeps source-aware access checks and counts shared ranges once. App `cec91e4e3` publishes
-  a finished cross-volume copy by hard link. On volumes without links (EXDEV, ENOTSUP,
+  keeps source-aware access checks and counts shared ranges once. App `841b1891e` moves on
+  one volume by link, then removes the source; a file that appears at the name keeps its bytes.
+  It publishes a finished cross-volume copy by hard link. On volumes without links (EXDEV, ENOTSUP,
   EOPNOTSUPP, EPERM) it holds the name with an exclusively created empty file, marks the note
-  `reserved` (synced), and renames the synced temp copy over it; a file already there keeps
-  its bytes. A restart fills an empty holder only for a reserved note, after the plan, root and
-  digest checks; an unreserved empty file keeps its inode and the download takes a free name.
+  `reserved` with its identity (synced), and renames the synced temp copy over it; a file already
+  there keeps its bytes. A restart fills an empty holder only for a reserved note, after the plan,
+  root and digest checks, and only while the name is still that empty file; an unreserved empty
+  file keeps its inode and the download takes a free name. An account auth attaches its
+  connection only to the session (bee) it began in, so one that a rollback outlived never joins
+  the next.
   A rename across volumes removes the holder and leaves the placement pending. Manual retry finishes the moves of a saved job. On Unix a restart between
   link and unlink recognizes the two names for one file and checks the content before finishing
   the move. Removing a library entry deletes its staged or mirrored file only while that file
