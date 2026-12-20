@@ -238,8 +238,15 @@ impl Tv {
                     return Ok(idle);
                 }
                 if op == 2 {
-                    tv.commands.lock().expect("commands").push(n);
+                    let first = {
+                        let mut commands = tv.commands.lock().expect("commands");
+                        commands.push(n);
+                        commands.iter().filter(|&&c| c == n).count() == 1
+                    };
+                    // Only the first command on the connection: a reused connection serves later
+                    // channels as a receiver would.
                     if n == 1
+                        && first
                         && tv.disconnect == Some(Disconnect::WithReply)
                         && tv.receiver.is_none()
                     {
