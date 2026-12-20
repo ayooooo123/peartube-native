@@ -453,7 +453,10 @@ start, the fallback folder when the drive is offline: it names no other folder.
   identity and those bytes, unchanged while read, so a same-volume link edited in place is not
   listed. A recovery that forgets the identity saves the job list before the note goes
   (`remove_job_part_dir`), and stale temp folders are removed in `Provider::new`, once every job
-  is loaded, so that save holds every job.
+  is loaded, so that save holds every job. App `b9ed14d67`: a restart that finds the planned name
+  holding the download's identity after its link landed, but before the download went, claims it
+  only once its bytes match the saved SHA-256 (`place_saved`); otherwise the plan forgets the
+  identity and lists nothing.
   It publishes a finished cross-volume copy by hard link. On volumes without links (EXDEV, ENOTSUP,
   EOPNOTSUPP, EPERM) it holds the name with an exclusively created empty file, marks the note
   `reserved` with its identity (synced), and renames the synced temp copy over it; a file already
@@ -467,4 +470,10 @@ start, the fallback folder when the drive is offline: it names no other folder.
   the move. Removing a library entry deletes its staged or mirrored file only while that file
   still has the ledger row's size, mtime and SHA-256, and is the same file (dev, inode, size,
   mtime, ctime) after the hash; a replacement keeps its bytes and sidecar (`kept`).
-  Stop still reaches the playing TV while the next Play dials it.
+  Stop still reaches the playing TV while the next Play dials it. App `b03ba0a7e`: a Stop-only dial
+  (`stop_alone`) holds its TV's entry in `opening`, so a Play to that TV waits for it instead of
+  opening a second cast channel beside it, and no attach shares it. App `c0f266ba4`: an approve
+  marks the single-use invite `consumed` when it takes the request, so no second device's request
+  waits on it during the writer grant; a second scan of a TV QR whose accept still connects joins
+  that accept (`DevicePairing::accept`). App `633a680b6`: an account auth that a restart outran,
+  on either side, starts again under the open session once it ends (`reauth_if_stale`).

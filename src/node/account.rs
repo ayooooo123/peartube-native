@@ -28,7 +28,8 @@ use crate::account_apply::{
 };
 use crate::app_settings::js_number;
 use crate::control_channel::{
-    Control, ControlHandlers, RequestHandler, ServeHandle, Spec, open_channel, serve_channel,
+    Control, ControlHandlers, OpenHandler, RequestHandler, ServeHandle, Spec, open_channel,
+    serve_channel,
 };
 use crate::control_protocol::Body;
 use crate::mnemonic::Identity as VaultIdentity;
@@ -301,6 +302,16 @@ type ChangeListener = Box<dyn Fn() + Send + Sync>;
 
 /// The nonces of an auth that a peer began, and the session (bee) it began in.
 type PendingAuth = ([u8; 32], [u8; 32], Arc<Autobee>);
+
+/// An auth this device began on a connection under a session: on every way it ends, a restart
+/// that outran it starts it again (`reauth_if_stale`).
+struct ReauthOnEnd<'a>(&'a AccountSync, &'a ConnectionHandle, Arc<Autobee>);
+
+impl Drop for ReauthOnEnd<'_> {
+    fn drop(&mut self) {
+        self.0.reauth_if_stale(self.1, &self.2);
+    }
+}
 
 /// Private Account Sync Autobee subsystem.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -580,11 +591,15 @@ impl AccountSync {
                 return;
             }
         }
+        // The session the served handshake began in.
+        let began: Arc<Mutex<Option<Arc<Autobee>>>> = Arc::default();
         let weak = self.weak.clone();
         let conn_for_handler = conn.clone();
+        let began_in = Arc::clone(&began);
         let on_request: RequestHandler = Arc::new(move |op, body, _ctrl: Control| {
             let weak = weak.clone();
             let conn = conn_for_handler.clone();
+            let began = Arc::clone(&began_in);
             Box::pin(async move {
                 let Some(acc) = weak.upgrade() else {
                     return Err("Account sync unavailable".to_owned());
@@ -605,6 +620,7 @@ impl AccountSync {
                         };
                         let local_pub = acc.host.network().peer_key();
                         let nonce_b: [u8; 32] = rand::random();
+                        *lock(&began) = Some(session.clone());
                         lock(&acc.state)
                             .pending_nonces
                             .insert(conn.id(), (nonce_a, nonce_b, session));
@@ -670,6 +686,15 @@ impl AccountSync {
             })
         });
 
+        let on_close: OpenHandler = {
+            let weak = self.weak.clone();
+            let conn = conn.clone();
+            Arc::new(move |_: Control| {
+                if let (Some(acc), Some(session)) = (weak.upgrade(), lock(&began).take()) {
+                    acc.reauth_if_stale(&conn, &session);
+                }
+            })
+        };
         let handle = serve_channel(
             conn.mux(),
             &ACCOUNT_AUTH_SPEC,
@@ -678,7 +703,7 @@ impl AccountSync {
                 on_request: Some(on_request),
                 on_event: None,
                 on_open: None,
-                on_close: None,
+                on_close: Some(on_close),
             },
         );
         {
@@ -702,6 +727,25 @@ impl AccountSync {
         });
     }
 
+    /// A handshake begun under `session` that a restart outran attaches nothing, and the
+    /// restart's own auth found its channel still open: once that channel closed, auth starts
+    /// again under the current session.
+    fn reauth_if_stale(&self, conn: &ConnectionHandle, session: &Arc<Autobee>) {
+        let stale = {
+            let st = lock(&self.state);
+            st.store.is_some()
+                && !st.auth_peers.contains(&conn.id())
+                && st
+                    .bee
+                    .as_ref()
+                    .is_some_and(|bee| !Arc::ptr_eq(bee, session))
+        };
+        if stale && let Some(acc) = self.weak.upgrade() {
+            let conn = conn.clone();
+            tokio::spawn(async move { acc.initiate_auth_on_conn(conn, true).await });
+        }
+    }
+
     async fn initiate_auth_on_conn(&self, conn: ConnectionHandle, force: bool) {
         if conn.destroyed() {
             return;
@@ -722,6 +766,7 @@ impl AccountSync {
             auth_key.zeroize();
             return;
         };
+        let _reauth = ReauthOnEnd(self, &conn, session.clone());
         let local_pub = self.host.network().peer_key();
         if !force && local_pub <= remote_pub {
             auth_key.zeroize();
@@ -1988,7 +2033,8 @@ mod tests {
     /// A handshake that a restart of the account outran fails; once its channel closes, this
     /// device authenticates the connection again in the restarted account.
     #[tokio::test]
-    async fn a_handshake_a_restart_outran_begins_again_once_its_channel_closes() {
+    async fn a_handshake_a_restart_outran_begins_again_once_its_channel_closes()
+    -> Result<(), String> {
         let dir = tempfile::tempdir().expect("dir");
         let (_blackhole, network, acc) = blind_account(dir.path()).await;
         let hellos = Arc::new(AtomicU64::new(0));
@@ -2011,7 +2057,7 @@ mod tests {
             .call(0, AccountAuthHello { nonce: nonce_a }.into(), AUTH_TIMEOUT)
             .await
         else {
-            panic!("the account answers the hello");
+            return Err("the account answers the hello".to_owned());
         };
         acc.enter_provisional(1);
         acc.reconcile_after_rollback(1, true, false)
@@ -2050,6 +2096,7 @@ mod tests {
         );
         acc.close().await;
         network.close().await;
+        Ok(())
     }
 
     /// An auth this device began before a restart of the account ends unlisted; it then

@@ -12,7 +12,8 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
 use bytes::Bytes;
-use futures_util::future::BoxFuture;
+use futures_util::FutureExt;
+use futures_util::future::{BoxFuture, Shared};
 use peeroxide::JoinOpts;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -432,6 +433,8 @@ struct ActiveSession {
     device_name: String,
     timer: tokio::task::JoinHandle<()>,
     pending: Option<PendingRequest>,
+    /// An approve took this single-use invite's request: it takes no other.
+    consumed: bool,
 }
 
 impl Drop for ActiveSession {
@@ -453,7 +456,13 @@ struct State {
     /// The last `pairJoin` attempt's number.
     join_attempts: u64,
     served: HashMap<u64, ServeHandle>,
+    /// The accept of a TV QR that still connects, by link, with its number: a second scan of that
+    /// QR joins it.
+    connecting: Option<(String, u64, AcceptRun)>,
+    accepts: u64,
 }
+
+type AcceptRun = Shared<BoxFuture<'static, Result<PairAcceptResult, CodedError>>>;
 
 impl State {
     /// The code the device shows: the newest live attempt's.
@@ -782,7 +791,7 @@ impl DevicePairing {
             let Some(cur) = st.active.as_mut() else {
                 return Ok(denied_decision("Pairing session expired or inactive"));
             };
-            if now_ms() > cur.expires_at {
+            if cur.consumed || now_ms() > cur.expires_at {
                 return Ok(denied_decision("Pairing session expired or inactive"));
             }
             let Some(remote_pub) = crate::traffic::Connection::remote_public_key(conn) else {
@@ -951,6 +960,7 @@ impl DevicePairing {
             device_name: clean_name(opts.device_name.as_deref(), "PearTube Device"),
             timer,
             pending: None,
+            consumed: false,
         };
         lock(&self.state).active = Some(session);
         for conn in net.connections() {
@@ -969,11 +979,41 @@ impl DevicePairing {
     }
 
     /// `pairAccept(opts)`: this phone read a TV's candidate QR.
+    /// A second scan of the QR whose accept still connects joins that accept: a new one would end
+    /// it and then find the TV's channel already open.
     pub async fn accept(&self, opts: PairAcceptOptions) -> Result<PairAcceptResult, CodedError> {
-        let dialer = Arc::clone(&self.cand_dialer);
-        run_detached(async move { dialer.accept(opts).await })
-            .await
-            .unwrap_or_else(stopped)
+        let run = {
+            let mut st = lock(&self.state);
+            match &st.connecting {
+                Some((uri, _, run)) if *uri == opts.uri => run.clone(),
+                _ => {
+                    st.accepts += 1;
+                    let id = st.accepts;
+                    let uri = opts.uri.clone();
+                    let dialer = Arc::clone(&self.cand_dialer);
+                    let weak = self.weak.clone();
+                    let run = async move {
+                        let done = run_detached(async move { dialer.accept(opts).await })
+                            .await
+                            .unwrap_or_else(stopped);
+                        if let Some(pairing) = weak.upgrade() {
+                            let mut st = lock(&pairing.state);
+                            if st.connecting.as_ref().is_some_and(|(_, run, _)| *run == id) {
+                                st.connecting = None;
+                            }
+                        }
+                        done
+                    }
+                    .boxed()
+                    .shared();
+                    // It settles, and leaves `connecting`, even once every scan stopped waiting.
+                    tokio::spawn(run.clone().map(drop));
+                    st.connecting = Some((uri, id, run.clone()));
+                    run
+                }
+            }
+        };
+        run.await
     }
 
     /// The vault locked: a TV session that no phone reached, the phone's session and the v1
@@ -1076,6 +1116,7 @@ impl DevicePairing {
         // is granted and this approve says so.
         let Some(mut pending) = lock(&self.state).active.as_mut().and_then(|cur| {
             let matches = cur.pending.as_ref().is_some_and(|p| p.request_id == req_id);
+            cur.consumed |= matches;
             matches.then(|| cur.pending.take()).flatten()
         }) else {
             return Err("No matching pairing request waiting for approval".to_owned());

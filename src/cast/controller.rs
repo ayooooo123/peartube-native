@@ -220,7 +220,9 @@ struct Remote {
 
 enum StopTarget {
     Live(Arc<Remote>),
+    /// The receiver's id and target, and the reconnect to it under way.
     Recovering(
+        String,
         ReceiverTarget,
         Option<tokio::sync::oneshot::Receiver<Arc<Remote>>>,
     ),
@@ -229,7 +231,8 @@ enum StopTarget {
 #[derive(Default)]
 struct PendingLoad {
     live: std::sync::Weak<Remote>,
-    target: Option<ReceiverTarget>,
+    /// The receiver's id and target.
+    target: Option<(String, ReceiverTarget)>,
     connecting: Option<tokio::sync::oneshot::Receiver<Arc<Remote>>>,
 }
 
@@ -245,7 +248,7 @@ impl PendingLoad {
         }
         pending
             .target
-            .map(|target| StopTarget::Recovering(target, pending.connecting))
+            .map(|(id, target)| StopTarget::Recovering(id, target, pending.connecting))
     }
 }
 
@@ -347,6 +350,21 @@ enum SessionStart {
     Play(u64, Option<super::stream_relay::ActiveRoute>),
     Attach,
     Recover(u64),
+}
+
+/// Takes a Stop-only dial's entry from `opening` once it ends, unless a newer one replaced it.
+struct Settle<'a>(&'a Inner, String, u64);
+
+impl Drop for Settle<'_> {
+    fn drop(&mut self) {
+        let mut opening = lock(&self.0.opening);
+        if opening
+            .get(&self.1)
+            .is_some_and(|kept| kept.serial == self.2)
+        {
+            opening.remove(&self.1);
+        }
+    }
 }
 
 /// One cast or attach to a TV under way, as `opening` keeps it.
@@ -532,11 +550,15 @@ impl Inner {
         (generation, target)
     }
 
-    async fn stop_target(&self, target: StopTarget, generation: u64) -> Result<(), CastError> {
+    async fn stop_target(
+        self: &Arc<Self>,
+        target: StopTarget,
+        generation: u64,
+    ) -> Result<(), CastError> {
         tokio::time::timeout(Duration::from_secs(10), async {
             let remote = match target {
                 StopTarget::Live(remote) => remote,
-                StopTarget::Recovering(target, ready) => {
+                StopTarget::Recovering(receiver_id, target, ready) => {
                     if let Some(ready) = ready
                         && let Ok(remote) = ready.await
                     {
@@ -546,18 +568,7 @@ impl Inner {
                             generation,
                             intent: None,
                         })?;
-                        let link = self
-                            .connect_receiver(
-                                &target.public_key,
-                                target.lan,
-                                target.current,
-                                ControlHandlers::default(),
-                            )
-                            .await?;
-                        Arc::new(Remote {
-                            pair_token: target.token,
-                            link,
-                        })
+                        return self.stop_alone(receiver_id, target, generation).await;
                     }
                 }
             };
@@ -565,6 +576,45 @@ impl Inner {
         })
         .await
         .map_err(|_| cast_error("Timed out stopping the receiver"))?
+    }
+
+    /// A Stop-only dial. It holds the TV's cast channel: a newer cast to that TV waits for it, as
+    /// for an opening, and no attach shares it (its `attempt` is none's).
+    async fn stop_alone(
+        self: &Arc<Self>,
+        receiver_id: String,
+        target: ReceiverTarget,
+        generation: u64,
+    ) -> Result<(), CastError> {
+        let inner = self.clone();
+        let done = async move {
+            let link = inner
+                .connect_receiver(
+                    &target.public_key,
+                    target.lan,
+                    target.current,
+                    ControlHandlers::default(),
+                )
+                .await?;
+            let remote = Remote {
+                pair_token: target.token,
+                link,
+            };
+            remote.stop(&inner, generation).await.map(|()| Value::Null)
+        }
+        .boxed()
+        .shared();
+        let serial = self.serial.fetch_add(1, Ordering::AcqRel) + 1;
+        lock(&self.opening).insert(
+            receiver_id.clone(),
+            Opening {
+                serial,
+                attempt: 0,
+                done: done.clone(),
+            },
+        );
+        let _settle = Settle(self, receiver_id, serial);
+        done.await.map(drop)
     }
 
     /// `stillCurrent`: whether no newer cast, attach or stop came after `mine`.
@@ -607,7 +657,7 @@ impl Inner {
             if pending
                 .target
                 .as_ref()
-                .is_some_and(|tv| tv.public_key == target.public_key)
+                .is_some_and(|(_, tv)| tv.public_key == target.public_key)
             {
                 let (send, ready) = tokio::sync::oneshot::channel();
                 pending.connecting = Some(ready);
@@ -643,7 +693,8 @@ impl Inner {
                             close_inner.stream_relay.clear();
                         } else if let Some(target) = session.stop_target.take() {
                             // Only a Load, not a status-only attach, owns Stop across reconnect.
-                            lock(&close_inner.pending_load).target = Some(target);
+                            lock(&close_inner.pending_load).target =
+                                Some((session.receiver_id.clone(), target));
                         }
                         active.take()
                     }
@@ -710,7 +761,7 @@ impl Inner {
                 if command["action"] == "load" {
                     *lock(&self.pending_load) = PendingLoad {
                         live: Arc::downgrade(&remote),
-                        target: Some(target.clone()),
+                        target: Some((receiver_id.to_owned(), target.clone())),
                         connecting: None,
                     };
                 }
@@ -789,7 +840,7 @@ impl Inner {
         }
         let pending = std::mem::take(&mut *lock(&self.pending_load));
         if pending.live.ptr_eq(&Arc::downgrade(&session.remote)) {
-            session.stop_target = pending.target;
+            session.stop_target = pending.target.map(|(_, target)| target);
         }
         let replaced = active.replace(session);
         drop(active);
@@ -849,7 +900,7 @@ impl Inner {
             && session.pending_stops == 0
             && let Some(target) = session.stop_target.take()
         {
-            lock(&self.pending_load).target = Some(target);
+            lock(&self.pending_load).target = Some((session.receiver_id.clone(), target));
         }
         let mut opening = lock(&self.opening);
         let older = opening.get(receiver_id).map(|opening| opening.done.clone());
