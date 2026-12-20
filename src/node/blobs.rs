@@ -2149,45 +2149,69 @@ where
             .is_some_and(|meta| meta.length > 0 && meta.blocks >= meta.length)
     }
 
-    /// `resolveVideoKey`: unwraps and remembers a video's key from its announce.
+    /// Resolve an announcement from this node's primary channel.
     pub fn resolve_video_key(&self, entry: &Announce) -> Option<[u8; 32]> {
+        self.resolve_video_key_from(self.inner.channel.primary_key(), entry)
+    }
+
+    /// The catalog supplies the channel that signed the announcement, never a payload field.
+    pub(super) fn resolve_video_key_from(
+        &self,
+        source: [u8; 32],
+        entry: &Announce,
+    ) -> Option<[u8; 32]> {
         let wrapped = entry.wrapped_key.as_ref()?;
         let epoch = entry.epoch.unwrap_or(1);
         let blobs = parse_hex32(&entry.blobs)?;
-        let source = self.inner.channel.primary_key();
         {
-            let mut ledger = lock(&self.inner.ledger);
-            ledger.encrypted.insert(
-                blobs,
-                EncryptedMeta {
-                    source,
-                    epoch,
-                    wrapped_key: wrapped.clone(),
-                },
-            );
+            let ledger = lock(&self.inner.ledger);
             if let Some(key) = ledger.unlocked.get(&blobs) {
-                return Some(*key);
+                let meta = ledger.encrypted.get(&blobs)?;
+                return (meta.source == source
+                    && meta.epoch == epoch
+                    && meta.wrapped_key == *wrapped)
+                    .then_some(*key);
             }
         }
-        let source_hex = hex(&source);
-        let mut candidates = Vec::new();
-        if let Some(ek) = self.inner.host.epoch_key(&source_hex, epoch) {
-            candidates.push(ek);
+        self.unlock_blob(
+            blobs,
+            EncryptedMeta {
+                source,
+                epoch,
+                wrapped_key: wrapped.clone(),
+            },
+        )
+    }
+
+    fn unlock_blob(&self, blobs: [u8; 32], meta: EncryptedMeta) -> Option<[u8; 32]> {
+        let source = hex(&meta.source);
+        let unwrap = |key| {
+            unwrap_video_key(&meta.wrapped_key, &key)?
+                .as_slice()
+                .try_into()
+                .ok()
+        };
+        let key = self
+            .inner
+            .host
+            .epoch_key(&source, meta.epoch)
+            .and_then(unwrap)
+            .or_else(|| {
+                self.inner
+                    .host
+                    .access_key(&source, meta.epoch)
+                    .and_then(unwrap)
+            });
+        let mut ledger = lock(&self.inner.ledger);
+        // A concurrent lookup for a copied announcement must not replace a proven binding.
+        if let Some(existing) = ledger.unlocked.get(&blobs) {
+            return (ledger.encrypted.get(&blobs) == Some(&meta)).then_some(*existing);
         }
-        if let Some(ak) = self.inner.host.access_key(&source_hex, epoch) {
-            candidates.push(ak);
+        ledger.encrypted.insert(blobs, meta);
+        if let Some(key) = key {
+            ledger.unlocked.insert(blobs, key);
         }
-        for ek in candidates {
-            let Some(vk) = unwrap_video_key(wrapped, &ek) else {
-                continue;
-            };
-            let Ok(key) = <[u8; 32]>::try_from(vk.as_slice()) else {
-                continue;
-            };
-            lock(&self.inner.ledger).unlocked.insert(blobs, key);
-            return Some(key);
-        }
-        None
+        key
     }
 
     /// The encryption key for a blob, if one was unwrapped already.
@@ -2202,27 +2226,7 @@ where
         if let Some(k) = unlocked {
             return Some(k);
         }
-        let meta = meta?;
-        let entry = Announce {
-            kind: "announce".into(),
-            id: String::new(),
-            title: String::new(),
-            size: 0,
-            sha256: String::new(),
-            blobs: hex(key),
-            blob: Blob {
-                block_offset: 0,
-                block_length: 0,
-                byte_offset: 0,
-                byte_length: 0,
-                extra: Map::new(),
-            },
-            music: None,
-            epoch: Some(meta.epoch),
-            wrapped_key: Some(meta.wrapped_key),
-            extra: Map::new(),
-        };
-        self.resolve_video_key(&entry)
+        self.unlock_blob(*key, meta?)
     }
 
     fn is_warming(&self, key: &[u8; 32]) -> bool {
