@@ -7110,7 +7110,11 @@ mod placing_retention_tests {
             dir.join(PART_FILE).try_exists()?,
             "the stop left the synced copy"
         );
-        assert!(!to.try_exists()?);
+        assert_eq!(
+            std::fs::metadata(&to)?.len(),
+            0,
+            "and the empty name holder"
+        );
         let moves = move_without_links(std::io::ErrorKind::CrossesDevices, rename_part);
         plugin(storage.path(), &Arc::default(), &served(&[]), moves).stop();
         assert_eq!(
@@ -7162,6 +7166,44 @@ mod placing_retention_tests {
             std::fs::read_dir(&part_dir)?.count(),
             0,
             "the temp copy and note went"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_file_that_another_writer_makes_after_the_check_is_never_replaced() -> std::io::Result<()> {
+        use std::io::Write;
+        let dir = tempfile::tempdir()?;
+        let part_dir = dir.path().join(format!("{PART_DIR_PREFIX}Ab12Cd"));
+        std::fs::create_dir(&part_dir)?;
+        let from = dir.path().join(".slsk-job-copy");
+        let to = dir.path().join("track.flac");
+        std::fs::write(&from, b"ours")?;
+        let theirs = std::cell::Cell::new(false);
+        let publish = |part: &Path, dest: &Path| {
+            publish_part(
+                part,
+                dest,
+                |_, _| Err(std::io::ErrorKind::CrossesDevices.into()),
+                |src, dst| {
+                    // Another writer, which never replaces a file, takes the name while it is free.
+                    if let Ok(mut file) = std::fs::File::create_new(dst) {
+                        file.write_all(b"theirs")?;
+                        theirs.set(true);
+                    }
+                    std::fs::rename(src, dst)
+                },
+            )
+        };
+        move_with_publish(&from, &to, &part_dir, &cross_device_rename, &publish)?;
+        assert!(
+            !theirs.get() || std::fs::read(&to)? == b"theirs",
+            "a file another writer made keeps its bytes"
+        );
+        assert_eq!(
+            std::fs::read(&to)?,
+            b"ours",
+            "the name was held for the copy"
         );
         Ok(())
     }

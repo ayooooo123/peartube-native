@@ -1217,7 +1217,7 @@ impl WatchState {
             return;
         }
         let pre_meta = if drop {
-            let Ok(Some(meta)) = recorded_file(&file.full, &row) else {
+            let Ok(Some(meta)) = recorded_file(&file.full, &row, sha256_file) else {
                 return;
             };
             Some(meta)
@@ -1306,7 +1306,7 @@ impl WatchState {
             };
             // Another file may have replaced the recorded one at this path; delete only the
             // recorded bytes.
-            match recorded_file(&full, &row) {
+            match recorded_file(&full, &row, sha256_file) {
                 Ok(Some(_)) => {}
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
                 _ => {
@@ -1535,14 +1535,18 @@ pub(super) fn writable_dir(files: &dyn MirrorFiles, dir: &str, now_ms: u64) -> b
 }
 
 /// `isRecordedFile`: the metadata of `full` while it is still the file a ledger `row` recorded, a
-/// plain file of its size, mtime and sha256.
-fn recorded_file(full: &str, row: &Value) -> std::io::Result<Option<std::fs::Metadata>> {
+/// plain file of its size, mtime and sha256 (`hash`, [`sha256_file`] but in tests).
+fn recorded_file(
+    full: &str,
+    row: &Value,
+    hash: impl FnOnce(&str) -> std::io::Result<String>,
+) -> std::io::Result<Option<std::fs::Metadata>> {
     let meta = std::fs::symlink_metadata(full)?;
     let stat = super::file_stat(&meta);
     let same = stat.is_file
         && row.get("size").and_then(Value::as_u64) == Some(stat.size)
         && row.get("mtimeMs").and_then(Value::as_f64) == Some(stat.mtime_ms.trunc())
-        && row.get("sha256").and_then(Value::as_str) == Some(sha256_file(full)?.as_str());
+        && row.get("sha256").and_then(Value::as_str) == Some(hash(full)?.as_str());
     Ok(same.then_some(meta))
 }
 
@@ -1623,7 +1627,9 @@ mod tests {
 
     use serde_json::{Map, json};
 
-    use super::{ALBUM_PIN, MIRRORED_LIST, STAGED, WatchState, join, sha256_file, staging_dir};
+    use super::{
+        ALBUM_PIN, MIRRORED_LIST, STAGED, WatchState, join, recorded_file, sha256_file, staging_dir,
+    };
     use crate::mirror::LocalMirrorFiles;
     use crate::providers::staging::note_mirrored;
 
@@ -1754,5 +1760,26 @@ mod tests {
             assert!(path.with_extension("mp4.json").exists(), "with its sidecar");
         }
         assert!(!staging.join("same.mp4").exists());
+    }
+
+    /// A file that takes the path while removal hashes the recorded one is not the recorded file,
+    /// so removal keeps it.
+    #[test]
+    fn a_file_that_replaced_the_staged_copy_while_it_was_hashed_is_kept() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("swapped.mp4");
+        std::fs::write(&path, vec![1; 4096])?;
+        let full = path.to_str().expect("utf8");
+        let stat = super::super::file_stat(&std::fs::symlink_metadata(full)?);
+        let row = json!({ "sha256": sha256_file(full)?, "size": stat.size, "mtimeMs": stat.mtime_ms.trunc() as i64 });
+        let recorded = recorded_file(full, &row, |p| {
+            let digest = sha256_file(p);
+            let new = dir.path().join("swapped.new");
+            std::fs::write(&new, vec![2; 4096])?;
+            std::fs::rename(&new, p)?;
+            digest
+        })?;
+        assert!(recorded.is_none(), "removal keeps the replacement");
+        Ok(())
     }
 }
