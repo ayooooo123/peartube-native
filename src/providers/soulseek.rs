@@ -7519,7 +7519,9 @@ mod placing_retention_tests {
                 dir.join(PART_INTO).try_exists()?,
                 "the note waits for the list"
             );
+            // The folder goes, and the list's write block with it: the list can be written again.
             std::fs::remove_dir_all(&list)?;
+            crate::external::store::clear_state_file_block(&list);
             std::fs::write(&to, &theirs)?;
             let listed = || -> std::io::Result<bool> {
                 let names: Vec<String> = match std::fs::read(&list) {
@@ -7536,6 +7538,101 @@ mod placing_retention_tests {
             assert!(!listed()?, "the next start does not list the edited file");
             assert_eq!(std::fs::read(&to)?, theirs, "the other bytes stay");
         }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_restart_never_claims_a_linked_track_that_was_edited_in_place_after_its_list_write_failed()
+    -> std::io::Result<()> {
+        // Another program edits the track in place: the same file, other bytes of the same length
+        // or another length.
+        for theirs in [track(2), [track(2), b"tags".to_vec()].concat()] {
+            let storage = tempfile::tempdir()?;
+            let root = storage.path().join("staging");
+            let name = "01 - One.flac";
+            let work = one_track_job(storage.path(), "linked", None);
+            let (from, to) = (work.join(name), root.join(name));
+            // The restart links the track into place on its own volume, and the list cannot be
+            // written.
+            let list = root.join(MIRRORED_LIST);
+            std::fs::create_dir_all(list.join("blocked"))?;
+            let start = || {
+                plugin(
+                    storage.path(),
+                    &Arc::default(),
+                    &served(&[]),
+                    default_move_file(),
+                )
+                .stop();
+            };
+            start();
+            assert!(!from.try_exists()?, "the track is in place");
+            assert_eq!(std::fs::read(&to)?, track(1));
+            std::fs::remove_dir_all(&list)?;
+            crate::external::store::clear_state_file_block(&list);
+            std::fs::write(&to, &theirs)?;
+            start();
+            assert_eq!(std::fs::read(&to)?, theirs, "the other bytes stay");
+            let names: Vec<String> = match std::fs::read(&list) {
+                Ok(bytes) => serde_json::from_slice(&bytes)?,
+                Err(_) => Vec::new(),
+            };
+            assert!(
+                !names.iter().any(|n| n == name),
+                "the edited file is not listed as the download"
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_copy_that_is_not_ours_keeps_its_note_while_the_job_list_cannot_be_saved()
+    -> std::io::Result<()> {
+        let storage = tempfile::tempdir()?;
+        let root = storage.path().join("staging");
+        let dir = root.join(format!("{PART_DIR_PREFIX}Ab12Cd"));
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(dir.join(PART_OWNER), "token")?;
+        let name = "01 - One.flac";
+        let work = one_track_job(storage.path(), "copy", Some((&dir, "token")));
+        let (from, to) = (work.join(name), root.join(name));
+        // The move stops after it published the copy, before the download went; then the copy is
+        // edited in place.
+        move_with_publish(&from, &to, &dir, &cross_device_rename, &|part, dest| {
+            std::fs::hard_link(part, dest)?;
+            std::fs::remove_file(part)?;
+            Err(std::io::Error::other("the process stopped"))
+        })
+        .expect_err("stopped");
+        std::fs::write(&to, track(2))?;
+        let start = || {
+            plugin(
+                storage.path(),
+                &Arc::default(),
+                &served(&[]),
+                default_move_file(),
+            )
+            .stop();
+        };
+        REFUSE_PLAN_SAVES.set(true);
+        start();
+        REFUSE_PLAN_SAVES.set(false);
+        assert!(
+            dir.join(PART_INTO).try_exists()?,
+            "the note stays while the job list holds the old identity"
+        );
+        start();
+        assert_eq!(std::fs::read(&to)?, track(2), "the other bytes stay");
+        let names: Vec<String> = match std::fs::read(root.join(MIRRORED_LIST)) {
+            Ok(bytes) => serde_json::from_slice(&bytes)?,
+            Err(_) => Vec::new(),
+        };
+        assert!(
+            !names.iter().any(|n| n == name),
+            "the edited file is not listed as the download"
+        );
         Ok(())
     }
 
