@@ -1777,28 +1777,43 @@ mod tests {
         let storage = root.path().join("storage");
         let album = storage.join("staging").join("Album");
         std::fs::create_dir_all(&album).expect("album");
-        let path = album.join("moved.mp4");
-        std::fs::write(&path, vec![1; 4096]).expect("staged copy");
-        let full = path.to_str().expect("utf8");
-        let stat = super::super::file_stat(&std::fs::symlink_metadata(full).expect("stat"));
-        let gone = vec![("1".repeat(64), sha256_file(full).expect("hash"))];
-        let storage = storage.to_str().expect("utf8");
-        let watch_state = state(storage, storage, &[]);
-        watch_state.ledger.lock().expect("ledger").insert(
-            format!("{STAGED}Album/moved.mp4"),
-            json!({ "id": gone[0].0, "sha256": gone[0].1, "size": stat.size, "mtimeMs": stat.mtime_ms.trunc() as i64 }),
-        );
+        let storage_dir = storage.to_str().expect("utf8");
+        let watch_state = state(storage_dir, storage_dir, &[]);
+        let mut gone = Vec::new();
+        for (i, name) in ["moved.mp4", "missing.mp4"].iter().enumerate() {
+            let path = album.join(name);
+            std::fs::write(&path, vec![i as u8 + 1; 4096]).expect("staged copy");
+            let full = path.to_str().expect("utf8");
+            let stat = super::super::file_stat(&std::fs::symlink_metadata(full).expect("stat"));
+            let (id, sha256) = (format!("{i}").repeat(64), sha256_file(full).expect("hash"));
+            watch_state.ledger.lock().expect("ledger").insert(
+                format!("{STAGED}Album/{name}"),
+                json!({ "id": id, "sha256": sha256, "size": stat.size, "mtimeMs": stat.mtime_ms.trunc() as i64 }),
+            );
+            gone.push((id, sha256));
+        }
         // The album folder moves out of staging, and a link takes its place.
         let outside = root.path().join("elsewhere");
         std::fs::rename(&album, &outside).expect("move out");
         std::os::unix::fs::symlink(&outside, &album).expect("link");
+        // One file is gone from the moved folder; its sidecar is still there.
+        std::fs::remove_file(outside.join("missing.mp4")).expect("missing");
+        std::fs::write(outside.join("missing.mp4.json"), "{}").expect("sidecar");
 
         let out = watch_state.forget_imported(&gone).await;
 
-        assert_eq!(out, vec![(format!("{}/{}", gone[0].0, gone[0].1), "kept")]);
+        let kept: Vec<_> = gone
+            .iter()
+            .map(|(id, sha256)| (format!("{id}/{sha256}"), "kept"))
+            .collect();
+        assert_eq!(out, kept);
         assert!(
             outside.join("moved.mp4").exists(),
             "the file outside staging survives"
+        );
+        assert!(
+            outside.join("missing.mp4.json").exists(),
+            "the sidecar outside staging survives"
         );
     }
 

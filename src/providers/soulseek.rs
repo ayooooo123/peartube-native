@@ -7395,14 +7395,19 @@ mod placing_retention_tests {
             Err(std::io::Error::other("the process stopped"))
         })
         .expect_err("stopped");
-        // While the restart reads the copy, another program saves its file over it.
+        // Another program edits the copy in place once the restart has read it: same size, same
+        // file, a later mtime.
         PLACE_STEPS.set(Some(Box::new({
             let to = to.clone();
             move |at: &str| {
                 if at == "after the hash" {
-                    let theirs = to.with_extension("theirs");
-                    std::fs::write(&theirs, track(2)).expect("theirs");
-                    std::fs::rename(&theirs, &to).expect("over the copy");
+                    std::fs::write(&to, track(2)).expect("edit");
+                    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+                    std::fs::File::options()
+                        .write(true)
+                        .open(&to)
+                        .and_then(|file| file.set_modified(later))
+                        .expect("later mtime");
                 }
             }
         })));
