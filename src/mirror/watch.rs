@@ -1763,6 +1763,40 @@ mod tests {
         assert!(!staging.join("same.mp4").exists());
     }
 
+    /// A staged album folder moved out of staging, with a link left at its path, is no longer
+    /// staging: removal keeps the file the link leads to.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_removal_keeps_a_staged_copy_whose_album_folder_was_moved_out_and_linked_back() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let storage = root.path().join("storage");
+        let album = storage.join("staging").join("Album");
+        std::fs::create_dir_all(&album).expect("album");
+        let path = album.join("moved.mp4");
+        std::fs::write(&path, vec![1; 4096]).expect("staged copy");
+        let full = path.to_str().expect("utf8");
+        let stat = super::super::file_stat(&std::fs::symlink_metadata(full).expect("stat"));
+        let gone = vec![("1".repeat(64), sha256_file(full).expect("hash"))];
+        let storage = storage.to_str().expect("utf8");
+        let watch_state = state(storage, storage, &[]);
+        watch_state.ledger.lock().expect("ledger").insert(
+            format!("{STAGED}Album/moved.mp4"),
+            json!({ "id": gone[0].0, "sha256": gone[0].1, "size": stat.size, "mtimeMs": stat.mtime_ms.trunc() as i64 }),
+        );
+        // The album folder moves out of staging, and a link takes its place.
+        let outside = root.path().join("elsewhere");
+        std::fs::rename(&album, &outside).expect("move out");
+        std::os::unix::fs::symlink(&outside, &album).expect("link");
+
+        let out = watch_state.forget_imported(&gone).await;
+
+        assert_eq!(out, vec![(format!("{}/{}", gone[0].0, gone[0].1), "kept")]);
+        assert!(
+            outside.join("moved.mp4").exists(),
+            "the file outside staging survives"
+        );
+    }
+
     /// A file that takes the path while removal hashes the recorded one is not the recorded file,
     /// so removal keeps it.
     #[test]
