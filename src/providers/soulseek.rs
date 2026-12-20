@@ -6933,8 +6933,55 @@ mod placing_retention_tests {
         second.stop();
     }
 
+    /// A move across file systems onto a volume without links (exFAT): every link fails with
+    /// `kind`, and `rename` publishes the temp copy.
+    fn move_without_links(
+        kind: std::io::ErrorKind,
+        rename: fn(&Path, &Path) -> std::io::Result<()>,
+    ) -> MoveFile {
+        Arc::new(move |from, to, dir| {
+            move_with_publish(from, to, dir, &cross_device_rename, &|part, dest| {
+                publish_part(part, dest, |_, _| Err(kind.into()), rename)
+            })
+        })
+    }
+
+    fn rename_part(from: &Path, to: &Path) -> std::io::Result<()> {
+        std::fs::rename(from, to)
+    }
+
+    // Red proof only: the base publishes through a link alone.
+    fn publish_part(
+        part: &Path,
+        to: &Path,
+        link: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+        _rename: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        publish_with_link(part, to, link)
+    }
+
+    /// A job that moves `01 - One.flac` from its download folder into `staging`.
+    fn one_track_job(storage: &Path, id: &str, part_dir: Option<(&Path, &str)>) -> PathBuf {
+        let root = storage.join("staging");
+        std::fs::create_dir_all(&root).expect("import folder");
+        let name = "01 - One.flac";
+        let (mut entry, work) = job_fixture(
+            storage,
+            id,
+            "failed",
+            0,
+            &[(name, &track(1))],
+            &[(name, name)],
+            part_dir,
+        );
+        entry["placing"][0]["root"] = json!(root);
+        write_jobs(storage, &[&entry]);
+        work
+    }
+
     #[tokio::test]
-    async fn unsupported_links_keep_the_download_pending_until_retry() -> std::io::Result<()> {
+    async fn a_volume_without_links_publishes_the_copy_through_its_temp_folder()
+    -> std::io::Result<()> {
         use std::io::ErrorKind;
         for kind in [
             ErrorKind::Unsupported,
@@ -6943,32 +6990,165 @@ mod placing_retention_tests {
         ] {
             let storage = tempfile::tempdir()?;
             let root = storage.path().join("staging");
-            std::fs::create_dir(&root)?;
             let name = "01 - One.flac";
-            let (mut entry, work) = job_fixture(
-                storage.path(),
-                "copy",
-                "failed",
-                0,
-                &[(name, &track(1))],
-                &[(name, name)],
-                None,
+            let work = one_track_job(storage.path(), "copy", None);
+            let moves = move_without_links(kind, rename_part);
+            plugin(storage.path(), &Arc::default(), &served(&[]), moves).stop();
+            assert_eq!(std::fs::read(root.join(name))?, track(1), "{kind:?}: whole");
+            assert!(
+                !work.join(name).try_exists()?,
+                "{kind:?}: the download moved"
             );
-            entry["placing"][0]["root"] = json!(root);
-            write_jobs(storage.path(), &[&entry]);
-            let blocked: MoveFile = Arc::new(move |from, to, dir| {
-                move_with_publish(from, to, dir, &cross_device_rename, &|part, dest| {
-                    publish_with_link(part, dest, |_, _| Err(kind.into()))
-                })
-            });
-            plugin(storage.path(), &Arc::default(), &served(&[]), blocked).stop();
-            assert!(!root.join(name).try_exists()?);
-            assert_eq!(std::fs::read(work.join(name))?, track(1));
-            assert_eq!(saved_jobs(storage.path())[0]["placing"][0]["to"], name);
-            plain(storage.path()).stop();
-            assert_eq!(std::fs::read(root.join(name))?, track(1));
+            assert!(
+                part_dirs(&root).is_empty(),
+                "{kind:?}: no temp folder is left"
+            );
+            assert!(saved_jobs(storage.path())[0]["placing"].is_null());
             assert!(!root.join("01 - One (2).flac").try_exists()?);
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_stop_between_the_copy_and_its_rename_publishes_once_after_a_restart_without_links()
+    -> std::io::Result<()> {
+        let storage = tempfile::tempdir()?;
+        let root = storage.path().join("staging");
+        let dir = root.join(format!("{PART_DIR_PREFIX}Ab12Cd"));
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(dir.join(PART_OWNER), "token")?;
+        let name = "01 - One.flac";
+        let work = one_track_job(storage.path(), "copy", Some((&dir, "token")));
+        let from = work.join(name);
+        let to = root.join(name);
+        let err = move_without_links(std::io::ErrorKind::CrossesDevices, |_, _| {
+            Err(std::io::Error::other("the process stopped"))
+        })(&from, &to, &dir)
+        .expect_err("stopped");
+        assert_eq!(err.to_string(), "the process stopped");
+        assert!(
+            dir.join(PART_FILE).try_exists()?,
+            "the stop left the synced copy"
+        );
+        assert!(!to.try_exists()?);
+        let moves = move_without_links(std::io::ErrorKind::CrossesDevices, rename_part);
+        plugin(storage.path(), &Arc::default(), &served(&[]), moves).stop();
+        assert_eq!(
+            std::fs::read(&to)?,
+            track(1),
+            "the restart published the download"
+        );
+        assert!(!root.join("01 - One (2).flac").try_exists()?, "once");
+        assert!(!from.try_exists()?);
+        assert!(part_dirs(&root).is_empty(), "the stale temp folder went");
+        assert!(saved_jobs(storage.path())[0]["placing"].is_null());
+        Ok(())
+    }
+
+    #[test]
+    fn a_file_that_appears_before_the_rename_keeps_its_bytes_and_the_temp_copy_goes()
+    -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let part_dir = dir.path().join(format!("{PART_DIR_PREFIX}Ab12Cd"));
+        std::fs::create_dir(&part_dir)?;
+        let from = dir.path().join(".slsk-job-copy");
+        let to = dir.path().join("track.flac");
+        std::fs::write(&from, b"ours")?;
+        let publish = |part: &Path, dest: &Path| {
+            publish_part(
+                part,
+                dest,
+                |_, dst| {
+                    std::fs::write(dst, b"theirs")?;
+                    Err(std::io::ErrorKind::CrossesDevices.into())
+                },
+                rename_part,
+            )
+        };
+        let err = move_with_publish(&from, &to, &part_dir, &cross_device_rename, &publish)
+            .expect_err("collision");
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            std::fs::read(&to)?,
+            b"theirs",
+            "the other file keeps its bytes"
+        );
+        assert_eq!(
+            std::fs::read(&from)?,
+            b"ours",
+            "the download keeps its bytes"
+        );
+        assert_eq!(
+            std::fs::read_dir(&part_dir)?.count(),
+            0,
+            "the temp copy and note went"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_temp_folder_on_another_volume_than_the_album_keeps_the_job_pending()
+    -> std::io::Result<()> {
+        let storage = tempfile::tempdir()?;
+        let root = storage.path().join("staging");
+        let name = "01 - One.flac";
+        let work = one_track_job(storage.path(), "copy", None);
+        let moves = move_without_links(std::io::ErrorKind::CrossesDevices, |_, _| {
+            Err(std::io::ErrorKind::CrossesDevices.into())
+        });
+        plugin(storage.path(), &Arc::default(), &served(&[]), moves).stop();
+        assert!(
+            !root.join(name).try_exists()?,
+            "nothing is written at the album name"
+        );
+        assert_eq!(
+            std::fs::read(work.join(name))?,
+            track(1),
+            "the download is kept"
+        );
+        let saved = &saved_jobs(storage.path())[0];
+        assert_eq!(saved["placing"][0]["to"], name, "the job stays pending");
+        assert!(
+            saved["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("another drive")),
+            "{saved}"
+        );
+        assert!(part_dirs(&root).is_empty(), "the temp copy went");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_manual_retry_finishes_the_moves_of_a_saved_job_without_links() -> std::io::Result<()>
+    {
+        let storage = tempfile::tempdir()?;
+        let root = storage.path().join("staging");
+        let name = "01 - One.flac";
+        let work = one_track_job(storage.path(), "pending", None);
+        let moves = Arc::new(Moves::default());
+        moves.fail.store(true, Ordering::SeqCst);
+        let inner = move_without_links(std::io::ErrorKind::CrossesDevices, rename_part);
+        let provider = plugin(storage.path(), &moves, &served(&[]), inner);
+        assert!(
+            !root.join(name).try_exists()?,
+            "the start could not move it"
+        );
+        let before = provider.get_job("pending").expect("job");
+        assert_eq!(
+            before["retryable"], true,
+            "a saved job with moves left can be retried"
+        );
+        moves.fail.store(false, Ordering::SeqCst);
+        let after = provider.retry_job("pending", None).expect("job");
+        provider.stop();
+        assert!(after.get("retryable").is_none(), "no move is left");
+        assert_eq!(
+            std::fs::read(root.join(name))?,
+            track(1),
+            "the retry placed the file"
+        );
+        assert!(!work.join(name).try_exists()?);
+        assert!(saved_jobs(storage.path())[0]["placing"].is_null());
         Ok(())
     }
 
