@@ -1482,6 +1482,8 @@ mod tests {
         primary_key: String,
         writable: bool,
         grants: Arc<Mutex<Vec<RecordedGrant>>>,
+        /// A grant waits while a test holds this.
+        hold: Arc<tokio::sync::Mutex<()>>,
     }
 
     impl FakeHost {
@@ -1497,6 +1499,7 @@ mod tests {
                 primary_key,
                 writable,
                 grants: Arc::new(Mutex::new(Vec::new())),
+                hold: Arc::new(tokio::sync::Mutex::new(())),
             }
         }
     }
@@ -1528,7 +1531,9 @@ mod tests {
             indexer: bool,
         ) -> BoxFuture<'static, Result<(), String>> {
             let grants = Arc::clone(&self.grants);
+            let hold = Arc::clone(&self.hold);
             Box::pin(async move {
+                let _held = hold.lock().await;
                 lock(&grants).push((writer, role, alias, indexer));
                 Ok(())
             })
@@ -1888,6 +1893,100 @@ mod tests {
             )]
         );
 
+        pairing.close();
+        node.close().await.expect("close node");
+    }
+
+    /// A single-use invite takes no second request while its approve grants the first: the
+    /// second device is refused at once and never waits on the used invite.
+    #[tokio::test]
+    async fn a_single_use_invite_takes_no_second_request_while_its_approve_grants_the_first() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let node = create_node(json!({
+            "storage": dir.path(),
+            "bootstrap": ["127.0.0.1:9"],
+            "worklet": true,
+        }))
+        .await
+        .expect("create_node");
+        let vault = derive_identity_from_seed_hex(&"88".repeat(32)).expect("derive vault");
+        let host = Arc::new(FakeHost::new(
+            node.net().clone(),
+            vault.channel_key.clone(),
+            Some(vault),
+            true,
+        ));
+        let held = Arc::clone(&host.hold).lock_owned().await;
+        let pairing = DevicePairing::create(host);
+        pairing
+            .start(PairStartOptions::default())
+            .expect("start pairing");
+
+        let (tx, _rx) = oneshot::channel();
+        let (conn, control, _link) = request_channel([0xCDu8; 32]).await;
+        let (session_id, auth_key) = {
+            let mut st = lock(&pairing.state);
+            let cur = st.active.as_mut().expect("active session");
+            cur.pending = Some(PendingRequest {
+                request_id: "req-first".to_owned(),
+                device_name: "Paired Phone".to_owned(),
+                sas_code: "1337".to_owned(),
+                conn,
+                control,
+                candidate_pub: [0xCDu8; 32],
+                nonce_c: [0x33; 32],
+                channel_writer_key_hex: "cc".repeat(32),
+                reply: Some(tx),
+                timer: tokio::spawn(async {}),
+            });
+            (cur.session_id, cur.invite_auth_key)
+        };
+        let approving = tokio::spawn({
+            let pairing = Arc::clone(&pairing);
+            async move { pairing.approve("req-first").await }
+        });
+        let granting = tokio::time::timeout(Duration::from_secs(5), async {
+            while lock(&pairing.state)
+                .active
+                .as_ref()
+                .is_some_and(|cur| cur.pending.is_some())
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(granting.is_ok(), "the approve takes the first request");
+
+        let (conn, control, _link) = request_channel([0xEFu8; 32]).await;
+        let nonce_c = [0x44; 32];
+        let req = PairRequest {
+            session_id,
+            nonce_c,
+            mac: compute_pair_request_mac(
+                &auth_key,
+                &session_id,
+                &[0xEFu8; 32],
+                &node.net().peer_key(),
+                &nonce_c,
+                "Second Phone",
+            ),
+            device_name: "Second Phone".to_owned(),
+            channel_writer_key: [0xEE; 32],
+            account_writer_key: [0; 32],
+        };
+        let second = tokio::time::timeout(
+            Duration::from_secs(2),
+            pairing.handle_pair_request(&conn, control, req),
+        )
+        .await;
+        assert!(
+            second.is_ok_and(|reply| reply.is_ok_and(|decision| !decision.approved)),
+            "the used invite refuses the second device at once"
+        );
+
+        drop(held);
+        let first = approving.await.expect("approve task");
+        assert!(first.is_ok_and(|res| res.approved));
         pairing.close();
         node.close().await.expect("close node");
     }

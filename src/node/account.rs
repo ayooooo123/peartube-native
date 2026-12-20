@@ -1880,37 +1880,7 @@ mod tests {
     #[tokio::test]
     async fn an_auth_from_a_rolled_back_session_never_joins_the_next() {
         let dir = tempfile::tempdir().expect("dir");
-        let blackhole = tokio::net::UdpSocket::bind("127.0.0.1:0")
-            .await
-            .expect("blackhole");
-        let network = Network::open(
-            Corestore::open(&dir.path().join("network")).expect("store"),
-            vec![blackhole.local_addr().expect("address").to_string()],
-            None,
-            0,
-            None,
-            None,
-            false,
-            false,
-            Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        )
-        .await
-        .expect("network");
-        let acc = AccountSync::create(
-            AccountOptions {
-                storage: dir.path().join("account"),
-                wal: false,
-                join: false,
-                tracker: String::new(),
-                found: false,
-                blind_mirror_account: true,
-                account_key: "ab".repeat(32),
-                account_auth_key: Some([7; 32]),
-            },
-            Arc::new(BlindHost(network.clone())),
-        )
-        .await
-        .expect("account");
+        let (_blackhole, network, acc) = blind_account(dir.path()).await;
         let before = lock(&acc.state).bee.clone().expect("open");
         acc.enter_provisional(1);
         acc.reconcile_after_rollback(1, true, false)
@@ -1925,6 +1895,218 @@ mod tests {
         assert!(
             acc.join_session(9, &after).is_some(),
             "an auth of the open session joins it"
+        );
+        acc.close().await;
+        network.close().await;
+    }
+
+    const HAND: [u8; 32] = [0xff; 32];
+
+    /// A blind mirror of one account whose auth key is `[7; 32]`, on a network that reaches
+    /// nobody (the socket is its bootstrap).
+    async fn blind_account(
+        dir: &std::path::Path,
+    ) -> (tokio::net::UdpSocket, Arc<Network>, Arc<AccountSync>) {
+        let blackhole = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("blackhole");
+        let network = Network::open(
+            Corestore::open(&dir.join("network")).expect("store"),
+            vec![blackhole.local_addr().expect("address").to_string()],
+            None,
+            0,
+            None,
+            None,
+            false,
+            false,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+        .await
+        .expect("network");
+        let acc = AccountSync::create(
+            AccountOptions {
+                storage: dir.join("account"),
+                wal: false,
+                join: false,
+                tracker: String::new(),
+                found: false,
+                blind_mirror_account: true,
+                account_key: "ab".repeat(32),
+                account_auth_key: Some([7; 32]),
+            },
+            Arc::new(BlindHost(network.clone())),
+        )
+        .await
+        .expect("account");
+        (blackhole, network, acc)
+    }
+
+    /// A connection that `acc` serves to a device played by hand, which answers the account auth
+    /// channel with `on_request`: the hand's end, the connection and the hand's serve.
+    fn hand_conn(
+        network: &Network,
+        acc: &AccountSync,
+        on_request: RequestHandler,
+    ) -> (protomux::Mux, ConnectionHandle, ServeHandle) {
+        let ((ar, aw), (br, bw)) = protomux::memory::duplex(64);
+        let hand = protomux::Mux::new(
+            ar,
+            aw,
+            protomux::StreamInfo {
+                is_initiator: true,
+                ..protomux::StreamInfo::default()
+            },
+        );
+        let conn = network.attach_test_conn(
+            HAND,
+            protomux::Mux::new(br, bw, protomux::StreamInfo::default()),
+        );
+        acc.serve_auth_on_conn(&conn);
+        let served = serve_channel(
+            &hand,
+            &ACCOUNT_AUTH_SPEC,
+            ControlHandlers {
+                handled: 0b11,
+                on_request: Some(on_request),
+                ..ControlHandlers::default()
+            },
+        );
+        (hand, conn, served)
+    }
+
+    /// Waits up to 5 s for `hellos` to pass `seen`; whether it did.
+    async fn hello_after(hellos: &AtomicU64, seen: u64) -> bool {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while hellos.load(Ordering::SeqCst) <= seen {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .is_ok()
+    }
+
+    /// A handshake that a restart of the account outran fails; once its channel closes, this
+    /// device authenticates the connection again in the restarted account.
+    #[tokio::test]
+    async fn a_handshake_a_restart_outran_begins_again_once_its_channel_closes() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (_blackhole, network, acc) = blind_account(dir.path()).await;
+        let hellos = Arc::new(AtomicU64::new(0));
+        let counted = Arc::clone(&hellos);
+        let on_request: RequestHandler = Arc::new(move |_, _, _| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Err("a hand device".to_owned()) })
+        });
+        let (hand, _conn, _served) = hand_conn(&network, &acc, on_request);
+        let ctrl = open_channel(
+            &hand,
+            &ACCOUNT_AUTH_SPEC,
+            ControlHandlers::default(),
+            AUTH_TIMEOUT,
+        )
+        .await
+        .expect("auth channel");
+        let nonce_a = [1; 32];
+        let Ok(Body::AccountAuthChallenge(challenge)) = ctrl
+            .call(0, AccountAuthHello { nonce: nonce_a }.into(), AUTH_TIMEOUT)
+            .await
+        else {
+            panic!("the account answers the hello");
+        };
+        acc.enter_provisional(1);
+        acc.reconcile_after_rollback(1, true, false)
+            .await
+            .expect("restart");
+        let nonce_b = challenge.nonce;
+        let mac = compute_account_auth_mac(
+            &[7; 32],
+            "init",
+            &HAND,
+            &network.peer_key(),
+            &nonce_a,
+            &nonce_b,
+        );
+        let ack = ctrl
+            .call(
+                1,
+                AccountAuthConfirm {
+                    nonce_a,
+                    nonce_b,
+                    mac,
+                }
+                .into(),
+                AUTH_TIMEOUT,
+            )
+            .await;
+        assert!(
+            matches!(ack, Ok(Body::AccountAuthAck(AccountAuthAck { ok: false }))),
+            "the restart outran the handshake"
+        );
+        let seen = hellos.load(Ordering::SeqCst);
+        ctrl.close();
+        assert!(
+            hello_after(&hellos, seen).await,
+            "the connection authenticates again in the restarted account"
+        );
+        acc.close().await;
+        network.close().await;
+    }
+
+    /// An auth this device began before a restart of the account ends unlisted; it then
+    /// authenticates the connection again in the restarted account.
+    #[tokio::test]
+    async fn an_auth_begun_before_a_restart_begins_again_in_the_restarted_account() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (_blackhole, network, acc) = blind_account(dir.path()).await;
+        let local = network.peer_key();
+        let hellos = Arc::new(AtomicU64::new(0));
+        let confirmed = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let on_request: RequestHandler = {
+            let (hellos, confirmed, release) = (
+                Arc::clone(&hellos),
+                Arc::clone(&confirmed),
+                Arc::clone(&release),
+            );
+            Arc::new(move |op, body, _| {
+                let (hellos, confirmed, release) = (
+                    Arc::clone(&hellos),
+                    Arc::clone(&confirmed),
+                    Arc::clone(&release),
+                );
+                Box::pin(async move {
+                    if let (0, Body::AccountAuthHello(AccountAuthHello { nonce: nonce_a })) =
+                        (op, body)
+                    {
+                        hellos.fetch_add(1, Ordering::SeqCst);
+                        let nonce = [2; 32];
+                        let mac =
+                            compute_account_auth_mac(&[7; 32], "resp", &local, &HAND, &nonce_a, &nonce);
+                        return Ok(AccountAuthChallenge { nonce, mac }.into());
+                    }
+                    confirmed.notify_one();
+                    release.notified().await;
+                    Ok(AccountAuthAck { ok: true }.into())
+                })
+            })
+        };
+        let (_hand, conn, _served) = hand_conn(&network, &acc, on_request);
+        let initiating = tokio::spawn({
+            let acc = Arc::clone(&acc);
+            async move { acc.initiate_auth_on_conn(conn, true).await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), confirmed.notified())
+            .await
+            .expect("the confirm reaches the hand device");
+        acc.enter_provisional(1);
+        acc.reconcile_after_rollback(1, true, false)
+            .await
+            .expect("restart");
+        release.notify_one();
+        initiating.await.expect("initiate task");
+        assert!(
+            hello_after(&hellos, 1).await,
+            "this device authenticates the connection again in the restarted account"
         );
         acc.close().await;
         network.close().await;

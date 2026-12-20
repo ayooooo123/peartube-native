@@ -179,6 +179,8 @@ struct Tv {
     loaded: tokio::sync::Notify,
     refuse_stop: bool,
     disconnect: Option<Disconnect>,
+    /// Dials as the node does: an open connection to the TV is the one a dial returns.
+    reuse: bool,
     receiver: Option<Arc<peartube_native::cast::Receiver>>,
     served: Mutex<Vec<(Mux, ServeHandle)>>,
     cast: OnceLock<Weak<CastController>>,
@@ -405,6 +407,18 @@ impl CastPeer for FakeNode {
                 self.owners.lock().expect("owners").remove(&joined);
                 return Err(CastError::new("The peer did not connect", 0));
             }
+            if self.tv.reuse
+                && let Some(live) = self
+                    .conns
+                    .lock()
+                    .expect("conns")
+                    .iter()
+                    .rev()
+                    .find(|conn| !conn.destroyed())
+                    .cloned()
+            {
+                return Ok(live);
+            }
             let ((ar, aw), tv_end) = protomux::memory::duplex(64);
             let sender = Mux::new(ar, aw, StreamInfo::default());
             if faulty == Some(Fault::OpenTimesOut) {
@@ -561,6 +575,7 @@ fn tv(site: Site, fault: Option<Fault>, stop_at: Option<Point>) -> Tv {
         loaded: tokio::sync::Notify::new(),
         refuse_stop: false,
         disconnect: None,
+        reuse: false,
         receiver: None,
         served: Mutex::new(Vec::new()),
         cast: OnceLock::new(),
@@ -639,6 +654,55 @@ async fn a_cast_channel_that_never_becomes_a_session_leaves_its_peer() {
         failed.len(),
         failed.join("\n")
     );
+}
+
+/// A Play sent while a Stop-only dial waits on the TV plays once that Stop ends: the dial holds
+/// the TV's cast channel, so the Play waits for it instead of opening a second one beside it.
+#[tokio::test]
+async fn a_play_sent_while_a_stop_only_dial_waits_on_the_tv_plays_once_that_stop_ends() {
+    let dir = tempfile::tempdir().expect("storage");
+    let mut receiver = tv(Site::Cast, Some(Fault::ConnectTimeout), None);
+    // The Load's reply comes with the channel's close, and the reconnect behind it fails.
+    receiver.faulted = 2;
+    receiver.disconnect = Some(Disconnect::WithReply);
+    receiver.reuse = true;
+    let (node, cast) = setup(&dir, receiver).await;
+    run(Site::Cast, &node, &cast)
+        .await
+        .expect("the Load is delivered");
+    for _ in 0..250 {
+        if node.dials() == 2 && node.joined() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let stop = tokio::spawn({
+        let cast = cast.clone();
+        async move { cast.cast_stop(true).await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), node.tv.stop_requested.notified())
+        .await
+        .expect("the Stop-only dial reaches the TV");
+    let play = tokio::spawn({
+        let cast = cast.clone();
+        async move {
+            cast.cast_play(&json!({
+                "receiverId": "tv",
+                "streamUrl": "https://media.example/film.mp4"
+            }))
+            .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    node.tv.stop_gate.notify_one();
+    stop.await.expect("stop task").expect("stop");
+    let played = play.await.expect("play task").map(drop);
+    assert!(
+        played.is_ok(),
+        "the Play after the Stop plays: {:?}",
+        played.err().map(|error| error.message)
+    );
+    cast.close().await;
 }
 
 #[tokio::test]

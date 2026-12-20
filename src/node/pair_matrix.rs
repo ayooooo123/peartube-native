@@ -646,6 +646,41 @@ async fn run_join_cell(cell: Cell) -> Findings {
     found
 }
 
+/// A second scan of the TV QR whose accept still connects joins that accept: the phone shows
+/// that TV's code and neither scan fails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_second_scan_of_a_tv_qr_whose_accept_still_connects_shows_that_tv_code() {
+    let phone = Peer::open(false).await;
+    let tv = Peer::open(true).await;
+    let qr = tv_qr(&tv);
+    let scan = || {
+        let pairing = phone.pairing();
+        let opts = accept_opts(&qr, 3_000);
+        tokio::spawn(async move { pairing.accept(opts).await })
+    };
+    let first = scan();
+    let net = phone.node.net();
+    assert!(
+        eventually(|| net.lan_holds(qr_topic(&qr))).await,
+        "the first scan looks for its TV"
+    );
+    let second = scan();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let _link = link(&phone, &tv);
+    let first = first.await.expect("accept task").map(|_| ());
+    let second = second.await.expect("accept task").map(|_| ());
+    assert!(
+        shows_code_of(&phone, &tv),
+        "the phone shows no TV code: {first:?}"
+    );
+    assert!(
+        first.is_ok() && second.is_ok(),
+        "a scan failed: {first:?} {second:?}"
+    );
+    phone.close().await;
+    tv.close().await;
+}
+
 /// A TV's candidate QR, from its pairing in candidate mode.
 fn tv_qr(tv: &Peer) -> String {
     tv.pairing()
