@@ -1217,7 +1217,8 @@ impl WatchState {
             return;
         }
         let pre_meta = if drop {
-            let Ok(Some(meta)) = recorded_file(&file.full, &row, sha256_file) else {
+            let Ok(Some(meta)) = recorded_file(&file.full, &self.staging_dir, &row, sha256_file)
+            else {
                 return;
             };
             Some(meta)
@@ -1306,7 +1307,7 @@ impl WatchState {
             };
             // Another file may have replaced the recorded one at this path; delete only the
             // recorded bytes.
-            match recorded_file(&full, &row, sha256_file) {
+            match recorded_file(&full, root, &row, sha256_file) {
                 Ok(Some(_)) => {}
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
                 _ => {
@@ -1535,14 +1536,18 @@ pub(super) fn writable_dir(files: &dyn MirrorFiles, dir: &str, now_ms: u64) -> b
 }
 
 /// `isRecordedFile`: the metadata of `full` while it is still the file a ledger `row` recorded, a
-/// plain file of its size, mtime and sha256 (`hash`, [`sha256_file`] but in tests), and the same
-/// file after the hash as before it.
+/// plain file of its size, mtime and sha256 (`hash`, [`sha256_file`] but in tests), in a folder
+/// that a link does not redirect out of `root`, and the same file after the hash as before it.
 fn recorded_file(
     full: &str,
+    root: &str,
     row: &Value,
     hash: impl FnOnce(&str) -> std::io::Result<String>,
 ) -> std::io::Result<Option<std::fs::Metadata>> {
     let meta = std::fs::symlink_metadata(full)?;
+    if !std::fs::canonicalize(dirname(full))?.starts_with(std::fs::canonicalize(root)?) {
+        return Ok(None);
+    }
     let stat = super::file_stat(&meta);
     let same = stat.is_file
         && row.get("size").and_then(Value::as_u64) == Some(stat.size)
@@ -1807,7 +1812,7 @@ mod tests {
         let full = path.to_str().expect("utf8");
         let stat = super::super::file_stat(&std::fs::symlink_metadata(full)?);
         let row = json!({ "sha256": sha256_file(full)?, "size": stat.size, "mtimeMs": stat.mtime_ms.trunc() as i64 });
-        let recorded = recorded_file(full, &row, |p| {
+        let recorded = recorded_file(full, dir.path().to_str().expect("utf8"), &row, |p| {
             let digest = sha256_file(p);
             let new = dir.path().join("swapped.new");
             std::fs::write(&new, vec![2; 4096])?;

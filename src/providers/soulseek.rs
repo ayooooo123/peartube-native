@@ -697,6 +697,9 @@ impl Placer<'_> {
         };
         let part = Path::new(&record.dir).join(PART_FILE);
         let held = note.reserved && part.try_exists().unwrap_or(false);
+        let Ok(before) = (if held { Ok(None) } else { identity_at(&to) }) else {
+            return;
+        };
         if source.as_ref().is_some_and(|hash| hash != expected)
             || copy_digest(if held { &part } else { &to }).as_ref().ok() != Some(expected)
         {
@@ -706,6 +709,9 @@ impl Placer<'_> {
         placement_step("after the hash");
         // The name may have changed hands while the files were read.
         if held && !holds_reservation(&note).unwrap_or(false) {
+            return;
+        }
+        if !held && identity_at(&to).ok().as_ref() != Some(&before) {
             return;
         }
         if held
