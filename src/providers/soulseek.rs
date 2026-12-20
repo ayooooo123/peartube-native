@@ -100,6 +100,21 @@ struct MoveNote {
     /// The empty file at `to` is the move's own ([`publish_part`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     reserved: bool,
+    /// `reservedIdentity`: the identity of that empty file ([`file_identity`]).
+    #[serde(
+        rename = "reservedIdentity",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    reserved_identity: Option<String>,
+}
+
+/// Whether the noted name is still the empty file that the move reserved ([`publish_part`]).
+fn holds_reservation(note: &MoveNote) -> std::io::Result<bool> {
+    let to = Path::new(&note.to);
+    let empty =
+        found(std::fs::symlink_metadata(to))?.is_some_and(|meta| meta.is_file() && meta.len() == 0);
+    Ok(empty && (note.reserved_identity.is_none() || identity_at(to)? == note.reserved_identity))
 }
 
 fn copy_digest(path: &Path) -> std::io::Result<String> {
@@ -158,7 +173,7 @@ fn landed_note(record: &PartDir) -> std::io::Result<Option<MoveNote>> {
         // A stop before the rename over the empty file that the move reserved ([`publish_part`]):
         // the copy is the part.
         if note.reserved {
-            let held = stat.is_some_and(|meta| meta.is_file() && meta.len() == 0);
+            let held = holds_reservation(&note)?;
             return Ok(held.then_some(note));
         }
         let Some(identity) = identity_at(&part)? else {
@@ -181,7 +196,7 @@ fn is_part_dir_name(name: &str) -> bool {
 /// Moves one downloaded file into its album folder (`moveFile(from, to, partDir)`).
 pub type MoveFile = Arc<dyn Fn(&Path, &Path, &Path) -> std::io::Result<()> + Send + Sync>;
 
-/// `moveIntoPlace`: moves `from` to `to`, and never replaces a file at `to`. When `rename` cannot
+/// `moveIntoPlace`: moves `from` to `to`, and never replaces a file at `to`. When `link` cannot
 /// move it (another file system), it copies into `part_dir`, the placement's own temp folder on the
 /// side of `to`, syncs the copy, and publishes it without replacing a racing file.
 /// Before publication, a note in the temp folder
@@ -195,9 +210,9 @@ pub fn move_into_place(
     from: &Path,
     to: &Path,
     part_dir: &Path,
-    rename: &dyn Fn(&Path, &Path) -> std::io::Result<()>,
+    link: &dyn Fn(&Path, &Path) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
-    move_with_publish(from, to, part_dir, rename, &publish_copy)
+    move_with_publish(from, to, part_dir, link, &publish_copy)
 }
 
 fn publish_copy(part: &Path, to: &Path) -> std::io::Result<()> {
@@ -266,6 +281,7 @@ fn publish_part(
     let mut note: MoveNote =
         serde_json::from_slice(&std::fs::read(&into)?).map_err(std::io::Error::other)?;
     note.reserved = true;
+    note.reserved_identity = file_identity(to);
     std::fs::write(
         &into,
         serde_json::to_vec(&note).map_err(std::io::Error::other)?,
@@ -292,7 +308,7 @@ fn move_with_publish(
     from: &Path,
     to: &Path,
     part_dir: &Path,
-    rename: &dyn Fn(&Path, &Path) -> std::io::Result<()>,
+    link: &dyn Fn(&Path, &Path) -> std::io::Result<()>,
     publish: &dyn Fn(&Path, &Path) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
     let free = || {
@@ -308,8 +324,11 @@ fn move_with_publish(
     free()?;
     #[cfg(test)]
     placement_step("after the check");
-    if rename(from, to).is_ok() {
-        return Ok(());
+    // A link, unlike a rename, fails on a file that appears at `to` after the check.
+    match link(from, to) {
+        Ok(()) => return remove_if_there(from),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => free()?,
+        Err(_) => {}
     }
     let part = part_dir.join(PART_FILE);
     let into = part_dir.join(PART_INTO);
@@ -334,6 +353,7 @@ fn move_with_publish(
         size,
         sha256: Some(copy_digest(&part)?),
         reserved: false,
+        reserved_identity: None,
     };
     std::fs::write(
         &into,
@@ -376,7 +396,7 @@ fn list_placed(dir: &Path, name: String, part_dir: &Path) -> std::io::Result<()>
 /// The move a provider uses unless its options name another.
 pub(crate) fn default_move_file() -> MoveFile {
     Arc::new(|from, to, part_dir| {
-        move_into_place(from, to, part_dir, &|from, to| std::fs::rename(from, to))
+        move_into_place(from, to, part_dir, &|from, to| std::fs::hard_link(from, to))
     })
 }
 
@@ -671,6 +691,10 @@ impl Placer<'_> {
         }
         #[cfg(test)]
         placement_step("after the hash");
+        // The name may have changed hands while the files were read.
+        if held && !holds_reservation(&note).unwrap_or(false) {
+            return;
+        }
         if held
             && let Err(error) = std::fs::rename(&part, &to).and_then(|()| {
                 crate::external::store::sync_parent_dir(to.parent().unwrap_or(Path::new("")))
@@ -6979,7 +7003,7 @@ mod placing_retention_tests {
         std::fs::write(&from, &ours).expect("write");
         let two = album_dir.join("Two.flac");
         let renamed = move_into_place(&from, &two, &part_dir, &|from, to| {
-            std::fs::rename(from, to)
+            std::fs::hard_link(from, to)
         });
         assert_eq!(
             renamed.expect_err("taken").kind(),

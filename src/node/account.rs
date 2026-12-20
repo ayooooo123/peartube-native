@@ -518,7 +518,7 @@ impl AccountSync {
     fn join_session(
         &self,
         conn_id: u64,
-        _session: &Arc<Autobee>,
+        session: &Arc<Autobee>,
     ) -> Option<(Corestore, Arc<Autobee>, Arc<WakeupSwarm>, bool)> {
         let mut st = lock(&self.state);
         let (Some(store), Some(bee), Some(wakeup)) =
@@ -526,6 +526,9 @@ impl AccountSync {
         else {
             return None;
         };
+        if !Arc::ptr_eq(&bee, session) {
+            return None;
+        }
         let inserted = st.auth_peers.insert(conn_id);
         Some((store, bee, wakeup, inserted))
     }
