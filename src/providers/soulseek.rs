@@ -7395,13 +7395,14 @@ mod placing_retention_tests {
             Err(std::io::Error::other("the process stopped"))
         })
         .expect_err("stopped");
-        // While the restart reads the copy, another program replaces it.
+        // While the restart reads the copy, another program saves its file over it.
         PLACE_STEPS.set(Some(Box::new({
             let to = to.clone();
             move |at: &str| {
                 if at == "after the hash" {
-                    std::fs::remove_file(&to).expect("copy");
-                    std::fs::write(&to, track(2)).expect("theirs");
+                    let theirs = to.with_extension("theirs");
+                    std::fs::write(&theirs, track(2)).expect("theirs");
+                    std::fs::rename(&theirs, &to).expect("over the copy");
                 }
             }
         })));
@@ -7418,7 +7419,11 @@ mod placing_retention_tests {
             track(2),
             "the other file keeps its bytes"
         );
-        assert_eq!(std::fs::read(&from)?, track(1), "the download stays");
+        assert_eq!(
+            std::fs::read(&from).ok(),
+            Some(track(1)),
+            "the download stays"
+        );
         Ok(())
     }
 
