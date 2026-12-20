@@ -1544,10 +1544,11 @@ fn recorded_file(
     row: &Value,
     hash: impl FnOnce(&str) -> std::io::Result<String>,
 ) -> std::io::Result<Option<std::fs::Metadata>> {
-    let meta = std::fs::symlink_metadata(full)?;
+    // The folder first: a missing file behind a redirected folder must not count as gone.
     if !std::fs::canonicalize(dirname(full))?.starts_with(std::fs::canonicalize(root)?) {
         return Ok(None);
     }
+    let meta = std::fs::symlink_metadata(full)?;
     let stat = super::file_stat(&meta);
     let same = stat.is_file
         && row.get("size").and_then(Value::as_u64) == Some(stat.size)

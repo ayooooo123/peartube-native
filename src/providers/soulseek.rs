@@ -697,7 +697,12 @@ impl Placer<'_> {
         };
         let part = Path::new(&record.dir).join(PART_FILE);
         let held = note.reserved && part.try_exists().unwrap_or(false);
-        let Ok(before) = (if held { Ok(None) } else { identity_at(&to) }) else {
+        // The file at the name as it is read: a new file or an edit in place changes it.
+        let stamp = || -> std::io::Result<_> {
+            let meta = std::fs::symlink_metadata(&to)?;
+            Ok((identity_at(&to)?, meta.len(), meta.modified()?))
+        };
+        let Ok(before) = (if held { Ok(None) } else { stamp().map(Some) }) else {
             return;
         };
         if source.as_ref().is_some_and(|hash| hash != expected)
@@ -711,7 +716,7 @@ impl Placer<'_> {
         if held && !holds_reservation(&note).unwrap_or(false) {
             return;
         }
-        if !held && identity_at(&to).ok().as_ref() != Some(&before) {
+        if !held && stamp().ok() != before {
             return;
         }
         if held

@@ -438,7 +438,9 @@ start, the fallback folder when the drive is offline: it names no other folder.
   checks right after syncing its note that the name is still its empty reserved file.
   App `37fa2ceb0`: a stopped move removes the download only while the file it hashed is still at
   the name, and removal deletes a recorded file only in a folder that resolves inside its root, so
-  an album folder moved out of staging with a link left behind keeps its files.
+  an album folder moved out of staging with a link left behind keeps its files. App `1ccd77bc4`:
+  the folder is checked before the file, so a missing file there keeps its sidecar, and the
+  stopped move compares device, inode, size and mtime, so an edit in place keeps the download.
   It publishes a finished cross-volume copy by hard link. On volumes without links (EXDEV, ENOTSUP,
   EOPNOTSUPP, EPERM) it holds the name with an exclusively created empty file, marks the note
   `reserved` with its identity (synced), and renames the synced temp copy over it; a file already
