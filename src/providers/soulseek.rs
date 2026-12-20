@@ -425,14 +425,15 @@ struct Placing {
     root: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sidecar: Option<String>,
+    /// The download's SHA-256: a recovery claims a file at `to` as this download only while it
+    /// holds these bytes ([`held_by_plan`]), since an edit in place keeps the identity. Written
+    /// before `identity`, as the app writes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sha256: Option<String>,
     /// The download's [`file_identity`]: once `from` is gone, a file at `to` with this identity
     /// is this download, so a recovery can still put it on the list of mirrored files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     identity: Option<String>,
-    /// The download's SHA-256: a recovery claims a file at `to` as this download only while it
-    /// holds these bytes ([`held_by_plan`]), since an edit in place keeps the identity.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    sha256: Option<String>,
 }
 
 /// The file at a path as it is read: identity, size, modification and change time. A new file or
