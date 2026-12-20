@@ -5,9 +5,10 @@
 //! library, so such a search finds the item; and a done save stays done after the user removes its item, so a
 //! done job alone does not show that the item is in the library.
 //!
-//! The app also asks the engine for one job (`jobs.get`). When no job has the id, the engine answers an error
-//! with the message `Job not found`. The app takes only that text to mean that the engine holds no such job, so
-//! the third test holds the text.
+//! When no job list shows the job of a save, the app asks the engine for that job (`jobs.get`). Over IPC, the
+//! app takes only the exact error `Job not found` to mean that the engine holds no such job
+//! (`hrpcFailureStatus` in `PearTubeIpc.kt`), so the engine must answer that way for a job that the user
+//! dismissed.
 
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -48,9 +49,9 @@ const TEST_LIMIT: Duration = Duration::from_secs(120);
 /// The limit of one save.
 const SAVE_LIMIT: Duration = Duration::from_secs(60);
 /// The message of the error that `jobs.get` answers for an id that no job has. The Android TV app takes a
-/// remote error with exactly this message, and with no code, to mean that the engine holds no such job.
+/// remote error with exactly this message to mean that the engine holds no such job.
 const JOB_NOT_FOUND: &str = "Job not found";
-/// An id that no job has.
+/// An id that never had a job.
 const NO_SUCH_JOB: &str = "no-such-job";
 
 /// A hold on the library write of one file: `node.append` of the file's announce.
@@ -573,16 +574,9 @@ async fn a_done_save_stays_done_after_its_item_is_removed() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn jobs_get_of_an_id_that_no_job_has_fails_with_job_not_found() {
+async fn a_lookup_of_a_dismissed_job_fails_with_job_not_found() {
     tokio::time::timeout(TEST_LIMIT, async {
         let engine = engine(|_, _| {}).await;
-        let added = engine.add("imdb:tt9900203", "Known Job");
-        engine
-            .until("the save to end", || {
-                (engine.listed(&added.job_id).as_deref() == Some("done")).then_some(())
-            })
-            .await;
-
         // The app's peer commands (`createPeerCommands`), on an API that holds this node and this acquirer.
         let commands = Arc::new(PeerCommands::new());
         commands.set_api(Some(Arc::new(Api::with_node(
@@ -592,41 +586,62 @@ async fn jobs_get_of_an_id_that_no_job_has_fails_with_job_not_found() {
             },
             engine.node.clone(),
         ))));
+        // The app's test calls the peer commands. This one also makes each call as the host app does: over
+        // the engine's HRPC server.
+        let ipc = ipc(commands.clone());
 
-        // The command finds the job of the save, so its error for another id is about that id.
-        let job = commands
+        let added = engine.add("imdb:tt9900203", "Done Then Dismissed");
+        engine
+            .until("the save to end", || {
+                (engine.listed(&added.job_id).as_deref() == Some("done")).then_some(())
+            })
+            .await;
+        let held = commands
             .dispatch_control("jobs.get", json!({ "id": added.job_id }))
             .await
-            .expect("jobs.get of the saved job");
-        assert_eq!(job["jobId"], added.job_id);
-        assert_eq!(job["status"], "done");
-        assert_eq!(job["sha256"], engine.sha256);
-        let error = commands
-            .dispatch_control("jobs.get", json!({ "id": NO_SUCH_JOB }))
-            .await
-            .expect_err("jobs.get of an id that no job has");
-        assert_eq!(error, JOB_NOT_FOUND);
-
-        // The same two calls as the host app makes them: over the engine's HRPC server.
-        let ipc = ipc(commands.clone());
+            .expect("jobs.get of the done job");
+        assert_eq!(held["jobId"], added.job_id);
+        assert_eq!(
+            held["status"], "done",
+            "the engine answers with the done job while it holds it"
+        );
         let answer = ipc
             .host
             .control_call(&jobs_get(&added.job_id))
             .await
-            .expect("jobs.get of the saved job, over IPC");
-        let job: Value = serde_json::from_str(&answer.result_json).expect("the job as JSON");
-        assert_eq!(job["jobId"], added.job_id);
-        match ipc.host.control_call(&jobs_get(NO_SUCH_JOB)).await {
-            Err(RpcError::Remote(remote)) => {
-                assert_eq!(remote.message, JOB_NOT_FOUND);
-                assert_eq!(remote.code, "", "the error has no code");
-                assert_eq!(remote.errno, 0, "the error has no errno");
+            .expect("jobs.get of the done job, over IPC");
+        let held: Value = serde_json::from_str(&answer.result_json).expect("the job as JSON");
+        assert_eq!(held["jobId"], added.job_id);
+        assert_eq!(
+            held["status"], "done",
+            "the engine answers with the done job over IPC while it holds it"
+        );
+
+        // The user dismisses the done job: `acq.cancel(jobId)`.
+        assert!(
+            engine.acquirer.cancel(&added.job_id).is_some(),
+            "the acquirer dismisses the done job"
+        );
+
+        // No job has that id now. An id that never had a job gets the same answer.
+        for id in [added.job_id.as_str(), NO_SUCH_JOB] {
+            let error = commands
+                .dispatch_control("jobs.get", json!({ "id": id }))
+                .await
+                .expect_err("jobs.get of an id that no job has");
+            assert_eq!(error, JOB_NOT_FOUND, "jobs.get of {id}");
+            match ipc.host.control_call(&jobs_get(id)).await {
+                Err(RpcError::Remote(remote)) => {
+                    assert_eq!(remote.message, JOB_NOT_FOUND, "jobs.get of {id}, over IPC");
+                    assert_eq!(remote.code, "", "the error has no code");
+                    assert_eq!(remote.errno, 0, "the error has no errno");
+                }
+                Err(other) => panic!("jobs.get over IPC answers a remote error: {other:?}"),
+                Ok(answer) => panic!(
+                    "jobs.get of an id that no job has answers: {}",
+                    answer.result_json
+                ),
             }
-            Err(other) => panic!("jobs.get over IPC answers a remote error: {other:?}"),
-            Ok(answer) => panic!(
-                "jobs.get of an id that no job has answers: {}",
-                answer.result_json
-            ),
         }
 
         commands.set_api(None);
