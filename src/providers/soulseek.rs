@@ -290,6 +290,8 @@ fn publish_part(
         .write(true)
         .open(&into)?
         .sync_all()?;
+    #[cfg(test)]
+    placement_step("after the note sync");
     let dir = to.parent().unwrap_or(Path::new(""));
     if let Err(err) = rename(part, to) {
         if err.kind() != std::io::ErrorKind::CrossesDevices {
@@ -7233,6 +7235,81 @@ mod placing_retention_tests {
             track(1),
             "the download keeps its bytes"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_file_that_replaces_the_reserved_name_while_the_note_syncs_keeps_its_bytes()
+    -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let part_dir = dir.path().join(format!("{PART_DIR_PREFIX}Ab12Cd"));
+        std::fs::create_dir(&part_dir)?;
+        let from = dir.path().join(".slsk-job-copy");
+        let to = dir.path().join("track.flac");
+        std::fs::write(&from, b"ours")?;
+        PLACE_STEPS.set(Some(Box::new({
+            let to = to.clone();
+            // Another program replaces the name while the note syncs.
+            move |at: &str| {
+                if at == "after the note sync" {
+                    std::fs::remove_file(&to).expect("holder");
+                    std::fs::write(&to, b"theirs").expect("theirs");
+                }
+            }
+        })));
+        let moved = move_without_links(std::io::ErrorKind::CrossesDevices, rename_part)(
+            &from, &to, &part_dir,
+        );
+        PLACE_STEPS.set(None);
+        assert_eq!(
+            moved.expect_err("taken").kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(
+            std::fs::read(&to)?,
+            b"theirs",
+            "the other file keeps its bytes"
+        );
+        assert_eq!(
+            std::fs::read(&from)?,
+            b"ours",
+            "the download keeps its bytes"
+        );
+        assert!(
+            names(&part_dir).is_empty(),
+            "the temp copy and its note went"
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_retry_finishes_a_move_whose_link_landed_before_its_source_could_go()
+    -> std::io::Result<()> {
+        let storage = tempfile::tempdir()?;
+        let name = "01 - One.flac";
+        let work = one_track_job(storage.path(), "copy", None);
+        let root = storage.path().join("staging");
+        // The link lands, and the source does not go.
+        let linked: MoveFile = Arc::new(|from, to, _| {
+            std::fs::hard_link(from, to)?;
+            Err(std::io::Error::other("the source could not be removed"))
+        });
+        plugin(storage.path(), &Arc::default(), &served(&[]), linked).stop();
+        plugin(
+            storage.path(),
+            &Arc::default(),
+            &served(&[]),
+            default_move_file(),
+        )
+        .stop();
+        assert_eq!(
+            std::fs::read(root.join(name))?,
+            track(1),
+            "the download is at its name"
+        );
+        assert!(!root.join("01 - One (2).flac").exists(), "once");
+        assert!(!work.join(name).exists(), "the source went");
         Ok(())
     }
 
