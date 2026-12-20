@@ -728,6 +728,7 @@ where
     was_transferring: bool,
     /// Whether nodes opened by this app should bind a loopback Range blob server at startup.
     stream_server: bool,
+    fixture_bootstrap: Option<Value>,
     /// Parks the node's store on the suspension thread, in order with the host's resume.
     parker: Parker,
 }
@@ -795,6 +796,7 @@ where
             last_update_at: 0,
             was_transferring: false,
             stream_server: true,
+            fixture_bootstrap: None,
             parker,
         };
         app.schedule(LAN_POLL_MS, Timer::LanPoll);
@@ -802,8 +804,23 @@ where
         app
     }
 
-    pub(crate) fn set_stream_server(&mut self, enabled: bool) {
-        self.stream_server = enabled;
+    pub(crate) fn configure_node(&mut self, mut config: Value, stream_default: bool) {
+        self.stream_server = config
+            .get("streamServer")
+            .and_then(Value::as_bool)
+            .unwrap_or(stream_default);
+        if config.get("fixture") == Some(&Value::Bool(true)) {
+            self.fixture_bootstrap = Some(config["bootstrap"].take());
+        }
+    }
+
+    fn apply_fixture_options(&self, options: &mut Value) {
+        if let Some(bootstrap) = &self.fixture_bootstrap {
+            options["fixture"] = Value::Bool(true);
+            if !bootstrap.is_null() {
+                options["bootstrap"] = bootstrap.clone();
+            }
+        }
     }
 
     fn now(&self) -> u64 {
@@ -1471,6 +1488,7 @@ where
                 obj.insert("join".to_owned(), json!(master_seed.is_some()));
             }
         }
+        self.apply_fixture_options(&mut options);
         let node = self
             .factory
             .create(options)
@@ -1791,6 +1809,7 @@ where
         if let (Some(key_pair), Some(obj)) = (key_pair, node_cfg.as_object_mut()) {
             obj.insert("keyPair".to_owned(), key_pair);
         }
+        self.apply_fixture_options(&mut node_cfg);
         let node = self
             .factory
             .create(node_cfg)
