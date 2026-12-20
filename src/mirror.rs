@@ -2375,10 +2375,11 @@ where
         }
         if config.slsk_user.is_some() || config.slsk_pass.is_some() || config.slsk_server.is_some()
         {
-            self.soulseek.configure(
+            self.soulseek.configure_when(
                 config.slsk_user.as_deref(),
                 config.slsk_pass.as_deref(),
                 config.slsk_server.as_deref(),
+                || self.can_wake_jobs(),
             );
         }
         if let Some(onchange) = &self.onchange {
@@ -2508,9 +2509,13 @@ where
             .find_map(|provider| provider.retry_job(job_id, &self.ctx, &self.startup_scans_done))
     }
 
+    fn can_wake_jobs(&self) -> bool {
+        self.startup_scans_done.load(Ordering::SeqCst) && !self.is_closed()
+    }
+
     /// `wakeProviderJobs()`: interrupts retry backoff and resumes transient-failed durable jobs.
     pub fn wake_provider_jobs(&self) -> usize {
-        if !self.startup_scans_done.load(Ordering::SeqCst) || self.is_closed() {
+        if !self.can_wake_jobs() {
             return 0;
         }
         let plugins = self.plugins.lock().expect("mirror plugins").clone();

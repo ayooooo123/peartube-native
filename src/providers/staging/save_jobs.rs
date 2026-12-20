@@ -900,6 +900,7 @@ impl JobStore {
             (record.status, record.phase) = ("cancelled", "cancelled");
             Cancel::Cancelled
         } else {
+            kept.requests.remove(job_id);
             remove();
             Cancel::Removed
         };
@@ -991,8 +992,6 @@ impl JobStore {
                         Some((entry.get("jobId")?.as_str()?.to_owned(), state_of(entry)?))
                     })
                     .collect();
-                kept.requests
-                    .retain(|id, _| jobs.iter().any(|job| &job.id == id));
                 true
             }
             Err(error) => {
@@ -1092,7 +1091,10 @@ impl Admission {
             let result = save.await;
             if let Some(waiters) = running.waiters.lock().expect("save waiters").take() {
                 for waiter in waiters {
-                    let _ = waiter.send(result.clone());
+                    // A disconnected caller no longer needs a copy of the result.
+                    if !waiter.is_closed() {
+                        drop(waiter.send(result.clone()));
+                    }
                 }
             }
             result
@@ -1182,10 +1184,13 @@ impl HeldList<'_> {
             };
             return Err(YoutubeError::status(503, unsaved(NOT_STARTED)));
         }
+        // Cancel omits a job from disk, but only removal or trimming ends retry matching.
+        self.kept
+            .requests
+            .retain(|id, _| jobs.iter().any(|job| &job.id == id));
         let (over, done) = tokio::sync::oneshot::channel();
-        let turn = async move {
-            let _ = done.await;
-        };
+        // Dropping the runner's sender releases the next turn, even on abort.
+        let turn = async move { done.await.unwrap_or_default() };
         Ok(Admission::Start {
             before: install(jobs, turn.boxed().shared()),
             over,

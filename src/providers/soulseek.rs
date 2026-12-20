@@ -3425,6 +3425,16 @@ impl Provider {
     /// Live settings: a new user, password or server signs the client out; the next call signs in
     /// with them. `None` leaves a value as it is.
     pub fn configure(&self, user: Option<&str>, pass: Option<&str>, server: Option<&str>) {
+        self.configure_when(user, pass, server, || true);
+    }
+
+    pub(crate) fn configure_when(
+        &self,
+        user: Option<&str>,
+        pass: Option<&str>,
+        server: Option<&str>,
+        ready: impl FnOnce() -> bool,
+    ) {
         let probe = {
             let mut state = self.state();
             let mut changed = false;
@@ -3462,7 +3472,7 @@ impl Provider {
             self.probe();
             self.changed();
         }
-        if self.0.durable {
+        if self.0.durable && ready() {
             self.wake_jobs(None);
         }
     }
