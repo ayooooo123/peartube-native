@@ -2433,6 +2433,119 @@ async fn late_slot_post(action: &str) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn late_slot_http_removal_cancels_only_the_selected_film() {
+    check_slot_http_cancellation(true).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn late_slot_http_entry_clear_cancels_only_the_selected_film() {
+    check_slot_http_cancellation(false).await;
+}
+async fn check_slot_http_cancellation(remove: bool) {
+    use http_body_util::{BodyExt, Empty};
+    use hyper_util::{client::legacy::Client, rt::TokioExecutor};
+    let dir = tempfile::tempdir().unwrap();
+    let node = removal_node(&dir.path().join("node")).await;
+    node.ensure_blob_server().await.unwrap();
+    let data = payload_block(41, 3 * 65536);
+    let other = payload_block(42, 3 * 65536);
+    let film = legacy_film(&node, "blobs", "imdb:tt0088763", &data).await;
+    let cut = legacy_film(&node, "blobs", "imdb:tt0133093", &other).await;
+    let slot = node.blob_core(&film.announce.blobs).await.unwrap();
+    let peer = Corestore::open(&dir.path().join("peer")).unwrap();
+    let copy = peer.get(StoreGetOptions::key(*slot.key())).await.unwrap();
+    let pipe = link(node.store(), &peer);
+    let wait = Duration::from_secs(8);
+    copy.update(Some(wait)).await.unwrap();
+    tokio::time::timeout(wait, copy.download(0, Some(6), true))
+        .await
+        .unwrap()
+        .unwrap();
+    node.remove_saved_media(vec![film.key.clone(), cut.key.clone()])
+        .await
+        .unwrap();
+    // Restore the boundaries so both real responses send a prefix, then block offline.
+    for block in [0, 2, 3, 5] {
+        tokio::time::timeout(wait, slot.download(block, Some(block + 1), true))
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    unlink(pipe);
+    let mut repost = serde_json::to_value(&cut.announce).unwrap();
+    repost["id"] = json!("imdb:tt7654444");
+    node.publish_channel(repost, None).await.unwrap();
+    let client = Client::builder(TokioExecutor::new()).build_http::<Empty<bytes::Bytes>>();
+    let open = |url: String| {
+        let client = client.clone();
+        async move {
+            let response = tokio::time::timeout(wait, client.get(url.parse().unwrap()))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(response.status().is_success());
+            let mut body = response.into_body();
+            let first = tokio::time::timeout(wait, body.frame())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .into_data()
+                .unwrap();
+            (first, body)
+        }
+    };
+    let (prefix, body) = open(film.stream_url.clone()).await;
+    let (neighbor, other_body) = open(cut.stream_url).await;
+    assert_eq!(prefix.as_ref(), &data[..prefix.len()]);
+    assert_eq!(neighbor.as_ref(), &other[..neighbor.len()]);
+    assert_eq!(slot.count_local(0, 6), 4);
+    let mut ending = tokio::spawn(async move { body.collect().await.is_err() });
+    if remove {
+        node.remove_saved_media(vec![film.key]).await.unwrap();
+    } else {
+        node.clear_cache(Some(&film.key), None).await.unwrap();
+    }
+    assert_eq!(slot.count_local(0, 3), 0);
+    let stopped = tokio::time::timeout(Duration::from_secs(1), &mut ending).await;
+    let pipe = link(node.store(), &peer);
+    let tail = tokio::time::timeout(wait, other_body.collect())
+        .await
+        .unwrap()
+        .unwrap()
+        .to_bytes();
+    assert_eq!(
+        tail.as_ref(),
+        &other[neighbor.len()..],
+        "the original neighboring response continues"
+    );
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(
+        slot.count_local(0, 3),
+        0,
+        "an old HTTP reader restored removed blocks"
+    );
+    assert!(
+        stopped
+            .expect("the removed reader must stop offline")
+            .unwrap()
+    );
+    let (head, body) = open(film.stream_url).await;
+    let tail = tokio::time::timeout(wait, body.collect())
+        .await
+        .unwrap()
+        .unwrap()
+        .to_bytes();
+    assert_eq!(head.as_ref(), &data[..head.len()]);
+    assert_eq!(
+        tail.as_ref(),
+        &data[head.len()..],
+        "a fresh request can replay"
+    );
+    unlink(pipe);
+    node.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn late_slot_remove_cancels_only_the_selected_reader() {
     use peartube_native::ipc_schema::peartube_ipc::MediaOpenReq;
     let dir = tempfile::tempdir().unwrap();
