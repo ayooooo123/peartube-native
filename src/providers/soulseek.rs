@@ -710,8 +710,9 @@ impl Placer<'_> {
             Ok((identity_at(&to)?, meta.len(), meta.modified()?, changed))
         };
         // The file at the name is not this copy: the note goes, so the temp folder can go and the
-        // download takes a free name. The download stays.
-        let not_ours = || {
+        // download takes a free name. The download stays, and the plan forgets the identity.
+        let not_ours = |p: &mut Placing| {
+            p.identity = None;
             if let Err(error) = std::fs::remove_file(Path::new(&record.dir).join(PART_INTO)) {
                 eprintln!("soulseek source removal failed: {error}");
             }
@@ -724,7 +725,7 @@ impl Placer<'_> {
         }
         match copy_digest(if held { &part } else { &to }) {
             Ok(hash) if &hash == expected => {}
-            Ok(_) if !held => return not_ours(),
+            Ok(_) if !held => return not_ours(p),
             _ => return,
         }
         #[cfg(test)]
@@ -734,7 +735,7 @@ impl Placer<'_> {
             return;
         }
         if !held && stamp().ok() != before {
-            return not_ours();
+            return not_ours(p);
         }
         if held
             && let Err(error) = std::fs::rename(&part, &to).and_then(|()| {
