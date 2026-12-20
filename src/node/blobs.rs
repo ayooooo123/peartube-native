@@ -496,10 +496,9 @@ pub trait BlobStreams: Send + Sync {
     fn streaming_keys(&self) -> HashSet<[u8; 32]>;
     fn stream_progress(&self) -> HashMap<[u8; 32], u64>;
     fn abort_streams(&self, only: Option<[u8; 32]>, except: Option<[u8; 32]>);
-    /// Direct media readers can be closed individually. Never treat a legacy
-    /// slot as one film when the transport only supports core-wide cancellation.
-    fn abort_span(&self, key: [u8; 32], _start: u64, _end: u64) {
-        self.abort_streams(Some(key), None)
+    /// Finish cancelling affected readers before freeing their blocks.
+    fn abort_span(&self, key: [u8; 32], _start: u64, _end: u64) -> SendFuture<'_, ()> {
+        Box::pin(async move { self.abort_streams(Some(key), None) })
     }
     fn link(&self, key: &[u8; 32], blob: &BlobId, mime: &str) -> String;
     /// The node suspends: every stream stops. Direct media reads fail with `MEDIA_SUSPENDED`
@@ -521,6 +520,9 @@ impl BlobStreams for ServerStreams {
     }
     fn abort_streams(&self, only: Option<[u8; 32]>, except: Option<[u8; 32]>) {
         self.0.abort_streams(only, except);
+    }
+    fn abort_span(&self, key: [u8; 32], start: u64, end: u64) -> SendFuture<'_, ()> {
+        Box::pin(self.0.abort_span(key, start, end))
     }
     fn link(&self, key: &[u8; 32], blob: &BlobId, mime: &str) -> String {
         self.0.link(key, blob, mime)
@@ -1224,8 +1226,8 @@ where
                         })
                     })
                 };
-                if !pinned && let Some(media) = lock(&self.inner.media_streams).clone() {
-                    media.abort_span(*key, start, end);
+                if !pinned {
+                    self.abort_span(&core, start, end).await;
                 }
                 if pinned
                     || self.is_kept(key)
@@ -1251,9 +1253,7 @@ where
         spans: &[[u64; 2]],
     ) -> Result<(), BlobsError> {
         self.update_released_slot(core.key(), start, end, spans)?;
-        if let Some(media) = lock(&self.inner.media_streams).clone() {
-            media.abort_span(*core.key(), start, end);
-        }
+        self.abort_span(core, start, end).await;
         let cleared = self.free_blocks(core, start, end).await;
         *lock(&self.inner.owned_frees)
             .entry(*core.key())
@@ -5223,6 +5223,18 @@ where
             }
         }
         (progress, streaming)
+    }
+
+    async fn abort_span(&self, core: &Session, start: u64, end: u64) {
+        for source in [&self.inner.media_streams, &self.inner.streams] {
+            let streams = lock(source).clone();
+            if let Some(streams) = streams {
+                streams.abort_span(*core.key(), start, end).await;
+            }
+        }
+        // Fence replies already queued for the storage core, even if a
+        // response disconnected and left the HTTP registry during cleanup.
+        core.core().pending_requests().await;
     }
 
     fn abort_all_streams(&self, only: Option<[u8; 32]>, except: Option<[u8; 32]>) {

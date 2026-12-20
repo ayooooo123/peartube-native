@@ -19,7 +19,7 @@ use serde_json::Value;
 
 use crate::ipc_schema::peartube_ipc::{MediaOpenReq, MediaOpenRes, MediaReadReq};
 use crate::node::Node;
-use crate::node::blobs::{BlobStreams, has_whole_blob};
+use crate::node::blobs::{BlobStreams, SendFuture, has_whole_blob};
 use crate::node::core::CoreNode;
 use crate::protocol::{hex_decode, is_hex64, is_media_file, media_format};
 
@@ -43,10 +43,29 @@ async fn abort_read(out: bare_rpc::OutgoingStream, err: bare_rpc::RemoteError) {
     }
 }
 
-/// Resolves once the manager suspends; the watch `Ref` it waits with is not `Send`, so it never
-/// lives past this future.
-async fn until_suspended(suspended: &mut tokio::sync::watch::Receiver<bool>) {
-    let _ = suspended.wait_for(|s| *s).await;
+async fn stopped(
+    suspended: &mut tokio::sync::watch::Receiver<bool>,
+    closed: &mut tokio::sync::watch::Receiver<bool>,
+) -> bare_rpc::RemoteError {
+    tokio::select! {
+        _ = suspended.wait_for(|s| *s) => (),
+        _ = closed.wait_for(|s| *s) => (),
+    }
+    // Suspension marks the manager before closing its sessions, so both
+    // notifications can already be ready by the time a paused writer wakes.
+    if *suspended.borrow() {
+        suspended_error()
+    } else {
+        interrupted_error()
+    }
+}
+
+fn interrupted_error() -> bare_rpc::RemoteError {
+    bare_rpc::RemoteError::with_code(
+        "Media read interrupted: session closed",
+        "MEDIA_INTERRUPTED",
+        0,
+    )
 }
 
 fn now_ms() -> u64 {
@@ -300,6 +319,7 @@ struct OpenSession {
     probe: bool,
     next_bag_id: AtomicU64,
     active_bags: Mutex<HashMap<u64, RequestBag>>,
+    closed: tokio::sync::watch::Sender<bool>,
 }
 
 struct BagGuard {
@@ -342,6 +362,8 @@ impl OpenSession {
     }
 
     fn cancel_all(&self) {
+        // A paused RPC writer does not poll its request bag.
+        self.closed.send_replace(true);
         let bags: Vec<RequestBag> = lock(&self.active_bags)
             .drain()
             .map(|(_, bag)| bag)
@@ -497,6 +519,7 @@ impl MediaSessionManager {
             probe,
             next_bag_id: AtomicU64::new(1),
             active_bags: Mutex::new(HashMap::new()),
+            closed: tokio::sync::watch::Sender::new(false),
         });
         lock(&self.sessions).insert(handle, rec);
 
@@ -543,6 +566,7 @@ impl MediaSessionManager {
         }
 
         let bag = RequestBag::new();
+        let mut closed = rec.closed.subscribe();
         let _bag_guard = rec.register_bag(bag.clone());
         let core = rec.session.core().clone();
         let (opts, waits_on_network) = rec.read_options(req.offset, length);
@@ -566,9 +590,9 @@ impl MediaSessionManager {
 
         let open_res = tokio::select! {
             biased;
-            () = until_suspended(&mut suspended) => {
-                bag.destroy("media suspended");
-                abort_read(out, suspended_error()).await;
+            err = stopped(&mut suspended, &mut closed) => {
+                bag.destroy("media stopped");
+                abort_read(out, err).await;
                 return;
             }
             _ = cancel.cancelled() => {
@@ -595,9 +619,9 @@ impl MediaSessionManager {
         loop {
             let next = tokio::select! {
                 biased;
-                () = until_suspended(&mut suspended) => {
-                    bag.destroy("media suspended");
-                    abort_read(out, suspended_error()).await;
+                err = stopped(&mut suspended, &mut closed) => {
+                    bag.destroy("media stopped");
+                    abort_read(out, err).await;
                     return;
                 }
                 _ = cancel.cancelled() => {
@@ -614,7 +638,11 @@ impl MediaSessionManager {
             let block = match next {
                 Ok(Some(b)) => b,
                 Ok(None) => {
-                    let _ = out.finish().await;
+                    if served == length {
+                        let _ = out.finish().await;
+                    } else {
+                        abort_read(out, interrupted_error()).await;
+                    }
                     return;
                 }
                 Err(err) => {
@@ -648,9 +676,9 @@ impl MediaSessionManager {
                 // write waiting on it ends with the suspend too.
                 let written = tokio::select! {
                     biased;
-                    () = until_suspended(&mut suspended) => {
-                        bag.destroy("media suspended");
-                        abort_read(out, suspended_error()).await;
+                    err = stopped(&mut suspended, &mut closed) => {
+                        bag.destroy("media stopped");
+                        abort_read(out, err).await;
                         return;
                     }
                     res = out.write(slice) => res,
@@ -749,18 +777,20 @@ impl BlobStreams for MediaSessionManager {
     fn abort_streams(&self, only: Option<[u8; 32]>, except: Option<[u8; 32]>) {
         self.abort_all(only, except);
     }
-    fn abort_span(&self, key: [u8; 32], start: u64, end: u64) {
-        let handles: Vec<u64> = lock(&self.sessions)
-            .iter()
-            .filter_map(|(&handle, rec)| {
-                let a = rec.blob.block_offset;
-                (key == rec.key && a < end && a.saturating_add(rec.blob.block_length) > start)
-                    .then_some(handle)
-            })
-            .collect();
-        for handle in handles {
-            self.close(handle);
-        }
+    fn abort_span(&self, key: [u8; 32], start: u64, end: u64) -> SendFuture<'_, ()> {
+        Box::pin(async move {
+            let handles: Vec<u64> = lock(&self.sessions)
+                .iter()
+                .filter_map(|(&handle, rec)| {
+                    let a = rec.blob.block_offset;
+                    (key == rec.key && a < end && a.saturating_add(rec.blob.block_length) > start)
+                        .then_some(handle)
+                })
+                .collect();
+            for handle in handles {
+                self.close(handle);
+            }
+        })
     }
 
     fn link(&self, _key: &[u8; 32], _blob: &BlobId, _mime: &str) -> String {
@@ -814,6 +844,15 @@ mod tests {
     /// `MEDIA_SUSPENDED` too, instead of waiting for a resume a suspended player never sends.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_suspend_ends_a_read_the_player_holds_back() {
+        check_held_read(false).await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cleanup_interrupts_a_held_download_over_rpc() {
+        check_held_read(true).await
+    }
+
+    async fn check_held_read(cleanup: bool) {
         let dir = tempfile::tempdir().expect("tempdir");
         let node = crate::node::core::create_node(serde_json::json!({
             "storage": dir.path(), "bootstrap": ["127.0.0.1:9"], "worklet": true
@@ -845,6 +884,7 @@ mod tests {
                 probe: false,
                 next_bag_id: AtomicU64::new(1),
                 active_bags: Mutex::new(HashMap::new()),
+                closed: tokio::sync::watch::Sender::new(false),
             }),
         );
 
@@ -917,10 +957,14 @@ mod tests {
         .await
         .expect("the read reached its first write");
 
-        media.suspend();
+        if cleanup {
+            media.abort_span(key, 0, 1).await
+        } else {
+            media.suspend()
+        }
         let done = tokio::time::timeout(Duration::from_secs(5), events.recv()).await;
         assert_eq!(
-            done.expect("the held-back read ends on suspend"),
+            done.expect("the held-back read ends even without a resume"),
             Some("done")
         );
         let error = next_frame(&mut from_server, &mut splitter, |msg| match msg {
@@ -935,7 +979,14 @@ mod tests {
         .await;
         assert_eq!(
             error.map(|error| error.code),
-            Some(MEDIA_SUSPENDED.to_owned())
+            Some(
+                if cleanup {
+                    "MEDIA_INTERRUPTED"
+                } else {
+                    MEDIA_SUSPENDED
+                }
+                .to_owned()
+            )
         );
         drop(server);
         node.close().await.expect("close node");
@@ -967,6 +1018,7 @@ mod tests {
             probe: false,
             next_bag_id: AtomicU64::new(1),
             active_bags: Mutex::new(HashMap::new()),
+            closed: tokio::sync::watch::Sender::new(false),
         };
         let length = BLOCKS * BLOCK_BYTES as u64;
 
