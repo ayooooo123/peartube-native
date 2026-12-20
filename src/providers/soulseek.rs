@@ -7658,6 +7658,45 @@ mod placing_retention_tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn a_restart_never_claims_a_track_whose_link_landed_before_its_download_went_once_it_is_edited()
+    -> std::io::Result<()> {
+        let storage = tempfile::tempdir()?;
+        let root = storage.path().join("staging");
+        std::fs::create_dir_all(&root)?;
+        let name = "01 - One.flac";
+        let (mut entry, work) = job_fixture(
+            storage.path(),
+            "linked",
+            "failed",
+            0,
+            &[(name, &track(1))],
+            &[(name, name)],
+            None,
+        );
+        entry["placing"][0]["root"] = json!(root);
+        entry["placing"][0]["sha256"] = json!(copy_digest(&work.join(name))?);
+        write_jobs(storage.path(), &[&entry]);
+        // The link landed and the download did not go: both names are one file, and an edit in
+        // place changes both.
+        let to = root.join(name);
+        std::fs::hard_link(work.join(name), &to)?;
+        std::fs::write(&to, track(2))?;
+        plugin(
+            storage.path(),
+            &Arc::default(),
+            &served(&[]),
+            default_move_file(),
+        )
+        .stop();
+        assert_eq!(std::fs::read(&to)?, track(2), "the other bytes stay");
+        assert!(
+            !listed(&root).contains(&name.to_string()),
+            "the edited file is not listed as the download"
+        );
+        Ok(())
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn a_copy_that_is_not_ours_keeps_its_note_while_the_job_list_cannot_be_saved()
