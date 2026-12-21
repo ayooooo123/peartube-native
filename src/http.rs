@@ -199,8 +199,9 @@ pub trait Acquirer: Send + Sync {
     fn list(&self) -> Value;
     /// One job, or `null`.
     fn get(&self, id: &str) -> Value;
-    /// The cancel result, or `null`.
-    fn cancel(&self, id: &str) -> Value;
+    /// The cancel result, or `null`. An error means that `jobs.json` could not hold the change, and
+    /// the job stays as it was.
+    fn cancel(&self, id: &str) -> Result<Value, HttpError>;
     /// `acquirer.kick?.()`: end the wait of every failed announce. An acquirer without one does nothing.
     fn kick(&self) {}
 }
@@ -2202,7 +2203,7 @@ impl<N: Node> Api<N> {
             let get = *method == Method::GET;
             let job = match &self.options.acquirer {
                 Some(acquirer) if get => acquirer.get(&id),
-                Some(acquirer) => acquirer.cancel(&id),
+                Some(acquirer) => acquirer.cancel(&id)?,
                 None if get => self
                     .options
                     .fallback_jobs

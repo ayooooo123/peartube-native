@@ -1845,16 +1845,30 @@ where
         if self.closed.load(Ordering::SeqCst) {
             return;
         }
-        let body = {
-            let jobs = self.jobs.lock().expect("acquirer jobs");
-            // `writeJsonState` appends a trailing newline; keep the bytes byte-equal to the app's.
-            let mut body = Value::Array(jobs.iter().map(Job::to_json).collect()).to_string();
-            body.push('\n');
-            body
-        };
+        let body = Self::jobs_json(self.jobs.lock().expect("acquirer jobs").iter());
         if let Err(error) = self.files.write_jobs(&body) {
             eprintln!("jobs save failed: {error}");
         }
+    }
+
+    /// `save(nextJobs)` for a change that a client waits on: the caller commits the change only
+    /// after `jobs.json` holds it, and keeps the jobs as they were when the write fails. After close
+    /// nothing is written, as in `save`.
+    fn persist<'a>(&self, jobs: impl Iterator<Item = &'a Job>) -> Result<(), AcquireError> {
+        if self.closed.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        self.files
+            .write_jobs(&Self::jobs_json(jobs))
+            .map_err(AcquireError::Message)
+    }
+
+    /// The `jobs.json` text of `jobs`. `writeJsonState` appends a trailing newline; keep the bytes
+    /// byte-equal to the app's.
+    fn jobs_json<'a>(jobs: impl Iterator<Item = &'a Job>) -> String {
+        let mut body = Value::Array(jobs.map(Job::to_json).collect()).to_string();
+        body.push('\n');
+        body
     }
 
     fn with_job<R>(&self, id: &str, f: impl FnOnce(&mut Job) -> R) -> Option<R> {
@@ -2766,21 +2780,30 @@ where
 
     /// `cancel`: stop a queued or running job; a finished, failed, cancelled or announcing one is dismissed from
     /// the list. An announcing job gives up its slot at once and keeps its finished file: its write may be held by
-    /// Autobee and land later, and the library then refers to that core (its Remove reclaims it).
-    pub fn cancel(&self, job_id: &str) -> Option<Value> {
+    /// Autobee and land later, and the library then refers to that core (its Remove reclaims it). `jobs.json`
+    /// holds the change before it is answered: when the write fails, the job stays as it was and the error is
+    /// returned, as the app's `cancel` does.
+    pub fn cancel(&self, job_id: &str) -> Result<Option<Value>, AcquireError> {
         let inner = &self.inner;
         // The status is read and acted on under one lock: a run finishing in between must not be clobbered
         // with `cancelled`, and a job that is no longer running has nobody else to drop its core.
         let (status, running_cancel, drop_store, drop_existing) = {
             let mut jobs = inner.jobs.lock().expect("acquirer jobs");
-            let index = jobs.iter().position(|job| job.job_id == job_id)?;
+            let Some(index) = jobs.iter().position(|job| job.job_id == job_id) else {
+                return Ok(None);
+            };
             let status = jobs[index].status;
             if matches!(
                 status,
                 JobStatus::Queued | JobStatus::Running | JobStatus::Copying
             ) {
+                let source = jobs[index].source.take();
                 jobs[index].status = JobStatus::Cancelled;
-                jobs[index].source = None;
+                if let Err(error) = inner.persist(jobs.iter()) {
+                    jobs[index].status = status;
+                    jobs[index].source = source;
+                    return Err(error);
+                }
                 let running = inner
                     .running
                     .lock()
@@ -2812,7 +2835,6 @@ where
             if let Some(cancel) = running_cancel {
                 cancel.abort();
             }
-            inner.save();
             if let Some(store) = drop_store {
                 inner.drop_core(store);
             }
@@ -2828,7 +2850,11 @@ where
         } else {
             let (removed, was_running) = {
                 let mut jobs = inner.jobs.lock().expect("acquirer jobs");
-                let index = jobs.iter().position(|job| job.job_id == job_id)?;
+                let Some(index) = jobs.iter().position(|job| job.job_id == job_id) else {
+                    return Ok(None);
+                };
+                // `save(nextJobs)` before `jobs = nextJobs`: a failed write keeps the job listed.
+                inner.persist(jobs.iter().filter(|job| job.job_id != job_id))?;
                 let mut job = jobs.remove(index);
                 job.status = JobStatus::Removed;
                 let was_running = inner
@@ -2839,7 +2865,6 @@ where
                     .is_some();
                 (job, was_running)
             };
-            inner.save();
             if was_running && !inner.node.closing() && !inner.closed.load(Ordering::SeqCst) {
                 inner.next();
             }
@@ -2857,9 +2882,9 @@ where
                     inner.node.keep_copy(blobs, false);
                 }
             }
-            return Some(removed.public_json());
+            return Ok(Some(removed.public_json()));
         }
-        inner.snapshot(job_id).map(|job| job.public_json())
+        Ok(inner.snapshot(job_id).map(|job| job.public_json()))
     }
 
     /// `repointBlob`: follow the blob-rechunk migration so a done job announces the new blob tag.

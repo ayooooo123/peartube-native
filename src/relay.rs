@@ -1880,10 +1880,14 @@ impl http::Acquirer for AcquirerBridge {
         job.unwrap_or(Value::Null)
     }
 
-    fn cancel(&self, id: &str) -> Value {
-        self.current()
-            .and_then(|a| a.cancel(id))
-            .unwrap_or(Value::Null)
+    fn cancel(&self, id: &str) -> Result<Value, HttpError> {
+        let Some(acquirer) = self.current() else {
+            return Ok(Value::Null);
+        };
+        match acquirer.cancel(id) {
+            Ok(job) => Ok(job.unwrap_or(Value::Null)),
+            Err(error) => Err(HttpError::new(400, error.to_string())),
+        }
     }
 
     fn kick(&self) {

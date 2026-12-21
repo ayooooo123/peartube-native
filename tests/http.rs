@@ -822,11 +822,11 @@ impl Acquirer for FakeAcquirer {
         }
     }
 
-    fn cancel(&self, id: &str) -> Value {
+    fn cancel(&self, id: &str) -> Result<Value, HttpError> {
         if self.known_only && id != KNOWN_JOB {
-            return Value::Null;
+            return Ok(Value::Null);
         }
-        json!({ "jobId": id, "state": "cancelled" })
+        Ok(json!({ "jobId": id, "state": "cancelled" }))
     }
 }
 

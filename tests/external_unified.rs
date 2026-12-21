@@ -228,8 +228,11 @@ impl HttpAcquirer for AcquirerHttpBridge {
         self.0.get(id).unwrap_or(Value::Null)
     }
 
-    fn cancel(&self, id: &str) -> Value {
-        self.0.cancel(id).unwrap_or(Value::Null)
+    fn cancel(&self, id: &str) -> Result<Value, HttpError> {
+        match self.0.cancel(id) {
+            Ok(job) => Ok(job.unwrap_or(Value::Null)),
+            Err(error) => Err(HttpError::new(400, error.to_string())),
+        }
     }
 }
 
