@@ -1304,6 +1304,8 @@ fn claim_ask(
 
 #[cfg(test)]
 mod tests {
+    mod foreground;
+
     use super::*;
     use crate::protocol::{BlobPointer, WatchEntry};
 
