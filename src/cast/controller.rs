@@ -1580,6 +1580,83 @@ mod tests {
         controller.close().await;
     }
 
+    /// A Stop owed to a TV that a Load reached, which went offline since: the Stop dials it on its
+    /// own, gives up at its 10 s bound before the dial's 30 s end, and lets go of what the dial
+    /// took through the node's adapter, its connection listener and its peer join.
+    #[tokio::test]
+    async fn a_stop_that_dials_an_offline_tv_leaves_no_listener_or_peer_join() {
+        let storage = tempfile::tempdir().expect("tempdir");
+        let node = crate::node::core::create_node(json!({
+            "storage": storage.path().join("node"),
+            "bootstrap": ["127.0.0.1:9"],
+            "worklet": true,
+            "guest": true,
+        }))
+        .await
+        .expect("create_node");
+        let get = node.clone();
+        let controller = Arc::new(
+            CastController::start(ControllerOptions {
+                storage: storage.path().to_owned(),
+                get_node: Arc::new(move || {
+                    let peer = super::super::adapters::NodePeer::new(get.clone());
+                    Some(Arc::new(peer) as Arc<dyn CastPeer>)
+                }),
+                ..ControllerOptions::default()
+            })
+            .await
+            .expect("controller starts"),
+        );
+        let net = node.net();
+        let before = (net.connection_listener_count(), net.peer_owner_count());
+        *lock(&controller.inner.pending_load) = PendingLoad {
+            target: Some((
+                "tv".to_owned(),
+                ReceiverTarget {
+                    public_key: "cc".repeat(32),
+                    lan: None,
+                    current: true,
+                    token: "token".to_owned(),
+                    name: "TV".to_owned(),
+                    auth: String::new(),
+                },
+            )),
+            ..PendingLoad::default()
+        };
+        // The paused clock reaches the Stop's bound once nothing else runs.
+        tokio::time::pause();
+        let stop = tokio::spawn({
+            let controller = controller.clone();
+            async move { controller.cast_stop(true).await.map(drop) }
+        });
+        let dialing = async {
+            while net.peer_owner_count() == before.1 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(1), dialing)
+            .await
+            .expect("the Stop dials the TV");
+        assert_eq!(
+            net.connection_listener_count(),
+            before.0 + 1,
+            "the dial listens for the TV"
+        );
+        let stopped = stop.await.expect("stop task");
+        assert_eq!(
+            stopped.map_err(|error| error.message),
+            Err("Timed out stopping the receiver".to_owned()),
+            "the Stop ends at its bound"
+        );
+        assert_eq!(
+            (net.connection_listener_count(), net.peer_owner_count()),
+            before,
+            "the cut dial keeps a listener or a peer join"
+        );
+        controller.close().await;
+        node.close().await.expect("close node");
+    }
+
     #[tokio::test]
     async fn pairing_needs_a_receiver_link_or_key() {
         let storage = tempfile::tempdir().unwrap();

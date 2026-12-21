@@ -2104,6 +2104,12 @@ impl Network {
         lock(&self.listeners).len()
     }
 
+    /// How many owners join a peer, over all peers.
+    #[cfg(test)]
+    pub(crate) fn peer_owner_count(&self) -> usize {
+        lock(&self.peer_owners).values().map(HashSet::len).sum()
+    }
+
     /// Wires an in-memory connection to `peer` in as the swarm wires one in: it joins the list
     /// and the connection listeners see it.
     #[cfg(test)]

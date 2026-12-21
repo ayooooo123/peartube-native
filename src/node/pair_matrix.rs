@@ -720,6 +720,169 @@ async fn a_scan_after_a_cancel_starts_its_own_accept_and_shows_the_tv_code() {
     tv.close().await;
 }
 
+/// A phone and a TV on a link whose TV sends nothing while the test corks its mux, and the
+/// events the TV emits.
+struct HeldTv {
+    phone: Peer,
+    tv: Peer,
+    qr: String,
+    phone_mux: Mux,
+    tv_mux: Mux,
+    tv_events: tokio::sync::broadcast::Receiver<serde_json::Value>,
+    seen: Vec<String>,
+    _link: Link,
+}
+
+impl HeldTv {
+    /// The TV's mux starts corked.
+    async fn open() -> Self {
+        let phone = Peer::open(false).await;
+        let tv = Peer::open(true).await;
+        let qr = tv_qr(&tv);
+        let tv_events = tv.pairing().on_event();
+        let (phone_mux, tv_mux) = muxes();
+        tv_mux.cork();
+        let link = Link(
+            phone
+                .node
+                .net()
+                .attach_test_conn(tv.key(), phone_mux.clone()),
+            tv.node.net().attach_test_conn(phone.key(), tv_mux.clone()),
+        );
+        Self {
+            phone,
+            tv,
+            qr,
+            phone_mux,
+            tv_mux,
+            tv_events,
+            seen: Vec::new(),
+            _link: link,
+        }
+    }
+
+    fn scan(&self) -> tokio::task::JoinHandle<Result<PairAcceptResult, CodedError>> {
+        let pairing = self.phone.pairing();
+        let opts = accept_opts(&self.qr, 30_000);
+        tokio::spawn(async move { pairing.accept(opts).await })
+    }
+
+    /// Whether the phone's pairing channel waits for the TV or is open.
+    async fn opening(&self) -> bool {
+        eventually(|| {
+            self.phone_mux
+                .is_opened(PAIR_CANDIDATE_SPEC.protocol.name, None)
+        })
+        .await
+    }
+
+    /// The types of the events the TV emitted so far.
+    fn tv_saw(&mut self) -> &[String] {
+        while let Ok(event) = self.tv_events.try_recv() {
+            self.seen
+                .push(event["type"].as_str().unwrap_or_default().to_owned());
+        }
+        &self.seen
+    }
+
+    async fn close(self) {
+        self.phone.close().await;
+        self.tv.close().await;
+    }
+}
+
+/// app `a scan after a Cancel while the TV channel opens shows the TV code`: the cancel closes
+/// the channel that waits for the TV, so the scan after it opens its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scan_after_a_cancel_while_the_tv_channel_opens_shows_the_tv_code() {
+    let mut held = HeldTv::open().await;
+    let first = held.scan();
+    assert!(held.opening().await, "the phone opens the pairing channel");
+    held.phone.pairing().cancel("cancelled");
+    let second = held.scan();
+    // The new scan reaches its open while the TV's answers wait.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    held.tv_mux.uncork();
+    let first = first.await.expect("accept task").map(|_| ());
+    let second = second.await.expect("accept task").map(|_| ());
+    assert_eq!(
+        first.map_err(|error| error.message),
+        Err("cancelled".to_owned()),
+        "the cancelled scan ends with the cancel"
+    );
+    assert!(second.is_ok(), "the new scan failed: {second:?}");
+    assert!(
+        shows_code_of(&held.phone, &held.tv),
+        "the phone shows the TV code"
+    );
+    let offers = held
+        .tv_saw()
+        .iter()
+        .filter(|seen| *seen == "phoneConnected")
+        .count();
+    assert_eq!(offers, 1, "the TV takes only the new offer");
+    held.close().await;
+}
+
+/// app `a cancel|lock|close while the TV channel opens sends the TV no offer`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cancel_lock_or_close_while_the_tv_channel_opens_sends_the_tv_no_offer() {
+    for end in ["cancel", "lock", "close"] {
+        let mut held = HeldTv::open().await;
+        let first = held.scan();
+        assert!(
+            held.opening().await,
+            "{end}: the phone opens the pairing channel"
+        );
+        let pairing = held.phone.pairing();
+        match end {
+            "cancel" => {
+                pairing.cancel("cancelled");
+            }
+            "lock" => pairing.on_vault_lock(),
+            _ => pairing.close(),
+        }
+        held.tv_mux.uncork();
+        let first = first.await.expect("accept task");
+        assert!(first.is_err(), "{end}: the ended scan did not fail");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            held.tv_saw(),
+            &[] as &[String],
+            "{end}: the TV hears no offer of the ended scan"
+        );
+        held.close().await;
+    }
+}
+
+/// app `a Cancel after the offer sends the TV no reveal`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cancel_after_the_offer_sends_the_tv_no_reveal() {
+    let mut held = HeldTv::open().await;
+    let first = held.scan();
+    assert!(held.opening().await, "the phone opens the pairing channel");
+    // The TV answers the open; its answer to the offer waits until the phone cancelled.
+    held.tv_mux.uncork();
+    held.tv_mux.cork();
+    let offered = eventually(|| held.tv_saw().iter().any(|seen| seen == "phoneConnected")).await;
+    assert!(offered, "the TV takes the offer");
+    held.phone.pairing().cancel("cancelled");
+    held.tv_mux.uncork();
+    let first = first.await.expect("accept task").map(|_| ());
+    assert_eq!(
+        first.map_err(|error| error.message),
+        Err("cancelled".to_owned()),
+        "the cancelled scan ends with the cancel"
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let seen = held.tv_saw().to_vec();
+    assert!(
+        !seen.iter().any(|seen| seen == "sas"),
+        "the TV reached its code: {seen:?}"
+    );
+    held.close().await;
+}
+
 /// A TV's candidate QR, from its pairing in candidate mode.
 fn tv_qr(tv: &Peer) -> String {
     tv.pairing()
