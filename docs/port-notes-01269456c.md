@@ -486,4 +486,7 @@ start, the fallback folder when the drive is offline: it names no other folder.
   LAN-first fallback end when the dial is dropped (`Listening`), and a channel open that the
   caller stops waiting on closes (`open_channel`). The app has neither defect: its `connectPeer`
   ends its listener on its own timer, and a late open fails `stillCurrent` and closes in
-  `withReceiver`.
+  `withReceiver`. App `cc64f7bd9`: a cancel, the vault lock or the close that comes after the
+  phone connected but before the TV answered the pairing channel closes that channel
+  (`open_channel_with` hands it to the accept's `Generation` before it opens), so a scan after it
+  opens its own, and the ended accept checks its generation before the offer and the reveal.
