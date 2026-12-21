@@ -18,8 +18,9 @@ use corestore::Corestore;
 use hyperbee::Bee;
 use serde_json::{Value, json};
 
-use super::api::{DiscoveredSource, Removed, Source, SourceSpec};
+use super::api::{DiscoveredSource, Removed, Source, SourceObject, SourceSpec};
 use super::apply::Apply;
+use super::key_order::KeyOrder;
 use super::local_db::{LocalDb, LocalDbError};
 use super::replication::ScopedReplication;
 use crate::protocol::{clean_text, decode_op, is_system_view_key};
@@ -42,9 +43,20 @@ const FLUSH_INTERVAL_MS: u64 = 10_000;
 /// announced or looked up on the public DHT.
 pub type FlushHook = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
 
+/// `ctx.net.leaveOverlayTopic(id)`: the unfollow's cleanup goes on once it ended.
+pub type LeaveTopicHook =
+    Arc<dyn Fn(String) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+
 /// `ctx.channel.releaseLanding(channelHex, { purge })`.
 pub type ReleaseLandingHook =
     Arc<dyn Fn(String, bool) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+
+/// `ctx.identity.addAccessKey({ channel, epoch, key })`.
+pub type AccessKeyHook = Arc<
+    dyn Fn(String, u64, String) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>>
+        + Send
+        + Sync,
+>;
 
 /// A channel-view scan's failure: a block that never arrived keeps the previous snapshot.
 #[derive(Debug)]
@@ -133,6 +145,9 @@ pub struct SourceRecord {
     cache: Mutex<Cache>,
     bee: Mutex<Option<Arc<Autobee>>>,
     opening: tokio::sync::Mutex<()>,
+    /// `src.closing`: held while the channel goes to sleep. A wake waits for it, so it never
+    /// hands out a bee about to close, nor opens a second one beside it.
+    closing: tokio::sync::Mutex<()>,
     refresh_gate: tokio::sync::Mutex<()>,
     pub touched_at: AtomicU64,
     rev: AtomicU64,
@@ -244,10 +259,11 @@ pub struct SourcesDeps {
     pub closing: Arc<AtomicBool>,
     pub update: Arc<dyn Fn() + Send + Sync>,
     pub join_topic: Arc<dyn Fn(&str) + Send + Sync>,
-    pub leave_topic: Arc<dyn Fn(String) + Send + Sync>,
+    pub leave_topic: LeaveTopicHook,
     pub make_apply: Arc<dyn Fn(&str) -> Apply + Send + Sync>,
     pub flush: FlushHook,
     pub release_landing: ReleaseLandingHook,
+    pub add_access_key: AccessKeyHook,
     pub cache_file: PathBuf,
     pub local_db: Option<Arc<LocalDb>>,
     pub worklet: bool,
@@ -270,6 +286,11 @@ pub struct Sources {
     sync_semaphore: Arc<tokio::sync::Semaphore>,
     /// `lastSwarmFlushAt`: a forced refresh pays one flush at most every 10 s, node-wide.
     last_flush_at: AtomicU64,
+    /// `withPoolLock`: one channel opens at a time, so the room an open makes under the cap is
+    /// its own; two opens side by side both found room and woke more channels than the cap.
+    pool: tokio::sync::Mutex<()>,
+    /// Follows and unfollows of each channel, one after another in request order.
+    order: KeyOrder,
 }
 
 impl Sources {
@@ -290,9 +311,7 @@ impl Sources {
                 }
             }
         } else {
-            std::fs::read_to_string(&deps.cache_file)
-                .ok()
-                .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            load_catalog_cache(&deps.cache_file)
                 .and_then(|mut value| {
                     value
                         .get_mut("channels")
@@ -319,9 +338,11 @@ impl Sources {
             saved: Mutex::new(saved),
             sync_semaphore: Arc::new(tokio::sync::Semaphore::new(sync_permits)),
             last_flush_at: AtomicU64::new(0),
+            pool: tokio::sync::Mutex::new(()),
+            order: KeyOrder::default(),
         });
         for spec in initial {
-            sources.ensure(spec, false);
+            sources.ensure(spec);
         }
         sources
     }
@@ -421,7 +442,8 @@ impl Sources {
         .await;
     }
 
-    fn ensure(&self, spec: &SourceSpec, wake: bool) -> Option<Source> {
+    /// Follows `spec`'s channel: whether it was followed already. An invalid key follows nothing.
+    fn ensure(&self, spec: &SourceSpec) -> bool {
         let (key, alias) = match spec {
             SourceSpec::Uri(text) => (text.trim().to_lowercase(), String::new()),
             SourceSpec::Object(object) => {
@@ -436,9 +458,10 @@ impl Sources {
             }
         };
         if !crate::protocol::is_hex64(&key) {
-            return None;
+            return false;
         }
         let mut records = lock(&self.records);
+        let existed = records.contains_key(&key);
         let record = records.entry(key.clone()).or_insert_with(|| {
             let record = Arc::new(SourceRecord {
                 key: key.clone(),
@@ -446,6 +469,7 @@ impl Sources {
                 cache: Mutex::new(Cache::default()),
                 bee: Mutex::new(None),
                 opening: tokio::sync::Mutex::new(()),
+                closing: tokio::sync::Mutex::new(()),
                 refresh_gate: tokio::sync::Mutex::new(()),
                 touched_at: AtomicU64::new(0),
                 rev: AtomicU64::new(0),
@@ -456,20 +480,7 @@ impl Sources {
         if !alias.is_empty() {
             record.set_alias(&alias);
         }
-        let _ = wake;
-        // The guard from the `entries` read must end before `hydrated()` takes the same lock: a
-        // temporary inside the struct literal lives to the end of the tail expression.
-        let entries = lock(&record.cache).entries.len() as u64;
-        Some(Source {
-            key: key.clone(),
-            kind: "channel".to_owned(),
-            alias: record.alias(),
-            primary: false,
-            writable: false,
-            entries: Some(entries),
-            active: Some(record.active()),
-            hydrated: Some(record.hydrated()),
-        })
+        existed
     }
 
     fn load_cached(&self, record: &SourceRecord) {
@@ -597,20 +608,19 @@ impl Sources {
         if self.deps.closing.load(Ordering::Acquire) {
             return None;
         }
-        if let Some(bee) = record.bee() {
-            if touch {
-                record.touch(&self.clock);
-            }
+        if let Some(bee) = self.awake_bee(&record, touch).await {
             return Some(bee);
         }
         let _guard = record.opening.lock().await;
-        if let Some(bee) = record.bee() {
-            if touch {
-                record.touch(&self.clock);
-            }
+        if let Some(bee) = self.awake_bee(&record, touch).await {
             return Some(bee);
         }
-        if self.deps.closing.load(Ordering::Acquire) {
+        let _pool = self.pool.lock().await;
+        if let Some(bee) = self.awake_bee(&record, touch).await {
+            return Some(bee);
+        }
+        // An unfollow that ran while this wake waited for the open before it, or for its turn.
+        if self.deps.closing.load(Ordering::Acquire) || !self.follows(&record) {
             return None;
         }
         self.hibernate_to_fit(&record.key).await;
@@ -634,10 +644,7 @@ impl Sources {
             .await
             .ok()?;
         let _ = bee_cell.set(bee.clone());
-        let still_followed = self
-            .get(&record.key)
-            .is_some_and(|current| Arc::ptr_eq(&current, &record));
-        if self.deps.closing.load(Ordering::Acquire) || !still_followed {
+        if self.deps.closing.load(Ordering::Acquire) || !self.follows(&record) {
             let _ = bee.close().await;
             self.deps.replication.destroy_wakeup(&scope_id);
             return None;
@@ -649,6 +656,8 @@ impl Sources {
             .replication
             .register_bee(&scope_id, bee.clone())
             .await;
+        // Joined before the bee shows, so a sleep that takes the bee leaves after this join.
+        (self.deps.join_topic)(&scope_id);
         *lock(&record.bee) = Some(bee.clone());
         lock(&self.active).insert(record.key.clone());
         if touch {
@@ -656,7 +665,6 @@ impl Sources {
         }
         lock(&record.cache).cached_rev = -1;
         self.register_cached_keys(&record);
-        (self.deps.join_topic)(&scope_id);
         // `sources.js`: hold this namespace's `findingPeers` while the topic lookups answer, so
         // the bee's first `update()` waits for a peer instead of concluding against whatever
         // spoke last. The flush is bounded so an unanswerable topic costs nothing, and private
@@ -667,6 +675,23 @@ impl Sources {
             let _ = tokio::time::timeout(FLUSH_TIMEOUT, flush).await;
             done.release();
         });
+        Some(bee)
+    }
+
+    /// Whether `record` is still the followed channel of its key.
+    fn follows(&self, record: &Arc<SourceRecord>) -> bool {
+        self.get(&record.key)
+            .is_some_and(|current| Arc::ptr_eq(&current, record))
+    }
+
+    /// The followed channel's bee, once a sleep in flight ended: `wakeSource` awaits
+    /// `src.closing` before it hands out `src.bee`.
+    async fn awake_bee(&self, record: &Arc<SourceRecord>, touch: bool) -> Option<Arc<Autobee>> {
+        let _slept = record.closing.lock().await;
+        let bee = record.bee().filter(|_| self.follows(record))?;
+        if touch {
+            record.touch(&self.clock);
+        }
         Some(bee)
     }
 
@@ -699,6 +724,7 @@ impl Sources {
     }
 
     async fn hibernate_with(&self, record: &Arc<SourceRecord>, purge: bool) {
+        let _closing = record.closing.lock().await;
         let scope_id = format!("channel:{}", record.key);
         let should_refresh = if !self.deps.closing.load(Ordering::Acquire) {
             record.bee().is_some_and(|bee| {
@@ -720,7 +746,8 @@ impl Sources {
         let old = lock(&record.bee).take();
         if old.is_some() {
             lock(&self.active).remove(&record.key);
-            (self.deps.leave_topic)(scope_id.clone());
+            // Ended before a wake waiting for this sleep joins the topic again.
+            (self.deps.leave_topic)(scope_id.clone()).await;
             if let Some(bee) = old {
                 let _ = bee.close().await;
             }
@@ -897,8 +924,42 @@ impl Sources {
         }
     }
 
-    /// `addSource(spec, wake)`.
+    /// `addSource`'s access branch: `{ key: channel, kind: 'channel', alias }` with
+    /// `spec.alias ?? parsed.alias`, and the epoch key that [`Self::add`] saves (`addAccessKey`)
+    /// once it has the channel's turn. Any other spec passes through unchanged.
+    fn access_link(spec: SourceSpec) -> (SourceSpec, Option<(String, u64, String)>) {
+        let (text, alias) = match &spec {
+            SourceSpec::Uri(text) => (Some(text.as_str()), None),
+            SourceSpec::Object(object) => (
+                object
+                    .uri
+                    .as_deref()
+                    .filter(|uri| !uri.is_empty())
+                    .or(object.key.as_deref()),
+                object.alias.clone(),
+            ),
+        };
+        let Some(Ok(crate::protocol::ParsedUri::Access {
+            channel,
+            epoch,
+            epoch_key,
+            alias: link_alias,
+        })) = text.map(crate::protocol::parse_uri)
+        else {
+            return (spec, None);
+        };
+        let follow = SourceSpec::Object(SourceObject {
+            uri: None,
+            key: Some(channel.clone()),
+            kind: Some("channel".to_owned()),
+            alias: Some(alias.unwrap_or(link_alias)),
+        });
+        (follow, Some((channel, epoch, epoch_key)))
+    }
+
+    /// `addSource(spec, wake)`. An access link saves its epoch key, then follows its channel.
     pub async fn add(&self, spec: SourceSpec, wake: bool) -> Result<Source, String> {
+        let (spec, access) = Self::access_link(spec);
         let (key, alias) = match &spec {
             SourceSpec::Uri(text) => {
                 let lower = text.trim().to_lowercase();
@@ -921,19 +982,21 @@ impl Sources {
         if !crate::protocol::is_hex64(&key) {
             return Err("Expected a channel source, not a watch URI".into());
         }
-        let existed = lock(&self.records).contains_key(&key);
+        // After the unfollows of this channel sent before it, topic leave and purge included,
+        // and before those sent after it (see `KeyOrder`). An access link takes its place before
+        // it saves the epoch key: that save waits for the identity lock, and an unfollow sent
+        // after the link must not end first and leave the link to follow the channel again.
+        let _turn = self.order.turn(&key).await;
+        if let Some((channel, epoch, epoch_key)) = access {
+            (self.deps.add_access_key)(channel, epoch, epoch_key).await?;
+        }
+        let existed = self.ensure(&spec);
         if !existed {
-            self.ensure(&spec, false);
             if wake {
                 self.wake(&key, true).await;
             }
             (self.deps.update)();
         } else {
-            if !alias.is_empty()
-                && let Some(record) = self.get(&key)
-            {
-                record.set_alias(&alias);
-            }
             if wake {
                 self.wake(&key, true).await;
             }
@@ -961,17 +1024,27 @@ impl Sources {
     /// `removeSource(key)`.
     pub async fn remove(&self, key: &str) -> Removed {
         let key = key.trim().to_lowercase();
-        let record = lock(&self.records).remove(&key);
-        let Some(record) = record else {
+        // Held to the end of the cleanup, topic leave included: a follow of this channel sent
+        // meanwhile waits for it, or it joined the topic this cleanup then left; and this waits
+        // for a follow sent before it, or it found no record and the follow then made one.
+        let turn = self.order.turn(&key).await;
+        let removed = lock(&self.records).remove(&key);
+        let Some(record) = removed else {
             return Removed { removed: false };
         };
         lock(&self.saved).remove(&key);
         lock(&self.dirty_channels).remove(&key);
         lock(&self.deleted_channels).insert(key.clone());
         self.dirty.store(true, Ordering::Release);
+        // `removeSource` awaits `src.opening`: an open in flight ends first. It checked the
+        // channel was followed before it registers the bee and joins the topic, so without this
+        // wait the unfollow could end first and the open then rejoin the channel. The bee it
+        // registered is the one closed here, and no later wake opens it again.
+        let _opened = record.opening.lock().await;
         // An unfollowed channel's landing goes back to the peers that serve it.
         self.hibernate_with(&record, true).await;
-        (self.deps.leave_topic)(format!("channel:{key}"));
+        (self.deps.leave_topic)(format!("channel:{key}")).await;
+        drop(turn);
         (self.deps.update)();
         Removed { removed: true }
     }
@@ -1147,27 +1220,13 @@ impl Sources {
         }
         let mut payload = json!({ "version": 1 });
         payload["channels"] = Value::Object(channels);
-        let tmp = self.deps.cache_file.with_extension("json.tmp");
-        let write = || -> std::io::Result<()> {
-            use std::io::{BufWriter, Write};
-            #[cfg(unix)]
-            let mut options = {
-                use std::os::unix::fs::OpenOptionsExt;
-                let mut options = std::fs::OpenOptions::new();
-                options.mode(0o600);
-                options
-            };
-            #[cfg(not(unix))]
-            let mut options = std::fs::OpenOptions::new();
-            let file = options.write(true).create(true).truncate(true).open(&tmp)?;
-            let mut writer = BufWriter::new(file);
-            serde_json::to_writer(&mut writer, &payload).map_err(std::io::Error::other)?;
-            writer.flush()?;
-            drop(writer);
-            std::fs::rename(&tmp, &self.deps.cache_file)
+        let Ok(mut bytes) = serde_json::to_vec(&payload) else {
+            return;
         };
-        if let Err(err) = write() {
-            eprintln!("sources: fallback catalog-cache write failed: {err}");
+        bytes.push(b'\n');
+        if let Err(error) = crate::external::store::write_json_state(&self.deps.cache_file, &bytes)
+        {
+            eprintln!("catalog cache flush failed: {}", error.message());
         }
     }
 
@@ -1194,6 +1253,32 @@ impl Sources {
         }
         self.wake(&key, true).await.is_some()
     }
+}
+
+/// The saved catalog cache (`catalog-cache.json`), or `None` on a first run. The cache is derived:
+/// a corrupt file is moved aside, its write block is cleared, and the next flush rebuilds it.
+fn load_catalog_cache(path: &std::path::Path) -> Option<Value> {
+    use crate::external::store::{clear_state_file_block, load_json_state};
+    let load = load_json_state(
+        path,
+        || None,
+        |bytes| match serde_json::from_slice::<Value>(bytes) {
+            Ok(value) if value.is_object() => Ok(Some(value)),
+            Ok(_) => Err("State file failed schema validation".to_owned()),
+            Err(err) => Err(err.to_string()),
+        },
+    );
+    load.unwrap_or_else(|error| {
+        eprintln!(
+            "catalog cache load failed ({}): {}",
+            path.display(),
+            error.message()
+        );
+        if error.quarantine_path(path).is_some() {
+            clear_state_file_block(path);
+        }
+        None
+    })
 }
 
 fn view_head_info(view: &Bee) -> Option<(String, i64, i64)> {
@@ -1503,6 +1588,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_corrupt_catalog_cache_is_moved_aside_and_rebuilt() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("catalog-cache.json");
+        std::fs::write(&path, b"{\"channels\":").expect("corrupt");
+        assert!(load_catalog_cache(&path).is_none());
+        let backup = crate::external::store::find_quarantine_backup(&path)
+            .expect("scan")
+            .expect("the corrupt bytes are kept aside");
+        assert_eq!(std::fs::read(backup).expect("backup"), b"{\"channels\":");
+        // A derived cache: the next start reads no cache, and the next flush writes a new one.
+        assert!(load_catalog_cache(&path).is_none());
+        crate::external::store::write_json_state(&path, b"{\"version\":1,\"channels\":{}}\n")
+            .expect("the cache rebuilds");
+        assert!(load_catalog_cache(&path).is_some());
+    }
+
+    #[test]
     fn source_index_keeps_partial_snapshots_and_replaces_matching_rows() {
         let record = SourceRecord {
             key: String::new(),
@@ -1510,6 +1612,7 @@ mod tests {
             cache: Mutex::new(Cache::default()),
             bee: Mutex::new(None),
             opening: tokio::sync::Mutex::new(()),
+            closing: tokio::sync::Mutex::new(()),
             refresh_gate: tokio::sync::Mutex::new(()),
             touched_at: AtomicU64::new(0),
             rev: AtomicU64::new(0),
@@ -1535,5 +1638,408 @@ mod tests {
         );
         record.index(&[], &[], false);
         assert!(record.entries().is_empty());
+    }
+
+    /// A pool of three followed channels with one awake at most, `awake` woken first. Putting
+    /// `awake` to sleep waits until the test adds a permit to `hold`; `held` says it started.
+    struct Pool {
+        sources: Arc<Sources>,
+        awake: String,
+        keys: [String; 2],
+        joined: Arc<Mutex<Vec<String>>>,
+        /// The topics joined now: a join of one held already does nothing and a leave ends it,
+        /// as `joinOverlayTopic` and `leaveOverlayTopic` do.
+        topics: Arc<Mutex<HashSet<String>>>,
+        released: Arc<Mutex<Vec<(String, bool)>>>,
+        hold: Arc<tokio::sync::Semaphore>,
+        held: Arc<tokio::sync::Notify>,
+        opens: Arc<OpenGate>,
+        /// An access link's epoch key save says it started here, then waits for a permit, as it
+        /// waits for the identity lock another call holds.
+        saving: Arc<tokio::sync::Notify>,
+        saved: Arc<tokio::sync::Semaphore>,
+        _dir: tempfile::TempDir,
+    }
+
+    const LONG: Duration = Duration::from_secs(20);
+
+    /// Holds the open of one channel after its room under the cap was made, until `go`.
+    #[derive(Default)]
+    struct OpenGate {
+        key: Mutex<Option<String>>,
+        entered: tokio::sync::Notify,
+        went: Mutex<bool>,
+        going: std::sync::Condvar,
+    }
+
+    impl OpenGate {
+        /// Runs on the opening thread (`make_apply`), so it blocks that thread.
+        fn pass(&self, key: &str) {
+            if lock(&self.key).as_deref() != Some(key) {
+                return;
+            }
+            self.entered.notify_one();
+            let went = lock(&self.went);
+            drop(
+                self.going
+                    .wait_timeout_while(went, LONG, |went| !*went)
+                    .expect("open gate"),
+            );
+        }
+
+        fn go(&self) {
+            *lock(&self.went) = true;
+            self.going.notify_all();
+        }
+    }
+
+    impl Pool {
+        async fn open() -> Self {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let store = Corestore::open(dir.path()).expect("corestore");
+            let closing = Arc::new(AtomicBool::new(false));
+            let replication = ScopedReplication::new(store.clone(), closing.clone());
+            let key = |seed: u8| {
+                hypercore::crypto::KeyPair::from_seed(&[seed; 32])
+                    .public_key
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<String>()
+            };
+            let (awake, keys) = (key(1), [key(2), key(3)]);
+            let joined = Arc::new(Mutex::new(Vec::new()));
+            let topics = Arc::new(Mutex::new(HashSet::new()));
+            let released = Arc::new(Mutex::new(Vec::new()));
+            let hold = Arc::new(tokio::sync::Semaphore::new(0));
+            let held = Arc::new(tokio::sync::Notify::new());
+            let opens = Arc::new(OpenGate::default());
+            let saving = Arc::new(tokio::sync::Notify::new());
+            let saved = Arc::new(tokio::sync::Semaphore::new(0));
+            let add_access_key: AccessKeyHook = {
+                let (saving, saved) = (saving.clone(), saved.clone());
+                Arc::new(
+                    move |_: String,
+                          _: u64,
+                          _: String|
+                          -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>> {
+                        let (saving, saved) = (saving.clone(), saved.clone());
+                        Box::pin(async move {
+                            saving.notify_one();
+                            drop(saved.acquire().await);
+                            Ok(())
+                        })
+                    },
+                )
+            };
+            let release_landing: ReleaseLandingHook = {
+                let (released, hold, held, awake) =
+                    (released.clone(), hold.clone(), held.clone(), awake.clone());
+                Arc::new(
+                    move |key: String, purge: bool| -> Pin<Box<dyn Future<Output = ()> + Send>> {
+                        let (hold, held) = (hold.clone(), held.clone());
+                        // The sleep, or the unfollow, of the awake channel waits for `hold`.
+                        let stall = key == awake;
+                        lock(&released).push((key, purge));
+                        Box::pin(async move {
+                            if stall {
+                                held.notify_one();
+                                drop(hold.acquire().await);
+                            }
+                        })
+                    },
+                )
+            };
+            let channel = |key: &String| {
+                SourceSpec::Object(SourceObject {
+                    uri: None,
+                    key: Some(key.clone()),
+                    kind: Some("channel".to_owned()),
+                    alias: None,
+                })
+            };
+            let sources = Sources::new(
+                Arc::new(SourcesDeps {
+                    store,
+                    replication,
+                    closing,
+                    update: Arc::new(|| {}),
+                    join_topic: {
+                        let (joined, topics) = (joined.clone(), topics.clone());
+                        Arc::new(move |topic: &str| {
+                            lock(&joined).push(topic.to_owned());
+                            lock(&topics).insert(topic.to_owned());
+                        })
+                    },
+                    leave_topic: {
+                        let topics = topics.clone();
+                        Arc::new(
+                            move |topic: String| -> Pin<Box<dyn Future<Output = ()> + Send>> {
+                                let topics = topics.clone();
+                                Box::pin(async move {
+                                    tokio::task::yield_now().await;
+                                    lock(&topics).remove(&topic);
+                                })
+                            },
+                        )
+                    },
+                    make_apply: {
+                        let opens = opens.clone();
+                        Arc::new(move |key: &str| {
+                            opens.pass(key);
+                            Apply::new(key.to_owned())
+                        })
+                    },
+                    flush: Arc::new(|| Box::pin(async {})),
+                    release_landing,
+                    add_access_key,
+                    cache_file: dir.path().join("catalog-cache.json"),
+                    local_db: None,
+                    worklet: true,
+                    cap: 1,
+                    max_active: Some(1),
+                }),
+                &[channel(&awake), channel(&keys[0]), channel(&keys[1])],
+            );
+            assert!(
+                tokio::time::timeout(LONG, sources.wake(&awake, true))
+                    .await
+                    .expect("the first open ends")
+                    .is_some()
+            );
+            Self {
+                sources,
+                awake,
+                keys,
+                joined,
+                topics,
+                released,
+                hold,
+                held,
+                opens,
+                saving,
+                saved,
+                _dir: dir,
+            }
+        }
+
+        /// Wakes `key` in a task of its own, once its open is putting `awake` to sleep.
+        async fn wake_held(&self, key: &str) -> tokio::task::JoinHandle<bool> {
+            let waking = self.wake(key);
+            tokio::time::timeout(LONG, self.held.notified())
+                .await
+                .expect("the open puts the awake channel to sleep first");
+            waking
+        }
+
+        fn wake(&self, key: &str) -> tokio::task::JoinHandle<bool> {
+            let (sources, key) = (self.sources.clone(), key.to_owned());
+            tokio::spawn(async move { sources.wake(&key, true).await.is_some() })
+        }
+
+        fn follow(&self, key: &str) -> tokio::task::JoinHandle<Result<Source, String>> {
+            let (sources, key) = (self.sources.clone(), key.to_owned());
+            tokio::spawn(async move {
+                let spec = SourceSpec::Object(SourceObject {
+                    uri: None,
+                    key: Some(key),
+                    kind: Some("channel".to_owned()),
+                    alias: None,
+                });
+                sources.add(spec, true).await
+            })
+        }
+
+        fn unfollow(&self, key: &str) -> tokio::task::JoinHandle<bool> {
+            let (sources, key) = (self.sources.clone(), key.to_owned());
+            tokio::spawn(async move { sources.remove(&key).await.removed })
+        }
+    }
+
+    async fn ended<T>(task: tokio::task::JoinHandle<T>) -> T {
+        tokio::time::timeout(LONG, task)
+            .await
+            .expect("the task ends")
+            .expect("the task does not panic")
+    }
+
+    /// An unfollow sent while the channel's open is in flight waits for that open, as
+    /// `removeSource` awaits `src.opening`. Without the wait it ended first: the open then
+    /// registered the bee and joined the unfollowed channel's topic again, and the landing it
+    /// purged came back with the bee.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unfollow_waits_for_the_open_in_flight() {
+        let pool = Pool::open().await;
+        let unfollowed = pool.keys[0].clone();
+        let waking = pool.wake_held(&unfollowed).await;
+        let mut removing = tokio::spawn({
+            let (sources, key) = (pool.sources.clone(), unfollowed.clone());
+            async move { sources.remove(&key).await.removed }
+        });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(500), &mut removing)
+                .await
+                .is_err(),
+            "the unfollow ended while the open was in flight"
+        );
+        pool.hold.add_permits(1);
+        assert!(
+            !ended(waking).await,
+            "the open of an unfollowed channel woke it"
+        );
+        assert!(ended(removing).await);
+        assert_eq!(pool.sources.active_count(), 0);
+        assert!(
+            !lock(&pool.joined).contains(&format!("channel:{unfollowed}")),
+            "the unfollowed channel's topic was joined"
+        );
+        assert_eq!(
+            lock(&pool.released).last(),
+            Some(&(unfollowed, true)),
+            "the unfollow purges the landing after the open"
+        );
+    }
+
+    /// Two channels opened side by side take turns, as `wakeSource` opens under `withPoolLock`:
+    /// the second waits for the first, then puts it to sleep. Side by side, the second found
+    /// room under the cap while the first was opening, and both stayed awake.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn channels_open_one_at_a_time_under_the_cap() {
+        let pool = Pool::open().await;
+        pool.hold.add_permits(1);
+        *lock(&pool.opens.key) = Some(pool.keys[0].clone());
+        let first = pool.wake(&pool.keys[0]);
+        tokio::time::timeout(LONG, pool.opens.entered.notified())
+            .await
+            .expect("the first open made its room");
+        let second = pool.wake(&pool.keys[1]);
+        // The second open runs to its end here unless it waits its turn.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        pool.opens.go();
+        assert!(ended(first).await);
+        assert!(ended(second).await);
+        assert_eq!(
+            pool.sources.active_count(),
+            1,
+            "more channels are awake than the cap"
+        );
+        assert!(!pool.sources.get(&pool.awake).expect("followed").active());
+    }
+
+    /// A wake sent while the channel goes to sleep waits for that sleep and then opens the
+    /// channel again, as `wakeSource` awaits `src.closing`. Without the wait it handed out the
+    /// bee the sleep then closed.
+    #[tokio::test]
+    async fn a_wake_waits_for_the_sleep_in_flight() {
+        let pool = Pool::open().await;
+        let record = pool.sources.get(&pool.awake).expect("followed");
+        let refreshing = record.refresh_gate.lock().await;
+        let sleeping = tokio::spawn({
+            let (sources, record) = (pool.sources.clone(), record.clone());
+            async move { sources.hibernate(&record).await }
+        });
+        // On this one thread the sleep runs up to the refresh it does before it closes the bee.
+        tokio::task::yield_now().await;
+        let waking = pool.wake(&pool.awake);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        drop(refreshing);
+        pool.hold.add_permits(1);
+        ended(sleeping).await;
+        assert!(ended(waking).await);
+        assert!(
+            record.active(),
+            "the wake handed out the bee going to sleep"
+        );
+    }
+    /// A follow sent while an unfollow of the same channel cleans up waits for that cleanup,
+    /// topic leave included. Side by side, the follow opened a new record and joined the topic,
+    /// and the unfollow then left it: the channel looked awake with no subscription, so no later
+    /// wake joined it again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refollow_waits_for_the_unfollow_in_flight() {
+        let pool = Pool::open().await;
+        let key = pool.awake.clone();
+        let topic = format!("channel:{key}");
+        assert!(lock(&pool.topics).contains(&topic));
+        let removing = pool.unfollow(&key);
+        tokio::time::timeout(LONG, pool.held.notified())
+            .await
+            .expect("the unfollow purges the landing");
+        let following = pool.follow(&key);
+        // A follow that does not wait wakes the channel and joins its topic here.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        pool.hold.add_permits(1);
+        assert!(ended(removing).await);
+        let followed = ended(following).await.expect("the follow");
+        assert_eq!(followed.active, Some(true), "the follow woke the channel");
+        assert!(
+            lock(&pool.topics).contains(&topic),
+            "the unfollow left the topic of the channel followed again"
+        );
+    }
+
+    /// Unfollow, follow and unfollow again while the first unfollow still cleans up. The second
+    /// unfollow found no record (the follow waited for the cleanup), answered `removed: false`,
+    /// and the follow then followed the channel the user unfollowed last.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unfollow_sent_after_a_waiting_refollow_runs_after_it() {
+        let pool = Pool::open().await;
+        let key = pool.awake.clone();
+        let topic = format!("channel:{key}");
+        let removing = pool.unfollow(&key);
+        tokio::time::timeout(LONG, pool.held.notified())
+            .await
+            .expect("the unfollow purges the landing");
+        let following = pool.follow(&key);
+        // The follow takes its place before the second unfollow is sent.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let unfollowing = pool.unfollow(&key);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            !unfollowing.is_finished(),
+            "the second unfollow answered before the follow sent ahead of it"
+        );
+        pool.hold.add_permits(1);
+        assert!(ended(removing).await);
+        ended(following).await.expect("the follow");
+        // The second unfollow purges the landing of the channel the follow woke.
+        pool.hold.add_permits(1);
+        assert!(ended(unfollowing).await, "the second unfollow");
+        assert!(
+            pool.sources.get(&key).is_none() && !lock(&pool.topics).contains(&topic),
+            "the channel unfollowed last is still followed"
+        );
+    }
+
+    /// An unfollow sent after an access link of the same channel runs after it, though the link
+    /// first waits for the identity lock to save its epoch key. With its place taken after that
+    /// wait, the unfollow ended first, finding nothing, and the link then followed the channel.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unfollow_sent_after_an_access_link_runs_after_it() {
+        let pool = Pool::open().await;
+        let key = "ab".repeat(32);
+        let link = format!("peartube://access/{key}:1:{}", "cd".repeat(32));
+        let following = {
+            let sources = pool.sources.clone();
+            tokio::spawn(async move { sources.add(SourceSpec::Uri(link), false).await })
+        };
+        tokio::time::timeout(LONG, pool.saving.notified())
+            .await
+            .expect("the link saves its epoch key");
+        let unfollowing = pool.unfollow(&key);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            !unfollowing.is_finished(),
+            "the unfollow answered before the access link sent ahead of it"
+        );
+        pool.saved.add_permits(1);
+        let followed = ended(following)
+            .await
+            .expect("the link follows its channel");
+        assert_eq!(followed.key, key);
+        assert!(ended(unfollowing).await, "the unfollow removes the channel");
+        assert!(
+            pool.sources.get(&key).is_none(),
+            "the channel unfollowed last is still followed"
+        );
     }
 }

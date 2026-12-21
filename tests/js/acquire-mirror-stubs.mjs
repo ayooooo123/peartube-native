@@ -117,6 +117,12 @@ export function lstatSync (path) {
   return statSync(path)
 }
 
+// The in-memory tree has no links: a path that is there is its own real path.
+export function realpathSync (path) {
+  statSync(path)
+  return path
+}
+
 export function createReadStream (path) {
   const text = state.files.get(path) ?? ''
   return (async function * () {
@@ -139,6 +145,7 @@ export function readSync (path, buffer, offset, length, position) {
 }
 
 export function closeSync () {}
+export { constants } from 'node:fs'
 
 export function statfsSync () {
   return { bavail: 1000, bsize: 4096 }

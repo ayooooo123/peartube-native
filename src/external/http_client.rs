@@ -287,6 +287,11 @@ pub(crate) fn parse_http_url(raw_url: &str) -> Result<Url, ExternalError> {
     Ok(parsed)
 }
 
+/// `resolveRedirectUrl`: a `location` that does not resolve is the upstream's fault (502).
+fn invalid_redirect(err: url::ParseError) -> ExternalError {
+    ExternalError::new(502, format!("Invalid redirect URL: {err}"))
+}
+
 fn strip_cross_origin_auth(headers: Vec<(String, String)>) -> Vec<(String, String)> {
     headers
         .into_iter()
@@ -571,9 +576,7 @@ async fn follow_redirects(
                 body: reply.body,
             });
         };
-        let next_url = current
-            .join(&location)
-            .map_err(|_| ExternalError::bad_request("Invalid URL"))?;
+        let next_url = current.join(&location).map_err(invalid_redirect)?;
         if let Some(allow) = extras.allow_hop.as_ref()
             && !allow(next_url.as_str())
         {
@@ -778,9 +781,7 @@ pub(crate) async fn open_upstream_stream_with_pool(
                     drop(body);
                     drop(recycle);
                 }
-                let next_url = current
-                    .join(location)
-                    .map_err(|_| ExternalError::bad_request("Invalid URL"))?;
+                let next_url = current.join(location).map_err(invalid_redirect)?;
                 if !matches!(next_url.scheme(), "http" | "https") {
                     return Err(ExternalError::bad_request("Only http(s) URLs are allowed"));
                 }
@@ -848,6 +849,41 @@ mod tests {
             }
         });
         (port, handle)
+    }
+
+    /// `resolveRedirectUrl`: an upstream that redirects to a `location` that does not resolve
+    /// gets 502 from both the fetch and the stream, never the 400 of a bad caller URL.
+    #[tokio::test]
+    async fn an_unresolvable_redirect_is_a_502() {
+        let (port, handle) = spawn_http_server(|_req| async {
+            Response::builder()
+                .status(StatusCode::FOUND)
+                .header("location", "http://[::1")
+                .body(Full::new(Bytes::new()))
+                .expect("response")
+        })
+        .await;
+        let url = format!("http://127.0.0.1:{port}/start");
+        let opts = HttpFetchOptions {
+            allow_private: true,
+            ..Default::default()
+        };
+        let err = tokio::time::timeout(TEST_TIMEOUT, http_fetch(&url, opts))
+            .await
+            .expect("fetch timeout")
+            .expect_err("a bad redirect fails");
+        assert_eq!(err.status, 502);
+        assert!(err.message.starts_with("Invalid redirect URL"));
+        let err = tokio::time::timeout(
+            TEST_TIMEOUT,
+            open_upstream_stream(&url, Method::GET, Vec::new(), Duration::from_secs(5), true),
+        )
+        .await
+        .expect("stream timeout")
+        .err()
+        .expect("a bad redirect fails");
+        assert_eq!(err.status, 502);
+        handle.abort();
     }
 
     #[tokio::test]

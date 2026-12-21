@@ -89,7 +89,7 @@ async fn private_routing_announces_nothing_public_or_lan() {
 
     // `joinPeer` dials through the overlay's guards, never the public DHT.
     assert!(
-        net.join_peer(&"ab".repeat(32), false),
+        net.join_peer("node", &"ab".repeat(32), false),
         "the private overlay takes the dial"
     );
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
@@ -131,9 +131,43 @@ async fn public_routing_still_joins_its_topics() {
     assert_eq!(replacement.joins.load(Ordering::Relaxed), 2);
     assert!(net.has_lan());
     assert!(
-        net.join_peer(&"ab".repeat(32), false),
+        net.join_peer("node", &"ab".repeat(32), false),
         "a public-routed node dials the peer"
     );
     assert!(net.public_dht().is_some());
+    net.close().await;
+}
+
+/// With private routing on, the overlay keeps the peers joined by key. Each part of the node
+/// leaves only its own join there too: pairing's end keeps cast's join, whichever joined first,
+/// and the overlay leaves the peer with its last owner.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_private_peer_stays_joined_until_its_last_owner_leaves() {
+    let tmp = tempfile::tempdir().unwrap();
+    let net = network(&tmp.path().join("private"), true).await;
+    let key = "cd".repeat(32);
+
+    assert!(
+        net.join_peer("pair:join:1", &key, false),
+        "the overlay takes the dial"
+    );
+    net.join_peer("cast", &key, false);
+    net.leave_peer("pair:join:1", &key);
+    assert!(net.names_peer(&key), "pairing's end left cast's join");
+    net.leave_peer("cast", &key);
+    assert!(
+        !net.names_peer(&key),
+        "the last owner's leave left the peer"
+    );
+
+    net.join_peer("cast", &key, false);
+    net.join_peer("pair:join:2", &key, false);
+    net.leave_peer("pair:join:2", &key);
+    assert!(net.names_peer(&key), "pairing's end left cast's join");
+    net.leave_peer("cast", &key);
+    assert!(
+        !net.names_peer(&key),
+        "the last owner's leave left the peer"
+    );
     net.close().await;
 }

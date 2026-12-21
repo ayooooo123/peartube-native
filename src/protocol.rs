@@ -387,10 +387,27 @@ pub struct WatchEntry {
     pub blobs: String,
     /// `entry.blob || {}`.
     pub blob: Option<BlobPointer>,
+    /// A fixture writer's test media (`synthetic: true`); the link carries `synthetic=1`.
+    pub synthetic: bool,
 }
 
-/// `formatWatchUri`: a read-only watch link. Only channel attribution is ever included.
+/// `formatWatchUri(entry, source, sourceKind)`: a read-only watch link with no peer hints.
 pub fn format_watch_uri(entry: &WatchEntry, source: &str, source_kind: &str) -> String {
+    format_watch_uri_with_peers(entry, source, source_kind, &[])
+}
+
+/// At most this many peer hints go into a watch link (`peers=`).
+pub const MAX_WATCH_PEERS: usize = 2;
+
+/// `formatWatchUri(entry, source, sourceKind, peers)`: a read-only watch link. Only channel
+/// attribution is ever included. `peers` are keys of peers that hold the file, for a link without
+/// a channel (a global-search hit); the first two valid ones go in.
+pub fn format_watch_uri_with_peers(
+    entry: &WatchEntry,
+    source: &str,
+    source_kind: &str,
+    peers: &[String],
+) -> String {
     let mut q = vec![
         format!("id={}", encode_uri_component(&entry.id)),
         format!(
@@ -401,9 +418,21 @@ pub fn format_watch_uri(entry: &WatchEntry, source: &str, source_kind: &str) -> 
     if entry.sha256.as_deref().is_some_and(is_hex64) {
         q.push(format!("sha256={}", entry.sha256.as_deref().unwrap_or("")));
     }
+    if entry.synthetic {
+        q.push("synthetic=1".to_owned());
+    }
     if source_kind == "channel" && is_hex64(source) {
         q.push(format!("source={source}"));
         q.push("kind=channel".to_owned());
+    }
+    let hints: Vec<&str> = peers
+        .iter()
+        .map(String::as_str)
+        .filter(|p| is_hex64(p))
+        .take(MAX_WATCH_PEERS)
+        .collect();
+    if !hints.is_empty() {
+        q.push(format!("peers={}", hints.join(",")));
     }
     let b = entry.blob.unwrap_or_default();
     format!(
@@ -498,6 +527,9 @@ pub enum ParsedUri {
         source_key: Option<String>,
         #[serde(rename = "sourceKind")]
         source_kind: &'static str,
+        /// Keys of peers the link names as holding the file, at most two (`peers=`); always
+        /// listed, empty when the link names none.
+        peers: Vec<String>,
         entry: ParsedEntry,
     },
     Receiver {
@@ -535,6 +567,9 @@ pub struct ParsedEntry {
     pub sha256: String,
     pub blobs: String,
     pub blob: BlobPointer,
+    /// `synthetic=1` in the link; serialized only when set, as the app spreads it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub synthetic: bool,
 }
 
 /// A `parseUri` failure; the message matches the app's thrown `Error`.
@@ -837,9 +872,25 @@ fn parse_watch(body: &str, q: &Query) -> Result<ParsedUri, UriError> {
     } else {
         None
     };
+    let mut peers: Vec<String> = Vec::new();
+    for peer in q
+        .get("peers")
+        .map(String::as_str)
+        .unwrap_or("")
+        .to_lowercase()
+        .split(',')
+    {
+        if peers.len() == MAX_WATCH_PEERS {
+            break;
+        }
+        if is_hex64(peer) && !peers.iter().any(|kept| kept == peer) {
+            peers.push(peer.to_owned());
+        }
+    }
     Ok(ParsedUri::Watch {
         source_key,
         source_kind: "channel",
+        peers,
         entry: ParsedEntry {
             kind: "announce",
             title: clean_text(q.get("title").map(String::as_str), &id),
@@ -853,6 +904,7 @@ fn parse_watch(body: &str, q: &Query) -> Result<ParsedUri, UriError> {
                 byte_offset: byte_offset as u64,
                 byte_length: byte_length as u64,
             },
+            synthetic: q.get("synthetic").is_some_and(|v| v == "1"),
         },
     })
 }
@@ -1282,6 +1334,41 @@ pub fn ipv6_groups(ip: &str) -> Option<[u16; 8]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `a watch link keeps the synthetic flag` (`test/catalog-synthetic-media.test.js`).
+    #[test]
+    fn a_watch_link_keeps_the_synthetic_flag() {
+        let announce = serde_json::json!({
+            "id": "imdb:tt0068646",
+            "title": "Real Film",
+            "blobs": "ab".repeat(32),
+            "blob": { "blockOffset": 0, "blockLength": 2, "byteOffset": 0, "byteLength": 9 }
+        });
+        let mut marked = announce.clone();
+        marked["synthetic"] = serde_json::Value::Bool(true);
+        let parsed = |raw: serde_json::Value| {
+            let entry: WatchEntry = serde_json::from_value(raw).expect("watch entry");
+            let uri = format_watch_uri(&entry, "", "");
+            serde_json::to_value(parse_uri(&uri).expect("watch link")).expect("json")
+        };
+        assert_eq!(parsed(marked)["entry"]["synthetic"], true);
+        assert_eq!(parsed(announce)["entry"].get("synthetic"), None);
+    }
+
+    /// The peer hints a cast link names (`peers=`, `src/protocol.js` `parseUri`): lower-cased
+    /// 64-hex keys, each once, at most two.
+    #[test]
+    fn a_watch_link_names_at_most_two_holders() {
+        let key = "ab".repeat(32);
+        let peer = "cd".repeat(32);
+        let uri = format!(
+            "peartube://watch/{key}:0:2:0:9?id=x&title=y&peers={},zz,{peer},{key},{}",
+            peer.to_uppercase(),
+            "ef".repeat(32)
+        );
+        let parsed = serde_json::to_value(parse_uri(&uri).expect("watch link")).expect("json");
+        assert_eq!(parsed["peers"], serde_json::json!([peer, key]));
+    }
 
     #[test]
     fn validators() {

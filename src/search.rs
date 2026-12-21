@@ -7,14 +7,16 @@
 //! Relays announce one topic; a searcher looks it up only while it searches, and closes what it
 //! dialed for search a minute after its last search.
 
+mod query;
+
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 use tokio::sync::{Notify, OnceCell, mpsc, oneshot, watch};
 
 use futures_util::future::BoxFuture;
-use icu_normalizer::DecomposingNormalizerBorrowed;
 use serde_json::{Value, json};
 
 use crate::control_channel::{
@@ -24,11 +26,12 @@ use crate::control_protocol::Body;
 use crate::node::api::Announce;
 use crate::node::network::ConnectionHandle;
 use crate::private_overlay::diversity_bucket_for_address;
-use crate::protocol::{
-    BlobPointer, ParsedUri, WatchEntry, describe_entry, format_watch_uri, is_id, parse_uri,
-};
+use crate::protocol::{ParsedUri, describe_entry, format_watch_uri, parse_uri};
 use crate::traffic::Connection as _;
 use crate::wire::peartube::{SearchHit, SearchHits, SearchQuery};
+
+use query::{MAX_URI, Row, check_hit, holders_in, valid_id, watch_entry};
+pub use query::{fold, words};
 
 /// `SEARCH_TOPIC`: `hash('peartube/search/v2/0')`.
 pub static SEARCH_TOPIC: LazyLock<[u8; 32]> =
@@ -43,9 +46,6 @@ static SEARCH: Spec = Spec {
 };
 
 const MAX_HITS: usize = 20;
-const MAX_URI: usize = 2048;
-const MAX_QUERY: usize = 120;
-const MAX_WORDS: usize = 8;
 /// Peers already connected that one search asks.
 const ASK_CONNECTED: usize = 16;
 /// Relays from the topic that one search asks, and of those at most this many per /24.
@@ -148,56 +148,6 @@ pub trait SearchHost: Send + Sync + 'static {
 /// `isMedia(key)` for the file at `<blobs>:<blockOffset>`.
 pub type IsMedia = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
-fn is_accent_base(c: char) -> bool {
-    matches!(
-        c,
-        'A'..='Z'
-            | 'a'..='z'
-            | '\u{00C0}'..='\u{024F}'
-            | '\u{1E00}'..='\u{1EFF}'
-            | '\u{2C60}'..='\u{2C7F}'
-            | '\u{A720}'..='\u{A7FF}'
-            | '\u{0370}'..='\u{03FF}'
-            | '\u{1F00}'..='\u{1FFF}'
-    )
-}
-
-/// A query and a title fold the same way (`fold` in `src/search.js`): case, width and the accents
-/// of Latin and Greek letters go; a mark stays where its script uses it as a letter (Cyrillic й
-/// and ё, Indic, Arabic). Turkish has two i's; both fold to i, and a Greek final sigma folds to σ.
-pub fn fold(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut strip_marks = false;
-    let lowered = s.to_lowercase();
-    for c in DecomposingNormalizerBorrowed::new_nfkd().normalize_iter(lowered.chars()) {
-        if matches!(c, '\u{0300}'..='\u{036F}') {
-            if strip_marks {
-                continue;
-            }
-            out.push(c);
-            continue;
-        }
-        strip_marks = is_accent_base(c);
-        out.push(match c {
-            'ı' => 'i',
-            'ς' => 'σ',
-            _ => c,
-        });
-    }
-    out
-}
-
-/// A query as words: folded, split at spaces and ASCII punctuation, at most 8 words of 2 or
-/// more characters (`words` in the app).
-pub fn words(q: &str) -> Vec<String> {
-    let cut: String = fold(q).chars().take(MAX_QUERY).collect();
-    cut.split(|c: char| c.is_whitespace() || c.is_ascii_punctuation())
-        .filter(|w| w.chars().count() >= 2)
-        .take(MAX_WORDS)
-        .map(str::to_owned)
-        .collect()
-}
-
 /// The node takes a row count, with zero reserved for the default. Keep a negative or
 /// fractional count below one distinct from a missing, zero or nonnumeric JSON limit.
 pub(crate) fn request_limit(raw: Option<&Value>) -> usize {
@@ -219,62 +169,9 @@ pub(crate) fn request_limit(raw: Option<&Value>) -> usize {
     }
 }
 
-fn valid_id(mid: Option<&str>) -> Option<String> {
-    let mid = mid?;
-    let lower = mid.to_lowercase();
-    (mid.chars().count() <= 80 && is_id(&lower)).then_some(lower)
-}
-
-fn watch_entry(entry: &Announce) -> WatchEntry {
-    WatchEntry {
-        id: entry.id.clone(),
-        title: entry.title.clone(),
-        sha256: Some(entry.sha256.clone()),
-        blobs: entry.blobs.clone(),
-        blob: Some(BlobPointer {
-            block_offset: entry.blob.block_offset,
-            block_length: entry.blob.block_length,
-            byte_offset: entry.blob.byte_offset,
-            byte_length: entry.blob.byte_length,
-        }),
-    }
-}
-
-/// A hit as the watch entry it names, or `None` (`checkHit`). Hits are a stranger's claims: only
-/// the shape is checked here, and Hypercore checks every byte the link later reads.
-fn check_hit(uri: &str) -> Option<WatchEntry> {
-    if uri.len() > MAX_URI {
-        return None;
-    }
-    let ParsedUri::Watch { entry, .. } = parse_uri(uri).ok()? else {
-        return None;
-    };
-    if entry.blob.byte_length == 0
-        || entry.blob.block_length > 1 << 20
-        || entry.sha256.bytes().all(|b| b == b'0')
-    {
-        return None;
-    }
-    Some(WatchEntry {
-        id: entry.id,
-        title: entry.title,
-        sha256: Some(entry.sha256),
-        blobs: entry.blobs,
-        blob: Some(entry.blob),
-    })
-}
-
 struct Offer {
     entry: Announce,
     text: String,
-}
-
-struct Row {
-    key: String,
-    entry: WatchEntry,
-    size: u64,
-    relays: HashSet<String>,
-    exact: bool,
 }
 
 enum TopicOp {
@@ -324,7 +221,7 @@ struct State {
     idle: Option<tokio::task::JoinHandle<()>>,
     current: Option<Arc<Mutex<Run>>>,
     runs: Vec<(String, Arc<Mutex<Run>>)>,
-    controls: HashMap<u64, Arc<OnceCell<Option<Control>>>>,
+    controls: HashMap<u64, Arc<OnceCell<Result<Control, String>>>>,
     served: Vec<(u64, Control)>,
     peer_hits: Vec<([u8; 32], VecDeque<Instant>)>,
     anon_hits: VecDeque<Instant>,
@@ -339,6 +236,8 @@ struct Inner {
     idle_duration: Duration,
     refresh_cooldown: Duration,
     refused_ttl: Duration,
+    /// `includeSynthetic`: keep hits a relay marked as fixture media (test harnesses only).
+    include_synthetic: AtomicBool,
     state: Mutex<State>,
     topic_tx: mpsc::UnboundedSender<TopicOp>,
     state_tx: watch::Sender<u64>,
@@ -476,6 +375,7 @@ impl GlobalSearch {
             idle_duration,
             refresh_cooldown,
             refused_ttl,
+            include_synthetic: AtomicBool::new(false),
             state: Mutex::new(State::default()),
             topic_tx,
             state_tx,
@@ -486,6 +386,66 @@ impl GlobalSearch {
             handle.spawn(topic_worker(Arc::downgrade(&inner), topic_rx));
         }
         Self { inner }
+    }
+
+    /// The node's `includeSynthetic` option: `search_global` keeps hits whose link carries
+    /// `synthetic=1` (fixture media) only when set.
+    pub fn include_synthetic(self, include: bool) -> Self {
+        self.inner
+            .include_synthetic
+            .store(include, Ordering::Release);
+        self
+    }
+
+    /// `holdersOf(file)`: the relays that answered a hit for the file at `<blobs>:<blockOffset>`
+    /// in the searches kept, the ones this node is connected to first, then the newest, at most
+    /// four. A cast link names them, so the TV can ask them for it.
+    pub fn holders_of(&self, file: &str) -> Vec<String> {
+        let live: HashSet<String> = self
+            .inner
+            .host
+            .connections()
+            .iter()
+            .filter(|conn| !conn.destroyed())
+            .map(hex_key)
+            .collect();
+        let runs: Vec<Arc<Mutex<Run>>> = lock(&self.inner.state)
+            .runs
+            .iter()
+            .map(|(_, run)| run.clone())
+            .collect();
+        let held: Vec<MutexGuard<'_, Run>> = runs.iter().map(|run| lock(run)).collect();
+        holders_in(held.iter().map(|run| run.rows.as_slice()), file, &live)
+    }
+
+    /// `askFile(conn, { id, title })`: asks the peer on `conn` for one file by its id and title.
+    /// A relay lets the asker read the core of each file it answers with on that connection, even
+    /// on one it keeps to search; the answer itself is not used. The error is the relay's or the
+    /// channel's message (`busy`, `off`, `This peer does not answer searches`, ...).
+    pub async fn ask_file(
+        &self,
+        conn: &ConnectionHandle,
+        id: &str,
+        title: &str,
+    ) -> Result<(), String> {
+        let inner = &self.inner;
+        let mid = valid_id(Some(id)).unwrap_or_default();
+        let q = words(title).join(" ");
+        let closed = lock(&inner.state).closed;
+        if closed || inner.host.private_routing() || (q.is_empty() && mid.is_empty()) {
+            return Ok(());
+        }
+        let control = inner.control(conn).await?;
+        let query = SearchQuery {
+            q,
+            mid,
+            limit: MAX_HITS as u64,
+        };
+        control
+            .call(0, query.into(), ASK_TIMEOUT)
+            .await
+            .map(drop)
+            .map_err(|error| error.message)
     }
 
     /// The node's connection listener: pair the protocol while answering, and ask a connection
@@ -608,7 +568,19 @@ impl GlobalSearch {
         } else {
             limit.min(MAX_HITS * ASK_TOPIC)
         };
-        Ok(rows(&run, limit))
+        let mut out = rows(&run, limit);
+        // A relay that lists fixture media marks those links; only a node that opts in keeps them.
+        if !inner.include_synthetic.load(Ordering::Acquire) {
+            out.retain(|row| {
+                !row["magnetUrl"]
+                    .as_str()
+                    .and_then(|uri| parse_uri(uri).ok())
+                    .is_some_and(|parsed| {
+                        matches!(parsed, ParsedUri::Watch { entry, .. } if entry.synthetic)
+                    })
+            });
+        }
+        Ok(out)
     }
 
     /// Ends the lookup and its connections when the node suspends.
@@ -1033,7 +1005,7 @@ impl Inner {
                 if let Some(inner) = weak.upgrade() {
                     inner.host.on_search_conn(&conn_for_open);
                     inner.track(control.clone());
-                    let cell = Arc::new(OnceCell::new_with(Some(Some(control))));
+                    let cell = Arc::new(OnceCell::new_with(Some(Ok(control))));
                     let mut state = lock(&inner.state);
                     state.controls.insert(conn_id, cell);
                     state.refused_conns.remove(&conn_id);
@@ -1077,7 +1049,7 @@ impl Inner {
         });
     }
 
-    async fn control(&self, conn: &ConnectionHandle) -> Option<Control> {
+    async fn control(&self, conn: &ConnectionHandle) -> Result<Control, String> {
         let id = conn.id();
         let cell = lock(&self.state)
             .controls
@@ -1108,11 +1080,11 @@ impl Inner {
                 if let Err(error) = &opened {
                     eprintln!("search: opening a channel failed: {error}");
                 }
-                opened.ok()
+                opened.map_err(|error| error.message)
             })
             .await
             .clone();
-        if control.is_none() {
+        if control.is_err() {
             let mut state = lock(&self.state);
             if state
                 .controls
@@ -1149,7 +1121,7 @@ impl Inner {
         let Some((q, mid, bucket)) = claim_ask(&run, &conn, &hex, from_topic) else {
             return;
         };
-        let Some(control) = self.control(&conn).await else {
+        let Ok(control) = self.control(&conn).await else {
             rollback_ask(&run, from_topic, bucket.as_deref());
             mark_refused(
                 &mut lock(&self.state).refused_conns,
@@ -1210,13 +1182,14 @@ impl Inner {
                             key,
                             size: b.byte_length,
                             entry,
-                            relays: HashSet::new(),
+                            relays: Vec::new(),
                             exact,
                         });
                         r.rows.len() - 1
                     }
                 };
-                if r.rows[index].relays.insert(hex.clone()) {
+                // Newest last: a cast link names the relays that answered most recently.
+                if r.rows[index].answered_by(&hex) {
                     added = true;
                 }
             }
@@ -1332,6 +1305,7 @@ fn claim_ask(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::{BlobPointer, WatchEntry};
 
     fn run_with(pending: usize, asked: bool) -> Arc<Mutex<Run>> {
         let mut peers = HashSet::new();
@@ -1532,6 +1506,7 @@ mod tests {
                     byte_offset: 0,
                     byte_length: 5000,
                 }),
+                synthetic: false,
             },
             "",
             "",
@@ -1664,6 +1639,7 @@ mod tests {
                     byte_offset: 0,
                     byte_length: 5000,
                 }),
+                synthetic: false,
             },
             "",
             "",
@@ -1835,6 +1811,7 @@ mod tests {
                     byte_offset: 0,
                     byte_length: 5000,
                 }),
+                synthetic: false,
             },
             "",
             "",

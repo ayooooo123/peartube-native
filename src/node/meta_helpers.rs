@@ -1514,14 +1514,34 @@ pub fn load_meta_sources(storage_dir: &Path) -> Vec<PersistedMetaSource> {
 }
 
 /// Persists the node's own created metadata channel info to `<storage>/meta-channel.json`.
+/// Durable, and refused while a corrupt file sits quarantined, so the key of the owned channel is
+/// never overwritten.
 pub fn save_meta_channel(storage_dir: &Path, channel: &PersistedMetaChannel) -> Result<(), String> {
-    write_json_atomic(&storage_dir.join("meta-channel.json"), channel)
+    let mut data =
+        serde_json::to_vec_pretty(channel).map_err(|e| format!("serialize json: {e}"))?;
+    data.push(b'\n');
+    crate::external::store::write_json_state(&storage_dir.join("meta-channel.json"), &data)
+        .map_err(|e| e.message())
 }
 
-/// Loads the node's own metadata channel info from `<storage>/meta-channel.json`.
+/// Loads the node's own metadata channel info from `<storage>/meta-channel.json`. A file that is
+/// not a JSON object is moved aside (`readSavedMetaChannelKey`); an object without a valid key is
+/// no channel.
 pub fn load_meta_channel(storage_dir: &Path) -> Option<PersistedMetaChannel> {
-    let raw = fs::read(storage_dir.join("meta-channel.json")).ok()?;
-    let mut rec: PersistedMetaChannel = serde_json::from_slice(&raw).ok()?;
+    let saved = crate::external::store::load_json_state(
+        &storage_dir.join("meta-channel.json"),
+        || None,
+        |bytes| match serde_json::from_slice::<Value>(bytes) {
+            Ok(value) if value.is_object() => Ok(Some(value)),
+            Ok(_) => Err("State file failed schema validation".to_owned()),
+            Err(err) => Err(err.to_string()),
+        },
+    )
+    .unwrap_or_else(|error| {
+        eprintln!("meta-channel.json load failed: {}", error.message());
+        None
+    })?;
+    let mut rec: PersistedMetaChannel = serde_json::from_value(saved).ok()?;
     rec.key = rec.key.trim().to_ascii_lowercase();
     is_hex64(&rec.key).then_some(rec)
 }
