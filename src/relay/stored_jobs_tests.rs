@@ -3,6 +3,9 @@
 //! answers `state.fallbackJobs()` (`bin/relay.js`, `src/http.js`). An empty list there ends every
 //! save that a client follows. The stored jobs keep their public form only, and once an acquirer is
 //! installed, its live list wins over the file.
+//!
+//! These routes are only as correct as the file. The relay answers a DELETE only after `jobs.json`
+//! holds the change, so a reopen never lists a job again that a DELETE removed.
 
 use super::Relay;
 use serde_json::{Value, json};
@@ -84,6 +87,23 @@ fn write_jobs(storage: &Path, jobs: &[Value]) {
     let text = Value::Array(jobs.to_vec()).to_string();
     let file = storage.join("jobs.json");
     std::fs::write(file, text).expect("write jobs.json");
+}
+
+/// Makes each write of `jobs.json` fail, or work again. The write first creates a temp file beside
+/// `jobs.json` (`write_json_state`); a read-only storage directory refuses that, and `jobs.json`
+/// stays readable for the reopen window.
+#[cfg(unix)]
+fn block_writes(storage: &Path, blocked: bool) {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = if blocked { 0o500 } else { 0o700 };
+    std::fs::set_permissions(storage, std::fs::Permissions::from_mode(mode))
+        .expect("set the storage mode");
+    if blocked {
+        assert!(
+            std::fs::File::create(storage.join("probe")).is_err(),
+            "a read-only storage directory refuses new files (a root process writes anyway)"
+        );
+    }
 }
 
 /// A local HTTP source that accepts each request and never answers, so a save from it stays
@@ -274,5 +294,100 @@ async fn the_job_routes_answer_an_empty_list_when_no_jobs_are_stored() {
     relay.start().await.expect("the node opens");
     assert_eq!(listed(addr).await, Vec::<String>::new());
     assert_eq!(status_of(addr, RUNNING).await, None);
+    relay.shutdown().await;
+}
+
+/// Once an acquirer is installed, its live list wins over `jobs.json` also when the list is empty:
+/// a stale file then adds no job to the list and answers no job by ID.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_installed_acquirer_with_no_jobs_wins_over_a_stale_file() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let relay = Relay::listen(env(dir.path()))
+        .await
+        .expect("the relay listens");
+    relay.start().await.expect("the node opens");
+    let addr = relay.addresses()[0];
+    // The acquirer opened with no jobs. The file is written after it opened, so it is stale.
+    write_jobs(dir.path(), &[job(STALE, "failed")]);
+    assert_eq!(listed(addr).await, Vec::<String>::new());
+    assert_eq!(status_of(addr, STALE).await, None);
+    relay.shutdown().await;
+}
+
+/// The relay answers a DELETE only after `jobs.json` holds the change: the app's acquirer saves the
+/// list without the job before it drops the job (`src/acquire.js` `cancel`). When the write fails,
+/// the DELETE answers the error and the job stays, in the live list and in what the job routes
+/// answer while the node reopens.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dismissal_that_cannot_be_saved_keeps_the_job() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    write_jobs(dir.path(), &[job(FAILED, "failed"), job(DONE, "done")]);
+    let relay = Relay::listen(env(dir.path()))
+        .await
+        .expect("the relay listens");
+    relay.start().await.expect("the node opens");
+    let addr = relay.addresses()[0];
+    assert_eq!(listed(addr).await, [FAILED, DONE]);
+
+    block_writes(dir.path(), true);
+    let (status, answer) = request(addr, "DELETE", &format!("/v1/jobs/{DONE}")).await;
+    assert_eq!(status, 400, "DELETE /v1/jobs/{DONE}: {answer}");
+    assert_eq!(listed(addr).await, [FAILED, DONE]);
+    // The close cannot save either, and the reopen window answers the file: the job is there.
+    let mut open = relay.turn().await.expect("the lifecycle turn");
+    relay.close_locked(&mut open, None).await;
+    assert_eq!(listed(addr).await, [FAILED, DONE]);
+    assert_eq!(status_of(addr, DONE).await.as_deref(), Some("done"));
+
+    // A control: once the write works, the same DELETE removes the job, and the file holds the
+    // change when the relay answers. A close that cannot save then lists the job no more.
+    block_writes(dir.path(), false);
+    relay
+        .open_locked(&mut open)
+        .await
+        .expect("the node opens again");
+    let (status, dismissed) = request(addr, "DELETE", &format!("/v1/jobs/{DONE}")).await;
+    assert_eq!(
+        (status, dismissed["status"].as_str()),
+        (200, Some("removed"))
+    );
+    block_writes(dir.path(), true);
+    relay.close_locked(&mut open, None).await;
+    assert_eq!(listed(addr).await, [FAILED]);
+    assert_eq!(status_of(addr, DONE).await, None);
+    drop(open);
+    relay.shutdown().await;
+    // The temp dir removes its files only from a writable directory.
+    block_writes(dir.path(), false);
+}
+
+/// The same holds for a save in flight: when `jobs.json` cannot hold the cancel, the DELETE answers
+/// the error and the save keeps running, as the app's acquirer puts the status back.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cancel_that_cannot_be_saved_keeps_the_save_running() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let source = silent_source().await;
+    write_jobs(dir.path(), &[saving(&source)]);
+    let relay = Relay::listen(env(dir.path()))
+        .await
+        .expect("the relay listens");
+    relay.start().await.expect("the node opens");
+    let addr = relay.addresses()[0];
+    wait_for_status(addr, RUNNING, "running").await;
+
+    block_writes(dir.path(), true);
+    let (status, answer) = request(addr, "DELETE", &format!("/v1/jobs/{RUNNING}")).await;
+    assert_eq!(status, 400, "DELETE /v1/jobs/{RUNNING}: {answer}");
+    assert_eq!(status_of(addr, RUNNING).await.as_deref(), Some("running"));
+
+    // A control: once the write works again, the same DELETE cancels the save.
+    block_writes(dir.path(), false);
+    let (status, cancelled) = request(addr, "DELETE", &format!("/v1/jobs/{RUNNING}")).await;
+    assert_eq!(
+        (status, cancelled["status"].as_str()),
+        (200, Some("cancelled"))
+    );
     relay.shutdown().await;
 }
