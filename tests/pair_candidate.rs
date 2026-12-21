@@ -35,8 +35,8 @@ use peartube_native::mnemonic::{derive_identity, generate_recovery_phrase};
 use peartube_native::node::Node;
 use peartube_native::node::account::AccountState;
 use peartube_native::node::api::{
-    ApiServer as _, Entry, MigrateOptions, OpenUri, PairAcceptOptions, PairLinkCheck,
-    PairStartOptions, PairStatus, PutMeta, SearchOptions, SourceSpec, VerifyLink,
+    ApiServer as _, Entry, MigrateOptions, OpenUri, PairAcceptOptions, PairJoinOptions,
+    PairLinkCheck, PairStartOptions, PairStatus, PutMeta, SearchOptions, SourceSpec, VerifyLink,
 };
 use peartube_native::node::core::{CoreNode, NodeSource, create_node};
 use peartube_native::node::meta_helpers::parse_hex32;
@@ -45,7 +45,7 @@ use peartube_native::pairing::{
     PAIR_CANDIDATE_MAX_CIPHERTEXT_BYTES, PAIR_CANDIDATE_MAX_NAME_BYTES, PAIR_DEFAULT_TTL_MS,
     PairCandidateAck, PairKeys, compute_pair_candidate_ack_mac, compute_pair_candidate_offer_mac,
     compute_pair_nonce_commit, compute_pair_request_mac, compute_pair_sas_code,
-    create_pair_candidate_invite, derive_pair_candidate_keys, derive_pair_keys,
+    create_pair_candidate_invite, create_pair_invite, derive_pair_candidate_keys, derive_pair_keys,
     derive_pair_session_key, encrypt_pair_payload, parse_pair_candidate_invite,
 };
 use peartube_native::peer_commands::PeerCommands;
@@ -956,6 +956,93 @@ async fn a_deny_or_a_cancel_ends_the_session_without_a_seed() {
 
     tv.close().await.expect("close TV");
     phone.close().await.expect("close phone");
+}
+
+/// Two `pairJoin` attempts side by side (a retry with another code while the first still
+/// waits): the one that fails clears only its own state. It cleared the verification code of the
+/// attempt still waiting for the owner, so the joining device showed none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_join_keeps_the_code_of_the_join_beside_it() {
+    let udx = libudx::UdxRuntime::new().expect("udx");
+    let bootstrap = testnet(&udx).await;
+    let owner_dir = tempfile::tempdir().expect("owner dir");
+    let device_dir = tempfile::tempdir().expect("device dir");
+    let owner = seeded(owner_dir.path(), PHRASE_PHONE, &bootstrap).await;
+    let device = guest(device_dir.path(), &bootstrap).await;
+
+    let started = owner
+        .pair_start(PairStartOptions {
+            device_name: Some("Owner".to_owned()),
+            ..PairStartOptions::default()
+        })
+        .await
+        .expect("start");
+    let joining = tokio::spawn({
+        let (device, uri) = (Arc::clone(&device), started.uri.clone());
+        async move {
+            device
+                .pair_join(PairJoinOptions {
+                    uri,
+                    device_name: Some("New Device".to_owned()),
+                    timeout_ms: Some(60_000),
+                    apply_now: Some(false),
+                    ..PairJoinOptions::default()
+                })
+                .await
+        }
+    });
+    // The code the device shows and the request the owner holds, once they match. A request whose
+    // connection the swarm dropped goes again with a new code, which replaces both.
+    let shown_request = async || {
+        for _ in 0..100 {
+            let shown = device.pair_status().await.joining.map(|j| j.sas_code);
+            if let Some(request) = owner.pair_status().await.pending_request
+                && shown.as_deref() == Some(request.sas_code.as_str())
+            {
+                return Some(request);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        None
+    };
+    wait_for!(
+        "the owner to see the join's request",
+        owner.pair_status().await.pending_request
+    );
+    assert!(
+        shown_request().await.is_some(),
+        "the device shows no code of its request"
+    );
+
+    // An invite of a device that is nowhere: this join fails once it looked for it.
+    let nowhere = create_pair_invite(None, None, &"ab".repeat(32), "", 0);
+    let failed = within(
+        "the join of a device that is nowhere",
+        device.pair_join(PairJoinOptions {
+            uri: Some(nowhere.uri.clone()),
+            timeout_ms: Some(1_000),
+            ..PairJoinOptions::default()
+        }),
+    )
+    .await;
+    assert!(failed.is_err(), "{failed:?}");
+    let request = shown_request().await;
+    assert!(
+        request.is_some(),
+        "the failed join cleared the code of the join still waiting"
+    );
+    let request = request.expect("the request the device shows");
+
+    owner
+        .pair_deny(&request.request_id, "denied")
+        .await
+        .expect("deny");
+    let denied = within("the denied join", joining).await.expect("join task");
+    assert!(denied.is_err(), "{denied:?}");
+    assert!(device.pair_status().await.joining.is_none());
+
+    device.close().await.expect("close device");
+    owner.close().await.expect("close owner");
 }
 
 /// The app's test 7b: a failed `verifyLink` after the switch puts the guest back as it was.
@@ -2286,7 +2373,7 @@ async fn guest_receiver_qr_link_migrates_media_across_distinct_stores() {
         json!({
             "guest": true,
             "peerStorage": receiver_dir.display().to_string(),
-            "settings": { "bootstrap": bootstrap, "lan": false }
+            "settings": { "bootstrap": bootstrap, "lanDiscovery": false }
         }),
     )
     .await;
@@ -2322,6 +2409,29 @@ async fn guest_receiver_qr_link_migrates_media_across_distinct_stores() {
     .expect("approve receiver");
     assert_eq!(approved.linked, Some(true), "{approved:?}");
 
+    // The TV host starts the linked node on the worker's `linked` pair event
+    // (TvFirstRunState.kt `finalizeCandidateLink`), which also records the guest handoff. The
+    // phone's approval can return before the TV has seen it.
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let linked = events.lock().expect("events").iter().any(|ev| {
+                ev.get("event").and_then(Value::as_str) == Some("pairEvent")
+                    && ev
+                        .get("pairEvent")
+                        .and_then(|d| d.get("type"))
+                        .and_then(Value::as_str)
+                        == Some("linked")
+            });
+            if linked {
+                break;
+            }
+            let msg = line_rx.recv().await.expect("backend open");
+            events.lock().expect("events").push(msg);
+        }
+    })
+    .await
+    .expect("backend linked pair event");
+
     // Start the linked node under a distinct trackers dir (selecting `trackers/linked`, != receiver_dir).
     let started_linked = backend_rpc(
         &backend,
@@ -2336,7 +2446,7 @@ async fn guest_receiver_qr_link_migrates_media_across_distinct_stores() {
             "settings": {
                 "masterSeed": phone_id.master_seed_hex(),
                 "bootstrap": bootstrap,
-                "lan": false
+                "lanDiscovery": false
             }
         }),
     )
@@ -2395,7 +2505,19 @@ async fn guest_receiver_qr_link_migrates_media_across_distinct_stores() {
         "migrated video bytes must match original guest media after receiver store removal"
     );
 
-    // A follow-up explicit migration is a clean no-op.
+    // A follow-up explicit migration is a clean no-op. The automatic run can still be finishing
+    // after it wrote the marker, and a call during a run shares that run and its result
+    // (`migrateLocalLibrary` coalesces, as `if (inflight) return inflight` does in the app's
+    // src/node/migrate.js), so the call after that one is the fresh run.
+    let _ = backend_rpc(
+        &backend,
+        &next_id,
+        &events,
+        &mut line_rx,
+        "migrateLocalLibrary",
+        json!({}),
+    )
+    .await;
     let rerun = backend_rpc(
         &backend,
         &next_id,
@@ -2498,7 +2620,7 @@ async fn unrelated_account_start_does_not_migrate_prior_receiver_media() {
             "settings": {
                 "masterSeed": acct_a.master_seed_hex(),
                 "bootstrap": bootstrap,
-                "lan": false
+                "lanDiscovery": false
             }
         }),
     )
@@ -2517,7 +2639,7 @@ async fn unrelated_account_start_does_not_migrate_prior_receiver_media() {
             "settings": {
                 "masterSeed": acct_b.master_seed_hex(),
                 "bootstrap": bootstrap,
-                "lan": false
+                "lanDiscovery": false
             }
         }),
     )
@@ -2558,6 +2680,124 @@ async fn unrelated_account_start_does_not_migrate_prior_receiver_media() {
     );
 
     backend.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reclaim_rescans_old_markers_and_keeps_incomplete_blobs_and_their_source() {
+    let offline = json!([OFFLINE]);
+    let owner_dir = tempfile::tempdir().expect("owner");
+    let owner = seeded(owner_dir.path(), PHRASE_PHONE, &offline).await;
+    let primary = owner.status().await.channel;
+    let marker = format!(".migrated-to-{}", primary.get(..16).expect("prefix"));
+    let full = tempfile::tempdir().expect("complete");
+    let partial = tempfile::tempdir().expect("partial");
+    let good = guest(full.path(), &offline).await;
+    publish(&good, "imdb:tt0000911", "Complete", b"complete clip").await;
+    good.close().await.expect("close complete");
+    std::fs::write(full.path().join(&marker), "{}").expect("old marker");
+    // Reclaim deletes only folders of the active account: the old install held the same phrase.
+    std::fs::write(
+        full.path().join("identity.json"),
+        json!({ "mnemonic": PHRASE_PHONE }).to_string(),
+    )
+    .expect("legacy identity");
+
+    let missing = guest(partial.path(), &offline).await;
+    let key = missing.channel().primary_key();
+    missing
+        .channel()
+        .append(json!({
+            "type":"announce","id":"imdb:tt0000912","title":"Incomplete","size":10,
+            "sha256":"aa".repeat(32),"blobs":"bb".repeat(32),
+            "blob":{"blockOffset":0,"blockLength":1,"byteOffset":0,"byteLength":10}
+        }))
+        .await
+        .expect("announce without local blocks");
+    missing.close().await.expect("close partial");
+    owner
+        .add_source(SourceSpec::Uri(key.clone()), false)
+        .await
+        .expect("follow");
+    let invalid = json!({"version":2,"to":primary,"locked":"0","holdsActive":false});
+    let path = partial.path().join(&marker);
+    std::fs::write(&path, invalid.to_string()).expect("ill-typed marker");
+
+    let result = within(
+        "reclaim",
+        owner.reclaim_legacy_storage(
+            vec![storage(full.path()), storage(partial.path())],
+            vec![],
+            None,
+        ),
+    )
+    .await
+    .expect("rescan");
+    assert_eq!(result.migrated, 1);
+    assert_eq!(result.removed, 1);
+    assert!(!full.path().exists());
+    assert_eq!(
+        std::fs::read_to_string(path).expect("not certified"),
+        invalid.to_string()
+    );
+    assert!(owner.list_sources().await.iter().any(|src| src.key == key));
+    owner.close().await.expect("close owner");
+}
+
+/// Builds before `unmigrated` was recorded wrote a well-typed version-2 marker even after skipping a
+/// blob the folder did not hold whole. Reclaim must rescan such a folder of the active account and
+/// keep it, instead of deleting the only copy of the entry on the marker's word.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reclaim_rescans_a_version_2_marker_without_unmigrated_and_keeps_an_incomplete_blob() {
+    let offline = json!([OFFLINE]);
+    let owner_dir = tempfile::tempdir().expect("owner");
+    let owner = seeded(owner_dir.path(), PHRASE_PHONE, &offline).await;
+    let primary = owner.status().await.channel;
+    let marker = format!(".migrated-to-{}", primary.get(..16).expect("prefix"));
+    let partial = tempfile::tempdir().expect("partial");
+    let missing = guest(partial.path(), &offline).await;
+    let key = missing.channel().primary_key();
+    missing
+        .channel()
+        .append(json!({
+            "type":"announce","id":"imdb:tt0000913","title":"Incomplete","size":10,
+            "sha256":"aa".repeat(32),"blobs":"cc".repeat(32),
+            "blob":{"blockOffset":0,"blockLength":1,"byteOffset":0,"byteLength":10}
+        }))
+        .await
+        .expect("announce without local blocks");
+    missing.close().await.expect("close partial");
+    // The folder belongs to the active account, so only the marker stands between it and reclaim.
+    std::fs::write(
+        partial.path().join("identity.json"),
+        json!({ "mnemonic": PHRASE_PHONE }).to_string(),
+    )
+    .expect("legacy identity");
+    owner
+        .add_source(SourceSpec::Uri(key.clone()), false)
+        .await
+        .expect("follow");
+    let unproven =
+        json!({"version":2,"to":primary,"at":1,"copied":0,"locked":0,"holdsActive":false});
+    let path = partial.path().join(&marker);
+    std::fs::write(&path, unproven.to_string()).expect("old version-2 marker");
+
+    let result = within(
+        "reclaim",
+        owner.reclaim_legacy_storage(vec![storage(partial.path())], vec![], None),
+    )
+    .await
+    .expect("rescan");
+    assert_eq!(result.removed, 0, "{result:?}");
+    assert!(
+        partial.path().join("corestore").exists(),
+        "the folder that still holds an uncopied entry stays"
+    );
+    assert_eq!(
+        std::fs::read_to_string(path).expect("not certified"),
+        unproven.to_string()
+    );
+    assert!(owner.list_sources().await.iter().any(|src| src.key == key));
+    owner.close().await.expect("close owner");
 }
 
 /// Failed legacy-store migration (locked store open error or SHA-256 hash mismatch) must return an
@@ -3470,7 +3710,7 @@ async fn locked_matching_destination_preserves_guest_handoff_until_unlock() {
         json!({
             "guest": true,
             "peerStorage": storage(receiver_dir.path()),
-            "settings": { "bootstrap": bootstrap, "lan": false }
+            "settings": { "bootstrap": bootstrap, "lanDiscovery": false }
         }),
     )
     .await;
@@ -3528,7 +3768,7 @@ async fn locked_matching_destination_preserves_guest_handoff_until_unlock() {
         json!({
             "trackersDir": storage(trackers_dir.path()),
             "defaultFolder": "default",
-            "settings": { "bootstrap": bootstrap, "lan": false }
+            "settings": { "bootstrap": bootstrap, "lanDiscovery": false }
         }),
     )
     .await;

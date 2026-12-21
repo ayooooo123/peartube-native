@@ -125,7 +125,7 @@ fn parse_hex32(s: &str) -> Option<[u8; 32]> {
 }
 
 /// JS `Math.round(numerator / denominator * scale)` for the cache estimate.
-fn scaled(numerator: u64, denominator: u64, scale: u64) -> u64 {
+pub(super) fn scaled(numerator: u64, denominator: u64, scale: u64) -> u64 {
     if denominator == 0 {
         return 0;
     }
@@ -133,10 +133,20 @@ fn scaled(numerator: u64, denominator: u64, scale: u64) -> u64 {
     v.round().min(u64::MAX as f64) as u64
 }
 
+/// `rangesKnown(core, found)`: every peer that the lookup found has opened the core and sent its
+/// ranges, so the whole-peer count is a verdict. hypercore-rs does not expose per-peer sync
+/// state or keys, so this holds only where the count already says it: no peer found and none
+/// connected, or a peer that holds the whole file. A partial peer keeps the entry discovering.
+fn ranges_known(peers: u64, whole_peers: u64, found: usize) -> bool {
+    peers >= found as u64 && (peers == 0 || whole_peers > 0)
+}
+
 /// Everything the blob store can fail with.
 #[derive(Debug)]
 pub enum BlobsError {
     InvalidId(String),
+    /// `put` was given a `synthetic` flag that is not a boolean.
+    InvalidSynthetic,
     VaultRequired,
     Truncated {
         id: String,
@@ -176,6 +186,7 @@ impl std::fmt::Display for BlobsError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::InvalidId(id) => write!(f, "Invalid id {id}"),
+            Self::InvalidSynthetic => write!(f, "synthetic must be true or false"),
             Self::VaultRequired => {
                 write!(
                     f,
@@ -431,6 +442,25 @@ pub trait ContentSwarm: Send + Sync {
     fn inflight_range(&self) -> Option<(u32, u32)>;
     /// Trigger an immediate channel-topic refresh when a non-owned blob has 0 peers at playback.
     fn refresh_overlay(&self, _channel: Option<&str>) {}
+    /// `net.isDiscoverySettled(hex)`: the latest lookup round for this blob settled and its peers
+    /// are still connected. A swarm without lookup rounds never settles.
+    fn is_discovery_settled(&self, _key: &[u8; 32]) -> bool {
+        false
+    }
+    /// `net.discoveredPeers(hex)`: the connected peers a lookup found on this blob's topic.
+    fn discovered_peers(&self, _key: &[u8; 32]) -> Vec<[u8; 32]> {
+        Vec::new()
+    }
+    /// `replication.withCoreHeld(key)`: while the hold lives, no peer's request opens this core.
+    /// A swarm without scoped replication (a test double) has nothing to hold.
+    fn hold_core(
+        &self,
+        _key: [u8; 32],
+    ) -> SendFuture<'static, Option<super::replication::CoreHold>> {
+        Box::pin(async { None })
+    }
+    /// `scheduleLanDrain` after `hydrateOwned`: files a LAN peer asked for before they were known.
+    fn wake_lan_demand(&self) {}
 }
 
 /// The live HTTP range server's view of streams, for the cache ceiling.
@@ -439,6 +469,12 @@ pub trait BlobStreams: Send + Sync {
     fn stream_progress(&self) -> HashMap<[u8; 32], u64>;
     fn abort_streams(&self, only: Option<[u8; 32]>, except: Option<[u8; 32]>);
     fn link(&self, key: &[u8; 32], blob: &BlobId, mime: &str) -> String;
+    /// The node suspends: every stream stops. Direct media reads fail with `MEDIA_SUSPENDED`
+    /// until [`Self::resume_streams`].
+    fn suspend_streams(&self) {
+        self.abort_streams(None, None);
+    }
+    fn resume_streams(&self) {}
 }
 
 struct ServerStreams(Arc<BlobServer>);
@@ -538,6 +574,9 @@ struct Slot {
 struct CoreEntry {
     session: Arc<Session>,
     seq: u64,
+    /// Which opening of this core the session is: set once at insert, never by an LRU touch. Only the open
+    /// session's generation may own the core's block counter.
+    generation: u64,
 }
 
 #[derive(Default)]
@@ -577,10 +616,36 @@ struct HttpOwned {
     generation: u64,
 }
 
-#[derive(Default)]
 struct BlockCounter {
     blocks: AtomicU64,
     slices: Mutex<HashMap<(u64, u64), u64>>,
+    /// The generation of the open session whose listener counts, 0 for none. JS keys its counters
+    /// by core object, so a blob core evicted and opened again starts a fresh count; here the
+    /// count outlives the session, so ownership moves to each new opening and only to it: a
+    /// stale or closed session never takes it back. Changed only under the `cores` lock.
+    owner: tokio::sync::watch::Sender<u64>,
+    /// Listener tasks running for this counter: one while the core is open, none once closed.
+    listeners: AtomicU64,
+}
+
+impl Default for BlockCounter {
+    fn default() -> Self {
+        Self {
+            blocks: AtomicU64::new(0),
+            slices: Mutex::new(HashMap::new()),
+            owner: tokio::sync::watch::Sender::new(0),
+            listeners: AtomicU64::new(0),
+        }
+    }
+}
+
+/// Counts a running listener task for as long as the task lives.
+struct ListenerGuard(Arc<BlockCounter>);
+
+impl Drop for ListenerGuard {
+    fn drop(&mut self) {
+        self.0.listeners.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl BlockCounter {
@@ -787,11 +852,20 @@ where
             .collect();
         for session in slot_sessions {
             let key = *session.key();
+            {
+                let mut cores = lock(&blobs.inner.cores);
+                cores.next_seq += 1;
+                let seq = cores.next_seq;
+                cores.map.insert(
+                    key,
+                    CoreEntry {
+                        session: session.clone(),
+                        seq,
+                        generation: seq,
+                    },
+                );
+            }
             blobs.ensure_block_counter(&session).await;
-            let mut cores = lock(&blobs.inner.cores);
-            cores.next_seq += 1;
-            let seq = cores.next_seq;
-            cores.map.insert(key, CoreEntry { session, seq });
         }
         blobs.load_lru();
         blobs.load_kept();
@@ -1778,15 +1852,10 @@ where
             });
         let Some(session) = session.filter(|s| !s.is_closed()) else {
             return EntryHealth {
-                open: false,
                 shared,
                 other_copies,
                 using_other_copy,
-                peers: 0,
-                whole_peers: 0,
-                lan_peers: 0,
-                rate_bps: 0,
-                sources: 0,
+                ..EntryHealth::default()
             };
         };
         let peers = session.core().peer_count() as u64;
@@ -1796,6 +1865,9 @@ where
                 && session.remote_contiguous_length() >= session.length(),
         );
         let (rate_bps, sources) = self.read_meter(&key);
+        // Both read the serving core's own topic: after a failover, the lookup and the peers are
+        // the other copy's.
+        let discovered = self.inner.swarm.discovered_peers(&key);
         EntryHealth {
             open: true,
             shared,
@@ -1803,6 +1875,8 @@ where
             using_other_copy,
             peers,
             whole_peers,
+            discovery_settled: Some(self.inner.swarm.is_discovery_settled(&key)),
+            ranges_known: Some(ranges_known(peers, whole_peers, discovered.len())),
             lan_peers: lan_peers_for(&key),
             rate_bps,
             sources,
@@ -2149,45 +2223,69 @@ where
             .is_some_and(|meta| meta.length > 0 && meta.blocks >= meta.length)
     }
 
-    /// `resolveVideoKey`: unwraps and remembers a video's key from its announce.
+    /// Resolve an announcement from this node's primary channel.
     pub fn resolve_video_key(&self, entry: &Announce) -> Option<[u8; 32]> {
+        self.resolve_video_key_from(self.inner.channel.primary_key(), entry)
+    }
+
+    /// The catalog supplies the channel that signed the announcement, never a payload field.
+    pub(super) fn resolve_video_key_from(
+        &self,
+        source: [u8; 32],
+        entry: &Announce,
+    ) -> Option<[u8; 32]> {
         let wrapped = entry.wrapped_key.as_ref()?;
         let epoch = entry.epoch.unwrap_or(1);
         let blobs = parse_hex32(&entry.blobs)?;
-        let source = self.inner.channel.primary_key();
         {
-            let mut ledger = lock(&self.inner.ledger);
-            ledger.encrypted.insert(
-                blobs,
-                EncryptedMeta {
-                    source,
-                    epoch,
-                    wrapped_key: wrapped.clone(),
-                },
-            );
+            let ledger = lock(&self.inner.ledger);
             if let Some(key) = ledger.unlocked.get(&blobs) {
-                return Some(*key);
+                let meta = ledger.encrypted.get(&blobs)?;
+                return (meta.source == source
+                    && meta.epoch == epoch
+                    && meta.wrapped_key == *wrapped)
+                    .then_some(*key);
             }
         }
-        let source_hex = hex(&source);
-        let mut candidates = Vec::new();
-        if let Some(ek) = self.inner.host.epoch_key(&source_hex, epoch) {
-            candidates.push(ek);
+        self.unlock_blob(
+            blobs,
+            EncryptedMeta {
+                source,
+                epoch,
+                wrapped_key: wrapped.clone(),
+            },
+        )
+    }
+
+    fn unlock_blob(&self, blobs: [u8; 32], meta: EncryptedMeta) -> Option<[u8; 32]> {
+        let source = hex(&meta.source);
+        let unwrap = |key| {
+            unwrap_video_key(&meta.wrapped_key, &key)?
+                .as_slice()
+                .try_into()
+                .ok()
+        };
+        let key = self
+            .inner
+            .host
+            .epoch_key(&source, meta.epoch)
+            .and_then(unwrap)
+            .or_else(|| {
+                self.inner
+                    .host
+                    .access_key(&source, meta.epoch)
+                    .and_then(unwrap)
+            });
+        let mut ledger = lock(&self.inner.ledger);
+        // A concurrent lookup for a copied announcement must not replace a proven binding.
+        if let Some(existing) = ledger.unlocked.get(&blobs) {
+            return (ledger.encrypted.get(&blobs) == Some(&meta)).then_some(*existing);
         }
-        if let Some(ak) = self.inner.host.access_key(&source_hex, epoch) {
-            candidates.push(ak);
+        ledger.encrypted.insert(blobs, meta);
+        if let Some(key) = key {
+            ledger.unlocked.insert(blobs, key);
         }
-        for ek in candidates {
-            let Some(vk) = unwrap_video_key(wrapped, &ek) else {
-                continue;
-            };
-            let Ok(key) = <[u8; 32]>::try_from(vk.as_slice()) else {
-                continue;
-            };
-            lock(&self.inner.ledger).unlocked.insert(blobs, key);
-            return Some(key);
-        }
-        None
+        key
     }
 
     /// The encryption key for a blob, if one was unwrapped already.
@@ -2202,27 +2300,7 @@ where
         if let Some(k) = unlocked {
             return Some(k);
         }
-        let meta = meta?;
-        let entry = Announce {
-            kind: "announce".into(),
-            id: String::new(),
-            title: String::new(),
-            size: 0,
-            sha256: String::new(),
-            blobs: hex(key),
-            blob: Blob {
-                block_offset: 0,
-                block_length: 0,
-                byte_offset: 0,
-                byte_length: 0,
-                extra: Map::new(),
-            },
-            music: None,
-            epoch: Some(meta.epoch),
-            wrapped_key: Some(meta.wrapped_key),
-            extra: Map::new(),
-        };
-        self.resolve_video_key(&entry)
+        self.unlock_blob(*key, meta?)
     }
 
     fn is_warming(&self, key: &[u8; 32]) -> bool {
@@ -2263,35 +2341,65 @@ where
         Ok(self.inner.store.get(opts).await?)
     }
 
-    /// The per-core local block counter, with its download/append listener running.
-    async fn ensure_block_counter(&self, session: &Arc<Session>) -> Arc<BlockCounter> {
+    /// The per-core local block counter, with its download/append listener running on the
+    /// core's open session. A core opened again after eviction is counted afresh from disk.
+    ///
+    /// Only a live mapped session can use the shared counter. Temporary readers count
+    /// their range directly without creating a listener or taking over another session.
+    async fn ensure_block_counter(&self, session: &Arc<Session>) -> Option<Arc<BlockCounter>> {
         let key = *session.key();
-        if let Some(counter) = lock(&self.inner.block_counts).get(&key) {
-            return counter.clone();
-        }
-        let counter = Arc::new(BlockCounter::default());
-        {
-            let mut map = lock(&self.inner.block_counts);
-            if let Some(existing) = map.get(&key) {
-                return existing.clone();
+        let (counter, generation, mut events, mut owner) = {
+            let cores = lock(&self.inner.cores);
+            let generation = cores
+                .map
+                .get(&key)
+                .filter(|e| Arc::ptr_eq(&e.session, session) && !session.is_closed())
+                .map(|e| e.generation)?;
+            let counter = lock(&self.inner.block_counts)
+                .entry(key)
+                .or_default()
+                .clone();
+            if *counter.owner.borrow() == generation {
+                return Some(counter);
             }
-            map.insert(key, counter.clone());
+            // Subscribe before the task runs: a close that lands first still reaches it as `Close`.
+            let events = session.events();
+            counter.owner.send_replace(generation);
+            let owner = counter.owner.subscribe();
+            counter.listeners.fetch_add(1, Ordering::AcqRel);
+            (counter, generation, events, owner)
+        };
+        let guard = ListenerGuard(counter.clone());
+        let blocks = session.count_local(0, session.length());
+        if *counter.owner.borrow() == generation {
+            counter.blocks.store(blocks, Ordering::Relaxed);
+            lock(&counter.slices).clear();
         }
-        counter
-            .blocks
-            .store(session.count_local(0, session.length()), Ordering::Relaxed);
         let inner = self.inner.clone();
         let listener = session.clone();
-        let shared = counter.clone();
         tokio::spawn(async move {
-            let counter = shared;
-            let mut events = listener.events();
+            let counter = guard.0.clone();
+            let _guard = guard;
             loop {
-                let event = match events.recv().await {
-                    Ok(event) => event,
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                let event = tokio::select! {
+                    event = events.recv() => match event {
+                        Ok(event) => event,
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    },
+                    // A newer opening of this core took the count over, or the core was closed.
+                    changed = owner.changed() => {
+                        if changed.is_err() || *owner.borrow() != generation {
+                            break;
+                        }
+                        continue;
+                    }
                 };
+                // Finish any in-flight ledger write before eviction revokes ownership.
+                let current = counter.owner.borrow();
+                if *current != generation {
+                    break;
+                }
                 match event {
                     CoreEvent::Download {
                         byte_length, from, ..
@@ -2310,6 +2418,7 @@ where
                             listener.byte_length(),
                             counter.blocks(),
                         );
+                        drop(current);
                         blobs.touch_cached(Some(key));
                         blobs.meter(key, byte_length, from);
                         blobs.grew(byte_length);
@@ -2367,7 +2476,7 @@ where
                 }
             }
         });
-        counter
+        Some(counter)
     }
 
     fn grew(&self, byte_length: u64) {
@@ -2400,6 +2509,15 @@ where
             lock(&counter.slices).clear();
             counter.blocks.store(blocks, Ordering::Relaxed);
         }
+    }
+
+    /// Asks for a core's block count with a session the caller already holds, as `status()` does
+    /// with the sessions of its snapshot of the open cores. Tests hand it a session that has since
+    /// been evicted, to replay a snapshot that went stale.
+    #[doc(hidden)]
+    pub async fn local_blocks_with(&self, session: &Arc<Session>) -> u64 {
+        self.ensure_block_counter(session).await;
+        self.local_blocks(session.key())
     }
 
     /// The local block count for a core, as last observed.
@@ -2476,6 +2594,7 @@ where
             }
             session.close();
         }
+        self.inner.swarm.wake_lan_demand();
         Ok(())
     }
 
@@ -2535,17 +2654,11 @@ where
     pub async fn blob_core(&self, key: &[u8; 32]) -> Result<Arc<Session>, BlobsError> {
         let existing = {
             let mut cores = lock(&self.inner.cores);
-            cores.map.remove(key).map(|entry| {
-                cores.next_seq += 1;
-                let seq = cores.next_seq;
-                cores.map.insert(
-                    *key,
-                    CoreEntry {
-                        session: entry.session.clone(),
-                        seq,
-                    },
-                );
-                entry.session
+            cores.next_seq += 1;
+            let seq = cores.next_seq;
+            cores.map.get_mut(key).map(|entry| {
+                entry.seq = seq;
+                entry.session.clone()
             })
         };
         let session = match existing {
@@ -2568,14 +2681,27 @@ where
                 let mut cores = lock(&self.inner.cores);
                 cores.next_seq += 1;
                 let seq = cores.next_seq;
-                cores.map.insert(
-                    *key,
-                    CoreEntry {
-                        session: session.clone(),
-                        seq,
-                    },
-                );
-                session
+                // Another request opened this core while this one awaited its open: share that session, and close
+                // this one now. Eviction closes only the session in the map, so a second one would stay open.
+                if let Some(entry) = cores.map.get_mut(key) {
+                    entry.seq = seq;
+                    let winner = entry.session.clone();
+                    drop(cores);
+                    if !Arc::ptr_eq(&winner, &session) {
+                        session.close();
+                    }
+                    winner
+                } else {
+                    cores.map.insert(
+                        *key,
+                        CoreEntry {
+                            session: session.clone(),
+                            seq,
+                            generation: seq,
+                        },
+                    );
+                    session
+                }
             }
         };
         self.ensure_block_counter(&session).await;
@@ -2589,6 +2715,12 @@ where
         self.evict_idle_blob_cores(Some(*key));
         self.schedule_ceiling(Some(*key));
         Ok(session)
+    }
+
+    // The stream registry names the requested key. On failover, the serving core
+    // instead has a resolver or ByteStream session in addition to our own.
+    fn has_reader(session: &Session) -> bool {
+        session.core().session_count() > 1
     }
 
     fn evict_idle_blob_cores(&self, keep: Option<[u8; 32]>) {
@@ -2614,31 +2746,91 @@ where
                 if Some(*key) == keep
                     || self.inner.slot_set.contains(key)
                     || streaming.contains(key)
+                    || Self::has_reader(&entry.session)
                 {
                     continue;
                 }
                 if self.is_warming(key) {
                     continue;
                 }
-                self.record_cached(
-                    *key,
-                    entry.session.length(),
-                    entry.session.byte_length(),
-                    self.local_blocks(key),
-                );
-                victims.push(*key);
+                victims.push((*key, entry.generation));
             }
         }
-        for key in victims {
-            let closed = lock(&self.inner.cores).map.remove(&key);
-            if let Some(entry) = closed {
-                entry.session.close();
+        for (key, generation) in victims {
+            self.close_core(&key, Some(generation));
+        }
+    }
+
+    /// Takes a core out of the open-core map and closes its session. Its counter's listener stops
+    /// now, unless a newer opening already owns the counter.
+    fn close_open_core(&self, key: &[u8; 32]) {
+        self.close_core(key, None);
+    }
+
+    fn close_core(&self, key: &[u8; 32], eviction: Option<u64>) {
+        let closed = {
+            let mut cores = lock(&self.inner.cores);
+            if let Some(generation) = eviction
+                && !cores.map.get(key).is_some_and(|entry| {
+                    entry.generation == generation && !Self::has_reader(&entry.session)
+                })
+            {
+                return;
             }
+            let closed = cores.map.remove(key);
+            if let Some(entry) = &closed
+                && let Some(counter) = lock(&self.inner.block_counts).get(key)
+            {
+                counter
+                    .owner
+                    .send_if_modified(|g| std::mem::replace(g, 0) == entry.generation);
+            }
+            // Download events may still be queued. Replace the estimate with committed
+            // blocks, never add them to the listener count. Clear paths discard the data.
+            if eviction.is_some()
+                && let Some(entry) = &closed
+            {
+                let session = &entry.session;
+                session.close();
+                let length = session.length();
+                let blocks = session.count_local(0, length);
+                self.record_cached_with(
+                    *key,
+                    length,
+                    session.byte_length(),
+                    blocks,
+                    Some(HashMap::new()),
+                );
+                return;
+            }
+            closed
+        };
+        if let Some(entry) = closed {
+            entry.session.close();
         }
     }
 
     /// `entryCachedBytes`: how much of one entry is on disk, from the counter or the ledger.
     pub async fn entry_cached_bytes(&self, core: Option<&Arc<Session>>, entry: &Announce) -> u64 {
+        self.entry_usage(core, entry).await.bytes
+    }
+
+    pub(super) async fn entry_usage(
+        &self,
+        core: Option<&Arc<Session>>,
+        entry: &Announce,
+    ) -> super::catalog::EntryUsage {
+        let mut usage = super::catalog::EntryUsage::default();
+        usage.bytes = self.count_entry(core, entry, &mut usage).await;
+        usage
+    }
+
+    async fn count_entry(
+        &self,
+        core: Option<&Arc<Session>>,
+        entry: &Announce,
+        usage: &mut super::catalog::EntryUsage,
+    ) -> u64 {
         let block_offset = entry.blob.block_offset;
         let block_length = entry.blob.block_length;
         if block_length == 0 {
@@ -2648,11 +2840,17 @@ where
             if session.length() <= block_offset {
                 return 0;
             }
-            let counter = self.ensure_block_counter(session).await;
+            let len = block_length.min(session.length() - block_offset);
+            let Some(counter) = self.ensure_block_counter(session).await else {
+                let blocks = session.count_local(block_offset, block_offset + len);
+                usage.blocks = blocks;
+                usage.length = session.length();
+                usage.byte_length = session.byte_length();
+                return entry.size.min(scaled(blocks, block_length, entry.size));
+            };
             if counter.blocks() == 0 {
                 return 0;
             }
-            let len = block_length.min(session.length() - block_offset);
             let whole = block_offset == 0 && len >= session.length();
             let mut blocks = if whole {
                 Some(counter.blocks())
@@ -2668,6 +2866,9 @@ where
             if blocks == 0 {
                 return 0;
             }
+            usage.blocks = blocks;
+            usage.length = session.length();
+            usage.byte_length = session.byte_length();
             return if blocks >= block_length {
                 entry.size
             } else {
@@ -2714,6 +2915,9 @@ where
         if blocks == 0 {
             return 0;
         }
+        usage.blocks = blocks;
+        usage.length = meta.length;
+        usage.byte_length = meta.byte_length;
         if blocks >= block_length {
             entry.size
         } else {
@@ -2861,21 +3065,22 @@ where
         }
         let _gate = self.hex_gate(key).lock_owned().await;
         if self.is_owned_blob(&key) && !self.inner.slot_set.contains(&key) {
+            // A follower that streamed this video asks for its core again while it goes; under
+            // the hold no peer's request opens the half-deleted storage.
+            let hold = self.inner.swarm.hold_core(key).await;
             if self.has_live_blob_reference(&key, None).await? {
                 return Ok(());
             }
             self.forget_warm(&key);
             self.inner.swarm.leave(key);
             self.drop_owned(&key);
-            let open = lock(&self.inner.cores).map.remove(&key);
-            if let Some(entry) = open {
-                entry.session.close();
-            }
+            self.close_open_core(&key);
             let victim = self.open_key(key, true).await?;
             let dp = victim.core().storage().data_pointer();
             let len = victim.length();
             self.inner.store.purge(victim.discovery_key()).await?;
             victim.close();
+            drop(hold);
             self.purge_beacon(&key);
             if len > 0 {
                 self.gc_storage_ranges(&[(dp, 0, len)], false, false).await;
@@ -3043,6 +3248,14 @@ where
                 continue;
             }
             self.ensure_block_counter(&session).await;
+            let cores = lock(&self.inner.cores);
+            if !cores
+                .map
+                .get(&key)
+                .is_some_and(|e| Arc::ptr_eq(&e.session, &session))
+            {
+                continue;
+            }
             let blocks = self.local_blocks(&key);
             self.record_cached(key, session.length(), session.byte_length(), blocks);
             if blocks > 0 {
@@ -3118,15 +3331,16 @@ where
                 return (0, None);
             }
         }
-        if check_active && (self.combined_stream_state().1.contains(key) || self.is_warming(key)) {
+        if check_active
+            && (self.combined_stream_state().1.contains(key)
+                || self.is_warming(key)
+                || self.open_core(key).is_some_and(|s| Self::has_reader(&s)))
+        {
             return (0, None);
         }
         let is_slot = self.inner.slot_set.contains(key);
         if !is_slot {
-            let open = lock(&self.inner.cores).map.remove(key);
-            if let Some(entry) = open {
-                entry.session.close();
-            }
+            self.close_open_core(key);
             // Pre-check storage metadata so stale keys never create ghost cores on disk.
             let disc = self.blob_disc(key);
             let info_opts = InfoOptions {
@@ -3154,6 +3368,12 @@ where
             self.open_key(*key, true).await.ok().map(Arc::new)
         };
         let Some(core) = core else { return (0, None) };
+        if check_active && Self::has_reader(&core) {
+            if !is_slot {
+                core.close();
+            }
+            return (0, None);
+        }
         let dp = core.core().storage().data_pointer();
         let len = core.length();
         let result = self.clear_open_core(key, &core, is_slot).await;
@@ -3384,6 +3604,7 @@ where
             .filter(|key| !self.is_owned_blob(key) && !self.is_held(key))
             .filter(|key| Some(*key) != playing && !streaming.contains(key))
             .filter(|key| !self.is_warming(key))
+            .filter(|key| !self.open_core(key).is_some_and(|s| Self::has_reader(&s)))
             .map(|key| {
                 let (at, seq) = last_used.get(&key).copied().unwrap_or((0, 0));
                 (key, at, seq)
@@ -3632,10 +3853,7 @@ where
         }
         let is_slot = self.inner.slot_set.contains(&blobs);
         if !is_slot {
-            let open = lock(&self.inner.cores).map.remove(&blobs);
-            if let Some(open) = open {
-                open.session.close();
-            }
+            self.close_open_core(&blobs);
             let disc = self.blob_disc(&blobs);
             let info_opts = InfoOptions {
                 auth: false,
@@ -3725,6 +3943,13 @@ where
         if !crate::protocol::is_id(&meta.id) {
             return Err(BlobsError::InvalidId(meta.id.clone()));
         }
+        // Checked here, not when an op decodes: replicated apply must index the same ops as older
+        // nodes do.
+        let synthetic = match meta.extra.get("synthetic") {
+            None => false,
+            Some(Value::Bool(flag)) => *flag,
+            Some(_) => return Err(BlobsError::InvalidSynthetic),
+        };
         let private = meta.private_entry.unwrap_or(false) || meta.epoch.is_some_and(|e| e > 0);
         let mut video_key: Option<[u8; 32]> = None;
         let mut epoch = 0u64;
@@ -3819,6 +4044,12 @@ where
                 session.close();
                 self.inner.swarm.announce(key);
                 let mut announce = announce;
+                // Fixture media says so with an explicit flag, never through its title.
+                if synthetic {
+                    announce
+                        .extra
+                        .insert("synthetic".to_owned(), Value::Bool(true));
+                }
                 if video_key.is_some() {
                     announce.epoch = Some(epoch);
                     announce.wrapped_key = wrapped_key;
@@ -4333,6 +4564,7 @@ where
                     let blobs = parse_hex32(&new_op.blobs).unwrap_or_default();
                     self.drop_owned(&blobs);
                     self.inner.swarm.leave(blobs);
+                    let _hold = self.inner.swarm.hold_core(blobs).await;
                     let victim = self.open_key(blobs, true).await.ok();
                     if let Some(victim) = victim {
                         self.inner.store.purge(victim.discovery_key()).await?;
@@ -4532,6 +4764,11 @@ where
         self.resolve_http_blob(key, blob).await.map(|r| r.session)
     }
 
+    /// `streamProgress()`: per core, the furthest byte a live HTTP or media-session stream read.
+    pub fn stream_progress(&self) -> HashMap<[u8; 32], u64> {
+        self.combined_stream_state().0
+    }
+
     fn combined_stream_state(&self) -> (HashMap<[u8; 32], u64>, HashSet<[u8; 32]>) {
         let mut progress = HashMap::new();
         let mut streaming = HashSet::new();
@@ -4612,7 +4849,7 @@ where
             destroy_bags(&bags);
         }
         if let Some(media) = lock(&self.inner.media_streams).clone() {
-            media.abort_streams(None, None);
+            media.suspend_streams();
         }
         let mut slot = self.inner.server_stop.lock().await;
         if !matches!(*slot, Some(BlobServerState::Running { .. })) {
@@ -4624,6 +4861,9 @@ where
             window_bytes,
         }) = slot.take()
         {
+            // JS `suspend()`: a request whose key is still resolving gets 503, also when another
+            // owner keeps the server alive past `try_unwrap`.
+            server.set_suspended(true);
             // Drop `ServerStreams` first so `Arc::try_unwrap` closes the listener and all sockets.
             lock(&self.inner.streams).take();
             match Arc::try_unwrap(server) {
@@ -4636,6 +4876,9 @@ where
 
     /// Resumes a previously suspended blob HTTP server, rebinding its prior loopback address.
     pub async fn resume_server(&self) {
+        if let Some(media) = lock(&self.inner.media_streams).clone() {
+            media.resume_streams();
+        }
         let mut slot = self.inner.server_stop.lock().await;
         if !matches!(*slot, Some(BlobServerState::Suspended { .. })) {
             return;
@@ -4746,7 +4989,15 @@ where
             } else {
                 key
             };
+            // Serialize acquisition with the budget pass's final check and clear.
+            // After this gate drops the response's own session protects the core.
+            let _gate = self.hex_gate(serve_key).lock_owned().await;
             let session = self.open_key(serve_key, false).await.ok()?;
+            // Selection can yield long enough for an LRU pass to have removed the
+            // counter. Reattach while the response session now pins the core.
+            if self.open_core(&serve_key).is_none() {
+                self.blob_core(&serve_key).await.ok()?;
+            }
             return Some(Resolved { session });
         }
         // The HTTP session lingers for 30 s so a seeking player does not reopen the core per range.
@@ -4988,6 +5239,32 @@ fn watch_entry(entry: &Announce) -> crate::protocol::WatchEntry {
             byte_offset: entry.blob.byte_offset,
             byte_length: entry.blob.byte_length,
         }),
+        synthetic: entry.extra.get("synthetic") == Some(&serde_json::Value::Bool(true)),
+    }
+}
+
+#[cfg(test)]
+mod ranges_known_tests {
+    use super::ranges_known;
+
+    /// App `test/blob-ranges-known.test.js` ("a seeder whose ranges have not arrived is not
+    /// counted as known: 0 whole peers is no verdict yet").
+    #[test]
+    fn a_seeder_whose_ranges_have_not_arrived_is_not_known() {
+        assert!(
+            !ranges_known(0, 0, 1),
+            "a connected seeder whose ranges have not arrived is not known"
+        );
+        assert!(
+            !ranges_known(1, 0, 1),
+            "known ranges never report the seeder as 0 whole peers"
+        );
+        assert!(ranges_known(1, 1, 1), "the ranges arrived");
+        assert!(
+            !ranges_known(1, 1, 2),
+            "a found peer without the core channel is not known"
+        );
+        assert!(ranges_known(0, 0, 0), "no peer found and none connected");
     }
 }
 

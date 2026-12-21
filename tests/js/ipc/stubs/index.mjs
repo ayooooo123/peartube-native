@@ -12,6 +12,11 @@ export const idleStatus = () => ({
 
 const bucket = () => ({ peers: 0, rxBytes: 0, txBytes: 0, downBps: 0, upBps: 0 })
 
+// worker.js's `diagnostics` method; the parity scenario never calls it.
+export const diagnosticsReport = () => {
+  throw new Error('diagnosticsReport is not scripted')
+}
+
 export const followedSources = list =>
   list.filter(s => !s.writable && (!s.primary || s.alias)).map(({ key, kind, alias }) => ({ key, kind, alias }))
 

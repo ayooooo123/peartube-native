@@ -7,6 +7,9 @@ export async function resolvePeerStorage (candidate, fallback) {
 
 export function reclaimLowDiskReceiverStorage () {}
 
+// The storage gate writes no IPC lines.
+export function openReceiverStorage () {}
+
 export function receiverKeyPair (storage) {
   // A fixed key pair: the scenario never opens the receiver's node.
   return { publicKey: Buffer.alloc(32, 0x11), secretKey: Buffer.alloc(64, 0x11) }

@@ -1,23 +1,26 @@
 //! Thread-owned runtime and host-facing transport.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::Poll;
 use std::{
     fmt,
     sync::{Mutex, mpsc},
     thread::{self, JoinHandle},
+    time::Duration,
 };
 
 use bytes::Bytes;
 use serde_json::Value;
-use tokio::sync::{mpsc as tokio_mpsc, oneshot};
+use tokio::sync::{mpsc as tokio_mpsc, oneshot, watch};
 
-use crate::app::{App, SystemClock};
+use crate::app::{App, DiagnosticsReporter, NodeCloser, SystemClock};
 use crate::hrpc_server::{
     WorkerHrpcHandler, attach_hrpc, emit_worker_event_value, is_binary_rpc_header,
 };
 use crate::ipc::Framer;
 use crate::ipc_hrpc::HrpcClient;
-use crate::lifecycle;
+use crate::lifecycle::{self, Reply};
 use crate::media_session::MediaSessionManager;
 use crate::peer_commands::PeerCommands;
 use crate::suspend::{Lifecycle, Suspension};
@@ -75,13 +78,33 @@ fn raise_fd_limit() {
     }
 }
 
-enum Command {
-    Input(String),
+/// What the host hands the backend, in its order: line bytes, and the steps that must follow them.
+/// The suspension thread's steps come this way too, so a request the host sent before `suspend`
+/// reaches the loop before that suspend.
+enum Ingress {
     Bytes(Vec<u8>),
+    Lifecycle(Lifecycle),
+    Barrier(mpsc::SyncSender<()>),
+    Shutdown,
+}
+
+/// The suspension thread's forwarder: every step queues behind the lines already accepted.
+fn forward_lifecycle(ingress: tokio_mpsc::UnboundedSender<Ingress>) -> impl Fn(Lifecycle) + Send {
+    move |step| {
+        // The front door is gone only once the backend shut down; nothing is left to suspend.
+        if ingress.send(Ingress::Lifecycle(step)).is_err() {
+            eprintln!("backend: lifecycle step after shutdown");
+        }
+    }
+}
+
+enum Command {
+    Malformed,
     AppCall {
         method: String,
         params: Value,
-        reply: oneshot::Sender<Result<Value, String>>,
+        reply: Answer,
+        intent: Option<CastIntent>,
     },
     HostEvent(Value),
     /// The linger and the suspension thread's number for this suspend.
@@ -91,6 +114,177 @@ enum Command {
     /// Answered when the loop reaches it: every earlier command is done.
     Barrier(mpsc::SyncSender<()>),
     Shutdown,
+}
+
+/// LAN setup runs inside the app loop. Record replacements at ingress, where Stop can
+/// still arrive while that loop is waiting, and check before polling the controller call.
+#[derive(Default)]
+struct CastIngress {
+    revision: AtomicU64,
+}
+
+#[derive(Clone)]
+pub(crate) struct CastIntent {
+    ingress: Arc<CastIngress>,
+    mine: u64,
+}
+
+tokio::task_local! {
+    pub(crate) static CAST_INTENT: CastIntent;
+}
+
+pub(crate) fn cast_replaced() -> bool {
+    CAST_INTENT
+        .try_with(|intent| intent.ingress.revision.load(Ordering::Acquire) != intent.mine)
+        .unwrap_or(false)
+}
+
+fn app_call(latest: &Arc<CastIngress>, method: String, params: Value, reply: Answer) -> Command {
+    let intent = match method.as_str() {
+        "castPlay" | "castAttach" => Some(CastIntent {
+            ingress: latest.clone(),
+            mine: if method == "castPlay" {
+                latest.revision.fetch_add(1, Ordering::AcqRel) + 1
+            } else {
+                latest.revision.load(Ordering::Acquire)
+            },
+        }),
+        "castStop" | "castControl" if method == "castStop" || params["action"] == "stop" => {
+            latest.revision.fetch_add(1, Ordering::AcqRel);
+            None
+        }
+        _ => None,
+    };
+    Command::AppCall {
+        method,
+        params,
+        reply,
+        intent,
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn queued_cast_stop(control: bool) -> Option<(CastIntent, impl FnOnce())> {
+    let ingress = Arc::new(CastIngress::default());
+    let Command::AppCall {
+        intent: Some(intent),
+        ..
+    } = app_call(&ingress, "castPlay".into(), Value::Null, Answer::Line(None))
+    else {
+        return None;
+    };
+    Some((intent, move || {
+        let method = if control { "castControl" } else { "castStop" };
+        drop(app_call(
+            &ingress,
+            method.into(),
+            serde_json::json!({"action":"stop"}),
+            Answer::Line(None),
+        ));
+    }))
+}
+
+fn after_lan(intent: Option<CastIntent>, reply: Reply) -> Reply {
+    match (intent, reply) {
+        (Some(intent), Reply::Pending(call)) => {
+            Reply::Pending(Box::pin(CAST_INTENT.scope(intent, async move {
+                if cast_replaced() {
+                    return Err("A newer cast or stop replaced this one".into());
+                }
+                call.await
+            })))
+        }
+        (_, reply) => reply,
+    }
+}
+
+/// Who a reply goes to: a line's id, or an HRPC call's waiter.
+enum Answer {
+    Line(Option<Value>),
+    Call(oneshot::Sender<Result<Value, String>>),
+}
+
+impl Answer {
+    fn send(self, reply: Result<Value, String>, line: impl FnOnce(String)) {
+        match self {
+            Self::Line(id) => line(crate::ipc::response(id, reply)),
+            // The caller may have stopped waiting.
+            Self::Call(waiter) => drop(waiter.send(reply)),
+        }
+    }
+}
+
+/// The calls running beside a loop, each with who it answers.
+type Writes = tokio::task::JoinSet<(Answer, Result<Value, String>)>;
+
+/// How long a shutdown waits, once the app closed, for the calls still running beside the loop.
+/// The close ends each wait on the node; a call that waits on none (a pairing join looking for
+/// its inviter, a cast) answers "Node closed" after this.
+const CALLS_GRACE: Duration = Duration::from_secs(2);
+
+/// A call's reply now, or the call started beside the loop, which answers "Node closed" once
+/// `ended` is set and it has not ended. The loop sends a reply returned here as it sends one a
+/// call beside it ends with.
+///
+/// The loop polls a call once before it starts it beside the loop, as `worker.js` runs a call up
+/// to its first pending `await` before the next one: what it changes without waiting (a vault
+/// lock, a pairing session ended, a channel unfollowed) is changed before any call or lifecycle
+/// step sent after it, and a tokio lock it waits for is granted to it before a later call's. A
+/// call that ends without waiting is answered here, so two such calls answer in request order,
+/// as the app answers a `status` and a `search` sent in one write.
+async fn answer_or_start(
+    writes: &mut Writes,
+    ended: &watch::Sender<bool>,
+    to: Answer,
+    reply: Reply,
+) -> Option<(Answer, Result<Value, String>)> {
+    let mut call = match reply {
+        Reply::Ready(reply) => return Some((to, reply)),
+        Reply::Pending(call) => call,
+    };
+    if let Poll::Ready(reply) = std::future::poll_fn(|cx| Poll::Ready(call.as_mut().poll(cx))).await
+    {
+        return Some((to, reply));
+    }
+    let mut ended = ended.subscribe();
+    writes.spawn(async move {
+        tokio::select! {
+            biased;
+            reply = call => (to, reply),
+            _ = ended.wait_for(|ended| *ended) => (to, Err("Node closed".to_owned())),
+        }
+    });
+    None
+}
+
+/// Answers every call still running beside the loop once the app closed: each answers as it
+/// ends, and those still running after [`CALLS_GRACE`] answer "Node closed".
+async fn end_calls(writes: &mut Writes, ended: &watch::Sender<bool>, line: impl Fn(String) + Copy) {
+    let grace = tokio::time::sleep(CALLS_GRACE);
+    tokio::pin!(grace);
+    let mut late = false;
+    loop {
+        tokio::select! {
+            done = writes.join_next() => match done {
+                Some(Ok((to, res))) => to.send(res, line),
+                Some(Err(_)) => {}
+                None => break,
+            },
+            () = &mut grace, if !late => {
+                late = true;
+                ended.send_modify(|ended| *ended = true);
+            }
+        }
+    }
+}
+
+/// Whether a call asked for an `update` as it ended (see [`App::changed`]).
+fn changed(change_rx: &mut tokio_mpsc::UnboundedReceiver<()>) -> bool {
+    let mut changed = false;
+    while change_rx.try_recv().is_ok() {
+        changed = true;
+    }
+    changed
 }
 
 /// Everything the worker drives: the node factory, the clock it schedules on, LAN discovery, the
@@ -105,7 +299,7 @@ pub struct Adapters<F, C, L, A, K> {
 }
 
 pub struct Backend {
-    commands: tokio_mpsc::UnboundedSender<Command>,
+    ingress: tokio_mpsc::UnboundedSender<Ingress>,
     bytes_ingress: Option<Arc<Mutex<BytesIngress>>>,
     suspension: Suspension,
     thread: Mutex<Option<JoinHandle<()>>>,
@@ -222,18 +416,12 @@ impl Backend {
             .and_then(Value::as_bool)
             .unwrap_or(false);
         let (commands, mut incoming) = tokio_mpsc::unbounded_channel();
-        let suspension = Suspension::spawn({
-            let commands = commands.clone();
-            move |step| {
-                let _ = commands.send(match step {
-                    Lifecycle::Suspend(linger, generation) => Command::Suspend(linger, generation),
-                    Lifecycle::Resume(error) => Command::Resume(error),
-                });
-            }
-        })
-        .map_err(|e| BackendError(e.to_string()))?;
+        let (ingress, ingress_rx) = tokio_mpsc::unbounded_channel();
+        let suspension = Suspension::spawn(forward_lifecycle(ingress.clone()))
+            .map_err(|e| BackendError(e.to_string()))?;
         let parker = suspension.parker();
-        let loop_commands = commands.clone();
+        let loop_commands = commands;
+        let ndjson_ingress = ingress.clone();
         let (ready_tx, ready_rx) =
             mpsc::sync_channel::<Result<Arc<Mutex<BytesIngress>>, String>>(1);
         let (done_tx, done_rx) = mpsc::sync_channel(1);
@@ -270,16 +458,32 @@ impl Backend {
                             write_bytes_sink(&writer_sink, bytes.to_vec());
                         }
                     });
+                    let mut app =
+                        App::new(factory, clock.clone(), lan, api, cast, events, changes, parker);
+                    app.set_stream_server(stream_server);
+                    let answer_sink = Arc::clone(&sink);
+                    let latest = Arc::new(CastIngress::default());
+                    tokio::spawn(frontdoor(
+                        ingress_rx,
+                        latest.clone(),
+                        loop_commands.clone(),
+                        app.diagnostics_reporter(),
+                        app.node_closer(),
+                        move |line: String| write_bytes_sink(&answer_sink, line.into_bytes()),
+                    ));
                     let call_tx = loop_commands.clone();
+                    let reporter = app.diagnostics_reporter();
                     let app_call = Arc::new(move |method: String, params: Value| {
                         let tx = call_tx.clone();
+                        let latest = latest.clone();
+                        let reporter = reporter.clone();
                         Box::pin(async move {
+                            // Never queued behind the loop: it answers while a call hangs there.
+                            if method == "diagnostics" {
+                                return Ok(reporter.report().await);
+                            }
                             let (reply_tx, reply_rx) = oneshot::channel();
-                            tx.send(Command::AppCall {
-                                method,
-                                params,
-                                reply: reply_tx,
-                            })
+                            tx.send(app_call(&latest, method, params, Answer::Call(reply_tx)))
                             .map_err(|_| "backend is shut down".to_owned())?;
                             reply_rx
                                 .await
@@ -303,51 +507,39 @@ impl Backend {
                         hrpc_client,
                         emit: Arc::clone(&emit),
                         sink: Arc::clone(&sink),
-                        commands: loop_commands.clone(),
+                        ingress: ndjson_ingress,
                     }));
                     let _ = ready_tx.send(Ok(Arc::clone(&ingress)));
 
-                    let mut app =
-                        App::new(factory, clock.clone(), lan, api, cast, events, changes, parker);
-                    app.set_stream_server(stream_server);
-                    let mut framing = Framer::new();
-                    let mut lines: Vec<String> = Vec::new();
-
+                    let mut writes = Writes::new();
+                    let (ended, _) = watch::channel(false);
+                    let mut barriers = Vec::new();
+                    let line_out = |line: String| write_bytes_sink(&sink, line.into_bytes());
                     loop {
                         while let Some(timer) = app.take_due() {
                             app.timer(timer).await;
                         }
                         drain_bytes_events(&mut event_rx, &emit, &sink);
+                        // Release fake-clock callers only after the writes have answered and
+                        // their events have drained. Keep serving lifecycle commands meanwhile.
+                        if writes.is_empty() {
+                            barriers.clear();
+                        }
                         let deadline = app.next_deadline();
                         tokio::select! {
                             command = incoming.recv() => match command {
                                 None => break,
-                                Some(Command::Input(text)) => {
-                                    handle_ndjson_bytes(
-                                        text.as_bytes(),
-                                        &mut framing,
-                                        &mut app,
-                                        &mut event_rx,
-                                        &mut lines,
-                                        &emit,
-                                        &sink,
-                                    ).await;
-                                }
-                                Some(Command::Bytes(bytes)) => {
-                                    handle_ndjson_bytes(
-                                        &bytes,
-                                        &mut framing,
-                                        &mut app,
-                                        &mut event_rx,
-                                        &mut lines,
-                                        &emit,
-                                        &sink,
-                                    ).await;
-                                }
-                                Some(Command::AppCall { method, params, reply }) => {
-                                    let res = lifecycle::call(&mut app, &method, params).await;
-                                    drain_bytes_events(&mut event_rx, &emit, &sink);
-                                    let _ = reply.send(res);
+                                Some(Command::Malformed) => app.fatal("Malformed message from app"),
+                                Some(Command::AppCall { method, params, reply, intent }) => {
+                                    let res = lifecycle::begin(&mut app, &method, params).await;
+                                    if let Some((to, res)) = answer_or_start(&mut writes, &ended, reply, after_lan(intent, res)).await {
+                                        // A call asks for its `update` before its reply.
+                                        if changed(&mut change_rx) {
+                                            app.changed();
+                                        }
+                                        drain_bytes_events(&mut event_rx, &emit, &sink);
+                                        to.send(res, line_out);
+                                    }
                                 }
                                 Some(Command::HostEvent(value)) => {
                                     app.host_event(value).await;
@@ -356,9 +548,7 @@ impl Backend {
                                     app.suspend(linger, generation).await
                                 }
                                 Some(Command::Resume(error)) => app.resume(error).await,
-                                Some(Command::Barrier(reached)) => {
-                                    let _ = reached.send(());
-                                }
+                                Some(Command::Barrier(reached)) => barriers.push(reached),
                                 Some(Command::Shutdown) => {
                                     media.abort_all(None, None);
                                     peer.set_api(None);
@@ -367,9 +557,17 @@ impl Backend {
                                     *emit.lock().unwrap_or_else(|e| e.into_inner()) =
                                         BytesEmitMode::Closed;
                                     app.shutdown().await;
+                                    end_calls(&mut writes, &ended, line_out).await;
                                     break;
                                 }
                             },
+                            Some(Ok((to, res))) = writes.join_next(), if !writes.is_empty() => {
+                                if changed(&mut change_rx) {
+                                    app.changed();
+                                }
+                                drain_bytes_events(&mut event_rx, &emit, &sink);
+                                to.send(res, line_out);
+                            }
                             () = clock.wait_until(deadline.unwrap_or(u64::MAX)), if deadline.is_some() => {},
                             Some(()) = change_rx.recv() => app.changed(),
                             Some(event) = event_rx.recv() => {
@@ -388,13 +586,13 @@ impl Backend {
                 });
             })
             .map_err(|e| BackendError(e.to_string()))?;
-        let ingress = ready_rx
+        let bytes_ingress = ready_rx
             .recv()
             .map_err(|e| BackendError(e.to_string()))?
             .map_err(BackendError)?;
         Ok(Self {
-            commands,
-            bytes_ingress: Some(ingress),
+            ingress,
+            bytes_ingress: Some(bytes_ingress),
             suspension,
             thread: Mutex::new(Some(thread)),
             done: Mutex::new(Some(done_rx)),
@@ -419,16 +617,9 @@ impl Backend {
             .and_then(Value::as_bool)
             .unwrap_or(true);
         let (commands, mut incoming) = tokio_mpsc::unbounded_channel();
-        let suspension = Suspension::spawn({
-            let commands = commands.clone();
-            move |step| {
-                let _ = commands.send(match step {
-                    Lifecycle::Suspend(linger, generation) => Command::Suspend(linger, generation),
-                    Lifecycle::Resume(error) => Command::Resume(error),
-                });
-            }
-        })
-        .map_err(|e| BackendError(e.to_string()))?;
+        let (ingress, ingress_rx) = tokio_mpsc::unbounded_channel();
+        let suspension = Suspension::spawn(forward_lifecycle(ingress.clone()))
+            .map_err(|e| BackendError(e.to_string()))?;
         let parker = suspension.parker();
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let (done_tx, done_rx) = mpsc::sync_channel(1);
@@ -450,51 +641,48 @@ impl Backend {
                 runtime.block_on(async move {
                     let (changes, mut change_rx) = tokio_mpsc::unbounded_channel();
                     let (events, mut event_rx) = tokio_mpsc::unbounded_channel();
-                    let sink = Mutex::new(on_line);
-                    let write = |line: String| {
-                        let sink = sink.lock().unwrap_or_else(|error| error.into_inner());
-                        sink(line);
-                    };
+                    let sink = Arc::new(Mutex::new(on_line));
                     let mut app =
                         App::new(factory, clock.clone(), lan, api, cast, events, changes, parker);
                     app.set_stream_server(stream_server);
-                    let mut framing = Framer::new();
-                    let mut lines: Vec<String> = Vec::new();
+                    let answer_sink = Arc::clone(&sink);
+                    tokio::spawn(frontdoor(
+                        ingress_rx,
+                        Arc::new(CastIngress::default()),
+                        commands,
+                        app.diagnostics_reporter(),
+                        app.node_closer(),
+                        move |line: String| write(&answer_sink, line),
+                    ));
+                    let write = |line: String| write(&sink, line);
+                    let mut writes = Writes::new();
+                    let (ended, _) = watch::channel(false);
+                    let mut barriers = Vec::new();
                     loop {
                         while let Some(timer) = app.take_due() {
                             app.timer(timer).await;
                         }
                         write_events(&mut event_rx, &write);
+                        // Release fake-clock callers only after the writes have answered and
+                        // their events have drained. Keep serving lifecycle commands meanwhile.
+                        if writes.is_empty() {
+                            barriers.clear();
+                        }
                         let deadline = app.next_deadline();
                         tokio::select! {
                             command = incoming.recv() => match command {
                                 None => break,
-                                Some(Command::Input(text)) => {
-                                    lines.clear();
-                                    framing.push(text.as_bytes(), |line| lines.push(line.to_owned()));
-                                    for line in lines.drain(..) {
-                                        let response = lifecycle::input(&mut app, &line).await;
-                                        write_events(&mut event_rx, &write);
-                                        if let Some(response) = response {
-                                            write(response);
+                                Some(Command::Malformed) => app.fatal("Malformed message from app"),
+                                Some(Command::AppCall { method, params, reply, intent }) => {
+                                    let res = lifecycle::begin(&mut app, &method, params).await;
+                                    if let Some((to, res)) = answer_or_start(&mut writes, &ended, reply, after_lan(intent, res)).await {
+                                        // A call asks for its `update` before its reply.
+                                        if changed(&mut change_rx) {
+                                            app.changed();
                                         }
-                                    }
-                                }
-                                Some(Command::Bytes(bytes)) => {
-                                    lines.clear();
-                                    framing.push(&bytes, |line| lines.push(line.to_owned()));
-                                    for line in lines.drain(..) {
-                                        let response = lifecycle::input(&mut app, &line).await;
                                         write_events(&mut event_rx, &write);
-                                        if let Some(response) = response {
-                                            write(response);
-                                        }
+                                        to.send(res, write);
                                     }
-                                }
-                                Some(Command::AppCall { method, params, reply }) => {
-                                    let res = lifecycle::call(&mut app, &method, params).await;
-                                    write_events(&mut event_rx, &write);
-                                    let _ = reply.send(res);
                                 }
                                 Some(Command::HostEvent(value)) => {
                                     app.host_event(value).await;
@@ -503,14 +691,20 @@ impl Backend {
                                     app.suspend(linger, generation).await
                                 }
                                 Some(Command::Resume(error)) => app.resume(error).await,
-                                Some(Command::Barrier(reached)) => {
-                                    let _ = reached.send(());
-                                }
+                                Some(Command::Barrier(reached)) => barriers.push(reached),
                                 Some(Command::Shutdown) => {
                                     app.shutdown().await;
+                                    end_calls(&mut writes, &ended, write).await;
                                     break;
                                 }
                             },
+                            Some(Ok((to, res))) = writes.join_next(), if !writes.is_empty() => {
+                                if changed(&mut change_rx) {
+                                    app.changed();
+                                }
+                                write_events(&mut event_rx, &write);
+                                to.send(res, write);
+                            }
                             () = clock.wait_until(deadline.unwrap_or(u64::MAX)), if deadline.is_some() => {},
                             Some(()) = change_rx.recv() => app.changed(),
                             Some(event) = event_rx.recv() => {
@@ -528,7 +722,7 @@ impl Backend {
             .map_err(|e| BackendError(e.to_string()))?
             .map_err(BackendError)?;
         Ok(Self {
-            commands,
+            ingress,
             bytes_ingress: None,
             suspension,
             thread: Mutex::new(Some(thread)),
@@ -541,19 +735,14 @@ impl Backend {
         if !line.ends_with('\n') {
             line.push('\n');
         }
-        if let Some(ingress) = &self.bytes_ingress {
-            return push_bytes_ingress(ingress, line.into_bytes());
-        }
-        self.commands
-            .send(Command::Input(line))
-            .map_err(|_| BackendError("backend is shut down".into()))
+        self.send_bytes(line.into_bytes())
     }
     pub fn send_bytes(&self, bytes: Vec<u8>) -> Result<(), BackendError> {
         if let Some(ingress) = &self.bytes_ingress {
             return push_bytes_ingress(ingress, bytes);
         }
-        self.commands
-            .send(Command::Bytes(bytes))
+        self.ingress
+            .send(Ingress::Bytes(bytes))
             .map_err(|_| BackendError("backend is shut down".into()))
     }
     pub fn suspend(&self, linger_ms: u64) {
@@ -564,30 +753,36 @@ impl Backend {
     pub fn resume(&self) {
         self.suspension.resume();
     }
-    /// Blocks until the loop ran every line, `suspend` and `resume` sent so far. Hosts do not
+    /// Blocks until the loop ran every line, `suspend` and `resume` and all writes answered.
+    /// A write waiting for a grant can therefore hold the caller indefinitely. Hosts do not
     /// need it. A test that steps a fake clock calls it before the clock moves: the suspension
     /// thread hands a lifecycle step to the loop on its own time, and a clock step that ran
     /// first would pass the linger timer by. Never call it from the line sink: the loop answers.
     #[doc(hidden)]
     pub fn caught_up(&self) {
         self.suspension.settle();
-        let (reached, applied) = mpsc::sync_channel(1);
-        if self.commands.send(Command::Barrier(reached)).is_ok() {
+        // The loop drops the sender when caught up, or on shutdown.
+        let (reached, applied) = mpsc::sync_channel(0);
+        if self.ingress.send(Ingress::Barrier(reached)).is_ok() {
             let _ = applied.recv();
         }
     }
     /// Resumes a suspended store first (as `close()` does), so a loop blocked in a store access
-    /// reaches the shutdown. Bounded by [`crate::app::SHUTDOWN_TIMEOUT`] so shutdown never hangs.
-    pub fn shutdown(&self) {
+    /// reaches the shutdown. Bounded by [`crate::app::SHUTDOWN_TIMEOUT`] so shutdown never hangs:
+    /// returns whether the backend thread ended within it.
+    pub fn shutdown(&self) -> bool {
         let deadline = std::time::Instant::now() + crate::app::SHUTDOWN_TIMEOUT;
         self.suspension
             .release_with_timeout(crate::app::SHUTDOWN_TIMEOUT);
-        let _ = self.commands.send(Command::Shutdown);
+        if self.ingress.send(Ingress::Shutdown).is_err() {
+            eprintln!("backend: the ingress task ended before shutdown");
+        }
         if let Some(handle) = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             let done = self.done.lock().unwrap_or_else(|e| e.into_inner()).take();
-            crate::app::join_with_timeout(handle, done, remaining, "backend");
+            return crate::app::join_with_timeout(handle, done, remaining, "backend");
         }
+        true
     }
 }
 
@@ -631,6 +826,82 @@ fn adapters<L>(
     }
 }
 
+/// Frames the host's lines ahead of the app loop. `worker.js` answers `diagnostics` outside
+/// `serial`, so that request is answered here at once, even while the loop is inside a call;
+/// every other line, and the steps sent after them, reach the loop in order. A shutdown also
+/// starts the node's close here, so a write that waits for a grant ends and the teardown, which
+/// waits for it, finishes.
+async fn frontdoor<N, A>(
+    mut ingress: tokio_mpsc::UnboundedReceiver<Ingress>,
+    latest: Arc<CastIngress>,
+    to_loop: tokio_mpsc::UnboundedSender<Command>,
+    reporter: DiagnosticsReporter<N, A>,
+    closer: NodeCloser<N, A>,
+    answer: impl Fn(String) + Clone + Send + Sync + 'static,
+) where
+    N: crate::node::Node + 'static,
+    A: crate::node::api::ApiServer<N> + 'static,
+{
+    let mut framing = Framer::new();
+    let mut lines = Vec::new();
+    while let Some(step) = ingress.recv().await {
+        let bytes = match step {
+            Ingress::Bytes(bytes) => bytes,
+            Ingress::Lifecycle(step) => {
+                let command = match step {
+                    Lifecycle::Suspend(linger, generation) => Command::Suspend(linger, generation),
+                    Lifecycle::Resume(error) => Command::Resume(error),
+                };
+                if to_loop.send(command).is_err() {
+                    return;
+                }
+                continue;
+            }
+            // The loop has ended once its receiver is gone; there is nothing left to forward.
+            Ingress::Barrier(reached) => {
+                if to_loop.send(Command::Barrier(reached)).is_err() {
+                    return;
+                }
+                continue;
+            }
+            Ingress::Shutdown => {
+                closer.begin();
+                if to_loop.send(Command::Shutdown).is_err() {
+                    return;
+                }
+                continue;
+            }
+        };
+        framing.push(&bytes, |line| lines.push(line.to_owned()));
+        for line in lines.drain(..) {
+            use crate::ipc::Incoming;
+            let command = match crate::ipc::decode(&line) {
+                Incoming::Malformed => Command::Malformed,
+                Incoming::Event(event) => Command::HostEvent(event),
+                Incoming::Request { id, method, params } => {
+                    if method == "diagnostics" {
+                        let reporter = reporter.clone();
+                        let answer = answer.clone();
+                        tokio::spawn(async move {
+                            answer(crate::ipc::response(id, Ok(reporter.report().await)));
+                        });
+                        continue;
+                    }
+                    app_call(
+                        &latest,
+                        lifecycle::method_name(&method),
+                        params,
+                        Answer::Line(id),
+                    )
+                }
+            };
+            if to_loop.send(command).is_err() {
+                return;
+            }
+        }
+    }
+}
+
 /// Writes every event the app has queued, in the order it emitted them.
 fn write_events(
     events: &mut tokio_mpsc::UnboundedReceiver<crate::app::AppEvent>,
@@ -657,13 +928,13 @@ enum BytesIngress {
         hrpc_client: HrpcClient,
         emit: Arc<Mutex<BytesEmitMode>>,
         sink: BytesSink,
-        commands: tokio_mpsc::UnboundedSender<Command>,
+        ingress: tokio_mpsc::UnboundedSender<Ingress>,
     },
     Hrpc {
         in_tx: tokio_mpsc::UnboundedSender<Bytes>,
     },
     Ndjson {
-        commands: tokio_mpsc::UnboundedSender<Command>,
+        ingress: tokio_mpsc::UnboundedSender<Ingress>,
     },
     Closed,
 }
@@ -681,8 +952,8 @@ fn push_bytes_ingress(ingress: &Mutex<BytesIngress>, chunk: Vec<u8>) -> Result<(
         BytesIngress::Hrpc { in_tx } => in_tx
             .send(Bytes::from(chunk))
             .map_err(|_| BackendError("backend is shut down".into())),
-        BytesIngress::Ndjson { commands } => commands
-            .send(Command::Bytes(chunk))
+        BytesIngress::Ndjson { ingress } => ingress
+            .send(Ingress::Bytes(chunk))
             .map_err(|_| BackendError("backend is shut down".into())),
         BytesIngress::Closed => Err(BackendError("backend is shut down".into())),
         BytesIngress::Undecided { pending, .. } => {
@@ -697,7 +968,7 @@ fn push_bytes_ingress(ingress: &Mutex<BytesIngress>, chunk: Vec<u8>) -> Result<(
                 hrpc_client,
                 emit,
                 sink,
-                commands,
+                ingress,
             } = prev
             else {
                 unreachable!();
@@ -745,10 +1016,10 @@ fn push_bytes_ingress(ingress: &Mutex<BytesIngress>, chunk: Vec<u8>) -> Result<(
                 }
                 drop(hrpc_in_tx);
                 drop(hrpc_client);
-                let res = commands
-                    .send(Command::Bytes(initial))
+                let res = ingress
+                    .send(Ingress::Bytes(initial))
                     .map_err(|_| BackendError("backend is shut down".into()));
-                *guard = BytesIngress::Ndjson { commands };
+                *guard = BytesIngress::Ndjson { ingress };
                 res
             }
         }
@@ -787,33 +1058,6 @@ fn drain_bytes_events(
     while let Ok(event) = events.try_recv() {
         if let Ok(val) = serde_json::to_value(&event) {
             emit_bytes_event(emit, sink, val);
-        }
-    }
-}
-
-async fn handle_ndjson_bytes<N, F, C, L, A, K>(
-    chunk: &[u8],
-    framing: &mut Framer,
-    app: &mut App<N, F, C, L, A, K>,
-    event_rx: &mut tokio_mpsc::UnboundedReceiver<crate::app::AppEvent>,
-    lines: &mut Vec<String>,
-    emit: &Mutex<BytesEmitMode>,
-    sink: &BytesSink,
-) where
-    N: crate::node::Node + 'static,
-    F: crate::node::api::NodeFactory<Node = N> + 'static,
-    C: crate::node::api::Clock + 'static,
-    L: crate::node::api::LanFactory<N> + 'static,
-    A: crate::node::api::ApiServer<N> + 'static,
-    K: crate::node::api::CastFactory<N> + 'static,
-{
-    lines.clear();
-    framing.push(chunk, |line| lines.push(line.to_owned()));
-    for line in lines.drain(..) {
-        let response = lifecycle::input(app, &line).await;
-        drain_bytes_events(event_rx, emit, sink);
-        if let Some(response) = response {
-            write_bytes_sink(sink, response.into_bytes());
         }
     }
 }
@@ -1192,12 +1436,18 @@ impl<N: crate::node::Node> crate::node::api::CastFactory<N> for Unconfigured {
     ) -> Result<Arc<dyn crate::node::api::Cast>, String> {
         Err("Cast adapters are not configured".into())
     }
-    async fn peer_storage(&self, candidate: Option<&str>, fallback: &str) -> String {
-        candidate.unwrap_or(fallback).to_owned()
+    async fn peer_storage(
+        &self,
+        candidate: Option<&str>,
+        fallback: &str,
+    ) -> Result<String, String> {
+        Ok(candidate.unwrap_or(fallback).to_owned())
     }
-    fn reclaim(&self, _storage: &str) {}
-    fn receiver_key_pair(&self, _storage: &str) -> Option<Value> {
-        None
+    fn open_storage(&self, _storage: &str) -> Result<(), String> {
+        Ok(())
+    }
+    fn receiver_key_pair(&self, _storage: &str) -> Result<Option<Value>, String> {
+        Ok(None)
     }
 }
 
@@ -1212,12 +1462,91 @@ mod tests {
     use serde_json::{Value, json};
     use tokio::sync::{Notify, mpsc as tokio_mpsc};
 
-    use super::{Adapters, Backend, BackendError, MissingNode, Unconfigured};
+    use super::{
+        Adapters, Answer, Backend, BackendError, MissingNode, Unconfigured, Writes, answer_or_start,
+    };
     use crate::app::SystemClock;
     use crate::ipc_hrpc::HrpcClient;
     use crate::ipc_schema::peartube_ipc::{ArtGetReq, ControlReq, MediaCloseReq};
     use crate::media_session::MediaSessionManager;
     use crate::peer_commands::PeerCommands;
+
+    /// A call the loop starts has run up to its first wait before the loop goes on, as
+    /// `worker.js` runs each call up to its first pending `await` before the next. Started on a
+    /// worker and left there, a `vaultLock` sent just before a `start` could lock the vault after
+    /// that start read it unlocked and carried its key into the node it reopened.
+    #[test]
+    fn a_started_call_runs_up_to_its_first_wait_before_the_loop_goes_on() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let mut writes = Writes::new();
+            let (ended, _) = tokio::sync::watch::channel(false);
+            let locked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let (release, released) = tokio::sync::oneshot::channel::<()>();
+            let call: crate::lifecycle::Pending = Box::pin({
+                let locked = locked.clone();
+                async move {
+                    locked.store(true, std::sync::atomic::Ordering::Release);
+                    released.await.ok();
+                    Ok::<Value, String>(Value::Bool(true))
+                }
+            });
+            let (answer, answered) = tokio::sync::oneshot::channel();
+            let started = answer_or_start(
+                &mut writes,
+                &ended,
+                Answer::Call(answer),
+                crate::lifecycle::Reply::Pending(call),
+            )
+            .await;
+            assert!(started.is_none(), "a call that waits answers as it ends");
+            assert!(
+                locked.load(std::sync::atomic::Ordering::Acquire),
+                "the loop went on before the call ran up to its first wait"
+            );
+            release.send(()).ok();
+            let (to, reply) = tokio::time::timeout(Duration::from_secs(5), writes.join_next())
+                .await
+                .expect("the call ends")
+                .expect("one call")
+                .expect("the call does not panic");
+            to.send(reply, |_| {});
+            assert_eq!(answered.await.expect("an answer"), Ok(Value::Bool(true)));
+        });
+    }
+
+    /// A call that ends without waiting answers before the loop reads the next line, so two
+    /// such calls sent in one write answer in request order, as `worker.js` answers a `status`
+    /// and a `search` (`worker_matches_worker_js_line_for_line`). Left to end on a worker, the
+    /// later one could answer first.
+    #[test]
+    fn a_call_that_ends_without_waiting_answers_before_the_next_line() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let mut writes = Writes::new();
+            let (ended, _) = tokio::sync::watch::channel(false);
+            let call: crate::lifecycle::Pending =
+                Box::pin(async { Ok::<Value, String>(Value::Bool(true)) });
+            let (answer, answered) = tokio::sync::oneshot::channel();
+            let (to, reply) = answer_or_start(
+                &mut writes,
+                &ended,
+                Answer::Call(answer),
+                crate::lifecycle::Reply::Pending(call),
+            )
+            .await
+            .expect("the call answers before the loop goes on");
+            assert!(writes.is_empty());
+            to.send(reply, |_| {});
+            assert_eq!(answered.await.expect("an answer"), Ok(Value::Bool(true)));
+        });
+    }
 
     struct BlockingFactory {
         entered: Arc<Notify>,
@@ -1341,9 +1670,582 @@ mod tests {
             t0.elapsed()
         );
 
+        // app #900: worker.js answers `diagnostics` outside `serial`, so Settings > Share
+        // diagnostics works while a start hangs.
+        let diagnostics = tokio::time::timeout(
+            UNSTUCK,
+            client.control_call(&ControlReq {
+                method: "diagnostics".into(),
+                params_json: "{}".into(),
+            }),
+        )
+        .await;
+        assert!(
+            diagnostics.is_ok(),
+            "diagnostics waited behind the blocked start"
+        );
+        let report: Value = serde_json::from_str(
+            &diagnostics
+                .expect("answered")
+                .expect("diagnostics ok")
+                .result_json,
+        )
+        .expect("report json");
+        assert_eq!(report["format"], 1);
+        assert_eq!(report["channel"], Value::Null);
+
         release.notify_one();
         let _ = tokio::time::timeout(Duration::from_secs(2), blocked_start).await;
         forward.abort();
         backend.shutdown();
+    }
+
+    /// app #900 over the line protocol: a `diagnostics` request is answered while `start` holds
+    /// the loop, with the report shape Android reads.
+    #[tokio::test]
+    async fn ndjson_diagnostics_answers_while_start_holds_the_loop() {
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let adapters = Adapters {
+            factory: Arc::new(BlockingFactory {
+                entered: Arc::clone(&entered),
+                release: Arc::clone(&release),
+            }),
+            clock: Arc::new(SystemClock),
+            lan: Arc::new(Unconfigured),
+            api: None::<Arc<Unconfigured>>,
+            cast: None::<Arc<Unconfigured>>,
+        };
+        let (lines_tx, mut lines_rx) = tokio_mpsc::unbounded_channel::<String>();
+        let backend = Backend::spawn_with(json!({}), adapters, move |line| {
+            let _ = lines_tx.send(line);
+        })
+        .expect("spawn line backend");
+
+        backend
+            .send(r#"{"id":1,"method":"start","params":{}}"#)
+            .expect("send start");
+        tokio::time::timeout(UNSTUCK, entered.notified())
+            .await
+            .expect("App loop entered blocking start");
+        backend
+            .send(r#"{"id":2,"method":"diagnostics"}"#)
+            .expect("send diagnostics");
+        let reply = tokio::time::timeout(UNSTUCK, async {
+            while let Some(line) = lines_rx.recv().await {
+                let message: Value = serde_json::from_str(&line).expect("line json");
+                if message["id"] == 2 {
+                    return Some(message);
+                }
+            }
+            None
+        })
+        .await;
+        assert!(
+            matches!(reply, Ok(Some(_))),
+            "diagnostics waited behind the blocked start"
+        );
+        let report = reply.expect("answered").expect("a reply")["result"].take();
+        assert_eq!(report["format"], 1);
+        assert_eq!(report["engine"]["runtime"]["name"], "rust");
+        assert_eq!(report["nodeOwner"], Value::Null);
+        assert_eq!(report["suspended"], false);
+        assert_eq!(report["channel"], Value::Null);
+        assert_eq!(report["jobs"], json!([]));
+        assert!(report["log"].is_array());
+
+        release.notify_one();
+        backend.shutdown();
+    }
+
+    /// A line backend on a real node and loopback API, with a passphrase vault set up and locked.
+    struct LockedVault {
+        backend: Backend,
+        lines: std::sync::mpsc::Receiver<String>,
+        api_url: String,
+        dir: tempfile::TempDir,
+    }
+
+    impl LockedVault {
+        const PASSPHRASE: &str = "backend-pass";
+
+        fn start() -> Self {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let adapters = Adapters {
+                factory: Arc::new(crate::node::factory::Factory),
+                clock: Arc::new(SystemClock),
+                lan: Arc::new(Unconfigured),
+                api: Some(Arc::new(crate::adapters::LoopbackApi::new(0))),
+                cast: None::<Arc<Unconfigured>>,
+            };
+            let (lines_tx, lines) = std::sync::mpsc::channel::<String>();
+            let backend = Backend::spawn_with(json!({}), adapters, move |line| {
+                // The test stops reading once it has its answers; later lines have nowhere to go.
+                drop(lines_tx.send(line));
+            })
+            .expect("spawn line backend");
+            let mut vault = Self {
+                backend,
+                lines,
+                api_url: String::new(),
+                dir,
+            };
+            let start = json!({
+                "id": 1,
+                "method": "start",
+                "params": {
+                    "storageDir": vault.dir.path(),
+                    "settings": { "lanDiscovery": false, "bootstrap": ["127.0.0.1:9"] },
+                },
+            });
+            let started = vault.call(&start);
+            assert!(started["error"].is_null(), "start failed: {started}");
+            vault.api_url = started["result"]["apiUrl"]
+                .as_str()
+                .expect("the start reports the loopback API")
+                .to_owned();
+            let set_up = vault.call(&json!({
+                "id": 2,
+                "method": "vaultSetup",
+                "params": {
+                    "slotKind": "passphrase",
+                    "slotLabel": "Test",
+                    "passphrase": Self::PASSPHRASE,
+                    "iterations": 10_000,
+                },
+            }));
+            assert!(set_up["error"].is_null(), "vault setup failed: {set_up}");
+            assert_eq!(
+                vault.call(&json!({ "id": 3, "method": "vaultLock" }))["result"]["locked"],
+                true
+            );
+            vault
+        }
+
+        fn reply(&self, id: u64) -> Value {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            loop {
+                let wait = deadline.saturating_duration_since(Instant::now());
+                let line = self.lines.recv_timeout(wait).expect("a reply in time");
+                let message: Value = serde_json::from_str(&line).expect("line json");
+                if message["id"] == id {
+                    return message;
+                }
+            }
+        }
+
+        fn call(&self, request: &Value) -> Value {
+            self.backend
+                .send(&request.to_string())
+                .expect("send request");
+            self.reply(request["id"].as_u64().expect("request id"))
+        }
+
+        fn locked(&self, id: u64) -> Value {
+            self.call(&json!({ "id": id, "method": "vaultStatus" }))["result"]["locked"].clone()
+        }
+
+        fn unlock_request(id: u64) -> Value {
+            json!({
+                "id": id,
+                "method": "vaultUnlock",
+                "params": { "passphrase": Self::PASSPHRASE },
+            })
+        }
+
+        /// `POST /v1/vault/unlock` on the loopback API: the status line and the body.
+        fn http_unlock(&self) -> (String, String) {
+            use std::io::{Read, Write};
+            let addr = self
+                .api_url
+                .strip_prefix("http://")
+                .expect("a plain loopback URL");
+            let body = json!({ "passphrase": Self::PASSPHRASE }).to_string();
+            let mut stream = std::net::TcpStream::connect(addr).expect("connect to the API");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(30)))
+                .expect("read timeout");
+            write!(
+                stream,
+                "POST /v1/vault/unlock HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .expect("send the request");
+            let mut response = String::new();
+            stream
+                .read_to_string(&mut response)
+                .expect("read the response");
+            let (head, body) = response.split_once("\r\n\r\n").expect("an HTTP response");
+            let status = head.lines().next().unwrap_or_default().to_owned();
+            (status, body.to_owned())
+        }
+    }
+
+    /// A vault unlock the host sent before `suspend` reaches the loop before that suspend, so it
+    /// succeeds and the suspend then locks the vault. A long batch ahead of it keeps the front
+    /// door busy while the suspension thread forwards the step.
+    #[test]
+    fn a_vault_unlock_sent_before_suspend_is_handled_before_it() {
+        const QUEUED: u64 = 20_000;
+        let vault = LockedVault::start();
+        let unlock_id = 10 + QUEUED;
+        let mut batch = String::new();
+        for id in 10..unlock_id {
+            batch.push_str(&json!({ "id": id, "method": "vaultStatus" }).to_string());
+            batch.push('\n');
+        }
+        batch.push_str(&LockedVault::unlock_request(unlock_id).to_string());
+        batch.push('\n');
+        vault
+            .backend
+            .send_bytes(batch.into_bytes())
+            .expect("send batch");
+        vault.backend.suspend(5_000);
+        let unlocked = vault.reply(unlock_id);
+        assert!(
+            unlocked["error"].is_null(),
+            "the unlock sent before suspend was refused: {unlocked}"
+        );
+        // The suspension thread hands the suspend to the loop on its own time.
+        vault.backend.caught_up();
+        assert_eq!(vault.locked(4), true, "the suspend did not lock the vault");
+        vault.backend.resume();
+        vault.backend.shutdown();
+    }
+
+    /// The loopback HTTP API stays up for the suspend's linger, and its vault unlock waits for
+    /// the resume, as the host's own does.
+    #[test]
+    fn a_vault_unlock_over_http_waits_for_the_resume() {
+        let vault = LockedVault::start();
+        vault.backend.suspend(5_000);
+        // The suspension thread hands the suspend to the loop on its own time: a line sent after
+        // it can reach the loop first.
+        vault.backend.caught_up();
+        assert_eq!(vault.locked(10), true);
+        let (status, body) = vault.http_unlock();
+        assert!(
+            !status.contains(" 200 "),
+            "the HTTP unlock went through in the background: {status} {body}"
+        );
+        assert!(
+            body.contains(crate::node::VAULT_KEYS_HELD),
+            "unexpected refusal: {status} {body}"
+        );
+        assert_eq!(vault.locked(11), true, "the HTTP unlock opened the vault");
+
+        vault.backend.resume();
+        vault.backend.caught_up();
+        assert_eq!(vault.locked(12), true);
+        let (status, body) = vault.http_unlock();
+        assert!(
+            status.contains(" 200 "),
+            "after the resume: {status} {body}"
+        );
+        assert_eq!(vault.locked(13), false);
+        vault.backend.shutdown();
+    }
+
+    /// How long a call sent after a waiting one may take to answer: a call stuck behind the
+    /// waiting one never answers, so this only has to outlast a slow runner.
+    const UNSTUCK: Duration = Duration::from_secs(30);
+
+    /// A line backend on a real node and loopback API, started on `dir` with `settings`.
+    struct LineNode {
+        backend: Backend,
+        lines: std::sync::mpsc::Receiver<String>,
+        /// Replies read while waiting for another one.
+        early: std::cell::RefCell<Vec<Value>>,
+    }
+
+    impl LineNode {
+        /// The backend and its `start` result.
+        fn start(dir: &std::path::Path, settings: Value) -> (Self, Value) {
+            let adapters = Adapters {
+                factory: Arc::new(crate::node::factory::Factory),
+                clock: Arc::new(SystemClock),
+                lan: Arc::new(Unconfigured),
+                api: Some(Arc::new(crate::adapters::LoopbackApi::new(0))),
+                cast: None::<Arc<Unconfigured>>,
+            };
+            let (lines_tx, lines) = std::sync::mpsc::channel::<String>();
+            let backend = Backend::spawn_with(json!({}), adapters, move |line| {
+                // The test stops reading once it has its answers; later lines have nowhere to go.
+                drop(lines_tx.send(line));
+            })
+            .expect("spawn line backend");
+            let node = Self {
+                backend,
+                lines,
+                early: std::cell::RefCell::default(),
+            };
+            let start = json!({
+                "id": 1,
+                "method": "start",
+                "params": { "storageDir": dir, "settings": settings },
+            });
+            node.backend.send(&start.to_string()).expect("send start");
+            let mut started = node
+                .reply(1, Duration::from_secs(60))
+                .expect("the start answers");
+            assert!(started["error"].is_null(), "start failed: {started}");
+            (node, started["result"].take())
+        }
+
+        /// The answer to request `id`, if it comes `within`.
+        fn reply(&self, id: u64, within: Duration) -> Option<Value> {
+            let mut early = self.early.borrow_mut();
+            if let Some(at) = early.iter().position(|message| message["id"] == id) {
+                return Some(early.swap_remove(at));
+            }
+            let deadline = Instant::now() + within;
+            loop {
+                let wait = deadline.saturating_duration_since(Instant::now());
+                let line = self.lines.recv_timeout(wait).ok()?;
+                let message: Value = serde_json::from_str(&line).expect("line json");
+                if message["id"] == id {
+                    return Some(message);
+                }
+                if !message["id"].is_null() {
+                    early.push(message);
+                }
+            }
+        }
+    }
+
+    /// A follower that can neither write nor claim the channel, with request 2 a remove that
+    /// waits for a grant with no limit (app #871), and the folder the follower keeps.
+    fn ungranted_remove() -> (LineNode, tempfile::TempDir) {
+        ungranted(
+            json!({}),
+            json!({ "method": "remove", "params": { "key": "yt:ungranted01:s01e01" } }),
+        )
+    }
+
+    /// A follower started with `extra` settings that can neither write nor claim the channel,
+    /// with request 2 the `call` that waits for a grant with no limit (app #871), and the folder
+    /// the follower keeps.
+    fn ungranted(extra: Value, call: Value) -> (LineNode, tempfile::TempDir) {
+        let settings = |extra: Value| {
+            let mut settings = json!({ "lanDiscovery": false, "bootstrap": ["127.0.0.1:9"] });
+            if let (Value::Object(settings), Value::Object(extra)) = (&mut settings, extra) {
+                settings.extend(extra);
+            }
+            settings
+        };
+        let owner_dir = tempfile::tempdir().expect("tempdir");
+        let (owner, started) = LineNode::start(owner_dir.path(), settings(json!({})));
+        let channel = started["channel"]
+            .as_str()
+            .expect("the owner's channel")
+            .to_owned();
+        owner.backend.shutdown();
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut follower_settings = settings(extra);
+        follower_settings["tracker"] = json!(channel);
+        let (follower, started) = LineNode::start(dir.path(), follower_settings);
+        assert_eq!(
+            started["writable"], false,
+            "the follower must not be a writer"
+        );
+        let mut call = call;
+        call["id"] = json!(2);
+        follower
+            .backend
+            .send(&call.to_string())
+            .expect("send the call");
+        assert!(
+            follower.reply(2, Duration::from_secs(2)).is_none(),
+            "an unadmitted {} must wait for a grant",
+            call["method"]
+        );
+        (follower, dir)
+    }
+
+    /// `node-methods.js` runs `rotateEpoch` outside `serial`, and its append holds no lock that
+    /// a vault call needs: while the epoch write waits for a grant, the suspend and the vault
+    /// call after it go on, and shutdown ends the write.
+    #[test]
+    fn a_suspend_goes_on_while_an_epoch_rotation_waits_for_a_grant() {
+        let (follower, _dir) = ungranted(
+            json!({ "masterSeed": "44".repeat(32) }),
+            json!({ "method": "rotateEpoch" }),
+        );
+        follower.backend.suspend(0);
+        let status = json!({ "id": 3, "method": "vaultStatus" });
+        follower
+            .backend
+            .send(&status.to_string())
+            .expect("send vaultStatus");
+        assert!(
+            follower.reply(3, UNSTUCK).is_some(),
+            "the suspend and the vault call after it waited behind the epoch rotation"
+        );
+        assert!(
+            follower.reply(2, Duration::ZERO).is_none(),
+            "the waiting call answered before the call sent after it"
+        );
+        follower.backend.resume();
+        assert!(
+            follower.backend.shutdown(),
+            "shutdown timed out behind the epoch rotation"
+        );
+        let rotated = follower
+            .reply(2, Duration::from_secs(1))
+            .expect("the shutdown answers the epoch rotation");
+        assert!(
+            rotated["error"]
+                .to_string()
+                .contains("Node closed before the write was durable"),
+            "the epoch rotation must end with the close: {rotated}"
+        );
+    }
+
+    /// `node-methods.js` runs `claimDevice` outside `serial`, and `finalizeClaim` holds no lock
+    /// across its append: while the claim of a follower restoring its channel's seed waits for an
+    /// owner record no peer serves, the suspend and the vault call after it go on, and shutdown
+    /// ends the claim.
+    #[test]
+    fn a_suspend_goes_on_while_a_device_claim_waits_for_the_owner_record() {
+        let seed = "77".repeat(32);
+        let channel = crate::mnemonic::derive_identity_from_seed_hex(&seed)
+            .expect("the seed's identity")
+            .channel_key;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (follower, started) = LineNode::start(
+            dir.path(),
+            json!({ "lanDiscovery": false, "bootstrap": ["127.0.0.1:9"], "tracker": channel }),
+        );
+        assert_eq!(
+            started["writable"], false,
+            "the follower must not be a writer"
+        );
+        let claim = json!({ "id": 2, "method": "claimDevice", "params": { "masterSeed": seed } });
+        follower
+            .backend
+            .send(&claim.to_string())
+            .expect("send the claim");
+        assert!(
+            follower.reply(2, Duration::from_secs(2)).is_none(),
+            "a claim with no owner record must wait for it"
+        );
+        follower.backend.suspend(0);
+        let status = json!({ "id": 3, "method": "vaultStatus" });
+        follower
+            .backend
+            .send(&status.to_string())
+            .expect("send vaultStatus");
+        assert!(
+            follower.reply(3, UNSTUCK).is_some(),
+            "the suspend and the vault call after it waited behind the device claim"
+        );
+        assert!(
+            follower.reply(2, Duration::ZERO).is_none(),
+            "the waiting call answered before the call sent after it"
+        );
+        follower.backend.resume();
+        assert!(
+            follower.backend.shutdown(),
+            "shutdown timed out behind the device claim"
+        );
+        let claimed = follower
+            .reply(2, Duration::from_secs(1))
+            .expect("the shutdown answers the device claim");
+        assert!(
+            claimed["error"]
+                .to_string()
+                .contains("Node closed before the write was durable"),
+            "the device claim must end with the close: {claimed}"
+        );
+    }
+
+    /// `node-methods.js` runs `pairJoin` outside `serial`, like every call but `init`, `start`
+    /// and `receiverStart`: while a join looks for an inviter no peer serves, the suspend and the
+    /// vault call after it go on, and shutdown answers the join.
+    #[test]
+    fn a_suspend_goes_on_while_a_pairing_join_looks_for_its_inviter() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (node, _) = LineNode::start(
+            dir.path(),
+            json!({ "lanDiscovery": false, "bootstrap": ["127.0.0.1:9"] }),
+        );
+        let invite = crate::pairing::create_pair_invite(None, None, &"ab".repeat(32), "", 0);
+        let join = json!({ "id": 2, "method": "pairJoin", "params": { "uri": invite.uri } });
+        node.backend.send(&join.to_string()).expect("send the join");
+        assert!(
+            node.reply(2, Duration::from_secs(2)).is_none(),
+            "a join with no inviter must look for one"
+        );
+        node.backend.suspend(0);
+        let status = json!({ "id": 3, "method": "vaultStatus" });
+        node.backend
+            .send(&status.to_string())
+            .expect("send vaultStatus");
+        assert!(
+            node.reply(3, UNSTUCK).is_some(),
+            "the suspend and the vault call after it waited behind the pairing join"
+        );
+        assert!(
+            node.reply(2, Duration::ZERO).is_none(),
+            "the waiting call answered before the call sent after it"
+        );
+        node.backend.resume();
+        assert!(
+            node.backend.shutdown(),
+            "shutdown timed out behind the pairing join"
+        );
+        let joined = node
+            .reply(2, Duration::from_secs(1))
+            .expect("the shutdown answers the pairing join");
+        assert!(
+            !joined["error"].is_null(),
+            "a join with no inviter cannot succeed: {joined}"
+        );
+    }
+
+    /// `worker.js` runs the remove outside `serial`, so its teardown never waits behind it and
+    /// the close it starts ends the write: the host's shutdown must stop the backend well inside
+    /// its budget and answer the remove.
+    #[test]
+    fn shutdown_ends_a_remove_that_waits_for_a_grant() {
+        let (follower, _dir) = ungranted_remove();
+        assert!(
+            follower.backend.shutdown(),
+            "shutdown timed out behind the remove"
+        );
+        let removed = follower
+            .reply(2, Duration::from_secs(1))
+            .expect("the shutdown answers the remove");
+        assert!(
+            removed["error"]
+                .to_string()
+                .contains("Node closed before the write was durable"),
+            "the remove must end with the close: {removed}"
+        );
+    }
+
+    /// `worker.js` runs the remove outside `serial`, and suspend (`lifecycle.js`) leaves a waiting
+    /// write alone: the suspend and the calls after it go on, and the write still waits.
+    #[test]
+    fn a_suspend_goes_on_while_a_remove_waits_for_a_grant() {
+        let (follower, _dir) = ungranted_remove();
+        follower.backend.suspend(0);
+        let status = json!({ "id": 3, "method": "vaultStatus" });
+        follower
+            .backend
+            .send(&status.to_string())
+            .expect("send vaultStatus");
+        // The loop answers this line only once it has handled the suspend sent before it.
+        assert!(
+            follower.reply(3, UNSTUCK).is_some(),
+            "the suspend and the call after it waited behind the remove"
+        );
+        follower.backend.resume();
+        assert!(
+            follower.reply(2, Duration::from_secs(1)).is_none(),
+            "the suspend ended the remove"
+        );
+        follower.backend.shutdown();
     }
 }

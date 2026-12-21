@@ -4,7 +4,7 @@
 
 use std::fs;
 use std::io;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use peeroxide::KeyPair;
@@ -94,39 +94,36 @@ impl ReceiverIdentity {
     /// Reads `receiver.json`, creating it when absent or invalid, and syncing a changed name —
     /// exactly what `createReceiver` does before it serves anything.
     pub fn load_or_create(dir: &Path, name: &str) -> Result<Self, PairingError> {
-        fs::create_dir_all(dir)?;
+        crate::storage_format::open_storage_folder(dir, || Ok(()))
+            .map_err(PairingError::Identity)?;
         fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
         let file = Self::file(dir);
-        let existing = match fs::read(&file) {
-            Ok(bytes) => match serde_json::from_slice::<Self>(&bytes) {
-                Ok(id) if ReceiverIdentity::is_valid(&id) => Some(id),
-                _ => {
-                    crate::external::store::quarantine_corrupt_file(&file);
-                    return Err(PairingError::Identity(
-                        "corrupt receiver.json quarantined; never silently generates new identity/seed on first read, repeat read, or fresh restart".to_owned(),
-                    ));
+        let existing = match crate::external::store::load_json_state(
+            &file,
+            || None,
+            |bytes| {
+                let id: Self = serde_json::from_slice(bytes).map_err(|err| err.to_string())?;
+                if !ReceiverIdentity::is_valid(&id) {
+                    return Err("state file failed schema validation".to_owned());
                 }
+                Ok(Some(id))
             },
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                match crate::external::store::find_quarantine_backup(&file) {
-                    Ok(None) => None,
-                    Ok(Some(_)) => {
-                        return Err(PairingError::Identity(
-                            "receiver.json was quarantined earlier; refusing to regenerate identity/seed on repeat read or fresh restart".to_owned(),
-                        ));
-                    }
-                    Err(err) => {
-                        return Err(PairingError::Identity(format!(
-                            "cannot check receiver.json backups ({err}); never silently generates new identity/seed"
-                        )));
-                    }
-                }
+        ) {
+            Ok(existing) => existing,
+            Err(crate::external::store::StateReadError::Unreadable { .. }) => {
+                return Err(PairingError::Identity(
+                    "unreadable receiver.json; never silently generates new identity/seed on first read, repeat read, or fresh restart".to_owned(),
+                ));
             }
-            // The file stays in place: it may hold the only copy of the seed.
-            Err(err) => {
-                return Err(PairingError::Identity(format!(
-                    "unreadable receiver.json ({err}); never silently generates new identity/seed on first read, repeat read, or fresh restart"
-                )));
+            Err(crate::external::store::StateReadError::Quarantined { .. }) => {
+                return Err(PairingError::Identity(
+                    "receiver.json was quarantined earlier; refusing to regenerate identity/seed on repeat read or fresh restart".to_owned(),
+                ));
+            }
+            Err(crate::external::store::StateReadError::Corrupt { .. }) => {
+                return Err(PairingError::Identity(
+                    "corrupt receiver.json quarantined; never silently generates new identity/seed on first read, repeat read, or fresh restart".to_owned(),
+                ));
             }
         };
         let identity = match existing {
@@ -148,25 +145,14 @@ impl ReceiverIdentity {
     }
 }
 
-/// `writeJsonAtomic`: pretty JSON through `<file>.tmp`, mode 0600, then rename.
+/// `writeJsonAtomic`: pretty JSON through the durable state-file writer (mode 0600, fsync, rename,
+/// directory fsync), refusing to overwrite a quarantined or unreadable file.
 pub fn write_json_atomic(file: &Path, value: &Value) -> Result<(), PairingError> {
-    let tmp = PathBuf::from(format!("{}.tmp", file.display()));
     let mut text = serde_json::to_string_pretty(value)?;
     // `writeJsonState` appends a trailing newline; keep the bytes byte-equal to the app's.
     text.push('\n');
-    {
-        use std::io::Write;
-        let mut handle = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)?;
-        handle.write_all(text.as_bytes())?;
-        handle.sync_all()?;
-    }
-    fs::rename(&tmp, file)?;
-    Ok(())
+    crate::external::store::write_json_state(file, text.as_bytes())
+        .map_err(|err| PairingError::Io(io::Error::other(err.message())))
 }
 
 /// `normalizePairCode`: strip everything but ASCII alphanumerics, then upper-case.

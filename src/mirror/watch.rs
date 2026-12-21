@@ -11,6 +11,7 @@
 //! The same sweep runs over `<storage>/staging`, where a mirror puts its files when the import
 //! folder cannot take them; its ledger rows carry the `staging:` prefix.
 
+use std::collections::HashSet;
 use std::future::Future;
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
@@ -18,16 +19,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use futures_util::FutureExt;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
-use super::{Ctx, FileStat, MirrorError, MirrorFiles, MirrorPlugin};
+use super::{Ctx, FileStat, IngestError, MirrorError, MirrorFiles, MirrorPlugin};
 use crate::acquire::AcquireError;
 use crate::app_settings::{js_string, js_truthy};
 use crate::node::Node;
 use crate::protocol::{MAX_TITLE, is_id, is_js_space, is_media_file, truncate_utf16};
 use crate::providers::staging::{
-    ALBUM_PIN, Cancelled, MIRRORED_LIST, Place, PlaceError, is_release_id,
+    ALBUM_PIN, Cancelled, LateFile, LateOp, MIRRORED_LIST, Place, PlaceError, Recorded, Scan,
+    is_release_id,
 };
 use crate::tags::{Tags, album_key, parse_tags};
 
@@ -532,6 +535,9 @@ pub struct WatchState {
     /// How long a provider's finished save waits for another import to finish before it gives up
     /// with nothing placed (`importWaitMs`).
     pub(super) import_wait_ms: u64,
+    /// Ledger keys of files whose channel write ran past its limit and still runs: no sweep puts
+    /// them a second time (`lateWrites`).
+    pub(super) late_writes: Mutex<HashSet<String>>,
     pub(super) watch_dir: Mutex<Option<String>>,
     /// `<storage>/staging`.
     pub(super) staging_dir: String,
@@ -550,7 +556,9 @@ impl WatchState {
             text.push('\n');
             text
         };
-        let _ = self.files.write_atomic(&self.state_file, &text);
+        if let Err(error) = self.files.write_state(&self.state_file, &text) {
+            eprintln!("mirror watch save failed: {error}");
+        }
     }
 
     pub(super) fn watch_dir(&self) -> Option<String> {
@@ -715,7 +723,12 @@ impl WatchState {
 
     /// `scanFolder`: one sweep of `dir`, whose ledger rows carry `prefix`. A sweep asked for while
     /// another runs answers `busy` at once.
-    pub(super) async fn scan<N>(&self, dir: Option<&str>, ctx: &Ctx<N>, prefix: &str) -> Value
+    pub(super) async fn scan<N>(
+        self: &Arc<Self>,
+        dir: Option<&str>,
+        ctx: &Ctx<N>,
+        prefix: &str,
+    ) -> Value
     where
         N: Node + 'static,
         N::Error: From<AcquireError>,
@@ -728,7 +741,7 @@ impl WatchState {
         }
         let result = self.scan_inner(dir, ctx, prefix).await;
         self.scanning.store(false, Ordering::SeqCst);
-        result
+        result.result
     }
 
     /// `placeAndScan`: a provider's finished files and their import as one step. `place` moves the
@@ -736,14 +749,21 @@ impl WatchState {
     /// the same step, so no other sweep sees a half-placed album. While it waits nothing is
     /// placed: a save that is cancelled, or that gives up after `import_wait_ms` (a first import
     /// of a large folder can run for hours), leaves nothing behind.
+    ///
+    /// `await_late`: wait for writes that ran past their limit (after the folder is free again),
+    /// so a slow write is reported as imported once it lands, not as failed. A write that never
+    /// lands must not hold this save, the saves queued behind it, or a stop: the wait ends after
+    /// `import_wait_ms` more, or at a cancel or a close. A write that still runs then stays in
+    /// `late`: no sweep puts its file again, and the ledger records it once it lands.
     pub(super) async fn place_and_scan<N>(
-        &self,
+        self: &Arc<Self>,
         dir: &str,
         ctx: &Ctx<N>,
         prefix: &str,
         place: Place,
         cancelled: Cancelled,
-    ) -> Result<Value, PlaceError>
+        await_late: bool,
+    ) -> Result<Scan, PlaceError>
     where
         N: Node + 'static,
         N::Error: From<AcquireError>,
@@ -774,14 +794,116 @@ impl WatchState {
             return Err(PlaceError::cancelled());
         }
         place()?;
-        Ok(if self.files.exists(dir) {
+        let mut scan = if self.files.exists(dir) {
             self.scan_inner(dir, ctx, prefix).await
         } else {
-            empty_scan()
-        })
+            Scan {
+                result: empty_scan(),
+                late: Vec::new(),
+                recorded: None,
+            }
+        };
+        drop(_held);
+        // The sha256 that the ledger records for `rel` (in `dir`) when the record matches the file
+        // as it now is. A sweep also skips a file whose write still runs: that file is not
+        // recorded.
+        let recorded: Recorded = Arc::new({
+            let (state, dir, prefix) = (self.clone(), dir.to_owned(), prefix.to_owned());
+            move |rel: &str| {
+                let ledger = state.ledger.lock().expect("mirror ledger");
+                let row = ledger.get(&format!("{prefix}{rel}"))?;
+                let stat = state.files.stat(&join(&dir, rel))?;
+                let same = row.get("size").and_then(Value::as_u64) == Some(stat.size)
+                    && row.get("mtimeMs").and_then(Value::as_f64) == Some(stat.mtime_ms.trunc());
+                same.then(|| row.get("sha256").and_then(Value::as_str).map(str::to_owned))
+                    .flatten()
+            }
+        });
+        scan.recorded = Some(recorded);
+        if !await_late || scan.late.is_empty() {
+            return Ok(scan);
+        }
+        let landed =
+            futures_util::future::join_all(scan.late.iter().map(|late| late.written.clone()));
+        let late_end = (self.now_ms)().saturating_add(self.import_wait_ms);
+        let bound = async {
+            while !self.closed.load(Ordering::SeqCst) && !cancelled() && (self.now_ms)() < late_end
+            {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        };
+        tokio::select! {
+            _ = landed => {}
+            () = bound => {}
+        }
+        let mut items = scan.rows("items").to_vec();
+        let mut failed = scan.rows("failed").to_vec();
+        let mut late = Vec::new();
+        for it in std::mem::take(&mut scan.late) {
+            match it.written.clone().now_or_never() {
+                Some(Some(op)) => items.push(ingested_item(&it.file, &it.rel, &op)),
+                Some(None) => failed.push(
+                    json!({ "file": it.file, "rel": it.rel, "error": "Adding to the library failed." }),
+                ),
+                None => late.push(it),
+            }
+        }
+        if let Value::Object(result) = &mut scan.result {
+            result.insert("ingested".into(), json!(items.len()));
+            result.insert("failed".into(), Value::Array(failed));
+            result.insert("items".into(), Value::Array(items));
+        }
+        scan.late = late;
+        Ok(scan)
     }
 
-    async fn scan_inner<N>(&self, dir: &str, ctx: &Ctx<N>, prefix: &str) -> Value
+    /// Records in the ledger that the file under `key`, as `stat` saw it, was imported as `op`.
+    fn record_ingest(&self, key: &str, stat: FileStat, op: &Value) {
+        let field = |key: &str| op.get(key).cloned().unwrap_or(Value::Null);
+        let mut row = Map::new();
+        row.insert("size".into(), json!(stat.size));
+        row.insert("mtimeMs".into(), json!(stat.mtime_ms.trunc() as i64));
+        row.insert("id".into(), field("id"));
+        row.insert("blobs".into(), field("blobs"));
+        row.insert("sha256".into(), field("sha256"));
+        row.insert("ingestedAt".into(), json!((self.now_ms)()));
+        self.ledger
+            .lock()
+            .expect("mirror ledger")
+            .insert(key.to_owned(), Value::Object(row));
+        self.save();
+    }
+
+    /// A write of `key`'s file that ran past its limit: once it lands, the ledger records the file
+    /// while the file still holds the bytes that landed (`landedFile`). A file put under the name
+    /// meanwhile is not recorded, so the next sweep adds it; a file whose mtime alone changed is
+    /// not written again. Settles with the op once the ledger is up to date, or `None`.
+    fn track_late(self: &Arc<Self>, key: String, full: String, late: LateOp) -> LateOp {
+        self.late_writes
+            .lock()
+            .expect("late writes")
+            .insert(key.clone());
+        let state = self.clone();
+        let task = tokio::spawn(async move {
+            let op = late.await;
+            if let Some(op) = &op {
+                let sha256 = js_string(op.get("sha256").unwrap_or(&Value::Null));
+                let files = state.files.clone();
+                let read = tokio::task::spawn_blocking(move || files.landed_file(&full, &sha256))
+                    .await
+                    .ok()
+                    .flatten();
+                if let Some(stat) = read {
+                    state.record_ingest(&key, stat, op);
+                }
+            }
+            state.late_writes.lock().expect("late writes").remove(&key);
+            op
+        });
+        async move { task.await.ok().flatten() }.boxed().shared()
+    }
+
+    async fn scan_inner<N>(self: &Arc<Self>, dir: &str, ctx: &Ctx<N>, prefix: &str) -> Scan
     where
         N: Node + 'static,
         N::Error: From<AcquireError>,
@@ -801,14 +923,16 @@ impl WatchState {
             }
         }
         let unchanged = |file: &Found| {
+            let key = format!("{prefix}{}", file.rel);
+            if self.late_writes.lock().expect("late writes").contains(&key) {
+                return true;
+            }
             let ledger = self.ledger.lock().expect("mirror ledger");
-            ledger
-                .get(&format!("{prefix}{}", file.rel))
-                .is_some_and(|row| {
-                    row.get("size").and_then(Value::as_u64) == Some(file.stat.size)
-                        && row.get("mtimeMs").and_then(Value::as_f64)
-                            == Some(file.stat.mtime_ms.trunc())
-                })
+            ledger.get(&key).is_some_and(|row| {
+                row.get("size").and_then(Value::as_u64) == Some(file.stat.size)
+                    && row.get("mtimeMs").and_then(Value::as_f64)
+                        == Some(file.stat.mtime_ms.trunc())
+            })
         };
         // An album is identified only when it has a file to import: reading every imported album's
         // tags on each poll would read a megabyte per file for nothing.
@@ -820,6 +944,7 @@ impl WatchState {
         let mut scanned = 0u64;
         let mut ingested = Vec::new();
         let mut failed = Vec::new();
+        let mut late = Vec::new();
         for file in &files {
             if self.closed.load(Ordering::SeqCst) {
                 break;
@@ -854,43 +979,44 @@ impl WatchState {
                     ctx.ingest_stream(&meta.id, &meta.title, reader, false, meta.music)
                         .await
                 }
-                Err(message) => Err(MirrorError::plain(message)),
+                Err(message) => Err(MirrorError::plain(message).into()),
             };
+            let key = format!("{prefix}{}", file.rel);
             let op = match op {
                 Ok(op) => op,
-                Err(error) => {
+                // A write past its limit is recorded once it lands; one that fails leaves the file
+                // for the next sweep.
+                Err(IngestError {
+                    error,
+                    late: Some(written),
+                }) => {
+                    let written = self.track_late(key, file.full.clone(), written);
+                    late.push(LateFile {
+                        file: name,
+                        rel: file.rel.clone(),
+                        error: error.message,
+                        written,
+                    });
+                    continue;
+                }
+                Err(IngestError { error, late: None }) => {
                     failed.push(json!({ "file": name, "rel": file.rel, "error": error.message }));
                     continue;
                 }
             };
-            let field = |key: &str| op.get(key).cloned().unwrap_or(Value::Null);
-            let mut row = Map::new();
-            row.insert("size".into(), json!(file.stat.size));
-            row.insert("mtimeMs".into(), json!(file.stat.mtime_ms.trunc() as i64));
-            row.insert("id".into(), field("id"));
-            row.insert("blobs".into(), field("blobs"));
-            row.insert("sha256".into(), field("sha256"));
-            row.insert("ingestedAt".into(), json!((self.now_ms)()));
-            self.ledger
-                .lock()
-                .expect("mirror ledger")
-                .insert(format!("{prefix}{}", file.rel), Value::Object(row));
-            self.save();
-            ingested.push(json!({
-                "file": name,
-                "rel": file.rel,
-                "id": field("id"),
-                "title": field("title"),
-                "size": field("size"),
-                "sha256": field("sha256"),
-            }));
+            self.record_ingest(&key, file.stat, &op);
+            ingested.push(ingested_item(&name, &file.rel, &op));
         }
-        json!({
-            "scanned": scanned,
-            "ingested": ingested.len(),
-            "failed": failed,
-            "items": ingested,
-        })
+        Scan {
+            result: json!({
+                "scanned": scanned,
+                "ingested": ingested.len(),
+                "failed": failed,
+                "items": ingested,
+            }),
+            late,
+            recorded: None,
+        }
     }
 
     /// Whether this relay mirrored `full`: its album folder's list names it, or that folder carries
@@ -902,22 +1028,39 @@ impl WatchState {
             return false;
         }
         let name = basename(full);
-        // The app reads the list through `readJsonState(..., { validate: Array.isArray })`: a
-        // non-array list is invalid and falls through to the pin check, so only an array names a
-        // mirror.
-        let listed = self
-            .files
-            .read(&join(&folder, MIRRORED_LIST))
-            .and_then(|text| serde_json::from_str::<Value>(&crate::ipc::well_formed(&text)).ok())
-            .and_then(|list| match list {
-                Value::Array(names) => names
-                    .iter()
-                    .any(|item| item.as_str() == Some(&name))
-                    .then_some(true),
-                _ => None,
-            })
-            .unwrap_or(false);
-        listed || self.files.exists(&join(&folder, ALBUM_PIN))
+        // The app reads the list through `readJsonState(..., { validate: Array.isArray })`: a list
+        // that is there decides, also when it does not name the file; one that cannot be read
+        // keeps the file. Only a folder with no list falls back to its pin (mirrors made before
+        // the list existed).
+        let list = join(&folder, MIRRORED_LIST);
+        if self.files.exists(&list) {
+            return self
+                .files
+                .read(&list)
+                .and_then(|text| {
+                    serde_json::from_str::<Value>(&crate::ipc::well_formed(&text)).ok()
+                })
+                .and_then(|list| match list {
+                    Value::Array(names) => {
+                        Some(names.iter().any(|item| item.as_str() == Some(&name)))
+                    }
+                    _ => None,
+                })
+                .unwrap_or(false);
+        }
+        // A list that was moved aside as corrupt (`<list>.corrupt-*`) leaves no proof of which
+        // files this relay mirrored, so the pin no longer decides: `readJsonState` throws for a
+        // missing file with a backup, and the app keeps the file. The pin and the backup come from
+        // one listing, so a folder that cannot be listed keeps its files too.
+        let backup = format!("{MIRRORED_LIST}.corrupt-");
+        let mut pinned = false;
+        for entry in self.files.list_entries(&folder) {
+            if entry.name.starts_with(&backup) {
+                return false;
+            }
+            pinned |= entry.name == ALBUM_PIN;
+        }
+        pinned
     }
 
     /// Removes an album folder that has no files left, with its pin; a folder that still has some
@@ -1074,18 +1217,10 @@ impl WatchState {
             return;
         }
         let pre_meta = if drop {
-            let Ok(meta) = std::fs::symlink_metadata(&file.full) else {
+            let Ok(Some(meta)) = recorded_file(&file.full, &self.staging_dir, &row, sha256_file)
+            else {
                 return;
             };
-            if !meta.is_file() {
-                return;
-            }
-            let Ok(digest) = sha256_file(&file.full) else {
-                return;
-            };
-            if digest != row_sha256 {
-                return;
-            }
             Some(meta)
         } else {
             None
@@ -1170,6 +1305,16 @@ impl WatchState {
                 keep(&mut out);
                 continue;
             };
+            // Another file may have replaced the recorded one at this path; delete only the
+            // recorded bytes.
+            match recorded_file(&full, root, &row, sha256_file) {
+                Ok(Some(_)) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                _ => {
+                    keep(&mut out);
+                    continue;
+                }
+            }
             if self.files.remove_file(&full).is_err() {
                 keep(&mut out);
                 continue;
@@ -1239,6 +1384,19 @@ fn dirname(path: &str) -> String {
 
 fn empty_scan() -> Value {
     json!({"scanned": 0, "ingested": 0, "items": []})
+}
+
+/// One file an import added, as its answer lists it.
+fn ingested_item(file: &str, rel: &str, op: &Value) -> Value {
+    let field = |key: &str| op.get(key).cloned().unwrap_or(Value::Null);
+    json!({
+        "file": file,
+        "rel": rel,
+        "id": field("id"),
+        "title": field("title"),
+        "size": field("size"),
+        "sha256": field("sha256"),
+    })
 }
 
 pub(super) struct WatchDirPlugin {
@@ -1360,7 +1518,7 @@ where
 pub(super) fn load_ledger(files: &dyn MirrorFiles, storage: &str) -> Map<String, Value> {
     let path = format!("{storage}/mirror-watch.json");
     files
-        .read(&path)
+        .read_state(&path)
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
         .and_then(|value| value.as_object().cloned())
         .unwrap_or_default()
@@ -1375,6 +1533,29 @@ pub(super) fn writable_dir(files: &dyn MirrorFiles, dir: &str, now_ms: u64) -> b
     );
     files.mkdirs(dir);
     files.write(&probe, "").is_ok() && files.remove_file(&probe) == Ok(true)
+}
+
+/// `isRecordedFile`: the metadata of `full` while it is still the file a ledger `row` recorded, a
+/// plain file of its size, mtime and sha256 (`hash`, [`sha256_file`] but in tests), in a folder
+/// that a link does not redirect out of `root`, and the same file after the hash as before it.
+fn recorded_file(
+    full: &str,
+    root: &str,
+    row: &Value,
+    hash: impl FnOnce(&str) -> std::io::Result<String>,
+) -> std::io::Result<Option<std::fs::Metadata>> {
+    // The folder first: a missing file behind a redirected folder must not count as gone.
+    if !std::fs::canonicalize(dirname(full))?.starts_with(std::fs::canonicalize(root)?) {
+        return Ok(None);
+    }
+    let meta = std::fs::symlink_metadata(full)?;
+    let stat = super::file_stat(&meta);
+    let same = stat.is_file
+        && row.get("size").and_then(Value::as_u64) == Some(stat.size)
+        && row.get("mtimeMs").and_then(Value::as_f64) == Some(stat.mtime_ms.trunc())
+        && row.get("sha256").and_then(Value::as_str) == Some(hash(full)?.as_str())
+        && same_file(&std::fs::symlink_metadata(full)?, &meta);
+    Ok(same.then_some(meta))
 }
 
 fn sha256_file(path: &str) -> std::io::Result<String> {
@@ -1413,13 +1594,12 @@ fn verify_unchanged_staged_file(
     let Ok(cur) = std::fs::symlink_metadata(&file.full) else {
         return false;
     };
-    if !cur.is_file() || cur.len() != file.stat.size {
-        return false;
-    }
-    let Some(pre) = pre else {
-        return false;
-    };
-    if cur.len() != pre.len() || cur.modified().ok() != pre.modified().ok() {
+    cur.len() == file.stat.size && pre.is_some_and(|pre| same_file(&cur, pre))
+}
+
+/// `sameFile`: whether `cur` is the file of the earlier `pre`, unchanged.
+fn same_file(cur: &std::fs::Metadata, pre: &std::fs::Metadata) -> bool {
+    if !cur.is_file() || cur.len() != pre.len() || cur.modified().ok() != pre.modified().ok() {
         return false;
     }
     #[cfg(unix)]
@@ -1444,4 +1624,218 @@ pub(super) fn staging_dir(storage: &str) -> String {
 /// `path.resolve`, for the host's choice of where mirrors land.
 pub(super) fn resolved(path: &str) -> String {
     resolve(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc, Mutex};
+
+    use serde_json::{Map, json};
+
+    use super::{
+        ALBUM_PIN, MIRRORED_LIST, STAGED, WatchState, join, recorded_file, sha256_file, staging_dir,
+    };
+    use crate::mirror::LocalMirrorFiles;
+    use crate::providers::staging::note_mirrored;
+
+    /// A watch state over a real import folder at `watch` with one ledger row per `(key, id, sha)`.
+    fn state(storage: &str, watch: &str, rows: &[(&str, &str, &str)]) -> WatchState {
+        let mut ledger = Map::new();
+        for (key, id, sha256) in rows {
+            ledger.insert(
+                (*key).to_owned(),
+                json!({ "id": id, "sha256": sha256, "size": 1, "mtimeMs": 1 }),
+            );
+        }
+        WatchState {
+            ledger: Mutex::new(ledger),
+            state_file: join(storage, "mirror-watch.json"),
+            scanning: AtomicBool::new(false),
+            import_wait_ms: 0,
+            late_writes: Mutex::new(HashSet::new()),
+            watch_dir: Mutex::new(Some(watch.to_owned())),
+            staging_dir: staging_dir(storage),
+            closed: Arc::new(AtomicBool::new(false)),
+            files: Arc::new(LocalMirrorFiles),
+            now_ms: Arc::new(|| 0),
+        }
+    }
+
+    /// The owner's file sits in a pinned album folder whose mirrored list was corrupt and has been
+    /// moved aside. With no list to prove which files the relay put there, a removal keeps the
+    /// owner's file and its sidecar instead of trusting the pin.
+    #[tokio::test]
+    async fn a_removal_keeps_every_file_once_the_mirrored_list_was_moved_aside_as_corrupt() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let storage = root.path().join("storage");
+        let watch = root.path().join("watch");
+        let album = watch.join("Artist - Album (2001)");
+        std::fs::create_dir_all(&storage).expect("storage");
+        std::fs::create_dir_all(&album).expect("album");
+        std::fs::write(album.join(ALBUM_PIN), "{\"releaseId\":\"mb:x\"}\n").expect("pin");
+        std::fs::write(album.join("Owner.flac"), b"owner bytes").expect("owner file");
+        std::fs::write(album.join("Owner.flac.json"), "{\"id\":\"owner\"}").expect("sidecar");
+        std::fs::write(album.join(MIRRORED_LIST), b"[\"Mirrored.flac\"").expect("corrupt list");
+        assert!(
+            note_mirrored(&album, &["Mirrored.flac".to_owned()]).is_err(),
+            "a corrupt list is refused"
+        );
+        assert!(!album.join(MIRRORED_LIST).exists(), "and moved aside");
+
+        let storage = storage.to_str().expect("utf8");
+        let watch = watch.to_str().expect("utf8");
+        let key = "Artist - Album (2001)/Owner.flac";
+        let id = "a".repeat(64);
+        let sha = "b".repeat(64);
+        let watch_state = state(storage, watch, &[(key, &id, &sha)]);
+        let out = watch_state
+            .forget_imported(&[(id.clone(), sha.clone())])
+            .await;
+
+        assert_eq!(out, vec![(format!("{id}/{sha}"), "kept")]);
+        assert_eq!(
+            std::fs::read(album.join("Owner.flac")).expect("owner file stays"),
+            b"owner bytes"
+        );
+        assert!(album.join("Owner.flac.json").exists(), "with its sidecar");
+        assert!(
+            watch_state.ledger.lock().expect("ledger").contains_key(key),
+            "and its row"
+        );
+    }
+
+    /// A file that replaced a staged copy at its path, and whose own import failed, leaves the old
+    /// ledger row. Removing the old entry keeps the replacement and its sidecar, and says so; an
+    /// unchanged staged copy still goes.
+    #[tokio::test]
+    async fn a_removal_keeps_a_different_file_that_replaced_the_staged_copy() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let storage = root.path().join("storage");
+        let staging = storage.join("staging");
+        std::fs::create_dir_all(&staging).expect("staging");
+        let storage = storage.to_str().expect("utf8");
+        let watch_state = state(storage, storage, &[]);
+        let mut gone = Vec::new();
+        for (i, name) in ["resized.mp4", "rewritten.mp4", "same.mp4"]
+            .iter()
+            .enumerate()
+        {
+            let path = staging.join(name);
+            std::fs::write(&path, vec![i as u8; 4096]).expect("staged copy");
+            let full = path.to_str().expect("utf8");
+            let stat = super::super::file_stat(&std::fs::symlink_metadata(full).expect("stat"));
+            let (id, sha256) = (format!("{i}").repeat(64), sha256_file(full).expect("hash"));
+            watch_state.ledger.lock().expect("ledger").insert(
+                format!("{STAGED}{name}"),
+                json!({ "id": id, "sha256": sha256, "size": stat.size, "mtimeMs": stat.mtime_ms.trunc() as i64 }),
+            );
+            gone.push((id, sha256));
+        }
+        // A different file now sits at each path, with its sidecar.
+        let resized = staging.join("resized.mp4");
+        std::fs::write(&resized, vec![9; 4097]).expect("replacement");
+        let rewritten = staging.join("rewritten.mp4");
+        let modified = std::fs::metadata(&rewritten)
+            .and_then(|meta| meta.modified())
+            .expect("mtime");
+        std::fs::write(&rewritten, vec![9; 4096]).expect("replacement");
+        // Same size and mtime, different bytes: only the hash tells them apart.
+        std::fs::File::options()
+            .write(true)
+            .open(&rewritten)
+            .and_then(|file| file.set_modified(modified))
+            .expect("set mtime");
+        for path in [&resized, &rewritten] {
+            std::fs::write(path.with_extension("mp4.json"), "{}").expect("sidecar");
+        }
+
+        let out = watch_state.forget_imported(&gone).await;
+
+        let fate = |i: usize| {
+            let key = format!("{}/{}", gone[i].0, gone[i].1);
+            out.iter()
+                .find(|(seen, _)| *seen == key)
+                .map(|(_, fate)| *fate)
+        };
+        assert_eq!(fate(0), Some("kept"), "a replacement of another size stays");
+        assert_eq!(fate(1), Some("kept"), "a same-size replacement stays");
+        assert_eq!(fate(2), Some("deleted"), "the unchanged copy goes");
+        for path in [&resized, &rewritten] {
+            assert_eq!(std::fs::read(path).expect("replacement")[0], 9);
+            assert!(path.with_extension("mp4.json").exists(), "with its sidecar");
+        }
+        assert!(!staging.join("same.mp4").exists());
+    }
+
+    /// A staged album folder moved out of staging, with a link left at its path, is no longer
+    /// staging: removal keeps the file the link leads to.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_removal_keeps_a_staged_copy_whose_album_folder_was_moved_out_and_linked_back() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let storage = root.path().join("storage");
+        let album = storage.join("staging").join("Album");
+        std::fs::create_dir_all(&album).expect("album");
+        let storage_dir = storage.to_str().expect("utf8");
+        let watch_state = state(storage_dir, storage_dir, &[]);
+        let mut gone = Vec::new();
+        for (i, name) in ["moved.mp4", "missing.mp4"].iter().enumerate() {
+            let path = album.join(name);
+            std::fs::write(&path, vec![i as u8 + 1; 4096]).expect("staged copy");
+            let full = path.to_str().expect("utf8");
+            let stat = super::super::file_stat(&std::fs::symlink_metadata(full).expect("stat"));
+            let (id, sha256) = (format!("{i}").repeat(64), sha256_file(full).expect("hash"));
+            watch_state.ledger.lock().expect("ledger").insert(
+                format!("{STAGED}Album/{name}"),
+                json!({ "id": id, "sha256": sha256, "size": stat.size, "mtimeMs": stat.mtime_ms.trunc() as i64 }),
+            );
+            gone.push((id, sha256));
+        }
+        // The album folder moves out of staging, and a link takes its place.
+        let outside = root.path().join("elsewhere");
+        std::fs::rename(&album, &outside).expect("move out");
+        std::os::unix::fs::symlink(&outside, &album).expect("link");
+        // One file is gone from the moved folder; its sidecar is still there.
+        std::fs::remove_file(outside.join("missing.mp4")).expect("missing");
+        std::fs::write(outside.join("missing.mp4.json"), "{}").expect("sidecar");
+
+        let out = watch_state.forget_imported(&gone).await;
+
+        let kept: Vec<_> = gone
+            .iter()
+            .map(|(id, sha256)| (format!("{id}/{sha256}"), "kept"))
+            .collect();
+        assert_eq!(out, kept);
+        assert!(
+            outside.join("moved.mp4").exists(),
+            "the file outside staging survives"
+        );
+        assert!(
+            outside.join("missing.mp4.json").exists(),
+            "the sidecar outside staging survives"
+        );
+    }
+
+    /// A file that takes the path while removal hashes the recorded one is not the recorded file,
+    /// so removal keeps it.
+    #[test]
+    fn a_file_that_replaced_the_staged_copy_while_it_was_hashed_is_kept() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("swapped.mp4");
+        std::fs::write(&path, vec![1; 4096])?;
+        let full = path.to_str().expect("utf8");
+        let stat = super::super::file_stat(&std::fs::symlink_metadata(full)?);
+        let row = json!({ "sha256": sha256_file(full)?, "size": stat.size, "mtimeMs": stat.mtime_ms.trunc() as i64 });
+        let recorded = recorded_file(full, dir.path().to_str().expect("utf8"), &row, |p| {
+            let digest = sha256_file(p);
+            let new = dir.path().join("swapped.new");
+            std::fs::write(&new, vec![2; 4096])?;
+            std::fs::rename(&new, p)?;
+            digest
+        })?;
+        assert!(recorded.is_none(), "removal keeps the replacement");
+        Ok(())
+    }
 }

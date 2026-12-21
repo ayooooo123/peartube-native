@@ -427,6 +427,7 @@ async fn youtube_watch_returns_a_storyboard_whose_sheets_are_private_thumb_token
 #[cfg(unix)]
 #[tokio::test]
 async fn ubit_watch_replies_at_once_and_a_storyboard_only_follow_up_brings_the_frames() {
+    use std::fs;
     use std::os::unix::fs::PermissionsExt;
 
     let youtube = FakeYoutube::start().await;

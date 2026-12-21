@@ -39,6 +39,7 @@ use crate::meta_wire::{
     encode_list, encode_meta_op, fold_prefix3, fold_text, meta_discovery_topic,
     shard_index_for_hash_hex,
 };
+use crate::node::key_order::KeyOrder;
 use crate::node::meta_helpers::{
     ArtDiskCache, CacheLocalMetaInput, CacheLocalMetaResult, MAX_BUCKET_CAP, MetaApply, MetaBatch,
     MetaBatchHook, MetaCardWithSource, MetaDetailWithSource, MetaGrantResult, MetaListWithCards,
@@ -287,6 +288,8 @@ pub struct MetaStore {
     /// Ordered list of active metadata source keys (preserves subscription priority order).
     source_order: Mutex<Vec<String>>,
     sources: Mutex<HashMap<String, Arc<MetaSource>>>,
+    /// Adds and removals of each channel, one after another in request order.
+    order: KeyOrder,
     shard_pool: Mutex<ShardPool>,
     peer_mesh: OnceLock<Arc<MetaPeerMesh>>,
     conn_unsub: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
@@ -325,6 +328,7 @@ impl MetaStore {
             closed: AtomicBool::new(false),
             source_order: Mutex::new(Vec::new()),
             sources: Mutex::new(HashMap::new()),
+            order: KeyOrder::default(),
             shard_pool: Mutex::new(ShardPool::new()),
             peer_mesh: OnceLock::new(),
             conn_unsub: Mutex::new(None),
@@ -821,6 +825,9 @@ impl MetaStore {
         seed_full: Option<bool>,
     ) -> Result<MetaSourceInfo, String> {
         let parsed = parse_meta_spec(key_or_uri, alias, seed_full)?;
+        // After the removals of this channel sent before it, topic leave and unregistering
+        // included, and before those sent after it (see `KeyOrder`).
+        let _turn = self.order.turn(&parsed.key).await;
         let existing = lock(&self.sources).get(&parsed.key).cloned();
         if let Some(src) = existing {
             if !parsed.alias.is_empty() {
@@ -851,11 +858,14 @@ impl MetaStore {
     }
 
     async fn close_source_record(&self, src: &MetaSource) {
+        // Let the resubscribe test pause here with the old wakeup still registered.
+        #[cfg(test)]
+        tokio::task::yield_now().await;
         src.closed.store(true, Ordering::Release);
         let scope_id = format!("meta:{}", src.key);
         let disc = hypercore::crypto::discovery_key(&src.bee.key);
         let topic = meta_discovery_topic(&src.bee.key);
-        self.deps.net.leave_overlay_topic(&scope_id).await;
+        self.deps.net.leave_overlay_topic(&scope_id);
         self.deps.replication.unregister_topic(disc, &scope_id);
         self.deps.replication.unregister_topic(topic, &scope_id);
 
@@ -881,6 +891,9 @@ impl MetaStore {
     /// Removes and closes a subscribed metadata channel.
     pub async fn remove_source(&self, key: &str) -> Result<bool, String> {
         let k = key.trim().to_ascii_lowercase();
+        // Held to the end of the close: an add of this channel sent meanwhile waits for it, and
+        // this waits for an add sent before it, or it found nothing and the add then opened it.
+        let turn = self.order.turn(&k).await;
         let removed = lock(&self.sources).remove(&k);
         lock(&self.source_order).retain(|entry| entry != &k);
         let Some(src) = removed else {
@@ -888,6 +901,7 @@ impl MetaStore {
         };
         self.caches.removed.clear_source(&k);
         self.close_source_record(&src).await;
+        drop(turn);
         (self.deps.update)();
         Ok(true)
     }
@@ -2108,6 +2122,64 @@ mod tests {
             "the cached snapshot bee kept the root it opened with"
         );
         session.close();
+        node.close().await.expect("close node");
+    }
+    /// An add of a metadata channel sent while its removal still closes waits for that close.
+    /// Side by side, the add opened the channel and registered its scope, and the close then
+    /// unregistered it, so the channel subscribed again replicated nothing until a restart. A
+    /// second removal sent after that add waits for it in turn: it found no channel, answered
+    /// `false`, and the add then subscribed the channel the user removed last.
+    #[tokio::test]
+    async fn a_resubscribe_waits_for_the_removal_in_flight() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let node = create_node(json!({
+            "storage": dir.path(), "bootstrap": ["127.0.0.1:9"], "worklet": false
+        }))
+        .await
+        .expect("node");
+        let meta = Arc::clone(node.meta());
+        let key = meta.create_channel(None).await.expect("meta channel").key;
+        let scope = format!("meta:{key}");
+        let disc = hypercore::crypto::discovery_key(&parse_hex32(&key).expect("channel key"));
+        let scoped = |meta: &MetaStore| {
+            meta.deps
+                .replication
+                .scopes_for_discovery(&disc)
+                .contains(&scope)
+        };
+        assert!(scoped(&meta), "the channel's scope is registered");
+
+        let mut removing = std::pin::pin!(meta.remove_source(&key));
+        assert!(futures_util::poll!(&mut removing).is_pending());
+        assert!(meta.require_source(&key).is_err());
+
+        // No background task runs between these polls. Opening takes the scope's wakeup
+        // before its first await; it must not acquire the one about to be destroyed.
+        let wakeup = meta.deps.replication.wakeup_for(&scope);
+        let holders = Arc::strong_count(&wakeup);
+        let mut adding = std::pin::pin!(meta.add_source(&key, None));
+        assert!(futures_util::poll!(&mut adding).is_pending());
+        assert_eq!(
+            Arc::strong_count(&wakeup),
+            holders,
+            "the new subscription acquired the retiring wakeup"
+        );
+        let mut removing_again = std::pin::pin!(meta.remove_source(&key));
+        assert!(
+            futures_util::poll!(&mut removing_again).is_pending(),
+            "the second removal answered before the add sent ahead of it"
+        );
+        assert_eq!(removing.await, Ok(true));
+        adding.await.expect("the add");
+        assert!(
+            scoped(&meta),
+            "the removal unregistered the channel subscribed again"
+        );
+        assert_eq!(removing_again.await, Ok(true), "the second removal");
+        assert!(
+            meta.require_source(&key).is_err() && !scoped(&meta),
+            "the channel removed last is still subscribed"
+        );
         node.close().await.expect("close node");
     }
 }

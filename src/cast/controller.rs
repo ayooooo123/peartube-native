@@ -12,10 +12,14 @@ use std::time::Duration;
 use super::control::{command_to_wire, state_from_wire};
 use crate::control_protocol::Body;
 use crate::wire::peartube::{CastPair, CastSubscribe};
-use futures_util::future::BoxFuture;
+use futures_util::FutureExt;
+use futures_util::future::{BoxFuture, Shared};
 use serde_json::{Value, json};
 
-use crate::protocol::{ParsedUri, WatchEntry, format_watch_uri, is_hex64, parse_uri};
+use crate::protocol::{
+    ParsedUri, WatchEntry, clean_text, encode_uri_component, format_watch_uri,
+    format_watch_uri_with_peers, is_hex64, parse_uri,
+};
 
 use super::CastError;
 use super::control::{
@@ -40,6 +44,99 @@ fn text(params: &Value, key: &str) -> String {
         .map(state::text_value)
         .filter(|text| text != "null" && text != "undefined")
         .unwrap_or_default()
+}
+
+/// The most of a load's link the wire carries (`command_to_wire`, `src/cast-control.js`).
+const MAX_LINK: usize = 2048;
+
+/// `castWatchLink`: a cast load's watch link, cut to what the wire carries. The title gives way
+/// first, a whole character at a time, so the channel and its kind stay; relay peer hints go only
+/// when the link is still too long without a title.
+pub fn cast_watch_link(entry: &WatchEntry, source: &str, peers: &[String]) -> String {
+    let link = format_watch_uri_with_peers(entry, source, "channel", peers);
+    if link.len() <= MAX_LINK {
+        return link;
+    }
+    let mut over = link.len() - MAX_LINK;
+    let mut title: Vec<char> = clean_text(Some(&entry.title), &entry.id).chars().collect();
+    while over > 0 {
+        let Some(ch) = title.pop() else {
+            break;
+        };
+        over = over.saturating_sub(encode_uri_component(ch.encode_utf8(&mut [0; 4])).len());
+    }
+    let cut = WatchEntry {
+        title: title.into_iter().collect(),
+        ..entry.clone()
+    };
+    let mut peers = peers;
+    let mut link = format_watch_uri_with_peers(&cut, source, "channel", peers);
+    while let Some((_, kept)) = peers.split_last()
+        && link.len() > MAX_LINK
+    {
+        peers = kept;
+        link = format_watch_uri_with_peers(&cut, source, "channel", peers);
+    }
+    link
+}
+
+/// `describeCastLink`: what a cast load link carries, for the sender's log: its kind, the first 8
+/// hex digits of its media key and the names of its query parameters, with the number of peer
+/// hints. Never a value: a key, a source or a peer is a capability, and a stream URL can name a
+/// host.
+pub fn describe_cast_link(link: &str) -> String {
+    let lower = link.get(..8).map(str::to_ascii_lowercase);
+    if lower.as_deref() == Some("https://")
+        || lower.as_deref().is_some_and(|l| l.starts_with("http://"))
+    {
+        return "http stream".to_owned();
+    }
+    let unknown = || "unknown link".to_owned();
+    let Some(rest) = link
+        .get(..11)
+        .filter(|scheme| scheme.eq_ignore_ascii_case("peartube://"))
+        .and_then(|_| link.get(11..))
+    else {
+        return unknown();
+    };
+    let kind_len = rest
+        .bytes()
+        .take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+        .count();
+    if kind_len == 0 || rest.as_bytes().get(kind_len) != Some(&b'/') {
+        return unknown();
+    }
+    let (kind, rest) = (&rest[..kind_len], &rest[kind_len + 1..]);
+    let key = rest
+        .get(..8)
+        .filter(|head| head.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    let query = rest.split_once('?').map_or("", |(_, query)| query);
+    // `(.*)$` stops at a line terminator.
+    if query.contains(['\n', '\r', '\u{2028}', '\u{2029}']) {
+        return unknown();
+    }
+    let params: Vec<String> = url::form_urlencoded::parse(query.as_bytes())
+        .map(|(name, value)| {
+            if name == "peers" {
+                let count = value.split(',').filter(|hint| !hint.is_empty()).count();
+                format!("peers({count})")
+            } else {
+                name.into_owned()
+            }
+        })
+        .collect();
+    format!(
+        "{kind} {} params={}",
+        key.map_or("?".to_owned(), |key| format!(
+            "{}…",
+            key.to_ascii_lowercase()
+        )),
+        if params.is_empty() {
+            "none".to_owned()
+        } else {
+            params.join(",")
+        }
+    )
 }
 
 fn cast_error(message: impl Into<String>) -> CastError {
@@ -70,17 +167,138 @@ impl Default for ControllerOptions {
     }
 }
 
-/// One cast or attach that owns the session.
+/// The receiver's peer, as one channel joined it: under an owner of its own (`cast:<n>`), so the
+/// end of one channel never leaves a peer that another one, a pairing or a newer cast, still uses.
+/// Dropped, it leaves the peer.
+struct PeerJoin {
+    node: Arc<dyn CastPeer>,
+    key: String,
+    owner: String,
+}
+
+impl Drop for PeerJoin {
+    fn drop(&mut self) {
+        self.node.leave_peer(&self.key, &self.owner);
+    }
+}
+
+/// `withReceiver`: a cast channel to a receiver and the peer join under it. Dropped, it closes the
+/// channel and leaves the peer, so an open that fails, times out or is replaced ends both; only a
+/// session made active keeps them.
+struct ReceiverLink {
+    control: Control,
+    transport: &'static str,
+    _join: PeerJoin,
+}
+
+impl Drop for ReceiverLink {
+    fn drop(&mut self) {
+        // The channel first; `_join` drops after this and leaves the peer.
+        self.control.close();
+    }
+}
+
+/// One cast or attach that owns the session. Dropped, it ends the session's channel and join;
+/// never drop one under the `active` lock: its channel's close callback takes that lock.
 struct Active {
     /// Distinguishes two sessions of the same receiver in the event and close callbacks.
     serial: u64,
+    /// A failed Play can leave this session in charge. A pending Stop cannot.
+    recovery: u64,
+    pending_stops: usize,
     receiver_id: String,
     receiver_name: String,
-    public_key: String,
-    transport: &'static str,
-    pair_token: String,
+    stop_target: Option<ReceiverTarget>,
     state: CastState,
-    control: Control,
+    remote: Arc<Remote>,
+}
+
+struct Remote {
+    pair_token: String,
+    link: ReceiverLink,
+}
+
+enum StopTarget {
+    Live(Arc<Remote>),
+    /// The receiver's id and target, and the reconnect to it under way.
+    Recovering(
+        String,
+        ReceiverTarget,
+        Option<tokio::sync::oneshot::Receiver<Arc<Remote>>>,
+    ),
+}
+
+#[derive(Default)]
+struct PendingLoad {
+    live: std::sync::Weak<Remote>,
+    /// The receiver's id and target.
+    target: Option<(String, ReceiverTarget)>,
+    connecting: Option<tokio::sync::oneshot::Receiver<Arc<Remote>>>,
+}
+
+impl PendingLoad {
+    fn take(&mut self) -> Option<StopTarget> {
+        let pending = std::mem::take(self);
+        if let Some(remote) = pending
+            .live
+            .upgrade()
+            .filter(|r| !r.link.control.is_closed())
+        {
+            return Some(StopTarget::Live(remote));
+        }
+        pending
+            .target
+            .map(|(id, target)| StopTarget::Recovering(id, target, pending.connecting))
+    }
+}
+
+impl Remote {
+    async fn stop(&self, inner: &Inner, generation: u64) -> Result<(), CastError> {
+        let command = command_to_wire(&json!({"action":"stop"}), self.pair_token.clone());
+        let mut call = std::pin::pin!(self.link.control.call(2, command.into(), DEFAULT_TIMEOUT));
+        let first = {
+            let _active = lock(&inner.active);
+            if inner.attempt.load(Ordering::Acquire) != generation
+                || inner.closing.load(Ordering::Acquire)
+            {
+                return Err(cast_error("A newer cast or stop replaced this one"));
+            }
+            call.as_mut().now_or_never()
+        };
+        let reply = match first {
+            Some(reply) => reply,
+            None => call.await,
+        };
+        self.link.control.close();
+        reply.map(drop).map_err(Into::into)
+    }
+}
+
+/// A pending lookup supersedes an unsent Load, but not a recovery or a Load
+/// the TV has already received. Only Stop or a committed replacement ends those.
+#[derive(Clone, Copy)]
+struct OpenAttempt {
+    generation: u64,
+    intent: Option<u64>,
+}
+
+/// A refused or cancelled control Stop leaves the live TV usable. If its link
+/// closed, on_close owns cleanup even when the pending call wakes first.
+struct PendingStop<'a> {
+    inner: &'a Inner,
+    serial: u64,
+}
+
+impl Drop for PendingStop<'_> {
+    fn drop(&mut self) {
+        let mut active = lock(&self.inner.active);
+        if let Some(session) = active.as_mut()
+            && session.serial == self.serial
+            && !session.remote.link.control.is_closed()
+        {
+            session.pending_stops -= 1;
+        }
+    }
 }
 
 impl Active {
@@ -88,7 +306,7 @@ impl Active {
         json!({
             "receiverId": self.receiver_id,
             "receiverName": self.receiver_name,
-            "transport": self.transport,
+            "transport": self.remote.link.transport,
             "state": state::to_json(&self.state)
         })
     }
@@ -106,14 +324,56 @@ struct Inner {
     browse_host: Mutex<Option<Option<String>>>,
     local_receiver: Mutex<Option<Arc<Receiver>>>,
     active: Mutex<Option<Active>>,
+    /// Published under the active lock only while Load can already be playing.
+    /// A weak reference cannot keep an abandoned channel or peer join alive.
+    pending_load: Mutex<PendingLoad>,
     stream_relay: super::stream_relay::CastStreamRelay,
+    play_intent: AtomicU64,
     attempt: AtomicU64,
+    /// Per TV, the newest cast or attach until it settles. A connection carries one cast channel,
+    /// so a newer one to the same TV waits for it before it opens its own, and an attach to that
+    /// TV shares it while no stop came after it. A TV slow to answer never holds up another one.
+    opening: Mutex<HashMap<String, Opening>>,
     serial: AtomicU64,
+    /// Numbers each channel's peer join owner (`cast:<n>`).
+    holds: AtomicU64,
     closing: AtomicBool,
     get_node: Arc<dyn Fn() -> Option<Arc<dyn CastPeer>> + Send + Sync>,
     get_lan_host: Arc<dyn Fn() -> Option<String> + Send + Sync>,
     mdns: bool,
     on_change: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+type SessionResult = Result<Value, CastError>;
+
+enum SessionStart {
+    Play(u64, Option<super::stream_relay::ActiveRoute>),
+    Attach,
+    Recover(u64),
+}
+
+/// Takes a Stop-only dial's entry from `opening` once it ends, unless a newer one replaced it.
+struct Settle<'a>(&'a Inner, String, u64);
+
+impl Drop for Settle<'_> {
+    fn drop(&mut self) {
+        let mut opening = lock(&self.0.opening);
+        if opening
+            .get(&self.1)
+            .is_some_and(|kept| kept.serial == self.2)
+        {
+            opening.remove(&self.1);
+        }
+    }
+}
+
+/// One cast or attach to a TV under way, as `opening` keeps it.
+struct Opening {
+    /// Tells this one from a newer one that replaced it in the map.
+    serial: u64,
+    /// `attempt` once it began: an attach shares it only while no newer cast or stop came.
+    attempt: u64,
+    done: Shared<BoxFuture<'static, SessionResult>>,
 }
 
 impl Inner {
@@ -130,9 +390,9 @@ impl Inner {
         (self.get_node)()
     }
 
-    fn persist_saved(&self) {
+    fn persist_saved(&self) -> Result<(), super::pairing::PairingError> {
         let saved = lock(&self.saved).clone();
-        let _ = saved.save(&self.storage);
+        saved.save(&self.storage)
     }
 
     fn discovered(&self) -> Vec<DiscoveredReceiver> {
@@ -229,14 +489,15 @@ impl Inner {
         })
     }
 
-    /// `connectReceiver`: the connection to the receiver's node and the cast channel on it.
+    /// `withReceiver`: the connection to the receiver's node and the cast channel on it, joined
+    /// under an owner of this channel's own. A failure here leaves the peer again.
     async fn connect_receiver(
         &self,
         public_key: &str,
         lan: Option<LanAddress>,
         current: bool,
         handlers: ControlHandlers,
-    ) -> Result<(Control, &'static str), CastError> {
+    ) -> Result<ReceiverLink, CastError> {
         if !is_hex64(public_key) {
             return Err(cast_error(
                 "This receiver has no key: pair it again with its link or code",
@@ -251,37 +512,160 @@ impl Inner {
             return Err(cast_error("P2P node is not started"));
         };
         node.join_lan_topic("cast", cast_lan_topic());
-        // `connectReceiver`: one `connectPeer`, one channel on it. The only retry in a setup is
-        // `startSession`'s, one connection later; a connection that went away here is an error.
+        let owner = format!("cast:{}", self.holds.fetch_add(1, Ordering::AcqRel) + 1);
+        let join = PeerJoin {
+            node: node.clone(),
+            key: public_key.to_owned(),
+            owner,
+        };
+        // One `connectPeer`, one channel on it. The only retry in a setup is `startSession`'s,
+        // one connection later; a connection that went away here is an error.
         let conn = node
-            .connect_peer(public_key, lan.clone(), Duration::from_secs(30))
+            .connect_peer(public_key, &join.owner, lan, Duration::from_secs(30))
             .await?;
         let transport = if conn.is_lan() { "lan" } else { "p2p" };
         let control = open_control(&conn.mux(), handlers, DEFAULT_TIMEOUT).await?;
-        Ok((control, transport))
+        Ok(ReceiverLink {
+            control,
+            transport,
+            _join: join,
+        })
     }
 
-    fn close_active_transport(&self) {
-        self.attempt.fetch_add(1, Ordering::AcqRel);
-        let session = lock(&self.active).take();
-        if let Some(session) = session {
-            session.control.close();
-            if !session.public_key.is_empty()
-                && let Some(node) = self.node()
-            {
-                node.leave_peer(&session.public_key);
-            }
+    /// Reserve the Play before any wait. Route changes and claim use the same lock.
+    fn begin_play(&self) -> u64 {
+        let _active = lock(&self.active);
+        self.play_intent.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    fn retire(&self) -> (u64, Option<StopTarget>) {
+        let mut active = lock(&self.active);
+        self.play_intent.fetch_add(1, Ordering::AcqRel);
+        let generation = self.attempt.fetch_add(1, Ordering::AcqRel) + 1;
+        self.stream_relay.clear();
+        let target = active
+            .take()
+            .map(|session| StopTarget::Live(session.remote))
+            .or_else(|| lock(&self.pending_load).take());
+        (generation, target)
+    }
+
+    async fn stop_target(
+        self: &Arc<Self>,
+        target: StopTarget,
+        generation: u64,
+    ) -> Result<(), CastError> {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let remote = match target {
+                StopTarget::Live(remote) => remote,
+                StopTarget::Recovering(receiver_id, target, ready) => {
+                    if let Some(ready) = ready
+                        && let Ok(remote) = ready.await
+                    {
+                        remote
+                    } else {
+                        self.still_current(OpenAttempt {
+                            generation,
+                            intent: None,
+                        })?;
+                        return self.stop_alone(receiver_id, target, generation).await;
+                    }
+                }
+            };
+            remote.stop(self, generation).await
+        })
+        .await
+        .map_err(|_| cast_error("Timed out stopping the receiver"))?
+    }
+
+    /// A Stop-only dial. It holds the TV's cast channel: a newer cast to that TV waits for it, as
+    /// for an opening, and no attach shares it (its `attempt` is none's).
+    async fn stop_alone(
+        self: &Arc<Self>,
+        receiver_id: String,
+        target: ReceiverTarget,
+        generation: u64,
+    ) -> Result<(), CastError> {
+        let inner = self.clone();
+        let done = async move {
+            let link = inner
+                .connect_receiver(
+                    &target.public_key,
+                    target.lan,
+                    target.current,
+                    ControlHandlers::default(),
+                )
+                .await?;
+            let remote = Remote {
+                pair_token: target.token,
+                link,
+            };
+            remote.stop(&inner, generation).await.map(|()| Value::Null)
         }
+        .boxed()
+        .shared();
+        let serial = self.serial.fetch_add(1, Ordering::AcqRel) + 1;
+        lock(&self.opening).insert(
+            receiver_id.clone(),
+            Opening {
+                serial,
+                attempt: 0,
+                done: done.clone(),
+            },
+        );
+        let _settle = Settle(self, receiver_id, serial);
+        done.await.map(drop)
     }
 
-    /// One setup attempt: open the channel, subscribe, send the command.
+    /// `stillCurrent`: whether no newer cast, attach or stop came after `mine`.
+    fn check_play(&self, mine: u64) -> Result<(), CastError> {
+        if crate::backend::cast_replaced()
+            || self.closing.load(Ordering::Acquire)
+            || mine != self.play_intent.load(Ordering::Acquire)
+        {
+            return Err(cast_error("A newer cast or stop replaced this one"));
+        }
+        Ok(())
+    }
+
+    fn still_current(&self, mine: OpenAttempt) -> Result<(), CastError> {
+        if let Some(intent) = mine.intent {
+            self.check_play(intent)?;
+        }
+        if self.closing.load(Ordering::Acquire)
+            || mine.generation != self.attempt.load(Ordering::Acquire)
+        {
+            return Err(cast_error("A newer cast or stop replaced this one"));
+        }
+        Ok(())
+    }
+
+    /// One setup attempt: open the channel, subscribe, send the command. Each wait can outlast a
+    /// stop or a newer cast: after each, a replaced attempt sends the TV nothing more.
     async fn attempt_session(
         self: &Arc<Self>,
         receiver_id: &str,
         target: &ReceiverTarget,
         command: Value,
         timeout: Duration,
+        mine: OpenAttempt,
     ) -> Result<Active, CastError> {
+        let recovery = {
+            let _active = lock(&self.active);
+            self.still_current(mine)?;
+            let mut pending = lock(&self.pending_load);
+            if pending
+                .target
+                .as_ref()
+                .is_some_and(|(_, tv)| tv.public_key == target.public_key)
+            {
+                let (send, ready) = tokio::sync::oneshot::channel();
+                pending.connecting = Some(ready);
+                Some(send)
+            } else {
+                None
+            }
+        };
         let serial = self.serial.fetch_add(1, Ordering::AcqRel) + 1;
         let event_inner = self.clone();
         let close_inner = self.clone();
@@ -300,31 +684,26 @@ impl Inner {
                 event_inner.emit_change();
             }
         });
-        let receiver_name = target.name.clone();
-        let receiver_for_attach = receiver_id.to_owned();
-        let on_close: OpenHandler = Arc::new(move |control: Control| {
+        let on_close: OpenHandler = Arc::new(move |_: Control| {
             let taken = {
                 let mut active = lock(&close_inner.active);
-                match active.as_ref() {
-                    Some(session) if session.serial == serial => active.take(),
+                match active.as_mut() {
+                    Some(session) if session.serial == serial => {
+                        if session.pending_stops != 0 {
+                            close_inner.stream_relay.clear();
+                        } else if let Some(target) = session.stop_target.take() {
+                            // Only a Load, not a status-only attach, owns Stop across reconnect.
+                            lock(&close_inner.pending_load).target =
+                                Some((session.receiver_id.clone(), target));
+                        }
+                        active.take()
+                    }
                     _ => None,
                 }
             };
-            if taken.is_none() {
-                return;
+            if let Some(session) = taken {
+                close_inner.disconnected(session);
             }
-            close_inner.emit_change();
-            if !close_inner.closing.load(Ordering::Acquire) {
-                // The channel closes with its connection, and a LAN link can replace a DHT link
-                // under a session. Take the remote back on the link that is left; if the TV is
-                // gone, the session ends.
-                let inner = close_inner.clone();
-                let receiver_id = receiver_for_attach.clone();
-                tokio::spawn(async move {
-                    let _ = inner.reattach(receiver_id).await;
-                });
-            }
-            let _ = control;
         });
         let handlers = ControlHandlers {
             handled: 1 << 3,
@@ -333,7 +712,7 @@ impl Inner {
             on_open: None,
             on_close: Some(on_close),
         };
-        let (control, transport) = self
+        let link = self
             .connect_receiver(
                 &target.public_key,
                 target.lan.clone(),
@@ -341,98 +720,292 @@ impl Inner {
                 handlers,
             )
             .await?;
-        let session_result = async {
-            control
-                .call(
-                    1,
-                    CastSubscribe {
-                        token: target.token.clone(),
-                    }
-                    .into(),
-                    DEFAULT_TIMEOUT,
-                )
-                .await?;
-            control
-                .call(
-                    2,
-                    command_to_wire(&command, target.token.clone()).into(),
-                    timeout,
-                )
-                .await
+        let remote = Arc::new(Remote {
+            pair_token: target.token.clone(),
+            link,
+        });
+        if let Some(ready) = recovery {
+            let _active = lock(&self.active);
+            // A Stop during the dial took the receiver and owns this channel.
+            // Otherwise publish it before Subscribe can block.
+            if mine.generation == self.attempt.load(Ordering::Acquire) {
+                let mut pending = lock(&self.pending_load);
+                pending.live = Arc::downgrade(&remote);
+                pending.connecting = None;
+            } else if lock(&self.pending_load).connecting.is_none() {
+                // Only a Stop that took the waiter can receive a stale dial.
+                drop(ready.send(remote.clone()));
+            }
         }
-        .await;
-        match session_result {
-            Ok(Body::CastState(reply)) => {
-                let Value::Object(state) = state_from_wire(reply) else {
-                    unreachable!()
-                };
-                Ok(Active {
-                    serial,
-                    receiver_id: receiver_id.to_owned(),
-                    receiver_name,
-                    public_key: target.public_key.clone(),
-                    transport,
-                    pair_token: target.token.clone(),
-                    state,
-                    control,
-                })
+        self.still_current(mine)?;
+        remote
+            .link
+            .control
+            .call(
+                1,
+                CastSubscribe {
+                    token: target.token.clone(),
+                }
+                .into(),
+                DEFAULT_TIMEOUT,
+            )
+            .await?;
+        let wire = command_to_wire(&command, target.token.clone());
+        let reply = {
+            let mut call = std::pin::pin!(remote.link.control.call(2, wire.into(), timeout));
+            // The first poll writes the frame. Stop must either prevent that write or
+            // see the exact channel that delivered Load, even before its reply.
+            let first = {
+                let _active = lock(&self.active);
+                self.still_current(mine)?;
+                if command["action"] == "load" {
+                    *lock(&self.pending_load) = PendingLoad {
+                        live: Arc::downgrade(&remote),
+                        target: Some((receiver_id.to_owned(), target.clone())),
+                        connecting: None,
+                    };
+                }
+                call.as_mut().now_or_never()
+            };
+            let result = match first {
+                Some(result) => result,
+                None => call.await,
+            };
+            if command["action"] == "load"
+                && let Err(error) = &result
+                && matches!(error.code.as_deref(), Some("HANDLER_ERROR" | "UNKNOWN_OP"))
+            {
+                // A lost reply is not a refusal. A newer Load can already own Stop.
+                let mut pending = lock(&self.pending_load);
+                if pending.live.ptr_eq(&Arc::downgrade(&remote)) {
+                    *pending = PendingLoad::default();
+                }
             }
-            Ok(_) => unreachable!("response type checked by the control channel"),
-            Err(error) => {
-                control.close();
-                Err(error.into())
-            }
+            result?
+        };
+        let Body::CastState(reply) = reply else {
+            unreachable!("response type checked by the control channel")
+        };
+        let Value::Object(state) = state_from_wire(reply) else {
+            unreachable!()
+        };
+        Ok(Active {
+            serial,
+            recovery: mine.generation,
+            pending_stops: 0,
+            receiver_id: receiver_id.to_owned(),
+            receiver_name: target.name.clone(),
+            stop_target: None,
+            state,
+            remote,
+        })
+    }
+
+    /// A successful command is never replayed. Release the old join before asking for
+    /// status on the remaining link. The open runs independently of the original waiter.
+    fn disconnected(self: &Arc<Self>, session: Active) {
+        let recovery = (session.pending_stops == 0).then_some(session.recovery);
+        let receiver_id = session.receiver_id;
+        drop(session.remote);
+        self.emit_change();
+        if let Some(generation) = recovery {
+            drop(self.start_session(
+                &receiver_id,
+                json!({ "action": "status" }),
+                Duration::from_secs(10),
+                SessionStart::Recover(generation),
+            ));
         }
     }
 
-    fn claim(&self, mine: u64, session: Active) -> Result<(), CastError> {
-        if mine != self.attempt.load(Ordering::Acquire) {
-            session.control.close();
+    /// Makes `session` the active one unless a newer cast, attach or stop came after `mine`;
+    /// a refused session ends its channel and join.
+    fn claim(&self, mine: OpenAttempt, mut session: Active) -> Result<bool, CastError> {
+        // Stop and replacement use the same lock as this check and installation.
+        let mut active = lock(&self.active);
+        // A queued worker Stop still needs this channel when it dispatches.
+        if self.closing.load(Ordering::Acquire)
+            || mine.generation != self.attempt.load(Ordering::Acquire)
+        {
+            drop(active);
+            drop(session);
             return Err(cast_error("A newer cast or stop replaced this one"));
         }
-        *lock(&self.active) = Some(session);
+        // finish marks the channel closed before on_close locks active. Either we see
+        // that mark here or the callback will take the session we install below.
+        if session.remote.link.control.is_closed() {
+            drop(active);
+            drop(session);
+            return Ok(false);
+        }
+        let pending = std::mem::take(&mut *lock(&self.pending_load));
+        if pending.live.ptr_eq(&Arc::downgrade(&session.remote)) {
+            session.stop_target = pending.target.map(|(_, target)| target);
+        }
+        let replaced = active.replace(session);
+        drop(active);
+        drop(replaced);
         self.emit_change();
-        Ok(())
+        Ok(true)
     }
 
-    async fn start_session(
+    /// Play owns its attempt from entry. Attach starts a new attempt but keeps the relay.
+    fn start_session(
         self: &Arc<Self>,
         receiver_id: &str,
         command: Value,
         timeout: Duration,
-    ) -> Result<Value, CastError> {
+        start: SessionStart,
+    ) -> Shared<BoxFuture<'static, SessionResult>> {
         let target = receiver_target(receiver_id, &self.discovered(), &lock(&self.saved).clone());
         if target.token.is_empty() && target.auth != "open" {
-            return Err(cast_error(format!(
+            return futures_util::future::ready(Err(cast_error(format!(
                 "Pair with {} using its 6-character TV code before casting",
                 target.name
-            )));
+            ))))
+            .boxed()
+            .shared();
         }
-        self.close_active_transport();
-        let mine = self.attempt.load(Ordering::Acquire);
+        let mut active = lock(&self.active);
+        let mine = match start {
+            SessionStart::Recover(generation) => {
+                let recovery = OpenAttempt {
+                    generation,
+                    intent: None,
+                };
+                if let Err(error) = self.still_current(recovery) {
+                    return futures_util::future::ready(Err(error)).boxed().shared();
+                }
+                recovery
+            }
+            SessionStart::Attach => OpenAttempt {
+                generation: self.attempt.fetch_add(1, Ordering::AcqRel) + 1,
+                intent: Some(self.play_intent.fetch_add(1, Ordering::AcqRel) + 1),
+            },
+            SessionStart::Play(intent, route) => {
+                if let Err(error) = self.check_play(intent) {
+                    return futures_util::future::ready(Err(error)).boxed().shared();
+                }
+                self.stream_relay.replace(route);
+                OpenAttempt {
+                    generation: self.attempt.fetch_add(1, Ordering::AcqRel) + 1,
+                    intent: Some(intent),
+                }
+            }
+        };
+        // A new open may wait for a delivered Load. Keep that Stop target
+        // until another Load is actually sent or a session takes over.
+        let mut previous = active.take();
+        if let Some(session) = previous.as_mut()
+            && session.pending_stops == 0
+            && let Some(target) = session.stop_target.take()
+        {
+            lock(&self.pending_load).target = Some((session.receiver_id.clone(), target));
+        }
+        let mut opening = lock(&self.opening);
+        let older = opening.get(receiver_id).map(|opening| opening.done.clone());
+        let inner = self.clone();
+        let id = receiver_id.to_owned();
+        // The settle task can poll the shared open, so carry the worker's intent with it.
+        let worker = crate::backend::CAST_INTENT.try_with(Clone::clone).ok();
+        let done = async move {
+            let open = inner.open_and_send(&id, target, command, timeout, mine, older);
+            match worker {
+                Some(intent) => crate::backend::CAST_INTENT.scope(intent, open).await,
+                None => open.await,
+            }
+        }
+        .boxed()
+        .shared();
+        let serial = self.serial.fetch_add(1, Ordering::AcqRel) + 1;
+        opening.insert(
+            receiver_id.to_owned(),
+            Opening {
+                serial,
+                attempt: mine.generation,
+                done: done.clone(),
+            },
+        );
+        drop(opening);
+        drop(active);
+        drop(previous);
+        let inner = self.clone();
+        let id = receiver_id.to_owned();
+        let settle = done.clone();
+        tokio::spawn(async move {
+            // Its caller reads the outcome; this task only waits for it to settle.
+            settle.map(drop).await;
+            let mut opening = lock(&inner.opening);
+            if opening.get(&id).is_some_and(|kept| kept.serial == serial) {
+                opening.remove(&id);
+            }
+        });
+        done
+    }
+
+    /// `openAndSend`: opens a session with a receiver and sends it `command`: a load, or a status
+    /// read to take over a TV that plays.
+    async fn open_and_send(
+        self: &Arc<Self>,
+        receiver_id: &str,
+        target: ReceiverTarget,
+        command: Value,
+        timeout: Duration,
+        mine: OpenAttempt,
+        older: Option<Shared<BoxFuture<'static, SessionResult>>>,
+    ) -> SessionResult {
+        // The older one has lost to this one: it closes its channel once its open or command
+        // settles.
+        if let Some(older) = older {
+            // The older attempt's caller reads its outcome; it only has to settle first.
+            older.map(drop).await;
+        }
+        self.still_current(mine)?;
+        // The link as the wire carries it: a link longer than the wire's limit loses its tail,
+        // parameters included.
+        if command.get("action").and_then(Value::as_str) == Some("load") {
+            let wire = command_to_wire(&command, target.token.clone());
+            let sent = command
+                .get("magnetUrl")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let trimmed = wire.magnet_url.encode_utf16().count() < sent.encode_utf16().count();
+            eprintln!(
+                "cast load link: {}{}",
+                describe_cast_link(&wire.magnet_url),
+                if trimmed { " (trimmed)" } else { "" }
+            );
+        }
         let first = self
-            .attempt_session(receiver_id, &target, command.clone(), timeout)
+            .attempt_session(receiver_id, &target, command.clone(), timeout, mine)
             .await;
-        match first {
+        let (command, mine, timeout) = match first {
             Ok(session) => {
-                self.claim(mine, session)?;
-                Ok(self.status())
+                if self.claim(mine, session)? {
+                    return Ok(self.status());
+                }
+                // The reply and close arrived together. The TV already accepted the
+                // command, so recover controls once without replaying Load.
+                (
+                    json!({"action":"status"}),
+                    OpenAttempt {
+                        intent: None,
+                        ..mine
+                    },
+                    Duration::from_secs(10),
+                )
             }
-            Err(error)
-                if error.message == "Receiver connection closed"
-                    && !self.closing.load(Ordering::Acquire) =>
-            {
-                // A LAN link can replace a DHT link under setup: retry once on the new connection.
-                // The retry keeps the outer `mine`: `attempt` only moves for a newer cast or a
-                // stop, and one of those must win over this session (`claim` refuses it).
-                let session = self
-                    .attempt_session(receiver_id, &target, command, timeout)
-                    .await?;
-                self.claim(mine, session)?;
-                Ok(self.status())
-            }
-            Err(error) => Err(error),
+            Err(error) if error.message == "Receiver connection closed" => (command, mine, timeout),
+            Err(error) => return Err(error),
+        };
+        self.still_current(mine)?;
+        let session = self
+            .attempt_session(receiver_id, &target, command, timeout, mine)
+            .await?;
+        if !self.claim(mine, session)? {
+            return Err(cast_error("Receiver connection closed"));
         }
+        Ok(self.status())
     }
 
     /// `resolveEntryToCast`.
@@ -475,6 +1048,7 @@ impl Inner {
             .unwrap_or_else(|| {
                 json!({
                     "key": key,
+                    "source": node.source_of(key),
                     "id": id,
                     "title": raw.get("title").cloned().unwrap_or(Value::Null),
                     "size": raw.get("size").cloned().unwrap_or(json!(0)),
@@ -486,6 +1060,8 @@ impl Inner {
     }
 
     async fn cast_play(self: &Arc<Self>, params: &Value) -> Result<Value, CastError> {
+        let mine = self.begin_play();
+        self.check_play(mine)?;
         let Some(node) = self.node() else {
             return Err(cast_error("P2P node is not started"));
         };
@@ -500,15 +1076,15 @@ impl Inner {
             if !super::stream_relay::is_http_stream_url(&stream_url) {
                 return Err(cast_error("Stream URL must start with http:// or https://"));
             }
-            let magnet_url = if super::stream_relay::url_is_loopback(&stream_url) {
+            let (magnet_url, route) = if super::stream_relay::url_is_loopback(&stream_url) {
                 let lan_host = (self.get_lan_host)()
                     .filter(|host| !host.trim().is_empty())
                     .or_else(super::stream_relay::fallback_lan_host)
                     .unwrap_or_default();
-                self.stream_relay.expose(&stream_url, &lan_host).await?
+                let (url, route) = self.stream_relay.prepare(&stream_url, &lan_host).await?;
+                (url, Some(route))
             } else {
-                self.stream_relay.clear();
-                stream_url
+                (stream_url, None)
             };
             let entry_key = text(params, "key");
             let entry_id = text(params, "id");
@@ -523,20 +1099,29 @@ impl Inner {
                     "size": entry_size,
                     "sha256": ""
                 },
-                "magnetUrl": magnet_url,
+                "magnetUrl": magnet_url.clone(),
                 "startPositionMs": start_position_ms
             });
+            let relayed = route.is_some();
             let result = self
-                .start_session(&receiver_id, command, Duration::from_secs(20))
+                .start_session(
+                    &receiver_id,
+                    command,
+                    Duration::from_secs(20),
+                    SessionStart::Play(mine, route),
+                )
                 .await;
-            if result.is_err() {
-                self.stream_relay.clear();
+            if relayed && result.is_err() {
+                // Only this cast's stream: a newer cast that replaced this one may already have
+                // exposed its own.
+                self.stream_relay.release(&magnet_url);
             }
             return result;
         }
         let key = text(params, "key");
         let uri = text(params, "uri");
         let (item, raw) = self.resolve_entry_to_cast(&node, &key, &uri).await?;
+        self.check_play(mine)?;
         // A sender that holds the film opens it, so the TV fetches it from this device over their
         // connection. One that does not leaves the download to the TV: no second 4K stream onto a
         // phone's Wi-Fi.
@@ -544,12 +1129,22 @@ impl Inner {
         let cached = item.get("cachedBytes").map(state::num).unwrap_or(0.0) > 0.0;
         if local || cached {
             node.warm(&raw).await;
+            self.check_play(mine)?;
         }
         let source = item
             .get("source")
             .map(state::text_value)
             .unwrap_or_default();
-        self.stream_relay.clear();
+        // With its channel, so the TV joins that channel's swarm; without one (a global-search
+        // hit), with the relays that answered the search with it, as many as fit in the link the
+        // wire carries.
+        let watch = watch_entry_from(&raw);
+        let peers = if is_hex64(&source) {
+            Vec::new()
+        } else {
+            let offset = watch.blob.map_or(0, |blob| blob.block_offset);
+            node.search_holders(&format!("{}:{offset}", watch.blobs))
+        };
         let command = json!({
             "action": "load",
             "entry": {
@@ -559,46 +1154,79 @@ impl Inner {
                 "size": item.get("size").cloned().unwrap_or(json!(0)),
                 "sha256": item.get("sha256").cloned().unwrap_or(Value::Null)
             },
-            // With its channel, so the TV joins that channel's swarm.
-            "magnetUrl": format_watch_uri(&watch_entry_from(&raw), &source, "channel"),
+            "magnetUrl": cast_watch_link(&watch, &source, &peers),
             "startPositionMs": start_position_ms
         });
-        self.start_session(&receiver_id, command, Duration::from_secs(20))
-            .await
+        self.start_session(
+            &receiver_id,
+            command,
+            Duration::from_secs(20),
+            SessionStart::Play(mine, None),
+        )
+        .await
     }
 
-    /// Reconnects as a remote control to a TV receiver that is already playing on its own.
-    /// The on-close re-attach, boxed so the async fn type does not recurse into itself.
-    fn reattach(self: &Arc<Self>, receiver_id: String) -> BoxFuture<'static, ()> {
-        let inner = self.clone();
-        Box::pin(async move {
-            let _ = inner
-                .cast_attach(&json!({ "receiverId": receiver_id }))
-                .await;
-        })
-    }
-
+    /// While a TV is slow to answer, the app may ask again from several places; those asks share
+    /// the one in flight, so none replaces it before it opens.
     async fn cast_attach(self: &Arc<Self>, params: &Value) -> Result<Value, CastError> {
         let receiver_id = text(params, "receiverId");
+        let in_flight = lock(&self.opening)
+            .get(&receiver_id)
+            .filter(|opening| opening.attempt == self.attempt.load(Ordering::Acquire))
+            .map(|opening| opening.done.clone());
+        if let Some(done) = in_flight {
+            return done.await;
+        }
         self.start_session(
             &receiver_id,
             json!({ "action": "status" }),
             Duration::from_secs(10),
+            SessionStart::Attach,
         )
         .await
     }
 
     async fn cast_control(self: &Arc<Self>, cmd: &Value) -> Result<Value, CastError> {
-        let (control, pair_token, serial) = {
-            let active = lock(&self.active);
-            let Some(session) = active.as_ref() else {
+        let stop = cmd.get("action").and_then(Value::as_str) == Some("stop");
+        let target = {
+            let mut active = lock(&self.active);
+            if stop {
+                self.play_intent.fetch_add(1, Ordering::AcqRel);
+                let mine = self.attempt.fetch_add(1, Ordering::AcqRel) + 1;
+                if active.is_none() {
+                    self.stream_relay.clear();
+                }
+                if let Some(session) = active.as_mut() {
+                    session.recovery = mine;
+                    session.pending_stops += 1;
+                }
+            }
+            if let Some(session) = active.as_ref() {
+                Ok((session.remote.clone(), session.serial))
+            } else if stop && let Some(target) = lock(&self.pending_load).take() {
+                Err((target, self.attempt.load(Ordering::Acquire)))
+            } else {
                 return Err(cast_error("No active cast session"));
-            };
-            (
-                session.control.clone(),
-                session.pair_token.clone(),
-                session.serial,
-            )
+            }
+        };
+        let (remote, serial) = match target {
+            Ok(active) => active,
+            Err((target, generation)) => {
+                self.stop_target(target, generation).await?;
+                self.emit_change();
+                return Ok(self.status());
+            }
+        };
+        let control = remote.link.control.clone();
+        let pair_token = remote.pair_token.clone();
+        drop(remote);
+        let _pending_stop = if stop {
+            Some(PendingStop {
+                inner: self,
+                serial,
+            })
+        } else {
+            None
         };
         let Body::CastState(reply) = control
             .call(2, command_to_wire(cmd, pair_token).into(), DEFAULT_TIMEOUT)
@@ -615,25 +1243,31 @@ impl Inner {
                 session.state = next;
             }
         }
-        let stop = cmd.get("action").and_then(Value::as_str) == Some("stop");
-        if stop
-            && lock(&self.active)
+        if stop {
+            let mut active = lock(&self.active);
+            if active
                 .as_ref()
                 .is_some_and(|session| session.serial == serial)
-        {
-            self.stream_relay.clear();
-            self.close_active_transport();
+            {
+                self.stream_relay.clear();
+                let previous = active.take();
+                drop(active);
+                drop(previous);
+            }
         }
         self.emit_change();
         Ok(self.status())
     }
 
     async fn cast_stop(self: &Arc<Self>, stop_playback: bool) -> Result<Value, CastError> {
-        if stop_playback && lock(&self.active).is_some() {
-            let _ = self.cast_control(&json!({ "action": "stop" })).await;
+        // Stop only the session we retired, even if a new Play starts during the reply.
+        if let (generation, Some(target)) = self.retire() {
+            if stop_playback {
+                drop(self.stop_target(target, generation).await);
+            } else if let StopTarget::Live(remote) = target {
+                remote.link.control.close();
+            }
         }
-        self.stream_relay.clear();
-        self.close_active_transport();
         self.emit_change();
         Ok(self.status())
     }
@@ -715,7 +1349,7 @@ impl Inner {
             token: token.clone(),
         };
         if record.token.is_empty() {
-            let (control, _transport) = self
+            let link = self
                 .connect_receiver(
                     &key,
                     disc.as_ref().and_then(|disc| disc.lan.clone()),
@@ -723,7 +1357,8 @@ impl Inner {
                     ControlHandlers::default(),
                 )
                 .await?;
-            let reply = control
+            let reply = link
+                .control
                 .call(
                     0,
                     CastPair {
@@ -733,21 +1368,14 @@ impl Inner {
                     DEFAULT_TIMEOUT,
                 )
                 .await;
+            // The pairing's channel and join end here, paired or not; a live session to the
+            // same TV keeps its own join.
+            drop(link);
             let reply = match reply {
                 Ok(Body::CastPaired(reply)) => reply,
                 Ok(_) => unreachable!(),
-                Err(error) => {
-                    control.close();
-                    if let Some(node) = self.node() {
-                        node.leave_peer(&key);
-                    }
-                    return Err(error.into());
-                }
+                Err(error) => return Err(error.into()),
             };
-            control.close();
-            if let Some(node) = self.node() {
-                node.leave_peer(&key);
-            }
             record = SavedReceiver {
                 id: if reply.device_id.is_empty() {
                     record.id
@@ -767,7 +1395,8 @@ impl Inner {
             };
         }
         lock(&self.saved).set(record.clone());
-        self.persist_saved();
+        self.persist_saved()
+            .map_err(|error| CastError::new(error.to_string(), 500))?;
         self.emit_change();
         Ok(record_json(&record))
     }
@@ -784,6 +1413,7 @@ pub fn watch_entry_from(raw: &Value) -> WatchEntry {
             .get("blob")
             .cloned()
             .and_then(|blob| serde_json::from_value(blob).ok()),
+        synthetic: raw.get("synthetic") == Some(&Value::Bool(true)),
     }
 }
 
@@ -794,8 +1424,9 @@ pub struct CastController {
 
 impl CastController {
     pub async fn start(options: ControllerOptions) -> Result<Self, CastError> {
-        if let Err(error) = std::fs::create_dir_all(&options.storage) {
-            return Err(CastError::new(error.to_string(), 500));
+        if let Err(error) = crate::storage_format::open_storage_folder(&options.storage, || Ok(()))
+        {
+            return Err(CastError::new(error, 500));
         }
         #[cfg(unix)]
         {
@@ -814,9 +1445,13 @@ impl CastController {
                 browse_host: Mutex::new(None),
                 local_receiver: Mutex::new(None),
                 active: Mutex::new(None),
+                pending_load: Mutex::default(),
                 stream_relay: super::stream_relay::CastStreamRelay::new(),
+                play_intent: AtomicU64::new(0),
                 attempt: AtomicU64::new(0),
+                opening: Mutex::new(HashMap::new()),
                 serial: AtomicU64::new(0),
+                holds: AtomicU64::new(0),
                 closing: AtomicBool::new(false),
                 get_node: options.get_node,
                 get_lan_host: options.get_lan_host,
@@ -852,7 +1487,9 @@ impl CastController {
     pub fn remove_receiver(&self, id: &str) -> Value {
         let removed = lock(&self.inner.saved).remove(id);
         if removed {
-            self.inner.persist_saved();
+            if let Err(error) = self.inner.persist_saved() {
+                eprintln!("failed to persist cast-receivers.json: {error}");
+            }
             self.inner.emit_change();
         }
         json!({ "removed": removed })
@@ -908,8 +1545,10 @@ impl CastController {
         if self.inner.closing.swap(true, Ordering::AcqRel) {
             return;
         }
+        if let (_, Some(StopTarget::Live(remote))) = self.inner.retire() {
+            remote.link.control.close();
+        }
         self.inner.stream_relay.close().await;
-        self.inner.close_active_transport();
         if let Some(previous) = lock(&self.inner.browse).take() {
             previous.stop();
         }
@@ -939,6 +1578,85 @@ mod tests {
         let status = controller.cast_stop(true).await.unwrap();
         assert_eq!(status["session"], Value::Null);
         controller.close().await;
+    }
+
+    /// A Stop owed to a TV that a Load reached, which went offline since: the Stop dials it on its
+    /// own, gives up at its 10 s bound before the dial's 30 s end, and lets go of what the dial
+    /// took through the node's adapter, its connection listener and its peer join.
+    #[tokio::test]
+    async fn a_stop_that_dials_an_offline_tv_leaves_no_listener_or_peer_join() {
+        let storage = tempfile::tempdir().expect("tempdir");
+        let node = crate::node::core::create_node(json!({
+            "storage": storage.path().join("node"),
+            "bootstrap": ["127.0.0.1:9"],
+            "worklet": true,
+            "guest": true,
+        }))
+        .await
+        .expect("create_node");
+        let get = node.clone();
+        let controller = Arc::new(
+            CastController::start(ControllerOptions {
+                storage: storage.path().to_owned(),
+                get_node: Arc::new(move || {
+                    let peer = super::super::adapters::NodePeer::new(get.clone());
+                    Some(Arc::new(peer) as Arc<dyn CastPeer>)
+                }),
+                ..ControllerOptions::default()
+            })
+            .await
+            .expect("controller starts"),
+        );
+        let net = node.net();
+        let before = (net.connection_listener_count(), net.peer_owner_count());
+        *lock(&controller.inner.pending_load) = PendingLoad {
+            target: Some((
+                "tv".to_owned(),
+                ReceiverTarget {
+                    public_key: "cc".repeat(32),
+                    lan: None,
+                    current: true,
+                    token: "token".to_owned(),
+                    name: "TV".to_owned(),
+                    auth: String::new(),
+                },
+            )),
+            ..PendingLoad::default()
+        };
+        // The paused clock reaches the Stop's bound once nothing else runs.
+        tokio::time::pause();
+        let started = tokio::time::Instant::now();
+        let stop = tokio::spawn({
+            let controller = controller.clone();
+            async move { controller.cast_stop(true).await.map(drop) }
+        });
+        let dialing = async {
+            while net.peer_owner_count() == before.1 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(1), dialing)
+            .await
+            .expect("the Stop dials the TV");
+        assert_eq!(
+            net.connection_listener_count(),
+            before.0 + 1,
+            "the dial listens for the TV"
+        );
+        stop.await.expect("stop task").expect("stop");
+        // `cast_stop` reports the status either way: the time says the bound cut the 30 s dial.
+        let took = started.elapsed();
+        assert!(
+            took >= Duration::from_secs(10) && took < Duration::from_secs(30),
+            "the Stop ends at its bound, not the dial's: {took:?}"
+        );
+        assert_eq!(
+            (net.connection_listener_count(), net.peer_owner_count()),
+            before,
+            "the cut dial keeps a listener or a peer join"
+        );
+        controller.close().await;
+        node.close().await.expect("close node");
     }
 
     #[tokio::test]
@@ -977,6 +1695,87 @@ mod tests {
             }
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    /// `the logged link tells a channel source from relay peer hints, and a stream from both`
+    /// (`test/cast-media-key.test.js`).
+    #[test]
+    fn the_logged_link_tells_a_channel_source_from_relay_peer_hints() {
+        let key = "ab".repeat(32);
+        let peer = "cd".repeat(32);
+        assert_eq!(
+            describe_cast_link(&format!(
+                "peartube://watch/{key}:0:2:0:9?id=x&title=y&source={peer}&kind=channel"
+            )),
+            "watch abababab… params=id,title,source,kind"
+        );
+        assert_eq!(
+            describe_cast_link(&format!(
+                "peartube://watch/{key}:0:2:0:9?id=x&title=y&peers={peer},{key}"
+            )),
+            "watch abababab… params=id,title,peers(2)"
+        );
+        assert_eq!(
+            describe_cast_link("http://10.0.0.5:8174/v1/blob?key=secret"),
+            "http stream"
+        );
+    }
+
+    /// `a film whose title is too long for the wire logs a link that keeps its channel`
+    /// (`test/cast-media-key.test.js`, `test/cast-link-length.test.js`): 220 CJK characters
+    /// encode to 1980 bytes of the link; the title is cut, whole characters, so the channel
+    /// source and kind go out and the wire cuts nothing.
+    #[test]
+    fn a_title_too_long_for_the_wire_gives_way_to_the_channel() {
+        let title = "鉄".repeat(220);
+        let channel = "ef".repeat(32);
+        let raw = json!({
+            "id": "imdb:tt0371746",
+            "title": title,
+            "sha256": "ab".repeat(32),
+            "blobs": "cd".repeat(32),
+            "blob": { "blockOffset": 0, "blockLength": 16, "byteOffset": 0, "byteLength": 1048576 }
+        });
+        let link = cast_watch_link(&watch_entry_from(&raw), &channel, &[]);
+        assert!(
+            link.len() <= MAX_LINK,
+            "the link fits the wire: {}",
+            link.len()
+        );
+        assert_eq!(
+            describe_cast_link(&link),
+            format!(
+                "watch {}… params=id,title,sha256,source,kind",
+                "cd".repeat(4)
+            )
+        );
+        let parsed = serde_json::to_value(parse_uri(&link).expect("a watch link")).expect("json");
+        assert_eq!(parsed["sourceKey"], json!(channel));
+        let cut = parsed["entry"]["title"].as_str().unwrap_or_default();
+        assert!(!cut.is_empty() && title.starts_with(cut));
+
+        // A global-search hit: the title gives way before the relay hints do.
+        let hints = vec!["12".repeat(32), "34".repeat(32)];
+        let raw = json!({
+            "id": "imdb:tt0371746",
+            "title": title,
+            "blobs": "cd".repeat(32),
+            "blob": { "blockOffset": 0, "blockLength": 16, "byteOffset": 0, "byteLength": 1048576 }
+        });
+        let link = cast_watch_link(&watch_entry_from(&raw), "", &hints);
+        assert!(
+            link.len() <= MAX_LINK,
+            "the link fits the wire: {}",
+            link.len()
+        );
+        assert_eq!(
+            describe_cast_link(&link),
+            format!("watch {}… params=id,title,peers(2)", "cd".repeat(4))
+        );
+        let parsed = serde_json::to_value(parse_uri(&link).expect("a watch link")).expect("json");
+        assert_eq!(parsed["peers"], json!(hints));
+        let cut = parsed["entry"]["title"].as_str().unwrap_or_default();
+        assert!(!cut.is_empty() && title.starts_with(cut));
     }
 
     #[test]

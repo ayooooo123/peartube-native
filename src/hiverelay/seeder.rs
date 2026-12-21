@@ -1227,7 +1227,7 @@ impl HiverelaySeeder {
             .expect("joined peers")
             .insert(pubkey.clone())
         {
-            self.0.node.net().join_peer(&pubkey, false);
+            self.0.node.net().join_peer("relay", &pubkey, false);
         }
         let started = now_ms();
         let mut next_redial = started + RELAY_REDIAL_MS;
@@ -1236,7 +1236,7 @@ impl HiverelaySeeder {
             && now_ms().saturating_sub(started) < RELAY_CONNECT_WAIT_MS
         {
             if now_ms() >= next_redial {
-                self.0.node.net().join_peer(&pubkey, false);
+                self.0.node.net().join_peer("relay", &pubkey, false);
                 next_redial = now_ms() + RELAY_REDIAL_MS;
             }
             tokio::time::sleep(Duration::from_millis(PEER_POLL_MS)).await;

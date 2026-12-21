@@ -25,10 +25,11 @@ use futures_util::future::{BoxFuture, Shared};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
-use super::staging::{
-    ALBUM_PIN, Cancelled, Place, PlaceAndScan, PlaceError, free_path, note_mirrored, placed_here,
-    safe_segment, split_ext,
+use super::staging::save_jobs::{
+    Counted, JOBS_KEPT, JOBS_MOST, Job, JobRecord, NoteKey, PlaceFile, SavedFile, fail_save,
+    finish_save, place_files, remove_scratch, skipped_note,
 };
+use super::staging::{Cancelled, Place, PlaceAndScan, Scan, safe_segment, split_ext};
 use crate::acquire::RandomSource;
 use crate::app_settings::{js_string, js_string_or_empty, js_truthy};
 use crate::identify::{self, Controller, DownloadOptions, DownloadProgress, IdentifyError, js_num};
@@ -48,9 +49,6 @@ const MAX_TRACKS: usize = 100;
 // changes its result layout, `ubit` finds nothing and that cannot be told from a query with no
 // results.
 const EMPTY_STREAK: u32 = 3;
-// Finished jobs are dropped once more than 48 are listed, down to 32.
-const JOBS_MOST: usize = 48;
-const JOBS_KEPT: usize = 32;
 const THUMBS_KEPT: usize = 64;
 
 /// A request the provider refuses or could not finish, with the HTTP status the app's error
@@ -378,106 +376,6 @@ fn file_of(track: &Track, ext: &str) -> String {
     )
 }
 
-/// One save, as `/v1/jobs` lists it.
-struct Job {
-    id: String,
-    /// Aborting it ends the running download; the save then ends as cancelled.
-    controller: Controller,
-    record: Mutex<JobRecord>,
-}
-
-struct JobRecord {
-    release: String,
-    title: String,
-    /// `queued` (behind another save), `transferring`, `announcing`, `done`, `failed` or
-    /// `cancelled`.
-    status: &'static str,
-    phase: &'static str,
-    created: u64,
-    file: String,
-    file_index: usize,
-    file_count: usize,
-    speed: u64,
-    bytes: u64,
-    /// YouTube does not state a size before the download, so there is never a percentage for the
-    /// album.
-    total: Option<u64>,
-    error: Option<String>,
-    /// Tracks that could not be saved while the rest of the album was: `{ track, title, error }`.
-    skipped: Vec<Value>,
-    note: Option<String>,
-    progress_at: u64,
-    /// The size and the sha256 of each file the import added, once the save is done.
-    done: Option<(u64, Vec<Value>)>,
-}
-
-impl Job {
-    fn record(&self) -> MutexGuard<'_, JobRecord> {
-        self.record.lock().expect("youtube job")
-    }
-
-    fn status(&self) -> &'static str {
-        self.record().status
-    }
-
-    /// `publicJob`: `idleMs` is how long a waiting or transferring job has gone without a new byte.
-    fn view(&self, now: u64) -> Map<String, Value> {
-        let record = self.record();
-        let mut out = Map::new();
-        out.insert("jobId".into(), json!(self.id));
-        out.insert("id".into(), json!(record.release));
-        out.insert("title".into(), json!(record.title));
-        out.insert("plugin".into(), json!(NAME));
-        out.insert("source".into(), json!(NAME));
-        out.insert("channel".into(), json!(true));
-        out.insert("private".into(), json!(false));
-        out.insert("status".into(), json!(record.status));
-        out.insert("phase".into(), json!(record.phase));
-        out.insert("created".into(), json!(record.created));
-        out.insert("peer".into(), Value::Null);
-        out.insert("queuePlace".into(), Value::Null);
-        out.insert("file".into(), json!(record.file));
-        out.insert("fileIndex".into(), json!(record.file_index));
-        out.insert("fileCount".into(), json!(record.file_count));
-        out.insert("speed".into(), json!(record.speed));
-        out.insert("bytes".into(), json!(record.bytes));
-        out.insert("total".into(), json!(record.total));
-        out.insert("error".into(), json!(record.error));
-        out.insert("skipped".into(), json!(record.skipped));
-        out.insert("note".into(), json!(record.note));
-        if let Some((size, sha256s)) = &record.done {
-            out.insert("size".into(), json!(size));
-            out.insert("sha256s".into(), json!(sha256s));
-        }
-        let idle = matches!(record.status, "queued" | "transferring")
-            .then(|| now.saturating_sub(record.progress_at));
-        out.insert("idleMs".into(), json!(idle));
-        out
-    }
-}
-
-/// What the tracks a save could not take say on its job (`note`).
-fn skipped_note(skipped: &[Value], tracks: usize) -> String {
-    let said: Vec<String> = skipped
-        .iter()
-        .map(|entry| {
-            format!(
-                "{} ({})",
-                entry["title"].as_str().unwrap_or_default(),
-                entry["error"].as_str().unwrap_or_default()
-            )
-        })
-        .collect();
-    truncate_utf16(
-        &format!(
-            "{} of {tracks} tracks not saved: {}",
-            skipped.len(),
-            said.join("; ")
-        ),
-        600,
-    )
-}
-
 type Pending = Shared<BoxFuture<'static, Option<Picture>>>;
 
 struct State {
@@ -560,7 +458,7 @@ impl Provider {
         }));
         // Whatever a killed relay left half-downloaded.
         if provider.0.backend.is_some() {
-            let _ = std::fs::remove_dir_all(provider.work_root());
+            remove_scratch(&provider.work_root(), NAME);
         }
         provider
     }
@@ -766,10 +664,12 @@ impl Provider {
         let now = self.now();
         let job = Arc::new(Job {
             id: self.0.random.uuid_v4(),
+            plugin: NAME,
             controller: Controller::new(),
             record: Mutex::new(JobRecord {
                 release: plan.release.clone(),
                 title: plan.album_title.clone(),
+                audio: None,
                 status: "queued",
                 phase: "queued",
                 created: now,
@@ -782,6 +682,7 @@ impl Provider {
                 error: None,
                 skipped: Vec::new(),
                 note: None,
+                note_key: NoteKey::Initial,
                 progress_at: now,
                 done: None,
             }),
@@ -834,28 +735,13 @@ impl Provider {
             .download_and_place(backend, job, plan, place_and_scan, &mut work_dir)
             .await;
         let result = outcome.map_err(|failure| {
-            let message = {
-                let stopped = self.stopped(job);
-                let mut record = job.record();
-                if stopped {
-                    record.status = "cancelled";
-                    record.phase = "cancelled";
-                } else {
-                    record.status = "failed";
-                    record.phase = "failed";
-                    record.error = Some(truncate_utf16(&failure.message, 300));
-                }
-                record.speed = 0;
-                record.error.clone()
-            };
+            let stopped = self.stopped(job);
+            let message = fail_save(&mut job.record(), &failure.message, stopped);
             self.changed();
-            YoutubeError::status(
-                failure.status.unwrap_or(502),
-                message.unwrap_or_else(|| "Cancelled".to_owned()),
-            )
+            YoutubeError::status(failure.status.unwrap_or(502), message)
         });
         if let Some(dir) = work_dir {
-            let _ = std::fs::remove_dir_all(dir);
+            remove_scratch(&dir, NAME);
         }
         result
     }
@@ -1009,7 +895,7 @@ impl Provider {
         {
             let mut record = job.record();
             if !record.skipped.is_empty() {
-                record.note = Some(skipped_note(&record.skipped, count));
+                record.note = Some(skipped_note(&record.skipped, count, "tracks"));
             }
         }
 
@@ -1021,64 +907,24 @@ impl Provider {
         // cancelled or gives up while it waits leaves nothing for a later scan to add.
         let place: Place = Box::new({
             let (provider, job, placed) = (self.clone(), job.clone(), placed.clone());
-            let (release, title, artist) = (
-                plan.release.clone(),
-                plan.album_title.clone(),
-                plan.artist.clone(),
-            );
-            let (folder_name, got) = (folder_name.clone(), got.clone());
+            // Only a folder this album's own pin already names, or an empty one, is taken.
+            let pin = json!({
+                "release": plan.release,
+                "title": plan.album_title,
+                "artist": plan.artist,
+            });
+            let files: Vec<PlaceFile> = got
+                .iter()
+                .map(|(track, path, ext)| PlaceFile {
+                    path: path.clone(),
+                    name: file_of(track, ext),
+                    sidecar: None,
+                })
+                .collect();
+            let folder_name = folder_name.clone();
             move || {
-                let io = |error: std::io::Error| PlaceError {
-                    message: error.to_string(),
-                    status: None,
-                };
-                let pin_path = final_dir.join(ALBUM_PIN);
-                let pinned = std::fs::read_to_string(&pin_path)
-                    .ok()
-                    .and_then(|text| {
-                        serde_json::from_str::<Value>(&crate::ipc::well_formed(&text)).ok()
-                    })
-                    .and_then(|pin| pin.get("release").cloned())
-                    .filter(js_truthy);
-                // Only a folder this album's own pin already names, or an empty one, is taken: a
-                // pin written into a folder of the owner's files would re-file them under `yt:`.
-                let taken = match pinned {
-                    Some(pinned) => pinned.as_str() != Some(release.as_str()),
-                    None => std::fs::read_dir(&final_dir)
-                        .map(|entries| {
-                            entries.flatten().any(|entry| {
-                                let name = entry.file_name();
-                                let name = name.to_string_lossy();
-                                !name.starts_with('.') && !name.starts_with('@')
-                            })
-                        })
-                        .unwrap_or(false),
-                };
-                if taken {
-                    return Err(PlaceError {
-                        message: format!("The folder “{folder_name}” already holds other files"),
-                        status: Some(409),
-                    });
-                }
-                std::fs::create_dir_all(&final_dir).map_err(io)?;
-                let pin = json!({ "release": release, "title": title, "artist": artist });
-                std::fs::write(&pin_path, format!("{pin}\n")).map_err(io)?;
                 let mut names = placed.lock().expect("placed names");
-                for (track, path, ext) in &got {
-                    let dest = free_path(&final_dir, &file_of(track, ext));
-                    // Across file systems a rename fails: copy.
-                    if std::fs::rename(path, &dest).is_err() {
-                        std::fs::copy(path, &dest).map_err(io)?;
-                    }
-                    let name = dest
-                        .file_name()
-                        .map(|name| name.to_string_lossy().into_owned())
-                        .unwrap_or_default();
-                    if !names.contains(&name) {
-                        names.push(name);
-                    }
-                }
-                note_mirrored(&final_dir, &names).map_err(io)?;
+                place_files(&final_dir, &folder_name, Some(&pin), &files, &mut names)?;
                 drop(names);
                 job.record().phase = "importing";
                 provider.changed();
@@ -1101,80 +947,47 @@ impl Provider {
                     let (provider, job) = (self.clone(), job.clone());
                     move || provider.stopped(&job)
                 });
-                host(place, stopped).await
+                host(place, stopped, true).await
             }
             // A bare provider has no host to import for it: the files are only placed.
-            None => place().map(|()| json!({ "scanned": 0, "ingested": 0, "items": [] })),
+            None => place().map(|()| Scan::empty()),
         }
         .map_err(|error| YoutubeError {
             message: error.message,
             status: error.status,
         })?;
         let placed = std::mem::take(&mut *placed.lock().expect("placed names"));
-        let own = |row: &&Value| placed_here(row, &placed, folder_name);
-        let rows = |key: &str| -> &[Value] {
-            scan.get(key)
-                .and_then(Value::as_array)
-                .map(Vec::as_slice)
-                .unwrap_or_default()
-        };
-        let failed = rows("failed");
-        let refused_import: Vec<&Value> = failed.iter().filter(own).collect();
-        for row in &refused_import {
-            let file = row["file"].as_str().unwrap_or_default();
-            let track = got
-                .iter()
-                .map(|(track, _, ext)| (track, file_of(track, ext)))
-                .find(|(_, name)| name == file)
-                .map(|(track, _)| track);
-            let error = truncate_utf16(&js_string(&row["error"]), 160);
-            job.record().skipped.push(json!({
-                "track": track.map(|track| track.track),
-                "title": track.map_or(file, |track| track.title.as_str()),
-                "error": format!("Not imported: {error}"),
-            }));
-        }
-        let imported = placed.len() - refused_import.len();
-        if imported == 0 {
-            let error = refused_import
-                .first()
-                .map(|row| js_string(&row["error"]))
-                .unwrap_or_default();
-            return Err(YoutubeError::status(
-                500,
-                format!("The relay could not import the saved tracks: {error}"),
-            ));
-        }
-        let items = rows("items");
-        let sha256s: Vec<Value> = items
+        let got: Vec<SavedFile> = got
             .iter()
-            .filter(own)
-            .map(|item| item.get("sha256").cloned().unwrap_or(Value::Null))
+            .map(|(track, _, ext)| SavedFile {
+                file: file_of(track, ext),
+                track: Some(track.track),
+                title: track.title.clone(),
+            })
             .collect();
-        let skipped = {
-            let mut record = job.record();
-            if !record.skipped.is_empty() {
-                record.note = Some(skipped_note(&record.skipped, count));
-            }
-            record.status = "done";
-            record.phase = "done";
-            record.bytes = done_bytes;
-            record.total = Some(done_bytes);
-            record.done = Some((done_bytes, sha256s));
-            record.skipped.clone()
+        let counted = Counted {
+            count,
+            noun: "tracks",
+            saved: "tracks",
         };
-        self.changed();
-        let ingested = scan.get("ingested").filter(|count| js_truthy(count));
-        Ok(json!({
-            "jobId": job.id,
-            "id": plan.release,
-            "folder": folder_name,
-            "files": imported,
-            "bytes": done_bytes,
-            "ingested": ingested.cloned().unwrap_or(json!(0)),
-            "items": items,
-            "skipped": skipped,
-        }))
+        let changed: Arc<dyn Fn() + Send + Sync> = Arc::new({
+            let provider = self.clone();
+            move || provider.changed()
+        });
+        finish_save(
+            job,
+            &scan,
+            &placed,
+            folder_name,
+            &got,
+            done_bytes,
+            counted,
+            changed,
+        )
+        .map_err(|error| YoutubeError {
+            message: error.message,
+            status: error.status,
+        })
     }
 
     fn job(&self, job_id: &str) -> Option<Arc<Job>> {

@@ -30,9 +30,11 @@ use super::controller::{CastController, ControllerOptions};
 use super::disk;
 use super::receiver::ReceiverOptions;
 use super::traits::{
-    CastPeer, ClearCacheOptions, EvictOptions, LanAddress, LanEndpoint, OpenedMedia, PeerConn,
-    PeerConnection, PeerStatus,
+    CastPeer, ClearCacheOptions, EvictOptions, HolderStop, LanAddress, LanEndpoint, OpenedMedia,
+    PeerConn, PeerConnection, PeerStatus,
 };
+
+use super::holders;
 
 type NodeGetter = Arc<dyn Fn() -> Option<Arc<CoreNode>> + Send + Sync>;
 
@@ -96,14 +98,36 @@ impl PeerConnection for Conn {
 // ---------------------------------------------------------------------------------------------
 // CastPeer over CoreNode
 
+/// A dial's connection listener and its LAN-first fallback. Dropped, it ends both, also when a
+/// Stop's bound drops the dial before the dial's own timeout ends.
+struct Listening(
+    Box<dyn Fn() + Send + Sync>,
+    Option<tokio::task::JoinHandle<bool>>,
+);
+
+impl Drop for Listening {
+    fn drop(&mut self) {
+        if let Some(handle) = self.1.take() {
+            handle.abort();
+        }
+        (self.0)();
+    }
+}
+
 /// The node a receiver or controller drives, as [`CastPeer`] sees it.
 pub struct NodePeer {
     node: Arc<CoreNode>,
+    /// The holders casts through this peer stopped reading from, watched from the first
+    /// `join_holder` on.
+    left_holders: std::sync::OnceLock<Arc<holders::LeftHolders>>,
 }
 
 impl NodePeer {
     pub fn new(node: Arc<CoreNode>) -> Self {
-        Self { node }
+        Self {
+            node,
+            left_holders: std::sync::OnceLock::new(),
+        }
     }
 
     pub fn node(&self) -> &Arc<CoreNode> {
@@ -160,11 +184,13 @@ impl CastPeer for NodePeer {
     fn connect_peer(
         &self,
         key: &str,
+        owner: &str,
         lan: Option<LanAddress>,
         timeout: Duration,
     ) -> BoxFuture<'_, Result<PeerConn, CastError>> {
         let node = Arc::clone(&self.node);
         let key = key.to_lowercase();
+        let owner = owner.to_owned();
         Box::pin(async move {
             if parse_hex32(&key).is_none() {
                 return Err(CastError::new("A peer key is 64 hex characters", 0));
@@ -197,23 +223,20 @@ impl CastPeer for NodePeer {
                     public_key: key.clone(),
                 });
             }
-            let cancel_lan_first = net.join_peer_with_handle(&key, had_lan);
+            let listening = Listening(unlisten, net.join_peer_with_handle(&owner, &key, had_lan));
             let result = tokio::time::timeout(timeout, rx).await;
-            if let Some(handle) = cancel_lan_first {
-                handle.abort();
-            }
-            unlisten();
+            drop(listening);
             match result {
                 Ok(Ok(handle)) => Ok(Arc::new(Conn::new(handle)) as PeerConn),
                 _ => {
-                    net.leave_peer(&key);
+                    net.leave_peer(&owner, &key);
                     Err(CastError::new("The peer did not connect", 0))
                 }
             }
         })
     }
-    fn leave_peer(&self, key: &str) {
-        self.node.net().leave_peer(key);
+    fn leave_peer(&self, key: &str, owner: &str) {
+        self.node.net().leave_peer(owner, key);
     }
     fn open_uri(
         &self,
@@ -328,6 +351,26 @@ impl CastPeer for NodePeer {
         Box::pin(async move {
             let _ = node.warm(&raw).await;
         })
+    }
+    fn source_of(&self, key: &str) -> Option<String> {
+        self.node.source_of(key)
+    }
+    fn search_holders(&self, file: &str) -> Vec<String> {
+        self.node
+            .net()
+            .search
+            .get()
+            .map(|search| search.holders_of(file))
+            .unwrap_or_default()
+    }
+    fn join_holder(&self, key_hex: &str, entry: &crate::protocol::ParsedEntry) -> HolderStop {
+        let left = self
+            .left_holders
+            .get_or_init(|| Arc::new(holders::LeftHolders::new(&self.node)));
+        holders::join_holder(&self.node, left, key_hex, entry)
+    }
+    fn stream_progress(&self, core_key_hex: &str) -> Option<u64> {
+        self.node.stream_progress(core_key_hex)
     }
     fn close(&self) -> BoxFuture<'_, ()> {
         // The worker owns this node and closes it when the backend shuts down; a receiver or
@@ -475,19 +518,23 @@ impl CastFactory<CoreNode> for Factory {
         }))
     }
 
-    async fn peer_storage(&self, candidate: Option<&str>, fallback: &str) -> String {
-        disk::resolve_peer_storage(candidate.map(Path::new), Path::new(fallback))
-            .await
-            .to_string_lossy()
-            .into_owned()
+    async fn peer_storage(
+        &self,
+        candidate: Option<&str>,
+        fallback: &str,
+    ) -> Result<String, String> {
+        let dir = disk::resolve_peer_storage(candidate.map(Path::new), Path::new(fallback)).await?;
+        Ok(dir.to_string_lossy().into_owned())
     }
 
-    fn reclaim(&self, storage: &str) {
-        disk::reclaim_low_disk_receiver_storage(Path::new(storage));
+    fn open_storage(&self, storage: &str) -> Result<(), String> {
+        disk::open_receiver_storage(Path::new(storage))
     }
 
-    fn receiver_key_pair(&self, storage: &str) -> Option<Value> {
-        super::receiver::receiver_key_pair_json(Path::new(storage)).ok()
+    fn receiver_key_pair(&self, storage: &str) -> Result<Option<Value>, String> {
+        super::receiver::receiver_key_pair_json(Path::new(storage))
+            .map(Some)
+            .map_err(cast_error)
     }
 }
 
@@ -500,5 +547,46 @@ impl Service {
     /// The controller, for hosts that need the receiver list without a JSON round trip.
     pub fn controller(&self) -> &CastController {
         &self.controller
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use futures_util::FutureExt as _;
+
+    use super::*;
+
+    /// Stop's 10 s bound drops a dial to an offline TV before the dial's own 30 s end: the dial's
+    /// connection listener goes with it, or every later connection still calls it.
+    #[tokio::test]
+    async fn a_dial_that_a_stop_drops_leaves_no_connection_listener() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let node = crate::node::core::create_node(json!({
+            "storage": dir.path(),
+            "bootstrap": ["127.0.0.1:9"],
+            "worklet": true,
+            "guest": true,
+        }))
+        .await
+        .expect("create_node");
+        let listeners = node.net().connection_listener_count();
+        let peer = NodePeer::new(node.clone());
+        let mut dial = peer.connect_peer(&"cc".repeat(32), "cast:1", None, Duration::from_secs(30));
+        assert!(
+            (&mut dial).now_or_never().is_none(),
+            "the offline TV does not connect"
+        );
+        assert_eq!(
+            node.net().connection_listener_count(),
+            listeners + 1,
+            "the dial listens for the TV"
+        );
+        drop(dial);
+        assert_eq!(
+            node.net().connection_listener_count(),
+            listeners,
+            "the dropped dial's listener went"
+        );
+        node.close().await.expect("close node");
     }
 }
