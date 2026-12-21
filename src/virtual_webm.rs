@@ -3783,6 +3783,8 @@ mod tests {
         Refuse,
         /// Closes the connection without an answer.
         Reset,
+        /// Ignores `Range` and answers 200 with the whole file.
+        IgnoreRange,
     }
 
     /// Serves both synthetic files by `Range`, except video media ranges, which fail as `failure` says.
@@ -3826,6 +3828,15 @@ mod tests {
                         match failure {
                             MediaFailure::Refuse => FORBIDDEN.to_vec(),
                             MediaFailure::Reset => return,
+                            MediaFailure::IgnoreRange => {
+                                let mut answer = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    data.len()
+                                )
+                                .into_bytes();
+                                answer.extend_from_slice(&data[..]);
+                                answer
+                            }
                         }
                     } else {
                         let slice = &data[start as usize..=end as usize];
@@ -3849,13 +3860,6 @@ mod tests {
 
     #[tokio::test]
     async fn range_whose_upstream_fails_before_its_first_byte_answers_with_a_status() {
-        let (v_file, v_idx_end) = make_synthetic_webm(
-            2001,
-            &[
-                (0, make_cluster(0, 0x33, 64, false)),
-                (5000, make_cluster(5000, 0x44, 64, false)),
-            ],
-        );
         let (a_file, a_idx_end) = make_synthetic_webm(
             2002,
             &[
@@ -3863,10 +3867,28 @@ mod tests {
                 (5000, make_cluster(5000, 0xdd, 32, false)),
             ],
         );
-        let video = Arc::new(v_file);
         let audio = Arc::new(a_file);
         // A refusal keeps the upstream's status. A connection that keeps failing has none, so 502.
-        for (failure, expected) in [(MediaFailure::Refuse, 403), (MediaFailure::Reset, 502)] {
+        // A full 200 answer is no error status, so 502 too. Only the slice path refuses that
+        // answer, and only a first cluster above `VIDEO_CLUSTER_SEG_CAP` takes it.
+        for (failure, first_cluster_len, expected, names) in [
+            (MediaFailure::Refuse, 64, 403, Some("HTTP 403")),
+            (MediaFailure::Reset, 64, 502, None),
+            (
+                MediaFailure::IgnoreRange,
+                VIDEO_CLUSTER_SEG_CAP as usize,
+                502,
+                Some("HTTP 200"),
+            ),
+        ] {
+            let (v_file, v_idx_end) = make_synthetic_webm(
+                2001,
+                &[
+                    (0, make_cluster(0, 0x33, first_cluster_len, false)),
+                    (5000, make_cluster(5000, 0x44, 64, false)),
+                ],
+            );
+            let video = Arc::new(v_file);
             let (port, srv) = start_failing_media_upstream(
                 Arc::clone(&video),
                 Arc::clone(&audio),
@@ -3927,10 +3949,10 @@ mod tests {
                 !error.is_empty(),
                 "the JSON error says why the range failed"
             );
-            if expected == 403 {
+            if let Some(names) = names {
                 assert!(
-                    error.contains("HTTP 403"),
-                    "the error names the upstream status: {error}"
+                    error.contains(names),
+                    "the error names the upstream answer: {error}"
                 );
             }
             srv.abort();
