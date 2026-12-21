@@ -580,10 +580,10 @@ pub async fn fetch_nntp_article(
 struct ArticleReader {
     reader: BufReader<NntpStream>,
     decoder: YencStreamDecoder,
-    /// The last decoded line while the article is still short of its span. It goes out when the
-    /// next data line arrives or the span completes, so a part shorter than its `=ypart` span
-    /// fails before its last bytes are sent.
-    held: Option<(u64, Bytes)>,
+    /// The decoded bytes of this part until its span is complete. yEnc lines carry no offsets, so
+    /// a missing line would place every later line early: the part goes out whole or not at all.
+    /// Its span is capped at `MAX_USENET_SPAN`.
+    part: Vec<u8>,
 }
 
 /// Best-effort graceful teardown of one article socket; drop still closes it if this is skipped.
@@ -621,7 +621,7 @@ async fn open_nntp_article(
     Ok(ArticleReader {
         reader,
         decoder: YencStreamDecoder::new(),
-        held: None,
+        part: Vec::new(),
     })
 }
 
@@ -656,10 +656,15 @@ impl ArticleReader {
 
     async fn chunk(&mut self, timeout: Duration) -> Result<Option<(u64, Bytes)>, ExternalError> {
         loop {
-            if self.held.is_some()
-                && self.decoder.decoded_len == self.decoder.end - self.decoder.begin
-            {
-                return Ok(self.held.take());
+            let span = self.decoder.end - self.decoder.begin;
+            if span > MAX_USENET_SPAN {
+                return Err(ExternalError::bad_gateway(
+                    "NNTP part span is over the 8 MiB limit",
+                ));
+            }
+            if !self.part.is_empty() && self.decoder.decoded_len == span {
+                let part = Bytes::from(std::mem::take(&mut self.part));
+                return Ok(Some((self.decoder.begin, part)));
             }
             let line = read_nntp_line(&mut self.reader, timeout).await?;
             let decoder = &mut self.decoder;
@@ -678,18 +683,13 @@ impl ArticleReader {
             if line.starts_with(b"=ybegin ") {
                 return Err(ExternalError::bad_gateway("Duplicate yEnc header"));
             }
-            let base = decoder.begin + decoder.decoded_len;
             let data = decoder.feed_line(un_dot_stuff(&line));
             if decoder.decoded_len > decoder.end - decoder.begin {
                 return Err(ExternalError::bad_gateway(
                     "NNTP data exceeds its yEnc span",
                 ));
             }
-            if !data.is_empty()
-                && let Some(previous) = self.held.replace((base, Bytes::from(data)))
-            {
-                return Ok(Some(previous));
-            }
+            self.part.extend_from_slice(&data);
         }
     }
 }
@@ -895,9 +895,10 @@ impl NntpStreamState {
     }
 }
 
-/// Streams the decoded bytes of `[start, end]`. Each article is decoded incrementally and its
-/// overlap with the range is emitted in bounded per-line chunks, so memory stays bounded by two
-/// lines, not by an article or the whole range. Seeks start at `start / part_size` and
+/// Streams the decoded bytes of `[start, end]`. Each article is decoded line by line, and its
+/// overlap with the range goes out once the part's span is complete, so a short or gapped part
+/// sends no bytes. Memory stays bounded by one part (at most `MAX_USENET_SPAN`), not by the
+/// whole range. Seeks start at `start / part_size` and
 /// correct drift against each article's `=ypart begin`.
 pub fn nntp_range_stream(
     server: UsenetServerConfig,
@@ -1893,7 +1894,7 @@ mod bounded_stream_tests {
         )
         .await
         .expect("stream timeout");
-        // The only line stays held until the part shows it is short, so no partial bytes go out.
+        // The part stays held until its span is complete, so no partial bytes go out.
         assert_eq!(items.len(), 1, "only a short-read error: {items:?}");
         let err = items[0].as_ref().expect_err("short read should error");
         assert!(
@@ -1937,7 +1938,7 @@ mod bounded_stream_tests {
     #[tokio::test]
     async fn nntp_range_stream_remote_eof_yields_error() {
         // The server declares 20 bytes, sends one 10-byte data line, then closes without a
-        // terminator: the held partial line never goes out, and the stream errors on the read.
+        // terminator: the held partial part never goes out, and the stream errors on the read.
         let mut body =
             b"=ybegin part=1 line=128 size=20 name=test.bin\r\n=ypart begin=1 end=20\r\n".to_vec();
         for &b in b"0123456789" {
