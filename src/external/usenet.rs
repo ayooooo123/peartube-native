@@ -1246,6 +1246,67 @@ mod tests {
         assert!(err.message.contains("span"), "unexpected: {}", err.message);
     }
 
+    /// One 40-byte part posted as the 10-byte lines of `lines`, so a test can drop a line.
+    fn part_of_lines(lines: &[&[u8; 10]]) -> Vec<u8> {
+        let mut body =
+            b"=ybegin part=1 line=10 size=40 name=test.bin\r\n=ypart begin=1 end=40\r\n".to_vec();
+        for line in lines {
+            body.extend(line.iter().map(|b| b + 42));
+            body.extend_from_slice(b"\r\n");
+        }
+        body.extend_from_slice(b"=yend size=40 part=1\r\n.\r\n");
+        body
+    }
+
+    #[tokio::test]
+    async fn nntp_range_stream_short_part_of_several_lines_sends_no_bytes() {
+        let body = part_of_lines(&[b"0123456789", b"abcdefghij"]);
+        let port = spawn_nntp_mock(vec![("seg0".to_owned(), body)], Arc::default()).await;
+        let items = collect_range(port, nzb_file(1), 0, 39, 40).await;
+        assert_eq!(items.len(), 1, "only the span error: {items:?}");
+        let err = items[0].as_ref().expect_err("short part should error");
+        assert!(err.message.contains("span"), "unexpected: {}", err.message);
+    }
+
+    #[tokio::test]
+    async fn nntp_range_stream_part_missing_a_middle_line_sends_no_shifted_bytes() {
+        // Line 2 is missing: yEnc lines carry no offsets, so lines 3 and 4 would land 10 bytes early.
+        let body = part_of_lines(&[b"0123456789", b"ABCDEFGHIJ", b"KLMNOPQRST"]);
+        let port = spawn_nntp_mock(vec![("seg0".to_owned(), body)], Arc::default()).await;
+        let items = collect_range(port, nzb_file(1), 0, 39, 40).await;
+        assert_eq!(items.len(), 1, "only the span error: {items:?}");
+        let err = items[0].as_ref().expect_err("short part should error");
+        assert!(err.message.contains("span"), "unexpected: {}", err.message);
+    }
+
+    #[tokio::test]
+    async fn nntp_range_stream_complete_part_of_several_lines_sends_every_byte() {
+        let body = part_of_lines(&[b"0123456789", b"abcdefghij", b"ABCDEFGHIJ", b"KLMNOPQRST"]);
+        let port = spawn_nntp_mock(vec![("seg0".to_owned(), body)], Arc::default()).await;
+        let items = collect_range(port, nzb_file(1), 5, 34, 40).await;
+        let bytes: Vec<u8> = items
+            .iter()
+            .flat_map(|item| item.as_ref().expect("chunk ok").to_vec())
+            .collect();
+        assert_eq!(bytes, b"56789abcdefghijABCDEFGHIJKLMNO");
+    }
+
+    #[tokio::test]
+    async fn nntp_range_stream_refuses_a_part_span_over_the_limit() {
+        let end = MAX_USENET_SPAN + 1;
+        let body = format!(
+            "=ybegin part=1 line=128 size={end} name=test.bin\r\n=ypart begin=1 end={end}\r\nZZ\r\n.\r\n"
+        );
+        let port =
+            spawn_nntp_mock(vec![("seg0".to_owned(), body.into_bytes())], Arc::default()).await;
+        let items = collect_range(port, nzb_file(1), 0, 9, end).await;
+        assert_eq!(items.len(), 1, "only the limit error: {items:?}");
+        let err = items[0]
+            .as_ref()
+            .expect_err("an oversized part should error");
+        assert!(err.message.contains("limit"), "unexpected: {}", err.message);
+    }
+
     #[tokio::test]
     async fn nntp_range_stream_segments_ending_early_yield_error() {
         // The file declares 20 bytes, but the NZB lists only the part for [0,10).
