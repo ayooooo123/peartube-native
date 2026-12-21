@@ -50,11 +50,16 @@ fn env(storage: &Path) -> HashMap<String, String> {
     .collect()
 }
 
+/// The library item of a job: `protocol::is_id` takes `kind:name` in lowercase letters and digits.
+fn item_id(job_id: &str) -> String {
+    format!("video:{}", job_id.replace('-', ""))
+}
+
 /// A job as `jobs.json` holds it. A restore keeps `failed` (with no source) and `done` as they are.
 fn job(job_id: &str, status: &str) -> Value {
     json!({
         "jobId": job_id,
-        "id": format!("item-{job_id}"),
+        "id": item_id(job_id),
         "title": format!("A {status} save"),
         "status": status,
         "created": 1
@@ -66,7 +71,7 @@ fn job(job_id: &str, status: &str) -> Value {
 fn saving(source: &str) -> Value {
     json!({
         "jobId": RUNNING,
-        "id": format!("item-{RUNNING}"),
+        "id": item_id(RUNNING),
         "title": "A running save",
         "status": "running",
         "created": 1,
@@ -157,13 +162,18 @@ async fn status_of(addr: SocketAddr, job_id: &str) -> Option<String> {
 }
 
 async fn wait_for_status(addr: SocketAddr, job_id: &str, status: &str) {
+    let mut last = None;
     let reached = tokio::time::timeout(Duration::from_secs(10), async {
-        while status_of(addr, job_id).await.as_deref() != Some(status) {
+        loop {
+            last = job_by_id(addr, job_id).await;
+            if last.as_ref().is_some_and(|job| job["status"] == status) {
+                break;
+            }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await;
-    assert!(reached.is_ok(), "{job_id} never became {status}");
+    assert!(reached.is_ok(), "{job_id} never became {status}: {last:?}");
 }
 
 /// A job answer holds none of the private fields of its stored form.
