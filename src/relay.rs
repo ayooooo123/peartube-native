@@ -49,6 +49,8 @@ use crate::traffic::TrafficGate;
 
 #[cfg(test)]
 mod reopen_tests;
+#[cfg(test)]
+mod stored_jobs_tests;
 
 type Shared<T> = Arc<Mutex<Option<T>>>;
 
@@ -264,7 +266,6 @@ impl Relay {
                     None
                 })
             };
-            let jobs_file = storage.join("jobs.json");
             let options = Options {
                 api_token: env
                     .get("PEARTUBE_API_TOKEN")
@@ -283,13 +284,8 @@ impl Relay {
                         status
                     })
                 }),
-                fallback_jobs: Some(Arc::new(move || {
-                    let jobs: Vec<Value> = std::fs::read_to_string(&jobs_file)
-                        .ok()
-                        .and_then(|text| serde_json::from_str::<Vec<Value>>(&text).ok())
-                        .unwrap_or_default();
-                    Value::Array(jobs.iter().filter_map(crate::acquire::public_job).collect())
-                })),
+                // `AcquirerBridge` answers the stored jobs while no acquirer is installed.
+                fallback_jobs: None,
                 settings: Some(settings.clone()),
                 apply_settings: Some({
                     let weak = weak.clone();
@@ -1813,13 +1809,35 @@ fn cast_http(error: crate::cast::CastError) -> HttpError {
     )
 }
 
-/// `state.acquirer` behind the API; 404 while the node reopens, as on a read-only peer.
+/// `state.acquirer` behind the API. While no acquirer is installed, before the node opens and while
+/// it reopens, the job routes answer the jobs that `jobs.json` holds, as the app's
+/// `state.fallbackJobs` does, and acquire answers 404, as on a read-only peer.
 struct AcquirerBridge(std::sync::Weak<Inner>);
 
 impl AcquirerBridge {
     fn current(&self) -> Option<Acquirer<CoreNode>> {
         self.0.upgrade()?.acquirer.lock().unwrap().clone()
     }
+
+    /// `state.fallbackJobs()`: the jobs that `jobs.json` holds.
+    fn stored(&self) -> Vec<Value> {
+        self.0
+            .upgrade()
+            .map(|inner| stored_jobs(&inner.storage))
+            .unwrap_or_default()
+    }
+}
+
+/// The public form of each job that `<storage>/jobs.json` holds; none when the file is missing or
+/// unreadable.
+fn stored_jobs(storage: &Path) -> Vec<Value> {
+    std::fs::read_to_string(storage.join("jobs.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Vec<Value>>(&text).ok())
+        .unwrap_or_default()
+        .iter()
+        .filter_map(crate::acquire::public_job)
+        .collect()
 }
 
 impl http::Acquirer for AcquirerBridge {
@@ -1835,13 +1853,15 @@ impl http::Acquirer for AcquirerBridge {
     }
 
     fn list(&self) -> Value {
-        Value::Array(self.current().map(|a| a.list()).unwrap_or_default())
+        Value::Array(self.current().map_or_else(|| self.stored(), |a| a.list()))
     }
 
     fn get(&self, id: &str) -> Value {
-        self.current()
-            .and_then(|a| a.get(id))
-            .unwrap_or(Value::Null)
+        let job = match self.current() {
+            Some(acquirer) => acquirer.get(id),
+            None => self.stored().into_iter().find(|job| job["jobId"] == id),
+        };
+        job.unwrap_or(Value::Null)
     }
 
     fn cancel(&self, id: &str) -> Value {
