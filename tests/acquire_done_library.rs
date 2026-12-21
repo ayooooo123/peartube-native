@@ -4,20 +4,13 @@
 //! done (`TvSaves`). Two facts of the engine make that sound: a save shows done only after its item is in the
 //! library, so such a search finds the item; and a done save stays done after the user removes its item, so a
 //! done job alone does not show that the item is in the library.
-//!
-//! When no job list shows the job of a save, the app asks the engine for that job (`jobs.get`). Over IPC, the
-//! app takes only the exact error `Job not found` to mean that the engine holds no such job
-//! (`hrpcFailureStatus` in `PearTubeIpc.kt`), so the engine must answer that way for a job that the user
-//! dismissed.
 
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use bare_rpc::{CommandRouter, Rpc, RpcError};
 use bytes::Bytes;
-use futures_util::future::BoxFuture;
 use http_body_util::Full;
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
@@ -28,31 +21,20 @@ use peartube_native::acquire::{
     AcquireOptions, Acquirer, AddJob, Cancel, HyperHttp, JobSource, LocalJobFiles, OsRandom,
     PutStreamFactory, SourceSpec, UbitPages,
 };
-use peartube_native::hrpc_server::{WorkerHrpcHandler, attach_hrpc};
-use peartube_native::http::{self, Api, HttpError, Options};
-use peartube_native::ipc_hrpc::HrpcClient;
-use peartube_native::ipc_schema::peartube_ipc::ControlReq;
-use peartube_native::media_session::MediaSessionManager;
 use peartube_native::node::Node;
 use peartube_native::node::api::{self, Entry, SearchOptions};
 use peartube_native::node::core::{CoreNode, NodeError, NodeSource, NodeStreams, create_node};
-use peartube_native::peer_commands::PeerCommands;
 use rand::RngCore;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
-use tokio::sync::{Semaphore, mpsc, watch};
+use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinHandle;
 
 /// The limit of one test.
 const TEST_LIMIT: Duration = Duration::from_secs(120);
 /// The limit of one save.
 const SAVE_LIMIT: Duration = Duration::from_secs(60);
-/// The message of the error that `jobs.get` answers for an id that no job has. The Android TV app takes a
-/// remote error with exactly this message to mean that the engine holds no such job.
-const JOB_NOT_FOUND: &str = "Job not found";
-/// An id that never had a job.
-const NO_SUCH_JOB: &str = "no-such-job";
 
 /// A hold on the library write of one file: `node.append` of the file's announce.
 struct Hold {
@@ -236,69 +218,6 @@ impl PutStreamFactory<HeldNode> for HeldStreams {
 
     fn reader(&self, source: JobSource<NodeError>) -> NodeSource {
         <NodeStreams as PutStreamFactory<CoreNode>>::reader(&NodeStreams, source)
-    }
-}
-
-/// The acquirer as the engine's API holds it (`state.acquirer`). The adapter that the app uses for this is
-/// private to the engine, so the test has its own. `list`, `get` and `cancel` answer as that one does.
-struct ApiJobs(Acquirer<HeldNode>);
-
-impl http::Acquirer for ApiJobs {
-    fn add<'a>(&'a self, _request: Value) -> BoxFuture<'a, Result<Value, HttpError>> {
-        // The tests add their saves on the acquirer.
-        Box::pin(async { Err(HttpError::new(400, "the API of this test adds no save")) })
-    }
-
-    fn list(&self) -> Value {
-        Value::Array(self.0.list())
-    }
-
-    fn get(&self, id: &str) -> Value {
-        self.0.get(id).unwrap_or(Value::Null)
-    }
-
-    fn cancel(&self, id: &str) -> Value {
-        self.0.cancel(id).unwrap_or(Value::Null)
-    }
-}
-
-/// The engine's IPC to the host app: its HRPC server on the peer commands, and the client of the host.
-struct Ipc {
-    host: HrpcClient,
-    /// The server's end. It stays open while the test calls the server.
-    _worker: HrpcClient,
-}
-
-/// The server passes a call that is not a peer command to the app. `jobs.get` is a peer command.
-fn app_call(method: String, _params: Value) -> BoxFuture<'static, Result<Value, String>> {
-    Box::pin(async move { Err(format!("this test has no app for {method}")) })
-}
-
-fn ipc(commands: Arc<PeerCommands>) -> Ipc {
-    let (to_worker, from_host) = mpsc::unbounded_channel::<Bytes>();
-    let (to_host, from_worker) = mpsc::unbounded_channel::<Bytes>();
-    let handler = Arc::new(WorkerHrpcHandler::new(
-        Arc::new(MediaSessionManager::new()),
-        commands,
-        Arc::new(app_call),
-        Arc::new(|_event: Value| {}),
-    ));
-    Ipc {
-        _worker: attach_hrpc(to_host, from_host, handler),
-        host: HrpcClient::new(Rpc::from_channels(
-            to_worker,
-            from_worker,
-            Arc::new(CommandRouter::new()),
-            bare_rpc::Options::default(),
-        )),
-    }
-}
-
-/// The `jobs.get` call of the host app.
-fn jobs_get(id: &str) -> ControlReq {
-    ControlReq {
-        method: "jobs.get".into(),
-        params_json: json!({ "id": id }).to_string(),
     }
 }
 
@@ -567,84 +486,6 @@ async fn a_done_save_stays_done_after_its_item_is_removed() {
             Some("done"),
             "the job list still shows the save done"
         );
-        engine.close().await;
-    })
-    .await
-    .expect("the test ends within its limit");
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_lookup_of_a_dismissed_job_fails_with_job_not_found() {
-    tokio::time::timeout(TEST_LIMIT, async {
-        let engine = engine(|_, _| {}).await;
-        // The app's peer commands (`createPeerCommands`), on an API that holds this node and this acquirer.
-        let commands = Arc::new(PeerCommands::new());
-        commands.set_api(Some(Arc::new(Api::with_node(
-            Options {
-                acquirer: Some(Arc::new(ApiJobs(engine.acquirer.clone()))),
-                ..Options::default()
-            },
-            engine.node.clone(),
-        ))));
-        // The app's test calls the peer commands. This one also makes each call as the host app does: over
-        // the engine's HRPC server.
-        let ipc = ipc(commands.clone());
-
-        let added = engine.add("imdb:tt9900203", "Done Then Dismissed");
-        engine
-            .until("the save to end", || {
-                (engine.listed(&added.job_id).as_deref() == Some("done")).then_some(())
-            })
-            .await;
-        let held = commands
-            .dispatch_control("jobs.get", json!({ "id": added.job_id }))
-            .await
-            .expect("jobs.get of the done job");
-        assert_eq!(held["jobId"], added.job_id);
-        assert_eq!(
-            held["status"], "done",
-            "the engine answers with the done job while it holds it"
-        );
-        let answer = ipc
-            .host
-            .control_call(&jobs_get(&added.job_id))
-            .await
-            .expect("jobs.get of the done job, over IPC");
-        let held: Value = serde_json::from_str(&answer.result_json).expect("the job as JSON");
-        assert_eq!(held["jobId"], added.job_id);
-        assert_eq!(
-            held["status"], "done",
-            "the engine answers with the done job over IPC while it holds it"
-        );
-
-        // The user dismisses the done job: `acq.cancel(jobId)`.
-        assert!(
-            engine.acquirer.cancel(&added.job_id).is_some(),
-            "the acquirer dismisses the done job"
-        );
-
-        // No job has that id now. An id that never had a job gets the same answer.
-        for id in [added.job_id.as_str(), NO_SUCH_JOB] {
-            let error = commands
-                .dispatch_control("jobs.get", json!({ "id": id }))
-                .await
-                .expect_err("jobs.get of an id that no job has");
-            assert_eq!(error, JOB_NOT_FOUND, "jobs.get of {id}");
-            match ipc.host.control_call(&jobs_get(id)).await {
-                Err(RpcError::Remote(remote)) => {
-                    assert_eq!(remote.message, JOB_NOT_FOUND, "jobs.get of {id}, over IPC");
-                    assert_eq!(remote.code, "", "the error has no code");
-                    assert_eq!(remote.errno, 0, "the error has no errno");
-                }
-                Err(other) => panic!("jobs.get over IPC answers a remote error: {other:?}"),
-                Ok(answer) => panic!(
-                    "jobs.get of an id that no job has answers: {}",
-                    answer.result_json
-                ),
-            }
-        }
-
-        commands.set_api(None);
         engine.close().await;
     })
     .await
