@@ -4761,6 +4761,17 @@ mod placing_retention_tests {
 
     /// A durable provider over `storage`; `inner` is the move that runs when neither of `moves` applies.
     fn plugin(storage: &Path, moves: &Arc<Moves>, served: &Served, inner: MoveFile) -> Provider {
+        plugin_in(storage, None, moves, served, inner)
+    }
+
+    /// `plugin` whose import folder is `root` when given, as the host passes a writable `watch-dir`.
+    fn plugin_in(
+        storage: &Path,
+        root: Option<&Path>,
+        moves: &Arc<Moves>,
+        served: &Served,
+        inner: MoveFile,
+    ) -> Provider {
         let mut options = Options::new(
             storage.to_string_lossy(),
             Some(Arc::new(ServingBackend(served.clone()))),
@@ -4770,6 +4781,7 @@ mod placing_retention_tests {
         options.user = "tester".into();
         options.pass = "secret".into();
         options.durable = true;
+        options.staging_root = root.map(|root| root.to_string_lossy().into_owned());
         let moves = moves.clone();
         options.move_file = Arc::new(move |from, to, part_dir| {
             if moves.stop.load(Ordering::SeqCst) {
@@ -7700,6 +7712,75 @@ mod placing_retention_tests {
         assert!(
             !listed(&root).contains(&name.to_string()),
             "the edited file is not listed as the download"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_second_restart_or_a_retry_never_claims_an_edited_linked_track_while_another_track_fails()
+    -> std::io::Result<()> {
+        let mut claimed = Vec::new();
+        for retry in [false, true] {
+            let storage = tempfile::tempdir()?;
+            // A watch folder of the host, not the storage's own staging folder.
+            let root = storage.path().join("watch");
+            std::fs::create_dir_all(&root)?;
+            let (one, two) = ("01 - One.flac", "02 - Two.flac");
+            let (mut entry, work) = job_fixture(
+                storage.path(),
+                "pending",
+                "failed",
+                0,
+                &[(one, &track(1)), (two, &track(2))],
+                &[(one, one), (two, two)],
+                None,
+            );
+            for (i, name) in [one, two].into_iter().enumerate() {
+                entry["placing"][i]["root"] = json!(root);
+                entry["placing"][i]["sha256"] = json!(copy_digest(&work.join(name))?);
+            }
+            write_jobs(storage.path(), &[&entry]);
+            let to = root.join(one);
+            std::fs::hard_link(work.join(one), &to)?;
+            std::fs::write(&to, track(3))?;
+            // The first restart cannot move the other track (a full disk), so the plan stays.
+            let moves = Arc::new(Moves::default());
+            moves.fail.store(true, Ordering::SeqCst);
+            let start = || {
+                plugin_in(
+                    storage.path(),
+                    Some(&root),
+                    &moves,
+                    &served(&[]),
+                    rename_move(),
+                )
+            };
+            let provider = start();
+            assert!(
+                !listed(&root).contains(&one.to_string()),
+                "the first restart does not list the edited file"
+            );
+            if retry {
+                moves.fail.store(false, Ordering::SeqCst);
+                provider.retry_job("pending", None).expect("job");
+                assert_eq!(
+                    std::fs::read(root.join(two))?,
+                    track(2),
+                    "the retry placed the other track"
+                );
+            }
+            provider.stop();
+            if !retry {
+                start().stop();
+            }
+            assert_eq!(std::fs::read(&to)?, track(3), "the other bytes stay");
+            if listed(&root).contains(&one.to_string()) {
+                claimed.push(if retry { "retry" } else { "restart" });
+            }
+        }
+        assert!(
+            claimed.is_empty(),
+            "the edited file is listed as the download after: {claimed:?}"
         );
         Ok(())
     }

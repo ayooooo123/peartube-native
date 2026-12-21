@@ -536,3 +536,44 @@ impl Service {
         &self.controller
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use futures_util::FutureExt as _;
+
+    use super::*;
+
+    /// Stop's 10 s bound drops a dial to an offline TV before the dial's own 30 s end: the dial's
+    /// connection listener goes with it, or every later connection still calls it.
+    #[tokio::test]
+    async fn a_dial_that_a_stop_drops_leaves_no_connection_listener() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let node = crate::node::core::create_node(json!({
+            "storage": dir.path(),
+            "bootstrap": ["127.0.0.1:9"],
+            "worklet": true,
+            "guest": true,
+        }))
+        .await
+        .expect("create_node");
+        let listeners = node.net().connection_listener_count();
+        let peer = NodePeer::new(node.clone());
+        let mut dial = peer.connect_peer(&"cc".repeat(32), "cast:1", None, Duration::from_secs(30));
+        assert!(
+            (&mut dial).now_or_never().is_none(),
+            "the offline TV does not connect"
+        );
+        assert_eq!(
+            node.net().connection_listener_count(),
+            listeners + 1,
+            "the dial listens for the TV"
+        );
+        drop(dial);
+        assert_eq!(
+            node.net().connection_listener_count(),
+            listeners,
+            "the dropped dial's listener went"
+        );
+        node.close().await.expect("close node");
+    }
+}

@@ -681,6 +681,45 @@ async fn a_second_scan_of_a_tv_qr_whose_accept_still_connects_shows_that_tv_code
     tv.close().await;
 }
 
+/// A scan after a Cancel starts its own accept: the cancelled accept ends with the cancel and
+/// opens no channel, and the phone shows the TV's code.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scan_after_a_cancel_starts_its_own_accept_and_shows_the_tv_code() {
+    let phone = Peer::open(false).await;
+    let tv = Peer::open(true).await;
+    let qr = tv_qr(&tv);
+    // Longer than the wait below, so that a scan ends only by the cancel or with a code.
+    let scan = || {
+        let pairing = phone.pairing();
+        let opts = accept_opts(&qr, 30_000);
+        tokio::spawn(async move { pairing.accept(opts).await })
+    };
+    let first = scan();
+    let net = phone.node.net();
+    assert!(
+        eventually(|| net.lan_holds(qr_topic(&qr))).await,
+        "the first scan looks for its TV"
+    );
+    let listening = net.connection_listener_count();
+    phone.pairing().cancel("cancelled");
+    let second = scan();
+    // The new scan looks for the TV beside the cancelled one, which waits for a connection. A
+    // scan that joined the cancelled accept never does: then the wait ends at its bound.
+    eventually(|| net.connection_listener_count() > listening).await;
+    let _link = link(&phone, &tv);
+    let first = first.await.expect("accept task").map(|_| ());
+    let second = second.await.expect("accept task").map(|_| ());
+    assert_eq!(
+        first.map_err(|error| error.message),
+        Err("cancelled".to_owned()),
+        "the cancelled scan ends"
+    );
+    assert!(second.is_ok(), "the new scan failed: {second:?}");
+    assert!(shows_code_of(&phone, &tv), "the phone shows the TV code");
+    phone.close().await;
+    tv.close().await;
+}
+
 /// A TV's candidate QR, from its pairing in candidate mode.
 fn tv_qr(tv: &Peer) -> String {
     tv.pairing()

@@ -181,6 +181,9 @@ struct Tv {
     disconnect: Option<Disconnect>,
     /// Dials as the node does: an open connection to the TV is the one a dial returns.
     reuse: bool,
+    /// The dial (1-based) that takes 8 s, after which the TV's end of the first connection holds
+    /// what it sends 3 s more: the channel that dial opens answers only then.
+    slow_dial: Option<u64>,
     receiver: Option<Arc<peartube_native::cast::Receiver>>,
     served: Mutex<Vec<(Mux, ServeHandle)>>,
     cast: OnceLock<Weak<CastController>>,
@@ -394,6 +397,15 @@ impl CastPeer for FakeNode {
         self.owners.lock().expect("owners").insert(joined.clone());
         Box::pin(async move {
             self.tv.at(Point::Connect, n).await;
+            if self.tv.slow_dial == Some(n) {
+                tokio::time::sleep(Duration::from_secs(8)).await;
+                let tv_end = self.tv.served.lock().expect("served")[0].0.clone();
+                tv_end.cork();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                    tv_end.uncork();
+                });
+            }
             if n == 2
                 && let Some(gate) = &self.tv.dial_gate
             {
@@ -583,6 +595,7 @@ fn tv(site: Site, fault: Option<Fault>, stop_at: Option<Point>) -> Tv {
         refuse_stop: false,
         disconnect: None,
         reuse: false,
+        slow_dial: None,
         receiver: None,
         served: Mutex::new(Vec::new()),
         cast: OnceLock::new(),
@@ -713,6 +726,46 @@ async fn a_play_sent_while_a_stop_only_dial_waits_on_the_tv_plays_once_that_stop
         played.is_ok(),
         "the Play after the Stop plays: {:?}",
         played.err().map(|error| error.message)
+    );
+    cast.close().await;
+}
+
+/// A Stop-only dial that Stop's 10 s bound cuts while its channel still opens (an 8 s dial, then
+/// a 3 s open) closes that channel: the next Play on the connection opens its own.
+#[tokio::test(start_paused = true)]
+async fn a_play_after_a_stop_cut_while_its_channel_opened_plays() {
+    let dir = tempfile::tempdir().expect("storage");
+    let mut receiver = tv(Site::Cast, Some(Fault::ConnectTimeout), None);
+    // The Load's reply comes with the channel's close, the reconnect behind it fails, and the
+    // Stop-only dial is the third.
+    receiver.faulted = 2;
+    receiver.disconnect = Some(Disconnect::WithReply);
+    receiver.reuse = true;
+    receiver.slow_dial = Some(3);
+    let (node, cast) = setup(&dir, receiver).await;
+    drop(run(Site::Cast, &node, &cast).await);
+    for _ in 0..250 {
+        if node.dials() == 2 && node.joined() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let stopped = cast.cast_stop(true).await.map(drop);
+    assert_eq!(node.dials(), 3, "the Stop dialed the TV on its own");
+    // The TV has answered the cut open by now.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let played = cast
+        .cast_play(&json!({
+            "receiverId": "tv",
+            "streamUrl": "https://media.example/film.mp4"
+        }))
+        .await
+        .map(drop);
+    assert!(
+        played.is_ok(),
+        "the Play after the Stop plays: {:?} (the Stop: {:?})",
+        played.err().map(|error| error.message),
+        stopped.err().map(|error| error.message)
     );
     cast.close().await;
 }
