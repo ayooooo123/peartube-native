@@ -3913,6 +3913,26 @@ mod tests {
                 "a range that failed before its first byte answers with a status, not a 206 head"
             );
             assert_eq!(resp.header("content-type"), Some("application/json"));
+            // The body says why the range failed, with the upstream status when there is one.
+            let body =
+                tokio::time::timeout(Duration::from_secs(5), resp.body.into_http_body().collect())
+                    .await
+                    .expect("error body timeout")
+                    .expect("collect error body")
+                    .to_bytes();
+            let body: serde_json::Value =
+                serde_json::from_slice(&body).expect("error body is JSON");
+            let error = body["error"].as_str().unwrap_or_default();
+            assert!(
+                !error.is_empty(),
+                "the JSON error says why the range failed"
+            );
+            if expected == 403 {
+                assert!(
+                    error.contains("HTTP 403"),
+                    "the error names the upstream status: {error}"
+                );
+            }
             srv.abort();
         }
     }
