@@ -295,8 +295,10 @@ jobs:
           podman manifest add relay oci-archive:relay-amd64.tar
           podman manifest add relay oci-archive:relay-arm64.tar
           podman manifest push --all relay "docker://$IMAGE:sha-$GITHUB_SHA"
-          # A slower or re-run older commit must not move the shared tags back.
-          head=$(git ls-remote "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" refs/heads/main | cut -f1)
+          # A slower or re-run older commit must not move the shared tags back. No pipe and --exit-code: a failed or
+          # empty answer fails the job, so it can be re-run, instead of leaving `latest` behind.
+          head=$(git ls-remote --exit-code "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" refs/heads/main)
+          head=${head%%[[:space:]]*}
           if [ "$head" != "$GITHUB_SHA" ]; then echo "main is at $head: main and latest stay"; exit 0; fi
           podman manifest push --all relay "docker://$IMAGE:main"
           podman manifest push --all relay "docker://$IMAGE:latest"
