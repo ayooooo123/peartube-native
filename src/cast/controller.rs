@@ -1625,6 +1625,7 @@ mod tests {
         };
         // The paused clock reaches the Stop's bound once nothing else runs.
         tokio::time::pause();
+        let started = tokio::time::Instant::now();
         let stop = tokio::spawn({
             let controller = controller.clone();
             async move { controller.cast_stop(true).await.map(drop) }
@@ -1642,11 +1643,12 @@ mod tests {
             before.0 + 1,
             "the dial listens for the TV"
         );
-        let stopped = stop.await.expect("stop task");
-        assert_eq!(
-            stopped.map_err(|error| error.message),
-            Err("Timed out stopping the receiver".to_owned()),
-            "the Stop ends at its bound"
+        stop.await.expect("stop task").expect("stop");
+        // `cast_stop` reports the status either way: the time says the bound cut the 30 s dial.
+        let took = started.elapsed();
+        assert!(
+            took >= Duration::from_secs(10) && took < Duration::from_secs(30),
+            "the Stop ends at its bound, not the dial's: {took:?}"
         );
         assert_eq!(
             (net.connection_listener_count(), net.peer_owner_count()),
