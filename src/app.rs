@@ -3373,9 +3373,8 @@ mod suspend_tests {
     use crate::node::api::{SearchOptions, StoreSuspension};
     use crate::node::core::{CoreNode, create_node};
 
-    /// Bounds a wait that only guards against a hang: a slow runner can take many seconds for a
-    /// start or a store open, and a hung call never answers.
-    const LONG: Duration = Duration::from_secs(60);
+    /// Bounds a wait that only guards against a hang: a hung call never answers.
+    const LONG: Duration = Duration::from_secs(20);
     /// How long an access must stay unanswered to count as waiting for the resume. A slow runner
     /// can only make this check miss a bug, never fail one that waits.
     const BLOCKED: Duration = Duration::from_millis(300);
@@ -4162,7 +4161,7 @@ mod suspend_tests {
         let addr = api_url.trim_start_matches("http://");
         let mut stream = std::net::TcpStream::connect(addr).expect("loopback api must listen");
         stream
-            .set_read_timeout(Some(LONG))
+            .set_read_timeout(Some(Duration::from_secs(5)))
             .expect("set read timeout");
         write!(
             stream,
@@ -4186,10 +4185,10 @@ mod suspend_tests {
         let addr = api_url.trim_start_matches("http://");
         let mut stream = std::net::TcpStream::connect(addr).expect("loopback api must listen");
         stream
-            .set_read_timeout(Some(LONG))
+            .set_read_timeout(Some(Duration::from_secs(5)))
             .expect("set read timeout");
         stream
-            .set_write_timeout(Some(LONG))
+            .set_write_timeout(Some(Duration::from_secs(5)))
             .expect("set write timeout");
         if let Some(payload) = body {
             write!(
@@ -5213,12 +5212,14 @@ mod suspend_tests {
         let fast = thread::spawn(move || {
             let _done = SignalOnDrop::new(tx);
         });
+        let start = std::time::Instant::now();
         assert!(join_with_timeout(
             fast,
             Some(rx),
             std::time::Duration::from_secs(2),
             "test-fast",
         ));
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
 
         let (tx, rx) = std_mpsc::sync_channel(1);
         let (release_tx, release_rx) = std_mpsc::sync_channel::<()>(1);
@@ -5229,6 +5230,7 @@ mod suspend_tests {
                 .is_ok();
         });
         // The thread waits 5 s for its release: a join that ignored the timeout would join it.
+        let start = std::time::Instant::now();
         assert!(
             !join_with_timeout(
                 stalled,
@@ -5237,6 +5239,10 @@ mod suspend_tests {
                 "test-stalled",
             ),
             "timed join must give up on a stalled thread"
+        );
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(1),
+            "timed join must return promptly when thread stalls"
         );
         let _sent = release_tx.send(()).is_ok();
     }

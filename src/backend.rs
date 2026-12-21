@@ -1637,20 +1637,23 @@ mod tests {
                 })
                 .await;
         });
-        tokio::time::timeout(UNSTUCK, entered.notified())
+        tokio::time::timeout(Duration::from_secs(2), entered.notified())
             .await
             .expect("App loop entered blocking start");
 
         // Binary HRPC frames (`mediaClose`, `artGet`) must bypass the blocked App loop immediately.
-        let close_res =
-            tokio::time::timeout(UNSTUCK, client.media_close(&MediaCloseReq { handle: 42 }))
-                .await
-                .expect("media_close must not stall behind blocked App loop")
-                .expect("media_close ok");
+        let t0 = Instant::now();
+        let close_res = tokio::time::timeout(
+            Duration::from_millis(500),
+            client.media_close(&MediaCloseReq { handle: 42 }),
+        )
+        .await
+        .expect("media_close must not stall behind blocked App loop")
+        .expect("media_close ok");
         assert!(!close_res.ok);
 
         let art_res = tokio::time::timeout(
-            UNSTUCK,
+            Duration::from_millis(500),
             client.art_get(&ArtGetReq {
                 kind: "p2p".into(),
                 id: "b".repeat(64),
@@ -1661,6 +1664,11 @@ mod tests {
         .expect("art_get must not stall behind blocked App loop")
         .expect("art_get ok");
         assert!(!art_res.found);
+        assert!(
+            t0.elapsed() < Duration::from_millis(500),
+            "HRPC calls took {:?}",
+            t0.elapsed()
+        );
 
         // app #900: worker.js answers `diagnostics` outside `serial`, so Settings > Share
         // diagnostics works while a start hangs.
