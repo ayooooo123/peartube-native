@@ -3869,8 +3869,9 @@ mod tests {
         );
         let audio = Arc::new(a_file);
         // A refusal keeps the upstream's status. A connection that keeps failing has none, so 502.
-        // A full 200 answer is no error status, so 502 too. Only the slice path refuses that
-        // answer, and only a first cluster above `VIDEO_CLUSTER_SEG_CAP` takes it.
+        // A full 200 answer is no error status, so 502 too. The cold fetch of a small first
+        // cluster skips a full 200 to the range, so the case uses a cluster above
+        // `VIDEO_CLUSTER_SEG_CAP`: `pipe_video_slice` serves it and refuses the full 200.
         for (failure, first_cluster_len, expected, names) in [
             (MediaFailure::Refuse, 64, 403, Some("HTTP 403")),
             (MediaFailure::Reset, 64, 502, None),
