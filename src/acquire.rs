@@ -2938,6 +2938,16 @@ where
         self.inner.snapshot(job_id).map(|job| job.public_json())
     }
 
+    /// True while some thread holds the jobs lock. A test of the write order of `jobs.json` asks
+    /// this inside a write: a thread that waits for a lock cannot be observed in another way.
+    #[cfg(test)]
+    pub(crate) fn jobs_locked(&self) -> bool {
+        matches!(
+            self.inner.jobs.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        )
+    }
+
     pub fn list(&self) -> Vec<Value> {
         self.inner
             .jobs

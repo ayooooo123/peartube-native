@@ -8,12 +8,18 @@
 //! holds the change, so a reopen never lists a job again that a DELETE removed.
 
 use super::Relay;
+use crate::acquire::{
+    AcquireOptions, Acquirer, HyperHttp, JobFiles, LocalJobFiles, OsRandom, UbitPages,
+};
+use crate::node::core::{CoreNode, NodeStreams};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 const RUNNING: &str = "00000000-0000-4000-8000-000000000001";
@@ -422,5 +428,186 @@ async fn a_dismissal_that_meets_a_closed_acquirer_keeps_the_job() {
     assert_eq!(listed(addr).await, [FAILED, DONE]);
     assert_eq!(status_of(addr, DONE).await.as_deref(), Some("done"));
     drop(open);
+    relay.shutdown().await;
+}
+
+/// The job files of an acquirer, with a gate between the list that a save took and its write.
+struct GatedFiles {
+    files: LocalJobFiles,
+    /// Runs once, inside the next `write_jobs`, before the bytes land.
+    gate: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// The test sets it when `Acquirer::close` has returned.
+    closed: AtomicBool,
+    /// A write landed after `closed`.
+    late: AtomicBool,
+}
+
+impl JobFiles for GatedFiles {
+    fn read_jobs(&self) -> Option<String> {
+        self.files.read_jobs()
+    }
+
+    fn write_jobs(&self, json: &str) -> Result<(), String> {
+        let gate = self.gate.lock().expect("the gate").take();
+        if let Some(gate) = gate {
+            gate();
+        }
+        let closed = self.closed.load(Ordering::SeqCst);
+        let written = self.files.write_jobs(json);
+        self.late.fetch_or(closed, Ordering::SeqCst);
+        written
+    }
+
+    fn clean_temp(&self) {
+        self.files.clean_temp();
+    }
+
+    fn make_temp_dir(&self) -> Result<String, String> {
+        self.files.make_temp_dir()
+    }
+
+    fn remove_dir(&self, path: &str) {
+        self.files.remove_dir(path);
+    }
+
+    fn file_size(&self, path: &str) -> Option<u64> {
+        self.files.file_size(path)
+    }
+
+    fn open_read(&self, path: &str) -> Result<Box<dyn AsyncRead + Send + Unpin>, String> {
+        self.files.open_read(path)
+    }
+}
+
+/// A done job whose file `repoint_blob` moves: a change that ends in a plain `save()`.
+fn announced(blobs: &str) -> Value {
+    let mut job = job(STALE, "done");
+    job["announce"] = json!({ "blobs": blobs, "blob": { "blockOffset": 0 } });
+    job
+}
+
+/// An acquirer with the jobs `announced("old")` and `DONE`, on the node of an open relay. The
+/// relay's own acquirer is closed, so it writes nothing more.
+async fn gated_acquirer(relay: &Relay, storage: &Path) -> (Acquirer<CoreNode>, Arc<GatedFiles>) {
+    let node = {
+        let open = relay.0.open.lock().await;
+        let open = open.as_ref().expect("an open node");
+        open.acquirer.close();
+        open.node.clone()
+    };
+    write_jobs(storage, &[announced("old"), job(DONE, "done")]);
+    let files = Arc::new(GatedFiles {
+        files: LocalJobFiles::new(storage.join("jobs.json")),
+        gate: Mutex::new(None),
+        closed: AtomicBool::new(false),
+        late: AtomicBool::new(false),
+    });
+    let acquirer = Acquirer::new(
+        node,
+        files.clone(),
+        Arc::new(UbitPages {
+            ubit: "ubit".into(),
+        }),
+        Arc::new(HyperHttp {
+            allow_private_urls: false,
+        }),
+        Arc::new(NodeStreams),
+        Arc::new(OsRandom),
+        AcquireOptions::default(),
+    );
+    (acquirer, files)
+}
+
+/// Starts `newer` on another thread while an older save has its list and has not written it.
+///
+/// The gate asks for the lock before `newer` starts, so nothing depends on how fast a thread runs.
+/// When the save holds the jobs lock, `newer` can only follow it: the save goes on, and `newer`
+/// ends after it. When the lock is free, `newer` runs to its end first, and the older list lands
+/// last.
+fn race_an_older_save(
+    acquirer: &Acquirer<CoreNode>,
+    files: &GatedFiles,
+    newer: impl FnOnce(&Acquirer<CoreNode>) + Send + 'static,
+) {
+    let runtime = tokio::runtime::Handle::current();
+    let (waiting, waits) = mpsc::channel();
+    let racer = acquirer.clone();
+    *files.gate.lock().expect("the gate") = Some(Box::new(move || {
+        let locked = racer.jobs_locked();
+        let thread = std::thread::spawn(move || {
+            let _runtime = runtime.enter();
+            newer(&racer);
+        });
+        if locked {
+            waiting.send(thread).expect("the test waits");
+        } else {
+            thread.join().expect("the newer change");
+        }
+    }));
+    let target = json!({ "blobs": "new", "blob": { "blockOffset": 0 } });
+    assert_eq!(acquirer.repoint_blob("old:0", &target), 1);
+    assert!(
+        files.gate.lock().expect("the gate").is_none(),
+        "the older save reached its write"
+    );
+    if let Ok(thread) = waits.try_recv() {
+        thread.join().expect("the newer change");
+    }
+}
+
+/// A save writes its list under the jobs lock. Without the lock, a save that took its list before
+/// a dismissal lands after the dismissal's write, and `jobs.json` holds the dismissed job again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_older_save_cannot_bring_back_a_dismissed_job() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let relay = Relay::listen(env(dir.path()))
+        .await
+        .expect("the relay listens");
+    relay.start().await.expect("the node opens");
+    let (acquirer, files) = gated_acquirer(&relay, dir.path()).await;
+
+    race_an_older_save(&acquirer, &files, |acquirer| {
+        let removed = acquirer.cancel(DONE).expect("a saved dismissal");
+        assert_eq!(removed.expect("the done job")["status"], "removed");
+    });
+    let text = std::fs::read_to_string(dir.path().join("jobs.json")).expect("read jobs.json");
+    let stored: Value = serde_json::from_str(&text).expect("a JSON list");
+    let stored: Vec<_> = stored
+        .as_array()
+        .expect("a list")
+        .iter()
+        .map(|job| (job["jobId"].as_str(), job["announce"]["blobs"].as_str()))
+        .collect();
+    assert_eq!(
+        stored,
+        [(Some(STALE), Some("new"))],
+        "an older list landed after the dismissal"
+    );
+
+    acquirer.close();
+    relay.shutdown().await;
+}
+
+/// `close` waits for a save that has its list, so no write lands after it. A late write would
+/// replace the file of the acquirer that a reopen installs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_older_save_cannot_land_after_close() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let relay = Relay::listen(env(dir.path()))
+        .await
+        .expect("the relay listens");
+    relay.start().await.expect("the node opens");
+    let (acquirer, files) = gated_acquirer(&relay, dir.path()).await;
+
+    let marks = files.clone();
+    race_an_older_save(&acquirer, &files, move |acquirer| {
+        acquirer.close();
+        marks.closed.store(true, Ordering::SeqCst);
+    });
+    assert!(files.closed.load(Ordering::SeqCst), "the acquirer closed");
+    assert!(
+        !files.late.load(Ordering::SeqCst),
+        "a write landed after close"
+    );
     relay.shutdown().await;
 }
