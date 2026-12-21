@@ -303,7 +303,7 @@ impl PeerCommands {
             "jobs.delete" => {
                 let id = str_field(&params, "id");
                 if let Some(acq) = opts.acquirer.as_ref() {
-                    let v = acq.cancel(id);
+                    let v = acq.cancel(id).map_err(|error| error.to_string())?;
                     if !v.is_null() {
                         return Ok(json!({ "removed": true, "id": id }));
                     }

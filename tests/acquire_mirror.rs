@@ -1662,11 +1662,11 @@ async fn acquirer_matches_the_app() {
         }));
         harness.node.push(json!({
             "method": "cancel",
-            "result": acquirer.cancel("bbbbbbbb-0000-4000-8000-000000000002"),
+            "result": acquirer.cancel("bbbbbbbb-0000-4000-8000-000000000002").expect("saved"),
         }));
         harness
             .node
-            .push(json!({"method": "cancel", "result": acquirer.cancel("nope")}));
+            .push(json!({"method": "cancel", "result": acquirer.cancel("nope").expect("saved")}));
         harness.node.push(json!({
             "method": "get",
             "result": acquirer.get("bbbbbbbb-0000-4000-8000-000000000002"),
@@ -2030,6 +2030,7 @@ async fn cancelling_a_queued_job_drops_its_core() {
         .as_ref()
         .unwrap()
         .cancel(queued["jobId"].as_str().expect("jobId"))
+        .expect("a saved cancel")
         .expect("queued job");
     assert_eq!(cancelled["status"], "cancelled");
     until(|| {
@@ -2065,6 +2066,7 @@ async fn cancelling_a_failed_job_drops_its_core() {
         .as_ref()
         .unwrap()
         .cancel("cccccccc-0000-4000-8000-000000000006")
+        .expect("a saved dismissal")
         .expect("failed job");
     assert_eq!(removed["status"], "removed");
     assert!(harness.acquirer.as_ref().unwrap().list().is_empty());
@@ -2471,7 +2473,10 @@ async fn cancel_removes_an_announcing_job_whose_write_hangs_and_a_late_landing_d
     let acquirer = harness.acquirer.as_ref().unwrap();
     turns().await;
     assert_eq!(gate.calls(), [key.as_str()], "the announce runs");
-    let removed = acquirer.cancel("hung").expect("cancel");
+    let removed = acquirer
+        .cancel("hung")
+        .expect("a saved dismissal")
+        .expect("announcing job");
     assert_eq!(removed["status"], "removed");
     assert_eq!(removed["jobId"], "hung");
     assert!(acquirer.list().is_empty());
@@ -2502,7 +2507,10 @@ async fn cancel_of_an_announcing_job_whose_write_fails_keeps_its_file_and_kept_c
     let acquirer = harness.acquirer.as_ref().unwrap();
     turns().await;
     assert_eq!(
-        acquirer.cancel("failing").expect("cancel")["status"],
+        acquirer
+            .cancel("failing")
+            .expect("a saved dismissal")
+            .expect("announcing job")["status"],
         "removed"
     );
     gate.settle(&key, Settle::Fail("refused".to_owned()));
@@ -2523,7 +2531,10 @@ async fn cancel_of_an_announcing_job_whose_write_hangs_gives_its_slot_to_a_queue
     turns().await;
     assert_eq!(slot.calls(), ["append a"]);
     assert_eq!(
-        slot.acquirer().cancel("a").expect("cancel")["status"],
+        slot.acquirer()
+            .cancel("a")
+            .expect("a saved dismissal")
+            .expect("announcing job")["status"],
         "removed"
     );
     turns().await;
@@ -2585,7 +2596,10 @@ async fn cancel_after_the_announcing_job_was_repointed_frees_its_slot_and_its_la
         1
     );
     assert_eq!(
-        slot.acquirer().cancel("a").expect("cancel")["status"],
+        slot.acquirer()
+            .cancel("a")
+            .expect("a saved dismissal")
+            .expect("announcing job")["status"],
         "removed"
     );
     turns().await;
