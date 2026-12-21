@@ -20,9 +20,8 @@ async fn catalog_fixture_writer() -> Result<(), Box<dyn std::error::Error>> {
 
     options["bootstrap"] = json!([]);
     let node = create_node(options).await?;
-    let meta = |id: &str| {
-        serde_json::from_value::<PutMeta>(json!({ "id": id, "title": "Pin Test Film" }))
-    };
+    let meta =
+        |id: &str| serde_json::from_value::<PutMeta>(json!({ "id": id, "title": "Pin Test Film" }));
     node.publish(meta("imdb:tt9300001")?, blob()).await?;
     let entries = node.public_entries().await;
     assert_eq!(entries[0].extra.get("synthetic"), Some(&Value::Bool(true)));
@@ -32,7 +31,9 @@ async fn catalog_fixture_writer() -> Result<(), Box<dyn std::error::Error>> {
 
     let refusal = "A fixture node publishes only synthetic media";
     let mut unmarked = meta("imdb:tt9300002")?;
-    unmarked.extra.insert("synthetic".into(), Value::Bool(false));
+    unmarked
+        .extra
+        .insert("synthetic".into(), Value::Bool(false));
     let error = node.publish(unmarked, blob()).await.unwrap_err();
     assert_eq!(error.to_string(), refusal);
 
