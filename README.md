@@ -88,8 +88,10 @@ The JS relay stays at `ghcr.io/ayooooo123/peartube-relay`.
 | `sha-<commit>` | never to another commit: use it to pin a relay or roll it back |
 | `main`, `latest` | to the newest `main` commit, once its tests pass |
 
-    podman pull ghcr.io/ayooooo123/peartube-relay-rs:latest
-    podman image inspect -f '{{json .Labels}}' ghcr.io/ayooooo123/peartube-relay-rs:latest
+```sh
+podman pull ghcr.io/ayooooo123/peartube-relay-rs:latest
+podman image inspect -f '{{json .Labels}}' ghcr.io/ayooooo123/peartube-relay-rs:latest
+```
 
 The labels name the build: `org.opencontainers.image.revision` is this repo's commit and
 `io.github.ayooooo123.peartube.js-ref` is the app commit.
