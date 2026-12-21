@@ -594,8 +594,21 @@ pub async fn open_channel(
     handlers: ControlHandlers,
     timeout: Duration,
 ) -> Result<Control, ControlError> {
+    open_channel_with(mux, spec, handlers, timeout, |_| {}).await
+}
+
+/// `open_channel`, handing `on_create` the channel before it opens, so that its owner can close it
+/// while it waits.
+pub async fn open_channel_with(
+    mux: &Mux,
+    spec: &'static Spec,
+    handlers: ControlHandlers,
+    timeout: Duration,
+    on_create: impl FnOnce(&Control),
+) -> Result<Control, ControlError> {
     let control =
         create_channel(mux, spec, handlers).ok_or_else(|| ControlError::new(spec.duplicate))?;
+    on_create(&control);
     // Closes the channel unless it is returned open: also when the caller stops waiting (a Stop's
     // bound), since its reader keeps a clone, and an open channel refuses the next one on this
     // connection.

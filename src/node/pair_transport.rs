@@ -14,7 +14,7 @@ use zeroize::Zeroize;
 use super::api::{CodedError, LanEndpoint};
 use super::network::{ConnectionHandle, Network, TopicRefresh};
 use super::pairing::{PairHost, PairLinkCheck, VerifyLink, lock};
-use crate::control_channel::{Control, ControlError, ControlHandlers, Spec, open_channel};
+use crate::control_channel::{Control, ControlError, ControlHandlers, Spec, open_channel_with};
 use crate::mnemonic::derive_identity_from_seed_hex;
 use crate::pairing::{decrypt_pair_payload, derive_pair_session_key};
 use crate::protocol::{clean_name, hex_encode, is_hex64, js_trim};
@@ -133,11 +133,13 @@ async fn find_pair_conn(
 
 /// `openPairProtoChannel`: opens `dial.spec` on the dial's device, skipping connections that
 /// closed under it; without a target it also moves on from a refusal or a timeout. A dial that
-/// `ended` while it waited for a connection fails with that error and opens nothing.
+/// `ended` while it waited for a connection fails with that error and opens nothing; `opening`
+/// takes each channel as it starts to open, so that the caller can close it before it opens.
 pub(super) async fn open_pair_proto_channel(
     net: &Arc<Network>,
     closing: impl Fn() -> bool,
     ended: impl Fn() -> Option<CodedError>,
+    opening: impl Fn(&Control),
     dial: &PairDial,
     skip: &mut HashSet<u64>,
     handlers: impl Fn(&ConnectionHandle) -> ControlHandlers,
@@ -161,9 +163,12 @@ pub(super) async fn open_pair_proto_channel(
             .saturating_duration_since(Instant::now())
             .max(Duration::from_secs(1));
         let open_for = Duration::from_secs(if has_target { 15 } else { 5 }).min(left);
-        match open_channel(conn.mux(), dial.spec, handlers(&conn), open_for).await {
+        match open_channel_with(conn.mux(), dial.spec, handlers(&conn), open_for, &opening).await {
             Ok(control) => return Ok((conn, control)),
             Err(error) => {
+                if let Some(end) = ended() {
+                    return Err(end);
+                }
                 let retryable = is_conn_closed_err(&error, &conn)
                     || (!has_target
                         && (error.message == dial.spec.refused

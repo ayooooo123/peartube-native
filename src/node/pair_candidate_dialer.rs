@@ -92,21 +92,68 @@ impl Accepting {
 struct DialerState {
     accepting: Option<Accepting>,
     next_generation: u64,
-    /// Why the live generation ended, once it does: `replaced` by a newer accept, a cancel's
-    /// reason, `vault_locked` or `node_closed`. Each generation has its own, so a cancelled
-    /// accept fails with the cancel even when a newer accept started since.
-    ended_by: Arc<OnceLock<String>>,
+    /// The live generation. Each has its own end, so a cancelled accept fails with the cancel
+    /// even when a newer accept started since.
+    live: Arc<Generation>,
     /// The last dial's number, which names its LAN topic hold.
     dials: u64,
 }
 
 impl DialerState {
-    /// Ends the live generation with `reason` and starts the next.
-    fn end_generation(&mut self, reason: &str) {
+    /// Ends the live generation with `reason` and starts the next. Returns the channel its
+    /// handshake opens, for the caller to close once it let go of the lock (the close hook
+    /// takes it).
+    fn end_generation(&mut self, reason: &str) -> Option<Control> {
         self.next_generation += 1;
-        self.ended_by.get_or_init(|| reason.to_owned());
-        self.ended_by = Arc::default();
+        self.live.ended_by.get_or_init(|| reason.to_owned());
+        let ch = lock(&self.live.ch).take();
+        self.live = Arc::default();
+        ch
     }
+}
+
+/// A generation of accepts: why it ended, once it did (`replaced` by a newer accept, a cancel's
+/// reason, `vault_locked` or `node_closed`), and the pairing channel its handshake opens. The end
+/// closes that channel, also before the TV answered, so the TV hears nothing more of it and the
+/// accept after it opens its own.
+#[derive(Default)]
+struct Generation {
+    ended_by: OnceLock<String>,
+    ch: Mutex<Option<Control>>,
+}
+
+impl Generation {
+    fn ended(&self) -> Option<CodedError> {
+        self.ended_by.get().map(|reason| ended_error(reason))
+    }
+
+    /// Takes the channel its handshake starts to open; one that starts after the end closes.
+    fn opening(&self, ctrl: &Control) {
+        {
+            let mut ch = lock(&self.ch);
+            if self.ended_by.get().is_none() {
+                *ch = Some(ctrl.clone());
+                return;
+            }
+        }
+        ctrl.close();
+    }
+}
+
+/// Tells the TV on `ctrl` why its accept ended, when there is a reason, and closes it.
+fn end_channel(ctrl: &Control, reason: &str) {
+    if !reason.is_empty() && !ctrl.is_closed() {
+        let _ = ctrl.push(
+            OP_RESULT,
+            PairCandidateResult {
+                linked: false,
+                reason: cap_pair_candidate_reason(reason),
+                rolled_back: false,
+            }
+            .into(),
+        );
+    }
+    ctrl.close();
 }
 
 /// The error an accept that `reason` ended fails with.
@@ -165,18 +212,7 @@ impl CandidateDialer {
     /// `cleanup(cur, { notifyPeerReason })` of a session already taken out of the state: no
     /// lock is held while its channel closes, since the close hook takes the lock again.
     fn teardown(&self, mut acc: Accepting, notify_peer_reason: &str) {
-        if !notify_peer_reason.is_empty() && !acc.ctrl.is_closed() {
-            let _ = acc.ctrl.push(
-                OP_RESULT,
-                PairCandidateResult {
-                    linked: false,
-                    reason: cap_pair_candidate_reason(notify_peer_reason),
-                    rolled_back: false,
-                }
-                .into(),
-            );
-        }
-        acc.ctrl.close();
+        end_channel(&acc.ctrl, notify_peer_reason);
         self.leave(acc.join.take(), &acc.lan_topic_id, &acc.peer_key);
     }
 
@@ -267,9 +303,15 @@ impl CandidateDialer {
     /// Ends the accept that runs now: its session, or a handshake still under way, which then
     /// tells its TV `reason` and fails with it.
     fn end_current(&self, reason: &str) -> Option<Accepting> {
-        let mut st = lock(&self.state);
-        st.end_generation(reason);
-        st.accepting.take()
+        let (acc, opening) = {
+            let mut st = lock(&self.state);
+            let opening = st.end_generation(reason);
+            (st.accepting.take(), opening)
+        };
+        if let Some(ctrl) = opening {
+            end_channel(&ctrl, reason);
+        }
+        acc
     }
 
     pub(super) fn on_vault_lock(&self) {
@@ -369,15 +411,19 @@ impl CandidateDialer {
         };
         // The generation is this accept's before it dials: one that started later, a cancel, a
         // vault lock or the node's close supersedes it, whichever finishes first.
-        let (generation, ended_by, replaced) = {
+        let (generation, live, replaced, opening) = {
             let mut st = lock(&self.state);
-            st.end_generation("replaced");
+            let opening = st.end_generation("replaced");
             (
                 st.next_generation,
-                Arc::clone(&st.ended_by),
+                Arc::clone(&st.live),
                 st.accepting.take(),
+                opening,
             )
         };
+        if let Some(ctrl) = opening {
+            end_channel(&ctrl, "replaced");
+        }
         if let Some(prev) = replaced {
             self.teardown(prev, "replaced");
         }
@@ -404,7 +450,7 @@ impl CandidateDialer {
         let outcome = self
             .handshake(
                 &dial,
-                &ended_by,
+                &live,
                 &invite.session_id,
                 &keys,
                 &phone_name,
@@ -421,7 +467,8 @@ impl CandidateDialer {
                 self.leave(join, &dial.lan_topic_id, &hex_encode(&tv_pub));
                 invite.zeroize();
                 keys.zeroize();
-                return Err(error);
+                // An accept that ended fails with why, whatever its closed channel failed with.
+                return Err(live.ended().unwrap_or(error));
             }
         };
         let session_id_hex = hex_encode(&invite.session_id);
@@ -462,11 +509,13 @@ impl CandidateDialer {
         let superseded = {
             let mut st = lock(&self.state);
             if st.next_generation == generation {
-                // The newest accept took any earlier session when it started.
+                // The newest accept took any earlier session when it started. Its channel is the
+                // session's now: the session's end tells the TV.
+                lock(&live.ch).take();
                 st.accepting = Some(acc);
                 None
             } else {
-                Some((acc, ended_by.get().cloned().unwrap_or_default()))
+                Some((acc, live.ended_by.get().cloned().unwrap_or_default()))
             }
         };
         if let Some((acc, reason)) = superseded {
@@ -488,11 +537,11 @@ impl CandidateDialer {
 
     /// `offer` until a connection answers it, then the `ack` checks and `reveal`. The channel
     /// that answered stays in `opened` so that the caller closes it on failure.
-    #[allow(clippy::too_many_arguments)] // the dial, plus the accept's secrets and its end
+    #[allow(clippy::too_many_arguments)] // the dial, plus the accept's secrets and its generation
     async fn handshake(
         &self,
         dial: &PairDial,
-        ended_by: &OnceLock<String>,
+        live: &Generation,
         session_id: &[u8; 16],
         keys: &PairKeys,
         phone_name: &str,
@@ -509,7 +558,8 @@ impl CandidateDialer {
             let (conn, ctrl) = open_pair_proto_channel(
                 &net,
                 || self.ctx.closing(),
-                || ended_by.get().map(|reason| ended_error(reason)),
+                || live.ended(),
+                |ctrl| live.opening(ctrl),
                 dial,
                 &mut skip,
                 |_| self.handlers(),
@@ -540,6 +590,11 @@ impl CandidateDialer {
                 .deadline
                 .saturating_duration_since(Instant::now())
                 .max(Duration::from_secs(1));
+            // An accept that ended sends nothing more.
+            if let Some(error) = live.ended() {
+                ctrl.close();
+                return Err(error);
+            }
             match ctrl.call(OP_OFFER, offer.into(), wait).await {
                 Ok(Body::PairCandidateOfferAck(ack)) => {
                     *opened = Some(ctrl);
@@ -553,6 +608,7 @@ impl CandidateDialer {
                     ctrl.close();
                     nonce_o.zeroize();
                     if self.ctx.closing()
+                        || live.ended().is_some()
                         || Instant::now() >= dial.deadline
                         || !is_conn_closed_err(&error, &conn)
                     {
@@ -574,6 +630,9 @@ impl CandidateDialer {
             session_id: *session_id,
             nonce_o: **nonce_o,
         };
+        if let Some(error) = live.ended() {
+            return Err(error);
+        }
         let Body::PairCandidateRevealAck(reveal_ack) =
             ctrl.call(OP_REVEAL, reveal.into(), wait).await?
         else {

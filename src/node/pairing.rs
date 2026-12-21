@@ -1307,6 +1307,7 @@ impl DevicePairing {
                     &net,
                     || self.host.closing(),
                     || None,
+                    |_| {},
                     &dial,
                     &mut skip,
                     |_| ControlHandlers::default(),
